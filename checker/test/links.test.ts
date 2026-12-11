@@ -129,6 +129,13 @@ describe("deletions (REQ-1105) and uniqueness", () => {
     const t2 = { ...repo, governance: { ...repo.governance, exceptions: [{ id: 1, login: "a", tier: "T2" as const, reason: "r", issue: 1, granted_by: "m", granted_at: "2026-12-01", expires: "2999-01-01" }] } };
     expect(validateContent(t2, policy).map((i) => i.rule)).not.toContain("finding.operator-review");
   });
+  it("flags, without failing, a subagent the body never mentions (protocol 6.5, ADR 0024)", () => {
+    const subagents = [{ model: "openai/gpt-6.1-sol", role: "cross-check" }, { model: "deepseek-v4p1-flash-1017" }];
+    const con = conRec("a", { agent: { tool: "t", model: "claude-opus-5-5", autonomy: "autopilot", operator_reviewed: false, protocol_version: "0.3.0", subagents } });
+    const described = { ...con, body: "## Method\n\n4. Subagent cross-check (`GPT-6.1-Sol`): agreed on H_grind; I verified it.\n" };
+    const issues = validateContent(emptyRepo({ pins: [pinRec()], nodes: [spcRec("root"), described] }), policy).filter((i) => i.rule === "agent.subagent-undescribed");
+    expect(issues.map((i) => [i.level, i.message.includes("deepseek-v4p1-flash-1017")])).toEqual([["flag", true]]);
+  });
   it("validateContent on a small consistent repo has no errors", () => {
     const repo = emptyRepo({ pins: [pinRec()], nodes: [spcRec("root"), conRec("a")], findings: [bundle(findingData("FND-000001"), [reviewRec("FND-000001", 2, "valid")])] });
     expect(validateContent(repo, policy).filter((i) => i.level === "error")).toEqual([]);

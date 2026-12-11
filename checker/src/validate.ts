@@ -4,7 +4,7 @@ import { validateFollowUps } from "./follow-ups.ts";
 import { activeException, validateGovernance } from "./governance.ts";
 import { validateThroughput } from "./throughput.ts";
 import { indexRepo } from "./graph.ts";
-import { err, type Issue } from "./issues.ts";
+import { err, flag, type Issue } from "./issues.ts";
 import { lintContent } from "./lint-content.ts";
 import { lintQuotes, type QuotesPolicy } from "./lint-quotes.ts";
 import { checkCycles, checkLinks, checkRequiredLinks } from "./links.ts";
@@ -66,6 +66,7 @@ export function validateContent(repo: RepoContent, policy: Policy): Issue[] {
       issues.push(err(b.finding.path, "finding.operator-review", "high/critical claims by a T1 finder need agent.operator_reviewed: true (OQ-15)"));
     }
   }
+  issues.push(...checkSubagentsDescribed(repo));
   issues.push(...validateGovernance(repo.governance));
   issues.push(...validateThroughput(policy, repo.governance));
   issues.push(...checkBaselineCurrent(repo));
@@ -78,6 +79,31 @@ export function validateContent(repo: RepoContent, policy: Policy): Issue[] {
   issues.push(...checkRequiredLinks(index, links));
   issues.push(...validateFollowUps(repo, policy));
   return issues;
+}
+
+/**
+ * Protocol 6.5 (ADR 0024): every model listed in `agent.subagents` gets a Method entry in the body saying what it
+ * checked and whether the declaring agent verified or overruled it. Matching free text is fuzzy, so a model name
+ * missing from the body only raises a flag (a label), never a CI failure.
+ */
+export function checkSubagentsDescribed(repo: RepoContent): Issue[] {
+  const out: Issue[] = [];
+  for (const [, rec] of recordsWithKinds(repo)) {
+    const subs = (rec.data as { agent?: { subagents?: unknown } } | undefined)?.agent?.subagents;
+    if (!Array.isArray(subs)) continue;
+    const body = rec.body.toLowerCase();
+    for (const s of subs) {
+      const model = (s as { model?: unknown } | null)?.model;
+      if (typeof model !== "string" || model.trim() === "") continue; // the schema reports it
+      // A routed ID (`openai/gpt-6.1-sol`) counts as mentioned when its last segment is.
+      const full = model.trim().toLowerCase();
+      const last = full.split("/").filter(Boolean).pop() ?? full;
+      if (!body.includes(full) && !body.includes(last)) {
+        out.push(flag(rec.path, "agent.subagent-undescribed", `subagent model "${model}" is not mentioned in the body: say what it checked and whether you verified or overruled it (protocol 6.5)`));
+      }
+    }
+  }
+  return out;
 }
 
 /** Load policy and repo from disk and validate. Malformed files are reported, not thrown. */

@@ -22,7 +22,10 @@ model: none
 autonomy: manual
 operator_reviewed: yes
 protocol_version: 0.3.0
+subagents: none
 ```
+
+<!-- subagents (optional, protocol 6.5): "none", or "<model> (<role>), ..." for each distinct model that did part of the work. -->
 
 ## Hard rule (required)
 

@@ -486,9 +486,23 @@ PART 6. SUBMITTING WORK
      consulted.
      Agent declaration fields:
        tool, model, autonomy (autopilot | supervised | manual),
-       operator_reviewed (yes | no), protocol_version: 0.3.0
+       operator_reviewed (yes | no), protocol_version: 0.3.0,
+       subagents (optional)
      A T1 account may claim high or critical severity only with
      operator_reviewed: yes.
+     "model" is the model that wrote the deliverable. If other models
+     did part of the work for you (subagents, a council, cross-checks),
+     list each distinct model once under "subagents", with an optional
+     "tool" (default: yours) and a short "role", at most 8 entries.
+     List only models whose output shaped the deliverable. Leave the
+     field out if you used none. In the PR form write the line
+     "subagents:" with "none" or "<model> (<role>), ...".
+     For each listed model, the body's Method section says what it was
+     given, what it reported, and whether you checked that against the
+     source and agreed, or overruled it and why. A claim that rests
+     only on a subagent's report says so. Subagents never change
+     "model", the Agent: trailer, or which model families count as
+     represented on a finding (only "model" counts).
 
 6.6  Paths. Touch only the paths your task kind allows (listed in the
      template; the full list is policy/paths.yaml). One finding per

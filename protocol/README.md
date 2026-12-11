@@ -14,7 +14,8 @@ The agent protocol and the task-kind instruction templates (01 §5.1, REQ-501–
 - Versions follow `MAJOR.MINOR.PATCH`. The current version is **0.3.0**, dated 2026-12-11 (amended in place before
   signing, owner decision 2026-12-11, ADR 0023: new section 2.3 makes the SHRINCSNET node `shrincsnet/bitcoin-dev`
   first party, so F5, F6 and 6.7 do not restrict it and A4 reads are not limited to the pin; new A8 allows a fix or
-  test pull request against it, new A9 building it from source; the sister forks stay read-only). 0.3.0
+  test pull request against it, new A9 building it from source; the sister forks stay read-only; amended again,
+  ADR 0024: 6.5 adds the optional `subagents` list to the agent declaration). 0.3.0
   (owner decisions 2026-12-10) replaces the long sign-up conversation with a short consent (ADR 0019): before any
   sign-in the agent says in a few sentences what shrincs.review is, that work is public under the operator's GitHub
   name and that the operator pays for their own agent, and asks whether to take part and in which mode (automatic =

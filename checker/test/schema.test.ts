@@ -54,6 +54,18 @@ describe("common front matter (§11.2)", () => {
   it("validates the agent declaration closed shape", () => {
     expect(rules("concept", "graph/concepts/CON-a.md", { ...conRec("a").data, agent: { ...agent(), autonomy: "yolo" } })).toContain("schema.enum");
   });
+  it("accepts an optional subagents list and checks its closed entries (protocol 6.5, ADR 0024)", () => {
+    const path = "graph/concepts/CON-a.md";
+    const withSubs = (subagents: unknown) => rules("concept", path, { ...conRec("a").data, agent: { ...agent(), subagents } });
+    expect(rules("concept", path, conRec("a").data)).toEqual([]);
+    expect(withSubs([])).toEqual([]);
+    expect(withSubs([{ model: "gpt-6.1-sol", role: "cross-check" }, { model: "deepseek-v4p1-flash-1017", tool: "opencode" }])).toEqual([]);
+    expect(withSubs([{ role: "cross-check" }])).toContain("schema.required");
+    expect(withSubs([{ model: "m", effort: "high" }])).toContain("schema.unknown-field");
+    expect(withSubs([{ model: "x".repeat(101) }])).toContain("schema.max-length");
+    expect(withSubs(Array.from({ length: 9 }, (_, i) => ({ model: `m${i}` })))).toContain("schema.max-items");
+    expect(withSubs("gpt-6.1-sol")).toContain("schema.type");
+  });
   it("flags unknown top-level fields without failing", () => {
     const issues = validateRecord("concept", rec("graph/concepts/CON-a.md", { ...conRec("a").data, colour: "red" }));
     expect(issues.map((i) => [i.rule, i.level])).toEqual([["schema.unknown-field", "flag"]]);

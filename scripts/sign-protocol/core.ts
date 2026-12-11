@@ -347,6 +347,7 @@ model: none
 autonomy: manual
 operator_reviewed: yes
 protocol_version: ${currentVersion}
+subagents: none
 \`\`\`
 
 ## Hard rule (required)

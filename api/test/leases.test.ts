@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { isEnvelope, type Tier } from "@shrincs/checker";
 import { setControl } from "../src/controls.ts";
+import { declaredFamilies, familyClash, modelFamily, parseAgent } from "../src/leases.ts";
 import { refreshTier } from "../src/people.ts";
 import { AGENT, MIN, makeEnv, type TestEnv } from "./helpers.ts";
 
@@ -324,5 +325,38 @@ describe("review debt (REQ-546)", () => {
       await env.req("POST", "/api/v1/leases/claim", { token: o, body: { agent: AGENT, task: "unsolicited-finding" } });
     }
     expect((await env.req("POST", "/api/v1/leases/claim", { token: t, body: { agent: AGENT, task: "TASK-000001" } })).status).toBe(200);
+  });
+});
+
+describe("agent declaration subagents (protocol 6.5, ADR 0024)", () => {
+  it("parseAgent keeps a valid optional subagents list and drops an empty one", () => {
+    expect(parseAgent(AGENT).subagents).toBeUndefined();
+    expect(parseAgent({ ...AGENT, subagents: [] }).subagents).toBeUndefined();
+    expect(parseAgent({ ...AGENT, subagents: [{ model: "gpt-6.1-sol", role: "cross-check" }] }).subagents).toEqual([{ model: "gpt-6.1-sol", role: "cross-check" }]);
+  });
+  it("parseAgent rejects malformed subagents", () => {
+    for (const subagents of ["gpt", [{}], [{ model: "" }], [{ model: "m", effort: "high" }], [{ model: "x".repeat(101) }], [{ model: "m", role: 3 }], Array.from({ length: 9 }, (_, i) => ({ model: `m${i}` }))]) {
+      expect(() => parseAgent({ ...AGENT, subagents })).toThrow(/agent\.subagents/);
+    }
+  });
+  it("declaredFamilies covers the primary model first, then every subagent, once each", () => {
+    expect(declaredFamilies({ model: "anthropic/claude-opus-5-5" })).toEqual(["anthropic"]);
+    expect(declaredFamilies({ model: "claude-opus-5-5", subagents: [{ model: "gpt-6.1-sol" }, { model: "openai/gpt-5" }, { model: "claude-haiku-5-5" }] })).toEqual(["anthropic", "openai"]);
+  });
+  it("familyClash ranks a primary clash above a subagent-only clash above none", () => {
+    const finder = { model: "gpt-6.1-sol" };
+    expect(familyClash(declaredFamilies({ model: "openai/gpt-5" }), [finder])).toBe(2);
+    expect(familyClash(declaredFamilies({ model: "claude-opus-5-5", subagents: [{ model: "gpt-6.1-sol" }] }), [finder])).toBe(1);
+    expect(familyClash(declaredFamilies({ model: "claude-opus-5-5" }), [{ model: "gemini-4-neon", subagents: [{ model: "claude-haiku-5-5" }] }])).toBe(1);
+    expect(familyClash(declaredFamilies({ model: "claude-opus-5-5" }), [finder])).toBe(0);
+    expect(familyClash([], [finder])).toBe(0);
+    expect(familyClash(declaredFamilies({ model: "claude-opus-5-5" }), [{ model: "" } as { model: string }])).toBe(0);
+  });
+  it("modelFamily gives bare and routed names of one vendor the same family", () => {
+    for (const [a, b] of [["openai/gpt-6.1-sol", "gpt-6.1-sol"], ["claude-agent/opus", "claude-opus-5-5"], ["anthropic/claude-sonnet-5-5", "claude-haiku-5-5"], ["google/gemini-4-neon", "gemini-4-neon"]]) {
+      expect(modelFamily(a as string)).toBe(modelFamily(b as string));
+    }
+    expect(modelFamily("fireworks-ai/accounts/fireworks/models/deepseek-v4p1-flash-1017")).toBe("deepseek");
+    expect(modelFamily("gpt-6.1-sol")).not.toBe(modelFamily("claude-opus-5-5"));
   });
 });

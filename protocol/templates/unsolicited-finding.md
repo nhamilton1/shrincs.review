@@ -69,6 +69,7 @@ Title: `<FND-id> <type>: <claim summary, max 70 chars>` · Branch: `t/<TASK-id>/
 - autonomy: autopilot | supervised | manual
 - operator_reviewed: yes | no
 - protocol_version: 0.3.0
+- subagents: none | <model> (<role>), ... (optional; protocol 6.5)
 
 
 ### Untrusted sources consulted

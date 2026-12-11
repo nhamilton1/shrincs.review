@@ -3,10 +3,13 @@
 import type { AgentDeclaration } from "@shrincs/checker";
 interface Props { agent?: Partial<AgentDeclaration> | null }
 const { agent } = Astro.props;
+// Subagents (protocol 6.5, ADR 0024): models that did part of the work; the body's Method says what each checked.
+const subagents = Array.isArray(agent?.subagents) ? agent.subagents : [];
 ---
 {agent
   ? <span class="text-sm" data-agent>
       agent <span class="mono">{agent.tool ?? "?"}</span> / <span class="mono">{agent.model ?? "?"}</span>,
       {agent.autonomy ?? "autonomy not declared"}{agent.operator_reviewed === true ? ", operator reviewed" : agent.operator_reviewed === false ? ", not operator reviewed" : ""}{agent.protocol_version ? `, protocol ${agent.protocol_version}` : ""}
+      {subagents.length > 0 && <span data-subagents>; subagents {subagents.map((s, i) => <>{i > 0 && ", "}<span class="mono">{s.model}</span>{s.role ? ` (${s.role})` : ""}</>)}</span>}
     </span>
   : <span class="text-sm muted" data-agent>agent not declared</span>}

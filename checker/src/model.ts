@@ -84,13 +84,29 @@ export interface FollowUp {
   suggested_kind?: TaskKind;
 }
 
+/**
+ * A model that did part of the work for the declaring agent (protocol 6.5, ADR 0024). One entry per distinct model,
+ * not per call. `tool` defaults to the parent declaration's tool.
+ */
+export interface SubagentDeclaration {
+  model: string;
+  tool?: string;
+  role?: string;
+}
+
+/** Most subagent entries one declaration may list (protocol 6.5). */
+export const MAX_SUBAGENTS = 8;
+
 /** Agent declaration (01 §3.3). */
 export interface AgentDeclaration {
   tool: string;
+  /** The model that wrote the deliverable. Subagents never replace it. */
   model: string;
   autonomy: Autonomy;
   operator_reviewed: boolean;
   protocol_version: string;
+  /** Optional; omitted means no subagents were used (protocol 6.5, ADR 0024). */
+  subagents?: SubagentDeclaration[];
 }
 
 export interface Link {

@@ -23,7 +23,7 @@ How decisions are made on shrincs.review (C15, C19, C20, C21, C35). The machine-
 |---|---|---|
 | `informational` | 2 | — |
 | `low` | 2 | — |
-| `medium` | 3 | at least two declared model families should be represented (REQ-594) |
+| `medium` | 3 | at least two declared model families should be represented (REQ-594; each declaration's primary `model` only, not its `subagents`, ADR 0024) |
 | `high` | 3 | at least one human expert-badge holder reviewing in `supervised` or `manual` mode, with browser confirmation |
 | `critical` | 3 | as for `high` |
 

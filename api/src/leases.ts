@@ -2,7 +2,7 @@
 // release, expiry sweep, submissions and ID reservation. Every mutation runs in BEGIN IMMEDIATE with its audit entry.
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { envelope, newBoundary, type AgentDeclaration, type Envelope } from "@shrincs/checker";
+import { MAX_SUBAGENTS, envelope, newBoundary, type AgentDeclaration, type Envelope, type SubagentDeclaration } from "@shrincs/checker";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { clusters, isPaused, mode } from "./controls.ts";
@@ -53,14 +53,67 @@ export function parseAgent(v: unknown): AgentDeclaration {
   if (!["autopilot", "supervised", "manual"].includes(a.autonomy as string)) throw new ApiError("invalid-input", "agent.autonomy");
   if (typeof a.operator_reviewed !== "boolean") throw new ApiError("invalid-input", "agent.operator_reviewed");
   if (typeof a.protocol_version !== "string" || !a.protocol_version) throw new ApiError("invalid-input", "agent.protocol_version");
-  return { tool: a.tool, model: a.model, autonomy: a.autonomy as AgentDeclaration["autonomy"], operator_reviewed: a.operator_reviewed, protocol_version: a.protocol_version };
+  const out: AgentDeclaration = { tool: a.tool, model: a.model, autonomy: a.autonomy as AgentDeclaration["autonomy"], operator_reviewed: a.operator_reviewed, protocol_version: a.protocol_version };
+  const subagents = parseSubagents(a.subagents);
+  if (subagents.length) out.subagents = subagents;
+  return out;
 }
 
-/** Model family = provider/vendor part of the declared model (REQ-303, REQ-594). */
+/** Optional `agent.subagents` (protocol 6.5, ADR 0024): closed entries, same limits as the checker's schema. */
+function parseSubagents(v: unknown): SubagentDeclaration[] {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v) || v.length > MAX_SUBAGENTS) throw new ApiError("invalid-input", `agent.subagents: a list of at most ${MAX_SUBAGENTS}`);
+  // Code points, like the checker's maxLen.
+  const short = (x: unknown): x is string => typeof x === "string" && x.trim() !== "" && [...x].length <= 100;
+  return v.map((s, i) => {
+    const e = s as Record<string, unknown> | null;
+    if (!e || typeof e !== "object" || Array.isArray(e)) throw new ApiError("invalid-input", `agent.subagents[${i}]`);
+    if (Object.keys(e).some((k) => !["model", "tool", "role"].includes(k))) throw new ApiError("invalid-input", `agent.subagents[${i}]: only model, tool, role`);
+    if (!short(e.model)) throw new ApiError("invalid-input", `agent.subagents[${i}].model`);
+    if (e.tool !== undefined && !short(e.tool)) throw new ApiError("invalid-input", `agent.subagents[${i}].tool`);
+    if (e.role !== undefined && !short(e.role)) throw new ApiError("invalid-input", `agent.subagents[${i}].role`);
+    return { model: e.model, ...(e.tool !== undefined ? { tool: e.tool as string } : {}), ...(e.role !== undefined ? { role: e.role as string } : {}) };
+  });
+}
+
+/** First name token of well-known model lines → vendor, so bare and routed names agree (ADR 0024). */
+const FAMILY_ALIASES: Record<string, string> = {
+  claude: "anthropic", opus: "anthropic", sonnet: "anthropic", haiku: "anthropic",
+  gpt: "openai", o1: "openai", o3: "openai", o4: "openai",
+  gemini: "google", gemma: "google",
+};
+
+/**
+ * Model family = vendor of the declared model (REQ-303, REQ-594). Routed IDs name the host first
+ * (`openai/gpt-6.1-sol`, `fireworks-ai/accounts/fireworks/models/deepseek-…`, `claude-agent/opus`), so the model is the
+ * last `/` segment; its first token is mapped through FAMILY_ALIASES. Unknown names fall back to that first token.
+ */
 export function modelFamily(model: string): string {
   const m = model.toLowerCase().trim();
-  const slash = m.split("/")[0] as string;
-  return (slash.split(/[-_:\s.]/)[0] ?? slash) || m;
+  const last = m.split("/").filter(Boolean).pop() ?? m;
+  const token = last.split(/[-_:\s.]/)[0] || last;
+  return FAMILY_ALIASES[token] ?? token;
+}
+
+/**
+ * Every family a declaration touched: the primary model plus its subagents (ADR 0024). Used for the dispatch
+ * tie-break only. REQ-594's "families represented" counts the primary `model` alone, so one run with subagents
+ * never satisfies it by itself. The primary model's family comes first (`rankCandidates` relies on it).
+ */
+export function declaredFamilies(agent: Pick<AgentDeclaration, "model" | "subagents">): string[] {
+  return [...new Set([agent.model, ...(agent.subagents ?? []).map((s) => s.model)].filter(Boolean).map(modelFamily))];
+}
+
+/**
+ * Dispatch tie-break weight for a caller (`fams` from `declaredFamilies`, primary first) against the declarations
+ * already on a task (ADR 0024): 2 when the primary families clash, 1 when any family either side touched clashes
+ * (subagents included), 0 otherwise. Lower sorts first, so a long subagent list never outweighs a primary clash.
+ */
+export function familyClash(fams: string[], onTask: Pick<AgentDeclaration, "model" | "subagents">[]): 0 | 1 | 2 {
+  const primaries = new Set(onTask.filter((a) => a.model).map((a) => modelFamily(a.model)));
+  if (fams[0] !== undefined && primaries.has(fams[0])) return 2;
+  const touched = new Set(onTask.flatMap((a) => declaredFamilies(a)));
+  return fams.some((f) => touched.has(f)) ? 1 : 0;
 }
 
 // ---- attention list (REQ-531, REQ-532) --------------------------------------------------------
@@ -234,7 +287,7 @@ interface Candidate {
 }
 
 /** Eligible open tasks for `p`, best first (REQ-591 order), plus exclusion counts. Takes no lease. */
-function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fam: string): { eligible: Candidate[]; reasons: Map<string, number> } {
+function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[]): { eligible: Candidate[]; reasons: Map<string, number> } {
   const degraded = mode(ctx) === "degraded-no-leases";
   const prob = probation(ctx, p).on;
   const now = iso(ctx.now());
@@ -256,8 +309,8 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fam: string): {
     }
     const highReview = review && t.kind === "finding-review" && (SEV_RANK[t.subject_severity ?? ""] ?? 0) >= 3;
     const cls = highReview ? 0 : review ? 1 : newcomer && t.skill_track === newcomerTrack ? 2 : 3;
-    const families = all<{ agent: string }>(ctx.db, "SELECT agent FROM leases WHERE task = ? AND state IN ('active','fulfilled')", t.id).map((r) => modelFamily(parseJson<AgentDeclaration>(r.agent, { model: "" } as AgentDeclaration).model));
-    eligible.push({ t, cls, ratio: t.slots ? counts.active / t.slots : 0, priority: t.priority, sameFamily: families.includes(fam) ? 1 : 0 });
+    const onTask = all<{ agent: string }>(ctx.db, "SELECT agent FROM leases WHERE task = ? AND state IN ('active','fulfilled')", t.id).map((r) => parseJson<AgentDeclaration>(r.agent, { model: "" } as AgentDeclaration));
+    eligible.push({ t, cls, ratio: t.slots ? counts.active / t.slots : 0, priority: t.priority, sameFamily: familyClash(fams, onTask) });
   }
   // Review debt (REQ-546): finding-producing kinds blocked until debt is paid, unless waived.
   const debt = reviewDebt(ctx, p);
@@ -285,7 +338,7 @@ export function peekFirstTask(ctx: Ctx, p: PersonRow): { id: string; kind: strin
   try {
     preflight(ctx, p, false);
     if (isConflicted(ctx, p)) return null;
-    const { eligible } = rankCandidates(ctx, p, capabilityOf(p, undefined), "");
+    const { eligible } = rankCandidates(ctx, p, capabilityOf(p, undefined), []);
     const pick = eligible.find((c) => (FIRST_TASK_KINDS as readonly string[]).includes(c.t.kind)) ?? eligible[0];
     return pick ? { id: pick.t.id, kind: pick.t.kind, title: pick.t.title, synthetic: pick.t.synthetic === 1 } : null;
   } catch (e) {
@@ -299,7 +352,7 @@ export function nextTask(ctx: Ctx, person: number, body: Record<string, unknown>
   const p = requirePerson(ctx, person);
   preflight(ctx, p, false);
   if (isConflicted(ctx, p)) throw new ApiError("not-eligible", "conflict");
-  const { eligible, reasons } = rankCandidates(ctx, p, capabilityOf(p, body.profile), modelFamily(agent.model));
+  const { eligible, reasons } = rankCandidates(ctx, p, capabilityOf(p, body.profile), declaredFamilies(agent));
   if (!eligible.length) {
     const top = [...reasons].sort((a, b) => b[1] - a[1])[0];
     throw new ApiError("no-work", top ? `no eligible task (most common exclusion: ${top[0]})` : undefined);

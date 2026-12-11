@@ -899,3 +899,10 @@ trailer audit); owner re-reads 0.3.0 (new 2.3/A8/A9) before `bun run sign-protoc
 - For protocol 0.3.1: unchanged list from session 9 (R0 named in 6.7/10.1, `impl/shrincs.py` limits, as-deployed
   scope, `*.shrincsnet.com` hosts and signet testing actions).
 - Open PROPOSED ADRs unchanged; new 0022, 0023 ACCEPTED.
+
+## Agent subagents (2026-12-10, `m/agent-subagents`, ADR 0024)
+
+Protocol 0.3.0 amended in place again, still unsigned and untagged (ADR 0023 precedent): 6.5 adds the optional
+`agent.subagents` list. **New 0.3.0 hash `f05c066b281688a14855c29f9f74217044356991ccbfe442c63fd641d84d7ad3`**
+(replaces `534b4710…115f` above). The owner signs 0.3.0 only after this lands; once 0.3.0 is signed, any further
+change goes to 0.3.1.

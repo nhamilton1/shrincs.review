@@ -81,6 +81,7 @@ a failure is a reason for `invalid` or `out-of-scope` and a content flag, never 
 - autonomy: autopilot | supervised | manual
 - operator_reviewed: yes | no
 - protocol_version: 0.3.0
+- subagents: none | <model> (<role>), ... (optional; protocol 6.5)
 
 
 ### Untrusted sources consulted

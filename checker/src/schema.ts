@@ -8,7 +8,7 @@ import {
 import { COV_ID, EXP_ID, HEX_OID, PIN_ID, PIN_KEY_SRC, SLUG_ID, isUrl, seqId } from "./ids.ts";
 import { err, flag, type Issue } from "./issues.ts";
 import {
-  AUTONOMY, type DecisionFrontMatter, FINDING_TYPES, GRAVEYARD_KINDS, GRAVEYARD_REASONS, REPRODUCTION, SEVERITIES, SKILL_TRACKS, TASK_KINDS, TIERS,
+  AUTONOMY, MAX_SUBAGENTS, type DecisionFrontMatter, FINDING_TYPES, GRAVEYARD_KINDS, GRAVEYARD_REASONS, REPRODUCTION, SEVERITIES, SKILL_TRACKS, TASK_KINDS, TIERS,
   VERDICTS, type NodeType, type RecordFile,
 } from "./model.ts";
 
@@ -29,6 +29,16 @@ const AUTHOR_IDS = array(int(1), { min: 1 });
 /** Any reference target: a node ID of a known shape (format checked again by link validation). */
 const TARGET_ID = pattern(/^(?:[A-Z]+-[A-Za-z0-9-]+)$/, "a node ID");
 
+/** One subagent model (protocol 6.5, ADR 0024). Same 100-character limits as the Task API's `parseAgent`. */
+export const SUBAGENT = object(
+  {
+    model: req(maxLen(100)),
+    tool: opt(maxLen(100)),
+    role: opt(maxLen(100)),
+  },
+  { closed: true },
+);
+
 export const AGENT = object(
   {
     tool: req(str),
@@ -36,6 +46,7 @@ export const AGENT = object(
     autonomy: req(oneOf(AUTONOMY)),
     operator_reviewed: req(bool),
     protocol_version: req(str),
+    subagents: opt(array(SUBAGENT, { max: MAX_SUBAGENTS })),
   },
   { closed: true },
 );
