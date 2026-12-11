@@ -66,3 +66,10 @@ merge_group)"), OQ-09; ADR 1005, 5034, 5052
 ## Update (ADR 0027, 2026-12-11)
 - The owner accepted ADR 0027: `ci-merge-group` is now a required check on Ruleset M (`require_ci_merge_group = true`).
   The informational status described above no longer applies to that job; `check` and `infra` stay informational.
+
+## Update (ADR 0036, 2026-12-11)
+- The first option under "Options for the owner" is taken: hygiene reads the `ci-merge-group` check run on the
+  merge-group commit and completes `shrincs-gate` there only after it succeeded.
+- M requires only `shrincs-gate` again (`require_ci_merge_group = false`); this replaces the ADR 0027 update above.
+- "Hosted CI does not block a merge" no longer holds for `ci-merge-group` on merge groups. `check` and `infra` stay
+  informational.

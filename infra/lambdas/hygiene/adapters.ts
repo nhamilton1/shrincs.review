@@ -213,6 +213,23 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
     async postCheckRun(run) {
       await gh.createCheckRun({ name: run.name, head_sha: run.head_sha, status: "completed", conclusion: run.conclusion, completed_at: new Date().toISOString(), output: run.output });
     },
+    async openCheckRun(run) {
+      return (await gh.createCheckRun({ ...run, status: "in_progress", started_at: new Date().toISOString() })).id;
+    },
+    async completeCheckRun(id, r) {
+      await gh.updateCheckRun(id, { status: "completed", conclusion: r.conclusion, completed_at: new Date().toISOString(), output: r.output });
+    },
+    async listCheckRuns(sha, name) {
+      // `filter: "all"`: the default `latest` can hide an older run that is still open.
+      const runs = await gh.listCheckRunsForRef(sha, { check_name: name, filter: "all" });
+      return runs.filter((c) => c.name === name && c.head_sha === sha).map((c) => ({ id: c.id, status: c.status, conclusion: c.conclusion, app_slug: c.app?.slug ?? null, suite_id: c.check_suite?.id ?? null, external_id: c.external_id ?? null }));
+    },
+    async listCheckSuites(sha) {
+      return (await gh.listCheckSuitesForRef(sha)).map((s) => ({ id: s.id, app_slug: s.app?.slug ?? null, head_branch: s.head_branch, status: s.status }));
+    },
+    async isMergeQueueTip(sha) {
+      return (await gh.listMatchingRefs("heads/gh-readonly-queue/")).some((r) => r.object.sha === sha);
+    },
     async setLabels(n, change) {
       const p = await pull(n);
       const current = new Set((p.labels ?? []).map((l) => l.name));

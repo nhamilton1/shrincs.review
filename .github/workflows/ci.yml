@@ -2,10 +2,13 @@
 # Every `uses:` is pinned to a reviewed full commit SHA (T-24). scripts/test/workflows.test.ts enforces the
 # pin table, the permission rules and the trigger list below.
 #
-# Hosted workflows are NOT required checks (OQ-09); the one binding check is the App's `shrincs-gate`. A ruleset
-# required check applies to PRs as well as merge groups, and a fork PR whose run awaits approval would never
-# report it. `ci-merge-group` is the fast merge_group verification (03 §2.3 E); it is informational, not required
-# (ADR 5092). Job names are check names: renaming a job changes what infra/modules/github/README.md lists.
+# Hosted workflows are NOT ruleset-required checks (OQ-09); the one required check is the App's `shrincs-gate`. A
+# ruleset required check applies to PRs as well as merge groups, and a fork PR whose run awaits approval would never
+# report it. `ci-merge-group` is the fast merge_group verification (03 §2.3 E). It still binds: hygiene completes
+# `shrincs-gate` on a merge group only after this job succeeded there (ADR 0036). So the job name `ci-merge-group`
+# and its `if` are part of the merge decision; infra/tests/policy/merge-group-check.test.ts,
+# scripts/test/workflows.test.ts and scripts/test/github-hygiene.test.ts pin them. Job names are check names:
+# renaming a job also changes what infra/modules/github/README.md lists.
 #
 # Secret scanning: gitleaks is not run here because it needs either a third-party action outside the reviewed
 # pin list or an unpinned binary download. GitHub-native Secret Scanning + Push Protection cover this (03 §2.3 D).

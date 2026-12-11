@@ -19,6 +19,8 @@ const API = "https://staging.shrincs.test";
 const HMAC = "hmac-test";
 const MAIN = "f".repeat(40);
 const HEAD = "b".repeat(40);
+const GROUP = "e".repeat(40); // a merge-group commit
+const QUEUE = `gh-readonly-queue/main/pr-5-${MAIN}`;
 
 // ---- tiny ustar writer for tests
 function header(name: string, size: number, type = "0"): Buffer {
@@ -93,12 +95,16 @@ interface HeadOpts {
   /** Extra tarball entries, named relative to the repository root. */
   extra?: { name: string; data: string; type: string }[];
   changedFiles?: number;
+  /** SHAs that are tips of `gh-readonly-queue/` branches (default: none). */
+  queueTips?: string[];
 }
 
 function github(opts: HeadOpts = {}) {
   const checks: Record<string, unknown>[] = [];
   const labels: { add?: string[]; remove?: string }[] = [];
   const closed: number[] = [];
+  // Check state of the merge-group commit: what the two list endpoints answer, and every PATCH of a check run.
+  const group: { suites: Record<string, unknown>[]; runs: Record<string, unknown>[]; patches: { id: number; body: Record<string, unknown> }[] } = { suites: [], runs: [], patches: [] };
   // The PR head tree: the checker's fixture content repo (valid on its own), which already holds FND-000005.
   const top = `shrincsnet-shrincs.review-${HEAD.slice(0, 7)}`;
   const tar = tgz(...walk(FIXTURE).map((abs) => entry(`${top}/${relative(FIXTURE, abs)}`, readFileSync(abs))), ...(opts.extra ?? []).map((e) => entry(`${top}/${e.name}`, e.data, e.type)));
@@ -121,9 +127,24 @@ function github(opts: HeadOpts = {}) {
     if (p === "/pulls/5/files") return jsonResponse(files);
     if (p === "/pulls/5/reviews") return jsonResponse([]);
     if (p === `/tarball/${HEAD}`) return new Response(null, { status: 302, headers: { location: "https://codeload.github.test/t.tar.gz" } });
+    if (p === "/git/matching-refs/heads/gh-readonly-queue/") return jsonResponse((opts.queueTips ?? []).map((sha, i) => ({ ref: `refs/heads/gh-readonly-queue/main/pr-${i + 1}-${MAIN}`, object: { sha } })));
+    if (p === `/compare/${MAIN}...${GROUP}`) return jsonResponse({ status: "ahead", ahead_by: 1, behind_by: 0, commits: [{ sha: GROUP, commit: { message: "FND-000005 docs: explainer wording (#5)\n\nbody" } }] });
+    if (p === `/commits/${GROUP}/check-suites`) return jsonResponse({ total_count: group.suites.length, check_suites: group.suites });
+    if (p === `/commits/${GROUP}/check-runs` && r.url.searchParams.get("filter") === "all") {
+      const runs = group.runs.filter((c) => c.name === r.url.searchParams.get("check_name"));
+      return jsonResponse({ total_count: runs.length, check_runs: runs });
+    }
     if (p === "/check-runs" && r.method === "POST") {
-      checks.push(JSON.parse(r.body));
+      const body = JSON.parse(r.body);
+      checks.push(body);
+      if (body.head_sha === GROUP) group.runs.push({ id: 1, name: body.name, head_sha: GROUP, status: body.status, conclusion: body.conclusion ?? null, external_id: body.external_id ?? "", app: { id: 6153614, slug: "shrincs-review-bot" }, check_suite: { id: 900 } });
       return jsonResponse({ id: 1 }, 201);
+    }
+    if (p === "/check-runs/1" && r.method === "PATCH") {
+      const body = JSON.parse(r.body);
+      group.patches.push({ id: 1, body });
+      Object.assign(group.runs.find((c) => c.id === 1) ?? {}, { status: body.status, conclusion: body.conclusion });
+      return jsonResponse({ id: 1 });
     }
     if (p === "/issues/5/labels" && r.method === "POST") {
       labels.push({ add: JSON.parse(r.body).labels });
@@ -140,7 +161,7 @@ function github(opts: HeadOpts = {}) {
     if (r.url.pathname === "/search/issues") return jsonResponse({ total_count: 1 });
     return undefined;
   };
-  return { route, checks, labels, closed };
+  return { route, checks, labels, closed, group };
 }
 
 function taskApi(leaseValid = true) {
@@ -233,6 +254,47 @@ describe("hygiene main", () => {
     expect(c.conclusion).toBe("failure");
     expect(c.output.summary).toContain('- paths.incomplete "files"');
     expect(c.output.summary).toContain("platform-approval-required");
+  });
+
+  // ADR 0036: on a merge group the gate is opened in_progress and completed only from the real ci-merge-group job.
+  it("merge group end to end: opens shrincs-gate in_progress, then one PATCH after ci-merge-group succeeded", async () => {
+    const s = setup();
+    const base = { delivery: "5a7d2e8f-0000-1111-2222-333344445555", repo: REPO, sender: { id: null, login: null } };
+    const requested: NormalizedEvent = { ...base, kind: "merge_group.checks_requested", merge_group: { head_sha: GROUP, head_ref: `refs/heads/${QUEUE}`, base_sha: MAIN, base_ref: "refs/heads/main" } };
+    expect(await s.h(requested)).toEqual({ evaluated: [5], closed: [], intake: [], merge_group: "pending" });
+    expect(s.gh.checks).toHaveLength(1);
+    expect(s.gh.checks[0]).toMatchObject({ name: "shrincs-gate", head_sha: GROUP, status: "in_progress", external_id: `merge-group:${QUEUE}` });
+    expect(s.gh.checks[0]).not.toHaveProperty("conclusion");
+    expect(s.gh.group.patches).toEqual([]);
+    // A merge group never labels or closes a PR and records no intake.
+    expect([s.gh.labels, s.gh.closed, s.api.events]).toEqual([[], [], []]);
+
+    // The job finishes: the queue-branch suite holds the real run; the push to main adds a skipped twin later.
+    const actions = { id: 15368, slug: "github-actions" };
+    s.gh.group.suites.push({ id: 1, head_branch: QUEUE, status: "completed", conclusion: "success", app: actions }, { id: 2, head_branch: "main", status: "completed", conclusion: "success", app: actions });
+    s.gh.group.runs.push(
+      { id: 20, name: "ci-merge-group", head_sha: GROUP, status: "completed", conclusion: "skipped", external_id: "x", app: actions, check_suite: { id: 2 } },
+      { id: 10, name: "ci-merge-group", head_sha: GROUP, status: "completed", conclusion: "success", external_id: "y", app: actions, check_suite: { id: 1 } },
+    );
+    const done: NormalizedEvent = { ...base, kind: "check_run.completed", check: { head_sha: GROUP, status: "completed", conclusion: "success", app_slug: "github-actions", name: "ci-merge-group", pull_requests: [] } };
+    expect(await s.h(done)).toEqual({ evaluated: [], closed: [], intake: [], merge_group: "success" });
+    expect(s.gh.group.patches).toEqual([{ id: 1, body: expect.objectContaining({ status: "completed", conclusion: "success" }) }]);
+    expect(s.gh.checks).toHaveLength(1); // no second run
+    // A second nudge (workflow_run.completed) finds no open gate and changes nothing.
+    const again: NormalizedEvent = { ...base, kind: "workflow_run.completed", workflow_run: { id: 7, path: ".github/workflows/ci.yml", head_branch: QUEUE, head_sha: GROUP, event: "merge_group", status: "completed", conclusion: "success" } };
+    expect(await s.h(again)).toEqual({ evaluated: [], closed: [], intake: [] });
+    expect(s.gh.group.patches).toHaveLength(1);
+    expect(s.f.requests.some((q) => q.url.pathname.endsWith("/comments"))).toBe(false);
+  });
+
+  it("a PR whose head is a merge-queue tip gets no check run", async () => {
+    const s = setup(false, { queueTips: ["a".repeat(40), HEAD] }); // the invalid lease would otherwise close it
+    expect(await s.h(prEvent())).toEqual({ evaluated: [], closed: [], intake: [], skipped: "merge-queue-commit" });
+    expect(s.gh.checks).toEqual([]);
+    expect(s.gh.labels).toEqual([]);
+    expect(s.gh.closed).toEqual([]);
+    expect(s.api.events).toEqual([]);
+    expect(s.f.requests.some((q) => q.url.pathname.includes("/tarball/"))).toBe(false);
   });
 
   it("closes with no-lease (PATCH state=closed, no comment) when the lease is invalid", async () => {

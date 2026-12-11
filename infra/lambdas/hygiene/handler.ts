@@ -11,6 +11,16 @@ import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import { evaluateGate, type Approval, type GateDecision, type LeaseVerification } from "./gate.ts";
 
 export const CHECK_NAME = "shrincs-gate";
+// ADR 0036: the gate on a merge group waits for this job of .github/workflows/ci.yml.
+export const CI_CHECK_NAME = "ci-merge-group";
+export const CI_APP_SLUG = "github-actions";
+/** The App that posts `shrincs-gate`; same default as merge-queue/main.ts. */
+export const GATE_APP_SLUG = "shrincs-review-bot";
+/** `external_id` prefix of a gate run opened for a merge group; the queue branch follows it. */
+export const MERGE_GROUP_EXTERNAL_ID = "merge-group:";
+const QUEUE_PREFIX = "gh-readonly-queue/";
+// The queue branch goes into check-run text, so only plain ref characters are accepted (REQ-577).
+const REF_CHARS = /^[A-Za-z0-9._/-]+$/;
 
 export interface PrDetails {
   number: number;
@@ -37,6 +47,15 @@ export interface GithubPort {
   prsForMergeGroup(headSha: string): Promise<number[]>;
   isMaintainer(userId: number): Promise<boolean>;
   postCheckRun(run: { name: string; head_sha: string; conclusion: "success" | "failure"; output: { title: string; summary: string } }): Promise<void>;
+  /** Create the check as in_progress; resolves to its id. */
+  openCheckRun(run: { name: string; head_sha: string; external_id: string; output: { title: string; summary: string } }): Promise<number>;
+  completeCheckRun(id: number, r: { conclusion: "success" | "failure"; output: { title: string; summary: string } }): Promise<void>;
+  /** Every check run named `name` on `sha`: all apps, all attempts. */
+  listCheckRuns(sha: string, name: string): Promise<{ id: number; status: string; conclusion: string | null; app_slug: string | null; suite_id: number | null; external_id: string | null }[]>;
+  /** Check suites on `sha`, all apps. `head_branch` is null for a commit pushed to a fork. */
+  listCheckSuites(sha: string): Promise<{ id: number; app_slug: string | null; head_branch: string | null; status: string | null }[]>;
+  /** True when `sha` is the tip of a `gh-readonly-queue/` branch of this repository. */
+  isMergeQueueTip(sha: string): Promise<boolean>;
   setLabels(number: number, change: { add: string[]; remove: string[] }): Promise<void>;
   close(number: number, reason: string): Promise<void>;
 }
@@ -181,16 +200,68 @@ export interface HygieneResult {
   evaluated: number[];
   closed: number[];
   intake: string[];
-  /** Set when nothing could be evaluated, e.g. `base-missing` before the default branch exists (ADR 5062). */
-  skipped?: "base-missing";
+  /**
+   * Set when nothing could be evaluated: `base-missing` before the default branch exists (ADR 5062);
+   * `merge-queue-commit` when the PR's head is a merge-queue commit (ADR 0036).
+   */
+  skipped?: "base-missing" | "merge-queue-commit";
+  /** State of `shrincs-gate` on a merge group after this event (ADR 0036). */
+  merge_group?: "pending" | "success" | "failure";
+}
+
+type Verdict = "pending" | "success" | "failure";
+
+/** `refs/heads/` stripped; undefined unless the branch is under gh-readonly-queue/. */
+function queueBranch(headRef: string): string | undefined {
+  const b = headRef.replace(/^refs\/heads\//, "");
+  return b.startsWith(QUEUE_PREFIX) && REF_CHARS.test(b) ? b : undefined;
+}
+
+/** The bot's own runs still waiting for CI on `sha`. */
+async function openGates(gh: GithubPort, sha: string): Promise<{ id: number; branch: string }[]> {
+  const out: { id: number; branch: string }[] = [];
+  for (const c of await gh.listCheckRuns(sha, CHECK_NAME)) {
+    if (c.app_slug !== GATE_APP_SLUG || c.status === "completed" || !c.external_id?.startsWith(MERGE_GROUP_EXTERNAL_ID)) continue;
+    const branch = queueBranch(c.external_id.slice(MERGE_GROUP_EXTERNAL_ID.length));
+    if (branch) out.push({ id: c.id, branch });
+  }
+  return out;
+}
+
+/**
+ * Verdict of the real `ci-merge-group` job of the merge_group run for `branch` on `sha` (ADR 0036).
+ * Only a run in a github-actions check suite of the queue branch counts: after the merge the same commit also
+ * carries a skipped run of that name from the push to main. The newest run in those suites decides.
+ */
+async function mergeGroupCiVerdict(gh: GithubPort, sha: string, branch: string): Promise<Verdict> {
+  const suites = (await gh.listCheckSuites(sha)).filter((s) => s.app_slug === CI_APP_SLUG && s.head_branch === branch);
+  if (suites.length === 0) return "pending";
+  const ids = new Set(suites.map((s) => s.id));
+  const runs = (await gh.listCheckRuns(sha, CI_CHECK_NAME)).filter((c) => c.app_slug === CI_APP_SLUG && c.suite_id !== null && ids.has(c.suite_id));
+  const run = runs.sort((a, b) => b.id - a.id)[0];
+  if (run) {
+    if (run.status !== "completed") return "pending";
+    return run.conclusion === "success" ? "success" : "failure"; // skipped, cancelled, timed_out, neutral, ...: not a pass
+  }
+  // No job at all: a run cancelled before its jobs started leaves a completed suite without the check.
+  return suites.every((s) => s.status === "completed") ? "failure" : "pending";
+}
+
+/** Merge-group check text: PR numbers, the queue branch and fixed words only (REQ-577). */
+function mergeGroupOutput(branch: string, ci: Verdict | "not-read", prs?: { nums: number[]; failing: number[] }): { title: string; summary: string } {
+  const lines: string[] = [];
+  if (prs) lines.push(`prs: ${prs.nums.join(", ") || "none"}`, `failing: ${prs.failing.join(", ") || "none"}`);
+  lines.push(`queue: ${branch}`, `${CI_CHECK_NAME}: ${ci}`);
+  return { title: `${CHECK_NAME}: merge group`, summary: "```\n" + lines.join("\n") + "\n```" };
 }
 
 /** Review actions that change which approvals count, so the gate (e.g. `platform-approval-required`) is re-run. */
 export const REVIEW_REEVALUATE = /^pull_request_review\.(?:submitted|dismissed)$/;
 
 /**
- * Entry point for `pull_request.*`, `pull_request_review.submitted|dismissed` and `merge_group.checks_requested`
- * events routed to `hygiene`.
+ * Entry point for `pull_request.*`, `pull_request_review.submitted|dismissed`, `merge_group.checks_requested`,
+ * `check_run.completed` (the `ci-merge-group` job) and `workflow_run.completed` (a merge_group run) events routed to
+ * `hygiene`. `merge_group.destroyed` and every other event are ignored.
  */
 export async function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): Promise<HygieneResult> {
   const res: HygieneResult = { evaluated: [], closed: [], intake: [] };
@@ -203,6 +274,11 @@ export async function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): 
     if (event.kind === "pull_request_review.submitted" && event.review.state.toLowerCase() === "commented") return res;
     const current = await deps.github.getPr(n);
     if (current.state !== undefined && current.state !== "open") return res;
+    // ADR 0036: a merge-queue commit carries the group's gate; a PR pointing at it must not overwrite that run.
+    if (await deps.github.isMergeQueueTip(current.head_sha)) {
+      res.skipped = "merge-queue-commit";
+      return res;
+    }
     const { pr, decision } = await evaluatePr(deps, "pull_request", n);
     res.evaluated.push(pr.number);
     await deps.github.postCheckRun({ name: CHECK_NAME, head_sha: pr.head_sha, conclusion: decision.conclusion, output: checkOutput(decision) });
@@ -210,19 +286,53 @@ export async function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): 
     return res;
   }
   if (event.merge_group) {
-    // One check run on the synthetic merge-group SHA: success only when every PR in the batch passes.
-    const nums = await deps.github.prsForMergeGroup(event.merge_group.head_sha);
+    // ADR 0036. Only `checks_requested` is acted on; `destroyed` costs no call.
+    if (event.kind !== "merge_group.checks_requested") return res;
+    const sha = event.merge_group.head_sha;
+    const branch = queueBranch(event.merge_group.head_ref);
+    if (!sha || !branch) return res;
+    const nums = await deps.github.prsForMergeGroup(sha);
     const decisions = await Promise.all(nums.map((n) => evaluatePr(deps, "merge_group", n)));
     const failing = decisions.filter((x) => x.decision.conclusion === "failure").map((x) => x.pr.number);
     res.evaluated = nums;
-    await deps.github.postCheckRun({
-      name: CHECK_NAME, head_sha: event.merge_group.head_sha, conclusion: failing.length === 0 ? "success" : "failure",
-      output: { title: `${CHECK_NAME}: merge group`, summary: "```\n" + `prs: ${nums.join(", ")}\nfailing: ${failing.join(", ") || "none"}` + "\n```" },
-    });
+    const open = await openGates(deps.github, sha); // a retried invocation finds the run it opened earlier
+    if (nums.length === 0 || failing.length > 0) {
+      // A failing PR, or a group with no PR found, fails the gate at once without waiting for CI.
+      const failure = { conclusion: "failure" as const, output: mergeGroupOutput(branch, "not-read", { nums, failing }) };
+      if (open.length > 0) for (const g of open) await deps.github.completeCheckRun(g.id, failure);
+      else await deps.github.postCheckRun({ name: CHECK_NAME, head_sha: sha, ...failure });
+      res.merge_group = "failure";
+      return res;
+    }
+    // Every PR passes: the gate stays in_progress until the group's own ci-merge-group job has succeeded.
+    const ids = open.length > 0 ? open.map((g) => g.id) : [await deps.github.openCheckRun({ name: CHECK_NAME, head_sha: sha, external_id: MERGE_GROUP_EXTERNAL_ID + branch, output: mergeGroupOutput(branch, "pending", { nums, failing }) })];
+    // Read after opening, so a job that finished before this point is still seen.
+    const v = await mergeGroupCiVerdict(deps.github, sha, branch);
+    if (v !== "pending") for (const id of ids) await deps.github.completeCheckRun(id, { conclusion: v, output: mergeGroupOutput(branch, v, { nums, failing }) });
+    res.merge_group = v;
+    return res;
+  }
+  // ADR 0036: a finished ci-merge-group job settles the gate waiting on its commit. The payload only decides whether
+  // to look; the verdict is read from GitHub. No run is created and no completed run is touched.
+  const nudge =
+    event.kind === "check_run.completed" && event.check?.name === CI_CHECK_NAME && event.check.app_slug === CI_APP_SLUG && event.check.conclusion !== "skipped" ? event.check.head_sha
+    : event.kind === "workflow_run.completed" && event.workflow_run?.event === "merge_group" ? event.workflow_run.head_sha
+    : undefined;
+  if (nudge !== undefined) {
+    for (const g of nudge ? await openGates(deps.github, nudge) : []) {
+      const v = await mergeGroupCiVerdict(deps.github, nudge, g.branch);
+      if (v !== "pending") await deps.github.completeCheckRun(g.id, { conclusion: v, output: mergeGroupOutput(g.branch, v) });
+      res.merge_group = v;
+    }
     return res;
   }
   if (!event.pr || !/^pull_request\.(?:opened|reopened|synchronize|edited|ready_for_review|labeled|unlabeled)$/.test(event.kind)) return res;
   if (event.pr.state !== "open") return res;
+  // ADR 0036: same guard as on the review path. The head is read from GitHub: a re-sync event carries no SHA.
+  if (await deps.github.isMergeQueueTip((await deps.github.getPr(event.pr.number)).head_sha)) {
+    res.skipped = "merge-queue-commit";
+    return res;
+  }
   const { pr, decision } = await evaluatePr(deps, "pull_request", event.pr.number);
   res.evaluated.push(pr.number);
   await deps.github.postCheckRun({ name: CHECK_NAME, head_sha: pr.head_sha, conclusion: decision.conclusion, output: checkOutput(decision) });

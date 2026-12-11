@@ -26,7 +26,7 @@ variable "required_check" {
 }
 
 variable "require_ci_merge_group" {
-  description = "ADR 0027 (PROPOSED): also require `ci-merge-group` on Ruleset M. Default false keeps ADR 5092 (informational)."
+  description = "ADR 0027's mechanism, replaced by ADR 0036: also require `ci-merge-group` on Ruleset M. Keep false while hygiene enforces the job through `shrincs-gate`."
   type        = bool
   default     = false
 }
@@ -38,7 +38,7 @@ variable "ci_merge_group_check" {
 }
 
 variable "ci_merge_group_integration_id" {
-  description = "Integration ID of GitHub Actions for the ci-merge-group required check (15368, UNVERIFIED; null = any source)."
+  description = "Integration ID of GitHub Actions for the ci-merge-group required check (15368, as on the live ruleset and the job's check runs; null = any source)."
   type        = number
   default     = 15368
   nullable    = true

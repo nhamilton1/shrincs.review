@@ -122,7 +122,7 @@ variable "enable_auto_reviewer" {
 }
 
 variable "require_ci_merge_group" {
-  description = "ADR 0027 (PROPOSED): make ci-merge-group a required check on Ruleset M (enable_github sessions). Default off."
+  description = "ADR 0027's mechanism, replaced by ADR 0036: make ci-merge-group a required check on Ruleset M (enable_github sessions). Keep false while hygiene enforces the job through shrincs-gate."
   type        = bool
   default     = false
 }

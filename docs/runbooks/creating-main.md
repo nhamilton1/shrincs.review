@@ -123,8 +123,9 @@ Before you start:
    `Agent: <tool>/<model>`, `Task: <TASK-id>` and `Signed-off-by: Name <email>`, and its form names the same IDs.
    Expected:
    - `shrincs-gate` **success** on the PR head. The `merge-queue` Lambda enqueues it (no human click). GitHub
-     creates a `gh-readonly-queue/main/pr-<n>-<sha>` group. `shrincs-gate` **success** on the group commit (posted by
-     hygiene on `merge_group`). `ci-merge-group` runs there too; it is informational.
+     creates a `gh-readonly-queue/main/pr-<n>-<sha>` group. On the group commit hygiene opens `shrincs-gate` as
+     **in progress** on `merge_group`, and it turns to **success** after `ci-merge-group` has succeeded there
+     (ADR 0036). If that job fails, the gate fails and the group is dropped.
    - The PR is merged by the queue: `gh pr view <n> -R $REPO --json state,mergeCommit` → `MERGED`.
    - `$BASE/findings/<FND-id>` returns 200 with `noindex` within 5 minutes of opening the PR.
    - If the enqueue fails with "Resource not accessible by integration", see ADR 5090 (Merge queues write).
@@ -186,8 +187,9 @@ GraphQL `enqueuePullRequest` mutation. `scripts/maintainer/enqueue-pr.sh` does t
    `expectedHeadOid` makes GitHub reject the enqueue if the head moved after the checks. It needs `gh` (logged in
    as a maintainer with write access) and `jq`. Equivalent by hand:
    `gh api graphql -f query='mutation($id: ID!, $oid: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $oid}) { mergeQueueEntry { position state } } }' -f id=<PR node id> -f oid=<head sha>`.
-4. The queue builds the group; hygiene posts `shrincs-gate` on it; the PR merges as one squash commit. Then run the
-   trailer audit (step 10): `bun scripts/audit-main-trailers.ts <merge commit>~1..<merge commit>`.
+4. The queue builds the group; hygiene completes `shrincs-gate` on it after `ci-merge-group` passes; the PR merges
+   as one squash commit. Then run the trailer audit (step 10):
+   `bun scripts/audit-main-trailers.ts <merge commit>~1..<merge commit>`.
 
 **The owner's own PRs.** Nobody else can approve them while the owner is the sole maintainer, so the script refuses
 (no non-author approval). The owner merges those with the Ruleset M admin bypass (ADR 0010 and ADR 5092 updates),

@@ -167,6 +167,31 @@ describe("GitHubClient", () => {
     expect(JSON.parse(f.requests[4]!.body)).toEqual({ state: "closed" });
   });
 
+  it("lists check runs and check suites of a commit, and refs by prefix (GET only)", async () => {
+    const sha = "e".repeat(40);
+    const run = { id: 10, name: "ci-merge-group", head_sha: sha, status: "completed", conclusion: "success", external_id: "x", app: { id: 15368, slug: "github-actions" }, check_suite: { id: 1 } };
+    const suite = { id: 1, head_branch: "gh-readonly-queue/main/pr-5-abc", status: "completed", conclusion: "success", app: { id: 15368, slug: "github-actions" } };
+    const tip = { ref: "refs/heads/gh-readonly-queue/main/pr-5-abc", object: { sha } };
+    const { gh, f } = client([(r) => {
+      const p = r.url.pathname.replace(`/repos/${REPO}`, "");
+      if (p === `/commits/${sha}/check-runs`) return jsonResponse({ total_count: 1, check_runs: [run] });
+      if (p === `/commits/${sha}/check-suites`) return jsonResponse({ total_count: 1, check_suites: [suite] });
+      if (p === `/commits/${"0".repeat(40)}/check-runs` || p === `/commits/${"0".repeat(40)}/check-suites`) return jsonResponse({ total_count: 0 });
+      if (p === "/git/matching-refs/heads/gh-readonly-queue/") return jsonResponse([tip]);
+      if (p === "/git/matching-refs/heads/none/") return jsonResponse([]);
+      return undefined;
+    }]);
+    expect(await gh.listCheckRunsForRef(sha, { check_name: "ci-merge-group", filter: "all" })).toEqual([run]);
+    expect(Object.fromEntries(f.requests[0]!.url.searchParams)).toEqual({ per_page: "100", check_name: "ci-merge-group", filter: "all" });
+    expect(await gh.listCheckSuitesForRef(sha)).toEqual([suite]);
+    expect(await gh.listMatchingRefs("heads/gh-readonly-queue/")).toEqual([tip]);
+    expect(await gh.listMatchingRefs("heads/none/")).toEqual([]);
+    // A body without the envelope's list is an empty result, not an error.
+    expect(await gh.listCheckRunsForRef("0".repeat(40))).toEqual([]);
+    expect(await gh.listCheckSuitesForRef("0".repeat(40))).toEqual([]);
+    expect(f.requests.every((q) => q.method === "GET")).toBe(true);
+  });
+
   it("enqueues through GraphQL and surfaces GraphQL errors", async () => {
     let fail = false;
     const { gh, f } = client([(r) => {

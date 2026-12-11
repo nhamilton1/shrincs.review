@@ -47,7 +47,8 @@ repository), and the optional `API_SNAPSHOT_URL`. They are variables, not secret
 The `site-deployer` Lambda (`infra/lambdas/site-deployer/`) verifies the bundle before it syncs the site to S3.
 
 No `ci.yml` job is a required check; the only required check on `main` is the bot's `shrincs-gate` (ADR 5092,
-`infra/modules/github/README.md`).
+`infra/modules/github/README.md`). `ci-merge-group` still binds: hygiene completes `shrincs-gate` on a merge group
+only after that job succeeded there (ADR 0036), so its name and its `if` are part of the merge decision.
 
 `site-publish` changes release assets only. It never moves the `site-current` git tag, which Ruleset
 `T1-protected-tags-site-current` protects with maintainers as the only bypass (ADR 5091). The first run creates the

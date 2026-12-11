@@ -80,8 +80,9 @@ resource "github_repository_ruleset" "main" {
         context        = var.required_check
         integration_id = var.bot_app_id
       }
-      # ADR 0027 (PROPOSED): optionally make the merge-queue batch verification binding, so a batch that fails
-      # `bun run test` cannot land. Off by default (ADR 5092 behaviour). Trade-off: a red `main` stalls the queue.
+      # ADR 0027's ruleset check for the merge-queue batch job. Off since ADR 0036: hygiene completes `shrincs-gate`
+      # on a merge group only after `ci-merge-group` succeeded there. Kept as a switch; a ruleset check also applies
+      # to PR heads, where a fork PR's run waits for approval and never reports.
       dynamic "required_check" {
         for_each = var.require_ci_merge_group ? [1] : []
         content {

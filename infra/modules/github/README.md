@@ -9,7 +9,8 @@ they agree with each other and with the job names in `.github/workflows/ci.yml`.
 
 Implements: 03 §2.3 D (Rulesets, CODEOWNERS interplay), §2.3 E. Requirements: REQ-541, REQ-701, REQ-751, REQ-753,
 REQ-755, REQ-585. Threats: T-21, T-22, T-23, T-31. Decisions: ADR 5091 (site-current tag), ADR 5092 (rulesets, merge
-queue, squash message).
+queue, squash message), ADR 0027 (`ci-merge-group` must pass), ADR 0036 (`shrincs-gate` enforces it on the merge
+group).
 
 ## Summary
 
@@ -63,9 +64,10 @@ Contributors never get the Admin role. Remove the bypass when a second maintaine
      when new commits are pushed** on; **Require review from Code Owners** on; most recent push approval off;
      conversation resolution off; **Allowed merge methods: Squash** only.
    - **Require status checks to pass:** **Require branches to be up to date** off. Add check **`shrincs-gate`**
-     with source **`shrincs-review-bot`**, not "any source" (T-22). Add **`ci-merge-group`** with source GitHub
-     Actions as a second required check (ADR 0027, accepted; `require_ci_merge_group = true` sets it); no other `ci.yml`
-     job (`check`, `infra`) is required (ADR 5092). If the picker only lists checks it has seen, open a
+     with source **`shrincs-review-bot`**, not "any source" (T-22). It is the only required check: no `ci.yml`
+     job (`check`, `infra`, `ci-merge-group`) is required (ADR 5092). `ci-merge-group` is enforced through
+     `shrincs-gate`: on a merge group, hygiene completes the gate only after that job succeeded there (ADR 0036;
+     `require_ci_merge_group = false`). If the picker only lists checks it has seen, open a
      test PR first so that hygiene posts `shrincs-gate` once, then come back.
    - **Require merge queue:** merge method **Squash and merge**; build concurrency **50**; minimum group size
      **1**; maximum group size **50**; wait time to meet minimum group size **15** minutes; **Require all queue
@@ -106,7 +108,8 @@ rulesets don't depend on `main`, but apply T1-site-current only after the `site-
 These org settings are not in this module, either because the provider can't express them safely or because they
 need owner identity data such as a billing email. They also feed the read-only drift check:
 - Require 2FA for members, and set the base permission to Read.
-- Fork PR workflows: "Require approval for first-time contributors" at least.
+- Fork PR workflows: "Require approval for first-time contributors" at least. Since ADR 0036 this setting no longer
+  blocks merges; it only decides whether a fork PR shows `check`.
 - Default `GITHUB_TOKEN` permissions: restricted. Actions may not create or approve PRs.
 - Require actions pinned to a full-length commit SHA.
 - **No self-hosted runners** registered at all.

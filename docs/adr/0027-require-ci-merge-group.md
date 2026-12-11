@@ -1,7 +1,8 @@
 # 0027 — Make `ci-merge-group` a required check on Ruleset M
 
-Status: ACCEPTED (owner approval, 2026-12-11). Ruleset M now requires `ci-merge-group`; `require_ci_merge_group = true`
-in `infra/envs/prod/launch.tfvars.example`. The variable's default stays `false` (first deploys and staging unchanged).
+Status: ACCEPTED (owner approval, 2026-12-11); mechanism superseded by ADR 0036. The decision that a merge group must
+pass `ci-merge-group` stands. The ruleset check described below is replaced: `require_ci_merge_group = false` in
+`infra/envs/prod/launch.tfvars.example`, and hygiene enforces the job through `shrincs-gate`.
 Date: 2026-12-11
 Spec references: 03 §2.3 D (Ruleset M), §2.3 E; 01 §5.9 table (`ci-merge-group` "Yes (on merge_group)"), OQ-09;
 ADR 5092 (which made it informational).
@@ -44,3 +45,13 @@ ADR 5092 (which made it informational).
 ## Consequences
 - Accepted by the owner on 2026-12-11; ruleset M requires `ci-merge-group` next to `shrincs-gate`.
 - `infra/modules/github/README.md` (required checks) and ADR 5092 carry an "Update" note.
+
+## Update (ADR 0036, 2026-12-11)
+- The intent stays: a merge group that fails `ci-merge-group` must not land.
+- The mechanism changes. Ruleset M requires only `shrincs-gate` again, and hygiene completes that check on a merge
+  group only after `ci-merge-group` succeeded there (ADR 0036). The `dynamic "required_check"` block stays in the
+  module as a switch that is off.
+- The estimate above, "once per new contributor", was wrong. The live fork-PR approval policy is
+  `all_external_contributors`, so every fork PR's run waited for approval and gate-green record PRs stayed blocked
+  (#348).
+- 15368 is no longer UNVERIFIED: it is the integration ID on the live ruleset and the `app.id` of the job's check runs.

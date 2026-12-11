@@ -184,6 +184,26 @@ export interface CheckRunInput {
   output?: { title: string; summary: string; text?: string };
 }
 
+export interface GhCheckRun {
+  id: number;
+  name: string;
+  head_sha: string;
+  status: string; // queued | in_progress | completed | ...
+  conclusion: string | null;
+  external_id?: string | null;
+  app: { id: number; slug: string } | null;
+  check_suite?: { id: number } | null;
+}
+
+export interface GhCheckSuite {
+  id: number;
+  /** Null for a commit pushed to a fork. */
+  head_branch: string | null;
+  status: string | null;
+  conclusion: string | null;
+  app: { id: number; slug: string } | null;
+}
+
 export interface GhTreeEntry {
   path: string;
   type: "blob" | "tree" | "commit";
@@ -469,6 +489,18 @@ export class GitHubClient {
   }
   async updateCheckRun(id: number, input: Partial<CheckRunInput>): Promise<void> {
     await this.request("PATCH", this.r(`/check-runs/${id}`), { body: input });
+  }
+  /** Check runs on a commit, from every app. `filter: "all"` also returns runs hidden by a newer one of the same name. */
+  listCheckRunsForRef(ref: string, q: { check_name?: string; filter?: "latest" | "all" } = {}): Promise<GhCheckRun[]> {
+    return this.paginate<GhCheckRun>(this.r(`/commits/${ref}/check-runs`), q, (p) => p.check_runs ?? [], 3);
+  }
+  /** Check suites on a commit, from every app. */
+  listCheckSuitesForRef(ref: string): Promise<GhCheckSuite[]> {
+    return this.paginate<GhCheckSuite>(this.r(`/commits/${ref}/check-suites`), {}, (p) => p.check_suites ?? [], 2);
+  }
+  /** Refs whose name starts with `prefix` (e.g. `heads/gh-readonly-queue/`); GitHub answers 200 `[]` when none match. */
+  listMatchingRefs(prefix: string): Promise<{ ref: string; object: { sha: string } }[]> {
+    return this.paginate(this.r(`/git/matching-refs/${prefix}`), {}, undefined, 2);
   }
 
   // ---- labels (issues API)
