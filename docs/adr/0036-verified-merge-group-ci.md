@@ -16,8 +16,9 @@ The bot checks that native rule before passing a group even with `verify_merge_g
 Production pins it on, including for targeted GitHub applies.
 Removing that context requires a separate reviewed change after the canary.
 
-Keep fork workflow approval settings. The bot neither approves runs nor executes fork code. With
-`verify_merge_group_ci = true`, the App's required check has two paths:
+GitHub enforces the [fork workflow approval policy](../../infra/modules/github/README.md#fork-pr-workflows-not-in-this-module)
+independently of the canary. The bot neither approves runs nor executes fork code. With `verify_merge_group_ci = true`,
+the App's required check has two paths:
 
 - On PRs and reviews, evaluate the usual gate without consulting Actions. Skip only check publication
   on live main queue tips. Labels, closure and intake still apply. Loss of eligibility records a

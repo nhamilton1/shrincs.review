@@ -108,12 +108,27 @@ native requirement. Cutover requires a separate reviewed change. Verify both sou
 default branch), and the repo squash settings (they are tested by the first merge into `main`). B1 and both T1
 rulesets don't depend on `main`, but apply T1-site-current only after the `site-current` release exists.
 
+## Fork PR workflows (not in this module)
+
+In [Settings → Actions → General](https://github.com/shrincsnet/shrincs.review/settings/actions), select
+**Require approval for first-time contributors who are new to GitHub** and save. If the option is locked,
+check the organisation or enterprise policy. Verify the repository setting:
+
+```sh
+gh api repos/shrincsnet/shrincs.review/actions/permissions/fork-pr-contributor-approval --jq .approval_policy
+# Expected: first_time_contributors_new_to_github
+```
+
+Under this policy, established GitHub accounts can run CI on their first PR. GitHub still requires a
+maintainer to approve runs for contributors it considers new to GitHub who have never had a commit or PR
+merged here. Check already pending runs individually. The bot never approves runs. Ruleset M still requires
+both `shrincs-gate` and `ci-merge-group` (ADRs 0027 and 0036).
+
 ## Org settings (not in this module)
 
 These org settings are not in this module, either because the provider can't express them safely or because they
 need owner identity data such as a billing email. They also feed the read-only drift check:
 - Require 2FA for members, and set the base permission to Read.
-- Fork PR workflows: "Require approval for first-time contributors" at least.
 - Default `GITHUB_TOKEN` permissions: restricted. Actions may not create or approve PRs.
 - Require actions pinned to a full-length commit SHA.
 - **No self-hosted runners** registered at all.

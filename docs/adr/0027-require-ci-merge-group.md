@@ -36,7 +36,9 @@ ADR 5092 (which made it informational).
 - **The OQ-09 deadlock comes back for fork PRs awaiting workflow approval.** A ruleset required check also applies to
   the PR. On a PR the job is skipped (`if: merge_group`), and GitHub counts a skipped job as passing. But a fork PR
   whose run waits for approval reports no check at all and cannot be enqueued until a maintainer approves the run.
-  With the repository set to require approval only for first-time contributors, that is once per new contributor.
+  Several runs from one contributor can be held before their first merge. **Update (2026-12-12):** the
+  [repository policy](../../infra/modules/github/README.md#fork-pr-workflows-not-in-this-module) calls for
+  approval only for first-time contributors who are new to GitHub. This changes who waits, not the required checks.
 - Queue latency grows by the job's run time (about the length of `vitest` plus the site build), within the
   60-minute check timeout.
 - The alternative, keeping it informational and alerting on a red `main` push run, finds the break after it lands.
