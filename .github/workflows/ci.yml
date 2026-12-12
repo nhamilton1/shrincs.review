@@ -27,10 +27,72 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The same steps as scripts/check-all.sh: lint, typecheck, validate, unit, build, e2e. Not on merge_group:
-  # queued batches get the fast `ci-merge-group` instead (03 §2.3 E), and `main` gets the full suite on push.
+  # Keep the PR trigger unfiltered: the ruleset needs a reported (skipped) ci-merge-group on PRs.
+  record-pr:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      records: ${{ steps.scope.outputs.records }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Detect record additions in the PR merge
+        id: scope
+        shell: bash
+        run: |
+          # Compare GitHub's merge commit to its base parent. Only opt in after reading the entire diff.
+          git rev-parse --verify HEAD^2 >/dev/null || exit 0
+          git diff --raw -z --no-renames HEAD^1 HEAD -- > "$RUNNER_TEMP/changes" || exit 0
+          [[ -s "$RUNNER_TEMP/changes" ]] || exit 0
+          export LC_ALL=C
+          graph=false
+          while IFS= read -r -d '' change; do
+            IFS= read -r -d '' path || exit 0
+            [[ $change =~ ^:000000\ 100644\ 0+\ [0-9a-f]+\ A$ ]] || exit 0
+            if [[ $path =~ ^graph/code/COD-[a-z0-9-]+\.md$ ]]; then
+              graph=true
+            elif [[ ! $path =~ ^(reviews/REV-[0-9]{6,}|findings/coverage/COV-(LSE-)?[0-9]{6,}|findings/FND-[0-9]{6,}/finding)\.md$ ]]; then
+              exit 0
+            fi
+          done < "$RUNNER_TEMP/changes"
+          echo "graph=$graph" >> "$GITHUB_OUTPUT"
+          echo "records=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.scope.outputs.records == 'true'
+        with:
+          node-version: "22"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: steps.scope.outputs.records == 'true'
+        with:
+          bun-version: "1.4.5"
+      - name: install
+        if: steps.scope.outputs.records == 'true'
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: implementer context index
+        if: steps.scope.outputs.records == 'true'
+        # Public, unauthenticated read; on failure review.implementer-context checks shape only (ADR 0025).
+        run: &context-index |
+          if curl -fsS --max-time 20 -o "$RUNNER_TEMP/implementer-context.json" https://shrincs.review/api/v1/implementer/context-index; then
+            echo "IC_ARG=--implementer-context=$RUNNER_TEMP/implementer-context.json" >> "$GITHUB_ENV"
+          else
+            echo "::warning::implementer context index unavailable; review.implementer-context checks shape only"
+          fi
+      - name: validate
+        if: steps.scope.outputs.records == 'true'
+        run: bun run validate ${IC_ARG:-}
+      - name: graph consistency
+        if: steps.scope.outputs.graph == 'true'
+        run: bunx vitest run scripts/test/seed.test.ts -t 'graph seed'
+
+  # A skipped record-pr (push or merge group) or missing output must not suppress full checks.
   check:
-    if: github.event_name != 'merge_group'
+    needs: record-pr
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.record-pr.outputs.records != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -54,14 +116,7 @@ jobs:
       - name: typecheck
         run: bun run typecheck
       - name: implementer context index
-        # review.implementer-context checks reviews against the live index (ADR 0025, session 11 operator step 5).
-        # Public, unauthenticated read; if the API is unreachable the rule checks only the shape of implementer_context.
-        run: |
-          if curl -fsS --max-time 20 -o "$RUNNER_TEMP/implementer-context.json" https://shrincs.review/api/v1/implementer/context-index; then
-            echo "IC_ARG=--implementer-context=$RUNNER_TEMP/implementer-context.json" >> "$GITHUB_ENV"
-          else
-            echo "::warning::implementer context index unavailable; review.implementer-context checks shape only"
-          fi
+        run: *context-index
       - name: validate
         run: bun run validate ${IC_ARG:-}
       - name: unit
@@ -93,14 +148,7 @@ jobs:
       - run: bun run lint
       - run: bun run typecheck
       - name: implementer context index (merge group)
-        # review.implementer-context checks reviews against the live index (ADR 0025, session 11 operator step 5).
-        # Public, unauthenticated read; if the API is unreachable the rule checks only the shape of implementer_context.
-        run: |
-          if curl -fsS --max-time 20 -o "$RUNNER_TEMP/implementer-context.json" https://shrincs.review/api/v1/implementer/context-index; then
-            echo "IC_ARG=--implementer-context=$RUNNER_TEMP/implementer-context.json" >> "$GITHUB_ENV"
-          else
-            echo "::warning::implementer context index unavailable; review.implementer-context checks shape only"
-          fi
+        run: *context-index
       - run: bun run validate ${IC_ARG:-}
       - run: bun run test
       - run: bun run build
@@ -108,6 +156,8 @@ jobs:
   # Static OpenTofu checks with NO cloud credentials (03 §4.1). plan/apply happen only on the admin box, by hand.
   # `init -backend=false` downloads providers from the public registry; the lock files pin their hashes.
   infra:
+    needs: record-pr
+    if: ${{ !cancelled() && needs.record-pr.outputs.records != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

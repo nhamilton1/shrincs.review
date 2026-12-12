@@ -5,8 +5,26 @@ All hosted workflows use only the read-only `GITHUB_TOKEN`. There are no Actions
 
 | File | Trigger | Jobs |
 |---|---|---|
-| `ci.yml` | `pull_request`, `merge_group`, `push` to `main` and `build/**` | `check` (the full suite, as in `scripts/check-all.sh`; not on `merge_group`), `ci-merge-group` (fast batch verification, `merge_group` only), `infra` (`tofu fmt -check`, `init -backend=false`, `validate` for `infra/bootstrap` and `infra/envs/prod`) |
+| `ci.yml` | `pull_request`, `merge_group`, `push` to `main` and `build/**` | `record-pr` (PR routing and record checks), `check` (full suite), `ci-merge-group` (batch verification), `infra` (OpenTofu formatting and offline validation) |
 | `site.yml` | `push` to `main`; `workflow_dispatch` (both jobs refuse any ref but `main`) | `build` (read-only, uploads `site.tgz`), `site-publish` (runs no repo code; attests `site.tgz` and updates the rolling `site-current` release) |
+
+## Record-only PRs
+
+`record-pr` compares the PR merge commit to its first parent. A nonempty diff qualifies only if every change
+adds a regular, non-executable file matching one of these record ID formats:
+
+- `reviews/REV-<number>.md`
+- `findings/coverage/COV-<number>.md` or `findings/coverage/COV-LSE-<number>.md`
+- `findings/FND-<number>/finding.md`
+- `graph/code/COD-<slug>.md`
+
+These PRs run full-tree `validate` with the same implementer context lookup as the merge queue. Graph additions
+also run the `graph seed` tests against the live records. All other PRs (including edits, renames, evidence files
+or an unavailable diff) and pushes run `check` and `infra`. Merge groups run `ci-merge-group` and `infra`.
+
+Keep the `pull_request` trigger unfiltered: GitHub needs the skipped `ci-merge-group` result for queue admission.
+When changing `ci.yml`, follow [ADR 0036](../../docs/adr/0036-verified-merge-group-ci.md#rollback) and update
+the verifier's `workflowBlob` with `git hash-object .github/workflows/ci.yml`.
 
 ## Rules
 
