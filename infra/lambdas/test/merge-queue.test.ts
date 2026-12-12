@@ -147,6 +147,110 @@ describe("merge-queue", () => {
     expect(lookup).toHaveBeenCalledTimes(1);
   });
 
+  const actionsSuite = (head: number) => ({
+    kind: "check_suite.completed",
+    check: { head_sha: sha(head), pull_requests: [], conclusion: "success", app_slug: "github-actions" },
+  });
+  const taggedGate = { ...pr(2).checks[0]!, external_id: "pr:2" };
+
+  it("retries a refused fork enqueue when the empty Actions suite completes, pinned to the checked head", async () => {
+    const fork = pr(2, { checks: [taggedGate] });
+    const { mq, deps, calls } = setup([pr(1), fork]);
+    const log = vi.spyOn(deps, "log");
+    const lookup = vi.spyOn(deps.github, "listOpenPullNumbers").mockResolvedValue([]);
+    const enqueue = vi.spyOn(deps.github, "enqueuePullRequest").mockResolvedValueOnce("unprocessable");
+    const event = {
+      kind: "check_run.completed",
+      check: { ...actionsSuite(2).check, app_slug: "shrincs-review-bot", external_id: "pr:2" },
+    };
+    expect(await mq.run(event)).toMatchObject({ enqueued: [], skipped: { 2: "enqueue-unprocessable" } });
+    expect(await mq.run(actionsSuite(2))).toMatchObject({ enqueued: [2], calls: 7 });
+    expect(log).toHaveBeenCalledWith("merge-queue.suite-discovery", { outcome: "recovered", pr: 2 });
+    expect(await mq.run(actionsSuite(2))).toMatchObject({ enqueued: [], skipped: { 2: "queued" } });
+    const pinned = { pullRequestId: "PR_2", expectedHeadOid: sha(2) };
+    expect(enqueue.mock.calls).toEqual([[pinned], [pinned]]);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(calls.pages).toEqual([]);
+  });
+
+  it("skips a fork whose current head has moved since the Actions suite completed", async () => {
+    const fork = pr(2, { checks: [taggedGate] });
+    fork.head.sha = sha(3);
+    const { mq, deps, calls } = setup([fork]);
+    const lookup = vi.spyOn(deps.github, "listOpenPullNumbers").mockResolvedValue([]);
+
+    expect(await mq.run(actionsSuite(2))).toMatchObject({ enqueued: [], skipped: { 2: "head-moved" } });
+    expect(lookup).not.toHaveBeenCalled();
+    expect(calls.enqueued).toEqual([]);
+  });
+
+  it.each([{ app_slug: "another-app" }, { conclusion: "failure" }])("keeps ordinary commit lookup for suite %j", async (change) => {
+    const { mq, deps } = setup([pr(2, { checks: [taggedGate] })]);
+    const lookup = vi.spyOn(deps.github, "listOpenPullNumbers").mockResolvedValue([]);
+    const event = actionsSuite(2);
+    Object.assign(event.check, change);
+    expect(await mq.run(event)).toMatchObject({ enqueued: [], calls: 1 });
+    expect(lookup).toHaveBeenCalledExactlyOnceWith(sha(2));
+  });
+
+  it.each([
+    { reason: "a noncanonical PR tag", checks: [{ ...taggedGate, external_id: "pr:02" }] },
+    { reason: "a merge-group tag", checks: [{ ...taggedGate, external_id: "merge-group" }] },
+    { reason: "a foreign App", checks: [{ ...taggedGate, app: { slug: "other-app" } }] },
+    { reason: "a different name", checks: [{ ...taggedGate, name: "another-check" }] },
+    { reason: "a different SHA", checks: [{ ...taggedGate, head_sha: sha(3) }] },
+    { reason: "a newer failed gate", checks: [taggedGate, { ...taggedGate, id: 99, conclusion: "failure" }] },
+    { reason: "a newer pending gate", checks: [taggedGate, { ...taggedGate, id: 99, status: "in_progress", conclusion: null }] },
+    { reason: "no gate", checks: [] },
+  ])("does not resolve an empty Actions suite with $reason", async ({ checks }) => {
+    const { mq, deps, calls } = setup([pr(2)]);
+    const gates = vi.spyOn(deps.github, "listCheckRunsForRef").mockResolvedValue(checks);
+    const lookup = vi.spyOn(deps.github, "listOpenPullNumbers");
+    const getPull = vi.spyOn(deps.github, "getPull");
+    const log = vi.spyOn(deps, "log");
+
+    expect(await mq.run(actionsSuite(2))).toMatchObject({ enqueued: [], calls: 1 });
+    expect(log).toHaveBeenCalledWith("merge-queue.suite-discovery", { outcome: "miss", reason: expect.any(String) });
+    expect(gates).toHaveBeenCalledExactlyOnceWith(sha(2), { check_name: "shrincs-gate" });
+    expect(lookup).not.toHaveBeenCalled();
+    expect(getPull).not.toHaveBeenCalled();
+    expect(calls.pages).toEqual([]);
+  });
+
+  it("keeps the recovered PR binding when mergeability needs a second look", async () => {
+    const fork = pr(2, { mergeable: null, checks: [taggedGate] });
+    const { mq, deps, calls } = setup([fork]);
+    deps.sleep = async () => {
+      fork.mergeable = true;
+      fork.checks.push({ ...taggedGate, id: 99, external_id: null });
+    };
+    expect(await mq.run(actionsSuite(2))).toMatchObject({ enqueued: [], skipped: { 2: "gate-missing" } });
+    expect(calls.enqueued).toEqual([]);
+  });
+
+  it("rechecks the live gate after resolving the fork from an empty Actions suite", async () => {
+    const { mq, deps, calls } = setup([pr(2)]);
+    vi.spyOn(deps.github, "listCheckRunsForRef")
+      .mockResolvedValueOnce([taggedGate])
+      .mockResolvedValueOnce([{ ...taggedGate, id: 99, conclusion: "failure" }]);
+    vi.spyOn(deps.github, "listOpenPullNumbers").mockResolvedValue([]);
+
+    expect(await mq.run(actionsSuite(2))).toMatchObject({ enqueued: [], skipped: { 2: "gate-failed" } });
+    expect(calls.enqueued).toEqual([]);
+  });
+
+  it("uses the commit association after finding a legacy untagged gate for an empty Actions suite", async () => {
+    const { mq, deps, calls } = setup([pr(2)]);
+    const gates = vi.spyOn(deps.github, "listCheckRunsForRef");
+    const lookup = vi.spyOn(deps.github, "listOpenPullNumbers");
+
+    expect((await mq.run(actionsSuite(2))).enqueued).toEqual([2]);
+    expect(lookup).toHaveBeenCalledExactlyOnceWith(sha(2));
+    expect(gates.mock.invocationCallOrder[0]).toBeLessThan(lookup.mock.invocationCallOrder[0]!);
+    expect(calls.enqueued).toEqual([{ pullRequestId: "PR_2", expectedHeadOid: sha(2) }]);
+    expect(calls.pages).toEqual([]);
+  });
+
   it("looks a second time, once, at PRs whose mergeability GitHub had not computed yet", async () => {
     const a = pr(1, { mergeable: null });
     const b = pr(2, { mergeable: null });

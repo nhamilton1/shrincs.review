@@ -18,7 +18,7 @@ import { RESYNC_LABEL, RESYNC_SCOPE } from "../broker/core.ts";
 import { makeSweeperHandler } from "../sweeper/main.ts";
 import { writeTar } from "../result-collector/result.ts";
 import { instanceKey, jobId, type JobRecord } from "../dispatcher/jobs.ts";
-import { sideRoutesFor } from "../webhook-ingest/core.ts";
+import { normalize, sideRoutesFor } from "../webhook-ingest/core.ts";
 
 const REPO = "shrincsnet/shrincs.review";
 const GH = "https://api.github.test";
@@ -236,26 +236,55 @@ describe("merge-queue main", () => {
     await expect(h({})).rejects.toThrow(/UNPROCESSABLE/);
   });
 
-  it("reads the platform list from main and enqueues a passing PR through GraphQL", async () => {
-    const pr = { number: 1, node_id: "PR_1", draft: false, state: "open", mergeable: true, mergeable_state: "blocked", changed_files: 1, head: { sha: SHA, ref: "t/TASK-000001/3/FND-000010" }, base: { ref: "main" }, labels: [] };
+  it.each([
+    { trigger: "scheduled scan", fork: false },
+    { trigger: "unassociated GitHub Actions suite for a fork", fork: true },
+  ])("reads platform policy and enqueues the checked head after $trigger", async ({ fork }) => {
+    const headRepo = fork ? `alice/${REPO.split("/")[1]}` : REPO;
+    const pr = { number: 1, node_id: "PR_1", draft: false, state: "open", mergeable: true, mergeable_state: "blocked", changed_files: 1, head: { sha: SHA, ref: "t/TASK-000001/3/FND-000010", repo: { full_name: headRepo } }, base: { ref: "main" }, labels: [] };
     const gql: string[] = [];
+    const checkRunsPath = `/repos/${REPO}/commits/${SHA}/check-runs`;
+    const commitPullsPath = `/repos/${REPO}/commits/${SHA}/pulls`;
     const f = fakeFetch(
       gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () => new Response("platform:\n  - \"api/**\"\n", { status: 200, headers: { "content-type": "application/vnd.github.raw+json; charset=utf-8" } })),
       gh("GET", `/repos/${REPO}/pulls/1`, () => jsonResponse(pr)),
       gh("GET", `/repos/${REPO}/pulls/1/files`, () => jsonResponse([{ filename: "findings/FND-000010/finding.md", status: "added", additions: 1, deletions: 0, changes: 1 }])),
-      gh("GET", `/repos/${REPO}/commits/${SHA}/check-runs`, () => jsonResponse({ check_runs: [{ id: 9, name: "shrincs-gate", head_sha: SHA, status: "completed", conclusion: "success", app: { slug: "shrincs-review-bot" } }] })),
+      gh("GET", checkRunsPath, () => jsonResponse({ check_runs: [{
+        id: 9, name: "shrincs-gate", head_sha: SHA, status: "completed", conclusion: "success",
+        app: { slug: "shrincs-review-bot" }, external_id: fork ? "pr:1" : null,
+      }] })),
+      gh("GET", commitPullsPath, () => jsonResponse([])),
       gh("POST", "/graphql", (r) => {
-        const q = JSON.parse(r.body).query as string;
-        gql.push(q.includes("enqueuePullRequest") ? "enqueue" : q.includes("pullRequests(") ? "list" : "entry");
-        if (q.includes("pullRequests(")) return jsonResponse(openPullsPage([pr]));
-        return jsonResponse(q.includes("enqueuePullRequest") ? { data: { enqueuePullRequest: { mergeQueueEntry: { position: 1, state: "QUEUED" } } } } : { data: { node: { mergeQueueEntry: null, timelineItems: { nodes: [] } } } });
+        const { query: q, variables } = JSON.parse(r.body);
+        if (q.includes("pullRequests(")) {
+          gql.push("list");
+          return jsonResponse(openPullsPage([pr]));
+        }
+        if (q.includes("enqueuePullRequest")) {
+          gql.push("enqueue");
+          expect(variables).toEqual({ id: pr.node_id, oid: SHA });
+          expect(q).toContain("expectedHeadOid: $oid");
+          return jsonResponse({ data: { enqueuePullRequest: { mergeQueueEntry: { position: 1, state: "QUEUED" } } } });
+        }
+        gql.push("entry");
+        return jsonResponse({ data: { node: { mergeQueueEntry: null, timelineItems: { nodes: [] } } } });
       }),
     );
     const h = makeMergeQueueHandler({ AWS_REGION: "us-east-1", CONTENT_REPO: REPO, BROKER_FUNCTION_NAME: "broker-merge", GITHUB_API_BASE: GH },
       { invoker: new FakeInvoker({ "broker-merge": brokerToken }), fetch: f, sleep: async () => {}, logger: silentLogger });
-    const r = await h({});
+    const event = fork ? normalize("check_suite", "actions-suite", {
+      action: "completed",
+      repository: { full_name: REPO },
+      check_suite: { head_sha: SHA, status: "completed", conclusion: "success", app: { slug: "github-actions" }, pull_requests: [] },
+    }) : {};
+    const r = await h(event);
     expect(r.enqueued).toEqual([1]);
-    expect(gql).toEqual(["list", "entry", "enqueue"]);
+    expect(gql).toEqual(fork ? ["entry", "enqueue"] : ["list", "entry", "enqueue"]);
+    if (fork) {
+      const paths = f.requests.map((request) => request.url.pathname);
+      expect(paths).not.toContain(commitPullsPath);
+      expect(paths.filter((path) => path === checkRunsPath)).toHaveLength(2);
+    }
     expect(f.requests.every((q) => q.url.origin !== GH || q.headers.authorization === "Bearer ghs_test")).toBe(true);
   });
 

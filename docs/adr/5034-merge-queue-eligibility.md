@@ -31,8 +31,13 @@ merge-queue endpoint.
   PRs for a commit that exists only in a fork, so a gate check names its PR through `external_id: pr:<number>`
   (carried in the normalized event). The tag is only a pointer: the gate, the head SHA and every other
   condition are read from GitHub as for any other PR. A gate tagged for a merge group names no PR and ends
-  the run without a further call. Untagged checks fall back to the commit's open PRs. Unresolved associations wait
-  for the schedule. Destroyed groups do not trigger scans or a new gate.
+  the run without a further call. Untagged checks normally fall back to the commit's open PRs. A successful
+  `check_suite.completed` from `github-actions` with no PR numbers or tag instead looks up the live gate for
+  the suite's SHA. Only the newest run matching the configured gate name, App slug and SHA can supply a
+  candidate, and only if it completed successfully and carries a canonical `pr:<number>` tag. A successful
+  matching legacy gate without a tag falls back to the commit's open PRs. The suite only triggers discovery:
+  `consider()` reads the gate again and applies the existing eligibility checks, with enqueue pinned to the
+  checked SHA. Misses can be picked up by the scheduled scan. Destroyed groups do not trigger scans or a new gate.
 - GitHub computes `mergeable` in the background, after the first read and again whenever `main` moves. PRs
   that read as unknown get one second look in the same run, after a 2-second wait, with the same checks,
   call budget and enqueue cap. Still unknown: they wait for the next run.
@@ -60,11 +65,13 @@ merge-queue endpoint.
 - Measured on 2026-12-12 with the 15-minute schedule and about 60 record PRs opened per hour: every enqueue
   happened in a scheduled scan, because all record PRs come from forks and the commit lookup found none of
   them. Scans also skipped 14 to 23 PRs each as `mergeable-unknown`, which cost those PRs another interval.
-  With the tag, a green PR is enqueued seconds after its gate; the worst case for a missed webhook is one
-  5-minute scan.
+  A tagged gate or a later successful Actions suite can prompt reconsideration before the next scan. The
+  scheduled scan remains the backstop when neither webhook leads to an enqueue.
 - GitHub calls by merge-queue (same hour): about 300 for 4 scans and about 1,100 for 540 webhook runs that
-  found nothing. Expected after: 600 to 900 for 12 scans, the same number of calls to enqueue each PR (now in
-  the webhook run, not the scan), and no commit lookup for tagged gates. The bot installation's budget is
+  found nothing. The original estimate was 600 to 900 calls for 12 scans. For a successful Actions suite
+  without PR numbers, the live gate lookup replaces the commit lookup unless the gate predates tags. A miss
+  costs one call; a tagged recovery through enqueue costs seven, or ten with the second look, excluding
+  the policy read, pagination and retries. The bot installation's budget is
   shared with hygiene (about 3,900 calls in that hour), so a shorter schedule than 5 minutes needs a
   cheaper scan first.
 - `broker-merge` must allow GraphQL with its token (contents:write + pull_requests:write are enough for
