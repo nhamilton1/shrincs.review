@@ -1,0 +1,32 @@
+# Check the actual published HTML independently of the build and release pointer.
+name: site freshness
+on:
+  schedule:
+    - cron: "1,11,21,31,41,51 * * * *"
+  workflow_dispatch:
+permissions: {}
+jobs:
+  check-pages:
+    if: github.repository == 'shrincsnet/shrincs.review' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        page: [board, leaderboards]
+    steps:
+      - name: Require a published snapshot no more than 15 minutes old
+        env:
+          PAGE: ${{ matrix.page }}
+        run: |
+          curl -fsS --proto '=https' --retry 2 --max-time 20 "https://shrincs.review/$PAGE/" -o page.html
+          node <<'JS'
+          const html = require('node:fs').readFileSync('page.html', 'utf8');
+          const stamp = html.match(/data-snapshot-time="([^"]+)"/)?.[1];
+          const at = Date.parse(stamp);
+          if (!Number.isFinite(at) || new Date(at).toISOString() !== stamp) throw Error('Published snapshot timestamp missing or malformed');
+          const age = Math.round((Date.now() - at) / 1000);
+          console.log(`${process.env.PAGE}: ${stamp} (${age}s old)`);
+          if (age > 900 || age < -60) throw Error('Published snapshot outside 15-minute freshness target');
+          JS

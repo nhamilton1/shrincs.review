@@ -1,5 +1,6 @@
 // Task API (01 §6) as a Hono app. createApp(deps) wires routes to the service modules.
 import { allDesignations, designationRow, publicDesignation } from "./autoreview.ts";
+import { publicBoard } from "./board.ts";
 import type { OrchestratorCredentialResponse } from "@shrincs/checker/internal-dto";
 import { Hono, type Context } from "hono";
 import { listAudit, verifyDbChain } from "./audit.ts";
@@ -148,9 +149,11 @@ export function createApp(deps: Deps): App {
     const hit = cache.get(key);
     if (hit) {
       cache.delete(key); // re-inserted below (fresh) or dropped (stale): Map order stays least-recently-used first
-      if (nowMs() - hit.at < CACHE_MS) {
+      const remaining = CACHE_MS - (nowMs() - hit.at);
+      if (remaining > 0) {
         cache.set(key, hit);
-        return c.body(hit.body, hit.status as 200, { "Content-Type": "application/json", "Cache-Control": "public, max-age=15" });
+        // A downstream cache must not start a second 15-second window on a hit.
+        return c.body(hit.body, hit.status as 200, { "Content-Type": "application/json", "Cache-Control": `public, max-age=${Math.floor(remaining / 1000)}` });
       }
     }
     const r = produce();
@@ -219,6 +222,7 @@ export function createApp(deps: Deps): App {
     return { status: 200, body: p };
   }));
   app.get("/api/v1/status", (c) => cached(c, () => ({ status: 200, body: statusObject(ctx) })));
+  app.get("/api/v1/board", (c) => cached(c, () => ({ status: 200, body: publicBoard(ctx) })));
   // ADR 0035: automatic designations (public; also in the snapshot and MCP `get` / `list_findings`).
   app.get("/api/v1/designations", (c) => cached(c, () => ({ status: 200, body: { designations: allDesignations(ctx) } })));
   app.get("/api/v1/designations/:id", (c) => cached(c, () => {

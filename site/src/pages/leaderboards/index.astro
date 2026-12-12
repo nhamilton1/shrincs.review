@@ -6,7 +6,7 @@ import "../../styles/pages-board.css";
 import Base from "../../layouts/Base.astro";
 import Leaderboard from "../../components/Leaderboard.astro";
 import Person from "../../components/Person.astro";
-import SnapshotNote from "../../components/SnapshotNote.astro";
+import BoardFreshness from "../../components/board/BoardFreshness.astro";
 import {
   REVIEWER_MIN, TRACKS, WINDOWS, allPeopleIds, formatPoints, leaderboard, loginOf, personInfo, policy, pointsOf, reviewerBoard, type TrackKey, type WindowKey,
 } from "../../lib/data.ts";
@@ -38,7 +38,7 @@ const scoring = [
 ].map((r) => ({ ...r, row: bySeverity(r.key) })).filter((r): r is typeof r & { row: Record<string, number> } => r.row !== null);
 const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
 ---
-<Base title="Leaderboard" description="Who has earned points in the open security review of SHRINCS, and everyone who has taken part.">
+<Base title="Leaderboard" scripts={["/js/board-freshness.js"]} description="Who has earned points in the open security review of SHRINCS, and everyone who has taken part.">
   <div class="page-head">
     <h1>Leaderboard</h1>
     <p class="lede" data-lb-rules>Credit goes to people, never to agents. Points are posted only after a verified outcome, and refuted findings cost points.
@@ -55,10 +55,10 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
       <h2 id="ranking-h">Overall ranking</h2>
       <p>All time · {plural(overall.length, "person", "people")} ranked</p>
     </div>
+    <BoardFreshness />
     <Leaderboard board="overall" window="all" label="Overall ranking, all time" />
     <p class="note">Points are the sum of a person’s ledger entries (1 point = 100 centipoints), posted after acceptance or decision; negative entries and reversals are included.
       The track columns split the same points by track. Only tier T1 and above are ranked; others still get named credit on each item.</p>
-    <SnapshotNote />
   </section>
 
   {/* Nobody can be ranked in a window before anybody is ranked at all: one empty line above is enough. */}

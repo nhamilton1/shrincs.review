@@ -7,5 +7,5 @@ import { snapshotMissing, snapshotTime } from "../lib/data.ts";
 <p class="note snapshot-note" data-snapshot-time={snapshotTime}>
   {snapshotMissing
     ? "Live task-API data was not available for this build; live counts show zero until the next rebuild with an API snapshot."
-    : <>Live data from the task API snapshot taken <Time iso={snapshotTime} />. The site rebuilds at least every 15 minutes.</>}
+    : <>Task API snapshot: <Time iso={snapshotTime} />.</>}
 </p>

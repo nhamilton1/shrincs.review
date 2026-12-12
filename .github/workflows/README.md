@@ -6,7 +6,8 @@ All hosted workflows use only the read-only `GITHUB_TOKEN`. There are no Actions
 | File | Trigger | Jobs |
 |---|---|---|
 | `ci.yml` | `pull_request`, `merge_group`, `push` to `main` and `build/**` | `check` (the full suite, as in `scripts/check-all.sh`; not on `merge_group`), `ci-merge-group` (fast batch verification, `merge_group` only), `infra` (`tofu fmt -check`, `init -backend=false`, `validate` for `infra/bootstrap` and `infra/envs/prod`) |
-| `site.yml` | `push` to `main`; `workflow_dispatch` (both jobs refuse any ref but `main`) | `build` (read-only, uploads `site.tgz`), `site-publish` (runs no repo code; attests `site.tgz` and updates the rolling `site-current` release) |
+| `site.yml` | `push` to `main`; `workflow_dispatch`; every ten minutes when enabled (both jobs require `main`) | `build` (read-only, uploads `site.tgz`), `site-publish` (runs no repo code; attests `site.tgz` and updates the rolling `site-current` release) |
+| `site-freshness.yml` | Every ten minutes; `workflow_dispatch` | Checks the published board and leaderboard HTML for snapshots over 15 minutes old; no checkout or token permissions. |
 
 ## Rules
 
@@ -36,7 +37,11 @@ All hosted workflows use only the read-only `GITHUB_TOKEN`. There are no Actions
 ## Repository variables used by `site.yml`
 
 `SITE_ORIGIN` (default `https://staging.shrincs.review`), `CONTENT_REPO` and `PLATFORM_REPO` (default: this
-repository), and the optional `API_SNAPSHOT_URL`. They are variables, not secrets.
+repository), `API_SNAPSHOT_URL` (required except on unconfigured staging), and `SITE_SCHEDULE_ENABLED`.
+These are variables, not secrets. A failed snapshot check stops publication; the last good site stays up.
+Deploy `webhook-ingest` and `site-deployer` with schedule support before setting `SITE_SCHEDULE_ENABLED=true`.
+Subscribe to Actions failure notifications for `site freshness`. The monitor checks the public timestamps,
+not workflow success. Like the rebuild, it can run late if the Actions scheduler is delayed.
 
 ## The `site-current` release
 
@@ -53,8 +58,9 @@ The `site-deployer` Lambda (`infra/lambdas/site-deployer/`) verifies the bundle 
 release. Once T1 is on, a maintainer creates it if it is ever missing (`docs/runbooks/creating-main.md`).
 
 `site-publish` updates the pointer only when the commit is ahead of the published one, or is the same commit with a
-different `site.tgz` (a manual rebuild, e.g. after `SITE_ORIGIN` changes at launch). Behind or diverged commits are
-never published.
+different `site.tgz`, and the run ID is newer. Start a fresh dispatch rather than re-running an old job.
+If an interrupted upload leaves assets but no pointer, restore the last verified pointer from the corresponding
+attested run before dispatching again. An empty release is accepted for bootstrap.
 
 **Private repo:** Artifact Attestations on a private repository need GitHub Enterprise Cloud. Without it
 `site-publish` fails before the public flip; use the operator-only fallback `scripts/site/deploy-manual.sh` (it skips

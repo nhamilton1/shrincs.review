@@ -137,7 +137,7 @@ export const isHtml = (path: string) => /\.html?$/i.test(path);
 export const isHashedAsset = (path: string) => path.startsWith("_astro/");
 
 export function cacheControl(path: string): string {
-  if (isHtml(path)) return "public, max-age=60, must-revalidate";
+  if (isHtml(path) || path === "data/content-manifest.json") return "public, max-age=60, must-revalidate";
   if (isHashedAsset(path)) return "public, max-age=31536000, immutable";
   return "public, max-age=300";
 }
@@ -279,7 +279,9 @@ async function run(cfg: DeployConfig, deps: DeployDeps, now: () => Date, log: No
   const stale = existing.filter((k) => k.startsWith(prefix) && !k.startsWith(reserved) && !Object.hasOwn(next, k.slice(prefix.length)));
   if (stale.length) await deps.store.delete(stale);
 
-  const htmlTouched = [...changed.map((f) => f.path), ...stale.map((k) => k.slice(prefix.length))].filter(isHtml);
+  // Snapshot-only refreshes can wait for the 60 s HTML TTL. Avoid purging the whole CDN every ten minutes.
+  const scheduledRefresh = verified.trigger === "schedule" && state?.sha === pointer.sha;
+  const htmlTouched = scheduledRefresh ? [] : [...changed.map((f) => f.path), ...stale.map((k) => k.slice(prefix.length))].filter(isHtml);
   let paths = [...new Set(htmlTouched.flatMap(htmlPaths))].sort();
   if (paths.length > MAX_INVALIDATION_PATHS) paths = ["/*"];
   if (paths.length) await deps.cdn.invalidate(paths, `site-${pointer.sha}-${pointer.run_id}`);

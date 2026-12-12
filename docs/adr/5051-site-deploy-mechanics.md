@@ -31,7 +31,7 @@ prefix and invalidates CloudFront HTML paths. Everything below that line was lef
   increase. Residual risk: a newer attested build that is not the newest can still be chosen if (a) is bypassed.
 - **Signer identity:** the site is platform code, so release, compare and signer all use `PLATFORM_REPO`;
   `ATTESTATION_SIGNER_WORKFLOW` (`<owner>/<repo>/.github/workflows/<file>`) must agree with it and with
-  `WORKFLOW_PATH`; `ATTESTATION_REF` must be `refs/heads/main`. Accepted build triggers: `push`, `workflow_dispatch`.
+  `WORKFLOW_PATH`; `ATTESTATION_REF` must be `refs/heads/main`. Accepted build triggers: `push`, `workflow_dispatch`, `schedule`.
 - **Alarm:** every rejection is one JSON log line `{"level":"warn","msg":"site-deployer.rejected","code":…,"reason":…}`
   (metric filter `{ $.msg = "site-deployer.rejected" }`).
 - **Unpacking:** in memory (peak: the compressed buffer plus one decompressed tar; file bodies are views, not copies); gunzip output capped (`maxOutputLength`); caps of 100 MiB compressed, 512 MiB
@@ -41,7 +41,7 @@ prefix and invalidates CloudFront HTML paths. Everything below that line was lef
 - **Sync:** upload only objects whose sha256 changed versus the state manifest, non-HTML first and HTML last,
   then delete stale keys under the prefix. Every key is `SITE_PREFIX + path`; `SITE_PREFIX` must be a plain
   relative prefix ending in `/` and may not be or sit inside `data/`, so `data/` is never written or deleted.
-- **Headers:** content type by extension. `Cache-Control`: HTML `public, max-age=60, must-revalidate`;
+- **Headers:** content type by extension. `Cache-Control`: HTML and `data/content-manifest.json` `public, max-age=60, must-revalidate`;
   `_astro/*` (Astro content-hashed bundles) `public, max-age=31536000, immutable`; everything else
   `public, max-age=300`. Security headers stay a CloudFront response-headers policy (03 §2.3 A).
 - **Invalidation:** paths for changed or deleted HTML files only (`/x/index.html` → `/x/`, `/x`,
@@ -49,6 +49,8 @@ prefix and invalidates CloudFront HTML paths. Everything below that line was lef
   [CloudFront bills per path](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/PayingForInvalidation.html);
   the 1,000 free paths are shared across the month, not renewed per publish. Small edits keep unrelated
   assets warm; larger publishes evict the whole distribution for one path. Caller reference `site-<sha>-<run_id>`.
+  For an attested `schedule` run on the same deployed commit, let HTML expire naturally instead of flushing
+  the distribution every ten minutes. A new commit still invalidates even when a scheduled build publishes it first.
 - **Errors:** verification, progression, pointer and unpack failures return `{outcome: "rejected"}` (logged
   for an alarm; retrying can't help). Infrastructure errors throw so Lambda retries.
 - **Trigger:** EventBridge schedule (suggested every 5 minutes) or a manual invoke, reserved concurrency 1.

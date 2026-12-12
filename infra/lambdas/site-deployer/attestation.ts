@@ -35,8 +35,8 @@ export const FULCIO = {
   runInvocationUri: "1.3.6.1.4.1.57264.1.21",
 } as const;
 
-/** site.yml runs on push to main and on manual dispatch (the publish job refuses non-main refs). */
-export const ALLOWED_TRIGGERS: readonly string[] = ["push", "workflow_dispatch"];
+/** site.yml runs on main pushes, schedules, and manual dispatch (the publish job refuses non-main refs). */
+export const ALLOWED_TRIGGERS: readonly string[] = ["push", "schedule", "workflow_dispatch"];
 
 const OID_SHA = { "2.16.840.1.101.3.4.2.1": "sha256", "2.16.840.1.101.3.4.2.2": "sha384", "2.16.840.1.101.3.4.2.3": "sha512" } as Record<string, string>;
 const OID_SIGNED_DATA = "1.2.840.113549.1.7.2";
@@ -98,6 +98,7 @@ export interface ExpectedAttestation {
 }
 
 export interface VerifiedAttestation {
+  trigger: string;
   sha: string;
   runId: number;
   signedAt: Date;
@@ -406,6 +407,6 @@ export function verifyAttestation(bundleJson: string, expected: ExpectedAttestat
   const commit = st.predicate?.buildDefinition?.resolvedDependencies?.[0]?.digest?.gitCommit;
   if (commit !== undefined && commit !== expected.sha) fail("statement", `resolved commit ${commit}`);
 
-  return { sha: expected.sha, runId: expected.runId, signedAt, timestamps: times.map((t) => t.kind), signerUri };
+  return { trigger, sha: expected.sha, runId: expected.runId, signedAt, timestamps: times.map((t) => t.kind), signerUri };
 }
 

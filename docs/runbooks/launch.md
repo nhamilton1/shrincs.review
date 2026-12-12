@@ -85,13 +85,17 @@ Variables used below: `$REPO=shrincsnet/shrincs.review`, `$ZONE_ID` (the existin
     Check that inbound mail still works: `dig +short MX shrincs.review @1.1.1.1` is
     `10 inbound-smtp.us-east-1.amazonaws.com.`, and a test message to `ops+alerts@shrincs.review` arrives (and is
     forwarded, `infra/docs/runbooks/mail.md`).
-14. [ ] Rebuild the site with `SITE_ORIGIN=https://shrincs.review`: set the repository variable `SITE_ORIGIN`
+14. [ ] Set the repository variables `API_SNAPSHOT_URL=https://shrincs.review/api/v1/snapshot` and `SITE_ORIGIN=https://shrincs.review`
     and publish a new build: run the `site` workflow (`workflow_dispatch` on `main`) or merge a new commit. Re-running
     an old run reuses its old variables. The deployer accepts the same SHA when the digest changes. Check the
     deployer log for `site-deployer.deployed`, and that pages carry `https://shrincs.review` canonical links.
+    Verify `GET /api/v1/board` serves `shrincs-board/1`. After both `webhook-ingest` and `site-deployer` accept
+    scheduled runs, set `SITE_SCHEDULE_ENABLED=true`. Verify a scheduled publication advances `data-snapshot-time`
+    on `/board/` and `/leaderboards/` without a new commit. Enable Actions failure notifications and check
+    `site freshness`. Disable the schedule flag before rolling back to a verifier without schedule support.
 15. [ ] Rollback (only if needed): `infra/docs/runbooks/cutover.md` step 6 (three Squarespace records, never `dev`).
     Restore the apex CAA saved in step 11 (the MX was never changed). Then undo 12a (set `SITE_ORIGIN` and `API_BASE` back to the staging origin in `/etc/shrincs/api.env` over SSM and
-    restart `shrincs-api`) and 14 (set the `SITE_ORIGIN` variable back and republish).
+    restart `shrincs-api`) and 14 (restore `SITE_ORIGIN` and `API_SNAPSHOT_URL` and republish).
 16. [ ] `bun run smoke -- --base https://shrincs.review`.
 
 ## C. Public flip (phase 5b)

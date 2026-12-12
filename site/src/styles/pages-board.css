@@ -16,6 +16,9 @@
 
   /* Folded detail (the shared .fold): count definitions, the board filter. */
   .bd-how { margin: 12px 0 0; }
+  .note.bd-freshness { max-width: none; margin: 0 0 14px; }
+  .bd-freshness a[hidden] { display: none; }
+  [data-state-change] { color: var(--color-ink); font-weight: 600; }
   .bd-how > p { margin: 6px 0 0; max-width: 72ch; color: var(--color-muted); }
   .bd-filter { margin: 0 0 14px; }
   .bd-filter > .filter-row:last-child { margin-bottom: 6px; }

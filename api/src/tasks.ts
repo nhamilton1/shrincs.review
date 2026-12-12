@@ -59,7 +59,7 @@ export function slotCounts(ctx: Ctx, taskId: string): SlotCounts {
 }
 
 /** Live task state (§4.1): stored base state plus automatic open/full/awaiting-outcome moves. */
-export function liveState(ctx: Ctx, t: TaskRow, counts = slotCounts(ctx, t.id)): string {
+export function liveState(ctx: Ctx, t: Pick<TaskRow, "id" | "base_state" | "slots">, counts = slotCounts(ctx, t.id)): string {
   if (t.base_state !== "open") return t.base_state;
   if (t.slots === UNBOUNDED) return "open";
   if (counts.fulfilled >= t.slots) return "awaiting-outcome";
