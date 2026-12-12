@@ -138,17 +138,21 @@ describe("throughput profiles: limits", () => {
     expect((await hb(3)).status).toBe(429);
   });
 
-  it("runner job quota is raised per person, never below the host default", () => {
-    const env = makeEnv({ config: { jobQuotaPerDay: 2 } });
+  const partnerQuota = partner.job_quota_per_day!;
+  it.each([[2, partnerQuota], [partnerQuota + 1, partnerQuota + 1]])("runner quota never drops below the host default of %i", (hostQuota, expectedPartnerQuota) => {
+    const env = makeEnv({ config: { jobQuotaPerDay: hostQuota } });
     for (const id of [540, 541]) env.ctx.db.prepare("INSERT INTO people (id, login, created_at, tier, updated_at) VALUES (?, ?, '2020-01-01', 'T1', '2026-12-10')").run(id, `u${id}`);
     env.ctx.governance.throughput = [grant(540)];
     const run = (person: number) => {
       let n = 0;
-      for (let i = 0; i < 30 && consumeQuota(env.ctx, { job_id: `j-${person}-${i}`, person }, `r${i}`).allowed; i++) n++;
+      for (let i = 0; i <= expectedPartnerQuota; i++) {
+        if (!consumeQuota(env.ctx, { job_id: `j-${person}-${i}`, person }, `r${i}`).allowed) break;
+        n++;
+      }
       return n;
     };
-    expect(run(541)).toBe(2);
-    expect(run(540)).toBe(partner.job_quota_per_day);
+    expect(run(541)).toBe(hostQuota);
+    expect(run(540)).toBe(expectedPartnerQuota);
   });
 });
 

@@ -1,6 +1,6 @@
 // Hardening tests: acceptAnswer & audit query bounds, strict /internal/* JSON object parsing,
 // HttpGitHubClient timeouts + ApiError("unavailable") mapping, and graceful SIGTERM shutdown.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -126,6 +126,11 @@ describe("input validation hardening", () => {
 });
 
 describe("HttpGitHubClient hardening", () => {
+  async function expectGitHubUnavailable(request: Promise<unknown>, reason: string) {
+    await expect(request).rejects.toBeInstanceOf(ApiError);
+    await expect(request).rejects.toMatchObject({ category: "unavailable", httpStatus: 503, reason });
+  }
+
   it("passes AbortSignal.timeout and maps timeout, body timeout, network, HTTP 5xx, non-object JSON, and GraphQL errors", async () => {
     let sawSignal = false;
     const timeoutFetch = (async (_url: unknown, init?: RequestInit) => {
@@ -136,7 +141,7 @@ describe("HttpGitHubClient hardening", () => {
     }) as typeof fetch;
 
     const cTimeout = new HttpGitHubClient("id", "sec", "https://example.test/cb", "tok", { timeoutMs: 50, fetch: timeoutFetch });
-    await expect(cTimeout.startDeviceFlow()).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.category === "unavailable" && e.httpStatus === 503 && e.reason === "github-device-start-timeout");
+    await expectGitHubUnavailable(cTimeout.startDeviceFlow(), "github-device-start-timeout");
     expect(sawSignal).toBe(true);
 
     const bodyTimeoutFetch = (async () => ({
@@ -149,44 +154,46 @@ describe("HttpGitHubClient hardening", () => {
       },
     }) as unknown as Response) as typeof fetch;
     const cBodyTimeout = new HttpGitHubClient("id", "sec", "https://example.test/cb", "tok", { fetch: bodyTimeoutFetch });
-    await expect(cBodyTimeout.startDeviceFlow()).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.category === "unavailable" && e.reason === "github-device-start-timeout");
+    await expectGitHubUnavailable(cBodyTimeout.startDeviceFlow(), "github-device-start-timeout");
 
     const netFetch = (async () => { throw new TypeError("fetch failed"); }) as typeof fetch;
     const cNet = new HttpGitHubClient("id", "sec", "https://example.test/cb", "tok", { fetch: netFetch });
-    await expect(cNet.pollDeviceFlow("dc_1")).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.category === "unavailable" && e.reason === "github-device-poll-network");
+    await expectGitHubUnavailable(cNet.pollDeviceFlow("dc_1"), "github-device-poll-network");
 
     const http502 = (async () => new Response("bad gateway", { status: 502 })) as typeof fetch;
     const c502 = new HttpGitHubClient("id", "sec", "https://example.test/cb", "tok", { fetch: http502 });
-    await expect(c502.exchangeWebCode("code")).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.category === "unavailable" && e.reason === "github-oauth-exchange-502");
+    await expectGitHubUnavailable(c502.exchangeWebCode("code"), "github-oauth-exchange-502");
 
     const badJson = (async () => new Response("not-json", { status: 200 })) as typeof fetch;
     const cBad = new HttpGitHubClient("id", "sec", "https://example.test/cb", "tok", { fetch: badJson });
-    await expect(cBad.startDeviceFlow()).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.category === "unavailable" && e.reason === "github-device-start-invalid-json");
+    await expectGitHubUnavailable(cBad.startDeviceFlow(), "github-device-start-invalid-json");
 
     const nullJson = (async () => new Response("null", { status: 200 })) as typeof fetch;
     const cNull = new HttpGitHubClient("id", "sec", "https://example.test/cb", "tok", { fetch: nullJson });
-    await expect(cNull.startDeviceFlow()).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.category === "unavailable" && e.reason === "github-device-start-invalid-json");
+    await expectGitHubUnavailable(cNull.startDeviceFlow(), "github-device-start-invalid-json");
 
     const gqlErrors = (async () => new Response(JSON.stringify({ errors: [{ type: "INTERNAL", message: "boom" }], data: { u: null } }), { status: 200 })) as typeof fetch;
     const cGqlErr = new HttpGitHubClient("id", "sec", "https://example.test/cb", "tok", { fetch: gqlErrors });
-    await expect(cGqlErr.fetchViewer("t", new Date(), new Date())).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.category === "unavailable" && e.reason === "github-graphql-errors");
+    await expectGitHubUnavailable(cGqlErr.fetchViewer("t", new Date(), new Date()), "github-graphql-errors");
 
     const gqlNotFound = (async () => new Response(JSON.stringify({ errors: [{ type: "NOT_FOUND", message: "Could not resolve to a User" }], data: { u: null } }), { status: 200 })) as typeof fetch;
     const cNotFound = new HttpGitHubClient("id", "sec", "https://example.test/cb", "tok", { fetch: gqlNotFound });
-    await expect(cNotFound.fetchUser("ghost", new Date(), new Date())).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.category === "invalid-input" && e.httpStatus === 400 && e.reason === "login-not-found");
+    const missing = cNotFound.fetchUser("ghost", new Date(), new Date());
+    await expect(missing).rejects.toBeInstanceOf(ApiError);
+    await expect(missing).rejects.toMatchObject({ category: "invalid-input", httpStatus: 400, reason: "login-not-found" });
 
     const emptyGql = (async () => new Response(JSON.stringify({ data: { u: null } }), { status: 200 })) as typeof fetch;
     const cEmpty = new HttpGitHubClient("id", "sec", "https://example.test/cb", "tok", { fetch: emptyGql });
-    await expect(cEmpty.fetchViewer("t", new Date(), new Date())).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.category === "unavailable" && e.reason === "github-graphql-empty");
+    await expectGitHubUnavailable(cEmpty.fetchViewer("t", new Date(), new Date()), "github-graphql-empty");
 
     const cNoApp = new HttpGitHubClient("id", "sec", "https://example.test/cb", null, { fetch: emptyGql });
-    await expect(cNoApp.fetchUser("alice", new Date(), new Date())).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.category === "unavailable" && e.reason === "github-app-credential-unconfigured");
+    await expectGitHubUnavailable(cNoApp.fetchUser("alice", new Date(), new Date()), "github-app-credential-unconfigured");
   });
 
   it("fetchUser takes its read credential from a token function (broker path) and maps a broker failure to unavailable", async () => {
     const auths: string[] = [];
     const okGql = (async (_url: unknown, init?: RequestInit) => {
-      auths.push(String((init?.headers as Record<string, string>).Authorization));
+      auths.push(new Headers(init?.headers).get("authorization") ?? "");
       const weeks = [{ contributionDays: [{ date: "2026-11-03", contributionCount: 4 }, { date: "2026-12-01", contributionCount: 2 }] }];
       return Response.json({ data: { u: { databaseId: 77, login: "alice", createdAt: "2020-01-01T00:00:00Z", contributionsCollection: { contributionCalendar: { weeks } } } } });
     }) as typeof fetch;
@@ -196,33 +203,47 @@ describe("HttpGitHubClient hardening", () => {
     expect(auths).toEqual(["bearer ghs_minted"]);
 
     const cDown = new HttpGitHubClient("id", "sec", "https://example.test/cb", async () => { throw new Error("AccessDeniedException"); }, { fetch: okGql });
-    await expect(cDown.fetchUser("alice", new Date(), new Date())).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.category === "unavailable" && e.httpStatus === 503 && e.reason === "github-app-credential-unavailable");
+    await expectGitHubUnavailable(cDown.fetchUser("alice", new Date(), new Date()), "github-app-credential-unavailable");
     const cBlank = new HttpGitHubClient("id", "sec", "https://example.test/cb", async () => "", { fetch: okGql });
-    await expect(cBlank.fetchUser("alice", new Date(), new Date())).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.reason === "github-app-credential-unavailable");
+    await expectGitHubUnavailable(cBlank.fetchUser("alice", new Date(), new Date()), "github-app-credential-unavailable");
     expect(auths.length).toBe(1);
   });
 });
 
-describe("server graceful shutdown", () => {
-  it("exits 0 cleanly on SIGTERM after serving /healthz", async () => {
+describe("server startup and shutdown", () => {
+  const serverTs = resolve(import.meta.dirname, "..", "src", "server.ts");
+  const serverEnv = (tmp: string, port: number) => ({
+    PATH: process.env.PATH ?? "",
+    HOME: tmp,
+    API_PORT: String(port),
+    HOST: "127.0.0.1",
+    CONTENT_ROOT: REAL_ROOT,
+    CONTENT_SYNC: "0",
+    DB_PATH: join(tmp, "api.sqlite"),
+    GITHUB_CLIENT_ID: "x",
+    GITHUB_CLIENT_SECRET: "x",
+    ADDRESS_HASH_KEY: "a",
+    BOT_REQUEST_KEY: "b",
+  });
+
+  it("refuses to start without INTERNAL_HMAC_KEY", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "shrincs-api-config-"));
+    try {
+      const result = spawnSync("bun", ["--no-env-file", serverTs], {
+        env: serverEnv(tmp, await freePort()), encoding: "utf8", timeout: 10_000,
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("missing required environment variable INTERNAL_HMAC_KEY");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it("serves health with HTTP controls off by default and exits cleanly on SIGTERM", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "shrincs-api-sigterm-"));
     const port = await freePort();
-    const serverTs = resolve(import.meta.dirname, "..", "src", "server.ts");
-    const proc = spawn("bun", [serverTs], {
-      env: {
-        PATH: process.env.PATH ?? "",
-        HOME: tmp,
-        API_PORT: String(port),
-        HOST: "127.0.0.1",
-        CONTENT_ROOT: REAL_ROOT,
-        CONTENT_SYNC: "0",
-        DB_PATH: join(tmp, "api.sqlite"),
-        GITHUB_CLIENT_ID: "x",
-        GITHUB_CLIENT_SECRET: "x",
-        INTERNAL_HMAC_KEY: "k",
-        ADDRESS_HASH_KEY: "a",
-        BOT_REQUEST_KEY: "b",
-      },
+    const proc = spawn("bun", ["--no-env-file", serverTs], {
+      env: { ...serverEnv(tmp, port), INTERNAL_HMAC_KEY: "k" },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stderr = "";
@@ -237,6 +258,11 @@ describe("server graceful shutdown", () => {
         }
       }
       expect(res?.status, stderr).toBe(200);
+      for (const [method, path] of [["POST", "control"], ["GET", "controls"]] as const) {
+        const response = await fetch(`http://127.0.0.1:${port}/api/v1/admin/${path}`, { method });
+        expect(response.status).toBe(404);
+        expect(await response.json()).toEqual({ error: "invalid-input", reason: "not-found: route" });
+      }
       const exitCode = new Promise<number | null>((resExit) => proc.once("exit", (code) => resExit(code)));
       proc.kill("SIGTERM");
       expect(await exitCode).toBe(0);

@@ -40,6 +40,57 @@ describe("idempotency (REQ-601)", () => {
     const r4 = await env.req("POST", "/api/v1/ids/reserve", { token: t2, key: "key-000001", body: { prefix: "TASK" } });
     expect(r4.status).toBe(200); // window passed
   });
+
+  it("replays the same key independently for each identity", async () => {
+    const env = makeEnv();
+    const a = await contributor(env, 401, "first");
+    const b = await contributor(env, 402, "second");
+    const reserve = (token: string) => env.req("POST", "/api/v1/ids/reserve", { token, key: "shared-key", body: { prefix: "TASK" } });
+    const first = await (await reserve(a)).json();
+    const second = await (await reserve(b)).json();
+    expect(first).toMatchObject({ ids: [expect.stringMatching(/^TASK-/)] });
+    expect(second).toMatchObject({ ids: [expect.stringMatching(/^TASK-/)] });
+    expect(second).not.toEqual(first);
+    const secondSession = await env.signIn(401, "first");
+    for (const [token, expected] of [[secondSession, first], [b, second]] as const) {
+      const replay = await reserve(token);
+      expect(replay.headers.get("idempotent-replayed")).toBe("true");
+      expect(await replay.json()).toEqual(expected);
+    }
+  });
+
+  it("accepts keys of 8–200 characters and retains validation errors", async () => {
+    const env = makeEnv();
+    const token = await contributor(env, 403, "bounds");
+    const reserve = (length: number, count = 1) => env.req("POST", "/api/v1/ids/reserve", { token, key: "k".repeat(length), body: { prefix: "TASK", count } });
+    for (const length of [7, 201]) expect(await (await reserve(length)).json()).toMatchObject({ error: "invalid-input" });
+    for (const length of [8, 200]) expect((await reserve(length)).status).toBe(200);
+    const invalid = await reserve(9, 0);
+    expect(invalid.status).toBe(400);
+    const failure = await invalid.json();
+    expect(failure).toMatchObject({ error: "invalid-input", reason: "count 1..5" });
+    const replay = await reserve(9, 0);
+    expect(replay.status).toBe(400);
+    expect(replay.headers.get("idempotent-replayed")).toBe("true");
+    expect(await replay.json()).toEqual(failure);
+    expect(await (await reserve(9)).json()).toMatchObject({ error: "idempotency-conflict" });
+  });
+
+  it("sweeps idempotency and delivery rows only after 24 hours", async () => {
+    const env = makeEnv();
+    const token = await env.signIn(404, "retention");
+    const record = async (key: string) => {
+      expect((await env.req("POST", "/api/v1/ids/reserve", { token, key, body: { prefix: "TASK" } })).status).toBe(200);
+      expect((await env.internal("/internal/events", { type: "question.needs-expert", object: "discussion:1" }, { delivery: key })).status).toBe(200);
+    };
+    await record("old-entry");
+    env.clock.advance(MIN);
+    await record("new-entry");
+    env.clock.advance(24 * 60 * MIN);
+    env.sweep();
+    expect(env.ctx.db.prepare("SELECT key FROM idempotency").all()).toEqual([{ key: "new-entry" }]);
+    expect(env.ctx.db.prepare("SELECT id FROM deliveries").all()).toEqual([{ id: "new-entry" }]);
+  });
 });
 
 describe("rate limits (§6.4)", () => {
@@ -48,9 +99,12 @@ describe("rate limits (§6.4)", () => {
     const t = await contributor(env, 410, "rl");
     const n1 = await env.req("POST", "/api/v1/leases/next", { token: t, body: { agent: AGENT } });
     expect(n1.status).toBe(200);
-    const n2 = await env.req("POST", "/api/v1/leases/next", { token: t, body: { agent: AGENT } });
+    const next = () => env.req("POST", "/api/v1/leases/next", { token: t, key: "retry-next", body: { agent: AGENT } });
+    const n2 = await next();
     expect(n2.status).toBe(429);
     expect(await n2.json()).toMatchObject({ error: "rate-limited", reason: "next-task-interval" });
+    env.clock.advance(Number(n2.headers.get("retry-after")) * 1000);
+    expect((await next()).status).toBe(200); // a 429 must not consume the idempotency key
     let limited: Response | null = null;
     for (let i = 0; i < 40 && !limited; i++) {
       const r = await env.req("POST", "/api/v1/reports/content-concern", { token: t, body: { object: "FND-000001", note: `n${i}` } });
@@ -80,14 +134,45 @@ describe("rate limits (§6.4)", () => {
 });
 
 describe("internal HMAC routes", () => {
+  it("keeps signed include_grace reads separate from the cached public lease list", async () => {
+    const env = makeEnv();
+    const token = await contributor(env, 419, "grace");
+    const path = "/api/v1/leases?include_grace=1";
+    const signed = () => env.internal(path, undefined, { method: "GET", delivery: "grace-read" });
+    const publicList = () => env.req("GET", "/api/v1/leases");
+    const claim = await env.req("POST", "/api/v1/leases/claim", { token, body: { agent: AGENT, task: "TASK-000002" } });
+    const { lease } = await claim.json() as { lease: { id: string; expires_at: string } };
+    expect(await (await signed()).json()).toMatchObject({ leases: [{ id: lease.id, state: "active" }] });
+    env.clock.advance(Date.parse(lease.expires_at) - env.clock.now().getTime());
+    env.sweep();
+    const cached = await (await publicList()).json();
+    expect(cached).toMatchObject({ leases: [] });
+    env.clock.advance(1_000);
+    expect((await env.req("GET", path)).status).toBe(401);
+    expect((await env.req("GET", path, { token })).status).toBe(401);
+    expect((await env.internal(path, undefined, { method: "GET", key: "wrong-key" })).status).toBe(401);
+    const expired = { leases: [{ id: lease.id, state: "expired" }] };
+    expect(await (await signed()).json()).toMatchObject(expired);
+    expect(await (await publicList()).json()).toEqual(cached);
+    env.clock.advance(POLICY.leases.grace_minutes * MIN - 1_000);
+    expect(await (await signed()).json()).toMatchObject(expired);
+    env.clock.advance(1);
+    expect(await (await signed()).json()).toEqual({ leases: [] });
+  });
+
   it("verifies signature, replay window and delivery dedupe", async () => {
     const env = makeEnv();
     const ev = { type: "question.needs-expert", object: "discussion:1" };
     expect((await env.internal("/internal/events", ev, { delivery: "d-1" })).status).toBe(200);
     const dup = await env.internal("/internal/events", ev, { delivery: "d-1" });
     expect(dup.status).toBe(409);
-    const old = await env.internal("/internal/events", ev, { ts: Math.floor(env.clock.now().getTime() / 1000) - 301 });
-    expect(await old.json()).toMatchObject({ error: "unauthenticated", reason: "outside-replay-window" });
+    const now = Math.floor(env.clock.now().getTime() / 1000);
+    for (const direction of [-1, 1]) {
+      expect((await env.internal("/internal/events", ev, { ts: now + direction * 300 })).status).toBe(200);
+      const outside = await env.internal("/internal/events", ev, { ts: now + direction * 301 });
+      expect(outside.status).toBe(401);
+      expect(await outside.json()).toMatchObject({ error: "unauthenticated", reason: "outside-replay-window" });
+    }
     const bad = await env.internal("/internal/events", ev, { key: "wrong-key" });
     expect(await bad.json()).toMatchObject({ reason: "bad-signature" });
     const none = await env.app.request("/internal/events", { method: "POST", body: "{}" });
@@ -203,7 +288,7 @@ describe("audit log (REQ-611/612/614)", () => {
     for (const f of ex.files) expect(sha256(readFileSync(join(out, f.path)))).toBe(f.sha256);
     expect(readdirSync(join(out, "api")).length).toBe(ex.files.length);
     const exported = ex.files.filter((f) => f.kind === "audit").flatMap((f) => JSON.parse(readFileSync(join(out, f.path), "utf8")));
-    expect(exported).toHaveLength(entries.length);
+    expect(exported).toEqual(entries);
 
     const fresh = makeCtx({ db: openDb(":memory:"), clock: env.clock, github: env.gh, repoRoot: FIXTURE, config: defaultConfig(), secrets: env.ctx.secrets, policy: POLICY, random: () => 0 });
     rebuildFromAudit(fresh, exported);

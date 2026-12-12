@@ -1,4 +1,4 @@
-// shrincs.review MCP server (ADR 0029): Streamable HTTP, stateless, JSON responses, read-only. Built on the official
+// shrincs.review MCP server (ADR 0029): stateless JSON; only authenticated report_bug writes. Built on the official
 // TypeScript SDK's low-level Server and web-standard transport; one Server + transport per HTTP request (no sessions).
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -185,7 +185,7 @@ function getPrompt(ctx: Ctx, name: string, args: Record<string, string> | undefi
 
 export function buildServer(ctx: Ctx, auth: McpAuth = { person: null, requestId: "mcp" }): Server {
   const server = new Server(
-    { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION, title: "shrincs.review (read-only)" },
+    { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION, title: "shrincs.review — review context and bug reports" },
     { capabilities: { tools: {}, resources: {}, prompts: {} }, instructions: INSTRUCTIONS },
   );
   server.setRequestHandler(ListToolsRequestSchema, () => ({

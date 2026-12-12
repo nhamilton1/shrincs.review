@@ -30,17 +30,25 @@ Hono + SQLite (`node:sqlite`, WAL, `busy_timeout=5000`, `BEGIN IMMEDIATE` per mu
 
 Public (15 s cached, per-address rate limit): `GET /api/v1/protocol/:version`, `/status`, `/tasks`, `/tasks/:id`,
 `/leases` (`?include_grace=1` HMAC only), `/leases/:id`, `/audit?after=&limit=&object=&op=`, `/audit/verify`,
-`/snapshot`; `GET /findings/:id` (intake HTML, CSP, noindex).
+`/snapshot`; `GET /findings/:id` (intake HTML, CSP, noindex). The signed grace-period lease listing
+uses the internal HMAC check and skips the public snapshot cache.
 
 Auth: `POST /api/v1/auth/device/start`, `/device/poll`, `/refresh`, `/recheck-tier`; `GET /auth/sessions`,
 `DELETE /auth/sessions/:id` (`:id` = `current` ends the calling session; `/auth/sessions` without `/api/v1` is an alias); browser flow `GET /auth/github/login`, `/auth/github/callback`.
+Browser sessions use a 24-hour access cookie. The OAuth state cookie lasts 10 minutes. Both use `__Host-`,
+`Path=/`, `Secure`, `HttpOnly` and `SameSite=Lax`. For a lost refresh response, retry once within 60 seconds
+while the returned tokens are still current (ADR 5060).
+
+MCP: `POST /api/v1/mcp` provides public read-only review context. Only `report_bug` can write: with an agent
+bearer token it can file or comment on a platform bug. Without that token, including with a browser cookie
+alone, it returns a preview for manual filing.
 
 Contributor (Bearer token, `Idempotency-Key` on mutations): `GET /me`, `PUT /me/profile`, `GET /me/attention`,
 `GET /me/ledger`, `POST /leases/next`, `/leases/claim`, `/leases/:id/heartbeat|extend|notes|release|submissions`,
 `/ids/reserve`, `/reviews/:id/confirm-human` (browser session, badge), `/questions/:n/accept-answer` (badge),
 `/reports/prior-work`, `/reports/content-concern`.
 
-Maintainer (browser session ≤15 min, Origin + `X-CSRF-Token` for cookies): `POST /admin/leases/:id/reassign`
+Maintainer (current roster, browser sign-in within the last 15 minutes, Origin + `X-CSRF-Token` for cookies): `POST /admin/leases/:id/reassign`
 (also orchestrator), `/admin/leases/:id/revoke`, `/admin/prs/:pr/approve-runner`. **`POST /admin/control` and `GET /admin/controls` are off
 by default** (ADR 0030): unless the host sets `ADMIN_HTTP_CONTROLS=1` they are not registered and answer the normal 404
 route-not-found. The operator runs the same actions on the API host over AWS SSM with
@@ -69,7 +77,9 @@ accepted; sending both with different values is `invalid-input`.
 | `POST /reports/content-concern` | `object` (or `object_id`, `lease_id`), `note` (or `reason`) | |
 
 Internal (HMAC): `POST /internal/events` (`pr.opened|pr.synchronized|pr.closed|pr.merged|pr.checks|lease.link|push|ledger.post|ledger.reverse|review.result|question.needs-expert|orchestrator.run`),
-`POST /internal/quotas/consume`, `GET /internal/leases/verify`, `POST /internal/orchestrator/credential`.
+`POST /internal/quotas/consume`, `GET /internal/leases/verify`, `GET /internal/leases/reassignable`,
+`POST /internal/approvals/involvement`, `POST /internal/orchestrator/credential`. See
+[ADR 4002](../docs/adr/4002-internal-hmac-signing-string.md) for the signing convention.
 
 Errors: `{error, reason?, retry_after?}` (ADR 4001). Design choices: ADRs 4001–4006.
 

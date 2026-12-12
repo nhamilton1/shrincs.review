@@ -23,9 +23,11 @@ Option 2.
   (a retry gets the same answer); `rate-limited`, `unauthenticated` and 5xx are not stored.
 - Heartbeat and extend additionally accept `seq`; a `seq` at or below the last applied one returns the current state
   without effect. Release with the same reason on an already released lease is a no-op.
-- `device/poll` and `auth/refresh` are public/token-authenticated and take no key: a successful response is kept in
-  process memory for 10 minutes keyed by the token hash, so a retried call gets the same tokens. Nothing token-bearing
-  is persisted. Reusing a rotated refresh token after that window revokes the session.
+- `device/poll` and `auth/refresh` take no idempotency key. Successful responses are kept in process memory
+  only, keyed by token hash. The original 10-minute retry window has been superseded in the implementation:
+  [ADR 5060](5060-refresh-replay-window-and-reuse-detection.md) describes the 60-second window and the
+  single permitted refresh retry while the returned tokens are current. Other reuse of a rotated refresh
+  token revokes the session.
 
 ## Consequences
 A server restart loses the in-memory replay; a client that lost the response must sign in again.

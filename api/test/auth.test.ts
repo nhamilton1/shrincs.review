@@ -1,7 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { checkMaintainerFresh, checkOriginAndCsrf, type Auth } from "../src/auth.ts";
 import { allAudit } from "../src/audit.ts";
-import { makeEnv, MIN } from "./helpers.ts";
+import { DAY, sha256 } from "../src/util.ts";
+import { makeEnv, MIN, type TestEnv } from "./helpers.ts";
+
+type DeviceTokens = { access_token: string; refresh_token: string; access_expires_at: string; refresh_expires_at: string; session_id: string };
+
+async function deviceSession(env: TestEnv, id: number, login: string): Promise<DeviceTokens> {
+  env.gh.next = env.gh.addUser(id, login);
+  const start = await env.req("POST", "/api/v1/auth/device/start", { key: null });
+  const { poll_token } = await start.json() as { poll_token: string };
+  const poll = await env.req("POST", "/api/v1/auth/device/poll", { body: { poll_token }, key: null });
+  env.gh.next = null;
+  expect(poll.status).toBe(200);
+  return await poll.json() as DeviceTokens;
+}
 
 describe("device flow sign-in", () => {
   it("issues project tokens, computes tier, never logs device_code or tokens", async () => {
@@ -93,9 +106,7 @@ describe("device flow sign-in", () => {
   describe("refresh replay window and reuse detection (ADR 5060)", () => {
     async function session() {
       const env = makeEnv();
-      env.gh.next = env.gh.addUser(100, "alice");
-      const s = (await (await env.req("POST", "/api/v1/auth/device/start", { key: null })).json()) as { poll_token: string };
-      const ok = (await (await env.req("POST", "/api/v1/auth/device/poll", { body: { poll_token: s.poll_token }, key: null })).json()) as Record<string, string>;
+      const ok = await deviceSession(env, 100, "alice");
       const refresh = async (t: string) => env.req("POST", "/api/v1/auth/refresh", { body: { refresh_token: t }, key: null });
       return { env, ok, refresh };
     }
@@ -217,5 +228,160 @@ describe("an agent revokes its own device session (session 22)", () => {
     const miss = await env.req("DELETE", `/api/v1/auth/sessions/${r.session_id}`, { token: t4 });
     expect(miss.status).toBe(404);
     expect(JSON.stringify(await miss.json())).toContain("sessions/current");
+  });
+});
+
+describe("browser OAuth web flow: cookie flags, state lifetime, one-use state", () => {
+  async function startOAuthLogin(env: TestEnv) {
+    const res = await env.app.request("/auth/github/login");
+    const setCookie = res.headers.get("set-cookie") ?? "";
+    const state = /__Host-shrincs_oauth=([^;]+)/.exec(setCookie)?.[1] ?? "";
+    return { res, setCookie, state };
+  }
+  const oauthCallback = (env: TestEnv, state: string, code: string, cookieState = state) =>
+    env.app.request(`/auth/github/callback?state=${state}&code=${code}`, { headers: { cookie: `__Host-shrincs_oauth=${cookieState}` } });
+
+  function expectHostCookie(cookie: string, maxAge: number) {
+    const attributes = cookie.split(/;\s*/).slice(1);
+    expect(attributes).toEqual(expect.arrayContaining(["Path=/", "Secure", "HttpOnly", "SameSite=Lax", `Max-Age=${maxAge}`]));
+    expect(attributes.some((attr) => /^domain=/i.test(attr))).toBe(false);
+  }
+
+  async function expectInvalidOAuthState(response: Response) {
+    expect(response.status).toBe(401);
+    expect(await response.json()).toMatchObject({ error: "unauthenticated", reason: "oauth-state-invalid" });
+    expect(response.headers.get("set-cookie") ?? "").not.toContain("__Host-shrincs_session");
+  }
+
+  it("sets __Host- cookies with Secure, HttpOnly, SameSite=Lax, Path=/ and bounded Max-Age; stores only the state hash", async () => {
+    const env = makeEnv();
+    const ghToken = env.gh.addUser(400, "oauth-user");
+    const { res, setCookie, state } = await startOAuthLogin(env);
+    expect(res.status).toBe(302);
+    expect(state.length).toBeGreaterThan(0);
+    expect(res.headers.get("location")).toContain(`state=${state}`);
+    expectHostCookie(setCookie, 600);
+    expect(env.ctx.db.prepare("SELECT key, value FROM meta WHERE key LIKE 'oauth-state:%'").all()).toEqual([
+      { key: `oauth-state:${sha256(state)}`, value: env.clock.now().toISOString() },
+    ]);
+
+    const cb = await oauthCallback(env, state, ghToken);
+    expect(cb.status).toBe(200);
+    const sessionCookie = cb.headers.get("set-cookie") ?? "";
+    expect(sessionCookie).toMatch(/^__Host-shrincs_session=shr_at_/);
+    expectHostCookie(sessionCookie, 86400);
+  });
+
+  it("a state is accepted once: a replayed callback with the same state is refused", async () => {
+    const env = makeEnv();
+    const ghToken = env.gh.addUser(401, "oauth-replay");
+    const { state } = await startOAuthLogin(env);
+    expect((await oauthCallback(env, state, ghToken)).status).toBe(200);
+    await expectInvalidOAuthState(await oauthCallback(env, state, ghToken));
+  });
+
+  it("refuses a state older than 10 minutes and a state that does not match the cookie", async () => {
+    const env = makeEnv();
+    const ghToken = env.gh.addUser(402, "oauth-late");
+    const stale = await startOAuthLogin(env);
+    env.clock.advance(10 * MIN + 1_000);
+    await expectInvalidOAuthState(await oauthCallback(env, stale.state, ghToken));
+
+    const fresh = await startOAuthLogin(env);
+    const other = await startOAuthLogin(env);
+    await expectInvalidOAuthState(await oauthCallback(env, fresh.state, ghToken, other.state));
+    expect((await oauthCallback(env, fresh.state, ghToken)).status).toBe(200); // the mismatch did not consume it
+  });
+});
+
+describe("always-on admin route with admin HTTP controls off (ADR 0030)", () => {
+  const SITE = "https://shrincs.review";
+  const DUMMY_LEASE = "L-test-0001";
+
+  it("still requires role + current roster + freshness + Origin/CSRF for cookie sessions", async () => {
+    const env = makeEnv({ config: { adminHttpControls: false } });
+    const m = await env.browserSignIn(1, "maint");
+    const valid = { origin: SITE, "x-csrf-token": m.csrf };
+    const revokeLease = (headers: Record<string, string>) =>
+      env.req("POST", `/api/v1/admin/leases/${DUMMY_LEASE}/revoke`, { headers: { cookie: m.cookie, ...headers }, body: { reason: "test" } });
+
+    expect(await (await revokeLease({})).json()).toMatchObject({ error: "unauthenticated", reason: "origin-mismatch" });
+    expect(await (await revokeLease({ origin: "https://evil.example", "x-csrf-token": m.csrf })).json()).toMatchObject({ reason: "origin-mismatch" });
+    expect(await (await revokeLease({ origin: SITE, "x-csrf-token": "wrong-csrf" })).json()).toMatchObject({ reason: "csrf-token-invalid" });
+    const device = await env.signIn(1, "maint");
+    expect(await (await revokeLease({ authorization: `Bearer ${device}` })).json()).toMatchObject({ reason: "maintainer-role-required" });
+    const passed = await revokeLease(valid);
+    expect(passed.status).toBe(404); // past every auth check; the dummy lease does not exist
+    expect(await passed.json()).toMatchObject({ error: "invalid-input", reason: `not-found: ${DUMMY_LEASE}` });
+
+    // removal from the roster takes effect on the next call, even for a fresh maintainer session
+    const roster = env.ctx.governance.maintainers;
+    env.ctx.governance.maintainers = roster.filter((entry) => entry.id !== 1);
+    const removed = await revokeLease(valid);
+    expect(removed.status).toBe(403);
+    expect(await removed.json()).toMatchObject({ error: "not-eligible", reason: "maintainer-role-required" });
+
+    env.ctx.governance.maintainers = roster;
+    env.clock.advance(16 * MIN);
+    expect(await (await revokeLease(valid)).json()).toMatchObject({ error: "unauthenticated", reason: "maintainer-sign-in-stale" });
+  });
+});
+
+describe("session storage and lifetimes", () => {
+  const listSessionIds = async (env: TestEnv, token: string) =>
+    ((await (await env.req("GET", "/api/v1/auth/sessions", { token })).json()) as { sessions: { session_id: string }[] }).sessions.map((s) => s.session_id);
+
+  it("lists only the caller's sessions and keeps other users' active sessions intact", async () => {
+    const env = makeEnv();
+    const alice1 = await deviceSession(env, 500, "alice-s");
+    const alice2 = await deviceSession(env, 500, "alice-s");
+    const bob = await deviceSession(env, 501, "bob-s");
+    expect((await listSessionIds(env, alice1.access_token)).sort()).toEqual([alice1.session_id, alice2.session_id].sort());
+    expect(await listSessionIds(env, bob.access_token)).toEqual([bob.session_id]);
+    const foreign = await env.req("DELETE", `/api/v1/auth/sessions/${bob.session_id}`, { token: alice1.access_token });
+    expect(foreign.status).toBe(404);
+    expect((await env.req("GET", "/api/v1/me", { token: bob.access_token })).status).toBe(200);
+  });
+
+  it("persists only hashes of refresh and CSRF tokens, including after rotation", async () => {
+    const env = makeEnv();
+    const dev = await deviceSession(env, 502, "hash-only");
+    const deviceRow = () => env.ctx.db.prepare("SELECT access_hash, refresh_hash, prev_refresh_hash FROM sessions WHERE id = ?").get(dev.session_id);
+    expect(deviceRow()).toMatchObject({ access_hash: sha256(dev.access_token), refresh_hash: sha256(dev.refresh_token) });
+    const rotated = (await (await env.req("POST", "/api/v1/auth/refresh", { body: { refresh_token: dev.refresh_token }, key: null })).json()) as DeviceTokens;
+    const browser = await env.browserSignIn(503, "hash-browser");
+
+    expect(deviceRow()).toEqual({ access_hash: sha256(rotated.access_token), refresh_hash: sha256(rotated.refresh_token), prev_refresh_hash: sha256(dev.refresh_token) });
+    expect(env.ctx.db.prepare("SELECT hash, session FROM refresh_retired").all()).toEqual([{ hash: sha256(dev.refresh_token), session: dev.session_id }]);
+    const browserRow = env.ctx.db.prepare("SELECT csrf_hash FROM sessions WHERE access_hash = ?").get(sha256(browser.token)) as { csrf_hash: string };
+    expect(browserRow.csrf_hash).toBe(sha256(browser.csrf));
+
+    const stored = JSON.stringify([env.ctx.db.prepare("SELECT * FROM sessions").all(), env.ctx.db.prepare("SELECT * FROM refresh_retired").all()]);
+    for (const plaintext of [dev.access_token, dev.refresh_token, rotated.refresh_token, rotated.access_token, browser.csrf, browser.token]) expect(stored).not.toContain(plaintext);
+  });
+
+  it("access tokens last 24 h, refresh tokens 30 days from sign-in (fake clock)", async () => {
+    const env = makeEnv();
+    const start = env.clock.now().getTime();
+    const ok = await deviceSession(env, 504, "ttl-user");
+    expect(Date.parse(ok.access_expires_at) - start).toBe(DAY);
+    expect(Date.parse(ok.refresh_expires_at) - start).toBe(30 * DAY);
+
+    env.clock.advance(DAY - 1);
+    expect((await env.req("GET", "/api/v1/me", { token: ok.access_token })).status).toBe(200);
+    env.clock.advance(1);
+    expect((await env.req("GET", "/api/v1/me", { token: ok.access_token })).status).toBe(401);
+
+    const refresh = (refresh_token: string) => env.req("POST", "/api/v1/auth/refresh", { body: { refresh_token }, key: null });
+    env.clock.advance(29 * DAY - 1);
+    const last = await refresh(ok.refresh_token);
+    expect(last.status).toBe(200);
+    const rotated = await last.json() as DeviceTokens;
+    expect(rotated.refresh_expires_at).toBe(ok.refresh_expires_at);
+    expect((await env.req("GET", "/api/v1/me", { token: rotated.access_token })).status).toBe(200);
+    env.clock.advance(1);
+    const late = await refresh(rotated.refresh_token);
+    expect(late.status).toBe(401);
+    expect(await late.json()).toMatchObject({ reason: "refresh-token-expired" });
   });
 });

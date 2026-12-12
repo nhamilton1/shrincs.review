@@ -4,7 +4,7 @@
 // focus (api/src/implementers.ts storeAsk): add-only storage, content and bidi lints, the untrusted envelope on every
 // read, the public audit entry, the synthetic task, asker-cannot-claim and the daily cap (`policy/rates.yaml`
 // `questions`). Credit follows ADR 0033: `follow_up_credit` only when someone else's finding from the task is accepted
-// (api/src/settle.ts followUpCredit). The MCP server stays read-only (ADR 0029): there is no MCP tool for this.
+// (api/src/settle.ts followUpCredit). There is no MCP tool for posting questions (ADR 0029).
 import { deriveFollowUps, envelope, followUpPolicy, newBoundary, similar, type SnapshotQuestion } from "@shrincs/checker";
 import type { Ctx } from "./context.ts";
 import { all, get, tx } from "./db.ts";

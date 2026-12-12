@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { defaultConfig } from "../src/context.ts";
 import { all } from "../src/db.ts";
 import { listControls, operatorControl } from "../src/ops.ts";
 import { parseControlArgs, runControl, runControls } from "../../infra/host/src/hostctl.ts";
@@ -14,7 +15,7 @@ afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
 describe("HTTP admin control routes (ADR 0030)", () => {
   it("are off by default: the normal 404 route-not-found, even without auth", async () => {
-    const env = makeEnv({ config: { adminHttpControls: false } });
+    const env = makeEnv({ config: defaultConfig() });
     for (const [m, p] of [["POST", "/api/v1/admin/control"], ["GET", "/api/v1/admin/controls"]] as const) {
       const r = await env.req(m, p, m === "POST" ? { body: { action: "pause", reason: "test pause" } } : {});
       expect(r.status, p).toBe(404);

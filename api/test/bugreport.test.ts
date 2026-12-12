@@ -10,6 +10,14 @@ const BUG = {
   request_ids: ["req_Ab12Cd34Ef"], task_id: "TASK-000412", endpoint: "POST /api/v1/leases/claim", http_status: "500",
   error_body: '{"error":"internal","token":"ghp_abcdefghijklmnopqrstuvwxyz0123456789"}', agent_model: "claude-opus-5-5", frequency: "always",
 };
+/** Obviously fake; every path that returns a report must return it redacted. */
+const DUMMY_SECRET = "session_dummy_123456";
+const REPORT_WITH_COOKIE = { ...BUG, actual: `500 internal (cookie=${DUMMY_SECRET})` };
+
+function expectRedactedCookie(output: unknown) {
+  expect(output).toContain("[removed: cookie or session]");
+  expect(output).not.toContain(DUMMY_SECRET);
+}
 
 class FakeFiler implements IssueFiler {
   write = true;
@@ -48,6 +56,30 @@ describe("bug report validation and redaction", () => {
     for (const bad of ["ghp_abc", "me@example.com", "abcdef123456", "MIIabc", "abcdefghijklmnopqrstuvwxyz"]) expect(all).not.toContain(bad);
     expect(removed.map((r) => r.kind)).toEqual(expect.arrayContaining(["GitHub token", "email address", "private key block", "cookie or session"]));
   });
+  it("strips AWS keys, JWTs, secrets objects, long hex and seed phrases, and says where", () => {
+    const aws = "AKIA" + "DUMMY".repeat(3) + "0";
+    const jwt = ["eyJdummyheader00", "eyJdummypayload0", "dummysignature0"].join(".");
+    const hex = "0123456789abcdef".repeat(4);
+    const seed = "zqx zqy zqz zqw zqv zqu zqt zqs zqr zqp zqo zqn"; // 12 nonsense words: seed-phrase shape, no key material
+    const { clean, removed } = redact(validateBug({
+      ...BUG,
+      expected: `201 with a lease; the id was ${hex}`,
+      environment: seed,
+      actual: `${aws} then ${aws} again`,
+      error_body: `{"secrets":{"pk":"dummy"},"jwt":"${jwt}","aws":"${aws}"}`,
+    }));
+    const fields = JSON.stringify(clean);
+    for (const bad of [aws, jwt, hex, "dummy", "zqx zqy zqz"]) expect(fields).not.toContain(bad);
+    expect(removed).toEqual(expect.arrayContaining([
+      { field: "actual", kind: "AWS access key", count: 2 },
+      { field: "error_body", kind: "AWS access key", count: 1 },
+      { field: "error_body", kind: "JWT", count: 1 },
+      { field: "error_body", kind: "secrets object", count: 1 },
+      { field: "expected", kind: "long hex secret", count: 1 },
+      { field: "environment", kind: "seed phrase", count: 1 },
+    ]));
+    expect(removed).toHaveLength(6);
+  });
 });
 
 describe("POST /api/v1/reports/bug", () => {
@@ -76,15 +108,27 @@ describe("POST /api/v1/reports/bug", () => {
     expect(filer.comments.length).toBe(1);
     expect(all(env.ctx.db, "SELECT op FROM audit WHERE op LIKE 'report.bug.%'").length).toBe(3);
   });
+  it("redacts the +1 comment and the filed body", async () => {
+    const { env, token, filer } = await setup();
+    const file = () => env.req("POST", "/api/v1/reports/bug", { token, body: REPORT_WITH_COOKIE });
+    expect(await (await file()).json()).toMatchObject({ filed: true });
+    expect(await (await file()).json()).toMatchObject({ filed: false, duplicate_of: filer.issues[0]?.url });
+    expect(filer.comments.length).toBe(1);
+    expectRedactedCookie(filer.issues[0]?.body);
+    expectRedactedCookie(filer.comments[0]?.body);
+  });
   it("falls back to a gh command and form URL without issues: write", async () => {
     const { env, token, filer } = await setup();
     filer.write = false;
-    const j = (await (await env.req("POST", "/api/v1/reports/bug", { token, body: BUG })).json()) as Record<string, string>;
+    const j = (await (await env.req("POST", "/api/v1/reports/bug", { token, body: REPORT_WITH_COOKIE })).json()) as Record<string, unknown>;
     expect(j.filed).toBe(false);
     expect(j.reason).toBe("github-app-lacks-issues-write");
     expect(j.gh_command).toMatch(/^gh issue create --repo shrincsnet\/shrincs\.review /);
     expect(j.form_url).toMatch(/^https:\/\/github\.com\/shrincsnet\/shrincs\.review\/issues\/new\?template=bug\.yml/);
     expect(filer.issues.length).toBe(0);
+    expectRedactedCookie(j.body);
+    expectRedactedCookie(j.gh_command);
+    expect(j.redacted).toContainEqual({ field: "actual", kind: "cookie or session", count: 1 });
   });
   it("rate-limits per person per day", async () => {
     const { env, token } = await setup();
@@ -95,8 +139,8 @@ describe("POST /api/v1/reports/bug", () => {
 
 describe("MCP report_bug", () => {
   const H = { accept: "application/json, text/event-stream", "content-type": "application/json", "mcp-protocol-version": "2025-06-18" };
-  async function call(env: TestEnv, args: unknown, token?: string) {
-    const r = await env.req("POST", "/api/v1/mcp", { key: null, headers: { ...H, ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "report_bug", arguments: args } } });
+  async function call(env: TestEnv, args: unknown, token?: string, headers: Record<string, string> = {}) {
+    const r = await env.req("POST", "/api/v1/mcp", { key: null, headers: { ...H, ...headers, ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "report_bug", arguments: args } } });
     const j = (await r.json()) as { result?: { content: { text: string }[] }; error?: { code: number } };
     return j.error ? { error: j.error } : { data: JSON.parse(j.result?.content[0]?.text ?? "null") as Record<string, unknown> };
   }
@@ -106,7 +150,22 @@ describe("MCP report_bug", () => {
     expect(r.data).toMatchObject({ filed: false });
     expect(String(r.data?.body)).toContain("### Steps to reproduce");
     expect(String(r.data?.gh_command)).toContain("gh issue create");
+    expect(r.data?.form_url).toMatch(/^https:\/\/github\.com\/shrincsnet\/shrincs\.review\/issues\/new\?template=bug\.yml/);
     expect(filer.issues.length).toBe(0);
+  });
+  it("previews, redacted, for a cookie alone; a bearer files", async () => {
+    const { env, token, filer } = await setup();
+    const { cookie } = await env.browserSignIn(502, "reporter2");
+    const preview = await call(env, REPORT_WITH_COOKIE, undefined, { cookie });
+    expect(preview.data).toMatchObject({ filed: false });
+    expect(filer.issues.length).toBe(0);
+    expectRedactedCookie(preview.data?.body);
+    expectRedactedCookie(preview.data?.gh_command);
+    expect(preview.data?.redacted).toEqual(expect.arrayContaining([{ field: "actual", kind: "cookie or session", count: 1 }]));
+    expect((await call(env, REPORT_WITH_COOKIE, token, { cookie })).data).toMatchObject({ filed: true });
+    expect(filer.issues.length).toBe(1);
+    expect(filer.issues[0]?.body).toContain("`reporter1`");
+    expectRedactedCookie(filer.issues[0]?.body);
   });
   it("with a bearer files through the API path; bad input is InvalidParams", async () => {
     const { env, token, filer } = await setup();
