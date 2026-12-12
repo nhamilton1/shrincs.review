@@ -6,7 +6,8 @@ All hosted workflows use only the read-only `GITHUB_TOKEN`. There are no Actions
 | File | Trigger | Jobs |
 |---|---|---|
 | `ci.yml` | `pull_request`, `merge_group`, `push` to `main` and `build/**` | `record-pr` (PR routing and record checks), `check` (full suite), `ci-merge-group` (batch verification), `infra` (OpenTofu formatting and offline validation) |
-| `site.yml` | `push` to `main`; `workflow_dispatch` (both jobs refuse any ref but `main`) | `build` (read-only, uploads `site.tgz`), `site-publish` (runs no repo code; attests `site.tgz` and updates the rolling `site-current` release) |
+| `site.yml` | `push` to `main`; `workflow_dispatch`; every ten minutes when enabled (both jobs require `main`) | `build` (read-only, uploads `site.tgz`), `site-publish` (runs no repo code; attests `site.tgz` and updates the rolling `site-current` release) |
+| `site-freshness.yml` | Every ten minutes when enabled; `workflow_dispatch` on `main` | Checks the published board and leaderboard HTML for snapshots over 15 minutes old; no checkout or token permissions. |
 
 ## Record-only PRs
 
@@ -54,11 +55,16 @@ the verifier's `workflowBlob` with `git hash-object .github/workflows/ci.yml`.
 ## Repository variables used by `site.yml`
 
 `SITE_ORIGIN` (default `https://staging.shrincs.review`), `CONTENT_REPO` and `PLATFORM_REPO` (default: this
-repository), `API_SNAPSHOT_URL` and `SITE_ALLOW_EMPTY_SNAPSHOT`. They are variables, not secrets.
+repository), `API_SNAPSHOT_URL`, `SITE_ALLOW_EMPTY_SNAPSHOT` and `SITE_SCHEDULE_ENABLED`. They are variables, not secrets.
 
 `API_SNAPSHOT_URL` is required. In production it is `https://shrincs.review/api/v1/snapshot`. It must be `https` and
 end in `/api/v1/snapshot`, or the build fails at once (on 2026-12-12 a mistyped value published an empty site four
 times).
+
+Deploy `webhook-ingest` and `site-deployer` with schedule support before setting `SITE_SCHEDULE_ENABLED=true`.
+This enables both scheduled builds and scheduled freshness checks. Manual dispatch remains available on `main`.
+Subscribe to Actions failure notifications for `site freshness`. The monitor checks the public timestamps,
+not workflow success. Like the rebuild, it can run late if the Actions scheduler is delayed.
 
 ## API snapshot
 
@@ -67,7 +73,8 @@ never stops publishing while a good snapshot exists. `scripts/ops/site-snapshot-
 
 | Case | Build |
 |---|---|
-| `API_SNAPSHOT_URL` returns a valid snapshot (3 attempts) | Uses it. |
+| `API_SNAPSHOT_URL` returns a valid snapshot at most five minutes old (3 attempts) | Uses it. |
+| The API only returns older valid data | Publishes with a `Stale API snapshot` warning using the newest valid snapshot available from the API or the published site. |
 | Fetch fails or the snapshot is invalid, and the published site has one | Uses the snapshot the published site was built from, adds a `Stale API snapshot` warning, and publishes. Pages show that snapshot's older time. |
 | Neither | Fails. Nothing is published; the live site stays as it is. |
 | `API_SNAPSHOT_URL` unset, or not `https://…/api/v1/snapshot` | Fails at once. |
@@ -75,7 +82,8 @@ never stops publishing while a good snapshot exists. `scripts/ops/site-snapshot-
 "Valid" is a shape check: the schema string, `generated_at`, `status`, and the `tasks`, `leases`, `audit`, `ledger`,
 `people`, `intake` and `orchestrator_runs` arrays. `tasks` may not be empty once `tasks/` has records or the last
 good snapshot had tasks. `people` may not be empty once there are ledger entries or leases, or the last good snapshot
-had people.
+had people. Both sources must have valid status, task, person and ledger records and a timestamp no more than
+one minute in the future. The five-minute age limit applies only to fresh fetches, never to the fallback.
 
 The last good snapshot comes from the `site-current` release: every build stores the snapshot it used at
 `_build/api-snapshot.json` inside `site.tgz` (and so on the site, for example
@@ -108,8 +116,9 @@ The `site-deployer` Lambda (`infra/lambdas/site-deployer/`) verifies the bundle 
 release. Once T1 is on, a maintainer creates it if it is ever missing (`docs/runbooks/creating-main.md`).
 
 `site-publish` updates the pointer only when the commit is ahead of the published one, or is the same commit with a
-different `site.tgz` (a manual rebuild, e.g. after `SITE_ORIGIN` changes at launch). Behind or diverged commits are
-never published.
+different `site.tgz`, and the run ID is newer. Start a fresh dispatch rather than re-running an old job.
+If an interrupted upload leaves assets but no pointer, restore the last verified pointer from the corresponding
+attested run before dispatching again. An empty release is accepted for bootstrap.
 
 **Private repo:** Artifact Attestations on a private repository need GitHub Enterprise Cloud. Without it
 `site-publish` fails before the public flip; use the operator-only fallback `scripts/site/deploy-manual.sh` (it skips

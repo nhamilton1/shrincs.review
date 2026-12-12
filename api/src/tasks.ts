@@ -50,6 +50,7 @@ export function taskRow(ctx: Ctx, id: string): TaskRow | undefined {
 export interface SlotCounts {
   active: number;
   fulfilled: number;
+  merged?: number;
 }
 
 export function slotCounts(ctx: Ctx, taskId: string): SlotCounts {
@@ -58,6 +59,11 @@ export function slotCounts(ctx: Ctx, taskId: string): SlotCounts {
   return { active: r?.a ?? 0, fulfilled: r?.f ?? 0 };
 }
 
+/** Shared by the board and single-task queries; `l` is the lease being counted. */
+export const MERGED_LEASE_SQL = `l.state = 'fulfilled'
+  AND EXISTS (SELECT 1 FROM submissions s JOIN prs p ON p.pr = s.pr WHERE s.lease = l.id AND s.closing = 1 AND p.state = 'merged')
+  AND NOT EXISTS (SELECT 1 FROM submissions s JOIN prs p ON p.pr = s.pr WHERE s.lease = l.id AND p.state = 'open')`;
+
 /**
  * Fulfilled leases of a task whose work is merged: a closing submission's pull request is recorded as merged (the
  * `pr.merged` webhook event sets `prs.state`) and no pull request linked to the lease is still open (an area review
@@ -65,9 +71,7 @@ export function slotCounts(ctx: Ctx, taskId: string): SlotCounts {
  */
 export function mergedSlots(ctx: Ctx, taskId: string): number {
   return get<{ n: number }>(ctx.db,
-    `SELECT COUNT(*) AS n FROM leases l WHERE l.task = ? AND l.state = 'fulfilled'
-       AND EXISTS (SELECT 1 FROM submissions s JOIN prs p ON p.pr = s.pr WHERE s.lease = l.id AND s.closing = 1 AND p.state = 'merged')
-       AND NOT EXISTS (SELECT 1 FROM submissions s JOIN prs p ON p.pr = s.pr WHERE s.lease = l.id AND p.state = 'open')`, taskId)?.n ?? 0;
+    `SELECT COUNT(*) AS n FROM leases l WHERE l.task = ? AND ${MERGED_LEASE_SQL}`, taskId)?.n ?? 0;
 }
 
 /**
@@ -76,10 +80,10 @@ export function mergedSlots(ctx: Ctx, taskId: string): number {
  * `done` once every slot's work is merged (REQ-403). A slot whose only pull request was closed unmerged keeps the
  * task in `awaiting-outcome`: no policy says when such a slot is offered again.
  */
-export function liveState(ctx: Ctx, t: TaskRow, counts = slotCounts(ctx, t.id)): string {
+export function liveState(ctx: Ctx, t: Pick<TaskRow, "id" | "base_state" | "slots">, counts = slotCounts(ctx, t.id)): string {
   if (t.base_state !== "open") return t.base_state;
   if (t.slots === UNBOUNDED) return "open";
-  if (counts.fulfilled >= t.slots) return mergedSlots(ctx, t.id) >= t.slots ? "done" : "awaiting-outcome";
+  if (counts.fulfilled >= t.slots) return (counts.merged ?? mergedSlots(ctx, t.id)) >= t.slots ? "done" : "awaiting-outcome";
   if (counts.active + counts.fulfilled >= t.slots) return "full";
   return "open";
 }

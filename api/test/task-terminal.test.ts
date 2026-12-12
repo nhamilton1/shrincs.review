@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { loadRepo, type CommonFrontMatter, type GraveyardFrontMatter, type RecordFile, type RepoContent, type ReviewFrontMatter } from "@shrincs/checker";
 import { allAudit } from "../src/audit.ts";
 import { clearDesignation } from "../src/autoreview.ts";
+import { publicBoard } from "../src/board.ts";
 import type { Ctx } from "../src/context.ts";
 import { all, get, run } from "../src/db.ts";
 import { queueSnapshot } from "../src/internal.ts";
@@ -74,9 +75,11 @@ describe("(a) a task is done once every slot's pull request is merged", () => {
     expect(state(env.ctx, "TASK-000001")).toBe("full"); // one slot still held
     await submit(env, b, 312, lb, 22, { closing: true });
     expect(state(env.ctx, "TASK-000001")).toBe("awaiting-outcome"); // second pull request open
+    expect(publicBoard(env.ctx).tasks.find((t) => t.id === "TASK-000001")?.state).toBe("awaiting-outcome");
     expect(mergedSlots(env.ctx, "TASK-000001")).toBe(1);
     await merged(env, 22);
     expect(state(env.ctx, "TASK-000001")).toBe("done");
+    expect(publicBoard(env.ctx).tasks.find((t) => t.id === "TASK-000001")?.state).toBe("done");
   });
 
   it("an area review with a finding pull request still open is not done until that is merged too", async () => {

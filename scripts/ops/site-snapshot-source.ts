@@ -1,9 +1,9 @@
 // Choose the API snapshot a `site.yml` build uses (see .github/workflows/README.md, "API snapshot").
 //
 // 1. API_SNAPSHOT_URL set but not an https URL ending in /api/v1/snapshot: fail at once (a mistyped variable).
-// 2. Fresh: GET API_SNAPSHOT_URL (3 attempts), and it passes the shape check below.
-// 3. Else the last good snapshot: the one the published site was built from, embedded in the `site-current`
-//    release's site.tgz at _build/api-snapshot.json. site.tgz must match the pointer's digest. Warn: stale.
+// 2. Fresh: GET API_SNAPSHOT_URL (3 attempts), valid and at most five minutes old.
+// 3. Else warn and use the newest valid data: the last good snapshot from the digest-checked `site-current`
+//    release or a newer, stale API response (ADR 5097). Never discard good fallback data for its age.
 // 4. Else an empty snapshot, but only when that is explicitly allowed: the repository has no SITE_ORIGIN variable
 //    yet (an unconfigured project) or SITE_ALLOW_EMPTY_SNAPSHOT=true (the very first build of an empty project).
 // 5. Else fail, so an empty site is never published by accident.
@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { TASK_STATES } from "../../checker/src/model.ts";
 import { parsePointer } from "../../infra/lambdas/site-deployer/handler.ts";
 import { untarGz } from "../../infra/lambdas/site-deployer/untar.ts";
 
@@ -46,19 +47,36 @@ export interface ShapeContext {
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 
-/** Minimal shape check: required top-level keys, and non-empty tasks and people once the project has any. */
-export function snapshotProblems(value: unknown, ctx: ShapeContext): string[] {
+/** Both sources must be usable by the board and leaderboards. Age only affects which source we prefer. */
+export function snapshotProblems(value: unknown, ctx: ShapeContext, now: number): string[] {
   if (!isRecord(value)) return ["not a JSON object"];
   const out: string[] = [];
   if (value.schema !== SNAPSHOT_SCHEMA) out.push(`schema is ${JSON.stringify(value.schema)}, expected ${SNAPSHOT_SCHEMA}`);
-  if (typeof value.generated_at !== "string" || !Number.isFinite(Date.parse(value.generated_at))) out.push("generated_at is missing or not a time");
+  const stamp = value.generated_at;
+  const at = typeof stamp === "string" ? Date.parse(stamp) : NaN;
+  const iso = Number.isFinite(at) ? new Date(at).toISOString() : "";
+  if (!iso || (stamp !== iso && stamp !== iso.replace(".000Z", "Z"))) {
+    out.push("generated_at is missing or not a time");
+  } else if (at > now + 60_000) out.push("generated_at is more than one minute in the future");
   if (!isRecord(value.status)) out.push("status is missing");
+  else if (!isRecord(value.status.protocol) || !isRecord(value.status.budget) ||
+    !Array.isArray(value.status.components) || !Array.isArray(value.status.incidents)) out.push("status is incomplete");
   for (const k of ARRAYS) if (!Array.isArray(value[k])) out.push(`${k} is missing`);
   if (out.length) return out;
   const len = (k: (typeof ARRAYS)[number]) => (value[k] as unknown[]).length;
   if (len("tasks") === 0 && (ctx.contentHasTasks || (ctx.previous?.tasks ?? 0) > 0)) out.push("tasks is empty but the project has tasks");
   if (len("people") === 0 && (len("ledger") > 0 || len("leases") > 0 || (ctx.previous?.people ?? 0) > 0)) out.push("people is empty but the project has people");
+  if (out.length) return out;
+  if (Array.isArray(value.tasks) && !value.tasks.every((t) =>
+    typeof t?.id === "string" && t.id && TASK_STATES.includes(t.state) && count(t.slots) &&
+    count(t.active) && count(t.fulfilled) && Array.isArray(t.holders) && t.holders.length === t.active)) out.push("invalid task or holder counts");
+  if (Array.isArray(value.people) && !value.people.every((p) =>
+    count(p?.id) && typeof p.login === "string" && typeof p.tier === "string")) out.push("invalid person");
+  if (Array.isArray(value.ledger) && !value.ledger.every((e) =>
+    count(e?.person) && count(e.seq) && Number.isSafeInteger(e.centipoints) && typeof e.event === "string" &&
+    typeof e.subject === "string" && typeof e.at === "string" && Number.isFinite(Date.parse(e.at)))) out.push("invalid ledger entry");
   return out;
 }
 
@@ -97,13 +115,14 @@ export interface ResolveInput {
 }
 
 export interface ResolveDeps {
+  now(): number;
   fetchText(url: string): Promise<string>;
   sleep(ms: number): Promise<void>;
 }
 
 export interface Decision {
-  source: "fresh" | "last-good" | "empty" | "fail";
-  /** The snapshot JSON to build with (fresh and last-good only). */
+  source: "fresh" | "last-good" | "stale-api" | "empty" | "fail";
+  /** The snapshot JSON to build with, unless empty or failed. */
   text?: string;
   generatedAt?: string;
   /** GitHub workflow commands (::error::, ::warning::, ::notice::), one line each. */
@@ -113,6 +132,7 @@ export interface Decision {
 const oneLine = (s: string) => s.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
 const EMPTY_HINT = "SITE_ALLOW_EMPTY_SNAPSHOT=true is only for the very first build of an empty project";
 
+/** Retry stale responses, retaining the best valid fallback across all attempts. */
 export async function resolveSnapshot(input: ResolveInput, deps: ResolveDeps): Promise<Decision> {
   const fail = (msg: string): Decision => ({ source: "fail", annotations: [`::error title=API snapshot::${oneLine(msg)}`] });
   const empty = (msg: string, level: "notice" | "warning"): Decision => ({ source: "empty", annotations: [`::${level} title=API snapshot::${oneLine(msg)}`] });
@@ -126,7 +146,12 @@ export async function resolveSnapshot(input: ResolveInput, deps: ResolveDeps): P
 
   const lg = input.lastGood;
   const ctx: ShapeContext = { contentHasTasks: input.contentHasTasks };
-  if (lg.ok && Array.isArray(lg.value.tasks) && Array.isArray(lg.value.people)) ctx.previous = { tasks: lg.value.tasks.length, people: lg.value.people.length };
+  const fallbackProblems = lg.ok ? snapshotProblems(lg.value, ctx, deps.now()) : [];
+  let fallback: { source: "last-good" | "stale-api"; text: string; generatedAt: string; origin: string } | undefined;
+  if (lg.ok && !fallbackProblems.length && Array.isArray(lg.value.tasks) && Array.isArray(lg.value.people)) {
+    ctx.previous = { tasks: lg.value.tasks.length, people: lg.value.people.length };
+    fallback = { source: "last-good", text: lg.text, generatedAt: lg.value.generated_at as string, origin: `the published site ${lg.sha.slice(0, 7)}` };
+  }
 
   let freshProblem = "";
   for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
@@ -138,9 +163,19 @@ export async function resolveSnapshot(input: ResolveInput, deps: ResolveDeps): P
       } catch {
         throw new Error("response is not JSON");
       }
-      const problems = snapshotProblems(value, ctx);
-      if (!problems.length) return { source: "fresh", text, generatedAt: (value as { generated_at: string }).generated_at, annotations: [] };
-      freshProblem = `invalid snapshot: ${problems.join("; ")}`;
+      const now = deps.now();
+      const problems = snapshotProblems(value, ctx, now);
+      if (problems.length) {
+        freshProblem = `invalid snapshot: ${problems.join("; ")}`;
+      } else {
+        const generatedAt = (value as { generated_at: string }).generated_at;
+        const at = Date.parse(generatedAt);
+        if (now - at <= 5 * 60_000) return { source: "fresh", text, generatedAt, annotations: [] };
+        freshProblem = `snapshot generated ${generatedAt} is over five minutes old`;
+        if (!fallback || at > Date.parse(fallback.generatedAt)) {
+          fallback = { source: "stale-api", text, generatedAt, origin: "the API" };
+        }
+      }
     } catch (e) {
       freshProblem = (e as Error).message;
     }
@@ -148,21 +183,14 @@ export async function resolveSnapshot(input: ResolveInput, deps: ResolveDeps): P
   }
   freshProblem = `${input.url}: ${freshProblem}`;
 
-  if (lg.ok) {
-    const problems = snapshotProblems(lg.value, { contentHasTasks: input.contentHasTasks });
-    if (!problems.length) {
-      const at = lg.value.generated_at as string;
-      return {
-        source: "last-good",
-        text: lg.text,
-        generatedAt: at,
-        annotations: [`::warning title=Stale API snapshot::${oneLine(`${freshProblem}. Building with the last good snapshot, generated ${at}, from the published site ${lg.sha.slice(0, 7)}. Pages show that time.`)}`],
-      };
-    }
-    freshProblem += `; the published snapshot is invalid too: ${problems.join("; ")}`;
-  } else {
-    freshProblem += `; no last good snapshot: ${lg.reason}`;
+  if (fallback) {
+    const { source, text, generatedAt, origin } = fallback;
+    return {
+      source, text, generatedAt,
+      annotations: [`::warning title=Stale API snapshot::${oneLine(`${freshProblem}. Building with the last good snapshot, generated ${generatedAt}, from ${origin}. Pages show that time.`)}`],
+    };
   }
+  freshProblem += lg.ok ? `; the published snapshot is invalid too: ${fallbackProblems.join("; ")}` : `; no last good snapshot: ${lg.reason}`;
   if (input.allowEmpty) return empty(`${freshProblem}. Building with the empty API snapshot (explicitly allowed).`, "warning");
   return fail(`${freshProblem}. Not publishing a site without API data; the live site stays as it is. ${EMPTY_HINT}.`);
 }
@@ -198,7 +226,7 @@ async function main(): Promise<number> {
       contentHasTasks: contentHasTasks(resolve(arg("--content-root") ?? ".")),
       lastGood: readLastGood(lastGoodDir),
     },
-    { fetchText, sleep: (ms) => new Promise((r) => setTimeout(r, ms)) },
+    { now: Date.now, fetchText, sleep: (ms) => new Promise((r) => setTimeout(r, ms)) },
   );
   for (const a of decision.annotations) console.log(a);
   if (decision.source === "fail") return 1;

@@ -17,9 +17,11 @@
 #   API_SNAPSHOT_URL  public URL of GET /api/v1/snapshot (production: https://shrincs.review/api/v1/snapshot); must
 #                  be https and end in /api/v1/snapshot, or the build fails at once
 #   SITE_ALLOW_EMPTY_SNAPSHOT  "true" only for the very first build of an empty project (see below)
+#   SITE_SCHEDULE_ENABLED  enable after deploying schedule support in webhook-ingest and site-deployer
 #
 # API snapshot (owner decision 2026-12-12, ADR 5097; scripts/ops/site-snapshot-source.ts):
-#   fresh snapshot from API_SNAPSHOT_URL, valid        -> build with it
+#   valid API snapshot at most five minutes old        -> build with it
+#   only older valid data available                    -> warn and use the newer of the API and published snapshots
 #   fetch fails or snapshot invalid, last good exists  -> build with the snapshot the published site was built from
 #                                                         (site-current site.tgz, _build/api-snapshot.json), warn
 #                                                         "Stale API snapshot" and publish; pages show its older time
@@ -36,13 +38,15 @@ on:
       - main
   # Manual rebuild (e.g. after the SITE_ORIGIN variable changes at launch). Both jobs refuse any ref but main.
   workflow_dispatch:
+  schedule:
+    - cron: "3,13,23,33,43,53 * * * *"
 
 permissions:
   contents: read
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.SITE_SCHEDULE_ENABLED == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -96,7 +100,7 @@ jobs:
 
   site-publish:
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.SITE_SCHEDULE_ENABLED == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:
@@ -127,14 +131,25 @@ jobs:
           set -euo pipefail
           cp "$BUNDLE" site.tgz.sigstore.json
           printf '{"sha":"%s","run_id":%s,"digest":"sha256:%s"}\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$DIGEST" > site-current.json
-          if gh release view site-current --repo "$REPO" > /dev/null 2>&1; then
+          if assets="$(gh release view site-current --repo "$REPO" --json assets --jq '.assets | length')"; then
             # Only move forward: publish when this commit is ahead of the published one, or is the same commit
             # rebuilt with a different site.tgz (e.g. a workflow_dispatch after SITE_ORIGIN changed). Refuse
             # anything behind or diverged (a newer run won the race).
-            gh release download site-current --repo "$REPO" --pattern site-current.json --output previous.json --clobber || true
-            if [ -s previous.json ]; then
+            # A maintainer can bootstrap an empty release under T1. A partial release must have a valid pointer.
+            if [ "$assets" != 0 ]; then
+              gh release download site-current --repo "$REPO" --pattern site-current.json --output previous.json --clobber
+              jq -se 'length == 1 and (.[0] |
+                (.sha | test("^[0-9a-f]{40}$")) and
+                (.digest | test("^sha256:[0-9a-f]{64}$")) and
+                (.run_id | type == "number" and . > 0 and . <= 9007199254740991 and . == floor))' previous.json > /dev/null ||
+                { echo "::error::site-current pointer is invalid"; exit 1; }
               prev="$(jq -r .sha previous.json)"
               prev_digest="$(jq -r .digest previous.json)"
+              prev_run="$(jq -r '.run_id | floor' previous.json)"
+              if [ "$GITHUB_RUN_ID" -le "$prev_run" ]; then
+                echo "::notice::run $GITHUB_RUN_ID is not newer than published run $prev_run; not publishing"
+                exit 0
+              fi
               if [ "$prev" = "$GITHUB_SHA" ]; then
                 if [ "$prev_digest" = "sha256:$DIGEST" ]; then
                   echo "::notice::site.tgz for $GITHUB_SHA is unchanged; not publishing"

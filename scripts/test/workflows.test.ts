@@ -184,10 +184,13 @@ describe("workflow files", () => {
   it("site.yml: read-only build, separate publish job that runs no repo code (T-25)", () => {
     const wf = parsed.get("site.yml")!;
     const on = wf.on as Record<string, { branches?: string[] }>;
-    expect(Object.keys(on).sort()).toEqual(["push", "workflow_dispatch"]);
+    expect(Object.keys(on).sort()).toEqual(["push", "schedule", "workflow_dispatch"]);
     expect(on.push!.branches).toEqual(["main"]);
+    expect(wf.on).toMatchObject({ schedule: [{ cron: "3,13,23,33,43,53 * * * *" }] });
     // Manual dispatch can target any branch, so both jobs refuse non-main refs.
-    for (const id of ["build", "site-publish"]) expect(wf.jobs![id]!.if, id).toBe("github.ref == 'refs/heads/main'");
+    for (const id of ["build", "site-publish"]) {
+      expect(wf.jobs![id]!.if, id).toBe("github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.SITE_SCHEDULE_ENABLED == 'true')");
+    }
     const build = wf.jobs!.build!;
     expect(build.permissions).toEqual({ contents: "read" });
     const pub = wf.jobs!["site-publish"]!;
@@ -208,6 +211,8 @@ describe("workflow files", () => {
     // Same commit with a new digest republishes; behind/diverged never does.
     expect(script).toContain('if [ "$prev" = "$GITHUB_SHA" ]');
     expect(script).toContain('if [ "$status" != "ahead" ]');
+    expect(script).toContain('"$GITHUB_RUN_ID" -le "$prev_run"');
+    expect(script).not.toContain("site-current.json --output previous.json --clobber || true");
     // Ruleset T1-protected-tags-site-current has maintainers as its only bypass (ADR 5091): the job changes release
     // assets only and never writes a git ref, so it does not depend on a bypass for GITHUB_TOKEN.
     expect(script).not.toMatch(/git\/refs|git push|gh api -X (PATCH|POST|DELETE)|--method (PATCH|POST|DELETE)/);
@@ -234,6 +239,13 @@ describe("workflow files", () => {
     const { EMBEDDED_SNAPSHOT } = await import("../ops/site-snapshot-source.ts");
     expect(steps[idx("embed the API snapshot this build used")]!.run).toContain(`site/dist/${EMBEDDED_SNAPSHOT}`);
     expect(raw.get("site.yml")).not.toContain("building with the empty API snapshot");
+  });
+
+  it("gates scheduled freshness checks with the site build while allowing manual checks on upstream main", () => {
+    const monitor = parsed.get("site-freshness.yml")!;
+    expect(Object.keys(monitor.on as Record<string, unknown>).sort()).toEqual(["schedule", "workflow_dispatch"]);
+    const buildGate = parsed.get("site.yml")!.jobs!.build!.if;
+    expect(monitor.jobs!["check-pages"]!.if).toBe(`github.repository == 'shrincsnet/shrincs.review' && ${buildGate}`);
   });
 
   it("site-deployer expectations match what site.yml produces", async () => {

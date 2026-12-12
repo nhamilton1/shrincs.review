@@ -196,9 +196,9 @@ describe("attestation verification", () => {
   it("rejects the wrong repository", () => reject({ digest: DIGEST, id: { repo: "attacker/shrincs.review" } }, /^identity/));
   it("rejects the wrong issuer", () => reject({ digest: DIGEST, id: { issuer: "https://accounts.example.com" } }, /^identity: issuer/));
   it("rejects a self-hosted runner", () => reject({ digest: DIGEST, id: { runner: "self-hosted" } }, /runner environment/));
-  it("rejects a trigger other than push or workflow_dispatch", () => reject({ digest: DIGEST, id: { trigger: "pull_request" } }, /build trigger/));
-  it("accepts a workflow_dispatch run on main", () => {
-    expect(verifyAttestation(makeBundle({ digest: DIGEST, id: { trigger: "workflow_dispatch" } }), expected(DIGEST), ROOTS).sha).toBe(SHA1);
+  it("rejects a pull request trigger", () => reject({ digest: DIGEST, id: { trigger: "pull_request" } }, /build trigger/));
+  it.each(["schedule", "workflow_dispatch"])("accepts a %s run on main", (trigger) => {
+    expect(verifyAttestation(makeBundle({ digest: DIGEST, id: { trigger } }), expected(DIGEST), ROOTS).sha).toBe(SHA1);
   });
   it("rejects a commit other than the pointer's", () => reject({ digest: DIGEST, id: { sha: SHA2 } }, /source commit/));
   it("rejects a run other than the pointer's", () => reject({ digest: DIGEST, id: { runId: 1 } }, /run .* is not run 4242/));
@@ -444,6 +444,22 @@ describe("deploy", () => {
     // An edited pointer naming an older attested build of the same commit is refused.
     s.github.publish({ sha: SHA1, runId: 4242, files: SITE_V1 });
     expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "rejected", code: "stale-run" });
+  });
+
+  it("lets scheduled refreshes expire naturally but still invalidates a new commit", async () => {
+    const s = setup();
+    const publish = (sha: string, runId: number) => s.github.publish({
+      sha, runId, files: { "index.html": `snapshot ${runId}` },
+      bundle: (digest) => makeBundle({ digest, id: { sha, runId, trigger: "schedule" } }),
+    });
+    publish(SHA1, 4242);
+    expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", invalidated: 2 });
+    publish(SHA1, 4243);
+    expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", uploaded: 1, invalidated: 0 });
+    s.github.status[`${SHA1}...${SHA2}`] = "ahead";
+    publish(SHA2, 4244);
+    expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", invalidated: 2 });
+    expect(s.invalidations).toHaveLength(2);
   });
 
   it("refuses an older attested build that is still ahead (pointer substitution)", async () => {

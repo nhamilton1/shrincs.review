@@ -5,7 +5,7 @@ import "../../../styles/pages-board.css";
 import type { GetStaticPaths } from "astro";
 import Base from "../../../layouts/Base.astro";
 import Leaderboard from "../../../components/Leaderboard.astro";
-import SnapshotNote from "../../../components/SnapshotNote.astro";
+import BoardFreshness from "../../../components/board/BoardFreshness.astro";
 import { REVIEWER_MIN, TRACKS, WINDOWS, type TrackKey, type WindowKey } from "../../../lib/data.ts";
 
 export const getStaticPaths = (() =>
@@ -17,7 +17,7 @@ const span = WINDOWS[window].label.toLowerCase();
 const href = (w: string) => (board === "overall" && w === "all" ? "/leaderboards/" : `/leaderboards/${board}/${w}/`);
 const others = (Object.keys(WINDOWS) as WindowKey[]).filter((w) => w !== window);
 ---
-<Base title={`Leaderboard: ${label}, ${span}`}>
+<Base title={`Leaderboard: ${label}, ${span}`} scripts={["/js/board-freshness.js"]}>
   <div class="page-head">
     <h1>{label}, {span}</h1>
     {board === "reviewers" ? (
@@ -28,8 +28,8 @@ const others = (Object.keys(WINDOWS) as WindowKey[]).filter((w) => w !== window)
         with negative entries and reversals included. Only tier T1 and above are ranked; others still get named credit on each item.</p>
     )}
   </div>
+  <BoardFreshness />
   <Leaderboard board={board} window={window} label={`${label}, ${span}`} />
-  <SnapshotNote />
   <p class="note" data-lb-windows>Other time windows of this board: {others.map((w, i) => <>{i > 0 && " · "}<a href={href(w)}>{WINDOWS[w].label}</a></>)}.
     Every board is on the <a href="/leaderboards/">Leaderboard</a> page.</p>
 </Base>

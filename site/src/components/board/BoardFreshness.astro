@@ -1,0 +1,15 @@
+---
+import Time from "../Time.astro";
+import SnapshotNote from "../SnapshotNote.astro";
+import { snapshotMissing, snapshotTime } from "../../lib/data.ts";
+
+interface Props { tasks?: boolean }
+const { tasks = false } = Astro.props;
+---
+{snapshotMissing ? <SnapshotNote /> : (
+  <p class="note bd-freshness" data-snapshot-time={snapshotTime}>
+    {tasks ? "Tasks grouped as of " : "Rankings as of "}<Time iso={snapshotTime} />.
+    {tasks && <span data-slot-update></span>}
+    <span role="status">{" "}<a hidden data-new-snapshot href={Astro.url.pathname}>Refresh for a newer snapshot</a></span>
+  </p>
+)}

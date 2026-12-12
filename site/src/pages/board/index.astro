@@ -7,7 +7,7 @@ import Base from "../../layouts/Base.astro";
 import ActivityList from "../../components/ActivityList.astro";
 import BoardView from "../../components/BoardView.astro";
 import FollowUpList from "../../components/FollowUpList.astro";
-import SnapshotNote from "../../components/SnapshotNote.astro";
+import BoardFreshness from "../../components/board/BoardFreshness.astro";
 import { activity, openFollowUps, tasks } from "../../lib/data.ts";
 import { BOARD_FACETS, boardTotals, columnCap, facetHref, facetRows, type BoardFacet } from "../../lib/board.ts";
 import { plural } from "../../lib/format.ts";
@@ -17,7 +17,7 @@ const FOLLOW_UPS = 10;
 const totals = boardTotals(tasks);
 const facets: [BoardFacet, readonly string[]][] = [["kind", TASK_KINDS], ["track", SKILL_TRACKS], ["state", TASK_STATES]];
 ---
-<Base title="Task board" description="Every review task by state, who holds it, and the latest activity." feed={{ href: "/activity/tasks.xml", title: "Task activity" }}>
+<Base title="Task board" scripts={["/js/board-freshness.js"]} description="Every review task by state, who holds it, and the latest activity." feed={{ href: "/activity/tasks.xml", title: "Task activity" }}>
   <div class="page-head">
     <h1>Task board</h1>
     <p class="lede">Every task by state. Tasks are files in the repo, handed out by the task API as time-limited leases.
@@ -27,8 +27,10 @@ const facets: [BoardFacet, readonly string[]][] = [["kind", TASK_KINDS], ["track
   <section aria-labelledby="tasks-h" data-board-section>
     <div class="section-head">
       <h2 id="tasks-h">Tasks by state</h2>
-      <p data-board-count>{plural(totals.tasks, "task")} · {totals.leased} of {plural(totals.slots, "slot")} leased{totals.fulfilled > 0 && ` · ${totals.fulfilled} fulfilled`}</p>
+      <p data-board-count data-live-tasks={tasks.filter((t) => t.live).map((t) => t.id).join(" ")}
+        data-local-slots={JSON.stringify(tasks.filter((t) => !t.live).map((t) => [t.id, t.slots]))}>{plural(totals.tasks, "task")} · {totals.leased} of {plural(totals.slots, "slot")} leased{totals.fulfilled > 0 && ` · ${totals.fulfilled} fulfilled`}</p>
     </div>
+    <BoardFreshness tasks />
     <details class="fold bd-filter" data-board-filter>
       <summary>Filter by kind, track or state</summary>
       {facets.map(([facet, values]) => (
@@ -44,7 +46,6 @@ const facets: [BoardFacet, readonly string[]][] = [["kind", TASK_KINDS], ["track
       <p>Tasks are the task definitions in <code>tasks/</code> plus tasks known only to the task API. A slot is one concurrent lease that a task allows.
         “Leased” counts active leases; “fulfilled” counts leases whose work was submitted. A column shows its first {plural(columnCap(), "task")} at most; “Show all” opens the full list.</p>
     </details>
-    <SnapshotNote />
   </section>
 
   <section aria-labelledby="board-fu-h" class="section bd-follow-ups" data-follow-ups-section>

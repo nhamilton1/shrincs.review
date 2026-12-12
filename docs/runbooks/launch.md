@@ -90,6 +90,10 @@ Variables used below: `$REPO=shrincsnet/shrincs.review`, `$ZONE_ID` (the existin
     does not end in `/api/v1/snapshot`; `SITE_ALLOW_EMPTY_SNAPSHOT` must stay unset) and publish a new build: run the `site` workflow (`workflow_dispatch` on `main`) or merge a new commit. Re-running
     an old run reuses its old variables. The deployer accepts the same SHA when the digest changes. Check the
     deployer log for `site-deployer.deployed`, and that pages carry `https://shrincs.review` canonical links.
+    Verify `GET /api/v1/board` serves `shrincs-board/1`. After both `webhook-ingest` and `site-deployer` accept
+    scheduled runs, set `SITE_SCHEDULE_ENABLED=true`. Verify a scheduled publication advances `data-snapshot-time`
+    on `/board/` and `/leaderboards/` without a new commit. Enable Actions failure notifications and check
+    `site freshness`. Disable the schedule flag before rolling back to a verifier without schedule support.
 15. [ ] Rollback (only if needed): `infra/docs/runbooks/cutover.md` step 6 (three Squarespace records, never `dev`).
     Restore the apex CAA saved in step 11 (the MX was never changed). Then undo 12a (set `SITE_ORIGIN` and `API_BASE` back to the staging origin in `/etc/shrincs/api.env` over SSM and
     restart `shrincs-api`) and 14 (set the `SITE_ORIGIN` and `API_SNAPSHOT_URL` variables back and republish).
