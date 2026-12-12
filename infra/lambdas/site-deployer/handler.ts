@@ -16,8 +16,8 @@ export const BUNDLE_ASSET = "site.tgz.sigstore.json";
 export const MAIN_REF = "refs/heads/main";
 export const MAX_POINTER_BYTES = 4096;
 export const MAX_BUNDLE_BYTES = 1024 * 1024;
-/** Above this many HTML paths a single `/*` invalidation is cheaper (CloudFront bills per path). */
-export const MAX_INVALIDATION_PATHS = 1000;
+/** Preserve the asset cache for small edits. CloudFront's 1,000 free invalidation paths are per month, not per publish. */
+export const MAX_INVALIDATION_PATHS = 10;
 
 export interface ReleaseAsset {
   id: number;

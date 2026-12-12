@@ -265,8 +265,9 @@ resource "aws_budgets_budget" "bedrock" {
   time_unit    = "MONTHLY"
 
   cost_filter {
+    # Marketplace bills the configured Opus model under its own service name in Cost Explorer.
     name   = "Service"
-    values = ["Amazon Bedrock"]
+    values = ["Amazon Bedrock", "Claude Opus 5.5 (Amazon Bedrock Edition)"]
   }
 
   notification {

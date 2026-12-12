@@ -64,7 +64,11 @@ describe("budgets: alerts, and only CI/runner work may stall (ADR 5080)", () => 
     expect(root).toMatch(/llm_monthly_cap_usd\s*=\s*var\.llm_monthly_cap_usd/);
     expect(root).toMatch(/monthly_cap_usd\s*=\s*var\.llm_monthly_cap_usd/);
     expect(block("modules/orchestrator/main.tf", "aws_lambda_function", "orchestrator")).toMatch(/ORCHESTRATOR_MONTHLY_CAP_USD\s*=\s*tostring\(var\.monthly_cap_usd\)/);
-    expect(block("modules/observability/main.tf", "aws_budgets_budget", "bedrock")).toMatch(/limit_amount\s*=\s*tostring\(var\.llm_monthly_cap_usd\)/);
+    const budget = block("modules/observability/main.tf", "aws_budgets_budget", "bedrock");
+    expect(budget).toMatch(/limit_amount\s*=\s*tostring\(var\.llm_monthly_cap_usd\)/);
+    const services = budget.match(/name\s*=\s*"Service"\s+values\s*=\s*\[([^\]]+)\]/)?.[1] ?? "";
+    expect(services).toContain('"Amazon Bedrock"');
+    expect(services).toContain('"Claude Opus 5.5 (Amazon Bedrock Edition)"');
   });
 });
 

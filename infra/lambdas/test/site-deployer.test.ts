@@ -344,6 +344,42 @@ const SITE_V2 = { "index.html": "<h1>v2</h1>", "about/index.html": "<p>about</p>
 const now = () => T0;
 
 describe("deploy", () => {
+  it("keeps ten distinct paths targeted and switches to a wildcard at eleven", async () => {
+    const pages = { "a/index.html": "a", "b/index.html": "b", "c.html": "c" };
+    const small = setup();
+    small.github.publish({ sha: SHA1, runId: 4242, files: { ...pages, "index.html": "home" } });
+    await deploy(CFG, small.deps, now);
+    expect(small.invalidations[0]!.paths).toEqual(["/", "/a", "/a/", "/a/index.html", "/b", "/b/", "/b/index.html", "/c", "/c.html", "/index.html"]);
+
+    const large = setup();
+    large.github.publish({ sha: SHA1, runId: 4242, files: { ...pages, "d/index.html": "d" } });
+    await deploy(CFG, large.deps, now);
+    expect(large.invalidations[0]!.paths).toEqual(["/*"]);
+  });
+
+  it("uses one CloudFront wildcard for a typical publish and for bulk HTML removal", async () => {
+    const s = setup();
+    const pages = Object.fromEntries(Array.from({ length: 134 }, (_, i) => [`tasks/${i}/index.html`, "task"]));
+    const home = { "index.html": "home" };
+    s.github.publish({ sha: SHA1, runId: 4242, files: { ...home, ...pages } });
+    // 404 paths including the home page and three aliases per task.
+    expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", invalidated: 1 });
+    s.github.status[`${SHA1}...${SHA2}`] = "ahead";
+    s.github.publish({ sha: SHA2, runId: 4243, files: home });
+    expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", uploaded: 0, deleted: 134, invalidated: 1 });
+    expect(s.invalidations.map((call) => call.paths)).toEqual([["/*"], ["/*"]]);
+  });
+
+  it("skips CloudFront for an asset-only change", async () => {
+    const s = setup();
+    s.github.publish({ sha: SHA1, runId: 4242, files: SITE_V1 });
+    await deploy(CFG, s.deps, now);
+    s.github.status[`${SHA1}...${SHA2}`] = "ahead";
+    s.github.publish({ sha: SHA2, runId: 4243, files: { ...SITE_V1, "favicon.svg": "<svg></svg>" } });
+    expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", uploaded: 1, invalidated: 0 });
+    expect(s.invalidations).toHaveLength(1);
+  });
+
   it("deploys a verified release, then only the changes of a newer one, and never touches data/", async () => {
     const s = setup();
     s.store.objects.set("site/leftover.html", { body: Buffer.from("x"), etag: "z" });

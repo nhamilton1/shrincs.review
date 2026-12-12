@@ -45,8 +45,10 @@ prefix and invalidates CloudFront HTML paths. Everything below that line was lef
   `_astro/*` (Astro content-hashed bundles) `public, max-age=31536000, immutable`; everything else
   `public, max-age=300`. Security headers stay a CloudFront response-headers policy (03 §2.3 A).
 - **Invalidation:** paths for changed or deleted HTML files only (`/x/index.html` → `/x/`, `/x`,
-  `/x/index.html`; `/a.html` → `/a.html`, `/a`). Above 1,000 paths, one `/*` (cache eviction only; it
-  writes nothing). Caller reference `site-<sha>-<run_id>`.
+  `/x/index.html`; `/a.html` → `/a.html`, `/a`). Above 10 distinct paths, send one `/*` instead.
+  [CloudFront bills per path](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/PayingForInvalidation.html);
+  the 1,000 free paths are shared across the month, not renewed per publish. Small edits keep unrelated
+  assets warm; larger publishes evict the whole distribution for one path. Caller reference `site-<sha>-<run_id>`.
 - **Errors:** verification, progression, pointer and unpack failures return `{outcome: "rejected"}` (logged
   for an alarm; retrying can't help). Infrastructure errors throw so Lambda retries.
 - **Trigger:** EventBridge schedule (suggested every 5 minutes) or a manual invoke, reserved concurrency 1.
