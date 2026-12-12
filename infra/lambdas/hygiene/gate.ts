@@ -106,7 +106,8 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   const tierLimit = policy.tiers.tiers[input.author.tier]?.open_prs ?? 0;
   // A throughput profile (ADR 0020) may raise, never lower, the open-PR limit.
   const limit = Math.max(tierLimit, input.author.open_prs_limit ?? 0);
-  if (isRecordPr && !input.author.maintainer && input.author.tier !== "T0" && input.author.open_prs > limit) {
+  // Enforcing the cap on merge groups would block the very merges that bring the author back under the limit.
+  if (input.event === "pull_request" && isRecordPr && !input.author.maintainer && input.author.tier !== "T0" && input.author.open_prs > limit) {
     reasons.add("limit-open-prs");
     close ??= "limit-open-prs";
   }

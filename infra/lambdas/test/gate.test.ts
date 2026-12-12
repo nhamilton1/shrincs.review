@@ -64,6 +64,13 @@ describe("shrincs-gate", () => {
     expect(evaluateGate(base({ author: { tier: "T1", open_prs: 10, maintainer: false } }), policy).close).not.toBe("limit-open-prs");
     expect(evaluateGate(base({ author: { tier: "T1", open_prs: 11, maintainer: false } }), policy).close).toBe("limit-open-prs");
   });
+  it("lets the merge queue drain above the open-PR limit but still checks the lease", () => {
+    const group = base({ event: "merge_group", author: { tier: "T1", open_prs: 11, maintainer: false } });
+    expect(evaluateGate(group, policy).conclusion).toBe("success");
+    const unleased = evaluateGate({ ...group, lease: { ...group.lease, status: "none" } }, policy);
+    expect(unleased.conclusion).toBe("failure");
+    expect(unleased.reasons).toContain("no-lease");
+  });
   it("a throughput profile's open-PR limit raises, never lowers, the tier limit (ADR 0020)", () => {
     expect(evaluateGate(base({ author: { tier: "T1", open_prs: 4, maintainer: false, open_prs_limit: 20 } }), policy).close).not.toBe("limit-open-prs");
     expect(evaluateGate(base({ author: { tier: "T1", open_prs: 21, maintainer: false, open_prs_limit: 20 } }), policy).close).toBe("limit-open-prs");
