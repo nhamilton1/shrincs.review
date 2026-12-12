@@ -211,7 +211,7 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
       return maintainers.has(userId);
     },
     async postCheckRun(run) {
-      await gh.createCheckRun({ name: run.name, head_sha: run.head_sha, status: "completed", conclusion: run.conclusion, completed_at: new Date().toISOString(), output: run.output });
+      await gh.createCheckRun({ ...run, status: "completed", completed_at: new Date().toISOString() });
     },
     async setLabels(n, change) {
       const p = await pull(n);

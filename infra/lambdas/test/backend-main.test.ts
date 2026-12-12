@@ -169,6 +169,60 @@ describe("reaper main", () => {
 });
 
 describe("merge-queue main", () => {
+  it("ignores failed gates, foreign repositories and destroyed groups before any reads", async () => {
+    const f = fakeFetch();
+    const h = makeMergeQueueHandler({ ...base, BROKER_FUNCTION_NAME: "broker-merge", GITHUB_API_BASE: GH },
+      { invoker: new FakeInvoker(), fetch: f, logger: silentLogger });
+    const check = { head_sha: SHA, pull_requests: [], conclusion: "failure", app_slug: "shrincs-review-bot" };
+    await h({ kind: "check_run.completed", check });
+    await h({ kind: "check_run.completed", check: { ...check, conclusion: "success", app_slug: "other" } });
+    await h({ kind: "merge_group.destroyed" });
+    await h({ repo: "other/repo", pr: { number: 1 } });
+    expect(f.requests).toHaveLength(0);
+  });
+
+  it("continues past a typed enqueue refusal, but propagates errors outside that narrow case", async () => {
+    const pulls = [1, 2].map((number) => ({
+      number, node_id: `PR_${number}`, draft: false, state: "open", mergeable: true, changed_files: 1,
+      head: { sha: String(number).repeat(40), ref: `t/TASK-000001/${number}` }, base: { ref: "main" }, labels: [],
+    }));
+    let errors: { type?: string; message: string }[] = [{ type: "UNPROCESSABLE", message: "blocked" }];
+    let rejectLookup = false;
+    let removals: { createdAt: string }[] = [];
+    const f = fakeFetch(
+      gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () => new Response("platform: ['api/**']")),
+      gh("GET", `/repos/${REPO}/pulls`, () => jsonResponse(pulls)),
+      ...pulls.flatMap((p) => [
+        gh("GET", `/repos/${REPO}/pulls/${p.number}`, () => jsonResponse(p)),
+        gh("GET", `/repos/${REPO}/pulls/${p.number}/files`, () => jsonResponse([{ filename: "reviews/REV-000001.md" }])),
+        gh("GET", `/repos/${REPO}/commits/${p.head.sha}/check-runs`, () => jsonResponse({ check_runs: [
+          { id: 9, name: "shrincs-gate", head_sha: p.head.sha, status: "completed", conclusion: "success", app: { slug: "shrincs-review-bot" } },
+        ] })),
+      ]),
+      gh("POST", "/graphql", (r) => {
+        const { query, variables } = JSON.parse(r.body);
+        if (rejectLookup) return jsonResponse({ errors });
+        if (query.includes("mergeQueueEntry") && !query.includes("enqueuePullRequest")) {
+          return jsonResponse({ data: { node: { mergeQueueEntry: null, timelineItems: { nodes: removals } } } });
+        }
+        return variables.id === "PR_1" ? jsonResponse({ errors }) : jsonResponse({ data: { enqueuePullRequest: { mergeQueueEntry: { position: 1, state: "QUEUED" } } } });
+      }),
+    );
+    const h = makeMergeQueueHandler({ ...base, BROKER_FUNCTION_NAME: "broker-merge", GITHUB_API_BASE: GH },
+      { invoker: new FakeInvoker({ "broker-merge": brokerToken }), fetch: f, sleep: async () => {}, logger: silentLogger });
+    expect(await h({})).toMatchObject({ enqueued: [2], skipped: { 1: "enqueue-unprocessable" } });
+    removals = [{ createdAt: "2026-12-11T01:00:00Z" }, { createdAt: "2026-12-11T02:00:00Z" }];
+    expect(await h({ pr: { number: 1 } })).toMatchObject({ enqueued: [], skipped: { 1: "queue-retry-limit" } });
+    removals = [];
+    rejectLookup = true;
+    await expect(h({})).rejects.toThrow(/UNPROCESSABLE/);
+    rejectLookup = false;
+    errors.push({ type: "FORBIDDEN", message: "denied" });
+    await expect(h({})).rejects.toThrow(/FORBIDDEN/);
+    errors = [{ message: "UNPROCESSABLE" }];
+    await expect(h({})).rejects.toThrow(/UNPROCESSABLE/);
+  });
+
   it("reads the platform list from main and enqueues a passing PR through GraphQL", async () => {
     const pr = { number: 1, node_id: "PR_1", draft: false, state: "open", mergeable: true, mergeable_state: "blocked", changed_files: 1, head: { sha: SHA, ref: "t/TASK-000001/3/FND-000010" }, base: { ref: "main" }, labels: [] };
     const gql: string[] = [];
@@ -181,7 +235,7 @@ describe("merge-queue main", () => {
       gh("POST", "/graphql", (r) => {
         const q = JSON.parse(r.body).query as string;
         gql.push(q.includes("enqueuePullRequest") ? "enqueue" : "entry");
-        return jsonResponse(q.includes("enqueuePullRequest") ? { data: { enqueuePullRequest: { mergeQueueEntry: { position: 1, state: "QUEUED" } } } } : { data: { node: { mergeQueueEntry: null } } });
+        return jsonResponse(q.includes("enqueuePullRequest") ? { data: { enqueuePullRequest: { mergeQueueEntry: { position: 1, state: "QUEUED" } } } } : { data: { node: { mergeQueueEntry: null, timelineItems: { nodes: [] } } } });
       }),
     );
     const h = makeMergeQueueHandler({ AWS_REGION: "us-east-1", CONTENT_REPO: REPO, BROKER_FUNCTION_NAME: "broker-merge", GITHUB_API_BASE: GH },

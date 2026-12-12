@@ -27,22 +27,26 @@ export interface CheckRun {
   head_sha: string;
   status: string;
   conclusion: string | null;
+  completed_at?: string | null;
+  external_id?: string | null;
   app: { slug: string } | null;
 }
 
 export interface MergeQueueGithubPort {
   /** GET /repos/{owner}/{repo}/pulls?state=open&base=&sort=created&direction=asc&per_page=&page= */
-  listPulls(q: { state: "open"; base: string; per_page: number; page: number }): Promise<PullSummary[]>;
+  listPulls(q: { state: "open"; base: string; per_page: number; page: number }): Promise<{ pulls: PullSummary[]; lastPage?: number }>;
+  /** GET /repos/{owner}/{repo}/commits/{sha}/pulls; candidates only, not proof of the current head. */
+  listOpenPullNumbers(sha: string): Promise<number[]>;
   /** GET /repos/{owner}/{repo}/pulls/{pull_number} */
   getPull(number: number): Promise<PullDetail>;
   /** GET /repos/{owner}/{repo}/pulls/{pull_number}/files (adapter pages up to GitHub's 3000-file limit). */
   listPullFiles(number: number): Promise<{ filename: string; previous_filename?: string }[]>;
   /** GET /repos/{owner}/{repo}/commits/{ref}/check-runs?check_name= */
   listCheckRunsForRef(ref: string, q: { check_name: string }): Promise<CheckRun[]>;
-  /** GraphQL `node(id:) { ... on PullRequest { mergeQueueEntry { state } } }`; null when not queued. */
-  getMergeQueueEntry(pullRequestId: string): Promise<{ state: string } | null>;
+  /** Current queue membership and the last two removal timestamps for this PR, in one GraphQL read. */
+  getQueueHistory(pullRequestId: string): Promise<{ queued: boolean; removed: string[] } | null>;
   /** GraphQL `enqueuePullRequest(input: {pullRequestId, expectedHeadOid})`. The repo's queue is squash-only. */
-  enqueuePullRequest(input: { pullRequestId: string; expectedHeadOid: string }): Promise<void>;
+  enqueuePullRequest(input: { pullRequestId: string; expectedHeadOid: string }): Promise<"enqueued" | "unprocessable">;
 }
 
 export interface MergeQueueConfig {

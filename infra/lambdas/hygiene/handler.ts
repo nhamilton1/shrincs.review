@@ -36,7 +36,7 @@ export interface GithubPort {
   /** PRs for a head SHA in a merge_group batch. */
   prsForMergeGroup(headSha: string): Promise<number[]>;
   isMaintainer(userId: number): Promise<boolean>;
-  postCheckRun(run: { name: string; head_sha: string; conclusion: "success" | "failure"; output: { title: string; summary: string } }): Promise<void>;
+  postCheckRun(run: { name: string; head_sha: string; external_id: string; conclusion: "success" | "failure"; output: { title: string; summary: string } }): Promise<void>;
   setLabels(number: number, change: { add: string[]; remove: string[] }): Promise<void>;
   close(number: number, reason: string): Promise<void>;
 }
@@ -205,19 +205,26 @@ export async function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): 
     if (current.state !== undefined && current.state !== "open") return res;
     const { pr, decision } = await evaluatePr(deps, "pull_request", n);
     res.evaluated.push(pr.number);
-    await deps.github.postCheckRun({ name: CHECK_NAME, head_sha: pr.head_sha, conclusion: decision.conclusion, output: checkOutput(decision) });
+    await deps.github.postCheckRun({ name: CHECK_NAME, head_sha: pr.head_sha, external_id: `pr:${n}`, conclusion: decision.conclusion, output: checkOutput(decision) });
     if (decision.labels.add.length || decision.labels.remove.length) await deps.github.setLabels(pr.number, decision.labels);
     return res;
   }
   if (event.merge_group) {
+    if (event.kind !== "merge_group.checks_requested") return res;
     // One check run on the synthetic merge-group SHA: success only when every PR in the batch passes.
     const nums = await deps.github.prsForMergeGroup(event.merge_group.head_sha);
     const decisions = await Promise.all(nums.map((n) => evaluatePr(deps, "merge_group", n)));
-    const failing = decisions.filter((x) => x.decision.conclusion === "failure").map((x) => x.pr.number);
+    const failing = decisions.filter((x) => x.decision.conclusion === "failure");
+    const summary = [
+      `prs: ${nums.join(", ") || "unresolved"}`,
+      `failing: ${nums.length ? failing.map((x) => x.pr.number).join(", ") || "none" : "unresolved"}`,
+      ...failing.map(({ pr, decision }) => `pr ${pr.number}: ${decision.reasons.join(", ")}`),
+    ];
     res.evaluated = nums;
     await deps.github.postCheckRun({
-      name: CHECK_NAME, head_sha: event.merge_group.head_sha, conclusion: failing.length === 0 ? "success" : "failure",
-      output: { title: `${CHECK_NAME}: merge group`, summary: "```\n" + `prs: ${nums.join(", ")}\nfailing: ${failing.join(", ") || "none"}` + "\n```" },
+      name: CHECK_NAME, head_sha: event.merge_group.head_sha, external_id: "merge-group",
+      conclusion: nums.length > 0 && failing.length === 0 ? "success" : "failure",
+      output: { title: `${CHECK_NAME}: merge group`, summary: "```\n" + summary.join("\n") + "\n```" },
     });
     return res;
   }
@@ -225,7 +232,7 @@ export async function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): 
   if (event.pr.state !== "open") return res;
   const { pr, decision } = await evaluatePr(deps, "pull_request", event.pr.number);
   res.evaluated.push(pr.number);
-  await deps.github.postCheckRun({ name: CHECK_NAME, head_sha: pr.head_sha, conclusion: decision.conclusion, output: checkOutput(decision) });
+  await deps.github.postCheckRun({ name: CHECK_NAME, head_sha: pr.head_sha, external_id: `pr:${pr.number}`, conclusion: decision.conclusion, output: checkOutput(decision) });
   if (decision.labels.add.length || decision.labels.remove.length) await deps.github.setLabels(pr.number, decision.labels);
   if (decision.close) {
     await deps.github.close(pr.number, decision.close);

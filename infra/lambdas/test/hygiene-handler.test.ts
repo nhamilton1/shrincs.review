@@ -54,7 +54,7 @@ describe("hygiene handler", () => {
     const r = await handleHygiene(ev(), deps);
     expect(r.intake).toEqual(["FND-000010"]);
     expect(calls.checks).toHaveLength(1);
-    expect(calls.checks[0]).toMatchObject({ name: CHECK_NAME, conclusion: "success" });
+    expect(calls.checks[0]).toMatchObject({ name: CHECK_NAME, external_id: "pr:5", conclusion: "success" });
     expect(calls.closed).toEqual([]);
     expect(calls.events[0]).toMatchObject({ type: "pr.opened", pr: 5, submission_gate: "passed", finding: { id: "FND-000010", claimed_severity: "low" } });
   });
@@ -87,6 +87,23 @@ describe("hygiene handler", () => {
     const { deps, calls } = fake();
     await handleHygiene({ kind: "merge_group.checks_requested", delivery: "d2", repo: null, sender: { id: null, login: null }, merge_group: { head_sha: "e".repeat(40), head_ref: "gh-readonly-queue/main/pr-5" } }, deps);
     expect(calls.checks).toEqual([expect.objectContaining({ head_sha: "e".repeat(40), conclusion: "success" })]);
+  });
+  it("fails closed when the merge group cannot be resolved to any PR", async () => {
+    const { deps, calls } = fake({ gh: { prsForMergeGroup: async () => [] } });
+    await handleHygiene({ kind: "merge_group.checks_requested", delivery: "d2", repo: null, sender: { id: null, login: null }, merge_group: { head_sha: "e".repeat(40), head_ref: "unknown" } }, deps);
+    expect(calls.checks[0]).toMatchObject({ external_id: "merge-group", conclusion: "failure", output: { summary: expect.stringContaining("unresolved") } });
+  });
+  it("reports the failing PR and reason only on the requested group check", async () => {
+    const { deps, calls } = fake({ api: { verifyLease: async () => ({ valid: false, reason: "lease-expired", kind: "area-review" }) } });
+    const merge_group = { head_sha: "e".repeat(40), head_ref: "gh-readonly-queue/main/pr-5" };
+    const event = { ...ev("merge_group.checks_requested"), pr: undefined, merge_group };
+    await handleHygiene(event, deps);
+    await handleHygiene({ ...event, kind: "merge_group.destroyed" }, deps);
+    expect(calls.checks).toEqual([expect.objectContaining({
+      head_sha: merge_group.head_sha, conclusion: "failure",
+      output: expect.objectContaining({ summary: expect.stringContaining("pr 5: no-lease") }),
+    })]);
+    expect(calls.closed).toEqual([]);
   });
   it("ignores closed PRs and unrelated actions", async () => {
     const { deps, calls } = fake();

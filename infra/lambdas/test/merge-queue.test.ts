@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { BudgetExhaustedError } from "../lib/github.ts";
 import { isPlatformPath } from "../../../checker/src/pr.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import { MergeQueue, makeHandler, touchesPlatform } from "../merge-queue/handler.ts";
@@ -31,18 +32,20 @@ function setup(prs: FakePr[], over: Partial<MergeQueueDeps["config"]> = {}) {
     github: {
       listPulls: async ({ page, per_page }) => {
         calls.pages.push(page);
-        return prs.slice((page - 1) * per_page, page * per_page);
+        return { pulls: prs.slice((page - 1) * per_page, page * per_page), lastPage: Math.ceil(prs.length / per_page) };
       },
+      listOpenPullNumbers: async (ref) => prs.filter((p) => p.head.sha === ref).map((p) => p.number),
       getPull: async (n) => {
         const p = byNum.get(n)!;
         return { ...p, changed_files: "changed_files" in p ? p.changed_files : p.files.length };
       },
       listPullFiles: async (n) => byNum.get(n)!.files.map((f) => (typeof f === "string" ? { filename: f } : f)),
       listCheckRunsForRef: async (ref) => prs.flatMap((p) => p.checks).filter((c) => c.head_sha === ref),
-      getMergeQueueEntry: async (id) => (prs.find((p) => p.node_id === id)?.queued ? { state: "QUEUED" } : null),
+      getQueueHistory: async (id) => ({ queued: !!prs.find((p) => p.node_id === id)?.queued, removed: [] }),
       enqueuePullRequest: async (i) => {
         calls.enqueued.push(i);
         prs.find((p) => p.node_id === i.pullRequestId)!.queued = true;
+        return "enqueued";
       },
     },
     isPlatformPath: (p) => isPlatformPath(p, policy),
@@ -67,6 +70,85 @@ describe("merge-queue", () => {
     expect(r.enqueued).toEqual([]);
     expect(r.skipped).toEqual({ 1: "queued" });
     expect(calls.enqueued).toHaveLength(1);
+  });
+
+  it("backs off after removal, stops after a second removal and resumes on a fresh gate", async () => {
+    const p = pr(1);
+    const { mq, deps } = setup([p]);
+    const removed = ["2026-12-12T12:01:00Z"];
+    p.checks[0]!.completed_at = "2026-12-12T12:00:00Z";
+    deps.github.getQueueHistory = async () => ({ queued: false, removed });
+    const clock = vi.spyOn(Date, "now");
+    try {
+      clock.mockReturnValue(Date.parse("2026-12-12T12:02:00Z"));
+      expect((await mq.run()).skipped).toEqual({ 1: "queue-cooldown" });
+      clock.mockReturnValue(Date.parse("2026-12-12T12:16:00Z"));
+      expect((await mq.run()).enqueued).toEqual([1]);
+      removed.push("2026-12-12T12:17:00Z");
+      clock.mockReturnValue(Date.parse("2026-12-12T13:00:00Z"));
+      expect((await mq.run()).skipped).toEqual({ 1: "queue-retry-limit" });
+      p.checks.push({ ...p.checks[0]!, id: 99, completed_at: "2026-12-12T12:59:00Z" });
+      expect((await mq.run()).enqueued).toEqual([1]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("targets check and review webhooks without rescanning unrelated PRs or reviving a destroyed group", async () => {
+    const { mq, calls } = setup([pr(1), pr(2), pr(3)]);
+    expect((await mq.run({ kind: "merge_group.destroyed" })).enqueued).toEqual([]);
+    expect((await mq.run({ kind: "pull_request_review.submitted", review: { pr: 2 } })).enqueued).toEqual([2]);
+    expect((await mq.run({ kind: "check_suite.completed", check: { head_sha: sha(4), pull_requests: [1] } })).enqueued).toEqual([]);
+    expect(calls.pages).toEqual([]);
+    // Fork checks often lack associated PR numbers. Match only the head, and still read the real gate.
+    const r = await mq.run({ kind: "check_run.completed", check: { head_sha: sha(3), pull_requests: [] } });
+    expect(r.enqueued).toEqual([3]);
+    expect(r.skipped).toEqual({});
+    expect(calls.pages).toEqual([]);
+  });
+
+  it("never uses another PR's gate on the same SHA to clear a retry hold", async () => {
+    const a = pr(1);
+    const b = pr(2, { head: a.head, checks: [{ ...a.checks[0]!, id: 100, external_id: "pr:2" }] });
+    const { mq } = setup([a, b]);
+    expect(await mq.run()).toMatchObject({ enqueued: [2], skipped: { 1: "gate-missing" } });
+  });
+
+  it("counts refused attempts toward the cap without fetching the next webhook target", async () => {
+    const { mq, deps } = setup([pr(1)], { maxEnqueuePerRun: 1 });
+    deps.github.enqueuePullRequest = async () => "unprocessable";
+    const get = vi.spyOn(deps.github, "getPull");
+    const r = await mq.run({ kind: "check_run.completed", check: { head_sha: sha(1), pull_requests: [1, 2] } });
+    expect(r).toMatchObject({ enqueued: [], truncated: true, skipped: { 1: "enqueue-unprocessable" } });
+    expect(get).not.toHaveBeenCalledWith(2);
+  });
+
+  it("rotates scheduled scans past a full budget of repeatedly rejected PRs", async () => {
+    const { mq, deps } = setup([pr(1), pr(2), pr(3), pr(4)], { maxApiCalls: 12 });
+    const enqueue = deps.github.enqueuePullRequest;
+    deps.github.enqueuePullRequest = async (i) => ["PR_1", "PR_2"].includes(i.pullRequestId) ? "unprocessable" : enqueue(i);
+    const run = (time: string) => mq.run({ source: "aws.events", time });
+    const first = await run("2026-12-12T12:00:00Z");
+    expect(first.skipped).toEqual({ 1: "enqueue-unprocessable", 2: "enqueue-unprocessable" });
+    expect(first.truncated).toBe(true);
+    expect((await run("2026-12-12T12:15:00Z")).enqueued).toEqual([3, 4]);
+  });
+
+  it("reports truncation when file pagination exhausts the HTTP client budget", async () => {
+    const { mq, deps } = setup([pr(1)]);
+    deps.github.listPullFiles = async () => { throw new BudgetExhaustedError(130); };
+    expect(await mq.run()).toMatchObject({ enqueued: [], truncated: true });
+  });
+
+  it("reaches the next candidate on the same page when the physical HTTP budget ran out", async () => {
+    const { mq, deps } = setup([pr(1), pr(2)]);
+    const files = deps.github.listPullFiles;
+    deps.github.listPullFiles = async (n) => {
+      if (n === 1) throw new BudgetExhaustedError(130);
+      return files(n);
+    };
+    expect(await mq.run({ source: "aws.events", time: "2026-12-12T12:00:00Z" })).toMatchObject({ enqueued: [], truncated: true });
+    expect(await mq.run({ source: "aws.events", time: "2026-12-12T12:15:00Z" })).toMatchObject({ enqueued: [2], truncated: true });
   });
 
   it("skips failing, pending, missing, stale-SHA and foreign-App gate checks", async () => {

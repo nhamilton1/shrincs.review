@@ -38,6 +38,8 @@ export class GitHubError extends Error {
     readonly method: string,
     readonly path: string,
     readonly detail: string,
+    /** Only a single typed GraphQL error is safe to classify without parsing message text. */
+    readonly graphqlType?: string,
   ) {
     super(`github ${method} ${path} -> ${status}${detail ? `: ${detail}` : ""}`);
     this.name = "GitHubError";
@@ -348,7 +350,11 @@ export class GitHubClient {
 
   async graphql<T = unknown>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
     const r = await this.request<{ data?: T; errors?: { message: string; type?: string }[] }>("POST", "/graphql", { body: { query, variables } });
-    if (r.data.errors?.length) throw new GitHubError(200, "POST", "/graphql", r.data.errors.map((e) => e.type ?? e.message).join("; ").slice(0, 300));
+    const errors = r.data.errors;
+    if (errors?.length) {
+      const detail = errors.map((e) => e.type ?? e.message).join("; ").slice(0, 300);
+      throw new GitHubError(r.status, "POST", "/graphql", detail, errors.length === 1 ? errors[0]?.type : undefined);
+    }
     return r.data.data as T;
   }
 
