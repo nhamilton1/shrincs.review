@@ -10,6 +10,8 @@ All hosted workflows use only the read-only `GITHUB_TOKEN`. There are no Actions
 
 ## Rules
 
+- Every deployment, including staging, must require both the bot's `shrincs-gate` and GitHub Actions'
+  `ci-merge-group` in the live `main` rules, even with `verify_merge_group_ci = false` (ADR 0036).
 - Every `uses:` is a full 40-character commit SHA from the reviewed list below, with the version as a comment.
   Bumps are normal PRs and need CODEOWNERS approval on `.github/**` (T-24).
 - `permissions: contents: read` at the top. Only `site-publish` gets `contents: write`, `id-token: write` and
@@ -45,9 +47,6 @@ repository), and the optional `API_SNAPSHOT_URL`. They are variables, not secret
 - `site-current.json`: `{"sha": "<commit>", "run_id": <run>, "digest": "sha256:<hex of site.tgz>"}`.
 
 The `site-deployer` Lambda (`infra/lambdas/site-deployer/`) verifies the bundle before it syncs the site to S3.
-
-No `ci.yml` job is a required check; the only required check on `main` is the bot's `shrincs-gate` (ADR 5092,
-`infra/modules/github/README.md`).
 
 `site-publish` changes release assets only. It never moves the `site-current` git tag, which Ruleset
 `T1-protected-tags-site-current` protects with maintainers as the only bypass (ADR 5091). The first run creates the

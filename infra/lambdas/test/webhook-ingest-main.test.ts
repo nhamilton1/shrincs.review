@@ -140,6 +140,18 @@ describe("webhook-ingest main", () => {
     expect(cs.check.pull_requests).toEqual([12]);
   });
 
+  it.each(["in_progress", "completed"])("forwards the merge group run identity to hygiene on workflow_run.%s", async (action) => {
+    const w = world();
+    const run = {
+      id: 17, workflow_id: 448495780, run_number: 20, run_attempt: 2, path: ".github/workflows/ci.yml",
+      head_branch: `gh-readonly-queue/main/pr-12-${"a".repeat(40)}`, head_sha: "c".repeat(40),
+      event: "merge_group", status: action, conclusion: action === "completed" ? "success" : null,
+    };
+    const r = await w.h(event("workflow_run", { action, repository, workflow_run: run }, "d-run-17"));
+    expect(r.statusCode).toBe(202);
+    expect(w.invoker.calls).toMatchObject([{ name: env.HYGIENE_FUNCTION_NAME, payload: { kind: `workflow_run.${action}`, workflow_run: run } }]);
+  });
+
   it("also invokes site-deployer for a workflow_dispatch site run on main (republish), never for other triggers or branches", async () => {
     const cfg = { siteWorkflowPath: ".github/workflows/site.yml", platformRepo: REPO };
     const run = { id: 100, path: ".github/workflows/site.yml", head_branch: "main", head_sha: "e".repeat(40), event: "workflow_dispatch", status: "completed", conclusion: "success" };

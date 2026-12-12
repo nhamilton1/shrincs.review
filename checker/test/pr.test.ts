@@ -86,6 +86,13 @@ describe("path rules (REQ-563) and platform paths (REQ-701/753)", () => {
 describe("renames, tree entries and cut-short file lists", () => {
   const base = { branch: "t/TASK-000001/12/FND-000003", title: "FND-000003 sec: a claim", commits: [{ message: msg() }], taskKind: "area-review" as const };
 
+  it.each(["scripts/check-all.sh", "scripts/test/workflows.test.ts", "tests/e2e/site.spec.ts"])("gates a record PR that also changes %s as platform", (path) => {
+    const files = [{ path: "findings/FND-000003/finding.md", bytes: 100 }, { path, bytes: 10 }];
+    const result = checkPr({ ...base, files }, policy);
+    expect(result.platform).toBe(true);
+    expect(rules(result.issues)).toContain("paths.not-allowed");
+  });
+
   it("adds a removal for each rename's old path", () => {
     expect(withRenameSources([{ path: "a/new.md", status: "renamed", previous: "b/old.md" }, { path: "c.md" }])).toEqual([
       { path: "a/new.md", status: "renamed", previous: "b/old.md" },

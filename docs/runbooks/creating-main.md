@@ -68,14 +68,22 @@ Before you start:
    If `site-publish` fails at the attestation step, the org lacks GitHub Enterprise Cloud for a private repo
    (`.github/apps/README.md`). Use `scripts/site/deploy-manual.sh` until that is fixed, and record it.
 4. [ ] **OWNER** Accept the bot's new permission (Merge queues: Read, plus the `merge_group` event). Follow
-   `.github/apps/README.md`, "Adding Merge queues to an already registered bot". Expected:
-   `{"merge_queues":"read","merge_group":true}` from the check in that section.
+   `.github/apps/README.md`, "Adding Merge queues to an already registered bot".
+   Confirm `merge_queues: read` and `merge_group` on the installation. Before enabling the ADR 0036 verifier,
+   also confirm `actions: read` and `workflow_run`.
 5. [ ] **OWNER** Repo settings, then the rulesets: `infra/modules/github/README.md`, "Manual checklist", steps 1–8
    in order (or `enable_github = true` with the offline admin App, then do step 1 of the checklist by hand). The
    `site-current` release must exist before `T1-protected-tags-site-current` (step 3 above created it). If it is
    ever missing once T1 is on, a maintainer recreates it, because the workflow cannot:
    `gh release create site-current -R $REPO --target main --title site-current --prerelease --latest=false --notes "Rolling pointer; site-current.json names the commit."`
    Then re-run the `site` workflow.
+
+   **Merge-group CI (ADR 0027, [ADR 0036](../adr/0036-verified-merge-group-ci.md)).** Require the bot's
+   `shrincs-gate` and GitHub Actions' `ci-merge-group` (`require_ci_merge_group = true`). Keep both required
+   while validating `verify_merge_group_ci = true`. Production rejects removing the native requirement;
+   any future cutover requires a separate reviewed change and owner acceptance.
+   For rollback, restore and confirm the native requirement on `main` **before** disabling verification or
+   reverting bundles.
 6. [ ] (Optional) Set the deployer's rollback floor to this commit: `min_site_sha = "<SHA>"` in the tfvars. This is
    plan-visible as an in-place change of `module.web_host.aws_lambda_function.deployer` (environment). Apply it
    as a targeted change in the usual infra PR.
@@ -124,7 +132,9 @@ Before you start:
    Expected:
    - `shrincs-gate` **success** on the PR head. The `merge-queue` Lambda enqueues it (no human click). GitHub
      creates a `gh-readonly-queue/main/pr-<n>-<sha>` group. `shrincs-gate` **success** on the group commit (posted by
-     hygiene on `merge_group`). `ci-merge-group` runs there too; it is informational.
+     hygiene on `merge_group`). Record the synthetic group SHA and verify `ci-merge-group` succeeds there.
+     With verification enabled, confirm the group gate waits for the latest matching `ci.yml` run and its
+     current attempt to succeed, including `infra`. The final squash SHA is not the group evidence.
    - The PR is merged by the queue: `gh pr view <n> -R $REPO --json state,mergeCommit` → `MERGED`.
    - `$BASE/findings/<FND-id>` returns 200 with `noindex` within 5 minutes of opening the PR.
    - If the enqueue fails with "Resource not accessible by integration", see ADR 5090 (Merge queues write).
@@ -186,7 +196,7 @@ GraphQL `enqueuePullRequest` mutation. `scripts/maintainer/enqueue-pr.sh` does t
    `expectedHeadOid` makes GitHub reject the enqueue if the head moved after the checks. It needs `gh` (logged in
    as a maintainer with write access) and `jq`. Equivalent by hand:
    `gh api graphql -f query='mutation($id: ID!, $oid: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $oid}) { mergeQueueEntry { position state } } }' -f id=<PR node id> -f oid=<head sha>`.
-4. The queue builds the group; hygiene posts `shrincs-gate` on it; the PR merges as one squash commit. Then run the
+4. Confirm `shrincs-gate` and `ci-merge-group` succeed on the group as in step 9. After the squash merge, run the
    trailer audit (step 10): `bun scripts/audit-main-trailers.ts <merge commit>~1..<merge commit>`.
 
 **The owner's own PRs.** Nobody else can approve them while the owner is the sole maintainer, so the script refuses

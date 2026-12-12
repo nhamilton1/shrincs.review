@@ -94,6 +94,8 @@ export interface GitHubClientOptions {
 }
 
 export interface RequestOptions {
+  /** Make a single HTTP attempt, without retries or automatic redirects that could replay a write. */
+  noRetry?: boolean;
   query?: Record<string, string | number | boolean | undefined>;
   body?: unknown;
   accept?: string;
@@ -289,6 +291,7 @@ export class GitHubClient {
     const url = this.url(o.url ?? path, o.url ? undefined : o.query);
     assertOrgWrite(method, new URL(url).pathname.slice(new URL(this.baseUrl).pathname.replace(/\/+$/, "").length));
     const body = o.body === undefined ? undefined : JSON.stringify(o.body);
+    const maxRetries = o.noRetry ? 0 : this.maxRetries;
     for (let attempt = 0; ; attempt++) {
       if (this.calls >= this.budget) throw new BudgetExhaustedError(this.budget);
       this.calls++;
@@ -302,9 +305,9 @@ export class GitHubClient {
       if (body !== undefined) headers["content-type"] = "application/json";
       let res: Response;
       try {
-        res = await this.fetchFn(url, { method, headers, body, redirect: o.manualRedirect ? "manual" : "follow" });
+        res = await this.fetchFn(url, { method, headers, body, redirect: o.manualRedirect || o.noRetry ? "manual" : "follow" });
       } catch (e) {
-        if (attempt >= this.maxRetries) throw e;
+        if (attempt >= maxRetries) throw e;
         await this.sleep(this.backoff(attempt));
         continue;
       }
@@ -319,11 +322,11 @@ export class GitHubClient {
       const wait = this.rateLimitWait(res, text);
       if (wait !== undefined) {
         if (wait > this.maxWaitMs) throw new RateLimitedError(wait);
-        if (attempt >= this.maxRetries) throw new GitHubError(res.status, method, path, "rate limited");
+        if (attempt >= maxRetries) throw new GitHubError(res.status, method, path, "rate limited");
         await this.sleep(wait);
         continue;
       }
-      if (res.status >= 500 && attempt < this.maxRetries) {
+      if (res.status >= 500 && attempt < maxRetries) {
         await this.sleep(this.backoff(attempt));
         continue;
       }
@@ -470,11 +473,11 @@ export class GitHubClient {
   }
 
   // ---- checks
-  async createCheckRun(input: CheckRunInput): Promise<{ id: number }> {
-    return (await this.request<{ id: number }>("POST", this.r("/check-runs"), { body: input })).data;
+  async createCheckRun(input: CheckRunInput, options: Pick<RequestOptions, "noRetry"> = {}): Promise<{ id: number }> {
+    return (await this.request<{ id: number }>("POST", this.r("/check-runs"), { body: input, noRetry: options.noRetry ?? false })).data;
   }
-  async updateCheckRun(id: number, input: Partial<CheckRunInput>): Promise<void> {
-    await this.request("PATCH", this.r(`/check-runs/${id}`), { body: input });
+  async updateCheckRun(id: number, input: Partial<CheckRunInput>, options: Pick<RequestOptions, "noRetry"> = {}): Promise<void> {
+    await this.request("PATCH", this.r(`/check-runs/${id}`), { body: input, noRetry: options.noRetry ?? false });
   }
 
   // ---- labels (issues API)

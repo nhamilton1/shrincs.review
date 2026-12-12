@@ -81,6 +81,21 @@ describe("shrincs-gate", () => {
   it("closes blank bodies with no-form (REQ-721)", () => {
     expect(evaluateGate(base({ pr: { ...base().pr, body: "  " } }), policy).close).toBe("no-form");
   });
+  it("fails an approved platform PR with a blank body in the merge queue without closing it", () => {
+    const group = base({
+      event: "merge_group",
+      pr: { ...base().pr, branch: "m/gate", title: "infra: update gate", body: "Update gate checks." },
+      commits: [{ sha: "c".repeat(40), message: "infra: update gate\n\nAgent: x/y\nTask: none\nSigned-off-by: A <a@b>\n" }],
+      files: [{ path: "infra/lambdas/hygiene/gate.ts", status: "modified", bytes: 1000 }],
+      contents: {}, lease: { status: "none" },
+      approvals: [{ user_id: 1, tier: "T3", maintainer: true, involved: false }],
+    });
+    expect(evaluateGate(group, policy).conclusion).toBe("success");
+    const d = evaluateGate({ ...group, pr: { ...group.pr, body: " \n\t" } }, policy);
+    expect(d.conclusion).toBe("failure");
+    expect(d.reasons).toEqual(["no-form"]);
+    expect(d.close).toBeNull();
+  });
   it("fails missing trailers", () => {
     const d = evaluateGate(base({ commits: [{ sha: "c".repeat(40), message: "x\n\nAgent: a/b\n" }] }), policy);
     expect(d.conclusion).toBe("failure");

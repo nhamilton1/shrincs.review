@@ -15,7 +15,7 @@ queue, squash message).
 
 | Ruleset | Target | Bypass list | Rules |
 |---|---|---|---|
-| `M-main` | default branch (`main`) | repository role **Admin** (always) | no deletion, no force push; PR required (0 approvals, Code Owners review, dismiss stale approvals, squash only); required check `shrincs-gate` from `shrincs-review-bot`; merge queue (squash) |
+| `M-main` | default branch (`main`) | repository role **Admin** (always) | no deletion, no force push; PR required (0 approvals, Code Owners review, dismiss stale approvals, squash only); `shrincs-gate` from `shrincs-review-bot` plus `ci-merge-group` from GitHub Actions until approved cutover; merge queue (squash) |
 | `B1-orchestrator-branches` | `refs/heads/orchestrator/**` | team `maintainers`, App `shrincs-review-orchestrator` | restrict creations, updates, deletions; block force pushes |
 | `B2-other-branches` | all branches except the default, `orchestrator/**` and `gh-readonly-queue/**` | team `maintainers` | restrict creations, updates, deletions; block force pushes |
 | `T1-protected-tags-protocol` | `refs/tags/protocol-v*` | team `maintainers` | restrict creations, updates, deletions; block force pushes |
@@ -64,8 +64,9 @@ Contributors never get the Admin role. Remove the bypass when a second maintaine
      conversation resolution off; **Allowed merge methods: Squash** only.
    - **Require status checks to pass:** **Require branches to be up to date** off. Add check **`shrincs-gate`**
      with source **`shrincs-review-bot`**, not "any source" (T-22). Add **`ci-merge-group`** with source GitHub
-     Actions as a second required check (ADR 0027, accepted; `require_ci_merge_group = true` sets it); no other `ci.yml`
-     job (`check`, `infra`) is required (ADR 5092). If the picker only lists checks it has seen, open a
+     Actions as a second required check (ADR 0027; production sets `require_ci_merge_group = true`). Neither
+     `check` nor `infra` is a separate required context. The ADR 0036 verifier requires the whole group workflow
+     to succeed, including `infra`. If the picker only lists checks it has seen, open a
      test PR first so that hygiene posts `shrincs-gate` once, then come back.
    - **Require merge queue:** merge method **Squash and merge**; build concurrency **50**; minimum group size
      **1**; maximum group size **50**; wait time to meet minimum group size **15** minutes; **Require all queue
@@ -91,11 +92,17 @@ Contributors never get the Admin role. Remove the bypass when a second maintaine
    gh api repos/shrincsnet/shrincs.review/rules/branches/main --jq '.[].type'
    # expect: deletion, non_fast_forward, pull_request, required_status_checks, merge_queue
    gh api repos/shrincsnet/shrincs.review/rules/branches/main --jq '.[] | select(.type=="required_status_checks") | .parameters.required_status_checks'
-   # expect: [{"context":"shrincs-gate","integration_id":<bot App ID>}]
+   # Through validation expect both contexts, in either order: shrincs-gate (bot App ID), ci-merge-group (GitHub Actions App ID 15368).
    gh api repos/shrincsnet/shrincs.review/rules/branches/main --jq '.[] | select(.type=="merge_queue") | .parameters'
    # expect: merge_method SQUASH, grouping_strategy ALLGREEN, max_entries_to_build 50, max_entries_to_merge 50,
    #         min_entries_to_merge 1, min_entries_to_merge_wait_minutes 15, check_response_timeout_minutes 60
    ```
+
+**[ADR 0036 canary](../../../docs/adr/0036-verified-merge-group-ci.md).** Confirm the installed bot has
+Actions and merge queue read access and `workflow_run` deliveries. Validate with both
+`verify_merge_group_ci = true` and `require_ci_merge_group = true`. Production rejects disabling the
+native requirement. Cutover requires a separate reviewed change. Verify both source-bound checks on
+`main` before disabling verification, reverting bundles or changing `ci.yml`.
 
 **Need `main` first:** M (it targets the default branch, and the merge queue works only there), B2 (it excludes the
 default branch), and the repo squash settings (they are tested by the first merge into `main`). B1 and both T1

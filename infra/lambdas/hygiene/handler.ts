@@ -64,6 +64,10 @@ export interface TaskApiPort {
 
 export interface HygieneDeps {
   policy: Policy;
+  /** Required checks are SHA-scoped. PR events must not publish on a live merge group. */
+  isQueueTip: (sha: string) => Promise<boolean>;
+  /** Retry outstanding queue failures even if this evaluation restores eligibility. */
+  reconcileQueueEligibility?: (pr: PrDetails, revoke: boolean) => Promise<void>;
   github: GithubPort;
   api: TaskApiPort;
   /** `validate` on the merged tree, restricted to changed paths. */
@@ -107,7 +111,8 @@ async function verify(deps: HygieneDeps, pr: PrDetails): Promise<LeaseVerificati
 
 const TEXT = /\.(?:md|ya?ml|json|txt|lean|v|toml|csv)$/;
 
-async function evaluatePr(deps: HygieneDeps, event: "pull_request" | "merge_group", number: number): Promise<{ pr: PrDetails; decision: GateDecision }> {
+/** Evaluate the current PR head without writing checks, labels or intake events. */
+export async function evaluatePr(deps: HygieneDeps, event: "pull_request" | "merge_group", number: number): Promise<{ pr: PrDetails; decision: GateDecision }> {
   const gh = deps.github;
   const pr = await gh.getPr(number);
   const [commits, files, rawApprovals, lease] = await Promise.all([gh.listCommits(number), gh.listFiles(number), gh.listApprovals(number), verify(deps, pr)]);
@@ -181,8 +186,10 @@ export interface HygieneResult {
   evaluated: number[];
   closed: number[];
   intake: string[];
-  /** Set when nothing could be evaluated, e.g. `base-missing` before the default branch exists (ADR 5062). */
-  skipped?: "base-missing";
+  /** `queue-tip` skips only check publication; PR moderation still runs. */
+  skipped?: "base-missing" | "queue-tip" | "inactive-group";
+  merge_group?: "pending" | "success" | "failure";
+  reason?: string;
 }
 
 /** Review actions that change which approvals count, so the gate (e.g. `platform-approval-required`) is re-run. */
@@ -203,11 +210,7 @@ export async function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): 
     if (event.kind === "pull_request_review.submitted" && event.review.state.toLowerCase() === "commented") return res;
     const current = await deps.github.getPr(n);
     if (current.state !== undefined && current.state !== "open") return res;
-    const { pr, decision } = await evaluatePr(deps, "pull_request", n);
-    res.evaluated.push(pr.number);
-    await deps.github.postCheckRun({ name: CHECK_NAME, head_sha: pr.head_sha, external_id: `pr:${n}`, conclusion: decision.conclusion, output: checkOutput(decision) });
-    if (decision.labels.add.length || decision.labels.remove.length) await deps.github.setLabels(pr.number, decision.labels);
-    return res;
+    return handlePrGate(deps, n, event.kind);
   }
   if (event.merge_group) {
     if (event.kind !== "merge_group.checks_requested") return res;
@@ -230,18 +233,40 @@ export async function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): 
   }
   if (!event.pr || !/^pull_request\.(?:opened|reopened|synchronize|edited|ready_for_review|labeled|unlabeled)$/.test(event.kind)) return res;
   if (event.pr.state !== "open") return res;
-  const { pr, decision } = await evaluatePr(deps, "pull_request", event.pr.number);
-  res.evaluated.push(pr.number);
-  await deps.github.postCheckRun({ name: CHECK_NAME, head_sha: pr.head_sha, external_id: `pr:${pr.number}`, conclusion: decision.conclusion, output: checkOutput(decision) });
+  return handlePrGate(deps, event.pr.number, event.kind);
+}
+
+async function handlePrGate(deps: HygieneDeps, number: number, kind: string): Promise<HygieneResult> {
+  const { pr, decision } = await evaluatePr(deps, "pull_request", number);
+  const res: HygieneResult = { evaluated: [pr.number], closed: [], intake: [] };
+  // Only the check is SHA-scoped. Defer a failed lookup until PR-number moderation completes.
+  let invalidationFailure: { error: unknown } | undefined;
+  // The open-PR limit is admission-only. All other holds, including an unreachable lease
+  // service, are binding on a queued entry. Never issue a queue success from a PR event.
+  const revoke = decision.reasons.some(reason => reason !== "ok" && reason !== "limit-open-prs");
+  try {
+    await deps.reconcileQueueEligibility?.(pr, revoke);
+  } catch (error) {
+    invalidationFailure = { error };
+  }
+  let guardFailure: { error: unknown } | undefined;
+  try {
+    if (await deps.isQueueTip(pr.head_sha)) res.skipped = "queue-tip";
+  } catch (error) {
+    guardFailure = { error };
+  }
+  if (!guardFailure && !res.skipped && (!invalidationFailure || decision.conclusion === "failure")) {
+    await deps.github.postCheckRun({ name: CHECK_NAME, head_sha: pr.head_sha, external_id: `pr:${pr.number}`, conclusion: decision.conclusion, output: checkOutput(decision) });
+  }
   if (decision.labels.add.length || decision.labels.remove.length) await deps.github.setLabels(pr.number, decision.labels);
-  if (decision.close) {
+  if (decision.close && !REVIEW_REEVALUATE.test(kind)) {
     await deps.github.close(pr.number, decision.close);
     res.closed.push(pr.number);
   }
   // Record the PR with the Task API (REQ-1211 intake only once submission-gate passed; never for closed PRs).
-  if (!decision.close && /^pull_request\.(?:opened|reopened|synchronize|edited)$/.test(event.kind)) {
+  if (!decision.close && /^pull_request\.(?:opened|reopened|synchronize|edited)$/.test(kind)) {
     const ev = await intakeEvent(deps, pr, decision);
-    if (event.kind === "pull_request.synchronize") ev.type = "pr.synchronized";
+    if (kind === "pull_request.synchronize") ev.type = "pr.synchronized";
     try {
       await deps.api.postEvent(ev);
       if (ev.submission_gate === "passed") res.intake.push(decision.intake!.finding_id);
@@ -249,5 +274,7 @@ export async function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): 
       // The reconciler sweeper retries from GitHub state (REQ-741); never fail the check for this.
     }
   }
+  if (guardFailure) throw guardFailure.error;
+  if (invalidationFailure) throw invalidationFailure.error;
   return res;
 }

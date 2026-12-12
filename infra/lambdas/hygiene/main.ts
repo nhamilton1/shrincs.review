@@ -3,6 +3,7 @@
 // Discussions: the current handler creates none, so the DISCUSSION_QUEUE_URL token bucket is not used yet (ADR 5025);
 // SQS records reaching this function are logged and acknowledged.
 import { LambdaInvoker } from "../lib/aws/lambda.ts";
+import { S3ObjectStore } from "../lib/aws/s3.ts";
 import { CachedSecretStore } from "../lib/aws/secrets.ts";
 import { BrokerTokenSource } from "../lib/broker-client.ts";
 import { DEFAULT_REPO, intEnv, makeLogger, readEnv, type Logger } from "../lib/env.ts";
@@ -11,10 +12,13 @@ import type { FetchLike, FunctionInvoker, SecretStore, TokenSource } from "../li
 import { TaskApiClient } from "../lib/task-api.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import { HeadTrees, PeopleCache, TrustedConfigLoader, makeGithubPort, makeTaskApiPort, validateHeadTree } from "./adapters.ts";
-import { handleHygiene, type HygieneResult } from "./handler.ts";
+import { handleHygiene, type HygieneDeps, type HygieneResult } from "./handler.ts";
+import type { QueueCheckpoint } from "./queue-attempt.ts";
+import { reconcileQueueEligibility, requireNativeQueueCi, reconcileQueueGate } from "./queue-gate.ts";
+import { isQueueTip } from "./queue-identity.ts";
 
 export const REQUIRED_ENV = ["CONTENT_REPO", "TASK_API_BASE", "INTERNAL_HMAC_SECRET_ARN", "BROKER_FUNCTION_NAME", "AWS_REGION"] as const;
-export const OPTIONAL_ENV = ["DEFAULT_BRANCH", "GITHUB_API_BASE", "GITHUB_CALL_BUDGET", "DISCUSSION_QUEUE_URL"] as const;
+export const OPTIONAL_ENV = ["DEFAULT_BRANCH", "GITHUB_API_BASE", "GITHUB_CALL_BUDGET", "DISCUSSION_QUEUE_URL", "VERIFY_MERGE_GROUP_CI", "QUEUE_CI_BUCKET"] as const;
 
 export type HygieneConfig = Record<(typeof REQUIRED_ENV)[number], string> & Partial<Record<(typeof OPTIONAL_ENV)[number], string>>;
 
@@ -27,6 +31,7 @@ export interface HygienePorts {
   invoker: FunctionInvoker;
   /** Override the broker token source (tests). */
   tokens?: TokenSource;
+  queueStore?: QueueCheckpoint["store"];
   fetch?: FetchLike;
   sleep?: (ms: number) => Promise<void>;
   scratchDir?: string;
@@ -40,6 +45,12 @@ interface SqsEvent {
 const isSqs = (e: unknown): e is SqsEvent => !!e && typeof e === "object" && Array.isArray((e as SqsEvent).Records);
 
 export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
+  const verifyCi = cfg.VERIFY_MERGE_GROUP_CI === "true";
+  if (cfg.VERIFY_MERGE_GROUP_CI !== undefined && !verifyCi && cfg.VERIFY_MERGE_GROUP_CI !== "false") {
+    throw new Error("hygiene: invalid VERIFY_MERGE_GROUP_CI");
+  }
+  if (verifyCi && !cfg.QUEUE_CI_BUCKET) throw new Error("hygiene: missing QUEUE_CI_BUCKET");
+  const checkpoint = verifyCi ? { bucket: cfg.QUEUE_CI_BUCKET!, store: ports.queueStore ?? new S3ObjectStore() } : undefined;
   const log = ports.logger ?? makeLogger({ fn: "hygiene" });
   const tokens = ports.tokens ?? new BrokerTokenSource(ports.invoker, cfg.BROKER_FUNCTION_NAME);
   const api = new TaskApiClient({ base: cfg.TASK_API_BASE, secret: () => ports.secrets.getString(cfg.INTERNAL_HMAC_SECRET_ARN), fetch: ports.fetch, sleep: ports.sleep });
@@ -61,14 +72,25 @@ export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
     const gh = new GitHubClient({ tokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: ports.fetch, sleep: ports.sleep, budget });
     const trees = new HeadTrees(gh, ports.scratchDir);
     try {
-      const trusted = await trustedLoader.load(gh);
-      const res = await handleHygiene(event, {
-        policy: trusted.policy,
-        github: makeGithubPort(gh, trees, trusted, event),
-        api: makeTaskApiPort(api, gh, people, trusted, event),
-        validateTree: (sha, paths) => validateHeadTree(trees, trusted, sha, paths),
-        repoUrl: `https://github.com/${cfg.CONTENT_REPO}`,
-      });
+      if (event.merge_group && event.kind !== "merge_group.checks_requested") return { evaluated: [], closed: [], intake: [] };
+      if (event.workflow_run && !checkpoint) return { evaluated: [], closed: [], intake: [] };
+      if (event.merge_group && !verifyCi) await requireNativeQueueCi(gh);
+      // Queue notifications must fence older attempts even when policy is unavailable.
+      const loadDeps = async (): Promise<HygieneDeps> => {
+        const trusted = await trustedLoader.load(gh);
+        return {
+          policy: trusted.policy,
+          isQueueTip: (sha: string) => isQueueTip(gh, sha),
+          reconcileQueueEligibility: checkpoint ? (pr, revoke) => reconcileQueueEligibility(gh, pr, checkpoint, revoke) : undefined,
+          github: makeGithubPort(gh, trees, trusted, event),
+          api: makeTaskApiPort(api, gh, people, trusted, event),
+          validateTree: (sha: string, paths: string[]) => validateHeadTree(trees, trusted, sha, paths),
+          repoUrl: `https://github.com/${cfg.CONTENT_REPO}`,
+        };
+      };
+      const res = checkpoint && (event.merge_group || event.workflow_run)
+        ? await reconcileQueueGate(gh, event, loadDeps, checkpoint)
+        : await handleHygiene(event, await loadDeps());
       log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, github_calls: gh.used });
       return res;
     } catch (e) {

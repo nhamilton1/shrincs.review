@@ -14,7 +14,8 @@ enable_runner_fleet = false
 enable_orchestrator = false
 enable_auto_reviewer = false # ADR 0035: true adds the auto-reviewer Lambda, role, alarms and the API host invoke grant (adds only)
 enable_github       = false
-require_ci_merge_group = true # ADR 0027 (ACCEPTED 2026-12-11): ci-merge-group is a required check on Ruleset M (takes effect with enable_github)
+require_ci_merge_group = true # Mandatory in prod. Native check removal requires a separate reviewed cutover change.
+verify_merge_group_ci = false # ADR 0036: enable alongside the required check for the canary
 
 alert_email = "ops+alerts@shrincs.review"
 

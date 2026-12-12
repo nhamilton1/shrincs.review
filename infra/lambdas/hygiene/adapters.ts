@@ -211,7 +211,7 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
       return maintainers.has(userId);
     },
     async postCheckRun(run) {
-      await gh.createCheckRun({ ...run, status: "completed", completed_at: new Date().toISOString() });
+      await gh.createCheckRun({ ...run, status: "completed", completed_at: new Date().toISOString() }, { noRetry: true });
     },
     async setLabels(n, change) {
       const p = await pull(n);
@@ -289,7 +289,9 @@ export function makeTaskApiPort(api: TaskApiClient, gh: GitHubClient, people: Pe
     async person(id) {
       const p = (await people.get(api)).get(id);
       if (!p) throw new Error("person not in snapshot"); // handler falls back to "unknown → T1, mark not close"
-      const open_prs = await gh.searchIssuesCount(`repo:${gh.repo} is:pr is:open author:${p.login}`);
+      // The open-PR cap applies only at admission. Queue reconciliation must not depend on Search.
+      const open_prs = event.merge_group || event.workflow_run?.event === "merge_group" ? 0
+        : await gh.searchIssuesCount(`repo:${gh.repo} is:pr is:open author:${p.login}`);
       const open_prs_limit = p.throughput?.limits.open_prs;
       return typeof open_prs_limit === "number" ? { tier: p.tier, open_prs, open_prs_limit } : { tier: p.tier, open_prs };
     },

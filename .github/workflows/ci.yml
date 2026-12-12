@@ -2,10 +2,10 @@
 # Every `uses:` is pinned to a reviewed full commit SHA (T-24). scripts/test/workflows.test.ts enforces the
 # pin table, the permission rules and the trigger list below.
 #
-# Hosted workflows are NOT required checks (OQ-09); the one binding check is the App's `shrincs-gate`. A ruleset
-# required check applies to PRs as well as merge groups, and a fork PR whose run awaits approval would never
-# report it. `ci-merge-group` is the fast merge_group verification (03 §2.3 E); it is informational, not required
-# (ADR 5092). Job names are check names: renaming a job changes what infra/modules/github/README.md lists.
+# Ruleset M requires the App's `shrincs-gate` and GitHub Actions' `ci-merge-group` through the ADR 0036
+# canary. Only after owner-approved cutover does the App alone enforce merge-group CI. Restore and confirm
+# the native requirement before rollback or workflow changes. Even comment edits change the reviewed
+# workflowBlob pin in infra/lambdas/hygiene/merge-group-ci.ts; update it and repeat validation.
 #
 # Secret scanning: gitleaks is not run here because it needs either a third-party action outside the reviewed
 # pin list or an unpinned binary download. GitHub-native Secret Scanning + Push Protection cover this (03 §2.3 D).

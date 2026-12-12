@@ -121,10 +121,17 @@ variable "enable_auto_reviewer" {
   default     = false
 }
 
-variable "require_ci_merge_group" {
-  description = "ADR 0027 (PROPOSED): make ci-merge-group a required check on Ruleset M (enable_github sessions). Default off."
+variable "verify_merge_group_ci" {
+  description = "ADR 0036: have hygiene verify CI on the live merge group SHA before passing shrincs-gate."
   type        = bool
   default     = false
+}
+
+variable "require_ci_merge_group" {
+  description = "ADR 0027: production requires ci-merge-group on Ruleset M. False is rejected during the ADR 0036 canary."
+  type        = bool
+  default     = true
+  nullable    = false
 }
 
 variable "enable_github" {

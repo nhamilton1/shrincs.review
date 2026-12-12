@@ -11,6 +11,8 @@
 /site/**                 @Rob1Ham
 /orchestrator/**         @Rob1Ham
 /checker/**              @Rob1Ham
+/scripts/**              @Rob1Ham
+/tests/**                @Rob1Ham
 /crosstest/harness/**    @Rob1Ham
 /proofs/**/lakefile*     @Rob1Ham
 /proofs/**/lean-toolchain @Rob1Ham

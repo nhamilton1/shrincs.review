@@ -67,6 +67,25 @@ describe("GitHubClient", () => {
     expect(gh.used).toBe(3);
   });
 
+  it.each([503, 429])("makes one check creation attempt on HTTP %i with noRetry, then retries normally", async (status) => {
+    let attempts = 0;
+    const { gh, f, sleeps } = client([() => ++attempts < 3 ? jsonResponse({}, status, { "retry-after": "1" }) : jsonResponse({ id: 7 })]);
+    const input = { name: "ci", head_sha: "a".repeat(40) };
+    await expect(gh.createCheckRun(input, { noRetry: true })).rejects.toMatchObject({ status });
+    expect(f.requests).toHaveLength(1);
+    expect(sleeps).toEqual([]);
+    await expect(gh.createCheckRun(input)).resolves.toEqual({ id: 7 });
+    expect(f.requests).toHaveLength(3);
+  });
+
+  it("propagates a network failure without replaying a check update with noRetry", async () => {
+    const failure = new TypeError("connection reset");
+    const { gh, f, sleeps } = client([() => { throw failure; }]);
+    await expect(gh.updateCheckRun(7, { status: "completed", conclusion: "success" }, { noRetry: true })).rejects.toBe(failure);
+    expect(f.requests).toHaveLength(1);
+    expect(sleeps).toEqual([]);
+  });
+
   it("waits Retry-After on a secondary rate limit, then retries", async () => {
     let n = 0;
     const { gh, sleeps } = client([() => (++n === 1 ? jsonResponse({ message: "You have exceeded a secondary rate limit" }, 403, { "retry-after": "7" }) : jsonResponse({ number: 2 }))]);

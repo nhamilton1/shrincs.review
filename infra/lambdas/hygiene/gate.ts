@@ -78,9 +78,9 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   let close: ReasonCode | null = null;
 
   // Blank PR body → no-form (REQ-721).
-  if (input.event === "pull_request" && input.pr.body.trim() === "") {
+  if (input.pr.body.trim() === "") {
     reasons.add("no-form");
-    close = "no-form";
+    if (input.event === "pull_request") close = "no-form";
   }
 
   const r = checkPr(

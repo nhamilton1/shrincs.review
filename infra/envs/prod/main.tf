@@ -53,6 +53,10 @@ locals {
 resource "terraform_data" "guards" {
   lifecycle {
     precondition {
+      condition     = var.require_ci_merge_group
+      error_message = "ADR 0036 canary only: production requires ci-merge-group even when hygiene verification is enabled."
+    }
+    precondition {
       condition     = var.launch || alltrue([for h in var.site_hostnames : h != local.apex && h != local.www])
       error_message = "With launch = false, site_hostnames must not contain the apex or www (they serve another site until cutover)."
     }
@@ -146,6 +150,7 @@ module "github_app_broker" {
   lambda_dist_dir               = var.lambda_dist_dir
   enable_prelaunch_brokers      = var.enable_prelaunch_brokers
   enable_runner_fleet           = local.runner_fleet_live # broker-dispatcher, broker-collector
+  verify_merge_group_ci         = var.verify_merge_group_ci
   enable_orchestrator           = var.enable_orchestrator
   bot_app_id                    = var.bot_app_id
   bot_installation_id           = var.bot_installation_id
@@ -271,5 +276,9 @@ module "github" {
   bot_app_id          = var.bot_app_id
   orchestrator_app_id = var.orchestrator_app_id
 
-  require_ci_merge_group = var.require_ci_merge_group
+  # Keep the native check even for targeted ruleset applies. A follow-up must
+  # match a reviewed canary SHA-256 to both hygiene.zip and the already-running
+  # verifier-enabled Lambda before allowing removal. Planned values aren't proof.
+  depends_on             = [terraform_data.guards]
+  require_ci_merge_group = true
 }

@@ -42,6 +42,8 @@ platform:
   - "api/**"
   - "orchestrator/**"
   - "checker/**"
+  - "scripts/**"
+  - "tests/**"
   - "crosstest/harness/**"
   - "infra/**"
   - ".github/**"

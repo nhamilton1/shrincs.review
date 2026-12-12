@@ -42,7 +42,7 @@ export interface NormalizedEvent {
   };
   push?: { ref: string; before: string; after: string };
   merge_group?: { head_sha: string; head_ref: string; base_sha?: string; base_ref?: string };
-  workflow_run?: { id: number; path: string; head_branch: string; head_sha: string; event: string; status: string; conclusion: string | null };
+  workflow_run?: { id: number; run_number?: number; run_attempt?: number; workflow_id?: number; path: string; head_branch: string; head_sha: string; event: string; status: string; conclusion: string | null };
   check?: { head_sha: string; status: string; conclusion: string | null; app_slug: string | null; name: string | null; pull_requests: number[] };
   review?: { pr: number; state: string; user_id: number | null; commit_id: string | null };
   discussion?: { number: number; category: string | null; author_id: number | null };
@@ -147,6 +147,7 @@ export function normalize(eventName: string, delivery: string, p: Json): Normali
   if (eventName === "workflow_run" && p.workflow_run) {
     const w = p.workflow_run;
     ev.workflow_run = {
+      run_number: num(w.run_number) ?? 0, run_attempt: num(w.run_attempt) ?? 0, workflow_id: num(w.workflow_id) ?? 0,
       id: num(w.id) ?? 0, path: str(w.path) ?? "", head_branch: str(w.head_branch) ?? "", head_sha: str(w.head_sha) ?? "",
       event: str(w.event) ?? "", status: str(w.status) ?? "", conclusion: str(w.conclusion),
     };

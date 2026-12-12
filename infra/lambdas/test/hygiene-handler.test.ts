@@ -32,7 +32,7 @@ function fake(over: { pr?: Partial<PrDetails>; api?: Partial<TaskApiPort>; gh?: 
     approvers: async () => [],
     ...over.api,
   };
-  const deps: HygieneDeps = { policy, github, api, validateTree: async () => [], repoUrl: "https://github.com/example/repo" };
+  const deps: HygieneDeps = { policy, github, api, isQueueTip: async () => false, validateTree: async () => [], repoUrl: "https://github.com/example/repo" };
   return { deps, calls };
 }
 
@@ -49,6 +49,26 @@ describe("parsePrForm", () => {
 });
 
 describe("hygiene handler", () => {
+  it.each(["queue-tip", "lookup-error"])("keeps PR labels, intake and closure without publishing a check: %s", async (mode) => {
+    const head = "a".repeat(40); // The current PR head differs from the webhook SHA.
+    const error = new Error("Queue tip lookup failed");
+    const valid = fake({ pr: { head_sha: head } });
+    const invalid = fake({ pr: { head_sha: head, body: null } });
+    for (const { deps, calls } of [valid, invalid]) {
+      deps.isQueueTip = async (sha) => {
+        if (mode === "lookup-error") throw error;
+        return sha === head;
+      };
+      const result = handleHygiene(ev("pull_request.synchronize"), deps);
+      if (mode === "lookup-error") await expect(result).rejects.toBe(error);
+      else await expect(result).resolves.toMatchObject({ evaluated: [5], skipped: "queue-tip" });
+      expect(calls.checks).toEqual([]);
+    }
+    expect(valid.calls.labels[0]).toMatchObject({ remove: expect.arrayContaining(["hygiene:lease-unverified"]) });
+    expect(valid.calls.events).toEqual([expect.objectContaining({ type: "pr.synchronized", submission_gate: "passed" })]);
+    expect(invalid.calls.closed).toEqual([[5, "no-form"]]);
+    expect(invalid.calls.events).toEqual([]);
+  });
   it("posts a passing shrincs-gate check and an intake event for a valid leased finding PR", async () => {
     const { deps, calls } = fake();
     const r = await handleHygiene(ev(), deps);
@@ -131,6 +151,22 @@ describe("hygiene re-evaluates on review events", () => {
       api: { approvers: async (_pr, ids) => ids.map((user_id) => ({ user_id, tier: "T3" as const, involved: false })) },
     });
   const reasons = (c: unknown) => /reasons: ([^\n]*)/.exec((c as { output: { summary: string } }).output.summary)?.[1] ?? "";
+
+  it.each(["queue-tip", "lookup-error"])("updates only labels on review without publishing a check: %s", async (mode) => {
+    const { deps, calls } = fake({ api: { verifyLease: async () => { throw new Error("Lease API unavailable"); } } });
+    const error = new Error("Queue tip lookup failed");
+    deps.isQueueTip = async () => {
+      if (mode === "lookup-error") throw error;
+      return true;
+    };
+    const result = handleHygiene(review("dismissed", "dismissed"), deps);
+    if (mode === "lookup-error") await expect(result).rejects.toBe(error);
+    else await expect(result).resolves.toMatchObject({ evaluated: [5], skipped: "queue-tip" });
+    expect(calls.labels[0]).toMatchObject({ add: ["hygiene:lease-unverified"] });
+    expect(calls.checks).toEqual([]);
+    expect(calls.closed).toEqual([]);
+    expect(calls.events).toEqual([]);
+  });
 
   it("before the approval the gate reports platform-approval-required; a maintainer approval clears it", async () => {
     const before = platformPr(false);

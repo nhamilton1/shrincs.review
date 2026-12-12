@@ -91,6 +91,12 @@ variable "enable_runner_fleet" {
   default     = false
 }
 
+variable "verify_merge_group_ci" {
+  description = "ADR 0036: enable merge group CI verification and grant hygiene read access to Actions runs."
+  type        = bool
+  default     = false
+}
+
 variable "enable_orchestrator" {
   description = "Creates broker-orchestrator."
   type        = bool

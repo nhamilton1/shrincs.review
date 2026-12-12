@@ -15,10 +15,15 @@ locals {
   account_id = data.aws_caller_identity.current.account_id
   lambda_arn = "arn:aws:lambda:${var.region}:${local.account_id}:function"
 
+  hygiene_permissions = merge(
+    { contents = "read", checks = "write", issues = "write", pull_requests = "write", discussions = "write" },
+    var.verify_merge_group_ci ? { actions = "read", merge_queues = "read" } : {},
+  )
+
   # Fixed scope per broker; the broker never trusts a scope requested in the caller's event.
   # `enabled` uses only plan-time-known values; caller ARNs may be unknown until apply.
   broker_defs = {
-    hygiene    = { enabled = true, app = "bot", caller = aws_iam_role.fn["hygiene"].arn, mode = "installation-token", permissions = { contents = "read", checks = "write", issues = "write", pull_requests = "write", discussions = "write" } }
+    hygiene    = { enabled = true, app = "bot", caller = aws_iam_role.fn["hygiene"].arn, mode = "installation-token", permissions = local.hygiene_permissions }
     merge      = { enabled = true, app = "bot", caller = aws_iam_role.fn["merge-queue"].arn, mode = "installation-token", permissions = { contents = "write", pull_requests = "write" } }
     reconciler = { enabled = true, app = "bot", caller = aws_iam_role.fn["reconciler"].arn, mode = "reconciler", permissions = {} }
     sweeper    = { enabled = true, app = "bot", caller = aws_iam_role.fn["sweeper"].arn, mode = "installation-token", permissions = { pull_requests = "write", issues = "write", discussions = "write", checks = "read", contents = "read" } }
@@ -68,6 +73,8 @@ locals {
     }
     hygiene = {
       BROKER_FUNCTION_NAME       = "${var.name_prefix}-broker-hygiene"
+      VERIFY_MERGE_GROUP_CI      = tostring(var.verify_merge_group_ci)
+      QUEUE_CI_BUCKET            = aws_s3_bucket.audit.id
       DISCUSSION_QUEUE_URL       = aws_sqs_queue.discussions.url
       DISCUSSION_RATE_PER_MINUTE = tostring(var.discussion_rate_per_minute)
       DISCUSSION_RATE_PER_HOUR   = tostring(var.discussion_rate_per_hour)
@@ -234,6 +241,19 @@ resource "aws_s3_bucket_lifecycle_configuration" "audit" {
       noncurrent_days = 1
     }
   }
+  rule {
+    id     = "queue-ci-attempts"
+    status = "Enabled"
+    filter {
+      prefix = "queue-ci/"
+    }
+    expiration {
+      days = 7
+    }
+    noncurrent_version_expiration {
+      noncurrent_days = 1
+    }
+  }
   dynamic "rule" {
     for_each = toset(["reconciler/", "sweeper/"])
     content {
@@ -395,12 +415,15 @@ resource "aws_iam_role_policy" "hygiene" {
   role = aws_iam_role.fn["hygiene"].id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      { Sid = "BrokerHygieneOnly", Effect = "Allow", Action = "lambda:InvokeFunction", Resource = aws_lambda_function.broker["hygiene"].arn },
-      { Sid = "InternalHmac", Effect = "Allow", Action = "secretsmanager:GetSecretValue", Resource = aws_secretsmanager_secret.internal_hmac.arn },
-      { Sid = "DiscussionBucket", Effect = "Allow", Action = ["sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"], Resource = aws_sqs_queue.discussions.arn },
-      { Sid = "Logs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.fn["hygiene"].arn}:*" }
-    ]
+    Statement = concat(
+      [
+        { Sid = "BrokerHygieneOnly", Effect = "Allow", Action = "lambda:InvokeFunction", Resource = aws_lambda_function.broker["hygiene"].arn },
+        { Sid = "InternalHmac", Effect = "Allow", Action = "secretsmanager:GetSecretValue", Resource = aws_secretsmanager_secret.internal_hmac.arn },
+        { Sid = "DiscussionBucket", Effect = "Allow", Action = ["sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"], Resource = aws_sqs_queue.discussions.arn },
+        { Sid = "Logs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.fn["hygiene"].arn}:*" },
+      ],
+      var.verify_merge_group_ci ? [{ Sid = "QueueCiAttempts", Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.audit.arn}/queue-ci/*" }] : [],
+    )
   })
 }
 

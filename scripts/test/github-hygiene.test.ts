@@ -8,7 +8,7 @@ const ROOT = resolve(import.meta.dirname, "..", "..");
 const GH = join(ROOT, ".github");
 
 const REQ_701 = [
-  "/*", "/.github/**", "/infra/**", "/api/**", "/site/**", "/orchestrator/**", "/checker/**", "/crosstest/harness/**",
+  "/*", "/.github/**", "/infra/**", "/api/**", "/site/**", "/orchestrator/**", "/checker/**", "/scripts/**", "/tests/**", "/crosstest/harness/**",
   "/proofs/**/lakefile*", "/proofs/**/lean-toolchain", "/proofs/**/flake.*", "/protocol/**", "/policy/**", "/governance/**", "/baseline/**", "/ops/**",
 ];
 

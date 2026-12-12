@@ -1,5 +1,4 @@
-// ADR 0027 (ACCEPTED): `ci-merge-group` can be made a required check on Ruleset M behind a variable that defaults
-// to the ADR 5092 behaviour (only `shrincs-gate` required).
+// ADR 0027 and ADR 0036: the prod canary cannot remove the native context.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -9,11 +8,52 @@ const code = (p: string) => stripComments(read(join(INFRA, p)));
 const varDefault = (p: string, name: string) =>
   new RegExp(`variable\\s+"${name}"\\s*\\{[\\s\\S]*?\\n\\s*default\\s*=\\s*([^\\n]+)`).exec(code(p))?.[1]?.trim();
 
+describe("hygiene verification of merge group CI (ADR 0036)", () => {
+  const prod = code("envs/prod/main.tf");
+  const broker = code("modules/github-app-broker/main.tf");
+
+  it("defaults off and passes the prod switch to hygiene", () => {
+    expect(varDefault("envs/prod/variables.tf", "verify_merge_group_ci")).toBe("false");
+    expect(varDefault("modules/github-app-broker/variables.tf", "verify_merge_group_ci")).toBe("false");
+    expect(code("envs/prod/launch.tfvars.example")).toMatch(/^verify_merge_group_ci\s*=\s*false\b/m);
+    expect(prod).toMatch(/module "github_app_broker" \{[^}]*verify_merge_group_ci\s*=\s*var\.verify_merge_group_ci/);
+    expect(broker).toMatch(/hygiene = \{\s*BROKER_FUNCTION_NAME[^\n]*\s+VERIFY_MERGE_GROUP_CI\s*=\s*tostring\(var\.verify_merge_group_ci\)/);
+  });
+
+  it("adds Actions and merge queue reads only to the enabled hygiene verifier", () => {
+    expect(broker).toMatch(/hygiene\s+= \{ enabled = true,[^\n]*permissions = local\.hygiene_permissions \}/);
+    expect(broker.match(/local\.hygiene_permissions\b/g)).toHaveLength(1);
+    expect(broker.match(/\bactions\s*=\s*"/g)).toHaveLength(1);
+    expect(broker).toMatch(/hygiene_permissions = merge\(\s*\{ contents = "read", checks = "write", issues = "write", pull_requests = "write", discussions = "write" \},\s*var\.verify_merge_group_ci \? \{ actions = "read", merge_queues = "read" \} : \{\},\s*\)/);
+  });
+
+  it("rejects native check removal even during a targeted GitHub canary apply", () => {
+    const guards = resources(prod, "terraform_data").find((r) => r.name === "guards")!.body;
+    expect(guards).toMatch(/precondition \{\s*condition\s*=\s*var\.require_ci_merge_group\s+error_message/);
+    expect(prod).toMatch(/module "github" \{[^}]*depends_on\s*=\s*\[terraform_data\.guards\]\s+require_ci_merge_group\s*=\s*true\s*\}/);
+  });
+
+  it("wires the optional checkpoint bucket and expires queue attempts separately from audit records", () => {
+    const hygiene = code("lambdas/hygiene/main.ts");
+    expect(hygiene).toMatch(/export const OPTIONAL_ENV\s*=\s*\[[^\]]*"QUEUE_CI_BUCKET"/);
+    expect(broker).toMatch(/hygiene = \{\s*BROKER_FUNCTION_NAME[^\n]*\s+VERIFY_MERGE_GROUP_CI[^\n]*\s+QUEUE_CI_BUCKET\s*=\s*aws_s3_bucket\.audit\.id\b/);
+    const lifecycle = resources(broker, "aws_s3_bucket_lifecycle_configuration").find(r => r.name === "audit")!.body;
+    expect(lifecycle).toMatch(/bucket\s*=\s*aws_s3_bucket\.audit\.id\b/);
+    expect(lifecycle).toMatch(/rule \{\s*id\s*=\s*"queue-ci-attempts"\s+status\s*=\s*"Enabled"\s+filter \{\s*prefix\s*=\s*"queue-ci\/"\s*\}\s+expiration \{\s*days\s*=\s*7\s*\}\s+noncurrent_version_expiration \{\s*noncurrent_days\s*=\s*1\s*\}/);
+  });
+
+  it("confines the enabled hygiene checkpoint grant to queue-ci objects", () => {
+    const policy = resources(broker, "aws_iam_role_policy").find(r => r.name === "hygiene")!.body;
+    expect(policy).toMatch(/var\.verify_merge_group_ci \? \[\s*\{ Sid = "QueueCiAttempts".*Action = \["s3:GetObject", "s3:PutObject"\], Resource = "\$\{aws_s3_bucket\.audit\.arn\}\/queue-ci\/\*"/);
+    expect(policy.match(/"s3:[^"]+"/g)).toEqual(['"s3:GetObject"', '"s3:PutObject"']);
+  });
+});
+
 describe("ci-merge-group as a required check (ADR 0027)", () => {
   const main = resources(code("modules/github/main.tf"), "github_repository_ruleset").find((r) => r.name === "main")!.body;
-  it("is off by default in the module and in prod", () => {
+  it("defaults native enforcement on only in production", () => {
     expect(varDefault("modules/github/variables.tf", "require_ci_merge_group")).toBe("false");
-    expect(varDefault("envs/prod/variables.tf", "require_ci_merge_group")).toBe("false");
+    expect(varDefault("envs/prod/variables.tf", "require_ci_merge_group")).toBe("true");
   });
   it("keeps shrincs-gate unconditional and adds ci-merge-group only behind the variable", () => {
     expect(main).toMatch(/required_check\s*\{\s*context\s*=\s*var\.required_check\s*integration_id\s*=\s*var\.bot_app_id/);
@@ -21,8 +61,7 @@ describe("ci-merge-group as a required check (ADR 0027)", () => {
     expect(main).toMatch(/context\s*=\s*var\.ci_merge_group_check/);
     expect(varDefault("modules/github/variables.tf", "ci_merge_group_check")).toBe('"ci-merge-group"');
   });
-  it("prod passes the switch through, and the job of that name exists on merge_group", () => {
-    expect(code("envs/prod/main.tf")).toMatch(/require_ci_merge_group\s*=\s*var\.require_ci_merge_group/);
+  it("the required job exists on merge_group and is enabled in the prod example", () => {
     const ci = readFileSync(join(INFRA, "../.github/workflows/ci.yml"), "utf8");
     expect(ci).toMatch(/\n  ci-merge-group:\n    if: github\.event_name == 'merge_group'/);
     expect(read(join(INFRA, "envs/prod/launch.tfvars.example"))).toMatch(/^require_ci_merge_group = true\b/m);
