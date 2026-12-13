@@ -145,16 +145,33 @@ describe("directed questions in next-task (ADR 0037 amendment, dispatch-2)", () 
     expect(bulkMax).toBeLessThan(50);
     const reviewSlots = (env.ctx.db.prepare("SELECT COALESCE(SUM(slots), 0) AS n FROM tasks WHERE base_state = 'open' AND kind = 'finding-review'").get() as { n: number }).n;
     expect(reviewSlots).toBeGreaterThan(20);
-    const seen = new Set<string>();
     for (let i = 0; i < 4; i++) {
       const t = await contributor(env, 9_300_501 + i, "T1");
       const r = await nextTask(env, t);
       const row = env.ctx.db.prepare("SELECT kind, priority FROM tasks WHERE id = ?").get(r.task?.id ?? "") as { kind: string; priority: number };
       expect(row.kind).toBe("finding-review");
       expect(row.priority).toBe(60);
-      seen.add(r.task?.id ?? "");
     }
-    // Fewest active leases per slot first: four people, four different finding reviews.
+  });
+
+  it("fills higher-severity slots first, then spreads reviewers across equally ranked findings", async () => {
+    const env = makeEnv();
+    env.clock.advance(16 * MIN);
+    queue(env);
+    task(env, { id: "TASK-009650", kind: "finding-review", severity: "high", slots: 2, priority: 60 });
+    // Keep at least three untouched reviews in the random top three through the fourth assignment.
+    const ordinary = Array.from({ length: 6 }, (_, i) => `TASK-00965${i + 1}`);
+    for (const id of ordinary) task(env, { id, kind: "finding-review", priority: 60 });
+    const seen = new Set<string>();
+    for (let i = 0; i < 6; i++) {
+      const t = await contributor(env, 9_300_601 + i, "T1");
+      const id = (await nextTask(env, t)).task?.id ?? "";
+      if (i < 2) expect(id).toBe("TASK-009650");
+      else {
+        expect(ordinary).toContain(id);
+        seen.add(id);
+      }
+    }
     expect(seen.size).toBe(4);
   });
 });
