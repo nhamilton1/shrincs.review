@@ -125,18 +125,20 @@ describe("host release", () => {
     proc.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
     try {
       let res: Response | null = null;
-      // Up to 90 s: the API imports every task on main before it listens, and that time grows with their number
-      // (about 15 s at 13,000 tasks on 2026-12-13; the earlier 10 s wait failed).
-      for (let i = 0; i < 900 && !res; i++) {
-        try { res = await fetch(`http://127.0.0.1:${port}/healthz`); } catch { await new Promise((r) => setTimeout(r, 100)); }
+      // Startup imports every task. Bound the requests as well as the retries.
+      const signal = AbortSignal.timeout(90_000);
+      while (!res && !signal.aborted && proc.exitCode === null && proc.signalCode === null) {
+        try { res = await fetch(`http://127.0.0.1:${port}/healthz`, { signal }); }
+        catch { await new Promise((r) => setTimeout(r, 100)); }
       }
-      expect(res?.status, stderr).toBe(200);
-      expect(await res!.json()).toEqual({ ok: true });
-      const nf = await fetch(`http://127.0.0.1:${port}/api/v1/does-not-exist`);
+      if (!res) throw new Error(`Bundled API did not start: ${proc.exitCode ?? proc.signalCode ?? "90s timeout"}\n${stderr}`);
+      expect(res.status, stderr).toBe(200);
+      expect(await res.json()).toEqual({ ok: true });
+      const nf = await fetch(`http://127.0.0.1:${port}/api/v1/does-not-exist`, { signal: AbortSignal.timeout(5_000) });
       expect(nf.status).toBe(404);
       expect(await nf.json()).toMatchObject({ error: "invalid-input" });
     } finally {
       proc.kill("SIGTERM");
     }
-  }, 60_000);
+  }, 180_000);
 });

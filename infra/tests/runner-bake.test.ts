@@ -439,12 +439,25 @@ describe("bake.sh against a stub aws", () => {
   });
 
   it("when interrupted mid-wait: cleans up and makes no AMI", async () => {
+    // Signal during nap's wait, not while Bash is still parsing the state query.
+    const waitBin = join(tmp, "wait-bin");
+    mkdirSync(waitBin, { recursive: true });
+    writeFileSync(join(waitBin, "sleep"), `#!/bin/sh
+if [ ! -f "$STUB_DIR/first-poll" ]; then
+  touch "$STUB_DIR/first-poll"
+  exec /bin/sleep "$@"
+fi
+: > "$STUB_DIR/poll-sleep"
+exec /bin/sleep 10
+`, { mode: 0o755 });
     const r = await bake("interrupt", [], {
       console: okConsole(),
-      env: { STUB_HANG: "1" },
-      killAfter: (d) => readCalls(d).filter((c) => op(c) === "ec2 describe-instances").length >= 2,
+      env: { STUB_HANG: "1", PATH: `${waitBin}:${bin}:${SYSTEM_PATH}` },
+      killGroup: true,
+      killAfter: (d) => existsSync(join(d, "poll-sleep")),
     });
     expect(r.code, r.out).toBe(143);
+    expect(calls(r, "ec2 describe-instances").length).toBeGreaterThanOrEqual(2);
     expect(r.out).toContain("interrupted (TERM)");
     expect(calls(r, "ec2 create-image")).toHaveLength(0);
     expect(calls(r, "ec2 terminate-instances")).toHaveLength(1);
