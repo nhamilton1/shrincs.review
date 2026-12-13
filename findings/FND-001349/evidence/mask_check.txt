@@ -1,0 +1,2 @@
+row 1 depth=1 index byte -> 0x81: reference accepts=False  M12 accepts=True
+row 3 depth=5 index byte -> 0x96: reference accepts=False  M12 accepts=True

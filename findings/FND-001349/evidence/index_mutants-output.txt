@@ -1,0 +1,298 @@
+[    6.0s] regenerated CSV sha256 d63891b6bbc7076b8e7b2b7e8c8e6a8ed346d45f1b2f77c2d37f49a9e21c364a matches published .fp: True
+[    6.0s] official row: ctr=0 depth=1 width=1 index=1 len 548
+[    6.0s] official row: ctr=2 depth=3 width=1 index=1 len 580
+[    6.0s] official row: ctr=22 depth=5 width=1 index=22 len 612
+[    6.0s] official row: stateless len 5777
+[    6.0s] official row: ctr=64 depth=65 width=8 index=1 len 1579
+[    6.0s] official row: ctr=254 depth=255 width=8 index=1 len 4619
+[    6.9s] UXMSS-64 keygen done
+[    8.2s] UXMSS-64 signatures done
+[   10.9s] BXMSS-10 keygen done
+[   13.2s] BXMSS-10 signature done
+[   13.2s] synthetic signatures done
+
+Legend: P = accepted (valid signature passes), F = rejected
+Official rows (order): ['ctr=0 depth=1 width=1 index=1', 'ctr=2 depth=3 width=1 index=1', 'ctr=22 depth=5 width=1 index=22', 'stateless', 'ctr=64 depth=65 width=8 index=1', 'ctr=254 depth=255 width=8 index=1']
+Extra rows (order):
+    ref UXMSS-64 ctr=7 depth=8 width=1 index=1 len 660
+    ref UXMSS-64 ctr=8 depth=9 width=2 index=1 len 677
+    ref UXMSS-64 ctr=15 depth=16 width=2 index=1 len 789
+    ref UXMSS-64 ctr=16 depth=17 width=3 index=1 len 806
+    ref UXMSS-64 ctr=23 depth=24 width=3 index=1 len 918
+    ref UXMSS-64 ctr=24 depth=25 width=4 index=1 len 935
+    ref UXMSS-64 ctr=31 depth=32 width=4 index=1 len 1047
+    ref UXMSS-64 ctr=32 depth=33 width=5 index=1 len 1064
+    ref UXMSS-64 ctr=39 depth=40 width=5 index=1 len 1176
+    ref UXMSS-64 ctr=40 depth=41 width=6 index=1 len 1193
+    ref UXMSS-64 ctr=47 depth=48 width=6 index=1 len 1305
+    ref UXMSS-64 ctr=48 depth=49 width=7 index=1 len 1322
+    ref UXMSS-64 ctr=55 depth=56 width=7 index=1 len 1434
+    ref UXMSS-64 ctr=56 depth=57 width=8 index=1 len 1451
+    ref BXMSS-10 ctr=1000 depth=10 width=2 index=0x3e8 len 693
+    synth depth=9 width=2 index=0x1a8 len 677
+    synth depth=16 width=2 index=0xa7a8 len 789
+    synth depth=17 width=3 index=0x1a7a8 len 806
+    synth depth=24 width=3 index=0xa6a7a8 len 918
+    synth depth=25 width=4 index=0x1a6a7a8 len 935
+    synth depth=32 width=4 index=0xa5a6a7a8 len 1047
+    synth depth=33 width=5 index=0x1a5a6a7a8 len 1064
+    synth depth=40 width=5 index=0xa4a5a6a7a8 len 1176
+    synth depth=48 width=6 index=0xa3a4a5a6a7a8 len 1305
+    synth depth=56 width=7 index=0xa2a3a4a5a6a7a8 len 1434
+    synth depth=63 width=8 index=0x61a2a3a4a5a6a7a8 len 1547
+    synth depth=64 width=8 index=0xa1a2a3a4a5a6a7a8 len 1563
+
+M0 reference: width ceil(min(d,64)/8), big-endian
+   official 6 rows: P P P P P P  -> PASSES ALL SIX (escapes)
+   extra 27 rows: P P P P P P P P P P P P P P P P P P P P P P P P P P P  rejected 0
+M1 width hard-coded: 1 byte if d<=8 else 8 bytes
+   official 6 rows: P P P P P P  -> PASSES ALL SIX (escapes)
+   extra 27 rows: P F F F F F F F F F F F F P F F F F F F F F F F F P P  rejected 23
+      rejects: ref UXMSS-64 ctr=8 depth=9 width=2 index=1
+      rejects: ref UXMSS-64 ctr=15 depth=16 width=2 index=1
+      rejects: ref UXMSS-64 ctr=16 depth=17 width=3 index=1
+      rejects: ref UXMSS-64 ctr=23 depth=24 width=3 index=1
+      rejects: ref UXMSS-64 ctr=24 depth=25 width=4 index=1
+      rejects: ref UXMSS-64 ctr=31 depth=32 width=4 index=1
+      rejects: ref UXMSS-64 ctr=32 depth=33 width=5 index=1
+      rejects: ref UXMSS-64 ctr=39 depth=40 width=5 index=1
+      rejects: ref UXMSS-64 ctr=40 depth=41 width=6 index=1
+      rejects: ref UXMSS-64 ctr=47 depth=48 width=6 index=1
+      rejects: ref UXMSS-64 ctr=48 depth=49 width=7 index=1
+      rejects: ref UXMSS-64 ctr=55 depth=56 width=7 index=1
+      rejects: ref BXMSS-10 ctr=1000 depth=10 width=2 index=0x3e8
+      rejects: synth depth=9 width=2 index=0x1a8
+      rejects: synth depth=16 width=2 index=0xa7a8
+      rejects: synth depth=17 width=3 index=0x1a7a8
+      rejects: synth depth=24 width=3 index=0xa6a7a8
+      rejects: synth depth=25 width=4 index=0x1a6a7a8
+      rejects: synth depth=32 width=4 index=0xa5a6a7a8
+      rejects: synth depth=33 width=5 index=0x1a5a6a7a8
+      rejects: synth depth=40 width=5 index=0xa4a5a6a7a8
+      rejects: synth depth=48 width=6 index=0xa3a4a5a6a7a8
+      rejects: synth depth=56 width=7 index=0xa2a3a4a5a6a7a8
+M2 width floor(min(d,64)/8)+1, capped at 8
+   official 6 rows: P P P P P P  -> PASSES ALL SIX (escapes)
+   extra 27 rows: F P F P F P F P F P F P F P P P F P F P F P F F F P P  rejected 13
+      rejects: ref UXMSS-64 ctr=7 depth=8 width=1 index=1
+      rejects: ref UXMSS-64 ctr=15 depth=16 width=2 index=1
+      rejects: ref UXMSS-64 ctr=23 depth=24 width=3 index=1
+      rejects: ref UXMSS-64 ctr=31 depth=32 width=4 index=1
+      rejects: ref UXMSS-64 ctr=39 depth=40 width=5 index=1
+      rejects: ref UXMSS-64 ctr=47 depth=48 width=6 index=1
+      rejects: ref UXMSS-64 ctr=55 depth=56 width=7 index=1
+      rejects: synth depth=16 width=2 index=0xa7a8
+      rejects: synth depth=24 width=3 index=0xa6a7a8
+      rejects: synth depth=32 width=4 index=0xa5a6a7a8
+      rejects: synth depth=40 width=5 index=0xa4a5a6a7a8
+      rejects: synth depth=48 width=6 index=0xa3a4a5a6a7a8
+      rejects: synth depth=56 width=7 index=0xa2a3a4a5a6a7a8
+M3 width switch with only 1, 2 and 8 bytes (d<=8:1, d<=16:2, else 8)
+   official 6 rows: P P P P P P  -> PASSES ALL SIX (escapes)
+   extra 27 rows: P P P F F F F F F F F F F P P P P F F F F F F F F P P  rejected 18
+      rejects: ref UXMSS-64 ctr=16 depth=17 width=3 index=1
+      rejects: ref UXMSS-64 ctr=23 depth=24 width=3 index=1
+      rejects: ref UXMSS-64 ctr=24 depth=25 width=4 index=1
+      rejects: ref UXMSS-64 ctr=31 depth=32 width=4 index=1
+      rejects: ref UXMSS-64 ctr=32 depth=33 width=5 index=1
+      rejects: ref UXMSS-64 ctr=39 depth=40 width=5 index=1
+      rejects: ref UXMSS-64 ctr=40 depth=41 width=6 index=1
+      rejects: ref UXMSS-64 ctr=47 depth=48 width=6 index=1
+      rejects: ref UXMSS-64 ctr=48 depth=49 width=7 index=1
+      rejects: ref UXMSS-64 ctr=55 depth=56 width=7 index=1
+      rejects: synth depth=17 width=3 index=0x1a7a8
+      rejects: synth depth=24 width=3 index=0xa6a7a8
+      rejects: synth depth=25 width=4 index=0x1a6a7a8
+      rejects: synth depth=32 width=4 index=0xa5a6a7a8
+      rejects: synth depth=33 width=5 index=0x1a5a6a7a8
+      rejects: synth depth=40 width=5 index=0xa4a5a6a7a8
+      rejects: synth depth=48 width=6 index=0xa3a4a5a6a7a8
+      rejects: synth depth=56 width=7 index=0xa2a3a4a5a6a7a8
+M4 width ceil(d/8) without min(d,64)
+   official 6 rows: P P P P F F  -> caught
+   extra 27 rows: P P P P P P P P P P P P P P P P P P P P P P P P P P P  rejected 0
+M5 width floor(min(d,64)/8)
+   official 6 rows: F F F P P P  -> caught
+   extra 27 rows: P F P F P F P F P F P F P F F F P F P F P F P P P F P  rejected 13
+      rejects: ref UXMSS-64 ctr=8 depth=9 width=2 index=1
+      rejects: ref UXMSS-64 ctr=16 depth=17 width=3 index=1
+      rejects: ref UXMSS-64 ctr=24 depth=25 width=4 index=1
+      rejects: ref UXMSS-64 ctr=32 depth=33 width=5 index=1
+      rejects: ref UXMSS-64 ctr=40 depth=41 width=6 index=1
+      rejects: ref UXMSS-64 ctr=48 depth=49 width=7 index=1
+      rejects: ref UXMSS-64 ctr=56 depth=57 width=8 index=1
+      rejects: ref BXMSS-10 ctr=1000 depth=10 width=2 index=0x3e8
+      rejects: synth depth=9 width=2 index=0x1a8
+      rejects: synth depth=17 width=3 index=0x1a7a8
+      rejects: synth depth=25 width=4 index=0x1a6a7a8
+      rejects: synth depth=33 width=5 index=0x1a5a6a7a8
+      rejects: synth depth=63 width=8 index=0x61a2a3a4a5a6a7a8
+M6 little-endian at every width
+   official 6 rows: P P P P F F  -> caught
+   extra 27 rows: P F F F F F F F F F F F F F F F F F F F F F F F F F F  rejected 26
+      rejects: ref UXMSS-64 ctr=8 depth=9 width=2 index=1
+      rejects: ref UXMSS-64 ctr=15 depth=16 width=2 index=1
+      rejects: ref UXMSS-64 ctr=16 depth=17 width=3 index=1
+      rejects: ref UXMSS-64 ctr=23 depth=24 width=3 index=1
+      rejects: ref UXMSS-64 ctr=24 depth=25 width=4 index=1
+      rejects: ref UXMSS-64 ctr=31 depth=32 width=4 index=1
+      rejects: ref UXMSS-64 ctr=32 depth=33 width=5 index=1
+      rejects: ref UXMSS-64 ctr=39 depth=40 width=5 index=1
+      rejects: ref UXMSS-64 ctr=40 depth=41 width=6 index=1
+      rejects: ref UXMSS-64 ctr=47 depth=48 width=6 index=1
+      rejects: ref UXMSS-64 ctr=48 depth=49 width=7 index=1
+      rejects: ref UXMSS-64 ctr=55 depth=56 width=7 index=1
+      rejects: ref UXMSS-64 ctr=56 depth=57 width=8 index=1
+      rejects: ref BXMSS-10 ctr=1000 depth=10 width=2 index=0x3e8
+      rejects: synth depth=9 width=2 index=0x1a8
+      rejects: synth depth=16 width=2 index=0xa7a8
+      rejects: synth depth=17 width=3 index=0x1a7a8
+      rejects: synth depth=24 width=3 index=0xa6a7a8
+      rejects: synth depth=25 width=4 index=0x1a6a7a8
+      rejects: synth depth=32 width=4 index=0xa5a6a7a8
+      rejects: synth depth=33 width=5 index=0x1a5a6a7a8
+      rejects: synth depth=40 width=5 index=0xa4a5a6a7a8
+      rejects: synth depth=48 width=6 index=0xa3a4a5a6a7a8
+      rejects: synth depth=56 width=7 index=0xa2a3a4a5a6a7a8
+      rejects: synth depth=63 width=8 index=0x61a2a3a4a5a6a7a8
+      rejects: synth depth=64 width=8 index=0xa1a2a3a4a5a6a7a8
+M7 little-endian only at widths 2..7
+   official 6 rows: P P P P P P  -> PASSES ALL SIX (escapes)
+   extra 27 rows: P F F F F F F F F F F F F P F F F F F F F F F F F P P  rejected 23
+      rejects: ref UXMSS-64 ctr=8 depth=9 width=2 index=1
+      rejects: ref UXMSS-64 ctr=15 depth=16 width=2 index=1
+      rejects: ref UXMSS-64 ctr=16 depth=17 width=3 index=1
+      rejects: ref UXMSS-64 ctr=23 depth=24 width=3 index=1
+      rejects: ref UXMSS-64 ctr=24 depth=25 width=4 index=1
+      rejects: ref UXMSS-64 ctr=31 depth=32 width=4 index=1
+      rejects: ref UXMSS-64 ctr=32 depth=33 width=5 index=1
+      rejects: ref UXMSS-64 ctr=39 depth=40 width=5 index=1
+      rejects: ref UXMSS-64 ctr=40 depth=41 width=6 index=1
+      rejects: ref UXMSS-64 ctr=47 depth=48 width=6 index=1
+      rejects: ref UXMSS-64 ctr=48 depth=49 width=7 index=1
+      rejects: ref UXMSS-64 ctr=55 depth=56 width=7 index=1
+      rejects: ref BXMSS-10 ctr=1000 depth=10 width=2 index=0x3e8
+      rejects: synth depth=9 width=2 index=0x1a8
+      rejects: synth depth=16 width=2 index=0xa7a8
+      rejects: synth depth=17 width=3 index=0x1a7a8
+      rejects: synth depth=24 width=3 index=0xa6a7a8
+      rejects: synth depth=25 width=4 index=0x1a6a7a8
+      rejects: synth depth=32 width=4 index=0xa5a6a7a8
+      rejects: synth depth=33 width=5 index=0x1a5a6a7a8
+      rejects: synth depth=40 width=5 index=0xa4a5a6a7a8
+      rejects: synth depth=48 width=6 index=0xa3a4a5a6a7a8
+      rejects: synth depth=56 width=7 index=0xa2a3a4a5a6a7a8
+M8 index masked to its last byte (& 0xff)
+   official 6 rows: P P P P P P  -> PASSES ALL SIX (escapes)
+   extra 27 rows: P P P P P P P P P P P P P P F F F F F F F F F F F F F  rejected 13
+      rejects: ref BXMSS-10 ctr=1000 depth=10 width=2 index=0x3e8
+      rejects: synth depth=9 width=2 index=0x1a8
+      rejects: synth depth=16 width=2 index=0xa7a8
+      rejects: synth depth=17 width=3 index=0x1a7a8
+      rejects: synth depth=24 width=3 index=0xa6a7a8
+      rejects: synth depth=25 width=4 index=0x1a6a7a8
+      rejects: synth depth=32 width=4 index=0xa5a6a7a8
+      rejects: synth depth=33 width=5 index=0x1a5a6a7a8
+      rejects: synth depth=40 width=5 index=0xa4a5a6a7a8
+      rejects: synth depth=48 width=6 index=0xa3a4a5a6a7a8
+      rejects: synth depth=56 width=7 index=0xa2a3a4a5a6a7a8
+      rejects: synth depth=63 width=8 index=0x61a2a3a4a5a6a7a8
+      rejects: synth depth=64 width=8 index=0xa1a2a3a4a5a6a7a8
+M9 index read from first byte only
+   official 6 rows: P P P P F F  -> caught
+   extra 27 rows: P F F F F F F F F F F F F F F F F F F F F F F F F F F  rejected 26
+      rejects: ref UXMSS-64 ctr=8 depth=9 width=2 index=1
+      rejects: ref UXMSS-64 ctr=15 depth=16 width=2 index=1
+      rejects: ref UXMSS-64 ctr=16 depth=17 width=3 index=1
+      rejects: ref UXMSS-64 ctr=23 depth=24 width=3 index=1
+      rejects: ref UXMSS-64 ctr=24 depth=25 width=4 index=1
+      rejects: ref UXMSS-64 ctr=31 depth=32 width=4 index=1
+      rejects: ref UXMSS-64 ctr=32 depth=33 width=5 index=1
+      rejects: ref UXMSS-64 ctr=39 depth=40 width=5 index=1
+      rejects: ref UXMSS-64 ctr=40 depth=41 width=6 index=1
+      rejects: ref UXMSS-64 ctr=47 depth=48 width=6 index=1
+      rejects: ref UXMSS-64 ctr=48 depth=49 width=7 index=1
+      rejects: ref UXMSS-64 ctr=55 depth=56 width=7 index=1
+      rejects: ref UXMSS-64 ctr=56 depth=57 width=8 index=1
+      rejects: ref BXMSS-10 ctr=1000 depth=10 width=2 index=0x3e8
+      rejects: synth depth=9 width=2 index=0x1a8
+      rejects: synth depth=16 width=2 index=0xa7a8
+      rejects: synth depth=17 width=3 index=0x1a7a8
+      rejects: synth depth=24 width=3 index=0xa6a7a8
+      rejects: synth depth=25 width=4 index=0x1a6a7a8
+      rejects: synth depth=32 width=4 index=0xa5a6a7a8
+      rejects: synth depth=33 width=5 index=0x1a5a6a7a8
+      rejects: synth depth=40 width=5 index=0xa4a5a6a7a8
+      rejects: synth depth=48 width=6 index=0xa3a4a5a6a7a8
+      rejects: synth depth=56 width=7 index=0xa2a3a4a5a6a7a8
+      rejects: synth depth=63 width=8 index=0x61a2a3a4a5a6a7a8
+      rejects: synth depth=64 width=8 index=0xa1a2a3a4a5a6a7a8
+M10 index truncated to 32 bits (& 0xffffffff)
+   official 6 rows: P P P P P P  -> PASSES ALL SIX (escapes)
+   extra 27 rows: P P P P P P P P P P P P P P P P P P P P P F F F F F F  rejected 6
+      rejects: synth depth=33 width=5 index=0x1a5a6a7a8
+      rejects: synth depth=40 width=5 index=0xa4a5a6a7a8
+      rejects: synth depth=48 width=6 index=0xa3a4a5a6a7a8
+      rejects: synth depth=56 width=7 index=0xa2a3a4a5a6a7a8
+      rejects: synth depth=63 width=8 index=0x61a2a3a4a5a6a7a8
+      rejects: synth depth=64 width=8 index=0xa1a2a3a4a5a6a7a8
+M11 index truncated to 16 bits (& 0xffff)
+   official 6 rows: P P P P P P  -> PASSES ALL SIX (escapes)
+   extra 27 rows: P P P P P P P P P P P P P P P P P F F F F F F F F F F  rejected 10
+      rejects: synth depth=17 width=3 index=0x1a7a8
+      rejects: synth depth=24 width=3 index=0xa6a7a8
+      rejects: synth depth=25 width=4 index=0x1a6a7a8
+      rejects: synth depth=32 width=4 index=0xa5a6a7a8
+      rejects: synth depth=33 width=5 index=0x1a5a6a7a8
+      rejects: synth depth=40 width=5 index=0xa4a5a6a7a8
+      rejects: synth depth=48 width=6 index=0xa3a4a5a6a7a8
+      rejects: synth depth=56 width=7 index=0xa2a3a4a5a6a7a8
+      rejects: synth depth=63 width=8 index=0x61a2a3a4a5a6a7a8
+      rejects: synth depth=64 width=8 index=0xa1a2a3a4a5a6a7a8
+M12 index masked to depth bits (& (2^min(d,64)-1))
+   official 6 rows: P P P P P P  -> PASSES ALL SIX (escapes)
+   extra 27 rows: P P P P P P P P P P P P P P P P P P P P P P P P P P P  rejected 0
+M13 width 8 for every depth >= 2
+   official 6 rows: P F F P P P  -> caught
+   extra 27 rows: F F F F F F F F F F F F F P F F F F F F F F F F F P P  rejected 24
+      rejects: ref UXMSS-64 ctr=7 depth=8 width=1 index=1
+      rejects: ref UXMSS-64 ctr=8 depth=9 width=2 index=1
+      rejects: ref UXMSS-64 ctr=15 depth=16 width=2 index=1
+      rejects: ref UXMSS-64 ctr=16 depth=17 width=3 index=1
+      rejects: ref UXMSS-64 ctr=23 depth=24 width=3 index=1
+      rejects: ref UXMSS-64 ctr=24 depth=25 width=4 index=1
+      rejects: ref UXMSS-64 ctr=31 depth=32 width=4 index=1
+      rejects: ref UXMSS-64 ctr=32 depth=33 width=5 index=1
+      rejects: ref UXMSS-64 ctr=39 depth=40 width=5 index=1
+      rejects: ref UXMSS-64 ctr=40 depth=41 width=6 index=1
+      rejects: ref UXMSS-64 ctr=47 depth=48 width=6 index=1
+      rejects: ref UXMSS-64 ctr=48 depth=49 width=7 index=1
+      rejects: ref UXMSS-64 ctr=55 depth=56 width=7 index=1
+      rejects: ref BXMSS-10 ctr=1000 depth=10 width=2 index=0x3e8
+      rejects: synth depth=9 width=2 index=0x1a8
+      rejects: synth depth=16 width=2 index=0xa7a8
+      rejects: synth depth=17 width=3 index=0x1a7a8
+      rejects: synth depth=24 width=3 index=0xa6a7a8
+      rejects: synth depth=25 width=4 index=0x1a6a7a8
+      rejects: synth depth=32 width=4 index=0xa5a6a7a8
+      rejects: synth depth=33 width=5 index=0x1a5a6a7a8
+      rejects: synth depth=40 width=5 index=0xa4a5a6a7a8
+      rejects: synth depth=48 width=6 index=0xa3a4a5a6a7a8
+      rejects: synth depth=56 width=7 index=0xa2a3a4a5a6a7a8
+
+SUMMARY  (mutant | passes all 6 official rows | extra valid rows rejected)
+  M0 reference: width ceil(min(d,64)/8), big-endian       | True  | 0/27
+  M1 width hard-coded: 1 byte if d<=8 else 8 bytes        | True  | 23/27
+  M2 width floor(min(d,64)/8)+1, capped at 8              | True  | 13/27
+  M3 width switch with only 1, 2 and 8 bytes (d<=8:1, d<=16:2, else 8) | True  | 18/27
+  M4 width ceil(d/8) without min(d,64)                    | False | 0/27
+  M5 width floor(min(d,64)/8)                             | False | 13/27
+  M6 little-endian at every width                         | False | 26/27
+  M7 little-endian only at widths 2..7                    | True  | 23/27
+  M8 index masked to its last byte (& 0xff)               | True  | 13/27
+  M9 index read from first byte only                      | False | 26/27
+  M10 index truncated to 32 bits (& 0xffffffff)           | True  | 6/27
+  M11 index truncated to 16 bits (& 0xffff)               | True  | 10/27
+  M12 index masked to depth bits (& (2^min(d,64)-1))      | True  | 0/27
+  M13 width 8 for every depth >= 2                        | False | 24/27
+[   13.5s] done
