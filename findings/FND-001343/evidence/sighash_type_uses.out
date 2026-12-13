@@ -1,0 +1,22 @@
+== src/psbt/finalizer.rs (blob 09a92efde269cf0e2e97b9d30bd95602b57f3bac)
+  L516   fn finalize_helper              sanity_check(psbt)?;
+== src/psbt/mod.rs (blob 9f57a3dc1693fd8447c52ba7198b9eb49b76bd27)
+  L272   fn lookup_shrincs_sig           fn lookup_shrincs_sig(
+  L283   fn lookup_mr_sig                fn lookup_mr_sig(&self, key: &crate::descriptor::MrKey, lh: &TapLeafHash) -> Option<Vec<u8
+  L398   fn sanity_check                 fn sanity_check(psbt: &Psbt) -> Result<(), Error> {
+  L409   fn sanity_check                 let target_ecdsa_sighash_ty = match input.sighash_type {
+  L416   fn sanity_check                 let flag = sighash::EcdsaSighashType::from_standard(ecdsa_sig.sighash_type as u32)
+  L718   fn extract                      sanity_check(self)?;
+  L849   fn sighash_msg                  .sighash_type
+  L867   fn sighash_msg                  .sighash_type
+== src/descriptor/mr.rs (blob 0c4f5d64599007ab1430218d594e7534c4b8be5a)
+  L633   fn satisfy                      .map(|key| satisfier.lookup_mr_sig(key, &leaf_hash))
+  L982   fn sanity_check                 pub fn sanity_check(&self) -> Result<(), Error> { Ok(()) }
+  L1167  fn lookup_mr_sig                fn lookup_mr_sig(&self, key: &MrKey, _: &TapLeafHash) -> Option<Vec<u8>> {
+  L1260  fn descriptor                   desc.sanity_check().unwrap();
+  L1644  fn secp256k1_hybrid_descriptor_and_weights desc.sanity_check().unwrap();
+== src/descriptor/mux.rs (blob 30c328b506f74a5de3cf6f6a0468747a2bf729ad)
+  L340   fn sanity_check                 pub fn sanity_check(&self) -> Result<(), Error> {
+  L398   fn satisfy                      MuxKey::Shrincs(pk) => satisfier.lookup_shrincs_sig(pk, &leaf_hash),
+  L664   fn descriptor_round_trip_and_spend_info desc.sanity_check().unwrap();
+  L751   fn lookup_shrincs_sig           fn lookup_shrincs_sig(&self, pk: &ShrincsPk, _: &TapLeafHash) -> Option<Vec<u8>> {
