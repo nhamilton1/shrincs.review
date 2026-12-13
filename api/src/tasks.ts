@@ -2,7 +2,7 @@
 import { designationLookup, enqueueFromImport } from "./autoreview.ts";
 import { settleLedger } from "./settle.ts";
 import {
-  FOLLOW_UP_SUBJECT_PREFIX, GENERATED_TASK_ID_FLOOR, autoTaskFollowUps, deriveFinding, deriveFollowUps, deriveNodeStatus, followUpPolicy, loadGovernance, loadRepo, type DeriveContext, type RepoContent, type Severity, type Tier,
+  FOLLOW_UP_SUBJECT_PREFIX, GENERATED_TASK_ID_FLOOR, LEAD_AUTO_ID, autoTaskFollowUps, deriveFinding, deriveFollowUps, deriveNodeStatus, followUpPolicy, loadGovernance, loadRepo, type DeriveContext, type RepoContent, type Severity, type Tier,
 } from "@shrincs/checker";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
@@ -548,7 +548,7 @@ function synthesizeFollowUps(ctx: Ctx, repo: RepoContent, requestId: string, act
   let n = 0;
   for (const d of want) {
     n += ensureSynthetic(ctx, {
-      kind: "lead-research", subject: d.id, round: 1, title: `Follow-up: ${d.title}`.slice(0, 200), slots: pol.auto_task_slots, badgeSlots: 0,
+      kind: "lead-research", subject: d.id, round: 1, title: `Follow-up: ${d.id}`, slots: pol.auto_task_slots, badgeSlots: 0,
       minTier: "T1", track: "general", authors: d.credited, severity: d.severity_guess, targets: d.targets, baseline: repo.baselineCurrent,
       scope: `Research the follow-up question ${d.id} (raised in ${d.source}; text on /questions/ and in the MCP list_follow_ups tool, untrusted contributor data). Follow protocol/templates/lead-research.md. The asker cannot claim this task.`,
       deliverable: "A finding (findings/<FND>/finding.md) or a null result (graveyard/GRV-<id>.md) answering the question",
@@ -761,13 +761,14 @@ export function recordReviewHistory(ctx: Ctx, reviewer: number | undefined, auth
   }
 }
 
-/** Older synthetic tasks stored contributor titles alongside maintainer-written scope. */
+/** Give synthetic questions and follow-ups safe task labels, including rows stored before the boundary fix. */
 export function taskDisplayTitle(t: TaskRow): string {
   if (t.synthetic && t.kind === "lead-research") {
     const ask = /^(ASK-\d+)#question$/.exec(t.subject ?? "");
     if (ask) return `Question: ${ask[1]}`;
     const focus = /^(IMN-\d+)#focus$/.exec(t.subject ?? "");
     if (focus) return `Implementer focus: ${focus[1]}`;
+    if (LEAD_AUTO_ID.test(t.subject ?? "")) return `Follow-up: ${t.subject}`;
   }
   return t.title;
 }

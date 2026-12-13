@@ -1,6 +1,7 @@
 // Task API (01 §6) as a Hono app. createApp(deps) wires routes to the service modules.
 import { allDesignations, designationRow, publicDesignation } from "./autoreview.ts";
 import { publicBoard } from "./board.ts";
+import { LEAD_AUTO_ID } from "@shrincs/checker";
 import type { OrchestratorCredentialResponse } from "@shrincs/checker/internal-dto";
 import { Hono, type Context } from "hono";
 import { listAudit, verifyDbChain } from "./audit.ts";
@@ -27,7 +28,7 @@ import {
 import { RateLimiter } from "./ratelimit.ts";
 import { askQuestion, howToAsk, questionViews } from "./questions.ts";
 import { INTAKE_CSP, buildSnapshot, followUpItems, protocolInfo, renderIntake, snapshotLeases, statusObject } from "./snapshot.ts";
-import { importRepo, taskPublic, taskRow, type TaskRow } from "./tasks.ts";
+import { importRepo, taskDisplayTitle, taskPublic, taskRow, type TaskRow } from "./tasks.ts";
 import { all } from "./db.ts";
 import { fileBug } from "./bugreport.ts";
 import { ApiError, MIN, hmacHex, iso, randomToken, sha256 } from "./util.ts";
@@ -40,6 +41,17 @@ const CACHE_MAX = 2_000;
 const CACHE_PARAMS = ["kind", "state", "after", "limit", "object", "op"];
 
 type Env = { Variables: { requestId: string; raw: string } };
+
+/** Idempotency replays may contain a work packet cached before follow-up titles were made safe. */
+function safeReplayedLeasePacket(ctx: Ctx, path: string, body: string): string {
+  if (path !== "/api/v1/leases/next" && path !== "/api/v1/leases/claim") return body;
+  const packet = JSON.parse(body) as { task?: { id?: unknown; title?: unknown } } | null;
+  if (!packet?.task || typeof packet.task.id !== "string") return body;
+  const t = taskRow(ctx, packet.task.id);
+  if (!t || t.synthetic !== 1 || t.kind !== "lead-research" || !LEAD_AUTO_ID.test(t.subject ?? "")) return body;
+  packet.task.title = taskDisplayTitle(t);
+  return JSON.stringify(packet);
+}
 
 export interface App {
   app: Hono<Env>;
@@ -197,7 +209,7 @@ export function createApp(deps: Deps): App {
     const prev = get<{ input_hash: string; status: number; body: string; at: string }>(ctx.db, "SELECT * FROM idempotency WHERE identity = ? AND key = ?", identity, key);
     if (prev && prev.at >= windowStart) {
       if (prev.input_hash !== inputHash) throw new ApiError("idempotency-conflict");
-      return c.body(prev.body, prev.status as 200, { "Content-Type": "application/json", "Idempotent-Replayed": "true" });
+      return c.body(safeReplayedLeasePacket(ctx, c.req.path, prev.body), prev.status as 200, { "Content-Type": "application/json", "Idempotent-Replayed": "true" });
     }
     let status = opts.status ?? 200;
     let out: unknown;
