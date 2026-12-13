@@ -1,14 +1,14 @@
 // Hardening tests: acceptAnswer & audit query bounds, strict /internal/* JSON object parsing,
 // HttpGitHubClient timeouts + ApiError("unavailable") mapping, and graceful SIGTERM shutdown.
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { HttpGitHubClient } from "../src/github.ts";
 import { ApiError, hmacHex } from "../src/util.ts";
-import { makeEnv, REAL_ROOT } from "./helpers.ts";
+import { FIXTURE, makeEnv, REAL_ROOT } from "./helpers.ts";
 
 function signedRaw(hmacKey: string, nowSec: number, raw: string, delivery = "del-1"): Record<string, string> {
   const ts = String(nowSec);
@@ -212,12 +212,21 @@ describe("HttpGitHubClient hardening", () => {
 
 describe("server startup and shutdown", () => {
   const serverTs = resolve(import.meta.dirname, "..", "src", "server.ts");
+  // Startup tests exercise the real server with bounded content. Real-repo
+  // imports are covered separately in real-repo.test.ts.
+  function serverContent(tmp: string) {
+    const root = join(tmp, "content");
+    cpSync(FIXTURE, root, { recursive: true });
+    cpSync(join(REAL_ROOT, "policy"), join(root, "policy"), { recursive: true });
+    cpSync(join(REAL_ROOT, "config", "project.json"), join(root, "config", "project.json"));
+    return root;
+  }
   const serverEnv = (tmp: string, port: number) => ({
     PATH: process.env.PATH ?? "",
     HOME: tmp,
     API_PORT: String(port),
     HOST: "127.0.0.1",
-    CONTENT_ROOT: REAL_ROOT,
+    CONTENT_ROOT: serverContent(tmp),
     CONTENT_SYNC: "0",
     DB_PATH: join(tmp, "api.sqlite"),
     GITHUB_CLIENT_ID: "x",
@@ -250,14 +259,16 @@ describe("server startup and shutdown", () => {
     proc.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
     try {
       let res: Response | null = null;
-      for (let i = 0; i < 100 && !res; i++) {
+      // Leave ten seconds of the test budget for route checks and shutdown.
+      const deadline = Date.now() + 20_000;
+      while (!res && proc.exitCode === null && proc.signalCode === null && Date.now() < deadline) {
         try {
           res = await fetch(`http://127.0.0.1:${port}/healthz`);
         } catch {
           await new Promise((r) => setTimeout(r, 50));
         }
       }
-      expect(res?.status, stderr).toBe(200);
+      expect(res?.status, stderr || `API did not become ready (exit=${proc.exitCode}, signal=${proc.signalCode})`).toBe(200);
       for (const [method, path] of [["POST", "control"], ["GET", "controls"]] as const) {
         const response = await fetch(`http://127.0.0.1:${port}/api/v1/admin/${path}`, { method });
         expect(response.status).toBe(404);

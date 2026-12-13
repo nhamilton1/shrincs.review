@@ -70,7 +70,9 @@ with the reason stated in the PR.
    - **Require status checks to pass:** **Require branches to be up to date** off. Add check **`shrincs-gate`**
      with source **`shrincs-review-bot`**, not "any source" (T-22). Add **`ci-merge-group`** with source GitHub
      Actions as a second required check (ADR 0027; production sets `require_ci_merge_group = true`).
-     `record-pr`, `check` and `infra` are not separate required contexts. The ADR 0036 verifier requires the
+     `ci-merge-group` requires success from both `queue-build` and `queue-test` on merge groups. Do not
+     require those jobs separately or add `record-pr`, `check` or `infra` as required contexts.
+     The ADR 0036 verifier requires the
      whole group workflow to succeed, including `infra`. If the picker only lists checks it has seen, open a
      test PR first so that hygiene posts `shrincs-gate` once, then come back.
    - **Require merge queue:** merge method **Squash and merge**; build concurrency **50**; minimum group size

@@ -41,13 +41,27 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      - name: Detect record additions in the PR merge
+      - &record-scope
+        name: Detect record additions in the complete merge
         id: scope
         shell: bash
+        env:
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+          GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
         run: |
-          # Compare GitHub's merge commit to its base parent. Only opt in after reading the entire diff.
-          git rev-parse --verify HEAD^2 >/dev/null || exit 0
-          git diff --raw -z --no-renames HEAD^1 HEAD -- > "$RUNNER_TEMP/changes" || exit 0
+          # A group's first parent may already contain platform changes from earlier entries.
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              git rev-parse --verify HEAD^2 >/dev/null || exit 0
+              base=HEAD^1 ;;
+            merge_group)
+              [[ $GROUP_BASE =~ ^[0-9a-f]{40}$ && $GROUP_HEAD =~ ^[0-9a-f]{40}$ ]] || exit 0
+              [[ $(git rev-parse HEAD) == "$GROUP_HEAD" ]] || exit 0
+              git merge-base --is-ancestor "$GROUP_BASE" HEAD || exit 0
+              base=$GROUP_BASE ;;
+            *) exit 0 ;;
+          esac
+          git diff --raw -z --no-renames "$base" HEAD -- > "$RUNNER_TEMP/changes" || exit 0
           [[ -s "$RUNNER_TEMP/changes" ]] || exit 0
           export LC_ALL=C
           graph=false
@@ -56,7 +70,7 @@ jobs:
             [[ $change =~ ^:000000\ 100644\ 0+\ [0-9a-f]+\ A$ ]] || exit 0
             if [[ $path =~ ^graph/code/COD-[a-z0-9-]+\.md$ ]]; then
               graph=true
-            elif [[ ! $path =~ ^(reviews/REV-[0-9]{6,}|findings/coverage/COV-(LSE-)?[0-9]{6,}|findings/FND-[0-9]{6,}/finding)\.md$ ]]; then
+            elif [[ ! $path =~ ^(graveyard/GRV-[0-9]{6,}|reviews/REV-[0-9]{6,}|findings/coverage/COV-(LSE-)?[0-9]{6,}|findings/FND-[0-9]{6,}/finding)\.md$ ]]; then
               exit 0
             fi
           done < "$RUNNER_TEMP/changes"
@@ -126,32 +140,73 @@ jobs:
       - name: e2e
         run: bun run e2e
 
-  # Fast batch verification for the merge queue (03 §2.3 D Ruleset M, §2.3 E): oxlint, astro check (part of
-  # typecheck), validate, vitest and the site build. No browser, so it stays quick.
-  ci-merge-group:
+  # Independent runners keep Vitest off the site build's critical path.
+  queue-build:
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &queue-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+          # Bound history; missing group base falls back to full checks.
+          fetch-depth: 64
+      - *record-scope
+      - &queue-node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - &queue-bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
-      - run: bun install --frozen-lockfile --ignore-scripts
+      - &queue-install
+        run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run lint
+        if: steps.scope.outputs.records != 'true'
       - run: bun run typecheck
+        if: steps.scope.outputs.records != 'true'
       - name: implementer context index (merge group)
         run: *context-index
       - run: bun run validate ${IC_ARG:-}
-      - run: bun run test
       - run: bun run build
+
+  queue-test:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - *queue-checkout
+      - *record-scope
+      - *queue-node
+      - *queue-bun
+      - *queue-install
+      - run: bun run test
+        if: steps.scope.outputs.records != 'true'
+      - run: bunx vitest run scripts/test/seed.test.ts scripts/test/baseline-r1.test.ts
+        if: steps.scope.outputs.records == 'true'
+
+  # A skipped required check can admit a group. Even on failure or cancellation,
+  # report a verdict for merge groups; keep the intentional skip on PRs.
+  ci-merge-group:
+    if: github.event_name == 'merge_group' && always()
+    needs: [queue-build, queue-test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require both queue jobs to succeed
+        env:
+          BUILD_RESULT: ${{ needs.queue-build.result }}
+          TEST_RESULT: ${{ needs.queue-test.result }}
+        run: |
+          echo "queue-build=$BUILD_RESULT queue-test=$TEST_RESULT"
+          [[ "$BUILD_RESULT" == success && "$TEST_RESULT" == success ]]
 
   # Static OpenTofu checks with NO cloud credentials (03 §4.1). plan/apply happen only on the admin box, by hand.
   # `init -backend=false` downloads providers from the public registry; the lock files pin their hashes.

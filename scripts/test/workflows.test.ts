@@ -1,5 +1,5 @@
 // Workflow policy (03 §2.3 D/E, T-22, T-24, T-25; 01 REQ-1310) and GitHub App manifests (03 §2.3 D, REQ-761).
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -161,8 +161,28 @@ describe("workflow files", () => {
     expect(push.branches).toEqual(expect.arrayContaining(["main", "build/**"]));
     const jobs = parsed.get("ci.yml")!.jobs!;
     expect(jobs["ci-merge-group"], "ci-merge-group job").toBeDefined();
-    expect(jobs["ci-merge-group"]!.if).toBe("github.event_name == 'merge_group'");
-    expect(jobs["ci-merge-group"]!.needs).toBeUndefined();
+    expect(jobs["ci-merge-group"]!.if).toBe("github.event_name == 'merge_group' && always()");
+    expect(jobs["ci-merge-group"]!.needs).toEqual(["queue-build", "queue-test"]);
+    for (const lane of ["queue-build", "queue-test"]) {
+      expect(jobs[lane]!.if).toBe("github.event_name == 'merge_group'");
+      expect(jobs[lane]!.needs).toBeUndefined();
+      const steps = jobs[lane]!.steps!;
+      expect(steps[1]).toEqual(jobs["record-pr"]!.steps![1]);
+      expect(steps.some(step => step["continue-on-error"])).toBe(false);
+      for (const step of steps) {
+        if (["bun run lint", "bun run typecheck", "bun run test"].includes(step.run ?? "")) {
+          expect(step.if).toBe("steps.scope.outputs.records != 'true'");
+        } else if (step.run?.startsWith("bunx vitest")) {
+          expect(step.if).toBe("steps.scope.outputs.records == 'true'");
+        } else expect(step.if).toBeUndefined();
+      }
+    }
+    expect(jobs["queue-test"]!.steps!.map(s => s.run)).toEqual(expect.arrayContaining([
+      "bun run test", "bunx vitest run scripts/test/seed.test.ts scripts/test/baseline-r1.test.ts",
+    ]));
+    expect(jobs["queue-build"]!.steps!.map(s => s.run)).toEqual(expect.arrayContaining([
+      "bun run lint", "bun run typecheck", "bun run validate ${IC_ARG:-}", "bun run build",
+    ]));
     expect(jobs["record-pr"]!.if).toBe("github.event_name == 'pull_request'");
     expect(jobs["record-pr"]!.outputs).toEqual({ records: "${{ steps.scope.outputs.records }}" });
     // !cancelled() overrides the implicit success() when record-pr is skipped on pushes and merge groups.
@@ -171,7 +191,7 @@ describe("workflow files", () => {
     expect(jobs.check!.if).toBe("${{ !cancelled() && github.event_name != 'merge_group' && needs.record-pr.outputs.records != 'true' }}");
     expect(jobs.infra!.if).toBe("${{ !cancelled() && needs.record-pr.outputs.records != 'true' }}");
     // The ruleset checklist names these jobs; keep the set stable.
-    expect(Object.keys(jobs).sort()).toEqual(["check", "ci-merge-group", "infra", "record-pr"]);
+    expect(Object.keys(jobs).sort()).toEqual(["check", "ci-merge-group", "infra", "queue-build", "queue-test", "record-pr"]);
     expect(on, "ci.yml has no manual trigger").not.toHaveProperty("workflow_dispatch");
     const check = (jobs.check?.steps ?? []).map((s) => s.run ?? "").join("\n");
     for (const step of ["bun install --frozen-lockfile --ignore-scripts", "bunx playwright install --with-deps chromium", "bun run lint", "bun run typecheck", "bun run validate", "bun run test", "bun run build", "bun run e2e"]) {
@@ -179,6 +199,18 @@ describe("workflow files", () => {
     }
     const infra = JSON.stringify(jobs.infra);
     for (const s of ["tofu fmt -check", "infra/bootstrap", "infra/envs/prod", "-backend=false", "validate", '"1.13.11"']) expect(infra, s).toContain(s);
+  });
+
+  it("rejects a failed, cancelled, skipped or missing result in either queue job", () => {
+    const gate = parsed.get("ci.yml")!.jobs!["ci-merge-group"]!.steps![0]!;
+    expect(gate.env).toEqual({ BUILD_RESULT: "${{ needs.queue-build.result }}", TEST_RESULT: "${{ needs.queue-test.result }}" });
+    const results = ["success", "failure", "cancelled", "skipped", ""];
+    for (const build of results) for (const test of results) {
+      const { status } = spawnSync("bash", ["-e", "-c", gate.run!], {
+        env: { BUILD_RESULT: build, TEST_RESULT: test },
+      });
+      expect(status, `build=${build} test=${test}`).toBe(build === "success" && test === "success" ? 0 : 1);
+    }
   });
 
   it("site.yml: read-only build, separate publish job that runs no repo code (T-25)", () => {
@@ -396,7 +428,7 @@ describe("ci.yml: record PR routing", () => {
   const jobs = parsed.get("ci.yml")!.jobs!;
   const steps = jobs["record-pr"]!.steps!;
 
-  it.each(["record-pr", "check", "ci-merge-group"])("%s validates with the implementer context index", (job) => {
+  it.each(["record-pr", "check", "queue-build"])("%s validates with the implementer context index", (job) => {
     const runs = jobs[job]!.steps!.map(s => s.run ?? "");
     const context = runs.findIndex(run => run.includes("https://shrincs.review/api/v1/implementer/context-index"));
     expect(runs[context]).toContain("IC_ARG=--implementer-context=$RUNNER_TEMP/implementer-context.json");
@@ -413,9 +445,12 @@ describe("ci.yml: record PR routing", () => {
     // Keep Git hooks' GIT_DIR and GIT_INDEX_FILE out of the temporary repository.
     const env = { PATH: process.env.PATH, RUNNER_TEMP: cwd, GITHUB_OUTPUT: output, GIT_CONFIG_GLOBAL: "/dev/null" };
     const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.org", ...args], { cwd, env, encoding: "utf8" }).trim();
-    function route() {
+    function route(group?: { base: string; head: string }) {
       writeFileSync(output, "");
-      execFileSync("bash", ["-eo", "pipefail", "-c", script], { cwd, env, stdio: "pipe" });
+      execFileSync("bash", ["-eo", "pipefail", "-c", script], { cwd, stdio: "pipe", env: {
+        ...env, GITHUB_EVENT_NAME: group ? "merge_group" : "pull_request",
+        GROUP_BASE: group?.base, GROUP_HEAD: group?.head,
+      } });
       return readFileSync(output, "utf8");
     }
     try {
@@ -440,6 +475,23 @@ describe("ci.yml: record PR routing", () => {
       }
       expect(classify([review, "findings/coverage/COV-LSE-000123.md", "findings/FND-000123/finding.md"])).toBe("graph=false\nrecords=true\n");
       expect(classify([graph, review])).toBe("graph=true\nrecords=true\n");
+      const graveyard = "graveyard/GRV-000123.md";
+      expect(classify([graveyard])).toBe("graph=false\nrecords=true\n");
+      const head = git("rev-parse", "HEAD");
+      expect(route({ base, head })).toBe("graph=false\nrecords=true\n");
+      expect(route({ base: "bad", head })).toBe("");
+      expect(route({ base: "f".repeat(40), head })).toBe("");
+      expect(route({ base, head: base })).toBe("");
+      expect(route({ base: head, head })).toBe("");
+      // A last-entry-only diff would miss platform code earlier in the group.
+      classify(["site/src/page.ts"]);
+      const earlier = git("rev-parse", "HEAD");
+      git("update-index", "--add", "--cacheinfo", `100644,${original},${graveyard}`);
+      const mixed = git("commit-tree", git("write-tree"), "-p", earlier, "-m", "record");
+      git("update-ref", "HEAD", mixed);
+      expect(route({ base: earlier, head: mixed })).toBe("graph=false\nrecords=true\n");
+      expect(route({ base, head: mixed })).toBe("");
+      expect(route({ base: head, head: mixed }), "unrelated base").toBe("");
       expect(classify([])).toBe("");
       expect(classify([existing], "100644", false, empty), "edit").toBe("");
       expect(classify([], "100644", true), "deletion").toBe("");

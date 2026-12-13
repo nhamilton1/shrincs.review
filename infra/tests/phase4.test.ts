@@ -555,6 +555,8 @@ describe("run-phase4.sh (stub aws)", () => {
     expect(p4(args, bad).out).toMatch(/^FAIL eligibility /m);
     for (const [reason, hint] of [["rejected:not-configured", /no test person configured; set runner_test_person_ids = \[999999\]/], ["rejected:author-not-allowed", /--author-id 999999 is not in runner_test_person_ids/]] as const) {
       const rej = awsSandbox({});
+      // No rows will ever arrive. Poll each once, then check the dispatcher log.
+      rej.env.P4_JOB_TIMEOUT = "0";
       rej.dispatcherLog(`dispatcher: done {"out":["${reason}"]}\n`);
       const x = p4(args, rej);
       expect(x.out).toMatch(new RegExp(`^FAIL eligibility dispatcher ${reason}: `, "m"));
@@ -598,6 +600,8 @@ describe("run-phase4.sh (stub aws)", () => {
 
   it("all without a full environment is NO-GO, never GO", () => {
     const s = awsSandbox({});
+    // Static empty fixture: exercise the timeout paths without sleeping between polls.
+    s.env.P4_JOB_TIMEOUT = "0";
     const r = p4(["all"], s);
     expect(r.out).toContain("PHASE4 NO-GO");
     expect(r.out).not.toMatch(/^PHASE4 GO$/m);
