@@ -1,0 +1,43 @@
+reference keygen.csv fp bb95274a3fdcca72c7743fe0f4336827e62bab92f8a048320edacfc0548f672a matches pin: True 2220 bytes
+reference signatures_valid.csv fp d63891b6bbc7076b8e7b2b7e8c8e6a8ed346d45f1b2f77c2d37f49a9e21c364a matches pin: True 29163 bytes
+[12s]
+
+== Structure-validation mutants (keygen.csv) ==
+K0 reference validation                          keygen.csv UNCHANGED (survives); differs from reference on structures []
+K1 accepts depth 0 (R0 behaviour)                keygen.csv UNCHANGED (survives); differs from reference on structures ['0000', '0100']
+K2 BXMSS cap off by one: rejects depth 64        keygen.csv UNCHANGED (survives); differs from reference on structures ['0140']
+K3 no BXMSS cap                                  keygen.csv UNCHANGED (survives); differs from reference on structures ['0141']
+K4 any nonzero shape byte means balanced         keygen.csv UNCHANGED (survives); differs from reference on structures ['0205', 'ff05']
+K5 depth cap 64 applied to both shapes           keygen.csv changed/failed (caught); differs from reference on structures ['00ff']
+K6 depth must be >= 2                            keygen.csv UNCHANGED (survives); differs from reference on structures ['0001', '0101']
+depth-1 probe 0001 sig lengths for ctr 0,1,2: [548, 548, 5777] verify: [True, True, True]
+depth-1 probe 0101 sig lengths for ctr 0,1,2: [548, 548, 5777] verify: [True, True, True]
+
+== Leaf-selection mutants (signatures_valid.csv) ==
+L1 UXMSS last counter reuses leaf of counter depth-1               UNCHANGED (survives)
+     differs: 0006@6: ref (0, 249) mutant (1, 249)
+     differs: 0001@1: ref (0, 254) mutant (1, 254)
+     differs: 00ff@255: ref (0, 0) mutant (1, 0)
+L2 UXMSS last counter dropped (goes stateless)                     UNCHANGED (survives)
+     differs: 0006@6: ref (0, 249) mutant None
+     differs: 0001@1: ref (0, 254) mutant None
+     differs: 00ff@255: ref (0, 0) mutant None
+L3 range check one past the end (UXMSS ctr=depth+1, BXMSS ctr=2^d) UNCHANGED (survives)
+     differs: 0006@7: ref None mutant (1, 249)
+     differs: 0105@32: ref None mutant (0, 250)
+L4 BXMSS-64 range check with masked shift                          UNCHANGED (survives)
+     differs: 0140@1: ref (1, 191) mutant None
+     differs: 0140@18446744073709551615: ref (18446744073709551615, 191) mutant None
+L5 UXMSS right-leaf height off by one (control)                    changed/failed (caught)
+     differs: 0006@5: ref (1, 249) mutant (1, 250)
+L1 on UXMSS-6 key: ctr5 header f9 01 ctr6 header f9 01 both verify: True True
+
+== Leaf-index width mutants (signatures_valid.csv) ==
+stateful leaf depths in the official vectors: [1, 3, 5, 65, 255]
+W1 width ceil(min(leaf_depth+1,64)/8)            UNCHANGED (survives); (tree_depth, leaf_depth) pairs that differ, sample: [(8, 8), (9, 8), (16, 8), (16, 16), '...'] of 18
+W2 width 1 byte up to depth 8, else 8            UNCHANGED (survives); (tree_depth, leaf_depth) pairs that differ, sample: [(9, 9), (16, 9), (16, 10), (16, 11), '...'] of 105
+W3 width from tree depth, not leaf depth         UNCHANGED (survives); (tree_depth, leaf_depth) pairs that differ, sample: [(9, 1), (9, 2), (9, 3), (9, 4), '...'] of 128
+W4 width ceil(leaf_depth/8) uncapped (control)   changed/failed (caught); (tree_depth, leaf_depth) pairs that differ, sample: [(255, 65), (255, 66), (255, 67), (255, 68), '...'] of 191
+W3 UXMSS-255 ctr 0: len 555 reference len 548 verifies: False
+W3 UXMSS-255 counters 0..63: failing counters 0..55 (56 of 64); contiguous: True
+[23s]
