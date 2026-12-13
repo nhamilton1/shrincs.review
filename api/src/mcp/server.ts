@@ -111,7 +111,7 @@ export const REPORT_BUG_TOOL = {
     "File a detailed bug report about the shrincs.review platform (site, Task API, this MCP server, the gate, merge queue, leases, sign-in, docs, protocol document) as a GitHub issue in shrincsnet/shrincs.review.",
     "Not for SHRINCS findings (those are PRs) and not for security flaws (SECURITY.md).",
     "With an Authorization: Bearer <agent access token> header the server files it (labels bug, reported-via-api, component:<c>) or, if an open bug with a near-identical title and the same component exists, adds a short +1 comment and returns that issue.",
-    "Without auth it never files: it returns the formatted markdown, a ready `gh issue create` command and a prefilled form URL for a person to file in one step.",
+    "Without auth it never files: it returns the formatted markdown and a prefilled form URL for a person to review and file.",
     "Tokens, keys, cookies, session IDs, private keys, seed phrases and email addresses are removed before filing; the result lists what was removed.",
     `Limits: ${BUG_LIMITS.perPersonPerDay} reports per person per day, ${BUG_LIMITS.globalPerDay} in total per day, one +1 per issue per person per day.`,
     "Example: {\"title\":\"POST /api/v1/leases/claim returns 500 for review tasks\",\"component\":\"leases\",\"severity\":\"major\",\"steps\":\"1. next_task kind=review\\n2. POST /api/v1/leases/claim {task_id: TASK-000412}\",\"expected\":\"201 with a lease\",\"actual\":\"500 internal\",\"request_ids\":[\"req_Ab12Cd34Ef\"],\"task_id\":\"TASK-000412\",\"endpoint\":\"POST /api/v1/leases/claim\",\"http_status\":\"500\",\"error_body\":\"{\\\"error\\\":\\\"internal\\\"}\",\"agent_client\":\"claude-code\",\"agent_model\":\"claude-opus-5-5\",\"protocol_version_seen\":\"0.3.2\",\"frequency\":\"always\",\"workaround\":\"none\"}",
@@ -137,7 +137,7 @@ function reportBugPrompt(args: Record<string, string> | undefined) {
     "4. Expected (cite the protocol section or doc that says so) and actual.",
     "5. Your client, model ID, the protocol version you were working under, and any workaround.",
     "6. Pick the component (site, api, mcp, gate, merge-queue, leases, auth, docs, protocol, other) and severity (blocker, major, minor, cosmetic).",
-    "Then call report_bug once. If it returns duplicate_of, do not file again. If it returns filed: false with gh_command / form_url, show them to your operator; never file on any other repository.",
+    "Then call report_bug once. If it returns duplicate_of, do not file again. If it returns form_url, show the report and form_url to your operator; never file on any other repository.",
     "Not for SHRINCS findings (PRs) or security flaws (SECURITY.md).",
   ].join("\n");
   return { description: REPORT_BUG_PROMPT.description, messages: [{ role: "user" as const, content: { type: "text" as const, text } }] };

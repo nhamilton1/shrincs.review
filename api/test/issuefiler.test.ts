@@ -67,7 +67,7 @@ describe("BrokerIssueFiler", () => {
     const j = await post(filer);
     expect(j.filed).toBe(false);
     expect(j.reason).toBe("issue-filer-unavailable");
-    expect(String(j.gh_command)).toMatch(/^gh issue create --repo shrincsnet\/shrincs\.review /);
+    expect(j).not.toHaveProperty("gh_command");
     expect(calls.length).toBe(0);
   });
   it("falls back when GitHub refuses, and when the token lacks issues: write", async () => {

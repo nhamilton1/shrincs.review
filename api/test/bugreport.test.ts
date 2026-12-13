@@ -1,6 +1,7 @@
 // Platform bug reports (session 16): POST /api/v1/reports/bug and MCP report_bug.
 import { describe, expect, it } from "vitest";
 import { all } from "../src/db.ts";
+import { appendAudit } from "../src/audit.ts";
 import { BUG_LIMITS, redact, validateBug, type IssueFiler } from "../src/bugreport.ts";
 import { makeEnv, type TestEnv } from "./helpers.ts";
 
@@ -117,17 +118,17 @@ describe("POST /api/v1/reports/bug", () => {
     expectRedactedCookie(filer.issues[0]?.body);
     expectRedactedCookie(filer.comments[0]?.body);
   });
-  it("falls back to a gh command and form URL without issues: write", async () => {
+  it("falls back to Markdown and a form URL without issues: write", async () => {
     const { env, token, filer } = await setup();
     filer.write = false;
     const j = (await (await env.req("POST", "/api/v1/reports/bug", { token, body: REPORT_WITH_COOKIE })).json()) as Record<string, unknown>;
     expect(j.filed).toBe(false);
     expect(j.reason).toBe("github-app-lacks-issues-write");
-    expect(j.gh_command).toMatch(/^gh issue create --repo shrincsnet\/shrincs\.review /);
+    expect(j).not.toHaveProperty("gh_command");
     expect(j.form_url).toMatch(/^https:\/\/github\.com\/shrincsnet\/shrincs\.review\/issues\/new\?template=bug\.yml/);
     expect(filer.issues.length).toBe(0);
     expectRedactedCookie(j.body);
-    expectRedactedCookie(j.gh_command);
+    expect(j.body).toContain("no state change recorded");
     expect(j.redacted).toContainEqual({ field: "actual", kind: "cookie or session", count: 1 });
   });
   it("rate-limits per person per day", async () => {
@@ -144,14 +145,20 @@ describe("MCP report_bug", () => {
     const j = (await r.json()) as { result?: { content: { text: string }[] }; error?: { code: number } };
     return j.error ? { error: j.error } : { data: JSON.parse(j.result?.content[0]?.text ?? "null") as Record<string, unknown> };
   }
-  it("without auth never files and returns the markdown, gh command and form URL", async () => {
-    const { env, filer } = await setup();
+  it("without auth preserves request IDs without audit enrichment or shell output", async () => {
+    const { env, filer, token } = await setup();
+    appendAudit(env.ctx.db, { at: env.ctx.now().toISOString(), actor: "u501", op: "test.recorded", object: "TASK-000412", request_id: BUG.request_ids[0]! });
     const r = await call(env, BUG);
     expect(r.data).toMatchObject({ filed: false });
     expect(String(r.data?.body)).toContain("### Steps to reproduce");
-    expect(String(r.data?.gh_command)).toContain("gh issue create");
+    expect(r.data).not.toHaveProperty("gh_command");
+    expect(r.data?.body).toContain("req_Ab12Cd34Ef");
+    expect(r.data?.body).not.toContain("no state change recorded");
+    expect(r.data?.body).not.toContain("test.recorded");
     expect(r.data?.form_url).toMatch(/^https:\/\/github\.com\/shrincsnet\/shrincs\.review\/issues\/new\?template=bug\.yml/);
     expect(filer.issues.length).toBe(0);
+    await call(env, BUG, token);
+    expect(filer.issues[0]?.body).toContain("test.recorded");
   });
   it("previews, redacted, for a cookie alone; a bearer files", async () => {
     const { env, token, filer } = await setup();
@@ -160,7 +167,7 @@ describe("MCP report_bug", () => {
     expect(preview.data).toMatchObject({ filed: false });
     expect(filer.issues.length).toBe(0);
     expectRedactedCookie(preview.data?.body);
-    expectRedactedCookie(preview.data?.gh_command);
+    expect(preview.data).not.toHaveProperty("gh_command");
     expect(preview.data?.redacted).toEqual(expect.arrayContaining([{ field: "actual", kind: "cookie or session", count: 1 }]));
     expect((await call(env, REPORT_WITH_COOKIE, token, { cookie })).data).toMatchObject({ filed: true });
     expect(filer.issues.length).toBe(1);

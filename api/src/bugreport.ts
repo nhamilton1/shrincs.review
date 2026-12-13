@@ -1,6 +1,6 @@
 // Platform bug reports (session 16): POST /api/v1/reports/bug and the MCP `report_bug` tool share this code path.
 // Validate and cap -> redact -> format markdown -> dedupe against open `bug` issues -> file (or +1) through the
-// issue filer, or return a ready `gh issue create` command and a prefilled form URL when no filer with
+// issue filer, or return Markdown and a prefilled form URL when no filer with
 // `issues: write` is configured. Filing only ever targets ctx.config.contentRepo (shrincsnet/shrincs.review, F4).
 import { releaseVersion } from "./release.ts";
 import { all, get, run, tx } from "./db.ts";
@@ -24,7 +24,7 @@ export const BUG_FIELDS: Record<string, Field> = {
   steps: { type: "string", max: 4000, required: true, description: "What you did, as numbered steps someone else can repeat (exact calls, task kind, inputs)." },
   expected: { type: "string", max: 2000, required: true, description: "What you expected to happen." },
   actual: { type: "string", max: 4000, required: true, description: "What happened instead (quote the error)." },
-  request_ids: { type: "array", items: 10, max: 40, description: "X-Request-Id values (req_...) from the failing responses. The server adds what it recorded for each." },
+  request_ids: { type: "array", items: 10, max: 40, description: "X-Request-Id values (req_...) from the failing responses. Signed-in reports include recorded state changes." },
   lease_id: { type: "string", max: 40, description: "Lease ID (LSE-...) if a lease was involved." },
   task_id: { type: "string", max: 40, description: "Task ID (TASK-...) if a task was involved." },
   urls: { type: "array", items: 10, max: 300, description: "PR or issue URLs in github.com/shrincsnet/* involved." },
@@ -145,7 +145,7 @@ export function formatBody(b: BugInput, facts: ServerFacts, removed: { field: st
 
 function serverFacts(ctx: Ctx, b: BugInput, reporter: string | null): ServerFacts {
   const proto = protocolInfo(ctx, "latest");
-  const requests = ((b.request_ids as string[] | undefined) ?? []).map((id) => {
+  const requests = reporter === null ? [] : ((b.request_ids as string[] | undefined) ?? []).map((id) => {
     const rows = all<{ op: string; at: string; new_state: string | null }>(ctx.db, "SELECT op, at, new_state FROM audit WHERE request_id = ? ORDER BY seq LIMIT 5", id);
     return { id, recorded: rows.length ? rows.map((r) => `${r.op}${r.new_state ? ` → ${r.new_state}` : ""} at ${r.at}`).join("; ") : "no state change recorded (a rejected request leaves none)" };
   });
@@ -171,13 +171,12 @@ function similar(a: string, b: string): boolean {
   return inter / new Set([...ta, ...tb]).size >= 0.8;
 }
 
-export function manualFiling(ctx: Ctx, title: string, body: string, component: string) {
+function manualFiling(ctx: Ctx, title: string, component: string) {
   const repo = ctx.config.contentRepo;
   const labels = ["bug", "reported-via-api", `component:${component}`];
   const q = new URLSearchParams({ template: "bug.yml", title, labels: labels.join(",") });
   const formUrl = `https://github.com/${repo}/issues/new?${q.toString()}`;
-  const heredoc = `gh issue create --repo ${repo} --title ${JSON.stringify(title).replace(/\$/g, "\\$").replace(/`/g, "\\`")} --label ${labels.join(",")} --body-file - <<'SHRINCS_BUG_EOF'\n${body}\nSHRINCS_BUG_EOF`;
-  return { gh_command: heredoc, form_url: formUrl, labels };
+  return { form_url: formUrl, labels };
 }
 
 const day = (ctx: Ctx) => iso(ctx.now()).slice(0, 10);
@@ -187,7 +186,7 @@ export function previewBug(ctx: Ctx, body: Record<string, unknown>) {
   const { clean, removed } = redact(validateBug(body));
   const title = issueTitle(clean);
   const md = formatBody(clean, serverFacts(ctx, clean, null), removed);
-  return { filed: false, reason: "not-signed-in: reports are never filed anonymously; file this one by hand", title, body: md, redacted: removed, ...manualFiling(ctx, title, md, clean.component as string) };
+  return { filed: false, reason: "not-signed-in: reports are never filed anonymously; file this one by hand", title, body: md, redacted: removed, ...manualFiling(ctx, title, clean.component as string) };
 }
 
 /** Why no filer is wired: ISSUE_FILER=0 (`disabled`) or no broker configured (`unconfigured`). */
@@ -218,7 +217,7 @@ export async function fileBug(ctx: Ctx, person: number, body: Record<string, unk
   });
   const manual = (reason: string, operator_step: string) => {
     record("manual", null);
-    return { report: id, filed: false, reason, operator_step, title, body: md, redacted: removed, ...manualFiling(ctx, title, md, component) };
+    return { report: id, filed: false, reason, operator_step, title, body: md, redacted: removed, ...manualFiling(ctx, title, component) };
   };
   const lacks = () => manual("github-app-lacks-issues-write", `grant the shrincs.review GitHub App 'issues: write' on ${ctx.config.contentRepo}`);
   if (!filer) {

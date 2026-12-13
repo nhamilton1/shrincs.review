@@ -157,6 +157,8 @@ const MIGRATIONS: string[] = [
   // v10: questions to the swarm from any eligible person (ADR 0039). They are stored as `kind = 'question'` rows of
   // implementer_entries (same add-only storage and audit as implementer focus); `why` is their optional third field.
   `ALTER TABLE implementer_entries ADD COLUMN why TEXT;`,
+  // v11: signed-in report lookups by request ID, in audit sequence order.
+  `CREATE INDEX audit_request_id ON audit(request_id);`,
 ];
 
 export function openDb(path = ":memory:"): Db {
