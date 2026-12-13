@@ -211,10 +211,12 @@ export function sideRoutesFor(eventName: string, action: string | null, p: Json,
   const r: SideRoute[] = [];
   // merge-queue re-evaluates when something that gates enqueueing changes.
   // Only the required `shrincs-gate` run gates enqueueing; informational job checks (`shrincs-job/*`) do not.
-  if (eventName === "check_run" && action === "completed" && str(p.check_run?.name) === "shrincs-gate") r.push("merge-queue");
+  // Mirror the consumer's no-candidate case only when the group gate carries no PRs.
+  const groupOnly = str(p.check_run?.external_id) === "merge-group" && !p.check_run?.pull_requests?.length;
+  if (eventName === "check_run" && action === "completed" && str(p.check_run?.name) === "shrincs-gate" &&
+      str(p.check_run?.conclusion) === "success" && !groupOnly) r.push("merge-queue");
   if (eventName === "check_suite" && action === "completed") r.push("merge-queue");
   if (eventName === "pull_request_review" && (action === "submitted" || action === "dismissed")) r.push("merge-queue");
-  if (eventName === "merge_group" && action === "destroyed") r.push("merge-queue");
   if (eventName === "pull_request" && (action === "ready_for_review" || action === "labeled" || action === "unlabeled")) r.push("merge-queue");
   // site-deployer: a successful push, scheduled or manually dispatched run of the
   // site workflow on the platform repo's main, the only ref the deployer's attestation check accepts.

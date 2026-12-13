@@ -521,7 +521,7 @@ describe("sweeper main", () => {
 describe("webhook-ingest merge-queue routing", () => {
   const cfg = { platformRepo: REPO, siteWorkflowPath: ".github/workflows/site.yml" };
   it("routes only shrincs-gate check_run completions (and check_suite completions) to merge-queue", () => {
-    expect(sideRoutesFor("check_run", "completed", { check_run: { name: "shrincs-gate" } }, cfg)).toContain("merge-queue");
+    expect(sideRoutesFor("check_run", "completed", { check_run: { name: "shrincs-gate", conclusion: "success" } }, cfg)).toContain("merge-queue");
     expect(sideRoutesFor("check_run", "completed", { check_run: { name: "shrincs-job/harness-untrusted" } }, cfg)).not.toContain("merge-queue");
     expect(sideRoutesFor("check_run", "created", { check_run: { name: "shrincs-gate" } }, cfg)).not.toContain("merge-queue");
     expect(sideRoutesFor("check_suite", "completed", {}, cfg)).toContain("merge-queue");

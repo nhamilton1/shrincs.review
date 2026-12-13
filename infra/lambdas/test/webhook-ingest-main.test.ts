@@ -148,6 +148,30 @@ describe("webhook-ingest main", () => {
     expect(sent.check).toMatchObject({ head_sha: "c".repeat(40), conclusion: "success", app_slug: "shrincs-review-bot", external_id: "pr:603", pull_requests: [] });
   });
 
+  it("drops failed and synthetic group gates before merge-queue but preserves unrelated consumers", async () => {
+    const w = world();
+    const check = { name: "shrincs-gate", head_sha: "c".repeat(40), status: "completed", external_id: "pr:603", pull_requests: [] };
+    await w.h(event("check_run", { action: "completed", repository, check_run: { ...check, conclusion: "failure", app: { slug: "shrincs-review-bot" } } }, "d-gate-failed"));
+    await w.h(event("check_run", { action: "completed", repository, check_run: { ...check, conclusion: "success", external_id: "merge-group" } }, "d-gate-group"));
+    expect(w.invoker.calls.filter((c) => c.name === env.MERGE_QUEUE_FUNCTION_NAME)).toEqual([]);
+    expect(w.invoker.calls.filter((c) => c.name === env.HYGIENE_FUNCTION_NAME)).toHaveLength(2);
+    // The other existing consumer's route and the audit remain intact.
+    expect(w.store.objects.has("audit-bucket/audit/d-gate-failed")).toBe(true);
+    expect(w.store.objects.has("audit-bucket/audit/d-gate-group")).toBe(true);
+  });
+
+  it("does not invoke merge-queue for destroyed groups and keeps hygiene/jobs fan-out", async () => {
+    const w = world();
+    const r = await w.h(event("merge_group", {
+      action: "destroyed", repository, sender: { id: 1, login: "github" },
+      merge_group: { head_sha: "c".repeat(40), head_ref: "refs/heads/gh-readonly-queue/main/pr-12-a" },
+    }, "d-group-destroyed"));
+    expect(r.statusCode).toBe(202);
+    expect(w.invoker.calls.map((c) => c.name)).toEqual([env.HYGIENE_FUNCTION_NAME]);
+    expect(w.invoker.calls[0]!.payload).toMatchObject({ kind: "merge_group.destroyed" });
+    expect(w.queue.json(env.JOB_QUEUE_URL)).toHaveLength(1);
+  });
+
   it.each(["in_progress", "completed"])("forwards the merge group run identity to hygiene on workflow_run.%s", async (action) => {
     const w = world();
     const run = {
@@ -189,6 +213,14 @@ describe("webhook-ingest main", () => {
   it("side routes and API mapping are pure", () => {
     const cfg = { siteWorkflowPath: ".github/workflows/site.yml", platformRepo: REPO };
     expect(sideRoutesFor("pull_request_review", "submitted", {}, cfg)).toEqual(["merge-queue"]);
+    expect(sideRoutesFor("check_run", "completed", { check_run: { name: "shrincs-gate", conclusion: "failure", app: { slug: "shrincs-review-bot" } } }, cfg)).toEqual([]);
+    expect(sideRoutesFor("check_run", "completed", { check_run: { name: "shrincs-gate", conclusion: "success", app: { slug: "other" } } }, cfg)).toEqual(["merge-queue"]);
+    expect(sideRoutesFor("check_run", "completed", { check_run: { name: "shrincs-gate", conclusion: "success", app: { slug: "shrincs-review-bot" } } }, cfg)).toEqual(["merge-queue"]);
+    expect(sideRoutesFor("merge_group", "destroyed", {}, cfg)).toEqual([]);
+    expect(sideRoutesFor("check_run", "completed", { check_run: { name: "shrincs-gate", conclusion: "success", external_id: "merge-group", pull_requests: [{ number: 42 }] } }, cfg)).toEqual(["merge-queue"]);
+    // Do not narrow check-suite routing: the consumer can resolve successful Actions suites,
+    // including legacy or otherwise incomplete webhook identities, back to a live gate.
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: {} }, cfg)).toEqual(["merge-queue"]);
     expect(sideRoutesFor("discussion", "created", {}, cfg)).toEqual(["orchestrator"]);
     expect(sideRoutesFor("push", null, {}, cfg)).toEqual([]);
     expect(toApiEvent({ kind: "pull_request.opened", delivery: "d", repo: null, sender: { id: null, login: null } })).toBeNull();
@@ -356,10 +388,10 @@ describe("webhook-ingest with disabled queues (no 502, every route still runs; A
     const w = world(200, { JOB_QUEUE_URL: "disabled" });
     await w.h(event("pull_request", pr("opened"), "d-after-jobs"));
     expect(w.queue.json(env.ORCHESTRATOR_QUEUE_URL)).toHaveLength(1);
-    // merge_group.destroyed has no jobs route; checks_requested has hygiene then jobs. Both 202.
+    // merge_group.destroyed still reaches hygiene and jobs, but it is a proven no-op for merge-queue.
     const g = world(200, { JOB_QUEUE_URL: "disabled", ORCHESTRATOR_QUEUE_URL: "disabled" });
     expect((await g.h(event("merge_group", { ...mergeGroup, action: "destroyed" }, "d-mg-destroyed"))).statusCode).toBe(202);
-    expect(g.invoker.calls.map((x) => x.name)).toEqual([env.HYGIENE_FUNCTION_NAME, env.MERGE_QUEUE_FUNCTION_NAME]);
+    expect(g.invoker.calls.map((x) => x.name)).toEqual([env.HYGIENE_FUNCTION_NAME]);
   });
 
   it("a disabled route counts as completed, so a redelivery is a duplicate, not a re-run", async () => {
