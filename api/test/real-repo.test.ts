@@ -30,10 +30,19 @@ describe("task API on the real repo", () => {
   it("serves a minisign signature only when it verifies against the served bytes", async () => {
     const minisignPubkey = (JSON.parse(readFileSync(join(REAL_ROOT, "config", "project.json"), "utf8")) as { minisignPubkey: string }).minisignPubkey;
     const minisignKeys = parseKeyring(readFileSync(join(REAL_ROOT, "protocol", "signing-keys.json"), "utf8"));
+    // This test exercises the real protocol bytes through the API, not repository import. Keep the normal
+    // fixture startup and point protocol reads at the real repo so keyring checks don't re-import every task.
+    function protocolEnv(config: Parameters<typeof makeEnv>[0] = {}) {
+      const env = makeEnv(config);
+      env.ctx.repoRoot = REAL_ROOT;
+      return env;
+    }
+
     // The current key alone does not verify 0.2.0 (ADR 0028: it was signed by the retired key).
-    const curOnly = makeEnv({ root: REAL_ROOT, config: { minisignPubkey } });
+    const curOnly = protocolEnv({ config: { minisignPubkey } });
     expect(((await (await curOnly.req("GET", "/api/v1/protocol/0.2.0")).json()) as { minisign_signature: string | null }).minisign_signature).toBeNull();
-    const env = makeEnv({ root: REAL_ROOT, config: { minisignPubkey, minisignKeys } });
+    const env = protocolEnv({ config: { minisignPubkey, minisignKeys } });
+
     const v2 = (await (await env.req("GET", "/api/v1/protocol/0.2.0")).json()) as { minisign_signature: string | null; minisign_key_id: string | null };
     expect(v2.minisign_signature).toBe(readFileSync(join(REAL_ROOT, "protocol", "versions", "protocol-v0.2.0.txt.minisig"), "utf8"));
     expect(v2.minisign_key_id).toBe("C1DA24EE77117EA2");
@@ -46,7 +55,7 @@ describe("task API on the real repo", () => {
     expect(status.protocol.minisign_signed).toBe(signed);
     expect(status.protocol.last_signed_version).toBe(signed ? cur.version : "0.3.2");
     // Without a key nothing can be verified, so nothing is claimed.
-    const nokey = makeEnv({ root: REAL_ROOT });
+    const nokey = protocolEnv();
     expect(((await (await nokey.req("GET", "/api/v1/protocol/0.2.0")).json()) as { minisign_signature: string | null }).minisign_signature).toBeNull();
     expect(((await (await nokey.req("GET", "/api/v1/status")).json()) as { protocol: { last_signed_version: string | null } }).protocol.last_signed_version).toBeNull();
   });
