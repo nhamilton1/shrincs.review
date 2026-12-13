@@ -1,0 +1,42 @@
+0. pure-Python SHA-256 equals hashlib for every length 0..699
+   mutant A spill block dropped (len%64 in 56..63) differs from SHA-256 at lengths: [56, 57, 58, 59, 60, 61, 62, 63, 120, 121, 122, 123] ... total 84 of 700
+   mutant B off-by-one at len%64 == 55 differs from SHA-256 at lengths: [55, 119, 183, 247, 311, 375, 439, 503, 567, 631, 695] ... total 11 of 700
+   mutant C no padding at non-zero multiple of 64 differs from SHA-256 at lengths: [64, 128, 192, 256, 320, 384, 448, 512, 576, 640] ... total 10 of 700
+   mutant D empty input mishandled differs from SHA-256 at lengths: [0] ... total 1 of 700
+1. regenerated rows fingerprint d63891b6bbc7076b8e7b2b7e8c8e6a8ed346d45f1b2f77c2d37f49a9e21c364a pinned d63891b6bbc7076b8e7b2b7e8c8e6a8ed346d45f1b2f77c2d37f49a9e21c364a
+   messages: [b'hello'] contexts: [b'']
+   SHA-256 input lengths reached while signing and verifying all six rows: [68, 71, 73, 80, 96, 102, 103, 112, 116, 118, 246, 598, 646]
+   their lengths mod 64: [4, 6, 7, 9, 16, 22, 32, 38, 39, 48, 52, 54] ; any in 55..63: False ; any multiple of 64: False ; empty input: False
+2. mutant A spill block dropped (len%64 in 56..63) : verifier accepts all six rows: True ; signer reproduces the file byte for byte: True
+2. mutant B off-by-one at len%64 == 55 : verifier accepts all six rows: True ; signer reproduces the file byte for byte: True
+2. mutant C no padding at non-zero multiple of 64 : verifier accepts all six rows: True ; signer reproduces the file byte for byte: True
+2. mutant D empty input mishandled : verifier accepts all six rows: True ; signer reproduces the file byte for byte: True
+3a. stateful path, UXMSS-6 key of row 1, counter 0, empty ctx, messages of 0..191 bytes
+    mutant A spill block dropped (len%64 in 56..63) : verifier rejects valid signatures at message lengths [45, 46, 47, 48, 49, 50, 51, 52, 109, 110, 111, 112, 113, 114, 115, 116, 173, 174, 175, 176, 177, 178, 179, 180] ; signer output differs at [13, 14, 15, 16, 17, 18, 19, 20, 45, 46, 47, 48, 49, 50, 51, 52, 77, 78, 79, 80, 81, 82, 83, 84, 109, 110, 111, 112, 113, 114, 115, 116, 141, 142, 143, 144, 145, 146, 147, 148, 173, 174, 175, 176, 177, 178, 179, 180]
+    mutant B off-by-one at len%64 == 55 : verifier rejects valid signatures at message lengths [44, 108, 172] ; signer output differs at [12, 44, 76, 108, 140, 172]
+    mutant C no padding at non-zero multiple of 64 : verifier rejects valid signatures at message lengths [53, 117, 181] ; signer output differs at [21, 53, 85, 117, 149, 181]
+    mutant D empty input mishandled : verifier rejects valid signatures at message lengths [] ; signer output differs at []
+    mutant A signer, 45-byte message: correct verifier accepts its signature: False
+3b. stateless path, same key, empty ctx
+    message 0 bytes: A=accept B=accept C=accept D=accept
+    message 5 bytes: A=accept B=accept C=accept D=accept
+    message 32 bytes: A=accept B=accept C=accept D=accept
+    message 52 bytes: A=accept B=accept C=accept D=accept
+    message 53 bytes: A=accept B=REJECT C=accept D=accept
+    message 54 bytes: A=REJECT B=accept C=accept D=accept
+    message 55 bytes: A=REJECT B=accept C=accept D=accept
+    message 56 bytes: A=REJECT B=accept C=accept D=accept
+    message 57 bytes: A=REJECT B=accept C=accept D=accept
+    message 58 bytes: A=REJECT B=accept C=accept D=accept
+    message 59 bytes: A=REJECT B=accept C=accept D=accept
+    message 60 bytes: A=REJECT B=accept C=accept D=accept
+    message 61 bytes: A=REJECT B=accept C=accept D=accept
+    message 62 bytes: A=accept B=accept C=REJECT D=accept
+    message 63 bytes: A=accept B=accept C=accept D=accept
+    message 86 bytes: A=accept B=accept C=accept D=accept
+4. inner input length mod 64 of the four message hashes (message m bytes, context c bytes):
+   m=5 c=0 (published rows): {'H_msg_sf': 16, 'PRF_msg_sf': 48, 'H_msg_sl': 7, 'PRF_msg_sl': 39}
+   m=32 c=0 (P2MR 32-byte message, empty context): {'H_msg_sf': 43, 'PRF_msg_sf': 11, 'H_msg_sl': 34, 'PRF_msg_sl': 2}
+   m=0 c=0 (empty message): {'H_msg_sf': 11, 'PRF_msg_sf': 43, 'H_msg_sl': 2, 'PRF_msg_sl': 34}
+   node shrincs_vectors.json (message, context) lengths: {(32, 0): 27, (0, 10): 5, (200, 255): 5, (32, 1): 2, (33, 0): 2} ; inputs at 55..63 or 0 mod 64: {(32, 0): [], (0, 10): [], (200, 255): [], (32, 1): [], (33, 0): []}
+runtime 106.2 s, python 3.15.2
