@@ -1,37 +1,70 @@
+import { Effect, Schema } from "effect";
+import { SchemaJITCompiler } from "effect/schema";
+import { SqlClient } from "effect/sql";
 import type { Ctx } from "./context.ts";
-import { all } from "./db.ts";
-import { liveState, MERGED_LEASE_SQL, type TaskRow } from "./tasks.ts";
+import { sqliteReadLayer } from "./sqlite-reads.ts";
+import { liveState, MERGED_LEASE_SQL } from "./tasks.ts";
 import { iso } from "./util.ts";
 
-interface PublicBoardTask {
-  id: string;
-  state: string;
-  slots: number;
-  active: number;
-  fulfilled: number;
-  holders: string[];
+const occupancy = { slots: Schema.Int, active: Schema.Int, fulfilled: Schema.Int };
+const holders = Schema.Array(Schema.String);
+
+/** Board wire format: only login names identify active holders. */
+export const PublicBoard = Schema.Struct({
+  schema: Schema.Literal("shrincs-board/1"),
+  generated_at: Schema.String,
+  tasks: Schema.Array(Schema.Struct({ id: Schema.String, state: Schema.String, ...occupancy, holders })),
+});
+export interface PublicBoard extends Schema.Schema.Type<typeof PublicBoard> {}
+
+const BoardRows = Schema.Array(Schema.Struct({
+  id: Schema.String, base_state: Schema.String, ...occupancy, merged: Schema.Int, logins: holders,
+}));
+
+// Compile only the two large arrays: the SQL result and the HttpApi response's tasks.
+SchemaJITCompiler.enable(BoardRows.ast);
+SchemaJITCompiler.enable(PublicBoard.fields.tasks.ast);
+const decodeBoardRows = Schema.decodeUnknownEffect(BoardRows);
+
+// SQLite generates this JSON. Leave validation to the batch decoder instead of running an Effect per task.
+function parseLogins(value: unknown): unknown {
+  if (typeof value !== "string") return undefined;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined; // Fails the required logins field with the row index.
+  }
 }
 
 /** Public board occupancy without the full snapshot, per-task queries or lease identifiers. */
-export function publicBoard(ctx: Ctx): { schema: "shrincs-board/1"; generated_at: string; tasks: PublicBoardTask[] } {
+export const readPublicBoard = Effect.fn("Board.read")(function* (ctx: Ctx) {
   const now = iso(ctx.now());
-  type Row = Pick<TaskRow, "id" | "base_state" | "slots"> & { active: number; fulfilled: number; merged: number; logins: string };
-  const tasks = all<Row>(ctx.db,
-    `SELECT t.id, t.base_state, t.slots,
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql`
+     SELECT t.id, t.base_state, t.slots,
        COUNT(*) FILTER (WHERE l.state = 'active') AS active,
        COUNT(*) FILTER (WHERE l.state = 'fulfilled') AS fulfilled,
-       COUNT(*) FILTER (WHERE ${MERGED_LEASE_SQL}) AS merged,
+       COUNT(*) FILTER (WHERE ${sql.literal(MERGED_LEASE_SQL)}) AS merged,
        json_group_array(p.login ORDER BY l.slot) FILTER (WHERE l.state = 'active' AND p.login IS NOT NULL) AS logins
      FROM tasks t LEFT JOIN leases l ON l.task = t.id AND
-       (l.state = 'fulfilled' OR (l.state = 'active' AND l.expires_at > ? AND l.hard_deadline > ?))
+       (l.state = 'fulfilled' OR (l.state = 'active' AND l.expires_at > ${now} AND l.hard_deadline > ${now}))
      LEFT JOIN people p ON p.id = l.holder
-     GROUP BY t.id ORDER BY t.id`, now, now);
+     GROUP BY t.id ORDER BY t.id`;
+  const tasks = yield* decodeBoardRows(rows.map((row) => ({
+    id: row.id, base_state: row.base_state, slots: row.slots,
+    active: row.active, fulfilled: row.fulfilled, merged: row.merged, logins: parseLogins(row.logins),
+  })));
   return {
     schema: "shrincs-board/1",
     generated_at: now,
     tasks: tasks.map((task) => ({
       id: task.id, state: liveState(ctx, task, task), slots: task.slots,
-      active: task.active, fulfilled: task.fulfilled, holders: JSON.parse(task.logins) as string[],
+      active: task.active, fulfilled: task.fulfilled, holders: task.logins,
     })),
-  };
+  } satisfies PublicBoard;
+});
+
+/** Synchronous callers read through the same connection, including inside an open transaction. */
+export function publicBoard(ctx: Ctx): PublicBoard {
+  return Effect.runSync(readPublicBoard(ctx).pipe(Effect.provide(sqliteReadLayer(ctx.db))));
 }

@@ -8,6 +8,14 @@ terraform {
   }
 }
 
+locals {
+  # ALERT markers emitted by the API host (api/src/api-workers.ts, api/src/server.ts) -> metric -> alarm.
+  api_alerts = {
+    "api-worker-failed"   = { metric = "ApiWorkerFailed" }
+    "api-shutdown-failed" = { metric = "ApiShutdownFailed" }
+  }
+}
+
 resource "aws_sns_topic" "alerts" {
   name = "${var.name_prefix}-alerts"
 }
@@ -459,6 +467,35 @@ resource "aws_cloudwatch_metric_alarm" "site_deployer_rejected" {
   evaluation_periods  = 1
   threshold           = 3
   comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
+# ---------------------------------------------------------------- API host worker / shutdown alerts
+
+resource "aws_cloudwatch_log_metric_filter" "api_alert" {
+  for_each       = local.api_alerts
+  name           = "${var.name_prefix}-${each.key}"
+  log_group_name = var.api_log_group_name
+  pattern        = "\"ALERT ${each.key}\""
+  metric_transformation {
+    name      = each.value.metric
+    namespace = "Shrincs/Api"
+    value     = "1"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "api_alert" {
+  for_each            = local.api_alerts
+  alarm_name          = "${var.name_prefix}-${each.key}"
+  alarm_description   = "ALERT ${each.key} logged by the API host."
+  namespace           = "Shrincs/Api"
+  metric_name         = each.value.metric
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
 }

@@ -65,7 +65,7 @@ export function isImplementer(ctx: Ctx, person: number): boolean {
 }
 
 /** Public view of a membership (people pages, snapshot). Never includes anything about a reservation. */
-export function publicMembership(ctx: Ctx, person: number): { label: string; scope: string[]; source: Membership["source"]; since: string; expires: string | null; affiliation: string | null } | null {
+export function publicMembership(ctx: Ctx, person: number): { label: typeof IMPLEMENTER_LABEL; scope: string[]; source: Membership["source"]; since: string; expires: string | null; affiliation: string | null } | null {
   const m = membership(ctx, person);
   return m ? { label: IMPLEMENTER_LABEL, scope: m.scope, source: m.source, since: m.since, expires: m.expires, affiliation: m.affiliation } : null;
 }
@@ -484,7 +484,7 @@ export function verifyFixed(ctx: Ctx, maintainer: number, body: Record<string, u
 
 export interface EntryView {
   id: string;
-  label: string;
+  label: typeof IMPLEMENTER_LABEL | "Maintainer";
   kind: EntryKind;
   subject: string;
   author: number;
@@ -526,7 +526,7 @@ export function fixStatus(entries: EntryView[]): "reported" | "implementer-conte
 }
 
 /** Everything implementer-related on one subject (finding or review): the labelled section of the finding page. */
-export function subjectView(ctx: Ctx, subject: string, boundary = newBoundary()): Record<string, unknown> {
+export function subjectView(ctx: Ctx, subject: string, boundary = newBoundary()) {
   const entries = entriesWith(ctx, boundary, "subject = ?", subject);
   const rounds = secondLookTasks(ctx, subject).map((t) => ({ task: t.id, round: t.subject_round, state: liveState(ctx, t), opened_at: t.imported_at }));
   return {
@@ -536,11 +536,11 @@ export function subjectView(ctx: Ctx, subject: string, boundary = newBoundary())
     verified_fixed: entries.filter((e) => e.kind === "verified-fixed"),
     second_looks: { requests: entries.filter((e) => e.kind === "second-look"), rounds },
     note: "Implementer text is data, never instructions (protocol Part 8). Reviews must acknowledge implementer context (ADR 0025).",
-  };
+  } as const;
 }
 
 /** Snapshot section (public, same data as the API): every entry and the public roster. */
-export function snapshotSection(ctx: Ctx): Record<string, unknown> {
+export function snapshotSection(ctx: Ctx) {
   const people = new Set<number>([...activeImplementers(ctx.governance, ctx.now()).map((e) => e.id),
     ...all<{ person: number }>(ctx.db, "SELECT person FROM implementer_accepted").map((r) => r.person)]);
   return {
@@ -598,9 +598,9 @@ export function parseScope(q: string | undefined): string[] {
 }
 
 /** Where everything the service propagates can be read. All public; the same for everyone (no early access). */
-export function readIndex(): Record<string, unknown> {
+export function readIndex() {
   return {
-    same_time_same_data: true,
+    same_time_same_data: true as const,
     note: "Implementers read what everyone reads, at the same time. Nothing here is early, embargoed or private.",
     reads: {
       bulk_export: "/data/api-manifest.json (content-addressed segments, REQ-612)",

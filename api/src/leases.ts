@@ -3,6 +3,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { MAX_SUBAGENTS, envelope, followUpPolicy, newBoundary, similar, tokens, type AgentDeclaration, type Envelope, type SubagentDeclaration } from "@shrincs/checker";
+import { Schema } from "effect";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { clusters, isPaused, mode, pausedScopes } from "./controls.ts";
@@ -17,30 +18,22 @@ import { UNBOUNDED, UNSOLICITED, allSlotCounts, answerOf, answerRecordAuthors, a
 import { ApiError, DAY, HOUR, MIN, SEV_RANK, TIER_RANK, addMs, canonical, iso, isStringArray, parseJson, sha256 } from "./util.ts";
 import { BACKLOG_REFUSAL, isBacklogged, refillWindow, taskWindow } from "./window.ts";
 
-export interface LeaseRow {
-  id: string;
-  task: string;
-  slot: number;
-  holder: number;
-  kind: string;
-  agent: string;
-  issued_at: string;
-  last_heartbeat_at: string;
-  expires_at: string;
-  hard_deadline: string;
-  extensions_used: number;
-  points_locked: number | null;
-  state: string;
-  release_reason: string | null;
-  ended_at: string | null;
-  hb_seq: number;
-  ext_seq: number;
-  last_checkpoint_at: string;
-  reassigned_at: string | null;
-  public_reason: string | null;
-}
+/** Stored lease, before projecting the agent JSON and related records for the public API. */
+export const LeaseRow = Schema.Struct({
+  id: Schema.String, task: Schema.String, slot: Schema.Int, holder: Schema.Int, kind: Schema.String,
+  agent: Schema.String, issued_at: Schema.String, last_heartbeat_at: Schema.String,
+  expires_at: Schema.String, hard_deadline: Schema.String, extensions_used: Schema.Int,
+  points_locked: Schema.NullOr(Schema.Number),
+  state: Schema.Literals(["active", "released", "expired", "fulfilled", "revoked"]),
+  release_reason: Schema.NullOr(Schema.String), ended_at: Schema.NullOr(Schema.String),
+  hb_seq: Schema.Number, ext_seq: Schema.Finite, last_checkpoint_at: Schema.String,
+  reassigned_at: Schema.NullOr(Schema.String), public_reason: Schema.NullOr(Schema.String),
+});
+export interface LeaseRow extends Schema.Schema.Type<typeof LeaseRow> {}
 
-export const leaseRow = (ctx: Ctx, id: string): LeaseRow | undefined => get<LeaseRow>(ctx.db, "SELECT * FROM leases WHERE id = ?", id);
+/** Shared by synchronous transaction callers and the Effect SQL detail read. */
+export const LEASE_BY_ID_SQL = "SELECT * FROM leases WHERE id = ?";
+export const leaseRow = (ctx: Ctx, id: string): LeaseRow | undefined => get<LeaseRow>(ctx.db, LEASE_BY_ID_SQL, id);
 
 const actorOf = (id: number): string => `u${id}`;
 const isReviewKind = (ctx: Ctx, kind: string): boolean => ctx.policy.leases.review_kinds.includes(kind);

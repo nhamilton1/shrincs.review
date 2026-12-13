@@ -92,3 +92,8 @@ variable "site_deployer_function_name" {
   description = "site-deployer Lambda; its `site-deployer.rejected` log lines feed an alarm."
   type        = string
 }
+
+variable "api_log_group_name" {
+  description = "API host log group (modules/web-host log_group_name); API worker and shutdown ALERT filters read it."
+  type        = string
+}

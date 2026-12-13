@@ -430,10 +430,16 @@ describe("review fixes (boot order, least privilege)", () => {
     expect(block(web, "aws_cloudfront_origin_request_policy", "api")).toMatch(/"CloudFront-Viewer-Address"/);
     expect(block("modules/dns/main.tf", "aws_route53_record", "caa")).toMatch(/allow_overwrite = each\.value == var\.apex_domain/);
   });
-  it("apt pins and the API subnet AZ are root variables; rejected site releases alarm", () => {
+  it("apt pins and the API subnet AZ are root variables; rejected site releases and API worker/shutdown alerts alarm", () => {
     const v = code("envs/prod/variables.tf");
     for (const n of ["api_apt_packages", "proxy_apt_packages", "api_subnet_az"]) expect(v).toMatch(new RegExp(`variable "${n}"`));
     expect(block("modules/observability/main.tf", "aws_cloudwatch_log_metric_filter", "site_deployer_rejected")).toContain("site-deployer.rejected");
+    const obs = code("modules/observability/main.tf");
+    expect(obs).toMatch(/"api-worker-failed"\s+= \{/);
+    expect(obs).toMatch(/"api-shutdown-failed"\s+= \{/);
+    expect(block("modules/observability/main.tf", "aws_cloudwatch_log_metric_filter", "api_alert")).toMatch(/pattern\s+= "\\"ALERT \$\{each\.key\}\\""/);
+    expect(block("modules/observability/main.tf", "aws_cloudwatch_metric_alarm", "api_alert")).toMatch(/alarm_actions\s+= \[aws_sns_topic\.alerts\.arn\]/);
+    expect(code("envs/prod/main.tf")).toMatch(/module "observability" \{[\s\S]*?api_log_group_name\s+= module\.web_host\.log_group_name/);
   });
 });
 

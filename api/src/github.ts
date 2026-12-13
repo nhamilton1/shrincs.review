@@ -1,14 +1,21 @@
 // GitHub access goes only through this interface (sign-in App 0: device flow + web flow, no repo permissions).
 // The production implementation talks to github.com; tests use a fake.
+import { Effect, Option, Schema, Struct } from "effect";
+import type { Mutable } from "effect/Types";
+import { FetchHttpClient, HttpBody, HttpClient, HttpClientResponse } from "effect/http";
 import { ApiError } from "./util.ts";
 
-export interface DeviceFlowStart {
-  device_code: string;
-  user_code: string;
-  verification_uri: string;
-  interval: number; // seconds
-  expires_in: number; // seconds
-}
+const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
+const DeviceStart = Schema.Struct({
+  device_code: Schema.NonEmptyString,
+  user_code: Schema.NonEmptyString,
+  verification_uri: Schema.NonEmptyString,
+  interval: PositiveInt,
+  expires_in: PositiveInt,
+});
+
+/** GitHub device flow interval and expiry are in seconds. */
+export interface DeviceFlowStart extends Mutable<typeof DeviceStart.Type> {}
 
 export type DeviceFlowPoll =
   | { status: "pending" }
@@ -48,70 +55,201 @@ export const GITHUB_TIMEOUT_MS = 10_000;
  */
 export type ReadCredential = string | (() => Promise<string>);
 
+const OAuthValue = Schema.NonEmptyString.check(Schema.isTrimmed());
+// Only an explicit OAuth error may end a poll without a token.
+const TokenResponse = Schema.Struct({
+  access_token: Schema.optionalKey(OAuthValue),
+  error: Schema.optionalKey(OAuthValue),
+  interval: Schema.optionalKey(Schema.NullOr(PositiveInt)),
+}).check(Schema.makeFilter(({ access_token, error }) => Boolean(access_token) !== Boolean(error)));
+
+// Check errors before decoding a possibly partial user, especially for NOT_FOUND.
+const GraphQLResponse = Schema.Struct({
+  errors: Schema.optionalKey(Schema.Array(Schema.Struct({ type: Schema.optionalKey(Schema.String) }))),
+  data: Schema.optionalKey(Schema.NullOr(Schema.Struct({ u: Schema.optionalKey(Schema.Unknown) }))),
+});
+const ContributionDay = Schema.Struct({
+  date: Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/)),
+  contributionCount: Schema.Int,
+});
+const ContributionWeek = Schema.Struct({
+  contributionDays: Schema.optionalKey(Schema.NullOr(Schema.Array(ContributionDay))),
+});
+const ContributionCalendar = Schema.Struct({
+  weeks: Schema.optionalKey(Schema.NullOr(Schema.Array(ContributionWeek))),
+});
+const Contributions = Schema.Struct({
+  contributionCalendar: Schema.optionalKey(Schema.NullOr(ContributionCalendar)),
+});
+const GraphQLUser = Schema.Struct({
+  databaseId: PositiveInt,
+  login: Schema.NonEmptyString,
+  createdAt: Schema.String.check(Schema.makeFilter((s) => Number.isFinite(Date.parse(s)))),
+  contributionsCollection: Schema.optionalKey(Schema.NullOr(Contributions)),
+});
+
+const endpoints = {
+  "device-start": "https://github.com/login/device/code",
+  "device-poll": "https://github.com/login/oauth/access_token",
+  "oauth-exchange": "https://github.com/login/oauth/access_token",
+  graphql: "https://api.github.com/graphql",
+};
+
+// Only carry safe diagnostics across the boundary, never a request, token or decoder input.
+class GitHubRequestError extends Schema.TaggedError<GitHubRequestError>()("GitHub.RequestError", {
+  operation: Schema.Literals(Struct.keys(endpoints)),
+  reason: Schema.Union([Schema.Int, Schema.Literals(["timeout", "network", "invalid-json", "unavailable"])]),
+}) {}
+
+const DEVICE_EXPIRED_ERRORS = new Set(["expired_token", "incorrect_device_code", "bad_verification_code"]);
+const WEB_CODE_INVALID_ERRORS = new Set([
+  "bad_verification_code",
+  "incorrect_client_credentials",
+  "redirect_uri_mismatch",
+  "access_denied",
+]);
+
+class GitHubLookupError extends Schema.TaggedError<GitHubLookupError>()("GitHub.LookupError", {
+  reason: Schema.Literals([
+    "github-app-credential-unconfigured", "github-app-credential-unavailable",
+    "github-graphql-errors", "github-graphql-empty", "login-not-found",
+  ]),
+}) {}
+
+function toApiError(error: GitHubRequestError | GitHubLookupError): ApiError {
+  if (error._tag === "GitHub.RequestError") return new ApiError("unavailable", `github-${error.operation}-${error.reason}`);
+  return new ApiError(error.reason === "login-not-found" ? "invalid-input" : "unavailable", error.reason);
+}
+
+function timedOut(cause: unknown): boolean {
+  return cause instanceof Error && (cause.name === "TimeoutError" || cause.name === "AbortError");
+}
+
+const readToken = Effect.fn("GitHub.readToken")(function* (credential: ReadCredential | null, shutdownSignal?: AbortSignal) {
+  if (!credential) return yield* new GitHubLookupError({ reason: "github-app-credential-unconfigured" });
+  if (typeof credential === "string") return credential;
+  const unavailable = () => new GitHubLookupError({ reason: "github-app-credential-unavailable" });
+  if (shutdownSignal?.aborted) return yield* unavailable();
+  const mint = Effect.tryPromise({ try: () => credential(), catch: unavailable });
+  const token = shutdownSignal
+    ? yield* Effect.raceFirst(mint, Effect.callback<never, GitHubLookupError>((resume) => {
+      const onAbort = () => resume(Effect.fail(unavailable()));
+      if (shutdownSignal.aborted) {
+        onAbort();
+        return;
+      }
+      shutdownSignal.addEventListener("abort", onAbort, { once: true });
+      return Effect.sync(() => shutdownSignal.removeEventListener("abort", onAbort));
+    }))
+    : yield* mint;
+  if (!token) return yield* unavailable();
+  return token;
+});
+
+const decodeViewer = Effect.fn("GitHub.decodeViewer")(function* (response: typeof GraphQLResponse.Type, login?: string) {
+  if (response.errors?.length) {
+    const missing = login && response.errors.some((e) => e.type === "NOT_FOUND");
+    return yield* new GitHubLookupError({ reason: missing ? "login-not-found" : "github-graphql-errors" });
+  }
+  const user = response.data?.u;
+  if (user === null || user === undefined) return yield* new GitHubLookupError({ reason: "github-graphql-empty" });
+  const v = yield* Schema.decodeUnknownEffect(GraphQLUser)(user).pipe(
+    Effect.mapError(() => new GitHubRequestError({ operation: "graphql", reason: "invalid-json" })),
+  );
+  const weeks = v.contributionsCollection?.contributionCalendar?.weeks;
+  if (!weeks) return yield* new GitHubLookupError({ reason: "github-graphql-empty" });
+  const byMonth: Record<string, number> = {};
+  for (const week of weeks) {
+    for (const day of week.contributionDays ?? []) {
+      const month = day.date.slice(0, 7);
+      if (day.contributionCount > 0) byMonth[month] = (byMonth[month] ?? 0) + day.contributionCount;
+    }
+  }
+  return { databaseId: v.databaseId, login: v.login, createdAt: v.createdAt, contributionsByMonth: byMonth };
+});
+
 /** Production client against github.com (sign-in App 0). */
 export class HttpGitHubClient implements GitHubClient {
   private readonly timeoutMs: number;
   private readonly fetchFn: typeof fetch;
+  private readonly shutdownSignal: AbortSignal | undefined;
 
   constructor(
     private readonly clientId: string,
     private readonly clientSecret: string,
     private readonly callbackUrl: string,
     private readonly appToken: ReadCredential | null = null,
-    opts: { timeoutMs?: number; fetch?: typeof fetch } = {},
+    opts: { timeoutMs?: number; fetch?: typeof fetch; shutdownSignal?: AbortSignal } = {},
   ) {
     this.timeoutMs = opts.timeoutMs ?? GITHUB_TIMEOUT_MS;
-    this.fetchFn = opts.fetch ?? fetch;
+    const transport = opts.fetch;
+    this.fetchFn = transport ? (url, init) => transport(String(url), init) : fetch;
+    this.shutdownSignal = opts.shutdownSignal;
   }
 
-  private async postJson<T>(url: string, headers: Record<string, string>, body: unknown, label: string): Promise<T> {
-    let r: Response;
-    try {
-      r = await this.fetchFn(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.timeoutMs),
+  private run<A>(program: Effect.Effect<A, GitHubRequestError | GitHubLookupError, HttpClient.HttpClient>): Promise<A> {
+    return Effect.runPromise(program.pipe(
+      Effect.provide(FetchHttpClient.layer),
+      Effect.provideService(FetchHttpClient.Fetch, this.fetchFn),
+      Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+      Effect.mapError(toApiError),
+    ));
+  }
+
+  private postJson<A>(operation: keyof typeof endpoints, body: unknown, schema: Schema.Decoder<A>, token?: string) {
+    const failure = (reason: GitHubRequestError["reason"]) => new GitHubRequestError({ operation, reason });
+    const shutdownSignal = this.shutdownSignal;
+    if (shutdownSignal?.aborted) return Effect.fail(failure("timeout"));
+    const request = Effect.gen(function* () {
+      const client = HttpClient.withScope(yield* HttpClient.HttpClient);
+      const response = yield* client.post(endpoints[operation], {
+        headers: token === undefined ? { Accept: "application/json" } : { Authorization: `bearer ${token}` },
+        body: HttpBody.raw(JSON.stringify(body), { contentType: "application/json" }),
+      }).pipe(Effect.mapError((error) => failure(timedOut(error.cause) ? "timeout" : "network")));
+      if (response.status < 200 || response.status >= 300) return yield* failure(response.status);
+
+      // FetchHttpClient always supplies a Web response. Use its JSON reader so injected json-only doubles work too.
+      const web = Option.getOrThrow(HttpClientResponse.toWeb(response));
+      const json: unknown = yield* Effect.tryPromise({
+        try: () => web.json(),
+        catch: (cause) => failure(timedOut(cause) ? "timeout" : "invalid-json"),
       });
-    } catch (e) {
-      const timedOut = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
-      throw new ApiError("unavailable", timedOut ? `github-${label}-timeout` : `github-${label}-network`);
-    }
-    if (!r.ok) throw new ApiError("unavailable", `github-${label}-${r.status}`);
-    let parsed: unknown;
-    try {
-      parsed = await r.json();
-    } catch (e) {
-      const timedOut = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
-      throw new ApiError("unavailable", timedOut ? `github-${label}-timeout` : `github-${label}-invalid-json`);
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new ApiError("unavailable", `github-${label}-invalid-json`);
-    }
-    return parsed as T;
-  }
-
-  async startDeviceFlow(): Promise<DeviceFlowStart> {
-    return this.postJson<DeviceFlowStart>(
-      "https://github.com/login/device/code",
-      { Accept: "application/json", "Content-Type": "application/json" },
-      { client_id: this.clientId },
-      "device-start",
+      return yield* Schema.decodeUnknownEffect(schema)(json).pipe(Effect.mapError(() => failure("invalid-json")));
+    }).pipe(
+      // One deadline covers dispatch and body; closing the scope aborts even a stalled body.
+      Effect.scoped,
+      Effect.timeoutOrElse({ duration: this.timeoutMs, orElse: () => failure("timeout") }),
     );
+    if (!shutdownSignal) return request;
+    const aborted = Effect.callback<never, GitHubRequestError>((resume) => {
+      const onAbort = () => resume(Effect.fail(failure("timeout")));
+      if (shutdownSignal.aborted) {
+        onAbort();
+        return;
+      }
+      shutdownSignal.addEventListener("abort", onAbort, { once: true });
+      return Effect.sync(() => shutdownSignal.removeEventListener("abort", onAbort));
+    });
+    return Effect.raceFirst(request, aborted);
   }
 
-  async pollDeviceFlow(deviceCode: string): Promise<DeviceFlowPoll> {
-    const j = await this.postJson<{ access_token?: string; error?: string; interval?: number }>(
-      "https://github.com/login/oauth/access_token",
-      { Accept: "application/json", "Content-Type": "application/json" },
-      { client_id: this.clientId, device_code: deviceCode, grant_type: "urn:ietf:params:oauth:grant-type:device_code" },
+  startDeviceFlow(): Promise<DeviceFlowStart> {
+    return this.run(this.postJson("device-start", { client_id: this.clientId }, DeviceStart));
+  }
+
+  pollDeviceFlow(deviceCode: string): Promise<DeviceFlowPoll> {
+    return this.run(this.postJson(
       "device-poll",
-    );
-    if (j.access_token) return { status: "ok", token: j.access_token };
-    if (j.error === "authorization_pending") return { status: "pending" };
-    if (j.error === "slow_down") return { status: "slow_down", interval: j.interval ?? 10 };
-    if (j.error === "access_denied") return { status: "denied" };
-    return { status: "expired" };
+      { client_id: this.clientId, device_code: deviceCode, grant_type: "urn:ietf:params:oauth:grant-type:device_code" },
+      TokenResponse,
+    ).pipe(Effect.flatMap((j): Effect.Effect<DeviceFlowPoll, GitHubRequestError> => {
+      if (j.access_token) return Effect.succeed({ status: "ok", token: j.access_token });
+      if (j.error === "authorization_pending") return Effect.succeed({ status: "pending" });
+      if (j.error === "slow_down") return Effect.succeed({ status: "slow_down", interval: j.interval ?? 10 });
+      if (j.error === "access_denied") return Effect.succeed({ status: "denied" });
+      if (j.error && DEVICE_EXPIRED_ERRORS.has(j.error)) return Effect.succeed({ status: "expired" });
+      return Effect.fail(new GitHubRequestError({ operation: "device-poll", reason: "unavailable" }));
+    })));
   }
 
   webAuthorizeUrl(state: string): string {
@@ -122,61 +260,36 @@ export class HttpGitHubClient implements GitHubClient {
     return u.toString();
   }
 
-  async exchangeWebCode(code: string): Promise<{ token: string } | null> {
-    const j = await this.postJson<{ access_token?: string }>(
-      "https://github.com/login/oauth/access_token",
-      { Accept: "application/json", "Content-Type": "application/json" },
-      { client_id: this.clientId, client_secret: this.clientSecret, code, redirect_uri: this.callbackUrl },
+  exchangeWebCode(code: string): Promise<{ token: string } | null> {
+    return this.run(this.postJson(
       "oauth-exchange",
-    );
-    return j.access_token ? { token: j.access_token } : null;
+      { client_id: this.clientId, client_secret: this.clientSecret, code, redirect_uri: this.callbackUrl },
+      TokenResponse,
+    ).pipe(Effect.flatMap((j): Effect.Effect<{ token: string } | null, GitHubRequestError> => {
+      if (j.access_token) return Effect.succeed({ token: j.access_token });
+      if (j.error && WEB_CODE_INVALID_ERRORS.has(j.error)) return Effect.succeed(null);
+      return Effect.fail(new GitHubRequestError({ operation: "oauth-exchange", reason: "unavailable" }));
+    })));
   }
 
-  async fetchUser(login: string, from: Date, to: Date): Promise<Viewer> {
-    if (!this.appToken) throw new ApiError("unavailable", "github-app-credential-unconfigured");
-    let token: string;
-    try {
-      token = typeof this.appToken === "string" ? this.appToken : await this.appToken();
-    } catch {
-      // The broker did not answer or returned no token; nothing is known about the login.
-      throw new ApiError("unavailable", "github-app-credential-unavailable");
-    }
-    if (!token) throw new ApiError("unavailable", "github-app-credential-unavailable");
-    return this.query(token, "user(login: $login)", from, to, login);
+  fetchUser(login: string, from: Date, to: Date): Promise<Viewer> {
+    return this.run(readToken(this.appToken, this.shutdownSignal).pipe(Effect.flatMap((token) => this.query(token, from, to, login))));
   }
 
   async fetchViewer(token: string, from: Date, to: Date): Promise<Viewer> {
-    return this.query(token, "viewer", from, to);
+    return this.run(this.query(token, from, to));
   }
 
-  private async query(token: string, root: string, from: Date, to: Date, login?: string): Promise<Viewer> {
+  private query(token: string, from: Date, to: Date, login?: string) {
+    const root = login === undefined ? "viewer" : "user(login: $login)";
     const vars = login ? "$login: String!, " : "";
     const query = `query(${vars}$from: DateTime!, $to: DateTime!) { u: ${root} { databaseId login createdAt
       contributionsCollection(from: $from, to: $to) { contributionCalendar { weeks { contributionDays { date contributionCount } } } } } }`;
-    const j = await this.postJson<{
-      errors?: { type?: string; message?: string }[];
-      data?: { u?: { databaseId: number; login: string; createdAt: string; contributionsCollection?: { contributionCalendar?: { weeks?: { contributionDays?: { date: string; contributionCount: number }[] }[] } } } };
-    }>(
-      "https://api.github.com/graphql",
-      { Authorization: `bearer ${token}`, "Content-Type": "application/json" },
-      { query, variables: { login, from: from.toISOString(), to: to.toISOString() } },
+    return this.postJson(
       "graphql",
-    );
-    if (j.errors?.length) {
-      if (login && j.errors.some((e) => e.type === "NOT_FOUND")) {
-        throw new ApiError("invalid-input", "login-not-found");
-      }
-      throw new ApiError("unavailable", "github-graphql-errors");
-    }
-    const v = j.data?.u;
-    const weeks = v?.contributionsCollection?.contributionCalendar?.weeks;
-    if (!v || !Array.isArray(weeks)) throw new ApiError("unavailable", "github-graphql-empty");
-    const byMonth: Record<string, number> = {};
-    for (const w of weeks) {
-      for (const d of w.contributionDays ?? []) {
-        if (d.contributionCount > 0) byMonth[d.date.slice(0, 7)] = (byMonth[d.date.slice(0, 7)] ?? 0) + d.contributionCount;
-      }
-    }
-    return { databaseId: v.databaseId, login: v.login, createdAt: v.createdAt, contributionsByMonth: byMonth };
+      { query, variables: { login, from: from.toISOString(), to: to.toISOString() } },
+      GraphQLResponse,
+      token,
+    ).pipe(Effect.flatMap((response) => decodeViewer(response, login)));
   }
 }

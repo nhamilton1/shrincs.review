@@ -80,7 +80,7 @@ Other clients (JSON):
 | `people/` | Optional self-written person files `u<id>.md` |
 | `governance/` | Maintainer roster, badges, tier overrides, conflicts register, criteria |
 | `checker/` | Shared record model and the local checker (same rules as CI) |
-| `site/`, `api/` | Static site (Astro) and task API (Hono + SQLite) |
+| `site/`, `api/` | Static site (Astro) and task API (Effect HTTP + SQLite) |
 | `scripts/` | Check suite, the seed generators (`scripts/seed/`) and operator tools (`scripts/ops/`) |
 | `ops/` | Operator artefacts: the weekly upstream drift report (`bun run drift`, [runbook](docs/runbooks/upstream-drift.md)) |
 | `docs/adr/` | Architecture decision records |

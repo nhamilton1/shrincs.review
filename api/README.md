@@ -1,6 +1,6 @@
 # @shrincs/api — Task API (01 §6)
 
-Hono + SQLite (`node:sqlite`, WAL, `busy_timeout=5000`, `BEGIN IMMEDIATE` per mutation; ADR 0002) on Bun.
+Effect v4 HTTP + SQLite (`node:sqlite`, WAL, `busy_timeout=5000`, `BEGIN IMMEDIATE` per mutation; ADR 0002) on Bun.
 
 ## Run
 
@@ -10,6 +10,23 @@ Hono + SQLite (`node:sqlite`, WAL, `busy_timeout=5000`, `BEGIN IMMEDIATE` per mu
 `createApp(deps)` (`src/app.ts`) takes `{ db, clock, github, repoRoot, config, secrets, random?, policy? }`, imports
 `tasks/` from `repoRoot` on start, and returns `{ app, ctx, sweep }`. The server runs `sweep()` every 30 s and
 `exportData(EXPORT_DIR)` every 15 min.
+
+When content sync is enabled, the Effect worker checks `main` at startup and polls on a fixed schedule.
+Polls and push events share one sync at a time. Triggers held by the minimum gap collapse into one
+check of the latest `main` when the gap expires. On shutdown, `ContentSync.stop()` cancels the
+delayed check and aborts active fetches, and `ContentSync.drain()` waits for active work.
+
+`app.fetch` serves Web requests. Await `app.ready()` before serving traffic, and after draining requests,
+await `app.dispose()` before closing the caller-owned database. `server.ts` owns this shutdown order and
+the background schedules.
+
+The router uses `effect/http`. Six `HttpApi` groups describe board, catalog, community, audit,
+lease and account reads. Private account responses bypass the public snapshot cache.
+Board, audit page and lease detail reads use Effect SQL on the existing SQLite connection.
+Startup uses Effect Config; the REST and MCP bug-report handlers share one Effect filing workflow.
+Keep writes in synchronous `tx` callbacks:
+nested mutations use savepoints, and the audit entry must commit with the mutation. Never return
+a Promise or a lazy Effect from a transaction callback.
 
 ## Environment
 
@@ -21,6 +38,9 @@ Hono + SQLite (`node:sqlite`, WAL, `busy_timeout=5000`, `BEGIN IMMEDIATE` per mu
 | `ADDRESS_HASH_KEY` | yes | Keyed hash of source addresses (REQ-1318) |
 | `BOT_REQUEST_KEY` | yes | Signs queued bot requests (accept-answer) |
 | `CONTENT_ROOT` | no | Repo checkout (default: repo root; needs `config/project.json`, `policy/`) |
+| `CONTENT_SYNC` | no | Sync content from `main` by default; set `0` to disable |
+| `CONTENT_SYNC_INTERVAL_SECONDS` | no | Poll interval in seconds (default `150`, minimum `30`) |
+| `CONTENT_SYNC_MIN_GAP_SECONDS` | no | Minimum seconds between sync starts (default `300`; `0` disables the gap, negative values count as `0`) |
 | `DATABASE_PATH` | no | SQLite file (default `api/data/api.sqlite`) |
 | `EXPORT_DIR` | no | Where `api-manifest.json` + segments are written |
 | `SITE_ORIGIN`, `API_BASE`, `CONTENT_REPO`, `PROTOCOL_VERSION`, `MINISIGN_PUBKEY`, `JOB_QUOTA_PER_DAY`, `PORT`, `HOST` | no | Overrides |

@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { loadPolicy, type Policy } from "@shrincs/checker";
+import { afterAll, onTestFinished, TestRunner } from "vitest";
 import { createApp, type App } from "../src/app.ts";
 import { defaultConfig, type ApiConfig } from "../src/context.ts";
 import { openDb } from "../src/db.ts";
@@ -104,12 +105,32 @@ export interface TestEnv extends App {
 
 export const AGENT = { tool: "test-agent", model: "acme/model-1", autonomy: "supervised", operator_reviewed: true, protocol_version: "0.1.0" };
 
+function registerFixtureCleanup(cleanup: () => Promise<void>): void {
+  if (TestRunner.getCurrentTest()) return onTestFinished(cleanup);
+  try {
+    TestRunner.getCurrentSuite(); // Vitest throws outside a runner, even if a child process inherited VITEST.
+  } catch {
+    return;
+  }
+  afterAll(cleanup); // Shared MCP fixtures live for the whole suite.
+}
+
+/** Vitest releases the fixture automatically. Standalone callers await env.app.dispose() before closing env.ctx.db. */
 export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => number; config?: Partial<ApiConfig>; policy?: Policy } = {}): TestEnv {
   const clock = new FakeClock();
   const gh = new FakeGitHub();
   const hmacKey = randomBytes(32).toString("hex");
-  const app = createApp({
-    db: openDb(opts.dbPath ?? ":memory:"),
+  const db = openDb(opts.dbPath ?? ":memory:");
+  let app: App | undefined;
+  registerFixtureCleanup(async () => {
+    try {
+      await app?.app.dispose();
+    } finally {
+      if (db.isOpen) db.close();
+    }
+  });
+  app = createApp({
+    db,
     clock,
     github: gh,
     repoRoot: opts.root ?? FIXTURE,

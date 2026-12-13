@@ -1,9 +1,11 @@
 // Content sync from main (ADR 0031): fetch, verify, import, swap; keep the last good content on any failure.
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Effect } from "effect";
+import { startApiWorkers } from "../src/api-workers.ts";
 import { bootContentRoot, ContentSync, GitHubContentFetcher, type CommitInfo, type ContentFetcher } from "../src/contentsync.ts";
 import { taskRow } from "../src/tasks.ts";
 import { FIXTURE, REAL_ROOT, makeEnv } from "./helpers.ts";
@@ -18,6 +20,7 @@ const tmp = (): string => {
   return d;
 };
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   for (const d of tmps.splice(0)) rmSync(d, { recursive: true, force: true });
 });
@@ -64,12 +67,12 @@ class StubFetcher implements ContentFetcher {
   }
 }
 
-function setup() {
+function setup(minGapMs = 0) {
   const env = makeEnv();
   const stateDir = join(tmp(), "content");
   const f = new StubFetcher();
   const lines: string[] = [];
-  const sync = new ContentSync(env.ctx, { stateDir, fetcher: f, log: (l) => lines.push(l) }, { sha: SHA_A, date: "2026-12-10T16:00:00Z" });
+  const sync = new ContentSync(env.ctx, { stateDir, fetcher: f, minGapMs, log: (l) => lines.push(l) }, { sha: SHA_A, date: "2026-12-10T16:00:00Z" });
   env.ctx.contentSync = sync;
   return { env, stateDir, f, sync, lines };
 }
@@ -85,6 +88,7 @@ describe("content sync (ADR 0031)", () => {
     expect(taskRow(env.ctx, "TASK-000900")?.title).toBe("Synced task");
     expect(readlinkSync(join(stateDir, "current"))).toBe(SHA_B);
     expect(env.ctx.repoRoot).toBe(join(stateDir, SHA_B));
+    expect(env.ctx.repo?.root).toBe(env.ctx.repoRoot);
     expect(JSON.parse(readFileSync(join(stateDir, "state.json"), "utf8")).sha).toBe(SHA_B);
     expect((await sync.sync()).status).toBe("unchanged");
   });
@@ -219,24 +223,167 @@ describe("content sync (ADR 0031)", () => {
   });
 
   it("minGapMs: triggers inside the gap collapse into one later run of the latest main", async () => {
-    const env = makeEnv();
-    const stateDir = mkdtempSync(join(tmpdir(), "cs-gap-"));
-    let latestCalls = 0;
-    const f: ContentFetcher = { latest: async () => { latestCalls++; return null; }, commit: async () => { throw new Error("unused"); }, tarball: async () => { throw new Error("unused"); } };
-    const sync = new ContentSync(env.ctx, { stateDir, fetcher: f, log: () => {}, minGapMs: 300 });
+    const { sync, f } = setup(300);
+    vi.useFakeTimers();
+    const latest = vi.spyOn(f, "latest");
+    const first = sync.sync();
+    sync.trigger(SHA_B);
+    await first;
+    for (let i = 0; i < 20; i++) sync.trigger(SHA_C);
+    await vi.advanceTimersByTimeAsync(299);
+    expect(f.calls).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(latest).toHaveBeenCalledTimes(2);
+    expect(f.calls).toBe(2);
+  });
+
+  it("shutdown cancels a held import before a slow HTTP stop and ignores delayed pushes during it", async () => {
+    const { sync, f } = setup(300);
+    vi.useFakeTimers();
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* startApiWorkers({
+        fetch: async () => new Response(), sweep() {}, contentSync: sync,
+        listen: () => ({
+          async stop() {
+            sync.trigger(SHA_C);
+            await vi.advanceTimersByTimeAsync(500);
+          },
+        }),
+      });
+      yield* Effect.promise(() => sync.sync());
+      sync.trigger(SHA_B);
+    })));
+    expect(f.calls).toBe(1);
+  });
+
+  it("drain cancels a held latest-main lookup", async () => {
+    const { sync, f } = setup(300_000);
+    vi.useFakeTimers();
     await sync.sync();
-    expect(latestCalls).toBe(1);
-    for (let i = 0; i < 20; i++) sync.trigger();
-    await new Promise((r) => setTimeout(r, 100));
-    expect(latestCalls).toBe(1); // held back
-    await new Promise((r) => setTimeout(r, 400));
-    expect(latestCalls).toBe(2); // one run for all twenty
-    sync.stop();
-    const free = new ContentSync(env.ctx, { stateDir, fetcher: f, log: () => {} });
-    await free.sync();
-    free.trigger();
-    await new Promise((r) => setTimeout(r, 50));
-    expect(latestCalls).toBe(4); // no gap configured: runs at once, as before
+    sync.trigger(SHA_B);
+    expect(vi.getTimerCount()).toBe(1);
+    await sync.drain();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(f.calls).toBe(1);
+  });
+
+  it("drain waits for an active sync without letting its queued push re-arm the timer", async () => {
+    const { sync, f } = setup(300_000);
+    vi.useFakeTimers();
+    let finish!: () => void;
+    const pending = new Promise<null>((resolve) => { finish = () => resolve(null); });
+    const latest = vi.spyOn(f, "latest").mockReturnValueOnce(pending);
+    const commit = vi.spyOn(f, "commit");
+    sync.trigger();
+    await Promise.resolve();
+    sync.trigger(SHA_B);
+    const drained = vi.fn();
+    const done = sync.drain().then(drained);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(drained).not.toHaveBeenCalled();
+    finish();
+    await done;
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(latest).toHaveBeenCalledOnce();
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it("zero gap: a reentrant sync joins the active run and drain cancels any queued follow-up", async () => {
+    const { sync, f } = setup();
+    let joined: ReturnType<ContentSync["sync"]> | undefined;
+    const settled = vi.fn();
+    (f as ContentFetcher).settle = settled;
+    const latest = vi.spyOn(f, "latest").mockImplementationOnce(async () => {
+      joined = sync.sync();
+      sync.trigger(SHA_B);
+      sync.trigger();
+      return null;
+    });
+    const first = sync.sync();
+    await Promise.resolve();
+    await sync.drain();
+    expect(joined).toBe(first);
+    expect(latest).toHaveBeenCalledOnce();
+    expect(settled).not.toHaveBeenCalled();
+  });
+
+  it("stop blocks trigger in both zero-gap and minGapMs modes", async () => {
+    const zero = setup(0);
+    zero.sync.stop();
+    zero.sync.trigger(SHA_B);
+    zero.sync.trigger();
+    await zero.sync.drain();
+    expect(zero.f.calls).toBe(0);
+
+    const gapped = setup(300);
+    vi.useFakeTimers();
+    await gapped.sync.sync();
+    expect(gapped.f.calls).toBe(1);
+    gapped.sync.stop();
+    gapped.sync.trigger(SHA_B);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(gapped.f.calls).toBe(1);
+  });
+
+  it("sync clears any armed minGapMs timer so no premature follow-up fires", async () => {
+    const { sync, f } = setup(300);
+    vi.useFakeTimers();
+    await sync.sync();
+    sync.trigger(SHA_B); // arms 300ms timer
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(200);
+    await sync.sync(); // direct sync must clear the armed timer
+    expect(vi.getTimerCount()).toBe(0);
+    expect(f.calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(f.calls).toBe(2);
+  });
+
+  it("stop aborts an in-flight tarball download, cleans up .tmp-* dirs, and skips importAndSwap", async () => {
+    const { env, stateDir, f, sync, lines } = setup();
+    f.head = { sha: SHA_B, date: "2026-12-11T03:00:00Z" };
+    let tarballStarted!: () => void;
+    const started = new Promise<void>((resolve) => { tarballStarted = resolve; });
+    let sawSignalAborted = false;
+    f.tarball = async (_sha: string, signal?: AbortSignal) => {
+      tarballStarted();
+      return await new Promise<Uint8Array>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          sawSignalAborted = true;
+          reject(new Error("tarball aborted"));
+        }, { once: true });
+      });
+    };
+    const running = sync.sync();
+    await started;
+    // Temp directory was created before tarball() started.
+    expect(readdirSync(stateDir).some((d) => d.startsWith(".tmp-"))).toBe(true);
+    await sync.drain();
+    expect(await running).toEqual({ status: "unchanged", sha: SHA_A });
+    expect(sawSignalAborted).toBe(true);
+    expect(readdirSync(stateDir).filter((d) => d.startsWith(".tmp-"))).toEqual([]);
+    expect(existsSync(join(stateDir, SHA_B))).toBe(false);
+    expect(env.ctx.repoRoot).toBe(FIXTURE);
+    expect(lines.some((l) => l.startsWith("ALERT content-sync-failed"))).toBe(false);
+  });
+
+  it("stop after tarball fetch skips rename and synchronous importAndSwap", async () => {
+    const { env, stateDir, f, sync, lines } = setup();
+    f.head = { sha: SHA_B, date: "2026-12-11T03:00:00Z" };
+    const tgz = tarOf(contentTree("TASK-000913"), `shrincsnet-shrincs.review-${SHA_B.slice(0, 7)}`);
+    f.tarball = async () => {
+      sync.stop();
+      return tgz;
+    };
+    const out = await sync.sync();
+    expect(out).toEqual({ status: "unchanged", sha: SHA_A });
+    expect(taskRow(env.ctx, "TASK-000913")).toBeFalsy();
+    expect(existsSync(join(stateDir, SHA_B))).toBe(false);
+    expect(readdirSync(stateDir).filter((d) => d.startsWith(".tmp-"))).toEqual([]);
+    expect(lines.some((l) => l.startsWith("ALERT content-sync-failed"))).toBe(false);
   });
 
   it("re-import skips no-op task UPDATE writes when task definitions are unchanged", async () => {

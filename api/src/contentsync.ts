@@ -8,12 +8,15 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameS
 import { rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadPolicy, loadRepoAsync, type RepoContent } from "@shrincs/checker";
+import { Effect, Schema } from "effect";
+import { FetchHttpClient, HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { importRepo, type ImportResult } from "./tasks.ts";
 import { iso } from "./util.ts";
 
-const SHA40 = /^[0-9a-f]{40}$/;
+const CommitSha = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}$/));
+const isCommitSha = Schema.is(CommitSha);
 const KEEP = 3;
 
 export interface CommitInfo {
@@ -25,18 +28,70 @@ export interface CommitInfo {
 /** Read-only access to the public content repo. Injectable for tests. */
 export interface ContentFetcher {
   /** The head of main; null when unchanged since the last call (conditional request). */
-  latest(): Promise<CommitInfo | null>;
-  commit(sha: string): Promise<CommitInfo>;
+  latest(signal?: AbortSignal): Promise<CommitInfo | null>;
+  commit(sha: string, signal?: AbortSignal): Promise<CommitInfo>;
   /** A gzip tarball of the repo at `sha` (GitHub's: one top directory `<owner>-<repo>-<short sha>/`). */
-  tarball(sha: string): Promise<Uint8Array>;
+  tarball(sha: string, signal?: AbortSignal): Promise<Uint8Array>;
   /** True when `sha` is already contained in `head` (the same commit or an ancestor of it). Optional. */
-  contains?(head: string, sha: string): Promise<boolean>;
+  contains?(head: string, sha: string, signal?: AbortSignal): Promise<boolean>;
   /**
    * Called after every sync. `ok` is true when the commit `latest()` returned (if any) was imported or deliberately
    * skipped. A fetcher with a conditional main lookup keeps that response's ETag only then, and forgets its ETag when
    * `ok` is false, so a failed sync is retried by the next poll instead of answered with 304. Optional.
    */
   settle?(ok: boolean): void;
+}
+
+const decodeComparison = HttpClientResponse.schemaBodyJson(Schema.Struct({
+  status: Schema.Literals(["ahead", "identical", "behind", "diverged"]),
+}));
+const optionalNullable = <S extends Schema.Constraint>(schema: S) => Schema.optionalKey(Schema.NullOr(schema));
+const decodeCommit = HttpClientResponse.schemaBodyJson(Schema.Struct({
+  sha: CommitSha,
+  commit: optionalNullable(Schema.Struct({
+    committer: optionalNullable(Schema.Struct({ date: optionalNullable(Schema.String) })),
+  })),
+}));
+
+const readCommit = Effect.fn("ContentSync.readCommit")(function* (response: HttpClientResponse.HttpClientResponse) {
+  const { sha, commit } = yield* decodeCommit(response).pipe(
+    Effect.catchTag("SchemaError", () => Effect.fail(new Error("no sha or invalid commit metadata"))),
+  );
+  return { sha, date: commit?.committer?.date ?? "" };
+});
+
+const unexpectedStatus = (response: HttpClientResponse.HttpClientResponse) => Effect.fail(new Error(`HTTP ${response.status}`));
+
+function raceAbort<A>(promise: Promise<A>, signal: AbortSignal, message: string): Promise<A> {
+  if (signal.aborted) return Promise.reject(new Error(message));
+  return new Promise<A>((resolveP, rejectP) => {
+    const onAbort = () => rejectP(new Error(message));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolveP(value); },
+      (err) => { signal.removeEventListener("abort", onAbort); rejectP(err); },
+    );
+  });
+}
+
+function summarizeCause(cause: unknown): string {
+  if (cause === null || cause === undefined) return "";
+  if (cause instanceof Error) {
+    const nested = cause.cause instanceof Error && cause.cause.message && !cause.message.includes(cause.cause.message)
+      ? `: ${cause.cause.message}`
+      : "";
+    return `${cause.message}${nested}`.replace(/\s+/g, " ").trim().slice(0, 200);
+  }
+  return String(cause).replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
+function formatFetchError(error: unknown): string {
+  if (Schema.isSchemaError(error)) return "invalid response";
+  if (HttpClientError.isHttpClientError(error)) {
+    const detail = summarizeCause(error.reason.cause);
+    return detail ? `${error.message}: ${detail}` : error.message;
+  }
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** GitHub REST, unauthenticated or with a read-only token; ETag on the main lookup so the timer costs no rate limit. */
@@ -51,46 +106,87 @@ export class GitHubContentFetcher implements ContentFetcher {
    * every sync failed with HTTP 403.
    */
   constructor(private readonly repo: string, private readonly token: string | (() => Promise<string>) | null = null, private readonly timeoutMs = 30_000) {}
-  private async headers(extra: Record<string, string> = {}): Promise<Record<string, string>> {
-    const token = typeof this.token === "function" ? await this.token() : this.token;
-    return { Accept: "application/vnd.github+json", "User-Agent": "shrincs-review-api", ...(token ? { Authorization: `Bearer ${token}` } : {}), ...extra };
+  private async get<A>(
+    path: string,
+    read: (response: HttpClientResponse.HttpClientResponse) => Effect.Effect<A, Error>,
+    { etag, timeoutMs = this.timeoutMs, signal }: { etag?: string | null; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<A> {
+    if (signal?.aborted) throw new Error(`${path}: aborted`);
+    const token = typeof this.token === "function"
+      ? await (signal ? raceAbort(this.token(), signal, `${path}: aborted`) : this.token())
+      : this.token;
+    if (signal?.aborted) throw new Error(`${path}: aborted`);
+    const headers = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "shrincs-review-api",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(etag ? { "If-None-Match": etag } : {}),
+    };
+    const url = `https://api.github.com/repos/${this.repo}/${path}`;
+    // Bound the entire body read and release unread responses (including compare 404) immediately.
+    const request = Effect.gen(function* () {
+      const client = HttpClient.withScope(yield* HttpClient.HttpClient);
+      const response = yield* client.get(url, { headers });
+      return yield* read(response);
+    }).pipe(
+      Effect.scoped,
+      Effect.timeout(timeoutMs),
+    );
+    const program = signal
+      ? Effect.raceFirst(
+        request,
+        Effect.callback<never, Error>((resume) => {
+          const onAbort = () => resume(Effect.fail(new Error("aborted")));
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+          return Effect.sync(() => signal.removeEventListener("abort", onAbort));
+        }),
+      )
+      : request;
+    return program.pipe(
+      Effect.provide(FetchHttpClient.layer),
+      Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+      // Let Fetch handle the cross-origin redirect to codeload and strip authorization.
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "follow" }),
+      Effect.mapError((error) => new Error(`${path}: ${formatFetchError(error)}`)),
+      Effect.runPromise,
+    );
   }
   /** True when `sha` is already contained in `head` (`head` is the same commit or a descendant). */
-  async contains(head: string, sha: string): Promise<boolean> {
-    const res = await fetch(`https://api.github.com/repos/${this.repo}/compare/${sha}...${head}`, { headers: await this.headers(), signal: AbortSignal.timeout(this.timeoutMs) });
-    // 404: GitHub does not know `head` (a release cut from a commit that is no longer reachable): it cannot be shown to
-    // contain `sha`, so the sync proceeds rather than failing on every run.
-    if (res.status === 404) return false;
-    if (!res.ok) throw new Error(`compare/${sha}...${head}: HTTP ${res.status}`);
-    const j = (await res.json()) as { status?: string };
-    return j.status === "ahead" || j.status === "identical";
+  contains(head: string, sha: string, signal?: AbortSignal): Promise<boolean> {
+    return this.get(`compare/${sha}...${head}`, HttpClientResponse.matchStatus({
+      // A release cut from an unreachable commit cannot be shown to contain `sha`.
+      404: () => Effect.succeed(false),
+      "2xx": (res) => decodeComparison(res).pipe(Effect.map(({ status }) => status === "ahead" || status === "identical")),
+      orElse: unexpectedStatus,
+    }), { signal });
   }
-  private async commitAt(ref: string, conditional: boolean): Promise<CommitInfo | null> {
-    const h = await this.headers(conditional && this.etag ? { "If-None-Match": this.etag } : {});
-    const res = await fetch(`https://api.github.com/repos/${this.repo}/commits/${ref}`, { headers: h, signal: AbortSignal.timeout(this.timeoutMs) });
-    if (res.status === 304) return null;
-    if (!res.ok) throw new Error(`commits/${ref}: HTTP ${res.status}`);
-    if (conditional) this.pendingEtag = res.headers.get("etag");
-    const j = (await res.json()) as { sha?: string; commit?: { committer?: { date?: string } } };
-    if (!j.sha || !SHA40.test(j.sha)) throw new Error(`commits/${ref}: no sha`);
-    return { sha: j.sha, date: j.commit?.committer?.date ?? "" };
-  }
-  async latest(): Promise<CommitInfo | null> {
-    return this.commitAt("main", true);
+  async latest(signal?: AbortSignal): Promise<CommitInfo | null> {
+    const latest = await this.get("commits/main", HttpClientResponse.matchStatus({
+      304: () => Effect.succeed(null),
+      "2xx": (res) => Effect.map(readCommit(res), (info) => ({ info, etag: res.headers.etag ?? null })),
+      orElse: unexpectedStatus,
+    }), { etag: this.etag, signal });
+    if (!latest) return null;
+    this.pendingEtag = latest.etag;
+    return latest.info;
   }
   settle(ok: boolean): void {
     if (!ok) this.etag = null;
     else if (this.pendingEtag !== undefined) this.etag = this.pendingEtag;
     this.pendingEtag = undefined;
   }
-  async commit(sha: string): Promise<CommitInfo> {
-    return (await this.commitAt(sha, false)) as CommitInfo;
+  commit(sha: string, signal?: AbortSignal): Promise<CommitInfo> {
+    return this.get(`commits/${sha}`, HttpClientResponse.matchStatus({ "2xx": readCommit, orElse: unexpectedStatus }), { signal });
   }
-  async tarball(sha: string): Promise<Uint8Array> {
-    // api.github.com redirects to codeload.github.com (both on the egress allow list).
-    const res = await fetch(`https://api.github.com/repos/${this.repo}/tarball/${sha}`, { headers: await this.headers(), redirect: "follow", signal: AbortSignal.timeout(4 * this.timeoutMs) });
-    if (!res.ok) throw new Error(`tarball/${sha}: HTTP ${res.status}`);
-    return new Uint8Array(await res.arrayBuffer());
+  tarball(sha: string, signal?: AbortSignal): Promise<Uint8Array> {
+    return this.get(`tarball/${sha}`, HttpClientResponse.matchStatus({
+      "2xx": (res) => Effect.map(res.arrayBuffer, (buffer) => new Uint8Array(buffer)),
+      orElse: unexpectedStatus,
+    }), { timeoutMs: 4 * this.timeoutMs, signal });
   }
 }
 
@@ -113,12 +209,20 @@ export interface ContentSyncOptions {
   minGapMs?: number;
 }
 
+const decodeRelease = Schema.decodeSync(Schema.fromJsonString(Schema.Struct({
+  git_commit: Schema.optionalKey(CommitSha),
+  git_commit_date: Schema.optionalKey(Schema.String),
+})));
+const decodeSyncState = Schema.decodeSync(Schema.fromJsonString(Schema.Struct({
+  sha: CommitSha, date: Schema.String, at: Schema.String,
+})));
+
 /** The release's own commit and date (release.json beside content/, written by scripts/package/host.ts). */
 export function releaseInfo(contentRoot: string): Partial<CommitInfo> {
   const p = join(contentRoot, "..", "release.json");
   if (!existsSync(p)) return {};
   try {
-    const j = JSON.parse(readFileSync(p, "utf8")) as { git_commit?: string; git_commit_date?: string };
+    const j = decodeRelease(readFileSync(p, "utf8"));
     return { ...(j.git_commit ? { sha: j.git_commit } : {}), ...(j.git_commit_date ? { date: j.git_commit_date } : {}) };
   } catch {
     return {};
@@ -129,8 +233,8 @@ export function readState(stateDir: string): SyncState | null {
   const p = join(stateDir, "state.json");
   if (!existsSync(p)) return null;
   try {
-    const s = JSON.parse(readFileSync(p, "utf8")) as SyncState;
-    return SHA40.test(s.sha) && existsSync(join(stateDir, s.sha)) ? s : null;
+    const s = decodeSyncState(readFileSync(p, "utf8"));
+    return existsSync(join(stateDir, s.sha)) ? s : null;
   } catch {
     return null;
   }
@@ -150,15 +254,31 @@ export function bootContentRoot(releaseRoot: string, stateDir: string): { root: 
   return { root: releaseRoot, source: "release", sha: rel.sha ?? null, date: rel.date ?? null };
 }
 
-function runTarExtract(file: string, out: string): Promise<void> {
+function runTarExtract(file: string, out: string, signal?: AbortSignal): Promise<void> {
   return new Promise((resolveP, rejectP) => {
+    if (signal?.aborted) {
+      rejectP(new Error("tar: aborted"));
+      return;
+    }
     const child = spawn("tar", ["-xzf", file, "-C", out, "--no-same-owner", "--no-same-permissions"], { stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      child.kill("SIGKILL");
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const cleanup = () => { signal?.removeEventListener("abort", onAbort); };
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => { if (stderr.length < 500) stderr += chunk; });
-    child.on("error", (err) => rejectP(new Error(`tar: ${err.message.slice(0, 200)}`)));
+    child.on("error", (err) => {
+      cleanup();
+      rejectP(new Error(aborted ? "tar: aborted" : `tar: ${err.message.slice(0, 200)}`));
+    });
     child.on("close", (code) => {
-      if (code === 0) resolveP();
+      cleanup();
+      if (aborted) rejectP(new Error("tar: aborted"));
+      else if (code === 0) resolveP();
       else rejectP(new Error(`tar: ${(stderr.trim() || `exit ${code}`).slice(0, 200)}`));
     });
   });
@@ -167,9 +287,10 @@ function runTarExtract(file: string, out: string): Promise<void> {
 export class ContentSync {
   private running: Promise<SyncOutcome> | null = null;
   private queued: string | undefined | null = null; // null: nothing queued; undefined: "latest"
-  private hasQueued = false;
+  private stopped = false;
+  private readonly abortController = new AbortController();
   /** When the last run started (wall clock), and the timer of a run held back by `minGapMs`. */
-  private lastStart = 0;
+  private lastStart = -Infinity;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly log: (line: string) => void;
   /** Commit the API's content is at (release commit at boot, then each synced commit). */
@@ -184,59 +305,60 @@ export class ContentSync {
 
   /** Fire and forget (push events, timer). Coalesces: one run at a time, at most one queued behind it. */
   trigger(sha?: string): { scheduled: true; sha: string | null } {
-    if (this.running || this.timer) {
+    if (this.stopped) return { scheduled: true, sha: sha ?? null };
+    if (this.running) {
       this.queued = sha;
-      this.hasQueued = true;
-    } else if (this.wait() > 0) {
-      this.later();
-    } else {
-      void this.sync(sha);
+    } else if (!this.timer) {
+      const gap = this.opts.minGapMs ?? 0;
+      const delay = gap > 0 ? this.lastStart + gap - Date.now() : 0;
+      if (delay <= 0) {
+        void this.sync(sha);
+      } else {
+        this.timer = setTimeout(() => {
+          this.timer = null;
+          if (!this.stopped) void this.sync(); // one latest-main lookup for all pushes inside the gap
+        }, delay);
+        this.timer.unref?.();
+      }
     }
     return { scheduled: true, sha: sha ?? null };
   }
 
-  /**
-   * Milliseconds until the next run may start (`minGapMs`, 0 = no limit). One import reads every task and blocks the
-   * process while it does; with 13,000 tasks that is about 30 s, and a merge queue that lands a commit a minute had the
-   * API frozen most of the time (2026-12-13). Triggers inside the gap collapse into one run of the latest main.
-   */
-  private wait(): number {
-    const gap = this.opts.minGapMs ?? 0;
-    return gap > 0 ? Math.max(0, this.lastStart + gap - Date.now()) : 0;
-  }
-
-  private later(): void {
-    if (this.timer) return;
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      this.hasQueued = false;
-      this.queued = null;
-      void this.sync(); // the latest main, whatever commits were named while waiting
-    }, this.wait());
-    this.timer.unref?.();
-  }
-
-  /** Stop a held-back run (shutdown, tests). */
+  /** Shutdown starts before HTTP drains: cancel delayed/queued work and abort any in-flight fetch or unpack. */
   stop(): void {
+    this.stopped = true;
+    this.queued = null;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    if (!this.abortController.signal.aborted) {
+      this.abortController.abort(new Error("content-sync stopped"));
+    }
+  }
+
+  /** Stop accepting work, abort in-flight I/O, and wait for any active run to unwind cleanly. */
+  async drain(): Promise<void> {
+    this.stop();
+    while (this.running) await this.running;
   }
 
   /** Run one sync now; never throws. */
   sync(sha?: string): Promise<SyncOutcome> {
     if (this.running) return this.running;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (this.stopped) return Promise.resolve({ status: "unchanged", sha: this.currentSha });
     this.lastStart = Date.now();
-    this.running = this.syncOnce(sha).finally(() => {
+    // Publish the shared promise before calling any injected fetcher (it may trigger another sync).
+    this.running = Promise.resolve().then(() => this.syncOnce(sha)).finally(() => {
       this.running = null;
-      if (this.hasQueued) {
-        if (this.wait() > 0) {
-          this.later();
-          return;
-        }
-        const next = this.queued ?? undefined;
-        this.hasQueued = false;
+      if (!this.stopped && this.queued !== null) {
+        const next = this.queued;
         this.queued = null;
-        void this.sync(next);
+        this.trigger(next);
+      } else {
+        this.queued = null;
       }
     });
     return this.running;
@@ -246,15 +368,18 @@ export class ContentSync {
     const out = await this.attempt(sha);
     // The main lookup's ETag counts only once its commit was imported or skipped on purpose: after a failure the next
     // poll must fetch main again, not get a 304 while the old content is still installed.
-    this.opts.fetcher.settle?.(out.status !== "failed");
+    if (!this.stopped) this.opts.fetcher.settle?.(out.status !== "failed");
     return out;
   }
 
   private async attempt(sha?: string): Promise<SyncOutcome> {
     let target: CommitInfo | null = null;
+    const signal = this.abortController.signal;
     try {
-      if (sha !== undefined && !SHA40.test(sha)) throw new Error(`not a commit sha: ${sha}`);
-      target = sha ? await this.opts.fetcher.commit(sha) : await this.opts.fetcher.latest();
+      if (this.stopped) return { status: "unchanged", sha: this.currentSha };
+      if (sha !== undefined && !isCommitSha(sha)) throw new Error(`not a commit sha: ${sha}`);
+      target = sha ? await this.opts.fetcher.commit(sha, signal) : await this.opts.fetcher.latest(signal);
+      if (this.stopped) return { status: "unchanged", sha: this.currentSha };
       if (!target) return { status: "unchanged", sha: this.currentSha };
       if (sha && target.sha !== sha) throw new Error(`commit lookup returned ${target.sha}, expected ${sha}`);
       if (target.sha === this.currentSha) return { status: "unchanged", sha: target.sha };
@@ -266,18 +391,22 @@ export class ContentSync {
       // answer `contains` keeps the date rule.
       const { fetcher } = this.opts;
       const older = this.currentSha && fetcher.contains
-        ? await fetcher.contains(this.currentSha, target.sha)
+        ? await fetcher.contains(this.currentSha, target.sha, signal)
         : Boolean(this.currentDate && target.date && Date.parse(target.date) < Date.parse(this.currentDate));
+      if (this.stopped) return { status: "unchanged", sha: this.currentSha };
       if (older) {
         this.log(JSON.stringify({ msg: "content-sync.older", sha: target.sha, current: this.currentSha }));
         return { status: "older", sha: target.sha, current: this.currentSha ?? "" };
       }
-      const { dir, policy, repo } = await this.fetchVerified(target.sha);
+      const { dir, policy, repo } = await this.fetchVerified(target.sha, signal);
+      if (this.stopped) return { status: "unchanged", sha: this.currentSha };
       const result = this.importAndSwap(dir, target, policy, repo);
       this.log(JSON.stringify({ msg: "content-sync.imported", sha: target.sha, ...result }));
-      void this.prune();
+      // Keep cleanup inside the single-flight run so a new import cannot reuse a directory being removed.
+      await this.prune().catch(() => this.log(JSON.stringify({ msg: "content-sync.prune_failed" })));
       return { status: "imported", sha: target.sha, result };
     } catch (e) {
+      if (this.stopped) return { status: "unchanged", sha: this.currentSha };
       const error = String(e instanceof Error ? e.message : e).slice(0, 500);
       this.log(`ALERT content-sync-failed ${JSON.stringify({ msg: "content-sync.failed", sha: target?.sha ?? sha ?? null, kept: this.currentSha, error })}`);
       try {
@@ -290,7 +419,7 @@ export class ContentSync {
   }
 
   /** Download, unpack asynchronously, check the top directory names the commit, and load it once cooperatively. */
-  private async fetchVerified(sha: string): Promise<{ dir: string; policy: Ctx["policy"]; repo: RepoContent }> {
+  private async fetchVerified(sha: string, signal: AbortSignal): Promise<{ dir: string; policy: Ctx["policy"]; repo: RepoContent }> {
     const { stateDir } = this.opts;
     mkdirSync(stateDir, { recursive: true }); // an unwritable state dir fails this sync (alerted), never the API
     const final = join(stateDir, sha);
@@ -302,12 +431,14 @@ export class ContentSync {
     await rm(tmp, { recursive: true, force: true });
     mkdirSync(tmp, { recursive: true });
     try {
-      const tgz = await this.opts.fetcher.tarball(sha);
+      const tgz = await this.opts.fetcher.tarball(sha, signal);
+      if (this.stopped) throw new Error("content-sync stopped");
       const file = join(tmp, "content.tar.gz");
       await writeFile(file, tgz);
       const out = join(tmp, "x");
       mkdirSync(out);
-      await runTarExtract(file, out);
+      await runTarExtract(file, out, signal);
+      if (this.stopped) throw new Error("content-sync stopped");
       const tops = readdirSync(out);
       if (tops.length !== 1 || !statSync(join(out, tops[0] as string)).isDirectory()) throw new Error(`tarball must have one top directory, got ${tops.length}`);
       const m = /-([0-9a-f]{7,40})$/.exec(tops[0] as string);
@@ -316,6 +447,7 @@ export class ContentSync {
       if (!existsSync(join(root, "config", "project.json"))) throw new Error("content has no config/project.json");
       const policy = loadPolicy(root);
       const repo = await loadRepoAsync(root); // throws on malformed front matter, as CI does; read once and handed to the import
+      if (this.stopped) throw new Error("content-sync stopped");
       renameSync(root, final);
       repo.root = final; // the directory it was read from has just been renamed
       return { dir: final, policy, repo };
@@ -360,7 +492,7 @@ export class ContentSync {
     } catch {
       return;
     }
-    const dirs = readdirSync(stateDir).filter((d) => SHA40.test(d) && d !== keep)
+    const dirs = readdirSync(stateDir).filter((d) => isCommitSha(d) && d !== keep)
       .map((d) => ({ d, t: statSync(join(stateDir, d)).mtimeMs })).sort((a, b) => b.t - a.t);
     for (const { d } of dirs.slice(KEEP - 1)) {
       if (resolve(stateDir, d) !== resolve(this.ctx.repoRoot)) {

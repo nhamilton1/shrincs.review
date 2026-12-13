@@ -60,6 +60,8 @@ export interface Deps {
    * whose API runs automatic review. Without it an operator's re-settle would decide findings on swarm reviews alone.
    */
   autoReviewGate?: boolean;
+  /** Optional shutdown signal aborted when the server begins draining so pre-write I/O unwinds before DB close. */
+  shutdownSignal?: AbortSignal;
 }
 
 export interface Ctx extends Deps {

@@ -1,6 +1,10 @@
 // Hash-chained append-only audit log (REQ-611, REQ-612, REQ-614).
 import type { SnapshotAuditEntry } from "@shrincs/checker";
+import { Effect, Schema } from "effect";
+import { SchemaJITCompiler } from "effect/schema";
+import { SqlClient } from "effect/sql";
 import { all, get, run, type Db } from "./db.ts";
+import { sqliteReadLayer } from "./sqlite-reads.ts";
 import { canonical, sha256 } from "./util.ts";
 
 export const GENESIS = "0".repeat(64);
@@ -46,9 +50,20 @@ export function entryHash(e: Omit<AuditEntry, "hash">): string {
   );
 }
 
-interface Row {
-  seq: number; at: string; actor: string; op: string; object: string; prior_state: string | null; new_state: string | null;
-  reason: string | null; request_id: string; data: string | null; prev_hash: string; hash: string;
+/** Public audit entries in SQLite column order, including the full scrubbed replay payload. */
+export const AuditPage = Schema.Struct({
+  entries: Schema.mutable(Schema.Array(Schema.Struct({
+    seq: Schema.Int, at: Schema.String, actor: Schema.String, op: Schema.String, object: Schema.String,
+    prior_state: Schema.NullOr(Schema.String), new_state: Schema.NullOr(Schema.String), reason: Schema.NullOr(Schema.String),
+    request_id: Schema.String, data: Schema.NullOr(Schema.JsonObject), prev_hash: Schema.String, hash: Schema.String,
+  }))),
+  next_after: Schema.NullOr(Schema.Int),
+});
+SchemaJITCompiler.enable(AuditPage.fields.entries.ast);
+const decodeAuditPage = Schema.decodeUnknownEffect(AuditPage);
+
+interface Row extends SnapshotAuditEntry {
+  data: string | null;
 }
 
 const fromRow = (r: Row): AuditEntry => ({ ...r, data: r.data ? (JSON.parse(r.data) as Record<string, unknown>) : null });
@@ -91,19 +106,25 @@ export interface AuditQuery {
   op?: string;
 }
 
+/** Keep optional filters indexable and bind both pagination values as sanitized finite integers. */
+export const readAuditPage = Effect.fn("Audit.readPage")(function* (q: AuditQuery) {
+  const sql = yield* SqlClient.SqlClient;
+  const after = q.after !== undefined && Number.isFinite(q.after) ? Math.max(0, Math.floor(q.after)) : 0;
+  const where = [sql`seq > ${after}`];
+  if (q.object) where.push(sql`object = ${q.object}`);
+  if (q.op) where.push(sql`op = ${q.op}`);
+  const rawLimit = q.limit !== undefined && Number.isFinite(q.limit) ? Math.floor(q.limit) : 100;
+  const limit = Math.max(1, Math.min(rawLimit, 1000));
+  const rows = yield* sql<Row>`SELECT * FROM audit WHERE ${sql.and(where)} ORDER BY seq LIMIT ${limit}`;
+  return yield* decodeAuditPage({
+    entries: rows.map(fromRow),
+    next_after: rows.length === limit ? rows.at(-1)?.seq ?? null : null,
+  });
+});
+
+/** Synchronous callers share the page query and see their own uncommitted entries. */
 export function listAudit(db: Db, q: AuditQuery = {}): AuditEntry[] {
-  const where: string[] = ["seq > ?"];
-  const params: (string | number)[] = [q.after ?? 0];
-  if (q.object) {
-    where.push("object = ?");
-    params.push(q.object);
-  }
-  if (q.op) {
-    where.push("op = ?");
-    params.push(q.op);
-  }
-  const limit = Math.max(1, Math.min(q.limit ?? 100, 1000));
-  return all<Row>(db, `SELECT * FROM audit WHERE ${where.join(" AND ")} ORDER BY seq LIMIT ${limit}`, ...params).map(fromRow);
+  return Effect.runSync(readAuditPage(q).pipe(Effect.provide(sqliteReadLayer(db)))).entries;
 }
 
 export function allAudit(db: Db): AuditEntry[] {

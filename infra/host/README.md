@@ -95,6 +95,9 @@ Plain `KEY=VALUE` lines, no quotes, no secret values (install.sh refuses the fou
 
 - Restore test (phase 1 exit): `litestream restore -config /etc/shrincs/litestream.yml -o /tmp/r.sqlite /var/lib/shrincs/api.sqlite`; snapshot: download one object, `zstd -d`, `sqlite3 r.sqlite 'PRAGMA integrity_check'`.
 - Logs: `journalctl -u shrincs-api -u litestream -u shrincs-snapshot -u shrincs-export`.
+- Worker & shutdown alerts (monitored by CloudWatch metric filters + SNS alarms in `modules/observability`):
+  - `ALERT api-worker-failed`: a scheduled API host worker pass (`sweep` or `export`) failed; the schedule continues running (`journalctl -u shrincs-api | grep 'ALERT api-worker-failed'`).
+  - `ALERT api-shutdown-failed`: graceful shutdown exceeded the HTTP drain (`8s`), forced stop (`1s`), worker drain (`5s`), or app disposal (`1s`) budget (`journalctl -u shrincs-api | grep 'ALERT api-shutdown-failed'`).
 - Content refresh: see "Content sync from main" below (ADR 0031). A release is no longer needed for new merges.
 
 ## Content sync from main (ADR 0031)

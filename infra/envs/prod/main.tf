@@ -269,6 +269,7 @@ module "observability" {
   )
   webhook_function_name       = module.github_app_broker.function_names["webhook-ingest"]
   site_deployer_function_name = module.web_host.deployer_function_name
+  api_log_group_name          = module.web_host.log_group_name
   orchestrator_function_name  = one(module.orchestrator[*].function_name)
   runner_alarms_enabled       = var.enable_runner_fleet
   sqs_queue_names             = flatten(module.runner_fleet[*].queue_names)

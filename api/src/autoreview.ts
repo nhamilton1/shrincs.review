@@ -49,6 +49,8 @@ export interface AutoReviewRuntime {
   onResult?: () => void;
   /** Optional server hook: coalesce/debounce resettle() off the /internal/events request path. */
   scheduleResettle?: (requestId: string) => void;
+  /** Optional server hook: true once shutdown has started so dispatch stops before invoking more jobs. */
+  shouldStop?: () => boolean;
   log?: (line: string) => void;
 }
 
@@ -357,10 +359,14 @@ export function buildJob(ctx: Ctx, j: JobRow, budgetMicros: number): AutoReviewJ
 let lastBudgetAlert = "";
 
 /** Reserve and invoke queued jobs; fail dispatched jobs that never reported back. Never throws. */
-export async function dispatch(ctx: Ctx): Promise<{ dispatched: string[]; refused: BudgetRefusal | null; timed_out: string[] }> {
+export async function dispatch(
+  ctx: Ctx,
+  opts?: { shouldStop?: () => boolean },
+): Promise<{ dispatched: string[]; refused: BudgetRefusal | null; timed_out: string[] }> {
   const rt = ctx.autoReview;
   const out = { dispatched: [] as string[], refused: null as BudgetRefusal | null, timed_out: [] as string[] };
   if (!rt) return out;
+  const stopping = () => Boolean(opts?.shouldStop?.() || rt.shouldStop?.() || ctx.shutdownSignal?.aborted);
   const now = ctx.now();
   const nowIso = iso(now);
   for (const j of all<JobRow>(ctx.db, "SELECT * FROM auto_review_jobs WHERE state = 'dispatched' AND updated_at < ?", iso(new Date(now.getTime() - DISPATCH_TIMEOUT_MS)))) {
@@ -371,8 +377,9 @@ export async function dispatch(ctx: Ctx): Promise<{ dispatched: string[]; refuse
   const inFlight = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM auto_review_jobs WHERE state = 'dispatched'")?.n ?? 0;
   const maxInFlight = Math.max(1, rt.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT);
   const limit = Math.min(DISPATCH_PER_SWEEP, Math.max(0, maxInFlight - inFlight));
-  if (limit === 0) return out;
+  if (limit === 0 || stopping()) return out;
   for (const j of all<JobRow>(ctx.db, "SELECT * FROM auto_review_jobs WHERE state = 'queued' ORDER BY created_at, id LIMIT ?", limit)) {
+    if (stopping()) break;
     // Enforced BEFORE each call: the item's worst case must fit the day and month caps with everything in flight.
     const refused = budgetCheck(ctx, perItem);
     if (refused) {

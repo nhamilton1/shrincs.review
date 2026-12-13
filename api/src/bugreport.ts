@@ -2,12 +2,13 @@
 // Validate and cap -> redact -> format markdown -> dedupe against open `bug` issues -> file (or +1) through the
 // issue filer, or return Markdown and a prefilled form URL when no filer with
 // `issues: write` is configured. Filing only ever targets ctx.config.contentRepo (shrincsnet/shrincs.review, F4).
+import { Context, Effect, Result, Schema } from "effect";
 import { releaseVersion } from "./release.ts";
-import { all, get, run, tx } from "./db.ts";
+import { all, get, run, tx, type Db } from "./db.ts";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { protocolInfo } from "./snapshot.ts";
-import { ApiError, iso, randomToken } from "./util.ts";
+import { ApiError, iso, randomToken, utcDay } from "./util.ts";
 import { ISSUE_FILING_BUDGET_MS } from "./issuefiler.ts";
 
 export const BUG_COMPONENTS = ["site", "api", "mcp", "gate", "merge-queue", "leases", "auth", "docs", "protocol", "other"] as const;
@@ -51,29 +52,35 @@ export function bugJsonSchema(): Record<string, unknown> {
   return { type: "object", properties, required: Object.entries(BUG_FIELDS).filter(([, f]) => f.required).map(([k]) => k), additionalProperties: false };
 }
 
-export function validateBug(body: Record<string, unknown>): BugInput {
+function parseBug(body: Record<string, unknown>): Result.Result<BugInput, ApiError> {
+  const invalid = (reason: string) => Result.fail(new ApiError("invalid-input", reason));
   const out: BugInput = {};
-  for (const k of Object.keys(body)) if (!(k in BUG_FIELDS)) throw new ApiError("invalid-input", `unknown field: ${k}`);
+  for (const k of Object.keys(body)) if (!(k in BUG_FIELDS)) return invalid(`unknown field: ${k}`);
   for (const [k, f] of Object.entries(BUG_FIELDS)) {
     const v = body[k];
     if (v === undefined || v === null || v === "") {
-      if (f.required) throw new ApiError("invalid-input", `${k} required`);
+      if (f.required) return invalid(`${k} required`);
       continue;
     }
     if (f.type === "array") {
-      if (!Array.isArray(v) || v.length > (f.items ?? 10) || v.some((x) => typeof x !== "string" || x.length > f.max)) throw new ApiError("invalid-input", `${k}: up to ${f.items} strings of at most ${f.max} chars`);
+      if (!Array.isArray(v) || v.length > (f.items ?? 10) || v.some((x) => typeof x !== "string" || x.length > f.max)) return invalid(`${k}: up to ${f.items} strings of at most ${f.max} chars`);
       out[k] = v as string[];
     } else {
       const s = typeof v === "number" ? String(v) : v;
-      if (typeof s !== "string" || s.length > f.max) throw new ApiError("invalid-input", `${k}: string of at most ${f.max} chars`);
-      if (f.enum && !f.enum.includes(s)) throw new ApiError("invalid-input", `${k}: one of ${f.enum.join(", ")}`);
+      if (typeof s !== "string" || s.length > f.max) return invalid(`${k}: string of at most ${f.max} chars`);
+      if (f.enum && !f.enum.includes(s)) return invalid(`${k}: one of ${f.enum.join(", ")}`);
       out[k] = s;
     }
   }
-  if (out.http_status && !/^[1-5]\d\d$/.test(out.http_status as string)) throw new ApiError("invalid-input", "http_status: three digits");
-  for (const u of (out.urls as string[] | undefined) ?? []) if (!/^https:\/\/github\.com\/shrincsnet\/[\w.-]+\/(pull|issues)\/\d+$/.test(u)) throw new ApiError("invalid-input", "urls: only https://github.com/shrincsnet/<repo>/(pull|issues)/<n>");
-  for (const r of (out.request_ids as string[] | undefined) ?? []) if (!/^req_[A-Za-z0-9_-]{4,36}$/.test(r)) throw new ApiError("invalid-input", "request_ids: req_... values");
-  return out;
+  if (out.http_status && !/^[1-5]\d\d$/.test(out.http_status as string)) return invalid("http_status: three digits");
+  for (const u of (out.urls as string[] | undefined) ?? []) if (!/^https:\/\/github\.com\/shrincsnet\/[\w.-]+\/(pull|issues)\/\d+$/.test(u)) return invalid("urls: only https://github.com/shrincsnet/<repo>/(pull|issues)/<n>");
+  for (const r of (out.request_ids as string[] | undefined) ?? []) if (!/^req_[A-Za-z0-9_-]{4,36}$/.test(r)) return invalid("request_ids: req_... values");
+  return Result.succeed(out);
+}
+
+/** Synchronous bug report validation for anonymous previews, preserving the first ApiError. */
+export function validateBug(body: Record<string, unknown>): BugInput {
+  return Result.getOrThrowWith(parseBug(body), (error) => error);
 }
 
 // ---- redaction ----------------------------------------------------------------------------------------------
@@ -160,11 +167,15 @@ function serverFacts(ctx: Ctx, b: BugInput, reporter: string | null): ServerFact
 // ---- filing -------------------------------------------------------------------------------------------------
 /** Port onto the GitHub App installation (broker path). Absent or without `issues: write` -> manual fallback. */
 export interface IssueFiler {
-  hasIssuesWrite(): Promise<boolean>;
-  searchOpenBugs(): Promise<{ number: number; url: string; title: string; labels: string[] }[]>;
-  create(title: string, body: string, labels: string[]): Promise<{ number: number; url: string }>;
-  comment(issue: number, body: string): Promise<{ url: string }>;
+  hasIssuesWrite(signal?: AbortSignal): Promise<boolean>;
+  searchOpenBugs(signal?: AbortSignal): Promise<{ number: number; url: string; title: string; labels: string[] }[]>;
+  create(title: string, body: string, labels: string[], signal?: AbortSignal): Promise<{ number: number; url: string }>;
+  comment(issue: number, body: string, signal?: AbortSignal): Promise<{ url: string }>;
 }
+
+/** Why no filer is wired: ISSUE_FILER=0 (`disabled`) or no broker configured (`unconfigured`). */
+export type FilerAbsence = "disabled" | "unconfigured";
+type FilingOptions = { budgetMs?: number; absence?: FilerAbsence };
 
 const norm = (s: string) => s.toLowerCase().replace(/^bug:\s*[a-z-]+:\s*/, "").replace(/[^a-z0-9]+/g, " ").trim();
 function similar(a: string, b: string): boolean {
@@ -176,16 +187,50 @@ function similar(a: string, b: string): boolean {
   return inter / new Set([...ta, ...tb]).size >= 0.8;
 }
 
+const issueLabels = (component: string) => ["bug", "reported-via-api", `component:${component}`];
+
+// Do not carry provider errors (which may contain credentials) into the response or trace.
+class FilingFailure extends Schema.TaggedError<FilingFailure>()("BugReport.FilingFailure", {
+  reason: Schema.Literals(["github-app-lacks-issues-write", "issue-filer-unavailable"]),
+}) {}
+
+const unavailable = () => new FilingFailure({ reason: "issue-filer-unavailable" });
+
+/** Bind the configured issue filer, keeping each provider call independently interruptible. */
+export function makeBugReportFiler(filer: IssueFiler | undefined, opts: FilingOptions = {}) {
+  if (!filer) return { status: opts.absence ?? "unconfigured" } as const;
+  const invoke = <A>(call: (signal: AbortSignal) => Promise<A>) =>
+    Effect.tryPromise({ try: (signal) => call(signal), catch: unavailable });
+  return {
+    status: "configured" as const,
+    budgetMs: opts.budgetMs ?? ISSUE_FILING_BUDGET_MS,
+    findDuplicate: Effect.fn("BugReport.findDuplicate")(function* (component: string, title: string) {
+      if (!(yield* invoke((signal) => filer.hasIssuesWrite(signal)))) {
+        return yield* new FilingFailure({ reason: "github-app-lacks-issues-write" });
+      }
+      const open = yield* invoke((signal) => filer.searchOpenBugs(signal));
+      return yield* Effect.try({
+        try: () => open.find((i) => i.labels.includes("bug") && i.labels.includes(`component:${component}`) && similar(i.title, title)),
+        catch: unavailable,
+      });
+    }),
+    create: (component: string, title: string, body: string) =>
+      invoke((signal) => filer.create(title, body, issueLabels(component), signal)),
+    comment: (issue: number, body: string) => invoke((signal) => filer.comment(issue, body, signal)),
+  };
+}
+
+/** Bug report filing authority and deadline; no implicit write-capable default. */
+export const BugReportFiler = Context.Service<ReturnType<typeof makeBugReportFiler>>("TaskApi.BugReportFiler");
+
 function manualFiling(ctx: Ctx, title: string, component: string) {
   const repo = ctx.config.contentRepo;
-  const labels = ["bug", "reported-via-api", `component:${component}`];
+  const labels = issueLabels(component);
   const safeTitle = title.replace(/[\r\n\0]/g, " ").trim();
   const q = new URLSearchParams({ template: "bug.yml", title: safeTitle, labels: labels.join(",") });
   const formUrl = `https://github.com/${repo}/issues/new?${q.toString()}`;
   return { form_url: formUrl, labels };
 }
-
-const day = (ctx: Ctx) => iso(ctx.now()).slice(0, 10);
 
 /** Unauthenticated path (MCP without a bearer): validate and format only. Never files. */
 export function previewBug(ctx: Ctx, body: Record<string, unknown>) {
@@ -195,74 +240,137 @@ export function previewBug(ctx: Ctx, body: Record<string, unknown>) {
   return { filed: false, reason: "not-signed-in: reports are never filed anonymously; file this one by hand", title, body: md, redacted: removed, ...manualFiling(ctx, title, clean.component as string) };
 }
 
-/** Why no filer is wired: ISSUE_FILER=0 (`disabled`) or no broker configured (`unconfigured`). */
-export type FilerAbsence = "disabled" | "unconfigured";
-
-class FilingTimeout extends Error {}
-function deadline<T>(p: Promise<T>, ms: number): Promise<T> {
-  let t: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([p, new Promise<never>((_, rej) => { t = setTimeout(() => rej(new FilingTimeout(`issue filing exceeded ${ms} ms`)), ms); })]).finally(() => clearTimeout(t));
+function canComment(ctx: Ctx, person: number, day: string, issue: string): boolean {
+  const plus = Number(get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM bug_reports WHERE reporter = ? AND day = ? AND outcome = 'plus-one'", person, day)?.n ?? 0);
+  const same = get<{ id: string }>(ctx.db, "SELECT id FROM bug_reports WHERE reporter = ? AND issue_url = ? AND outcome = 'plus-one' AND day = ?", person, issue, day);
+  return plus < BUG_LIMITS.plusOnePerPersonPerDay && !same;
 }
 
-export async function fileBug(ctx: Ctx, person: number, body: Record<string, unknown>, requestId: string, filer: IssueFiler | undefined, opts: { budgetMs?: number; absence?: FilerAbsence } = {}): Promise<Record<string, unknown>> {
-  const { clean, removed } = redact(validateBug(body));
-  const login = get<{ login: string }>(ctx.db, "SELECT login FROM people WHERE id = ?", person)?.login ?? `u${person}`;
-  const d = day(ctx);
-  const mine = Number(get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM bug_reports WHERE reporter = ? AND day = ? AND outcome IN ('filed','manual')", person, d)?.n ?? 0);
-  if (mine >= BUG_LIMITS.perPersonPerDay) throw new ApiError("rate-limited", "bug-reports-per-person-per-day", 3600);
-  const global = Number(get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM bug_reports WHERE day = ? AND outcome IN ('filed','manual')", d)?.n ?? 0);
-  if (global >= BUG_LIMITS.globalPerDay) throw new ApiError("rate-limited", "bug-reports-global-per-day", 3600);
-  const title = issueTitle(clean);
-  const md = formatBody(clean, serverFacts(ctx, clean, login), removed);
-  const component = clean.component as string;
-  const id = `BUG-${randomToken(8)}`;
-  const record = (outcome: string, issue: string | null) => tx(ctx.db, () => {
-    const now = iso(ctx.now());
-    run(ctx.db, "INSERT INTO bug_reports (id, reporter, day, component, severity, title, outcome, issue_url, at) VALUES (?,?,?,?,?,?,?,?,?)", id, person, d, component, clean.severity as string, title, outcome, issue, now);
-    appendAudit(ctx.db, { at: now, actor: `u${person}`, op: `report.bug.${outcome}`, object: id, new_state: outcome, request_id: requestId, data: { component, severity: clean.severity, issue, redacted: removed.length } });
+function plusOneBody(login: string, clean: BugInput): string {
+  const details = [`+1 from \`${login}\` (${clean.severity}, ${clean.frequency ?? "frequency unknown"}).`, "", "**Actual:** " + text((clean.actual as string).slice(0, 800))];
+  if (clean.request_ids) details.push(`**Request IDs:** ${(clean.request_ids as string[]).join(", ")}`);
+  if (clean.agent_model) details.push(`**Model:** ${text(clean.agent_model as string)}`);
+  return details.join("\n");
+}
+
+interface InFlightQuota {
+  byDay: Map<string, number>;
+  byPersonDay: Map<string, number>;
+}
+const inFlightQuotas = new WeakMap<Db, InFlightQuota>();
+
+function quotaState(db: Db): InFlightQuota {
+  let state = inFlightQuotas.get(db);
+  if (!state) {
+    state = { byDay: new Map(), byPersonDay: new Map() };
+    inFlightQuotas.set(db, state);
+  }
+  return state;
+}
+
+/** Atomically check committed + in-flight counts and reserve one filing slot before external I/O. */
+function reserveQuota(db: Db, person: number, day: string): Result.Result<() => void, ApiError> {
+  const state = quotaState(db);
+  const personKey = `${person}:${day}`;
+  const committedMine = Number(get<{ n: number }>(db, "SELECT COUNT(*) AS n FROM bug_reports WHERE reporter = ? AND day = ? AND outcome IN ('filed','manual')", person, day)?.n ?? 0);
+  const activeMine = state.byPersonDay.get(personKey) ?? 0;
+  if (committedMine + activeMine >= BUG_LIMITS.perPersonPerDay) {
+    return Result.fail(new ApiError("rate-limited", "bug-reports-per-person-per-day", 3600));
+  }
+  const committedGlobal = Number(get<{ n: number }>(db, "SELECT COUNT(*) AS n FROM bug_reports WHERE day = ? AND outcome IN ('filed','manual')", day)?.n ?? 0);
+  const activeGlobal = state.byDay.get(day) ?? 0;
+  if (committedGlobal + activeGlobal >= BUG_LIMITS.globalPerDay) {
+    return Result.fail(new ApiError("rate-limited", "bug-reports-global-per-day", 3600));
+  }
+  state.byPersonDay.set(personKey, activeMine + 1);
+  state.byDay.set(day, activeGlobal + 1);
+  let released = false;
+  return Result.succeed(() => {
+    if (released) return;
+    released = true;
+    const nextPerson = (state.byPersonDay.get(personKey) ?? 1) - 1;
+    if (nextPerson > 0) state.byPersonDay.set(personKey, nextPerson);
+    else state.byPersonDay.delete(personKey);
+    const nextGlobal = (state.byDay.get(day) ?? 1) - 1;
+    if (nextGlobal > 0) state.byDay.set(day, nextGlobal);
+    else state.byDay.delete(day);
   });
-  const manual = (reason: string, operator_step: string) => {
-    record("manual", null);
-    return { report: id, filed: false, reason, operator_step, title, body: md, redacted: removed, ...manualFiling(ctx, title, component) };
-  };
-  const lacks = () => manual("github-app-lacks-issues-write", `grant the shrincs.review GitHub App 'issues: write' on ${ctx.config.contentRepo}`);
-  if (!filer) {
-    if (opts.absence === "disabled") return manual("issue-filer-disabled", "the operator turned the issue filer off (ISSUE_FILER=0); file this report by hand");
-    return manual("issue-filer-unconfigured", "no reporter broker is configured (BROKER_REPORTER_FUNCTION_NAME); file this report by hand");
-  }
-  // One hard deadline over the whole path (invoke, search, create/comment), well under CloudFront's origin timeout.
-  // `done` stops a late filer result from writing a second row after the fallback has been recorded.
-  let done = false;
-  try {
-    return await deadline((async () => {
-      if (!(await filer.hasIssuesWrite())) return done ? {} : lacks();
-      return await fileThrough(filer, () => done);
-    })(), opts.budgetMs ?? ISSUE_FILING_BUDGET_MS);
-  } catch {
-    done = true;
-    // Broker unreachable or refused, or GitHub said no: nothing was filed through this path, so the reporter files by hand.
-    return manual("issue-filer-unavailable", "the reporter broker or GitHub did not answer; file this report by hand");
-  }
-  async function fileThrough(filer: IssueFiler, late: () => boolean): Promise<Record<string, unknown>> {
-  const open = await filer.searchOpenBugs();
-  const match = open.find((i) => i.labels.includes("bug") && i.labels.includes(`component:${component}`) && similar(i.title, title));
-  if (match) {
-    const plus = Number(get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM bug_reports WHERE reporter = ? AND day = ? AND outcome = 'plus-one'", person, d)?.n ?? 0);
-    const same = get<{ id: string }>(ctx.db, "SELECT id FROM bug_reports WHERE reporter = ? AND issue_url = ? AND outcome = 'plus-one' AND day = ?", person, match.url, d);
-    let comment: string | null = null;
-    if (plus < BUG_LIMITS.plusOnePerPersonPerDay && !same) {
-      const details = [`+1 from \`${login}\` (${clean.severity}, ${clean.frequency ?? "frequency unknown"}).`, "", "**Actual:** " + text((clean.actual as string).slice(0, 800))];
-      if (clean.request_ids) details.push(`**Request IDs:** ${(clean.request_ids as string[]).join(", ")}`);
-      if (clean.agent_model) details.push(`**Model:** ${text(clean.agent_model as string)}`);
-      comment = (await filer.comment(match.number, details.join("\n"))).url;
+}
+
+/** Authenticated bug reports share one deadline and one accounting transaction across REST and MCP. */
+export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
+  ctx: Ctx, person: number, body: Record<string, unknown>, requestId: string,
+) {
+  const { clean, removed } = redact(yield* Effect.fromResult(parseBug(body)));
+  const login = get<{ login: string }>(ctx.db, "SELECT login FROM people WHERE id = ?", person)?.login ?? `u${person}`;
+  const d = utcDay(ctx.now());
+  const release = yield* Effect.fromResult(reserveQuota(ctx.db, person, d));
+  return yield* Effect.gen(function* () {
+    const title = issueTitle(clean);
+    const md = formatBody(clean, serverFacts(ctx, clean, login), removed);
+    const component = clean.component as string;
+    const id = `BUG-${randomToken(8)}`;
+    const record = (outcome: "manual" | "filed" | "plus-one", issue: string | null) => tx(ctx.db, () => {
+      const now = iso(ctx.now());
+      run(ctx.db, "INSERT INTO bug_reports (id, reporter, day, component, severity, title, outcome, issue_url, at) VALUES (?,?,?,?,?,?,?,?,?)", id, person, d, component, clean.severity as string, title, outcome, issue, now);
+      appendAudit(ctx.db, { at: now, actor: `u${person}`, op: `report.bug.${outcome}`, object: id, new_state: outcome, request_id: requestId, data: { component, severity: clean.severity, issue, redacted: removed.length } });
+    });
+    const manual = (reason: string, operator_step: string) => {
+      try {
+        record("manual", null);
+      } finally {
+        release();
+      }
+      return { report: id, filed: false, reason, operator_step, title, body: md, redacted: removed, ...manualFiling(ctx, title, component) };
+    };
+    const issues = yield* BugReportFiler;
+    switch (issues.status) {
+      case "disabled": return manual("issue-filer-disabled", "the operator turned the issue filer off (ISSUE_FILER=0); file this report by hand");
+      case "unconfigured": return manual("issue-filer-unconfigured", "no reporter broker is configured (BROKER_REPORTER_FUNCTION_NAME); file this report by hand");
     }
-    if (late()) return {};
-    record("plus-one", match.url);
-    return { report: id, filed: false, duplicate_of: match.url, issue_number: match.number, comment_url: comment, comment_skipped: comment ? null : "rate-limited: one +1 per issue per day, at most 10 a day", redacted: removed };
-  }
-  const issue = await filer.create(title, md, ["bug", "reported-via-api", `component:${component}`]);
-  if (late()) return {};
-  record("filed", issue.url);
-  return { report: id, filed: true, issue_url: issue.url, issue_number: issue.number, title, redacted: removed };
-  }
+
+    const dispatch = Effect.gen(function* () {
+      const match = yield* issues.findDuplicate(component, title);
+      if (!match) {
+        const issue = yield* issues.create(component, title, md);
+        return { outcome: "filed" as const, issue };
+      }
+      const allowed = yield* Effect.try({ try: () => canComment(ctx, person, d, match.url), catch: unavailable });
+      const comment = allowed ? (yield* issues.comment(match.number, plusOneBody(login, clean))).url : null;
+      return { outcome: "plus-one" as const, issue: match, comment };
+    });
+
+    // ADR 0034: the provider may finish a POST late. Only the winner can commit a report and its audit row.
+    const result = yield* dispatch.pipe(
+      Effect.timeoutOrElse({ duration: issues.budgetMs, orElse: () => Effect.fail(unavailable()) }),
+      Effect.result,
+    );
+    if (Result.isFailure(result)) {
+      const { reason } = result.failure;
+      return reason === "github-app-lacks-issues-write"
+        ? manual(reason, `grant the shrincs.review GitHub App 'issues: write' on ${ctx.config.contentRepo}`)
+        : manual(reason, "the reporter broker or GitHub did not answer; file this report by hand");
+    }
+    const { outcome, issue } = result.success;
+    // Never fall back to manual() after GitHub already accepted the create/comment.
+    try {
+      record(outcome, issue.url);
+    } catch (err) {
+      console.error(`ALERT bug-report-record-failed: ${id} (${outcome}, ${issue.url}): ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      release();
+    }
+    if (result.success.outcome === "filed") {
+      return { report: id, filed: true, issue_url: issue.url, issue_number: issue.number, title, redacted: removed };
+    }
+    const { comment } = result.success;
+    return { report: id, filed: false, duplicate_of: issue.url, issue_number: issue.number, comment_url: comment, comment_skipped: comment ? null : "rate-limited: one +1 per issue per day, at most 10 a day", redacted: removed };
+  }).pipe(Effect.ensuring(Effect.sync(release)));
+}, Effect.uninterruptible);
+
+/** Promise boundary for REST mutation and MCP handlers; ApiError rejections retain their identity. */
+export function fileBug(ctx: Ctx, person: number, body: Record<string, unknown>, requestId: string, filer: IssueFiler | undefined, opts: FilingOptions = {}): Promise<Record<string, unknown>> {
+  return Effect.runPromise(fileBugEffect(ctx, person, body, requestId).pipe(
+    Effect.provideService(BugReportFiler, makeBugReportFiler(filer, opts)),
+  ));
 }

@@ -1,5 +1,7 @@
 // SQLite adapter (ADR 0002): node:sqlite DatabaseSync, WAL, busy_timeout=5000, BEGIN IMMEDIATE per mutation.
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { isPromise } from "node:util/types";
+import * as Effect from "effect/Effect";
 
 export type Db = DatabaseSync;
 export type Param = SQLInputValue;
@@ -231,35 +233,41 @@ export function migrate(db: Db): void {
 
 const depth = new WeakMap<Db, number>();
 
-/** Run fn inside BEGIN IMMEDIATE (nested calls use SQLite SAVEPOINTs so caught inner errors roll back cleanly). */
-export function tx<T>(db: Db, fn: () => T): T {
-  const d = depth.get(db) ?? 0;
-  if (d > 0) {
-    const sp = `sp_${d}`;
-    db.exec(`SAVEPOINT ${sp}`);
-    depth.set(db, d + 1);
-    try {
-      const out = fn();
-      db.exec(`RELEASE SAVEPOINT ${sp}`);
-      return out;
-    } catch (e) {
-      try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}`); db.exec(`RELEASE SAVEPOINT ${sp}`); } catch { /* outer tx failed */ }
-      throw e;
-    } finally {
-      depth.set(db, d);
-    }
+/** A tx body must finish synchronously: work after an `await` would run after COMMIT, outside the transaction. */
+export type SyncTxResult<T> = T extends PromiseLike<unknown> | Effect.Effect<unknown, unknown, unknown> ? never : T;
+
+/**
+ * Run fn inside BEGIN IMMEDIATE (nested calls use SQLite SAVEPOINTs so caught inner errors roll back cleanly).
+ * Never schedule async work here. Recognisable async functions are refused before invocation, but wrappers can
+ * hide them. Rolling back a promise-returning body cannot cancel work it already scheduled.
+ */
+export function tx<T>(db: Db, fn: () => SyncTxResult<T>): T {
+  if (Object.prototype.toString.call(fn) === "[object AsyncFunction]") {
+    throw new TypeError("tx body is async; transaction bodies must be synchronous");
   }
-  db.exec("BEGIN IMMEDIATE");
-  depth.set(db, 1);
+  const d = depth.get(db) ?? 0;
+  const sp = d > 0 ? `sp_${d}` : undefined;
+  db.exec(sp ? `SAVEPOINT ${sp}` : "BEGIN IMMEDIATE");
+  depth.set(db, d + 1);
   try {
     const out = fn();
-    db.exec("COMMIT");
+    if (Effect.isEffect(out)) {
+      throw new TypeError("tx body returned a lazy Effect; transaction bodies must be synchronous");
+    }
+    if (typeof (out as { then?: unknown } | null)?.then === "function") {
+      // Observe real promises without starting lazy thenables.
+      if (isPromise(out)) void out.catch(() => undefined);
+      throw new TypeError("tx body returned a promise; transaction bodies must be synchronous");
+    }
+    db.exec(sp ? `RELEASE SAVEPOINT ${sp}` : "COMMIT");
     return out;
   } catch (e) {
-    try { db.exec("ROLLBACK"); } catch { /* preserve original commit/handler error */ }
+    try {
+      db.exec(sp ? `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}` : "ROLLBACK");
+    } catch { /* preserve original commit/handler error */ }
     throw e;
   } finally {
-    depth.set(db, 0);
+    depth.set(db, d);
   }
 }
 

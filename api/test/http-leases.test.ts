@@ -1,0 +1,127 @@
+import { Effect, Layer } from "effect";
+import { HttpRouter, HttpServer, HttpServerRequest } from "effect/http";
+import { HttpApiBuilder } from "effect/http-api";
+import { expect, it, onTestFinished } from "vitest";
+import { run } from "../src/db.ts";
+import { CurrentRequest, type TaskRequest } from "../src/http-boundary.ts";
+import { api, layer } from "../src/http-leases.ts";
+import { sqliteReadLayer } from "../src/sqlite-reads.ts";
+import { ApiError } from "../src/util.ts";
+import { AGENT, makeEnv } from "./helpers.ts";
+
+it("uses the first include_grace value for both cache bypass and HMAC authentication", async () => {
+  const env = makeEnv();
+  const path = "/api/v1/leases";
+  const publicList = await env.req("GET", `${path}?include_grace=0&include_grace=1&unused=true`);
+  expect(publicList.headers.get("cache-control")).toBe("public, max-age=15");
+  expect(await publicList.text()).toBe(JSON.stringify({ generated_at: env.clock.now().toISOString(), leases: [] }));
+
+  const grace = `${path}?include_grace=1&include_grace=0`;
+  const unsigned = await env.req("GET", grace);
+  expect(unsigned.status).toBe(401);
+  // HMAC-authenticated grace-period reads are treated as private responses (no-store + security headers).
+  expect(unsigned.headers.get("cache-control")).toBe("no-store");
+  expect(unsigned.headers.get("x-frame-options")).toBe("DENY");
+  expect(unsigned.headers.get("referrer-policy")).toBe("no-referrer");
+  expect(unsigned.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+  expect(await unsigned.text()).toBe('{"error":"unauthenticated","reason":"missing-signature-headers"}');
+  const signed = await env.internal(grace, undefined, { method: "GET" });
+  expect(signed.headers.get("cache-control")).toBe("no-store");
+  expect(signed.headers.get("x-frame-options")).toBe("DENY");
+  expect(signed.headers.get("referrer-policy")).toBe("no-referrer");
+  expect(signed.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+  expect(signed.headers.get("content-length")).toBeNull();
+  expect(await signed.text()).toBe('{"leases":[]}');
+});
+
+it("caches detail misses and preserves stored declaration order, list-only notes and public reasons", async () => {
+  const env = makeEnv();
+  const path = "/api/v1/leases/LSE-000001";
+  const miss = await env.req("GET", path);
+  expect(miss.status).toBe(404);
+  expect(await miss.text()).toBe('{"error":"invalid-input","reason":"not-found: lease"}');
+
+  const at = env.clock.now().toISOString();
+  const agent = { extra: "legacy", ...AGENT, subagents: [{ role: "reviewer", model: "other" }] };
+  run(env.ctx.db, `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at,
+    expires_at, hard_deadline, state, last_checkpoint_at, public_reason)
+    VALUES ('LSE-000001', 'TASK-000001', 1, 42, 'review', ?, ?, ?, ?, ?, 'active', ?, 'reason')`,
+    JSON.stringify(agent), at, at, at, at, at);
+  run(env.ctx.db, `INSERT INTO notes (lease, task, author, type, content, at)
+    VALUES ('LSE-000001', 'TASK-000001', 42, 'progress', 'update', ?)`, at);
+  env.clock.advance(5_000);
+  const cached = await env.req("GET", path);
+  expect(cached.status).toBe(404);
+  expect(cached.headers.get("cache-control")).toBe("public, max-age=10");
+  env.clock.advance(10_000);
+  const lease = {
+    id: "LSE-000001", task: "TASK-000001", slot: 1, holder: 42, holder_login: "", kind: "review",
+    agent_declared: agent, issued_at: at, last_heartbeat_at: at, expires_at: at, hard_deadline: at,
+    extensions_used: 0, points_locked: null, state: "active", release_reason: null, reserved_ids: [], submissions: [],
+  };
+  expect(await (await env.req("GET", path)).text()).toBe(JSON.stringify({ ...lease, public_reason: "reason" }));
+  const notes = [{ type: "progress", at, content: "update" }];
+  expect(await (await env.req("GET", "/api/v1/leases")).text()).toBe(JSON.stringify({
+    generated_at: env.clock.now().toISOString(), leases: [{ ...lease, notes, public_reason: "reason" }],
+  }));
+});
+
+it("tolerates legacy partial agent declarations and large points_locked values across lease reads", async () => {
+  const env = makeEnv();
+  const at = env.clock.now().toISOString();
+  const partialAgent = { tool: "legacy-cli", legacy_flag: true };
+  run(env.ctx.db, `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at,
+    expires_at, hard_deadline, points_locked, state, last_checkpoint_at)
+    VALUES ('LSE-000002', 'TASK-000001', 1, 42, 'review', ?, ?, ?, ?, ?, ?, 'active', ?)`,
+    JSON.stringify(partialAgent), at, at, at, at, 1e20, at);
+
+  const list = await env.req("GET", "/api/v1/leases");
+  expect(list.status).toBe(200);
+  expect(await list.json()).toMatchObject({
+    leases: [{ id: "LSE-000002", agent_declared: partialAgent, points_locked: 1e20 }],
+  });
+
+  const detail = await env.req("GET", "/api/v1/leases/LSE-000002");
+  expect(detail.status).toBe(200);
+  expect(await detail.json()).toMatchObject({ id: "LSE-000002", agent_declared: partialAgent, points_locked: 1e20 });
+
+  const grace = await env.internal("/api/v1/leases?include_grace=1", undefined, { method: "GET" });
+  expect(grace.status).toBe(200);
+  expect(await grace.json()).toMatchObject({
+    leases: [{ id: "LSE-000002", agent_declared: partialAgent, points_locked: 1e20 }],
+  });
+});
+
+it("returns typed 401 and 429 (with Retry-After) from standalone HttpApiBuilder.layer(Leases.api)", async () => {
+  const env = makeEnv();
+  let limited = false;
+  const provideCurrentRequest = HttpRouter.middleware<{ provides: TaskRequest }>()((next) => Effect.gen(function* () {
+    const incoming = yield* HttpServerRequest.HttpServerRequest;
+    const request = yield* HttpServerRequest.toWeb(incoming);
+    const url = new URL(request.url);
+    return yield* Effect.provideService(next, CurrentRequest, {
+      request, headers: incoming.headers, path: url.pathname, query: url.searchParams, requestId: "req_standalone",
+    });
+  }), { global: true });
+  const routes = HttpApiBuilder.layer(api).pipe(
+    Layer.provide(layer(env.ctx, () => {
+      if (limited) throw new ApiError("rate-limited", "internal-per-address", 17);
+    })),
+    Layer.provide(sqliteReadLayer(env.ctx.db)),
+    Layer.provide(HttpServer.layerServices),
+    Layer.provide(provideCurrentRequest),
+  );
+  const { handler, dispose, ready } = HttpRouter.toWebHandler(routes, { disableLogger: true });
+  onTestFinished(dispose);
+  await ready();
+
+  const unauth = await handler(new Request("http://localhost/api/v1/leases?include_grace=1"));
+  expect(unauth.status).toBe(401);
+  expect(await unauth.json()).toEqual({ error: "unauthenticated", reason: "missing-signature-headers" });
+
+  limited = true;
+  const rateLimited = await handler(new Request("http://localhost/api/v1/leases?include_grace=1"));
+  expect(rateLimited.status).toBe(429);
+  expect(rateLimited.headers.get("retry-after")).toBe("17");
+  expect(await rateLimited.json()).toEqual({ error: "rate-limited", reason: "internal-per-address", retry_after: 17 });
+});

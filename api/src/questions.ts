@@ -295,7 +295,7 @@ export function reviewQuestions(ctx: Ctx, maintainer: number, body: Record<strin
 }
 
 /** How to ask, served with the list (same text as /questions/ and llms.txt). */
-export function howToAsk(ctx: Ctx): Record<string, unknown> {
+export function howToAsk(ctx: Ctx) {
   const pol = askPolicy(ctx, QUESTION_ASK);
   const qp = queuePolicy(ctx);
   return {

@@ -180,6 +180,18 @@ describe("leasing", () => {
     expect((env.ctx.db.prepare("SELECT COUNT(*) AS n FROM audit WHERE op = 'lease.checkpoint' AND object = ?").get(la.id) as { n: number }).n).toBe(1);
   });
 
+  it("keeps lease detail readable after accepted fractional and large sequence numbers", async () => {
+    const env = makeEnv({ policy: LEGACY_POLICY });
+    const token = await contributor(env, 239, "sequences");
+    const claim = await env.req("POST", "/api/v1/leases/claim", { token, body: { agent: AGENT, task: "TASK-000001" } });
+    const { lease } = await claim.json() as { lease: { id: string } };
+    const path = `/api/v1/leases/${lease.id}`;
+    env.clock.advance(2 * MIN);
+    expect((await env.req("POST", `${path}/heartbeat`, { token, body: { seq: 1.25 } })).status).toBe(200);
+    expect((await env.req("POST", `${path}/extend`, { token, body: { seq: 1e22 } })).status).toBe(200);
+    expect(await (await env.req("GET", path)).json()).toMatchObject({ id: lease.id });
+  });
+
   it("extend at most twice by half TTL; notes limits and control-char rejection", async () => {
     const env = makeEnv({ policy: LEGACY_POLICY });
     const a = await contributor(env, 240, "ext");

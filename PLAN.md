@@ -12,7 +12,7 @@ Bun workspace monorepo (01 §7.1 layout):
 |---|---|---|
 | `checker/` | Shared library + CLI: record model, loader, front-matter schemas, typed-link validation, content/notification/quote lints, trailer & branch checks, derived status (outcome rule), points, envelope, sanitised Markdown. Also the runnable local checker (REQ-565). | TypeScript |
 | `site/` | Static public site built from repo content + an API snapshot. Zero-JS reading pages. | Astro 5 + Tailwind v4 |
-| `api/` | Task API (01 §6) | Hono + SQLite (`node:sqlite`) on Bun |
+| `api/` | Task API (01 §6) | Effect HTTP + SQLite (`node:sqlite`) on Bun |
 | `policy/`, `protocol/`, `baseline/`, `governance/`, `tasks/`, `graph/`… | Content and policy records | Markdown + YAML |
 | `infra/`, `.github/` (non-workflow) | IaC skeleton, forms, CODEOWNERS | OpenTofu, YAML |
 
