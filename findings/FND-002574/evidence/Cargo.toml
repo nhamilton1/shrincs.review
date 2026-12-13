@@ -1,0 +1,6 @@
+[package]
+name = "psbtkey"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+bitcoin = { version = "=0.32.8", default-features = false, features = ["std"] }

@@ -1,0 +1,12 @@
+leaf-script key depth=  1 cb_len=  33 serialize_ok=true deserialize=ok equal=true
+leaf-script key depth= 30 cb_len= 961 serialize_ok=true deserialize=ok equal=true
+leaf-script key depth= 31 cb_len= 993 serialize_ok=true deserialize=ok equal=true
+leaf-script key depth= 32 cb_len=1025 serialize_ok=true deserialize=ERR ConsensusEncoding(ParseFailed("data not consumed entirely when explicitly deserializing"))
+leaf-script key depth= 33 cb_len=1057 serialize_ok=true deserialize=ERR ConsensusEncoding(ParseFailed("data not consumed entirely when explicitly deserializing"))
+leaf-script key depth= 64 cb_len=2049 serialize_ok=true deserialize=ERR ConsensusEncoding(ParseFailed("data not consumed entirely when explicitly deserializing"))
+leaf-script key depth=128 cb_len=4097 serialize_ok=true deserialize=ERR ConsensusEncoding(ParseFailed("data not consumed entirely when explicitly deserializing"))
+same key data under subtypes 0x00,0x01,0x02 -> 3 distinct entries after round trip
+  prefix="p2mr" subtype=0x00 keylen=33
+  prefix="p2mr" subtype=0x01 keylen=33
+  prefix="p2mr" subtype=0x02 keylen=33
+sig key 179 bytes round trip ok=true
