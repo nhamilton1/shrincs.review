@@ -1,6 +1,7 @@
 // ADR 0035: automatic AI review and designation.
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { buildAutoReviewPrompt } from "@shrincs/checker";
 import { autoReviewDeliveryKey, deriveFinding, deriveNodeStatus, isProofRelated, loadRepo, parseAutoReviewOutput, type AutoReviewJob, type RecordFile, type ReviewFrontMatter } from "@shrincs/checker";
 import { applyResult, autoReviewStatus, backfill, confirmDesignation, dispatch, failedWithoutUsage, proverVerified, resettleForTest, retryFailed, spend, type AutoReviewRuntime } from "../src/autoreview.ts";
 import { allAudit } from "../src/audit.ts";
@@ -143,6 +144,17 @@ describe("auto-review designation", () => {
     expect(bad.provider.calls).toBe(2);
     expect(get<{ state: string }>(s2.env.ctx.db, "SELECT state FROM auto_review_jobs WHERE id = ?", job2!.job_id)?.state).toBe("auto-review-failed");
     expect(get(s2.env.ctx.db, "SELECT * FROM designations WHERE object = 'FND-000004'")).toBeUndefined();
+  });
+
+  it("wraps citation metadata even when no excerpt is available", async () => {
+    const [job] = await queueAndDispatch(setup(), "finding");
+    for (const found of [true, false]) {
+      const path = "example\ncitation-label";
+      const prompt = buildAutoReviewPrompt(job!, [{ pin: "PIN-example", repo: "org/repo", commit: "a".repeat(40), path, found, text: "excerpt-body", note: "missing\nnote" }]);
+      const wrapped = /<<<UNTRUSTED_([a-f0-9]+)>>>\n(### PIN-example [\s\S]*?)\n<<<END_UNTRUSTED_\1>>>/.exec(prompt);
+      expect(wrapped?.[2]).toContain(`${path} - ${found ? "found\nexcerpt-body" : "NOT FOUND: missing\nnote"}`);
+      expect(prompt.includes("excerpt-body")).toBe(found);
+    }
   });
 
   it("prompt injection in the finding stays inside the envelope, and the API re-validates the result", async () => {

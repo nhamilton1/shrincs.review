@@ -667,6 +667,17 @@ export function recordReviewHistory(ctx: Ctx, reviewer: number | undefined, auth
   }
 }
 
+/** Older synthetic tasks stored contributor titles alongside maintainer-written scope. */
+export function taskDisplayTitle(t: TaskRow): string {
+  if (t.synthetic && t.kind === "lead-research") {
+    const ask = /^(ASK-\d+)#question$/.exec(t.subject ?? "");
+    if (ask) return `Question: ${ask[1]}`;
+    const focus = /^(IMN-\d+)#focus$/.exec(t.subject ?? "");
+    if (focus) return `Implementer focus: ${focus[1]}`;
+  }
+  return t.title;
+}
+
 export function taskPublic(ctx: Ctx, t: TaskRow) {
   const counts = slotCounts(ctx, t.id);
   const holders = all<{ holder: number; id: string; login: string | null }>(ctx.db,
@@ -674,7 +685,7 @@ export function taskPublic(ctx: Ctx, t: TaskRow) {
   return {
     id: t.id,
     kind: t.kind,
-    title: t.title,
+    title: taskDisplayTitle(t),
     state: liveState(ctx, t, counts),
     slots: t.slots,
     active: counts.active,

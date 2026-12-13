@@ -173,8 +173,8 @@ export function buildAutoReviewPrompt(job: AutoReviewJob, excerpts: CitationExce
   if (excerpts.length === 0) parts.push("(the record cites no pinned excerpts)");
   for (const e of excerpts) {
     const head = `### ${e.pin} ${e.repo}@${e.commit} ${e.path}${e.lines ? `#L${e.lines}` : ""} - ${e.found ? "found" : `NOT FOUND${e.note ? `: ${e.note}` : ""}`}`;
-    const env = envelope(e.text, `${e.pin}:${e.path}`, null);
-    parts.push(`${head}\n${e.found ? env.content : ""}`);
+    const env = envelope(e.found ? `${head}\n${e.text}` : head, e.pin, null);
+    parts.push(env.content);
   }
   parts.push("\n## Nearest existing findings (for duplicate detection)");
   if (job.neighbours.length === 0) parts.push("(none)");

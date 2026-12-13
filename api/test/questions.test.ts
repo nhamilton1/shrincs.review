@@ -11,7 +11,7 @@ import { all, get, openDb } from "../src/db.ts";
 import { eligibleFor } from "../src/leases.ts";
 import { personRow } from "../src/people.ts";
 import { exportData, rebuildFromAudit } from "../src/snapshot.ts";
-import { importRepo, taskRow } from "../src/tasks.ts";
+import { importRepo, taskPublic, taskRow } from "../src/tasks.ts";
 import { FIXTURE, POLICY, REAL_ROOT, makeEnv, type TestEnv } from "./helpers.ts";
 
 const CONTENT = resolve(REAL_ROOT, "tests", "fixtures", "content");
@@ -45,7 +45,8 @@ describe("POST /api/v1/questions (ADR 0039)", () => {
     expect(r.question.why.content).toContain("Decides whether reuse is reachable.");
     const task = env.ctx.db.prepare("SELECT * FROM tasks WHERE id = ?").get(r.task) as any;
     expect(task).toMatchObject({ kind: "lead-research", subject: "ASK-000001#question", synthetic: 1, base_state: "open", slots: 1, priority: 5, min_tier: "T1" });
-    expect(task.title).toBe(`Question: ${Q.title}`);
+    expect(task.title).toBe("Question: ASK-000001");
+    expect(taskPublic(env.ctx, { ...task, title: `Question: ${Q.title}` }).title).toBe("Question: ASK-000001");
     expect(JSON.parse(task.subject_authors)).toEqual([ASKER]);
     expect(JSON.parse(task.targets)).toEqual(["FND-000001", "SPC-wots-c"]);
     expect(task.scope).toContain("ASK-000001");
@@ -224,7 +225,7 @@ describe("POST /api/v1/questions (ADR 0039)", () => {
     const f = await j(await env.req("POST", "/api/v1/implementer/focus", { token: ti, body: { title: "Restore paths", question: "Which wallets re-sync counters on restore?", scope: "net-node" } }));
     expect(f).toMatchObject({ state: "open", entry: { id: "IMN-000001", label: "Implementer", kind: "focus", subject: "net-node" } });
     const task = env.ctx.db.prepare("SELECT subject, priority, title FROM tasks WHERE id = ?").get(f.task);
-    expect(task).toEqual({ subject: "IMN-000001#focus", priority: (POLICY.rates as any).implementer_focus.priority, title: "Implementer focus: Restore paths" });
+    expect(task).toEqual({ subject: "IMN-000001#focus", priority: (POLICY.rates as any).implementer_focus.priority, title: "Implementer focus: IMN-000001" });
     expect(env.ctx.db.prepare("SELECT op FROM audit WHERE object = 'IMN-000001'").get()).toEqual({ op: "implementer.focus" });
     // An implementer's own question through the general route is a question, not focus, and is not in implementer views.
     const q = await j(await ask(env, ti, Q));

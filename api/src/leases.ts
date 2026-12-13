@@ -11,7 +11,7 @@ import { lintText } from "./lint.ts";
 import {
   effectiveTier, isBadge, isConflicted, limits, personRow, probation, requirePerson, syncException, throughput, type Capability, type PersonRow,
 } from "./people.ts";
-import { UNBOUNDED, UNSOLICITED, answerOf, liveState, nextId, recordReviewHistory, settleAnswered, slotCounts, taskRow, type TaskRow } from "./tasks.ts";
+import { UNBOUNDED, UNSOLICITED, answerOf, liveState, nextId, recordReviewHistory, settleAnswered, slotCounts, taskDisplayTitle, taskRow, type TaskRow } from "./tasks.ts";
 import { ApiError, DAY, HOUR, MIN, SEV_RANK, TIER_RANK, addMs, canonical, iso, isStringArray, parseJson, sha256 } from "./util.ts";
 
 export interface LeaseRow {
@@ -529,7 +529,7 @@ export function peekFirstTask(ctx: Ctx, p: PersonRow): { id: string; kind: strin
     if (isConflicted(ctx, p)) return null;
     const { eligible } = rankCandidates(ctx, p, capabilityOf(p, undefined), []);
     const pick = eligible.find((c) => (FIRST_TASK_KINDS as readonly string[]).includes(c.t.kind)) ?? eligible[0];
-    return pick ? { id: pick.t.id, kind: pick.t.kind, title: pick.t.title, synthetic: pick.t.synthetic === 1 } : null;
+    return pick ? { id: pick.t.id, kind: pick.t.kind, title: taskDisplayTitle(pick.t), synthetic: pick.t.synthetic === 1 } : null;
   } catch (e) {
     if (e instanceof ApiError) return null;
     throw e;
@@ -647,7 +647,7 @@ export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
     task: {
       id: t.id,
       kind: t.kind,
-      title: t.scope_by_maintainer ? t.title : envelope(t.title, t.id, null, boundary),
+      title: t.scope_by_maintainer ? taskDisplayTitle(t) : envelope(t.title, t.id, null, boundary),
       scope,
       scope_trusted: t.scope_by_maintainer === 1,
       targets: parseJson<string[]>(t.targets, []),
