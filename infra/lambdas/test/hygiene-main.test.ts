@@ -92,6 +92,7 @@ function walk(dir: string): string[] {
 }
 
 interface HeadOpts {
+  proposal?: { repo: string | null; botId: string };
   /** The author's open PRs in the issues listing (PR 5 is the one that carries `hygiene:open-pr-limit`). */
   openPrs?: number[];
   /** The PR's files listing (default: the one finding file). */
@@ -136,7 +137,10 @@ function github(opts: HeadOpts = {}) {
     const file = /^\/contents\/((?:policy|governance)\/[a-z0-9-]+\.yaml)$/.exec(p);
     if (file) return new Response(file[1] === "policy/rates.yaml" && opts.rates ? opts.rates(readFileSync(join(ROOT, file[1]), "utf8")) : readFileSync(join(ROOT, file[1]!), "utf8"), { headers: { "content-type": "application/vnd.github.raw+json; charset=utf-8" } });
     if (p === "/pulls/5" && r.method === "GET") {
-      return jsonResponse({ number: 5, node_id: "PR_5", state: "open", title: "FND-000005 docs: explainer wording about tree height", body: FORM, user: { id: 42, login: "alice" }, changed_files: opts.changedFiles ?? files.length, head: { sha: HEAD, ref: "t/TASK-000001/7/FND-000005", repo: { full_name: "alice/shrincs.review" } }, base: { sha: MAIN, ref: "main" }, labels: [{ name: "triage:needs-info" }, { name: "hygiene:lease-unverified" }], ...mergeState() });
+      const head = opts.proposal
+        ? { sha: HEAD, ref: "orchestrator/sched/1", repo: opts.proposal.repo ? { full_name: opts.proposal.repo } : null }
+        : { sha: HEAD, ref: "t/TASK-000001/7/FND-000005", repo: { full_name: "alice/shrincs.review" } };
+      return jsonResponse({ number: 5, node_id: "PR_5", state: "open", title: "FND-000005 docs: explainer wording about tree height", body: FORM, user: { id: 42, login: "alice" }, changed_files: opts.changedFiles ?? files.length, head, base: { sha: MAIN, ref: "main" }, labels: [{ name: "triage:needs-info" }, { name: "hygiene:lease-unverified" }], ...mergeState() });
     }
     if (p === `/git/commits/${MERGE}`) return jsonResponse({ sha: MERGE, parents: (opts.mergeParents ?? [MAIN, HEAD]).map((sha) => ({ sha })) });
     if (p === "/pulls/5/commits") return jsonResponse([{ sha: "c".repeat(40), commit: { message: MSG } }]);
@@ -202,7 +206,7 @@ function setup(leaseValid = true, opts: HeadOpts = {}) {
   const f = fakeFetch(gh.route, api.route);
   const scratchDir = mkdtempSync(join(tmpdir(), "hyg-"));
   const broker = new FakeInvoker({ "shrincs-review-broker-hygiene": () => ({ token: "ghs_hygiene", expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { contents: "read" } }) });
-  const h = makeHygieneHandler(configFromEnv(env), { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: broker, fetch: f, sleep: async () => {}, scratchDir, logger: quiet });
+  const h = makeHygieneHandler(configFromEnv({ ...env, ORCHESTRATOR_BOT_USER_ID: opts.proposal?.botId }), { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: broker, fetch: f, sleep: async () => {}, scratchDir, logger: quiet });
   return { h, gh, api, f, scratchDir, broker };
 }
 
@@ -709,6 +713,20 @@ describe("hygiene with verified merge group CI", () => {
 });
 
 describe("hygiene main", () => {
+  it.each([
+    { repo: REPO, botId: "42", trusted: true },
+    { repo: REPO, botId: "", trusted: false },
+    { repo: REPO, botId: "43", trusted: false },
+    { repo: null, botId: "42", trusted: false },
+    { repo: "alice/shrincs.review", botId: "42", trusted: false },
+  ])("checks proposal origin from current PR data: $repo / $botId", async proposal => {
+    const s = setup(true, { proposal });
+    await s.h(prEvent());
+    const check = s.gh.checks[0] as { output: { summary: string } };
+    expect(check.output.summary).toContain("approval-required");
+    expect(check.output.summary.includes("orchestrator-identity")).toBe(!proposal.trusted);
+  });
+
   it("exports REQUIRED_ENV", () => {
     expect(REQUIRED_ENV).toEqual(["CONTENT_REPO", "TASK_API_BASE", "INTERNAL_HMAC_SECRET_ARN", "BROKER_FUNCTION_NAME", "AWS_REGION"]);
     expect(() => configFromEnv({ ...env, BROKER_FUNCTION_NAME: "" })).toThrow(/BROKER_FUNCTION_NAME/);

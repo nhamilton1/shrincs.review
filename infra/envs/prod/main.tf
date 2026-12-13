@@ -157,6 +157,7 @@ module "github_app_broker" {
   bot_app_id                    = var.bot_app_id
   bot_installation_id           = var.bot_installation_id
   bot_sender_ids                = var.bot_sender_ids
+  orchestrator_bot_user_id      = var.orchestrator_bot_user_id
   orchestrator_app_id           = var.orchestrator_app_id
   orchestrator_installation_id  = var.orchestrator_installation_id
   jobs_queue_arn                = local.runner_fleet_live ? one(module.runner_fleet[*].jobs_queue_arn) : null # quarantine: JOB_QUEUE_URL = "disabled", no SendMessage

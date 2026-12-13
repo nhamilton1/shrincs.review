@@ -75,6 +75,7 @@ locals {
       BROKER_FUNCTION_NAME       = "${var.name_prefix}-broker-hygiene"
       VERIFY_MERGE_GROUP_CI      = tostring(var.verify_merge_group_ci)
       QUEUE_CI_BUCKET            = aws_s3_bucket.audit.id
+      ORCHESTRATOR_BOT_USER_ID   = var.orchestrator_bot_user_id
       DISCUSSION_QUEUE_URL       = aws_sqs_queue.discussions.url
       DISCUSSION_RATE_PER_MINUTE = tostring(var.discussion_rate_per_minute)
       DISCUSSION_RATE_PER_HOUR   = tostring(var.discussion_rate_per_hour)

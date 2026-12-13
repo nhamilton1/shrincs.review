@@ -18,7 +18,7 @@ import { reconcileQueueEligibility, requireNativeQueueCi, reconcileQueueGate } f
 import { isQueueTip } from "./queue-identity.ts";
 
 export const REQUIRED_ENV = ["CONTENT_REPO", "TASK_API_BASE", "INTERNAL_HMAC_SECRET_ARN", "BROKER_FUNCTION_NAME", "AWS_REGION"] as const;
-export const OPTIONAL_ENV = ["DEFAULT_BRANCH", "GITHUB_API_BASE", "GITHUB_CALL_BUDGET", "DISCUSSION_QUEUE_URL", "VERIFY_MERGE_GROUP_CI", "QUEUE_CI_BUCKET"] as const;
+export const OPTIONAL_ENV = ["DEFAULT_BRANCH", "GITHUB_API_BASE", "GITHUB_CALL_BUDGET", "DISCUSSION_QUEUE_URL", "VERIFY_MERGE_GROUP_CI", "QUEUE_CI_BUCKET", "ORCHESTRATOR_BOT_USER_ID"] as const;
 
 export type HygieneConfig = Record<(typeof REQUIRED_ENV)[number], string> & Partial<Record<(typeof OPTIONAL_ENV)[number], string>>;
 
@@ -86,6 +86,7 @@ export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
         const trusted = await trustedLoader.load(gh);
         return {
           policy: trusted.policy,
+          orchestratorBotUserId: cfg.ORCHESTRATOR_BOT_USER_ID,
           isQueueTip: (sha: string) => isQueueTip(gh, sha),
           reconcileQueueEligibility: checkpoint ? (pr, revoke) => reconcileQueueEligibility(gh, pr, checkpoint, revoke) : undefined,
           github: makeGithubPort(gh, trees, trusted, event),

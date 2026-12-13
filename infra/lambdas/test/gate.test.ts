@@ -21,6 +21,19 @@ function base(over: Partial<GateInput> = {}): GateInput {
 }
 
 describe("shrincs-gate", () => {
+  it("requires both orchestrator credentials and independent approval on PR and queue checks", () => {
+    const pr = { ...base().pr, branch: "orchestrator/sched/1", title: "orchestrator sched: proposal" };
+    for (const event of ["pull_request", "merge_group"] as const) {
+      const proposal = base({ event, pr, sameRepository: true, orchestratorBotUserId: "42", lease: { status: "none" },
+        approvals: [{ user_id: 43, involved: false, maintainer: true, tier: "T3" }] });
+      expect(evaluateGate(proposal, policy).reasons).toEqual(["ok"]);
+      expect(evaluateGate({ ...proposal, approvals: [] }, policy).reasons).toContain("approval-required");
+      for (const override of [{ sameRepository: false }, { sameRepository: undefined }, { orchestratorBotUserId: "43" }, { orchestratorBotUserId: undefined }]) {
+        expect(evaluateGate({ ...proposal, ...override }, policy).reasons).toContain("orchestrator-identity");
+      }
+    }
+  });
+
   it("passes a well-formed leased finding PR and emits an intake record", () => {
     const d = evaluateGate(base(), policy);
     expect(d.issues).toEqual([]);

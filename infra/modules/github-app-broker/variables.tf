@@ -203,6 +203,17 @@ variable "site_deployer_function_name" {
   type        = string
 }
 
+variable "orchestrator_bot_user_id" {
+  description = "GitHub user ID of the orchestrator App bot. Empty blocks orchestrator proposals."
+  type        = string
+  default     = ""
+  nullable    = false
+  validation {
+    condition     = can(regex("^([1-9][0-9]*)?$", var.orchestrator_bot_user_id))
+    error_message = "Expected a positive decimal GitHub user ID or an empty string."
+  }
+}
+
 variable "bot_sender_ids" {
   description = "Numeric GitHub user IDs of the bot accounts (webhook-ingest BOT_SENDER_IDS); empty leaves it unset."
   type        = list(string)

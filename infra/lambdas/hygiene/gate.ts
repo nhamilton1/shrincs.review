@@ -13,7 +13,7 @@ import type { TaskKind, Tier } from "../../../checker/src/model.ts";
 export type ReasonCode =
   | "ok" | "no-form" | "tier-t0" | "no-lease" | "limit-open-prs" | "lease-unverified" | "schema" | "naming" | "trailers"
   | "paths" | "file-size" | "notification-lint" | "approval-required" | "platform-approval-required" | "superseded"
-  | "id-not-reserved";
+  | "id-not-reserved" | "orchestrator-identity";
 
 export interface LeaseVerification {
   /**
@@ -55,8 +55,9 @@ export interface GateInput {
   approvals: Approval[];
   /** Schema/link issues from `validate` on the merged tree, restricted to changed paths. */
   treeIssues: Issue[];
-  /** Whether the branch is under `orchestrator/**` (always approval-gated, REQ-755). */
-  orchestrator?: boolean;
+  sameRepository?: boolean;
+  /** GitHub bot user ID, distinct from the App and installation IDs. */
+  orchestratorBotUserId?: string;
   /** Gate clock (ISO 8601), for the follow-up `created` bound (ADR 0016); defaults to the current time. */
   now?: string;
 }
@@ -208,7 +209,12 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   }
 
   // Approval gate (REQ-755, REQ-813). Platform PRs rely on CODEOWNERS; we still report the state.
-  if (r.approvalGated || input.orchestrator) {
+  if (r.branch?.kind === "orchestrator" && (input.sameRepository !== true || !Number.isSafeInteger(input.pr.author_id)
+    || input.pr.author_id <= 0 || String(input.pr.author_id) !== input.orchestratorBotUserId)) {
+    reasons.add("orchestrator-identity");
+    notes.push("Orchestrator proposals require a verified orchestrator bot author and a head in this repository.");
+  }
+  if (r.approvalGated) {
     const humans = input.approvals.filter((a) => a.user_id !== input.pr.author_id && !a.involved);
     // Owner decision 2026-12-12 (ADR 0032 amendment): while `launch_open_tiers` is on, two uninvolved approvals
     // from T2 or above suffice; with the switch off the rule is two uninvolved T3 again.

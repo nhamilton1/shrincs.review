@@ -17,6 +17,7 @@ export interface PrDetails {
   number: number;
   head_sha: string;
   head_ref: string;
+  sameRepository?: boolean;
   title: string;
   body: string | null;
   author_id: number;
@@ -76,6 +77,7 @@ export interface TaskApiPort {
 }
 
 export interface HygieneDeps {
+  orchestratorBotUserId?: string;
   policy: Policy;
   /** Required checks are SHA-scoped. PR events must not publish on a live merge group. */
   isQueueTip: (sha: string) => Promise<boolean>;
@@ -223,7 +225,8 @@ export async function evaluatePr(deps: HygieneDeps, event: "pull_request" | "mer
     pr: { number, head_sha: pr.head_sha, branch: pr.head_ref, title: pr.title, body, author_id: pr.author_id, author_login: pr.author_login },
     commits, files, filesIncomplete: pr.changed_files === undefined || files.length < pr.changed_files,
     contents, form: parsePrForm(body), author: { ...author, maintainer }, lease, approvals, treeIssues,
-    orchestrator: pr.head_ref.startsWith("orchestrator/"),
+    sameRepository: pr.sameRepository,
+    orchestratorBotUserId: deps.orchestratorBotUserId,
   }, deps.policy);
   return { pr, decision };
 }

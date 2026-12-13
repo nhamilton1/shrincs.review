@@ -305,6 +305,12 @@ variable "proxy_apt_packages" {
   }
 }
 
+variable "orchestrator_bot_user_id" {
+  description = "GitHub user ID of the orchestrator App bot, not the App ID. Empty blocks orchestrator proposals."
+  type        = string
+  default     = "367549378" # shrincs-review-orchestrator[bot]
+}
+
 variable "bot_sender_ids" {
   description = "Optional numeric user IDs of shrincs-review-bot[bot] and shrincs-review-orchestrator[bot] (webhook-ingest BOT_SENDER_IDS)."
   type        = list(string)
