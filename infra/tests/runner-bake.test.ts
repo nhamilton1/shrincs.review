@@ -49,7 +49,13 @@ const subnets = { "subnet-bake1": ["vpc-main", "bake"], "subnet-job1": ["vpc-run
 const vpcs = { "vpc-main": ["10.42.0.0/16", "network", "shrincs-review"], "vpc-runner": ["10.43.0.0/16", "runner-network", "shrincs-runners"] };
 if (svc === "sts") out({ Account: "123456789012", Arn: "arn:aws:iam::123456789012:user/operator" });
 const tagOf = (k) => { for (let i = 0; i < a.length; i++) { if (a[i] !== "--tag-specifications") continue; for (let j = i + 1; j < a.length && !a[j].startsWith("--"); j++) { const t = (JSON.parse(a[j]).Tags || []).find((x) => x.Key === k); if (t) return t.Value; } } return undefined; };
-const mark = (name, v) => fs.writeFileSync(path.join(dir, name), v);
+// The harness can signal the entire process group as soon as the marker exists.
+// Publish the complete tag before that signal can interrupt the stub's write.
+const mark = (name, v) => {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file + ".tmp", v);
+  fs.renameSync(file + ".tmp", file);
+};
 const marked = (name) => fs.existsSync(path.join(dir, name)) ? fs.readFileSync(path.join(dir, name), "utf8") : undefined;
 // Discovery by tag answers only for the bake id the resource was tagged with at creation.
 const byTag = (name) => { const f = opt("--filters") || ""; const m = /^Name=tag:shrincs:bake-id,Values=(.+)$/.exec(f); return m && marked(name) === m[1]; };
