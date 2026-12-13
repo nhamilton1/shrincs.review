@@ -1,0 +1,18 @@
+x-only key X = 92d56912d658bdcf634cdd39cddcd487d0c62ba2582d67160f8fd8fa79d38bc9
+x-only + compressed: multi(2, ...) accepts; script = 210292d56912d658bdcf634cdd39cddcd487d0c62ba2582d67160f8fd8fa79d38bc9ac210292d56912d658bdcf634cdd39cddcd487d0c62ba2582d67160f8fd8fa79d38bc9ba529c
+   pushed keys equal: True
+   parse_script on the encoded leaf -> None (duplicate key in multi_mux)
+   one BIP 340 signature verifies for key 1 and key 2: [True, True] -> CHECKSIG+CHECKSIGADD count = 2 == k (2): True
+x-only + other-parity compressed: multi(2, ...) accepts; script = 210292d56912d658bdcf634cdd39cddcd487d0c62ba2582d67160f8fd8fa79d38bc9ac210292d56912d658bdcf634cdd39cddcd487d0c62ba2582d67160f8fd8fa79d38bc9ba529c
+   pushed keys equal: True
+   parse_script on the encoded leaf -> None (duplicate key in multi_mux)
+   one BIP 340 signature verifies for key 1 and key 2: [True, True] -> CHECKSIG+CHECKSIGADD count = 2 == k (2): True
+x-only + uncompressed: multi(2, ...) accepts; script = 210292d56912d658bdcf634cdd39cddcd487d0c62ba2582d67160f8fd8fa79d38bc9ac210292d56912d658bdcf634cdd39cddcd487d0c62ba2582d67160f8fd8fa79d38bc9ba529c
+   pushed keys equal: True
+   parse_script on the encoded leaf -> None (duplicate key in multi_mux)
+   one BIP 340 signature verifies for key 1 and key 2: [True, True] -> CHECKSIG+CHECKSIGADD count = 2 == k (2): True
+two origins, same x-only: multi(2, ...) accepts; script = 210292d56912d658bdcf634cdd39cddcd487d0c62ba2582d67160f8fd8fa79d38bc9ac210292d56912d658bdcf634cdd39cddcd487d0c62ba2582d67160f8fd8fa79d38bc9ba529c
+   pushed keys equal: True
+   parse_script on the encoded leaf -> None (duplicate key in multi_mux)
+   one BIP 340 signature verifies for key 1 and key 2: [True, True] -> CHECKSIG+CHECKSIGADD count = 2 == k (2): True
+same string twice (control): multi(2, ...) rejects: duplicate key in multi_mux
