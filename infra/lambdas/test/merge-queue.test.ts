@@ -668,6 +668,15 @@ describe("merge-queue", () => {
       expect(GATE_BACKSTOP_GRACE_MS).toBe(3 * 60_000);
     });
 
+    it("recovers the head even if the candidate scan exhausts its API budget", async () => {
+      const { mq, deps, asked } = backstop([group(1297, 14 * 60_000, false)]);
+      deps.config.maxApiCalls = 1;
+      const result = await at(() => mq.run({ source: "aws.events" }));
+      expect(result.truncated).toBe(true);
+      expect(result.calls).toBe(1);
+      expect(asked.map(g => g.number)).toEqual([1297]);
+    });
+
     it("asks at exactly the grace period, and for every head group that lacks a gate", async () => {
       const { mq, asked } = backstop([group(1, GATE_BACKSTOP_GRACE_MS, false), group(2, 60 * 60_000, false)]);
       expect((await at(() => mq.run())).gate_requested).toEqual([1, 2]);

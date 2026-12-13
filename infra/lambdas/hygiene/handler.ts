@@ -286,6 +286,9 @@ export interface HygieneResult {
 /** Review actions that change which approvals count, so the gate (e.g. `platform-approval-required`) is re-run. */
 export const REVIEW_REEVALUATE = /^pull_request_review\.(?:submitted|dismissed)$/;
 
+/** PR changes that need a fresh gate; closing a PR separately rechecks waiting submissions. */
+export const PR_REEVALUATE = /^pull_request\.(?:opened|reopened|synchronize|edited|ready_for_review|labeled|unlabeled)$/;
+
 /** At most this many waiting PRs are evaluated again per closed PR, and none is started after the deadline. */
 export const RECHECK_MAX = 5;
 export const RECHECK_DEADLINE_MS = 25_000;
@@ -357,7 +360,7 @@ export async function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): 
     return res;
   }
   if (event.pr && event.kind === "pull_request.closed") return recheckWaiting(deps, event.pr.author_login, res);
-  if (!event.pr || !/^pull_request\.(?:opened|reopened|synchronize|edited|ready_for_review|labeled|unlabeled)$/.test(event.kind)) return res;
+  if (!event.pr || !PR_REEVALUATE.test(event.kind)) return res;
   if (event.pr.state !== "open") return res;
   return handlePrGate(deps, event.pr.number, event.kind);
 }

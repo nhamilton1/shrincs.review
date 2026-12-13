@@ -247,6 +247,8 @@ export class MergeQueue {
     const res: MergeQueueResult = { enqueued: [], skipped: {}, calls: 0, truncated: false };
     let capped = false;
     try {
+      // Recover missing head gates before admission can spend the scan's entire call budget.
+      if (!ev.kind && !ev.check && !ev.pr && !ev.review) await this.gateBackstop(res);
       for await (const p of this.candidates(ev, res)) {
         // Keep what the second look needs for every PR waiting for it: a first pass that spends the whole budget
         // would leave them unknown again on the next scan, whenever the base moved in between.
@@ -263,8 +265,6 @@ export class MergeQueue {
         }
       }
       if (!capped) await this.secondLook(res);
-      // Only the scan: an event-driven run stays as cheap as it was.
-      if (!ev.kind && !ev.check && !ev.pr && !ev.review) await this.gateBackstop(res);
     } catch (e) {
       if (!(e instanceof BudgetExhaustedError)) throw e;
       res.truncated = true;

@@ -713,6 +713,12 @@ describe("hygiene with verified merge group CI", () => {
 });
 
 describe("hygiene main", () => {
+  it.each(["pull_request.enqueued", "pull_request.dequeued", "pull_request.review_requested", "issue_comment.created", "issues.opened"])("does not load trusted policy for %s", async kind => {
+    const s = setup();
+    expect(await s.h({ ...prEvent(), kind })).toMatchObject({ evaluated: [], closed: [], intake: [] });
+    expect(s.broker.calls).toHaveLength(0);
+  });
+
   it.each([
     { repo: REPO, botId: "42", trusted: true },
     { repo: REPO, botId: "", trusted: false },

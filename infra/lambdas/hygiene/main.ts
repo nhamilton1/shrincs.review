@@ -12,7 +12,7 @@ import type { FetchLike, FunctionInvoker, SecretStore, TokenSource } from "../li
 import { TaskApiClient } from "../lib/task-api.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import { HeadTrees, PeopleCache, TrustedConfigLoader, makeGithubPort, makeTaskApiPort, validateMergeTree } from "./adapters.ts";
-import { handleHygiene, type HygieneDeps, type HygieneResult } from "./handler.ts";
+import { handleHygiene, PR_REEVALUATE, REVIEW_REEVALUATE, type HygieneDeps, type HygieneResult } from "./handler.ts";
 import type { QueueCheckpoint } from "./queue-attempt.ts";
 import { reconcileQueueEligibility, requireNativeQueueCi, reconcileQueueGate } from "./queue-gate.ts";
 import { isQueueTip } from "./queue-identity.ts";
@@ -74,6 +74,12 @@ export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
     // exhaust the App's hourly limit (2026-12-13). Drop them before any GitHub call.
     if (/^check_(?:run|suite)\./.test(event.kind)) {
       return { evaluated: [], closed: [], intake: [], skipped: "check-event" };
+    }
+    // Queue notifications and unrelated webhooks must not trigger a cold policy reload.
+    // Workflow and group events have their own checkpoint handling below.
+    if (!event.merge_group && !event.workflow_run && !REVIEW_REEVALUATE.test(event.kind)
+      && event.kind !== "pull_request.closed" && !PR_REEVALUATE.test(event.kind)) {
+      return { evaluated: [], closed: [], intake: [] };
     }
     const gh = new GitHubClient({ tokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: ports.fetch, sleep: ports.sleep, budget });
     const trees = new HeadTrees(gh, ports.scratchDir);
