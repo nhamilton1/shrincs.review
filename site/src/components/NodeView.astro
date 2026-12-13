@@ -14,7 +14,7 @@ import Time from "./Time.astro";
 import FollowUpList from "./FollowUpList.astro";
 import PinTable, { type PinRow } from "./PinTable.astro";
 import AutoReviewSection from "./AutoReviewSection.astro";
-import { designationFor, followUps, hrefFor, nodeStatus, tasks, type NodeEntry } from "../lib/data.ts";
+import { designationFor, followUps, hrefFor, nodeStatus, taskById, type NodeEntry } from "../lib/data.ts";
 import { blobUrl, discussionSearchUrl, historyUrl } from "../lib/config.ts";
 import { plural } from "../lib/format.ts";
 import { fieldLabel, fitHeadings, isTimestamp } from "../lib/work.ts";
@@ -26,7 +26,7 @@ const canonical = hrefFor(node.id);
 const here = Astro.url.pathname.replace(/\/?$/, "/");
 // The graph-node view of a record that has a main page elsewhere (a finding, a lead) points to it.
 const mainPage = here.startsWith("/node/") && canonical && canonical !== here ? canonical : null;
-const task = tasks.find((t) => t.id === node.id);
+const task = taskById.get(node.id);
 // The list a record of this type belongs to, linked from the "Type" field.
 const LIST_OF: Record<string, string> = { question: "/questions/", lead: "/leads/", graveyard: "/graveyard/", finding: "/findings/", task: "/board/" };
 const listHref = LIST_OF[node.type] ?? null;

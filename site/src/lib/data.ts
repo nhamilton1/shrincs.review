@@ -502,6 +502,7 @@ export const tasks: TaskRow[] = repo.tasks
       })),
   )
   .sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
+export const taskById = new Map(tasks.map((task) => [task.id, task]));
 for (const t of snapshot.tasks) for (const h of t.holders ?? []) person(h.id);
 for (const l of snapshot.leases) person(l.holder);
 
