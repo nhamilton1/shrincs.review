@@ -408,8 +408,8 @@ export class GitHubClient {
     if (isJsonBody(r.headers.get("content-type") ?? "")) return undefined;
     return r.data;
   }
-  /** Directory listing at a ref (names and types only). */
-  async listDir(ref: string, path: string): Promise<{ name: string; path: string; type: string; size: number }[]> {
+  /** Directory listing at a ref, including blob IDs when supplied by GitHub. */
+  async listDir(ref: string, path: string): Promise<{ name: string; path: string; type: string; size: number; sha?: string }[]> {
     const enc = path.split("/").map(encodeURIComponent).join("/");
     const r = await this.request<unknown>("GET", this.r(`/contents/${enc}`), { query: { ref }, allow: [404] });
     return r.status === 404 || !Array.isArray(r.data) ? [] : (r.data as { name: string; path: string; type: string; size: number }[]);

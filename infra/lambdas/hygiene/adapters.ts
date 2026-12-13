@@ -38,7 +38,7 @@ export interface TrustedConfig {
 
 /** Policy + governance YAML from the default branch, cached for `ttlMs` per warm Lambda. */
 export class TrustedConfigLoader {
-  private cached: { value: TrustedConfig; at: number } | undefined;
+  private cached: { value: TrustedConfig; at: number; blobs: Map<string, string> } | undefined;
   constructor(
     private readonly branch = "main",
     private readonly ttlMs = 5 * 60_000,
@@ -51,22 +51,40 @@ export class TrustedConfigLoader {
     if (c && this.now() - c.at < this.ttlMs) return c.value;
     const sha = await gh.getBranchSha(this.branch); // BaseBranchMissingError until main exists (ADR 5062)
     if (c && c.value.sha === sha) {
-      this.cached = { value: c.value, at: this.now() };
+      c.at = this.now();
       return c.value;
     }
-    const root = join(this.scratch, `trusted-${sha}`);
+    // A record-only merge advances main without changing any trusted YAML.
+    const blobs = new Map<string, string>();
     for (const dir of ["policy", "governance"]) {
-      mkdirSync(join(root, dir), { recursive: true });
-      for (const e of await gh.listDir(sha, dir)) {
-        if (e.type !== "file" || !/^[a-z0-9-]+\.ya?ml$/.test(e.name)) continue;
-        const text = await gh.getFileContent(sha, `${dir}/${e.name}`);
-        if (text !== undefined) writeFileSync(join(root, dir, e.name), text);
+      const entries = await gh.listDir(sha, dir);
+      // Contents API listings at the 1,000-entry limit may be truncated.
+      const files = entries.filter((e) => /^[a-z0-9-]+\.ya?ml$/.test(e.name));
+      if (!files.length || entries.length >= 1000) throw new Error(`incomplete trusted directory listing: ${dir}`);
+      for (const e of files) {
+        if (e.type !== "file" || e.path !== `${dir}/${e.name}` || blobs.has(e.path)) throw new Error(`invalid trusted entry: ${dir}`);
+        blobs.set(e.path, typeof e.sha === "string" && /^[a-f0-9]{40}$/.test(e.sha) ? e.sha : "");
       }
     }
-    const value: TrustedConfig = { sha, policy: loadPolicy(root), governance: loadGovernance(root) };
-    rmSync(root, { recursive: true, force: true });
-    this.cached = { value, at: this.now() };
-    return value;
+    if (c && c.blobs.size === blobs.size && [...blobs].every(([path, id]) => id && c.blobs.get(path) === id)) {
+      const value = { ...c.value, sha };
+      this.cached = { value, at: this.now(), blobs };
+      return value;
+    }
+    const root = join(this.scratch, `trusted-${randomUUID()}`);
+    try {
+      for (const dir of ["policy", "governance"]) mkdirSync(join(root, dir), { recursive: true });
+      for (const path of blobs.keys()) {
+        const text = await gh.getFileContent(sha, path);
+        if (text === undefined) throw new Error(`missing trusted file: ${path}`);
+        writeFileSync(join(root, path), text);
+      }
+      const value: TrustedConfig = { sha, policy: loadPolicy(root), governance: loadGovernance(root) };
+      this.cached = { value, at: this.now(), blobs };
+      return value;
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 }
 
