@@ -1,0 +1,33 @@
+== Equal depth 1, both leaves fully signed ==
+shrincs        vs p521(P)    stateful-min : PQC   634 B, ECC  234 B -> ECC 0xc4
+shrincs        vs p521(P)    stateful-max : PQC  4705 B, ECC  234 B -> ECC 0xc4
+shrincs        vs p521(P)    stateless    : PQC  5863 B, ECC  234 B -> ECC 0xc4
+shrincs        vs p521(P,X)  stateful-min : PQC   634 B, ECC  331 B -> ECC 0xc4
+shrincs        vs p521(P,X)  stateful-max : PQC  4705 B, ECC  331 B -> ECC 0xc4
+shrincs        vs p521(P,X)  stateless    : PQC  5863 B, ECC  331 B -> ECC 0xc4
+hybrid(S,P)    vs p521(P)    stateful-min : PQC   833 B, ECC  234 B -> ECC 0xc4
+hybrid(S,P)    vs p521(P)    stateful-max : PQC  4904 B, ECC  234 B -> ECC 0xc4
+hybrid(S,P)    vs p521(P)    stateless    : PQC  6062 B, ECC  234 B -> ECC 0xc4
+hybrid(S,P)    vs p521(P,X)  stateful-min : PQC   833 B, ECC  331 B -> ECC 0xc4
+hybrid(S,P)    vs p521(P,X)  stateful-max : PQC  4904 B, ECC  331 B -> ECC 0xc4
+hybrid(S,P)    vs p521(P,X)  stateless    : PQC  6062 B, ECC  331 B -> ECC 0xc4
+hybrid(S,P,X)  vs p521(P)    stateful-min : PQC   929 B, ECC  234 B -> ECC 0xc4
+hybrid(S,P,X)  vs p521(P)    stateful-max : PQC  5000 B, ECC  234 B -> ECC 0xc4
+hybrid(S,P,X)  vs p521(P)    stateless    : PQC  6158 B, ECC  234 B -> ECC 0xc4
+hybrid(S,P,X)  vs p521(P,X)  stateful-min : PQC   929 B, ECC  331 B -> ECC 0xc4
+hybrid(S,P,X)  vs p521(P,X)  stateful-max : PQC  5000 B, ECC  331 B -> ECC 0xc4
+hybrid(S,P,X)  vs p521(P,X)  stateless    : PQC  6158 B, ECC  331 B -> ECC 0xc4
+
+== Smallest ECC depth at which a depth-1 PQC leaf would win (worst case for ECC) ==
+shrincs        vs p521(P)    stateful-min : ECC leaf must sit at depth >= 14 (max depth 128)
+shrincs        vs p521(P)    stateless    : ECC leaf must sit at depth >= None (max depth 128)
+shrincs        vs p521(P,X)  stateful-min : ECC leaf must sit at depth >= 11 (max depth 128)
+shrincs        vs p521(P,X)  stateless    : ECC leaf must sit at depth >= None (max depth 128)
+hybrid(S,P)    vs p521(P)    stateful-min : ECC leaf must sit at depth >= 20 (max depth 128)
+hybrid(S,P)    vs p521(P)    stateless    : ECC leaf must sit at depth >= None (max depth 128)
+hybrid(S,P)    vs p521(P,X)  stateful-min : ECC leaf must sit at depth >= 17 (max depth 128)
+hybrid(S,P)    vs p521(P,X)  stateless    : ECC leaf must sit at depth >= None (max depth 128)
+hybrid(S,P,X)  vs p521(P)    stateful-min : ECC leaf must sit at depth >= 23 (max depth 128)
+hybrid(S,P,X)  vs p521(P)    stateless    : ECC leaf must sit at depth >= None (max depth 128)
+hybrid(S,P,X)  vs p521(P,X)  stateful-min : ECC leaf must sit at depth >= 20 (max depth 128)
+hybrid(S,P,X)  vs p521(P,X)  stateless    : ECC leaf must sit at depth >= None (max depth 128)
