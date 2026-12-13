@@ -70,7 +70,7 @@ Rules:
 
 | Function | `main.ts` | Event | Env (`REQUIRED_ENV` / optional) |
 |---|---|---|---|
-| broker | `broker/main.ts` | `{action:"token"}`; reconciler: `{action:"list-deliveries", since?, max_pages?}` / `{action:"redeliver", ids}` | `BROKER_APP KMS_KEY_ID GITHUB_APP_ID GITHUB_INSTALLATION_ID CONTENT_REPO AWS_REGION` / `BROKER_SCOPE` (required unless `BROKER_MODE=reconciler`), `BROKER_MODE`, `GITHUB_API_BASE` |
+| broker | `broker/main.ts` | `{action:"token"}`; reconciler: `{action:"list-deliveries", since?, max_pages?, cursor?}` / `{action:"redeliver", ids}` | `BROKER_APP KMS_KEY_ID GITHUB_APP_ID GITHUB_INSTALLATION_ID CONTENT_REPO AWS_REGION` / `BROKER_SCOPE` (required unless `BROKER_MODE=reconciler`), `BROKER_MODE`, `GITHUB_API_BASE` |
 | webhook-ingest | `webhook-ingest/main.ts` | Lambda function URL | `WEBHOOK_SECRET_ARN AUDIT_BUCKET JOB_QUEUE_URL ORCHESTRATOR_QUEUE_URL HYGIENE_FUNCTION_NAME MERGE_QUEUE_FUNCTION_NAME SITE_DEPLOYER_FUNCTION_NAME TASK_API_BASE INTERNAL_HMAC_SECRET_ARN CONTENT_REPO PLATFORM_REPO AWS_REGION` / `SITE_WORKFLOW_PATH BOT_SENDER_IDS DEDUP_LOCK_TTL_SECONDS` (dedup: ADR 5026) |
 | site-deployer | `site-deployer/main.ts` | anything (webhook-ingest's `NormalizedEvent`, a schedule, or `{}`); returns `DeployResult` | `SITE_BUCKET DISTRIBUTION_ID PLATFORM_REPO ATTESTATION_SIGNER_WORKFLOW BROKER_FUNCTION_NAME AWS_REGION` / `SITE_PREFIX RELEASE_TAG WORKFLOW_PATH ATTESTATION_REF MIN_SITE_SHA GITHUB_API_BASE GITHUB_CALL_BUDGET` |
 | hygiene | `hygiene/main.ts` | `NormalizedEvent` (async invoke) | `CONTENT_REPO TASK_API_BASE INTERNAL_HMAC_SECRET_ARN BROKER_FUNCTION_NAME AWS_REGION` / `DEFAULT_BRANCH GITHUB_API_BASE GITHUB_CALL_BUDGET DISCUSSION_QUEUE_URL` |

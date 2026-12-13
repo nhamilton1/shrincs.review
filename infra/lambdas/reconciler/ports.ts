@@ -16,7 +16,7 @@ export interface HookDelivery {
 
 export interface ReconcilerBrokerPort {
   /** GET /app/hook/deliveries?per_page=&cursor= (newest first). */
-  listHookDeliveries(q: { per_page: number; cursor?: string }): Promise<{ deliveries: HookDelivery[]; next_cursor?: string; truncated?: boolean }>;
+  listHookDeliveries(q: { remainingPages: number; cursor?: string }): Promise<{ deliveries: HookDelivery[]; next_cursor?: string; truncated?: boolean; pages?: number }>;
   /**
    * POST /app/hook/deliveries/{delivery_id}/attempts. Throws RedeliveryRefusedError when GitHub answered with an
    * error status; any other error means the broker itself could not be used.
@@ -44,6 +44,12 @@ export interface ReconcilerCheckpoint {
   /** PR number → ISO time we last triggered a hygiene resync (prevents starving later PRs). */
   resynced?: Record<string, string>;
   last_run?: string;
+  /** Start of the last successful delivery scan, independent of failed runs. */
+  scanned_at?: string;
+  backfill_cursor?: string;
+  pending?: HookDelivery[];
+  /** Successful retries can precede their original failures by several scan batches. */
+  recovered?: Record<string, string>;
 }
 
 export interface ReconcilerDeps {
@@ -66,6 +72,8 @@ export interface ReconcilerDeps {
   /** Invoke `hygiene` asynchronously with a synthetic event so it re-verifies the lease and re-posts intake. */
   invokeHygiene(ev: NormalizedEvent): Promise<void>;
   now(): Date;
+  /** Lambda time remaining in milliseconds; absent in local runs. */
+  remainingMs?: () => number;
   log(msg: string, data?: Record<string, unknown>): void;
   /** warn/error lines (default: `log`). */
   warn?(msg: string, data?: Record<string, unknown>): void;

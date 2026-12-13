@@ -29,3 +29,9 @@ GitHub App credentials and the Lambdas that talk to GitHub as `shrincs-review-bo
 Implements: 03 §2.3 D (Apps, "Where private keys live" steps 1–5, "Webhook flow" steps 1–6), §2.3 E, §3.2 (webhook-ingest, hygiene, merge-queue and brokers rows). Requirements: REQ-751, REQ-1306, REQ-1308, REQ-1309, REQ-577. Threats: T-08, T-09, T-14, T-15, T-31, A-05.
 
 App IDs and installation IDs are not secret; they are root variables (`bot_app_id`, `bot_installation_id`, `orchestrator_*`) filled after the owner registers the Apps.
+
+**Webhook recovery:** the reconciler uses the broker's `next_cursor` to resume truncated listings.
+  Each 15-minute run checks new arrivals with a minute of overlap, then resumes the 24-hour backfill.
+  `MAX_PAGES` defaults to 160 GitHub pages of 100 deliveries (five pages per broker call). The checkpoint
+  retains pending failures across the 50-attempt limit. Watch `deliveries_scanned`, `delivery_scan_truncated`
+  and `pending_redeliveries` in `reconciler.done`; persistent truncation can indicate that arrivals outpace scanning.

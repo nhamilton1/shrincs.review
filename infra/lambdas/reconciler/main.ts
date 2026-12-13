@@ -31,7 +31,7 @@ export function configFromEnv(env: Record<string, string | undefined>): Reconcil
     return n;
   };
   return {
-    lookbackHours: int("LOOKBACK_HOURS", 24), maxRedeliveriesPerRun: int("MAX_REDELIVERIES_PER_RUN", 50), maxPages: int("MAX_PAGES", 10),
+    lookbackHours: int("LOOKBACK_HOURS", 24), maxRedeliveriesPerRun: int("MAX_REDELIVERIES_PER_RUN", 50), maxPages: int("MAX_PAGES", 160),
     maxResyncPerRun: int("MAX_RESYNC_PER_RUN", 25), pageSize: int("PAGE_SIZE", 100), checkpointKey: env.CHECKPOINT_KEY ?? "reconciler/checkpoint.json",
   };
 }
@@ -59,31 +59,24 @@ export function makeReconcilerHandler(env: Record<string, string | undefined>, p
   const now = ports.now ?? (() => new Date());
   const api = new TaskApiClient({ base: e.TASK_API_BASE, secret: () => ports.secrets.getString(e.INTERNAL_HMAC_SECRET_ARN), fetch: ports.fetch, sleep: ports.sleep, now, retries: 0 });
 
-  return async () => {
+  return async (remainingMs?: () => number) => {
     const t = now();
     const since = new Date(t.getTime() - config.lookbackHours * 3_600_000).toISOString();
-    let pagesLeft = config.maxPages;
     const deps: ReconcilerDeps = {
+      remainingMs,
       config,
       broker: {
         // The broker pages internally (≤ 5 pages per call, stops at `since`) and returns `next_cursor` when
         // truncated so reconciler can walk past 500 deliveries up to `config.maxPages`.
         listHookDeliveries: async (q) => {
-          if (pagesLeft <= 0) return { deliveries: [], truncated: true };
-          const batch = Math.min(5, pagesLeft);
-          pagesLeft -= batch;
+          const batch = Math.min(5, q.remainingPages);
           const r = await ports.invoker.invoke<BrokerDeliveries>(e.BROKER_FUNCTION_NAME, {
             action: "list-deliveries",
             since,
             max_pages: batch,
             ...(q.cursor ? { cursor: q.cursor } : {}),
           });
-          const deliveries = r.deliveries ?? [];
-          if (r.truncated) {
-            if (r.next_cursor && pagesLeft > 0) return { deliveries, next_cursor: r.next_cursor };
-            return { deliveries, truncated: true };
-          }
-          return { deliveries };
+          return { ...r, pages: batch };
         },
         // `id` is a decimal string end to end (an int64 above 2^53 would lose digits as a JSON number).
         redeliverHookDelivery: async (id) => {
@@ -120,7 +113,7 @@ export function makeReconcilerHandler(env: Record<string, string | undefined>, p
 
 let cached: ReturnType<typeof makeReconcilerHandler> | undefined;
 
-export async function handler(_event: unknown) {
+export async function handler(_event: unknown, context?: { getRemainingTimeInMillis(): number }) {
   cached ??= makeReconcilerHandler(process.env, { secrets: new CachedSecretStore(), invoker: new LambdaInvoker(), store: new S3ObjectStore() });
-  return cached();
+  return cached(context ? () => context.getRemainingTimeInMillis() : undefined);
 }

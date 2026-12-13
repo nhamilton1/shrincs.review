@@ -19,6 +19,9 @@ export const DEFAULT_RESYNC_COOLDOWN_MS = 30 * 60_000;
 export const PERMANENT_REFUSAL = new Set([404, 410, 422]);
 
 export interface ReconcilerResult {
+  deliveries_scanned: number;
+  delivery_scan_truncated: boolean;
+  pending_redeliveries: number;
   redelivered: string[];
   resynced: number[];
   api_reachable: boolean;
@@ -87,39 +90,83 @@ export async function reconcile(d: ReconcilerDeps): Promise<ReconcilerResult> {
   return res;
 }
 
+// Check new arrivals with a minute of overlap, then spend spare pages on the older backlog.
+async function scanDeliveries(d: ReconcilerDeps, cp: ReconcilerCheckpoint, now: Date, since: number) {
+  const boundary = cp.scanned_at ? Math.max(since, Date.parse(cp.scanned_at) - 60_000) : since;
+  const all: HookDelivery[] = [];
+  let remainingPages = d.config.maxPages;
+  let cursor: string | undefined;
+  let backfilling = false;
+  while (remainingPages > 0) {
+    const r = await d.broker.listHookDeliveries({ remainingPages, ...(cursor ? { cursor } : {}) });
+    remainingPages -= r.pages ?? 1;
+    all.push(...r.deliveries);
+    const oldest = r.deliveries.at(-1);
+    if (r.truncated && !r.next_cursor) {
+      // Older brokers can report truncation without a continuation. Never mark that gap covered.
+      delete cp.scanned_at;
+      delete cp.backfill_cursor;
+      return { all, truncated: true };
+    }
+    if (!r.next_cursor || (oldest && Date.parse(oldest.delivered_at) < since)) {
+      cursor = undefined;
+      break;
+    }
+    if (cursor === r.next_cursor) throw new Error("reconciler: delivery cursor did not advance");
+    cursor = r.next_cursor;
+    if (!backfilling && oldest && Date.parse(oldest.delivered_at) < boundary) {
+      cursor = cp.backfill_cursor;
+      if (!cursor) break;
+      backfilling = true;
+    }
+    // Allow for one more 30s broker call plus retries, health check and checkpoint.
+    if (d.remainingMs && d.remainingMs() < 90_000) break;
+  }
+  if (cursor) cp.backfill_cursor = cursor;
+  else delete cp.backfill_cursor;
+  cp.scanned_at = now.toISOString();
+  return { all, truncated: !!cursor };
+}
+
 /** One run that never throws for a GitHub/broker failure; failures are logged and counted in the result. */
 export async function reconcileOnce(d: ReconcilerDeps): Promise<ReconcilerResult> {
   const now = d.now();
   const c = d.config;
   const warn = d.warn ?? d.log;
   const error = d.error ?? d.log;
-  const res: ReconcilerResult = { redelivered: [], resynced: [], api_reachable: false, truncated: false, redeliver_refused: 0, redeliver_failed: 0, errors: [] };
+  const res: ReconcilerResult = {
+    deliveries_scanned: 0, delivery_scan_truncated: false, pending_redeliveries: 0,
+    redelivered: [], resynced: [], api_reachable: false, truncated: false, redeliver_refused: 0, redeliver_failed: 0, errors: [],
+  };
   const cp = parseCheckpoint(await d.checkpoint.getObject());
   const resyncedMap = (cp.resynced ??= {});
   const since = now.getTime() - c.lookbackHours * 3_600_000;
   try {
-    const all: HookDelivery[] = [];
-    let cursor: string | undefined;
     let listed = true;
     try {
-      for (let page = 0; page < c.maxPages; page++) {
-        const r = await d.broker.listHookDeliveries({ per_page: c.pageSize, ...(cursor ? { cursor } : {}) });
-        all.push(...r.deliveries);
-        if (r.truncated) res.truncated = true;
-        cursor = r.next_cursor;
-        const oldest = r.deliveries.at(-1);
-        if (!cursor || !oldest || Date.parse(oldest.delivered_at) < since) break;
-        if (page === c.maxPages - 1) res.truncated = true;
-      }
+      const { all, truncated } = await scanDeliveries(d, cp, now, since);
+      res.deliveries_scanned = all.length;
+      res.delivery_scan_truncated = res.truncated = truncated;
       if (res.truncated) warn("reconciler.deliveries-truncated", { fetched: all.length, max_pages: c.maxPages });
+      const recovered = cp.recovered ??= {};
+      for (const row of all) {
+        if (row.redelivery && row.status_code >= 200 && row.status_code < 300) recovered[row.guid] = row.delivered_at;
+      }
+      const candidates = (cp.pending ?? []).concat(all);
+      const byId = new Map(candidates.map((row) => [row.id, row]));
+      cp.pending = failedDeliveries(candidates, since)
+        .filter(({ guid }) => !cp.redelivered[guid] && !recovered[guid])
+        .map(({ id }) => byId.get(id)!);
     } catch (e) {
       listed = false;
+      // Restart the window rather than repeatedly requesting a stale cursor.
+      delete cp.backfill_cursor;
+      delete cp.scanned_at;
       res.errors.push(`list-deliveries: ${msg(e)}`);
       error("reconciler.list-failed", { error: msg(e) });
     }
-    for (const f of listed ? failedDeliveries(all, since) : []) {
-      if (cp.redelivered[f.guid]) continue;
-      if (res.redelivered.length >= c.maxRedeliveriesPerRun) {
+    for (const f of listed ? cp.pending ?? [] : []) {
+      if (res.redelivered.length + res.redeliver_refused + res.redeliver_failed >= c.maxRedeliveriesPerRun || (d.remainingMs && d.remainingMs() < 50_000)) {
         res.truncated = true;
         break;
       }
@@ -142,6 +189,10 @@ export async function reconcileOnce(d: ReconcilerDeps): Promise<ReconcilerResult
       }
     }
 
+    if (d.remainingMs && d.remainingMs() < 45_000) {
+      res.truncated = true;
+      return res;
+    }
     res.api_reachable = await d.taskApiReachable().catch(() => false);
     if (res.api_reachable) {
       const maxIssuePages = c.maxIssuePages ?? MAX_ISSUE_PAGES;
@@ -149,13 +200,17 @@ export async function reconcileOnce(d: ReconcilerDeps): Promise<ReconcilerResult
       const seenPrs = new Set<number>();
       try {
         for (let page = 1; page <= maxIssuePages && res.resynced.length < c.maxResyncPerRun; page++) {
+          if (d.remainingMs && d.remainingMs() < 35_000) {
+            res.truncated = true;
+            break;
+          }
           const items = await d.broker.listIssues({ state: "open", labels: UNVERIFIED_LABEL, per_page: c.pageSize, page });
           for (const i of items) {
             if (!i.pull_request || seenPrs.has(i.number)) continue;
             seenPrs.add(i.number);
             const prevAt = Date.parse(resyncedMap[String(i.number)] ?? "");
             if (cooldownMs > 0 && Number.isFinite(prevAt) && now.getTime() - prevAt < cooldownMs) continue;
-            if (res.resynced.length >= c.maxResyncPerRun) {
+            if (res.resynced.length >= c.maxResyncPerRun || (d.remainingMs && d.remainingMs() < 10_000)) {
               res.truncated = true;
               break;
             }
@@ -181,6 +236,11 @@ export async function reconcileOnce(d: ReconcilerDeps): Promise<ReconcilerResult
       }
     }
   } finally {
+    cp.pending = (cp.pending ?? []).filter((row) => !cp.redelivered[row.guid] && Date.parse(row.delivered_at) >= since);
+    res.pending_redeliveries = cp.pending.length;
+    if (cp.recovered) {
+      for (const [guid, at] of Object.entries(cp.recovered)) if (Date.parse(at) < since) delete cp.recovered[guid];
+    }
     // Keep entries a day past the window so a late listing cannot trigger a second redelivery.
     const keep = since - 86_400_000;
     for (const [g, at] of Object.entries(cp.redelivered)) if (Date.parse(at) < keep) delete cp.redelivered[g];

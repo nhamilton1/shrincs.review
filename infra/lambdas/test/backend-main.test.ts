@@ -458,10 +458,21 @@ describe("reconciler main", () => {
     const ghCalls: string[] = [];
     const minted: Record<string, string>[] = [];
     const ghFetch = fakeFetch(
-      gh("GET", "/app/hook/deliveries", () => new Response(
+      gh("GET", "/app/hook/deliveries", (r) => {
+        // A full interval of successful deliveries precedes the failure, across multiple broker calls.
+        const start = Number(r.url.searchParams.get("cursor") ?? 0);
+        if (start < 8600) {
+          const rows = Array.from({ length: 100 }, (_, i) => ({
+            id: start + i + 1, guid: `ok-${start + i}`, delivered_at: "2026-12-10T11:59:00Z",
+            redelivery: false, status: "OK", status_code: 200, event: "push", action: null,
+          }));
+          return new Response(JSON.stringify(rows), { headers: { link: `<${GH}/app/hook/deliveries?cursor=${start + 100}>; rel="next"` } });
+        }
+        return new Response(
         `[{"id":${BIG},"guid":"0b989ba4-242f-11e5-81e1-c7b6966d2516","delivered_at":"2026-12-10T11:00:00Z","redelivery":false,"duration":0.27,"status":"Invalid HTTP Response: 502","status_code":502,"event":"pull_request","action":"opened","installation_id":1,"repository_id":2,"throttled_at":null},` +
         `{"id":9007199254740995,"guid":"1c989ba4-242f-11e5-81e1-c7b6966d2516","delivered_at":"2026-12-10T10:00:00Z","redelivery":false,"duration":0.1,"status":"OK","status_code":200,"event":"push","action":null}]`,
-        { status: 200, headers: { "content-type": "application/json; charset=utf-8" } })),
+        { status: 200, headers: { "content-type": "application/json; charset=utf-8" } });
+      }),
       gh("POST", /^\/app\/hook\/deliveries\/\d+\/attempts$/, (r) => (ghCalls.push(r.url.pathname), jsonResponse({}, 202))),
       gh("POST", "/app/installations/42/access_tokens", (r) => {
         const body = JSON.parse(r.body) as { permissions: Record<string, string> };
@@ -478,7 +489,7 @@ describe("reconciler main", () => {
       { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker, store: new MemoryObjectStore(), fetch: ghFetch, sleep: async () => {}, now, logger: silentLogger });
     const r = await h();
     expect(r).toMatchObject({ redelivered: ["0b989ba4-242f-11e5-81e1-c7b6966d2516"], resynced: [5], errors: [] });
-    expect(invoker.calls[1]!.payload).toEqual({ action: "redeliver", ids: [BIG] });
+    expect(invoker.calls.map((call) => call.payload)).toContainEqual({ action: "redeliver", ids: [BIG] });
     expect(ghCalls).toEqual([`/app/hook/deliveries/${BIG}/attempts`, `/repos/${REPO}/issues?labels=${RESYNC_LABEL} Bearer ghs_internal`]);
     expect(minted).toEqual([RESYNC_SCOPE]);
     // The read-only token never leaves the broker.

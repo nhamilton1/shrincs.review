@@ -64,6 +64,51 @@ describe("reconciler", () => {
     expect(r.truncated).toBe(true);
   });
 
+  it("checks new arrivals before resuming history and remembers successful retries across batches", async () => {
+    const { deps, calls, clock } = setup([]);
+    deps.config.maxPages = 2;
+    const seen: (string | undefined)[] = [];
+    deps.broker.listHookDeliveries = async ({ cursor }) => {
+      seen.push(cursor);
+      if (cursor === "older") return {
+        deliveries: [d(2, "recovered", 502, "2026-12-10T10:00:00Z"), d(1, "missed", 502, "2026-12-10T09:00:00Z")],
+      };
+      if (cursor === "middle") return { deliveries: [d(3, "ok", 200, "2026-12-10T11:30:00Z")], next_cursor: "older" };
+      return {
+        deliveries: [
+          ...(seen.length > 1 ? [d(5, "fresh", 502, "2026-12-10T12:05:00Z")] : []),
+          { ...d(4, "recovered", 200, "2026-12-10T11:55:00Z"), redelivery: true },
+        ],
+        next_cursor: "middle",
+      };
+    };
+    expect(await reconcile(deps)).toMatchObject({ truncated: true, delivery_scan_truncated: true, redelivered: [] });
+    clock.advance(900_000);
+    expect(await reconcile(deps)).toMatchObject({ truncated: false, redelivered: ["missed", "fresh"] });
+    expect(seen).toEqual([undefined, "middle", undefined, "older"]);
+    expect(calls.redelivered).toEqual(["1", "5"]);
+  });
+
+  it("saves the continuation and pending work when the Lambda runtime runs low", async () => {
+    const { deps, calls, stored } = setup([d(2, "a", 502, "2026-12-10T11:50:00Z"), d(1, "b", 502, "2026-12-10T11:40:00Z")], { pageSize: 1 });
+    deps.remainingMs = () => 40_000;
+    expect(await reconcile(deps)).toMatchObject({ pending_redeliveries: 1, delivery_scan_truncated: true });
+    expect(parseCheckpoint(stored()).backfill_cursor).toBe("1");
+    expect(calls.redelivered).toEqual([]);
+    deps.remainingMs = () => 240_000;
+    expect(await reconcile(deps)).toMatchObject({ pending_redeliveries: 0, redelivered: ["b", "a"] });
+  });
+
+  it("keeps overflow after the listing moves on and cancels a pending retry after a 2xx", async () => {
+    const rows = [d(3, "fixed", 502, "2026-12-10T11:50:00Z"), d(2, "pending", 502, "2026-12-10T11:40:00Z"), d(1, "old", 502, "2026-12-10T11:30:00Z")];
+    const { deps, calls } = setup(rows);
+    deps.config.maxRedeliveriesPerRun = 1;
+    expect(await reconcile(deps)).toMatchObject({ pending_redeliveries: 2, redelivered: ["old"] });
+    rows.splice(0, rows.length, { ...d(4, "fixed", 200, "2026-12-10T11:59:00Z"), redelivery: true });
+    expect(await reconcile(deps)).toMatchObject({ pending_redeliveries: 0, redelivered: ["pending"] });
+    expect(calls.redelivered).toEqual(["1", "2"]);
+  });
+
   it("saves the checkpoint even when a redelivery call fails", async () => {
     const { deps, stored } = setup([d(3, "a", 500, "2026-12-10T10:00:00Z"), d(2, "b", 500, "2026-12-10T11:00:00Z")]);
     let n = 0;
