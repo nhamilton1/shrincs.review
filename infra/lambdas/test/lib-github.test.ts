@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { AnonymousTokenSource, StaticTokenSource } from "../lib/broker-client.ts";
 import type { TokenSource } from "../lib/ports.ts";
 import { fakeFetch, jsonResponse, type FakeRoute } from "../lib/fakes.ts";
+import { httpAttempt, runHttpClient } from "../lib/http-attempt.ts";
 import { API_VERSION, BudgetExhaustedError, DEFAULT_DOWNLOAD_TIMEOUT_MS, DEFAULT_MAX_WAIT_MS, DEFAULT_TIMEOUT_MS, endpointShape, assertOrgRepo, assertOrgWrite, GitHubClient, GitHubError, RateLimitedError, USER_AGENT, hookDeliveryId, isJsonBody, parseHookDeliveries, parseLink } from "../lib/github.ts";
 
 const API = "https://api.github.test";
@@ -17,6 +18,19 @@ function client(routes: FakeRoute[], o: Partial<ConstructorParameters<typeof Git
 }
 
 describe("GitHubClient", () => {
+  it("aborts and cancels the unlocked body if the headers callback throws", async () => {
+    let signal: AbortSignal | null | undefined;
+    let cancellations = 0;
+    const response = new Response(new ReadableStream({ cancel() { cancellations++; } }));
+    const attempt = httpAttempt(async (_, init) => {
+      signal = init?.signal;
+      return response;
+    }, API, {}, 1000, { onHeaders() { throw new Error("headers failed"); } });
+    await expect(runHttpClient(attempt)).rejects.toThrow("headers failed");
+    expect(signal?.aborted).toBe(true);
+    expect(cancellations).toBe(1);
+  });
+
   it("sends bearer auth, API version, user agent and JSON accept", async () => {
     const { gh, f } = client([(r) => (r.url.pathname === `/repos/${REPO}/pulls/5` ? jsonResponse({ number: 5 }) : undefined)]);
     expect((await gh.getPr(5)).number).toBe(5);
@@ -345,6 +359,72 @@ describe("GitHubClient", () => {
     expect(JSON.parse(f.requests[0]!.body).variables).toEqual({ id: "PR_node", oid: "b".repeat(40) });
     fail = true;
     await expect(gh.enqueuePullRequest("PR_node")).rejects.toThrow(/UNPROCESSABLE/);
+  });
+
+  it("budgets GraphQL query retries with the main token, identical POST bytes and manual redirects", async () => {
+    const sends: RequestInit[] = [];
+    const { gh, sleeps } = client([], {
+      readTokens: new StaticTokenSource("reader"), maxRetries: 2, budget: 3,
+      fetch: async (_, init) => {
+        sends.push(init!);
+        if (sends.length === 1) throw new TypeError("connection lost");
+        if (sends.length === 2) return jsonResponse({}, 429, { "retry-after": "1" });
+        return jsonResponse({ data: { node: null } });
+      },
+    });
+    const query = "query($id: ID!) { node(id: $id) { id } }";
+    await expect(gh.graphql(query, { id: "PR_1" })).resolves.toEqual({ node: null });
+    expect(sleeps).toEqual([500, 1000]);
+    expect(gh.used).toBe(3);
+    expect(gh.callsBy).toEqual({ read: 0, main_read: 0, main_write: 2 }); // responses only
+    for (const send of sends) expect(send).toMatchObject({
+      method: "POST", redirect: "manual", headers: { authorization: "Bearer ghs_testtoken" },
+      body: JSON.stringify({ query, variables: { id: "PR_1" } }),
+    });
+    await expect(gh.graphql(query)).rejects.toBeInstanceOf(BudgetExhaustedError);
+    expect(sends).toHaveLength(3);
+  });
+
+  it("bounds query retries and never replays GraphQL mutations, mixed documents or unclassified POSTs", async () => {
+    const { gh, f, sleeps } = client([() => jsonResponse({}, 503)], { maxRetries: 1 });
+    const query = "query Viewer { viewer { login } }";
+    await expect(gh.graphql(query)).rejects.toMatchObject({ status: 503 });
+    expect(f.requests).toHaveLength(2);
+    await expect(gh.graphql(query, {}, { noRetry: true })).rejects.toMatchObject({ status: 503 });
+    await expect(gh.enqueuePullRequest("PR_1")).rejects.toMatchObject({ status: 503 });
+    await expect(gh.graphql(`${query} mutation Edit { edit }`)).rejects.toMatchObject({ status: 503 });
+    await expect(gh.request("POST", "/graphql", { body: { query } })).rejects.toMatchObject({ status: 503 });
+    await expect(gh.createInstallationToken("42", { permissions: {} })).rejects.toMatchObject({ status: 503 });
+    expect(f.requests).toHaveLength(7);
+    expect(sleeps).toEqual([500]);
+  });
+
+  it("replays REST label set changes and a replacement check completion, never following redirects", async () => {
+    const sends: RequestInit[] = [];
+    const { gh } = client([], { fetch: async (_, init) => {
+      sends.push(init!);
+      if (sends.length % 2) return jsonResponse({}, 502);
+      return jsonResponse({}, init?.method === "DELETE" ? 404 : 200);
+    } });
+    await gh.addLabels(7, ["kind:finding"]);
+    await gh.removeLabel(7, "kind:finding");
+    await gh.updateCheckRun(8, { status: "completed", conclusion: "success", output: { title: "Done", summary: "OK" } });
+    expect(sends.map((s) => s.method)).toEqual(["POST", "POST", "DELETE", "DELETE", "PATCH", "PATCH"]);
+    expect(sends.every((s) => s.redirect === "manual")).toBe(true);
+    expect(gh.used).toBe(6);
+  });
+
+  it("keeps progress, append-style updates, close and explicitly single-shot labels out of retries", async () => {
+    const { gh, sleeps } = client([() => jsonResponse({}, 503)]);
+    const output = { title: "Done", summary: "OK", annotations: [{ path: "file" }] };
+    await expect(gh.updateCheckRun(8, { status: "in_progress" })).rejects.toMatchObject({ status: 503 });
+    await expect(gh.updateCheckRun(8, { status: "completed", conclusion: "success", output })).rejects.toMatchObject({ status: 503 });
+    await expect(gh.closePr(7)).rejects.toMatchObject({ status: 503 });
+    await expect(gh.addLabels(7, ["label"], { noRetry: true })).rejects.toMatchObject({ status: 503 });
+    await expect(gh.removeLabel(7, "label", { noRetry: true })).rejects.toMatchObject({ status: 503 });
+    for (const label of ["", ".", ".."]) await expect(gh.removeLabel(7, label)).rejects.toThrow(/single label/);
+    expect(gh.used).toBe(5);
+    expect(sleeps).toEqual([]);
   });
 
   it("downloads a tarball by following the redirect without the Authorization header", async () => {

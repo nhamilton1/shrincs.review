@@ -31,16 +31,24 @@ export function httpAttempt(fetchFn: FetchLike, url: string, init: RequestInit, 
   return Effect.gen(function* () {
     const controller = new AbortController();
     const signal = options.transfer ? AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]) : controller.signal;
+    let body: Response["body"] = null;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     let complete = false;
     yield* Effect.addFinalizer(() => Effect.sync(() => {
       if (complete) return;
       controller.abort();
-      // Injected streams need not observe the fetch signal. Cancel the lock owner.
-      if (reader) void reader.cancel().catch(() => {});
+      // A headers/transfer hook can fail before we acquire a reader. Injected
+      // streams need not observe the signal, so cancel whichever handle we own.
+      void (reader ?? body)?.cancel().catch(() => {});
     }));
     const res = yield* Effect.tryPromise({
-      try: () => fetchFn(url, { ...init, signal }),
+      try: async () => {
+        const response = await fetchFn(url, { ...init, signal });
+        body = response.body;
+        // The deadline may have closed the scope while a port ignored abort.
+        if (controller.signal.aborted) void body?.cancel().catch(() => {});
+        return response;
+      },
       catch: (e) => new HttpPortFailure("fetch", e),
     });
     options.onHeaders?.(res);

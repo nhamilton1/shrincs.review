@@ -62,7 +62,9 @@ Rules:
   invocation.
 - Never log tokens or secrets. Use `makeLogger` and pass errors as `{ error: e }`.
 - The Effect HTTP scope covers one attempt, including body reads. Callers own raw responses and download streams:
-  consume or cancel them. Only GitHub GET/HEAD requests may retry; writes and GraphQL go out once, without redirects.
+  consume or cancel them. GitHub retries GET/HEAD, explicit GraphQL queries, REST label set changes and replacement-only
+  check completions unless `noRetry` is set. Other writes, including GraphQL mutations, get one attempt. Only GET/HEAD
+  may follow redirects automatically.
   Task API retries reuse one signature and body, only for opted-in reads, events, quota and approver involvement.
 - Pass a stable `delivery` to `postEvent` (an upstream ID such as `X-GitHub-Delivery`, a job ID, ...) so retries are
   no-ops.

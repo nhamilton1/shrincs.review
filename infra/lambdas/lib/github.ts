@@ -2,7 +2,7 @@
 // - `Authorization: Bearer <token>` from a TokenSource (installation token via the caller's broker, or an App JWT
 //   inside the broker only); `X-GitHub-Api-Version: 2022-11-28`; user agent `shrincs-review-bot`.
 // - Pagination through the `Link` header, only ever to the configured API origin (a token never leaves it).
-// - GET/HEAD retries with exponential backoff on 5xx and on primary/secondary rate limits (Retry-After / x-ratelimit-reset),
+// - Read and selected idempotent write retries on 5xx and on primary/secondary rate limits (Retry-After / x-ratelimit-reset),
 //   bounded by `maxWaitMs` per wait.
 // - A per-invocation call budget: every HTTP attempt (including retries) counts; at the limit the client throws
 //   BudgetExhaustedError instead of calling GitHub. Create one client per Lambda invocation.
@@ -221,6 +221,17 @@ export interface CheckRunInput {
   output?: { title: string; summary: string; text?: string };
 }
 
+// Only terminal replacements on an existing run. Replaying "in_progress" could
+// reopen a completed run. GitHub appends annotations, so allow-list output fields
+// even when a structurally compatible caller supplies extra properties.
+function isCheckCompletion(body: string): boolean {
+  const patch = JSON.parse(body) as Partial<CheckRunInput> | null;
+  return patch?.status === "completed" && typeof patch.conclusion === "string"
+    && Object.keys(patch).every((key) => ["status", "conclusion", "completed_at", "details_url", "output"].includes(key))
+    && (patch.output === undefined || (patch.output !== null && typeof patch.output === "object"
+      && Object.keys(patch.output).every((key) => ["title", "summary", "text"].includes(key))));
+}
+
 export interface GhTreeEntry {
   path: string;
   type: "blob" | "tree" | "commit";
@@ -344,12 +355,19 @@ export class GitHubClient {
     if (res.headers.get("x-ratelimit-limit") !== null && Number.isFinite(limit) && Number.isFinite(remaining)) this.rateLimit = { limit, remaining };
   }
 
-  async request<T = unknown>(method: string, path: string, o: RequestOptions = {}): Promise<GhResponse<T>> {
+  request<T = unknown>(method: string, path: string, o: RequestOptions = {}): Promise<GhResponse<T>> {
+    return this.dispatch<T>(method, path, o);
+  }
+
+  // Only a named operation can opt a non-GET/HEAD request into replay. This
+  // neither grants access to reader tokens nor permits automatic POST redirects.
+  private async dispatch<T>(method: string, path: string, o: RequestOptions, replay?: "query" | "labels" | "check-completion"): Promise<GhResponse<T>> {
     const url = this.url(o.url ?? path, o.url ? undefined : o.query);
     assertOrgWrite(method, new URL(url).pathname.slice(new URL(this.baseUrl).pathname.replace(/\/+$/, "").length));
     const body = o.body === undefined ? undefined : JSON.stringify(o.body);
     const read = READ_METHODS.has(method.toUpperCase());
-    const retryable = read && !o.noRetry;
+    const retryable = !o.noRetry && (read || replay === "query" || replay === "labels"
+      || (replay === "check-completion" && body !== undefined && isCheckCompletion(body)));
     const allowed = (res: Response) => res.ok || o.allow?.includes(res.status) === true;
     let mainOnly = false;
     let retries = 0;
@@ -380,7 +398,7 @@ export class GitHubClient {
       if (body !== undefined) headers["content-type"] = "application/json";
       let received: Response | undefined;
       const { res, text } = yield* httpAttempt(this.fetchFn, url, {
-        method, headers, body, redirect: o.manualRedirect || !retryable ? "manual" : "follow",
+        method, headers, body, redirect: read && !o.manualRedirect && !o.noRetry ? "follow" : "manual",
       }, this.timeoutMs, {
         transfer: o.raw ? allowed : undefined,
         onHeaders: (response) => {
@@ -456,8 +474,13 @@ export class GitHubClient {
     return out;
   }
 
-  async graphql<T = unknown>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
-    const r = await this.request<{ data?: T; errors?: { message: string; type?: string }[] }>("POST", "/graphql", { body: { query, variables } });
+  async graphql<T = unknown>(query: string, variables: Record<string, unknown> = {}, options: Pick<RequestOptions, "noRetry"> = {}): Promise<T> {
+    // All our reads start with an explicit query operation. Fail closed on
+    // mixed documents, shorthand, leading comments and non-string inputs.
+    const read = typeof query === "string" && /^\s*query\b/.test(query) && !/\bmutation\b/.test(query);
+    const r = await this.dispatch<{ data?: T; errors?: { message: string; type?: string }[] }>(
+      "POST", "/graphql", { body: { query, variables }, noRetry: options.noRetry }, read ? "query" : undefined,
+    );
     const errors = r.data.errors;
     if (errors?.length) {
       const detail = errors.map((e) => e.type ?? e.message).join("; ").slice(0, 300);
@@ -596,16 +619,19 @@ export class GitHubClient {
     return (await this.request<{ id: number }>("POST", this.r("/check-runs"), { body: input, noRetry: options.noRetry ?? false })).data;
   }
   async updateCheckRun(id: number, input: Partial<CheckRunInput>, options: Pick<RequestOptions, "noRetry"> = {}): Promise<void> {
-    await this.request("PATCH", this.r(`/check-runs/${id}`), { body: input, noRetry: options.noRetry ?? false });
+    await this.dispatch("PATCH", this.r(`/check-runs/${id}`), { body: input, noRetry: options.noRetry }, "check-completion");
   }
 
   // ---- labels (issues API)
-  async addLabels(n: number, labels: string[]): Promise<void> {
-    if (labels.length) await this.request("POST", this.r(`/issues/${n}/labels`), { body: { labels } });
+  /** Nonempty label additions are set unions, not issue or comment creation. */
+  async addLabels(n: number, labels: string[], options: Pick<RequestOptions, "noRetry"> = {}): Promise<void> {
+    if (labels.length) await this.dispatch("POST", this.r(`/issues/${n}/labels`), { body: { labels }, noRetry: options.noRetry }, "labels");
   }
   /** 404 (label not on the PR) is not an error. */
-  async removeLabel(n: number, label: string): Promise<void> {
-    await this.request("DELETE", this.r(`/issues/${n}/labels/${encodeURIComponent(label)}`), { allow: [404] });
+  async removeLabel(n: number, label: string, options: Pick<RequestOptions, "noRetry"> = {}): Promise<void> {
+    // URL normalization must not turn a single-label DELETE into a collection DELETE.
+    if (!label || label === "." || label === "..") throw new Error("github: expected a single label name");
+    await this.dispatch("DELETE", this.r(`/issues/${n}/labels/${encodeURIComponent(label)}`), { allow: [404], noRetry: options.noRetry }, "labels");
   }
 
   /**
