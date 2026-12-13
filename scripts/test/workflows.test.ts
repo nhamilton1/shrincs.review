@@ -459,6 +459,7 @@ describe("ci.yml: record PR routing", () => {
       const empty = git("hash-object", "-w", "--stdin");
       const existing = "reviews/REV-000001.md";
       const review = "reviews/REV-000002.md";
+      const findingReview = "findings/FND-000123/reviews/REV-000456.md";
       const graph = "graph/code/COD-net-node.md";
       writeFileSync(join(cwd, "original"), "original review");
       const original = git("hash-object", "-w", "original");
@@ -473,7 +474,7 @@ describe("ci.yml: record PR routing", () => {
         git("update-ref", "HEAD", git("commit-tree", tree, "-p", base, "-p", head, "-m", "merge"));
         return route();
       }
-      expect(classify([review, "findings/coverage/COV-LSE-000123.md", "findings/FND-000123/finding.md"])).toBe("graph=false\nrecords=true\n");
+      expect(classify([review, findingReview, "findings/coverage/COV-LSE-000123.md", "findings/FND-000123/finding.md"])).toBe("graph=false\nrecords=true\n");
       expect(classify([graph, review])).toBe("graph=true\nrecords=true\n");
       const graveyard = "graveyard/GRV-000123.md";
       expect(classify([graveyard])).toBe("graph=false\nrecords=true\n");
@@ -492,13 +493,32 @@ describe("ci.yml: record PR routing", () => {
       expect(route({ base: earlier, head: mixed })).toBe("graph=false\nrecords=true\n");
       expect(route({ base, head: mixed })).toBe("");
       expect(route({ base: head, head: mixed }), "unrelated base").toBe("");
+      // Every entry in the cumulative group is record-only, so compare from the
+      // group base and accept additions introduced by more than one PR.
+      git("read-tree", mixed);
+      const anotherFindingReview = "findings/FND-000789/reviews/REV-000987.md";
+      git("update-index", "--add", "--cacheinfo", `100644,${original},${anotherFindingReview}`);
+      const cumulative = git("commit-tree", git("write-tree"), "-p", mixed, "-m", "another record");
+      git("update-ref", "HEAD", cumulative);
+      expect(route({ base: earlier, head: cumulative })).toBe("graph=false\nrecords=true\n");
+      // A platform addition in any earlier queue entry remains disqualifying.
+      git("read-tree", cumulative);
+      git("update-index", "--add", "--cacheinfo", `100644,${original},site/src/another-page.ts`);
+      const cumulativeMixed = git("commit-tree", git("write-tree"), "-p", cumulative, "-m", "platform change");
+      git("update-ref", "HEAD", cumulativeMixed);
+      expect(route({ base: earlier, head: cumulativeMixed }), "cumulative record plus platform changes").toBe("");
       expect(classify([])).toBe("");
       expect(classify([existing], "100644", false, empty), "edit").toBe("");
       expect(classify([], "100644", true), "deletion").toBe("");
       expect(classify([review], "100644", true), "rename").toBe("");
       expect(classify([existing], "100755"), "mode change").toBe("");
       for (const mode of ["100755", "120000"]) expect(classify([graph], mode)).toBe("");
-      for (const path of ["site/src/page.ts", "protocol/README.md", "reviews/REV-000003.md\n", "findings/FND-000123/evidence/results.md"]) {
+      for (const path of [
+        "site/src/page.ts", "protocol/README.md", "reviews/REV-000003.md\n",
+        "findings/FND-000123/evidence/results.md", "findings/FND-000123/reviews/REV-12345.md",
+        "findings/FND-000123/reviews/REV-000001.txt", "findings/FND-00012/reviews/REV-000001.md",
+        "findings/FND-000123/reviews/nested/REV-000001.md",
+      ]) {
         expect(classify([graph, path]), path).toBe("");
       }
     } finally {

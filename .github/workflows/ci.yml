@@ -70,7 +70,7 @@ jobs:
             [[ $change =~ ^:000000\ 100644\ 0+\ [0-9a-f]+\ A$ ]] || exit 0
             if [[ $path =~ ^graph/code/COD-[a-z0-9-]+\.md$ ]]; then
               graph=true
-            elif [[ ! $path =~ ^(graveyard/GRV-[0-9]{6,}|reviews/REV-[0-9]{6,}|findings/coverage/COV-(LSE-)?[0-9]{6,}|findings/FND-[0-9]{6,}/finding)\.md$ ]]; then
+            elif [[ ! $path =~ ^(graveyard/GRV-[0-9]{6,}|reviews/REV-[0-9]{6,}|findings/coverage/COV-(LSE-)?[0-9]{6,}|findings/FND-[0-9]{6,}/(finding|reviews/REV-[0-9]{6,}))\.md$ ]]; then
               exit 0
             fi
           done < "$RUNNER_TEMP/changes"
