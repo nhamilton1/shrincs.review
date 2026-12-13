@@ -1,0 +1,8 @@
+# SHRINCSNET headers read from https://mempool.shrincsnet.com/api (read-only GET), fetched 2026-12-13T05:26:12Z
+# height hash timestamp bits
+0 00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6 1598918400 0x1e0377ae
+1 000001723d91eb85aab7bf877ed5c62ac000e4791376fb55f299ded4b5c865b2 1796835180 0x1e0377ae
+2015 000001bb69839ca8f18e4008036b8f518741b5993c6a0d2839dedfd1f89a32d8 1797057256 0x1e0377ae
+2016 0000004452afe26512c73dfa57baf44f7ef2ae125503e74a60645a5660d38107 1797057406 0x1e0377ae
+# tip height: 2563
+# MCP network_info (2026-12-13): signetblocktime=150, testactivationheight=p2mr@1, node_version /Satoshi:32.1.0/

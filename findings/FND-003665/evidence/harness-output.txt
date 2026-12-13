@@ -1,0 +1,24 @@
+# Output of retarget_harness (built 2026-12-13 against node-r1/build/lib/libbitcoin_common.a etc. at shrincsnet/bitcoin-dev d8b78453)
+# argument = simulated seconds per block after height 2016; heights 0-2016 use real SHRINCSNET timestamps
+# the harness stops at the first height where the stock (600 s) rules reject the header, as a stock node would
+$ ./harness 150
+interval stock=2016 fast=8064
+h=2016 chain_nBits=0x1e0377ae stock_requires=0x1e0377ae MATCH stock_PermittedDifficultyTransition=1
+h=4032 chain_nBits=0x1e0377ae stock_requires=0x1e00ddeb MISMATCH(bad-diffbits) stock_PermittedDifficultyTransition=1
+first height where stock v32.1 params reject the fast chain's nBits: 4032 (sim spacing after 2016: 150 s)
+$ ./harness 110
+interval stock=2016 fast=8064
+h=2016 chain_nBits=0x1e0377ae stock_requires=0x1e0377ae MATCH stock_PermittedDifficultyTransition=1
+h=4032 chain_nBits=0x1e0377ae stock_requires=0x1e00ddeb MISMATCH(bad-diffbits) stock_PermittedDifficultyTransition=1
+first height where stock v32.1 params reject the fast chain's nBits: 4032 (sim spacing after 2016: 110 s)
+$ ./harness 599
+interval stock=2016 fast=8064
+h=2016 chain_nBits=0x1e0377ae stock_requires=0x1e0377ae MATCH stock_PermittedDifficultyTransition=1
+h=4032 chain_nBits=0x1e0377ae stock_requires=0x1e0375c2 MISMATCH(bad-diffbits) stock_PermittedDifficultyTransition=1
+first height where stock v32.1 params reject the fast chain's nBits: 4032 (sim spacing after 2016: 599 s)
+$ ./harness 601
+interval stock=2016 fast=8064
+h=2016 chain_nBits=0x1e0377ae stock_requires=0x1e0377ae MATCH stock_PermittedDifficultyTransition=1
+h=4032 chain_nBits=0x1e0377ae stock_requires=0x1e0377ae MATCH stock_PermittedDifficultyTransition=1
+h=8064 chain_nBits=0x1e0377ae stock_requires=0x1e0377ae MATCH stock_PermittedDifficultyTransition=1
+first height where stock v32.1 params reject the fast chain's nBits: -1 (sim spacing after 2016: 601 s)
