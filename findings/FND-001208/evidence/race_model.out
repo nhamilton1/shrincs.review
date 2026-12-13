@@ -1,0 +1,114 @@
+=== starting state next=5
+cwnRCWN Ok(None) Ok(()) Exhausted False 
+cwRnCWN Ok(Some(5)) Ok(()) Next(6) False   <-- mark_exhausted Ok, state is Next (stateful path open)
+cwRCnWN Err(No such file or directory) Ok(()) Next(6) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cwRCWnN Err(No such file or directory) Ok(()) Next(6) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cwRCWNn Ok(Some(5)) Err(No such file or directory) Next(6) False 
+cRwnCWN Ok(Some(5)) Ok(()) Next(6) False   <-- mark_exhausted Ok, state is Next (stateful path open)
+cRwCnWN Err(No such file or directory) Ok(()) Next(6) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cRwCWnN Err(No such file or directory) Ok(()) Next(6) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cRwCWNn Ok(Some(5)) Err(No such file or directory) Next(6) False 
+cRCwnWN Err(No such file or directory) Ok(()) Corrupt True   <-- mark_exhausted Ok, state Corrupt (fails closed)
+cRCwWnN Err(No such file or directory) Ok(()) Corrupt True   <-- mark_exhausted Ok, state Corrupt (fails closed)
+cRCwWNn Ok(Some(5)) Err(No such file or directory) Corrupt False 
+cRCWwnN Err(No such file or directory) Ok(()) Exhausted True 
+cRCWwNn Ok(Some(5)) Err(No such file or directory) Exhausted False 
+cRCWNwn Ok(Some(5)) Err(No such file or directory) Exhausted False 
+RcwnCWN Ok(Some(5)) Ok(()) Next(6) False   <-- mark_exhausted Ok, state is Next (stateful path open)
+RcwCnWN Err(No such file or directory) Ok(()) Next(6) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+RcwCWnN Err(No such file or directory) Ok(()) Next(6) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+RcwCWNn Ok(Some(5)) Err(No such file or directory) Next(6) False 
+RcCwnWN Err(No such file or directory) Ok(()) Corrupt True   <-- mark_exhausted Ok, state Corrupt (fails closed)
+RcCwWnN Err(No such file or directory) Ok(()) Corrupt True   <-- mark_exhausted Ok, state Corrupt (fails closed)
+RcCwWNn Ok(Some(5)) Err(No such file or directory) Corrupt False 
+RcCWwnN Err(No such file or directory) Ok(()) Exhausted True 
+RcCWwNn Ok(Some(5)) Err(No such file or directory) Exhausted False 
+RcCWNwn Ok(Some(5)) Err(No such file or directory) Exhausted False 
+RCcwnWN Err(No such file or directory) Ok(()) Corrupt True   <-- mark_exhausted Ok, state Corrupt (fails closed)
+RCcwWnN Err(No such file or directory) Ok(()) Corrupt True   <-- mark_exhausted Ok, state Corrupt (fails closed)
+RCcwWNn Ok(Some(5)) Err(No such file or directory) Corrupt False 
+RCcWwnN Err(No such file or directory) Ok(()) Exhausted True 
+RCcWwNn Ok(Some(5)) Err(No such file or directory) Exhausted False 
+RCcWNwn Ok(Some(5)) Err(No such file or directory) Exhausted False 
+RCWcwnN Err(No such file or directory) Ok(()) Exhausted True 
+RCWcwNn Ok(Some(5)) Err(No such file or directory) Exhausted False 
+RCWcNwn Ok(Some(5)) Err(No such file or directory) Exhausted False 
+RCWNcwn Ok(Some(5)) Ok(()) Exhausted False 
+orderings: 35; mark_exhausted Ok but state Next: 9 (reserve also Ok in 3); mark_exhausted Ok but Corrupt: 6
+=== starting state next=99
+cwnRCWN Ok(None) Ok(()) Exhausted False 
+cwRnCWN Ok(Some(99)) Ok(()) Next(100) False   <-- mark_exhausted Ok, state is Next (stateful path open)
+cwRCnWN Err(No such file or directory) Ok(()) Next(100) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cwRCWnN Err(No such file or directory) Ok(()) Next(100) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cwRCWNn Ok(Some(99)) Err(No such file or directory) Next(100) False 
+cRwnCWN Ok(Some(99)) Ok(()) Next(100) False   <-- mark_exhausted Ok, state is Next (stateful path open)
+cRwCnWN Err(No such file or directory) Ok(()) Next(100) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cRwCWnN Err(No such file or directory) Ok(()) Next(100) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cRwCWNn Ok(Some(99)) Err(No such file or directory) Next(100) False 
+cRCwnWN Err(No such file or directory) Ok(()) Next(100) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cRCwWnN Err(No such file or directory) Ok(()) Next(100) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cRCwWNn Ok(Some(99)) Err(No such file or directory) Next(100) False 
+cRCWwnN Err(No such file or directory) Ok(()) Exhausted True 
+cRCWwNn Ok(Some(99)) Err(No such file or directory) Exhausted False 
+cRCWNwn Ok(Some(99)) Err(No such file or directory) Exhausted False 
+RcwnCWN Ok(Some(99)) Ok(()) Next(100) False   <-- mark_exhausted Ok, state is Next (stateful path open)
+RcwCnWN Err(No such file or directory) Ok(()) Next(100) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+RcwCWnN Err(No such file or directory) Ok(()) Next(100) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+RcwCWNn Ok(Some(99)) Err(No such file or directory) Next(100) False 
+RcCwnWN Err(No such file or directory) Ok(()) Next(100) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+RcCwWnN Err(No such file or directory) Ok(()) Next(100) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+RcCwWNn Ok(Some(99)) Err(No such file or directory) Next(100) False 
+RcCWwnN Err(No such file or directory) Ok(()) Exhausted True 
+RcCWwNn Ok(Some(99)) Err(No such file or directory) Exhausted False 
+RcCWNwn Ok(Some(99)) Err(No such file or directory) Exhausted False 
+RCcwnWN Err(No such file or directory) Ok(()) Next(100) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+RCcwWnN Err(No such file or directory) Ok(()) Next(100) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+RCcwWNn Ok(Some(99)) Err(No such file or directory) Next(100) False 
+RCcWwnN Err(No such file or directory) Ok(()) Exhausted True 
+RCcWwNn Ok(Some(99)) Err(No such file or directory) Exhausted False 
+RCcWNwn Ok(Some(99)) Err(No such file or directory) Exhausted False 
+RCWcwnN Err(No such file or directory) Ok(()) Exhausted True 
+RCWcwNn Ok(Some(99)) Err(No such file or directory) Exhausted False 
+RCWcNwn Ok(Some(99)) Err(No such file or directory) Exhausted False 
+RCWNcwn Ok(Some(99)) Ok(()) Exhausted False 
+orderings: 35; mark_exhausted Ok but state Next: 15 (reserve also Ok in 3); mark_exhausted Ok but Corrupt: 0
+=== starting state next=4999
+cwnRCWN Ok(None) Ok(()) Exhausted False 
+cwRnCWN Ok(Some(4999)) Ok(()) Next(5000) False   <-- mark_exhausted Ok, state is Next (stateful path open)
+cwRCnWN Err(No such file or directory) Ok(()) Next(5000) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cwRCWnN Err(No such file or directory) Ok(()) Next(5000) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cwRCWNn Ok(Some(4999)) Err(No such file or directory) Next(5000) False 
+cRwnCWN Ok(Some(4999)) Ok(()) Next(5000) False   <-- mark_exhausted Ok, state is Next (stateful path open)
+cRwCnWN Err(No such file or directory) Ok(()) Next(5000) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cRwCWnN Err(No such file or directory) Ok(()) Next(5000) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cRwCWNn Ok(Some(4999)) Err(No such file or directory) Next(5000) False 
+cRCwnWN Err(No such file or directory) Ok(()) Next(5000) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cRCwWnN Err(No such file or directory) Ok(()) Next(5000) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+cRCwWNn Ok(Some(4999)) Err(No such file or directory) Next(5000) False 
+cRCWwnN Err(No such file or directory) Ok(()) Exhausted True 
+cRCWwNn Ok(Some(4999)) Err(No such file or directory) Exhausted False 
+cRCWNwn Ok(Some(4999)) Err(No such file or directory) Exhausted False 
+RcwnCWN Ok(Some(4999)) Ok(()) Next(5000) False   <-- mark_exhausted Ok, state is Next (stateful path open)
+RcwCnWN Err(No such file or directory) Ok(()) Next(5000) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+RcwCWnN Err(No such file or directory) Ok(()) Next(5000) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+RcwCWNn Ok(Some(4999)) Err(No such file or directory) Next(5000) False 
+RcCwnWN Err(No such file or directory) Ok(()) Next(5000) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+RcCwWnN Err(No such file or directory) Ok(()) Next(5000) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+RcCwWNn Ok(Some(4999)) Err(No such file or directory) Next(5000) False 
+RcCWwnN Err(No such file or directory) Ok(()) Exhausted True 
+RcCWwNn Ok(Some(4999)) Err(No such file or directory) Exhausted False 
+RcCWNwn Ok(Some(4999)) Err(No such file or directory) Exhausted False 
+RCcwnWN Err(No such file or directory) Ok(()) Next(5000) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+RCcwWnN Err(No such file or directory) Ok(()) Next(5000) True   <-- mark_exhausted Ok, state is Next (stateful path open)
+RCcwWNn Ok(Some(4999)) Err(No such file or directory) Next(5000) False 
+RCcWwnN Err(No such file or directory) Ok(()) Exhausted True 
+RCcWwNn Ok(Some(4999)) Err(No such file or directory) Exhausted False 
+RCcWNwn Ok(Some(4999)) Err(No such file or directory) Exhausted False 
+RCWcwnN Err(No such file or directory) Ok(()) Exhausted True 
+RCWcwNn Ok(Some(4999)) Err(No such file or directory) Exhausted False 
+RCWcNwn Ok(Some(4999)) Err(No such file or directory) Exhausted False 
+RCWNcwn Ok(Some(4999)) Ok(()) Exhausted False 
+orderings: 35; mark_exhausted Ok but state Next: 15 (reserve also Ok in 3); mark_exhausted Ok but Corrupt: 0
+=== scenario: reserve reads next=5, mark_exhausted completes, reserve writes
+reserve -> Ok(Some(5)) | mark_exhausted -> Ok(()) | final state -> Next(6) | lock left: False
+a later reserve on this key reads Next(6) and would hand out counter 6 instead of None
