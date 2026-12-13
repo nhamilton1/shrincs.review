@@ -1,0 +1,40 @@
+== A: default budget, one 100,000 + five 2,000 sat UTXOs, send 50,000
+   fee rate 2 sat/vB, satisfaction weight 5867 WU, input weight 6032 WU, fee per input 3016 sat; UTXOs [100000, 2000, 2000, 2000, 2000, 2000]; send 50000; target_amount 50106
+   UTXOs with effective value <= 0: 5 (values [2000])
+   BnB result: no-match
+   LargestFirst: inputs [100000] fee 3016
+   Default (BnB -> SingleRandomDraw), 100000 draws: InsufficientFunds 0 (0.0%), success 100000
+   negative-effective-value inputs per successful spend: 0: 16718, 1: 16435, 2: 16604, 3: 16776, 4: 16759, 5: 16708; mean 2.505
+   mean net value lost vs. the LargestFirst selection (negative = gain): 2545.6 sat per spend
+
+== B: default budget, one 10,000 + ten 2,000 sat UTXOs, send 6,000
+   fee rate 2 sat/vB, satisfaction weight 5867 WU, input weight 6032 WU, fee per input 3016 sat; UTXOs [10000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000]; send 6000; target_amount 6106
+   UTXOs with effective value <= 0: 10 (values [2000])
+   BnB result: no-match
+   LargestFirst: inputs [10000] fee 3016
+   Default (BnB -> SingleRandomDraw), 100000 draws: InsufficientFunds 90829 (90.8%), success 9171
+   negative-effective-value inputs per successful spend: 0: 9171; mean 0.000
+   mean net value lost vs. the LargestFirst selection (negative = gain): 0.0 sat per spend
+
+== C: stateful-sized budget, one 200,000 + ten 330 sat UTXOs, send 100,000
+   fee rate 5 sat/vB, satisfaction weight 638 WU, input weight 803 WU, fee per input 1004 sat; UTXOs [200000, 330, 330, 330, 330, 330, 330, 330, 330, 330, 330]; send 100000; target_amount 100265
+   UTXOs with effective value <= 0: 10 (values [330])
+   BnB result: no-match
+   LargestFirst: inputs [200000] fee 1004
+   Default (BnB -> SingleRandomDraw), 100000 draws: InsufficientFunds 0 (0.0%), success 100000
+   negative-effective-value inputs per successful spend: 0: 9171, 1: 9045, 2: 8982, 3: 9012, 4: 9034, 5: 9095, 6: 9136, 7: 9121, 8: 9294, 9: 9003, 10: 9107; mean 5.008
+   mean net value lost vs. the LargestFirst selection (negative = gain): 3374.1 sat per spend
+
+== D: reference P2WPKH-sized input, one 100,000 + five 294 sat UTXOs, send 50,000
+   fee rate 2 sat/vB, satisfaction weight 108 WU, input weight 273 WU, fee per input 137 sat; UTXOs [100000, 294, 294, 294, 294, 294]; send 50000; target_amount 50106
+   UTXOs with effective value <= 0: 0 (values [])
+   BnB result: no-match
+   LargestFirst: inputs [100000] fee 137
+   Default (BnB -> SingleRandomDraw), 100000 draws: InsufficientFunds 0 (0.0%), success 100000
+   negative-effective-value inputs per successful spend: 0: 100000; mean 0.000
+   mean net value lost vs. the LargestFirst selection (negative = gain): -394.9 sat per spend
+
+   330-sat output, default 5867 WU: effective value <= 0 from 55 sat/kwu = 0.22 sat/vB; at 1 sat/vB any UTXO below 1509 sat is <= 0
+   330-sat output, stateful 638 WU: effective value <= 0 from 410 sat/kwu = 1.64 sat/vB; at 1 sat/vB any UTXO below 202 sat is <= 0
+   330-sat output, ecc 237 WU: effective value <= 0 from 819 sat/kwu = 3.28 sat/vB; at 1 sat/vB any UTXO below 102 sat is <= 0
+   330-sat output, p2wpkh 108 WU: effective value <= 0 from 1206 sat/kwu = 4.82 sat/vB; at 1 sat/vB any UTXO below 70 sat is <= 0
