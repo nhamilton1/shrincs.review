@@ -15,7 +15,7 @@
 // SHRINCS_VALIDATE_CACHE_DIR  override directory for cache.sqlite (default: <git-common-dir>/shrincs-validate)
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseFrontMatter } from "./frontmatter.ts";
@@ -404,8 +404,8 @@ export async function loadValidatedRepoAsync(
       const nowNs = BigInt(Date.now()) * 1_000_000n;
       const nowS = Math.floor(Date.now() / 1000);
 
-      // Stat all non-symlink files concurrently first, then stream the SQLite JOIN cursor directly into `loaded[]`
-      // without materializing a 25k-entry `warmMap` of `compact_json` strings.
+      // Stream the SQLite JOIN cursor directly into `loaded[]`, statting each candidate synchronously on the fly
+      // (avoids 35k async stat Promises, a 35k StatInfo array, and 70k BigInt fields on warm runs).
       const idxByRel = new Map<string, number>();
       for (let i = 0; i < items.length; i++) idxByRel.set(items[i]!.rel, i);
 
@@ -416,19 +416,6 @@ export async function loadValidatedRepoAsync(
         mtimeNs: bigint;
         ctimeNs: bigint;
       }
-      const stats: (StatInfo | undefined)[] = Array.from({ length: items.length });
-      await runPool(items.length, IO_CONCURRENCY, async (i) => {
-        const it = items[i]!;
-        if (it.isSymlink) return;
-        try {
-          const st = await stat(it.abs, { bigint: true });
-          if (st.isFile()) {
-            stats[i] = { dev: Number(st.dev), ino: Number(st.ino), size: Number(st.size), mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
-          }
-        } catch {
-          // will be handled on read
-        }
-      });
 
       const getL2 = db.query("SELECT parse_error, issues_json, compact_json FROM l2_record WHERE content_sha = ? AND rel_path = ? AND kind = ? AND context_sha = ?");
 
@@ -469,20 +456,23 @@ export async function loadValidatedRepoAsync(
         const i = idxByRel.get(w.rel_path);
         if (i === undefined || hitMask[i]) continue;
         const it = items[i]!;
-        const st = stats[i];
+        if (it.isSymlink || w.kind !== (it.kind ?? "")) continue;
+        let st;
+        try {
+          st = statSync(it.abs, { bigint: true });
+        } catch {
+          continue;
+        }
         if (
-          !it.isSymlink &&
-          st &&
-          w.kind === (it.kind ?? "") &&
-          w.dev === st.dev &&
-          w.ino === st.ino &&
-          w.size === st.size &&
+          st.isFile() &&
+          w.dev === Number(st.dev) &&
+          w.ino === Number(st.ino) &&
+          w.size === Number(st.size) &&
           BigInt(w.mtime_ns) === st.mtimeNs &&
           BigInt(w.ctime_ns) === st.ctimeNs &&
           st.mtimeNs < BigInt(w.written_ns) - RACY_NS
         ) {
           hitMask[i] = 1;
-          stats[i] = undefined;
           if (it.parentFindingIdx !== undefined || w.parse_error !== null) pendingRows.set(i, w);
           else applyRow(i, it, w);
           l1Hits++;
@@ -500,6 +490,19 @@ export async function loadValidatedRepoAsync(
       // Process misses in bounded chunks so we never hold all raw file buffers in RAM at once.
       for (let offset = 0; offset < toRead.length; offset += UNCACHED_CHUNK) {
         const chunkIndices = toRead.slice(offset, offset + UNCACHED_CHUNK);
+        const chunkStats: (StatInfo | undefined)[] = Array.from({ length: chunkIndices.length });
+        for (let k = 0; k < chunkIndices.length; k++) {
+          const it = items[chunkIndices[k]!]!;
+          if (it.isSymlink) continue;
+          try {
+            const st = statSync(it.abs, { bigint: true });
+            if (st.isFile()) {
+              chunkStats[k] = { dev: Number(st.dev), ino: Number(st.ino), size: Number(st.size), mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
+            }
+          } catch {
+            // will be handled on read
+          }
+        }
         const bufs: (Buffer | Error)[] = Array.from({ length: chunkIndices.length });
         await runPool(chunkIndices.length, IO_CONCURRENCY, async (k) => {
           const idx = chunkIndices[k]!;
@@ -545,11 +548,10 @@ export async function loadValidatedRepoAsync(
               l2Writes.push([contentSha, it.rel, kindStr, contextSha, stripped, null, null, nowS]);
             }
           }
-          const st = stats[idx];
+          const st = chunkStats[k];
           if (!it.isSymlink && st) {
             l1Writes.push([worktreeId, it.rel, st.dev, st.ino, st.size, st.mtimeNs.toString(), st.ctimeNs.toString(), nowNs.toString(), contentSha]);
           }
-          stats[idx] = undefined;
         }
       }
 

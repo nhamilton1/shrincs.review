@@ -5,6 +5,7 @@ import {
 import type { FollowUp, LeadFrontMatter, RepoContent } from "../src/model.ts";
 import { pointsForOutcomes } from "../src/points.ts";
 import { deriveFinding } from "../src/derive.ts";
+import { RecordCache } from "../src/record-cache.ts";
 import { validateRecord } from "../src/schema.ts";
 import { validateContent } from "../src/validate.ts";
 import { bundle, common, conRec, ctx, decisionRec, emptyRepo, findingData, pinRec, policy, rec, reviewRec, spcRec } from "./fixtures.ts";
@@ -197,5 +198,25 @@ describe("follow-up validator rules", () => {
     expect(pa.length).toBeGreaterThan(0);
     expect(pb).toEqual(pa);
     expect(pb.every((e) => !e.event.includes("follow"))).toBe(true);
+  });
+  it("streaming inverted dedupe matches cached dedupe across leads, tasks, findings and exclusions", () => {
+    const t1 = rec("tasks/TASK-000010.md", { ...common("TASK-000010", "task"), created: "2026-11-28", kind: "lead-research", title: "Leaf index reuse after a wallet restore", skill_track: "general", min_tier: "T1", priority: 10, slots: 1, points_basis: "by-outcome" });
+    const t2 = rec("tasks/TASK-000011.md", { ...common("TASK-000011", "task"), created: "2026-11-29", kind: "lead-research", title: "Leaf index reuse after wallet restore", skill_track: "general", min_tier: "T1", priority: 10, slots: 1, points_basis: "by-outcome" });
+    const t3 = rec("tasks/TASK-000012.md", { ...common("TASK-000012", "task"), created: "2026-11-29", kind: "lead-research", title: "Promoted follow-up question about counter rollback", skill_track: "general", min_tier: "T1", priority: 10, slots: 1, points_basis: "by-outcome" });
+    const lead = promotingLead("LEAD-000002", ["LEAD-auto-FND-000001-2"], { created: "2026-11-29", title: "Promoted follow-up question about counter rollback", resulting_tasks: ["TASK-000012"] });
+    const f2 = bundle(findingData("FND-000002", { created: "2026-11-30", title: "Unrelated finding on signing key zeroization" }));
+    const f3 = bundle(findingData("FND-000003", { created: "2026-12-02", title: "Third finding unique title", follow_ups: [fu(3, { title: "Unrelated finding on signing key zeroization" })] }));
+    const r = repoWith([
+      fu(1, { title: "Leaf index reuse after wallet restore" }),
+      fu(2, { title: "Promoted follow-up question about counter rollback" }),
+    ], { tasks: [t1 as never, t2 as never, t3 as never], leads: [lead] });
+    r.findings.push(f2, f3);
+    const streaming = validateFollowUps(r, policy);
+    const cached = validateFollowUps(r, policy, undefined, new RecordCache());
+    expect(streaming).toEqual(cached);
+    expect(streaming.filter((i) => i.rule === "follow-up.duplicate").map((i) => i.message)).toEqual([
+      expect.stringContaining("TASK-000010"),
+      expect.stringContaining("FND-000002"),
+    ]);
   });
 });

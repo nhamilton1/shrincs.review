@@ -317,6 +317,11 @@ export class SimilarTexts {
   private readonly wordToId = new Map<string, number>();
   private readonly byNorm = new Map<string, number | number[]>();
   private readonly byToken: number[][] = [];
+  private seenStamp: Int32Array = new Int32Array(0);
+  private stamp = 0;
+  private readonly qBuf: number[] = [];
+  private readonly listBuf: number[][] = [];
+  private readonly unseenBuf: string[] = [];
   /** With no usable threshold or word minimum the shortcut above does not hold: compare with everything. */
   private readonly exhaustive: boolean;
   constructor(private readonly p: FollowUpPolicy = DEFAULT_FOLLOW_UP_POLICY) {
@@ -391,44 +396,109 @@ export class SimilarTexts {
     else same.push(i);
   }
 
+  /** Invoke `visit(owner)` for every added text `similar` to `text` (an owner may be visited more than once if it has multiple matching texts). */
+  forEachSimilarOwner(text: string, visit: (owner: number) => void): void {
+    const norm = normaliseText(text);
+    if (!norm) return;
+    const qIds = this.qBuf;
+    const unseenBuf = this.unseenBuf;
+    qIds.length = 0;
+    unseenBuf.length = 0;
+    let isAsciiNorm = true;
+    for (let k = 0; k < norm.length; k++) {
+      if (norm.charCodeAt(k) >= 128) {
+        isAsciiNorm = false;
+        break;
+      }
+    }
+    let unseen = -1;
+    for (let pos = 0, nLen = norm.length; pos < nLen; ) {
+      let end = norm.indexOf(" ", pos);
+      if (end < 0) end = nLen;
+      const wLen = end - pos;
+      if (wLen >= 3) {
+        const w = norm.slice(pos, end);
+        if (isAsciiNorm || wLen >= 6 || [...w].length >= 3) {
+          let id = this.wordToId.get(w);
+          if (id === undefined) {
+            let found = -1;
+            for (let u = 0; u < unseenBuf.length; u++) {
+              if (unseenBuf[u] === w) {
+                found = -(u + 1);
+                break;
+              }
+            }
+            if (found === -1) {
+              unseenBuf.push(w);
+              id = unseen--;
+            } else {
+              id = found;
+            }
+          }
+          qIds.push(id);
+        }
+      }
+      pos = end + 1;
+    }
+    if (qIds.length > 1) {
+      qIds.sort((a, b) => a - b);
+      let wIdx = 1;
+      for (let k = 1; k < qIds.length; k++) {
+        if (qIds[k] !== qIds[wIdx - 1]) qIds[wIdx++] = qIds[k]!;
+      }
+      qIds.length = wIdx;
+    }
+    if (this.exhaustive) {
+      for (let i = 0; i < this.norms.length; i++) {
+        if (this.matches(i, norm, qIds)) visit(this.owners[i]!);
+      }
+      return;
+    }
+    const normHit = this.byNorm.get(norm);
+    if (typeof normHit === "number") visit(this.owners[normHit]!);
+    else if (normHit !== undefined) for (const i of normHit) visit(this.owners[i]!);
+    if (qIds.length < this.p.min_tokens) return;
+    const need = Math.ceil(this.p.similarity * qIds.length - 1e-9);
+    const probes = Math.min(qIds.length, Math.max(1, qIds.length - need + 1));
+    // Count how many query tokens are unseen (absent from index -> empty posting list of length 0).
+    let unseenCount = 0;
+    for (let k = 0; k < qIds.length; k++) {
+      if (qIds[k]! < 0) unseenCount++;
+      else break;
+    }
+    if (unseenCount >= probes) return;
+    const needLists = probes - unseenCount;
+    const lists = this.listBuf;
+    lists.length = 0;
+    for (let k = unseenCount; k < qIds.length; k++) {
+      const list = this.byToken[qIds[k]!];
+      if (list) lists.push(list);
+    }
+    if (lists.length > needLists) lists.sort((a, b) => a.length - b.length);
+    const nNorms = this.norms.length;
+    if (this.seenStamp.length < nNorms) this.seenStamp = new Int32Array(nNorms);
+    if (++this.stamp === 0x7fffffff) {
+      this.seenStamp.fill(0);
+      this.stamp = 1;
+    }
+    const curStamp = this.stamp;
+    const seen = this.seenStamp;
+    const limit = Math.min(needLists, lists.length);
+    for (let li = 0; li < limit; li++) {
+      const list = lists[li]!;
+      for (let k = 0; k < list.length; k++) {
+        const i = list[k]!;
+        if (seen[i] === curStamp) continue;
+        seen[i] = curStamp;
+        if (this.matches(i, norm, qIds)) visit(this.owners[i]!);
+      }
+    }
+  }
+
   /** Owners of every added text that is `similar` to `text`, each once, in no particular order. */
   ownersOfSimilar(text: string): Set<number> {
     const out = new Set<number>();
-    const norm = normaliseText(text);
-    if (!norm) return out;
-    const words = tokensFromNorm(norm);
-    const qIds: number[] = [];
-    let unseen = -1;
-    for (const w of words) {
-      const id = this.wordToId.get(w);
-      qIds.push(id !== undefined ? id : unseen--);
-    }
-    qIds.sort((a, b) => a - b);
-    if (this.exhaustive) {
-      for (let i = 0; i < this.norms.length; i++) {
-        if (this.matches(i, norm, qIds)) out.add(this.owners[i]!);
-      }
-      return out;
-    }
-    const normHit = this.byNorm.get(norm);
-    if (typeof normHit === "number") out.add(this.owners[normHit]!);
-    else if (normHit !== undefined) for (const i of normHit) out.add(this.owners[i]!);
-    if (qIds.length < this.p.min_tokens) return out;
-    const need = Math.ceil(this.p.similarity * qIds.length - 1e-9);
-    const probes = Math.min(qIds.length, Math.max(1, qIds.length - need + 1));
-    const lists = qIds
-      .map((id) => (id >= 0 ? this.byToken[id] : undefined))
-      .sort((a, b) => (a?.length ?? 0) - (b?.length ?? 0))
-      .slice(0, probes);
-    const seen = new Set<number>();
-    for (const list of lists) {
-      for (const i of list ?? []) {
-        if (seen.has(i)) continue;
-        seen.add(i);
-        const owner = this.owners[i]!;
-        if (!out.has(owner) && this.matches(i, norm, qIds)) out.add(owner);
-      }
-    }
+    this.forEachSimilarOwner(text, (owner) => out.add(owner));
     return out;
   }
 }
@@ -570,41 +640,109 @@ export function validateFollowUps(repo: RepoContent, policy: Policy, repoIndex?:
   // Dedupe: against open work created on or before the carrying record, and against earlier still-open follow-ups.
   // The first match in each list's order is reported, as a loop over the lists would find it.
   if (derived.length > 0) {
-    const leadWork = openLeadWork(repo);
-    const leadTexts = new SimilarTexts(p);
-    leadWork.forEach((w, i) => w.texts.forEach((t) => leadTexts.add(i, t)));
+    if (!cache && derived.length < repo.tasks.length + repo.findings.length) {
+      // Streaming inverted pass: index the smaller `derived` set and stream leads/tasks/findings against it so CLI
+      // `bun run validate` never builds a 15k+ entry SimilarTexts index over every task and finding in RAM.
+      const derivedTexts = new SimilarTexts(p);
+      for (let j = 0; j < derived.length; j++) {
+        const d = derived[j]!;
+        derivedTexts.add(j, d.title);
+        derivedTexts.add(j, d.question);
+      }
+      const extraExcluded: (Set<string> | undefined)[] = Array.from({ length: derived.length });
+      for (let j = 0; j < derived.length; j++) {
+        const promos = promoting.get(derived[j]!.id);
+        if (promos && promos.length > 0) {
+          const s = new Set<string>(promos);
+          for (const l of promos) for (const t of resultingTasks.get(l) ?? []) s.add(t);
+          extraExcluded[j] = s;
+        }
+      }
+      const bestHitId: (string | undefined)[] = Array.from({ length: derived.length });
+      const checkWork = (id: string, created: string, text: string) => {
+        derivedTexts.forEachSimilarOwner(text, (j) => {
+          if (bestHitId[j] !== undefined) return;
+          const d = derived[j]!;
+          if (id === d.source || extraExcluded[j]?.has(id)) return;
+          if (created <= d.created) bestHitId[j] = id;
+        });
+      };
+      for (const l of repo.leads) {
+        const s = l.data.state;
+        if (s !== "proposed" && s !== "open" && s !== "investigating") continue;
+        const created = String(l.data.created ?? "");
+        if (typeof l.data.title === "string") checkWork(l.data.id, created, l.data.title);
+        if (typeof l.data.hypothesis === "string") checkWork(l.data.id, created, l.data.hypothesis);
+      }
+      for (const t of repo.tasks) {
+        if (t.data.retired) continue;
+        if (typeof t.data.title === "string") checkWork(t.data.id, String(t.data.created ?? ""), t.data.title);
+      }
+      for (const b of repo.findings) {
+        const f = b.finding.data;
+        const created = String(f.created ?? "");
+        if (typeof f.title === "string") checkWork(f.id, created, f.title);
+        if (typeof f.claim === "string") checkWork(f.id, created, f.claim);
+      }
+      const earlier: DerivedLead[] = [];
+      const earlierTitles = new SimilarTexts(p);
+      const earlierQuestions = new SimilarTexts(p);
+      for (let j = 0; j < derived.length; j++) {
+        const d = derived[j]!;
+        let hitId = bestHitId[j];
+        if (hitId === undefined) {
+          let bestIdx = -1;
+          const consider = (idx: number) => {
+            if ((bestIdx < 0 || idx < bestIdx) && earlier[idx]!.state === "proposed" && earlier[idx]!.source !== d.source) {
+              bestIdx = idx;
+            }
+          };
+          earlierTitles.forEachSimilarOwner(d.title, consider);
+          earlierQuestions.forEachSimilarOwner(d.question, consider);
+          if (bestIdx >= 0) hitId = earlier[bestIdx]!.id;
+        }
+        if (hitId !== undefined) out.push(err(d.source_path, "follow-up.duplicate", `follow_ups[${d.index - 1}] (${d.id}) duplicates ${hitId}; link to it in your notes instead`));
+        earlierTitles.add(earlier.length, d.title);
+        earlierQuestions.add(earlier.length, d.question);
+        earlier.push(d);
+      }
+    } else {
+      const leadWork = openLeadWork(repo);
+      const leadTexts = new SimilarTexts(p);
+      leadWork.forEach((w, i) => w.texts.forEach((t) => leadTexts.add(i, t)));
 
-    if (!taskWork || !taskTexts) {
-      taskWork = openTaskWork(repo);
-      taskTexts = new SimilarTexts(p);
-      taskWork.forEach((w, i) => w.texts.forEach((t) => taskTexts!.add(i, t)));
-    }
+      if (!taskWork || !taskTexts) {
+        taskWork = openTaskWork(repo);
+        taskTexts = new SimilarTexts(p);
+        taskWork.forEach((w, i) => w.texts.forEach((t) => taskTexts!.add(i, t)));
+      }
 
-    const findingWork = openFindingWork(repo);
-    const findingTexts = new SimilarTexts(p);
-    findingWork.forEach((w, i) => w.texts.forEach((t) => findingTexts.add(i, t)));
+      const findingWork = openFindingWork(repo);
+      const findingTexts = new SimilarTexts(p);
+      findingWork.forEach((w, i) => w.texts.forEach((t) => findingTexts.add(i, t)));
 
-    const earlier: DerivedLead[] = [];
-    const earlierTitles = new SimilarTexts(p);
-    const earlierQuestions = new SimilarTexts(p);
-    const first = <T>(list: T[], candidates: Iterable<number>, ok: (x: T) => boolean): T | undefined => {
-      let best = -1;
-      for (const i of candidates) if ((best < 0 || i < best) && ok(list[i] as T)) best = i;
-      return best < 0 ? undefined : list[best];
-    };
-    for (const d of derived) {
-      const excluded = new Set<string>([d.source, ...(promoting.get(d.id) ?? [])]);
-      for (const l of promoting.get(d.id) ?? []) for (const t of resultingTasks.get(l) ?? []) excluded.add(t);
-      const okWork = (w: Comparable) => !excluded.has(w.id) && w.created <= d.created;
-      const hit =
-        first(leadWork, new Set([...leadTexts.ownersOfSimilar(d.title), ...leadTexts.ownersOfSimilar(d.question)]), okWork) ??
-        first(taskWork, new Set([...taskTexts.ownersOfSimilar(d.title), ...taskTexts.ownersOfSimilar(d.question)]), okWork) ??
-        first(findingWork, new Set([...findingTexts.ownersOfSimilar(d.title), ...findingTexts.ownersOfSimilar(d.question)]), okWork) ??
-        first(earlier, new Set([...earlierTitles.ownersOfSimilar(d.title), ...earlierQuestions.ownersOfSimilar(d.question)]), (e) => e.state === "proposed" && e.source !== d.source);
-      if (hit) out.push(err(d.source_path, "follow-up.duplicate", `follow_ups[${d.index - 1}] (${d.id}) duplicates ${hit.id}; link to it in your notes instead`));
-      earlierTitles.add(earlier.length, d.title);
-      earlierQuestions.add(earlier.length, d.question);
-      earlier.push(d);
+      const earlier: DerivedLead[] = [];
+      const earlierTitles = new SimilarTexts(p);
+      const earlierQuestions = new SimilarTexts(p);
+      const first = <T>(list: T[], candidates: Iterable<number>, ok: (x: T) => boolean): T | undefined => {
+        let best = -1;
+        for (const i of candidates) if ((best < 0 || i < best) && ok(list[i] as T)) best = i;
+        return best < 0 ? undefined : list[best];
+      };
+      for (const d of derived) {
+        const excluded = new Set<string>([d.source, ...(promoting.get(d.id) ?? [])]);
+        for (const l of promoting.get(d.id) ?? []) for (const t of resultingTasks.get(l) ?? []) excluded.add(t);
+        const okWork = (w: Comparable) => !excluded.has(w.id) && w.created <= d.created;
+        const hit =
+          first(leadWork, new Set([...leadTexts.ownersOfSimilar(d.title), ...leadTexts.ownersOfSimilar(d.question)]), okWork) ??
+          first(taskWork, new Set([...taskTexts.ownersOfSimilar(d.title), ...taskTexts.ownersOfSimilar(d.question)]), okWork) ??
+          first(findingWork, new Set([...findingTexts.ownersOfSimilar(d.title), ...findingTexts.ownersOfSimilar(d.question)]), okWork) ??
+          first(earlier, new Set([...earlierTitles.ownersOfSimilar(d.title), ...earlierQuestions.ownersOfSimilar(d.question)]), (e) => e.state === "proposed" && e.source !== d.source);
+        if (hit) out.push(err(d.source_path, "follow-up.duplicate", `follow_ups[${d.index - 1}] (${d.id}) duplicates ${hit.id}; link to it in your notes instead`));
+        earlierTitles.add(earlier.length, d.title);
+        earlierQuestions.add(earlier.length, d.question);
+        earlier.push(d);
+      }
     }
   }
 
