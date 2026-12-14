@@ -1,5 +1,7 @@
 // HTTP smoke checks against a deployed site + Task API (CloudFront in front of S3 and the API host), and the
 // HTTP-observable parts of the 03 §5 phase 1 / phase 2 exit criteria. Pure over an injectable `fetch`.
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
 
 /** 03 §2.3 A, exact. */
 export const EXPECTED_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
@@ -26,18 +28,25 @@ export interface SmokeOptions {
 
 type Get = (path: string, init?: RequestInit & { origin?: string }) => Promise<{ res: Response; body: string } | { error: string }>;
 
-function getter(o: SmokeOptions): Get {
+type Probe = (...args: Parameters<Get>) => Effect.Effect<Awaited<ReturnType<Get>>>;
+
+function getter(o: SmokeOptions, get?: Get): Probe {
+  if (get) return (...args) => Effect.promise(() => get(...args));
   const f = o.fetch ?? fetch;
-  return async (path, init = {}) => {
+  return (path, init = {}) => Effect.suspend(() => {
     const url = new URL(path, init.origin ?? o.base).toString();
-    try {
-      const res = await f(url, { redirect: "follow", signal: AbortSignal.timeout(o.timeoutMs ?? 15_000), headers: { "user-agent": "shrincs-smoke/1" }, ...init });
-      return { res, body: await res.text() };
-    } catch (e) {
-      const cause = (e as { cause?: { code?: string; message?: string } }).cause;
-      return { error: `${(e as Error).message}${cause ? ` (${cause.code ?? cause.message})` : ""}` };
-    }
-  };
+    // Keep the injected fetch contract and one deadline covering both headers and body.
+    return Effect.tryPromise({
+      try: async () => {
+        const res = await f(url, { redirect: "follow", signal: AbortSignal.timeout(o.timeoutMs ?? 15_000), headers: { "user-agent": "shrincs-smoke/1" }, ...init });
+        return { res, body: await res.text() };
+      },
+      catch: (e) => {
+        const cause = (e as { cause?: { code?: string; message?: string } }).cause;
+        return { error: `${(e as Error).message}${cause ? ` (${cause.code ?? cause.message})` : ""}` };
+      },
+    }).pipe(Effect.catch((failure) => Effect.succeed(failure)));
+  });
 }
 
 export function hstsOk(v: string | null): boolean {
@@ -65,15 +74,15 @@ export function errorShapeProblem(body: string): string | null {
 const pass = (name: string, detail: string): CheckResult => ({ name, ok: true, detail });
 const fail = (name: string, detail: string): CheckResult => ({ name, ok: false, detail });
 
-export async function staticChecks(o: SmokeOptions, get = getter(o)): Promise<CheckResult[]> {
-  const out: CheckResult[] = [];
+export async function staticChecks(o: SmokeOptions, get?: Get): Promise<CheckResult[]> {
+  return Effect.runPromise(staticProbes(o, getter(o, get)));
+}
+
+const staticProbes = Effect.fnUntraced(function* (o: SmokeOptions, get: Probe) {
   const https = new URL(o.base).protocol === "https:";
-  for (const path of ["/", ...KEY_PAGES]) {
-    const r = await get(path);
-    if ("error" in r) {
-      out.push(fail(`GET ${path}`, r.error));
-      continue;
-    }
+  const pages = yield* Effect.forEach(["/", ...KEY_PAGES], (path) => Effect.map(get(path), (r) => {
+    if ("error" in r) return [fail(`GET ${path}`, r.error)];
+    const out: CheckResult[] = [];
     const { res } = r;
     out.push(res.status === 200 ? pass(`GET ${path}`, `200${https && path === "/" ? " over verified TLS" : ""}`) : fail(`GET ${path}`, `status ${res.status}`));
     const csp = res.headers.get("content-security-policy");
@@ -84,10 +93,10 @@ export async function staticChecks(o: SmokeOptions, get = getter(o)): Promise<Ch
     out.push(hstsOk(hsts) ? pass(`HSTS ${path}`, hsts as string) : fail(`HSTS ${path}`, `got ${JSON.stringify(hsts)}`));
     const cookie = res.headers.get("set-cookie");
     out.push(cookie ? fail(`no cookies ${path}`, "static page sets a cookie") : pass(`no cookies ${path}`, "none"));
-  }
-  out.push(await notFoundCheck(get));
-  return out;
-}
+    return out;
+  }), { concurrency: 1 });
+  return [...pages.flat(), yield* notFoundCheck(get)];
+});
 
 /** An unknown site path. Must be the site's HTML 404 page, never S3's 403 AccessDenied XML (ADR 5072). */
 export const UNKNOWN_SITE_PATH = "/nope-404";
@@ -101,20 +110,24 @@ export function notFoundProblem(status: number, contentType: string, body: strin
   return null;
 }
 
-async function notFoundCheck(get: Get): Promise<CheckResult> {
+const notFoundCheck = Effect.fnUntraced(function* (get: Probe) {
   const name = `GET ${UNKNOWN_SITE_PATH}`;
-  const r = await get(UNKNOWN_SITE_PATH);
+  const r = yield* get(UNKNOWN_SITE_PATH);
   if ("error" in r) return fail(name, r.error);
   const problem = notFoundProblem(r.res.status, r.res.headers.get("content-type") ?? "", r.body);
   return problem ? fail(name, problem) : pass(name, "404 with the site's HTML 404 page");
+});
+
+export async function apiChecks(o: SmokeOptions, get?: Get): Promise<CheckResult[]> {
+  return Effect.runPromise(apiProbes(getter(o, get)));
 }
 
-export async function apiChecks(o: SmokeOptions, get = getter(o)): Promise<CheckResult[]> {
+const apiProbes = Effect.fnUntraced(function* (get: Probe) {
   const out: CheckResult[] = [];
-  const h = await get("/healthz");
+  const h = yield* get("/healthz");
   out.push("error" in h ? fail("GET /healthz", h.error) : h.res.status === 200 ? pass("GET /healthz", "200") : fail("GET /healthz", `status ${h.res.status}`));
 
-  const q = await get("/api/v1/queue");
+  const q = yield* get("/api/v1/queue");
   if ("error" in q) out.push(fail("GET /api/v1/queue", q.error));
   else {
     let json = true;
@@ -127,25 +140,29 @@ export async function apiChecks(o: SmokeOptions, get = getter(o)): Promise<Check
     out.push(q.res.status === 200 && json && ct.includes("json") ? pass("GET /api/v1/queue", "200 JSON") : fail("GET /api/v1/queue", `status ${q.res.status}, content-type ${ct}, json=${json}`));
   }
 
-  const ev = await get("/internal/events", { method: "POST", body: "{}", headers: { "content-type": "application/json", "user-agent": "shrincs-smoke/1" } });
+  const ev = yield* get("/internal/events", { method: "POST", body: "{}", headers: { "content-type": "application/json", "user-agent": "shrincs-smoke/1" } });
   if ("error" in ev) out.push(fail("POST /internal/events unsigned", ev.error));
   else {
     const shape = errorShapeProblem(ev.body);
     out.push(ev.res.status === 401 && !shape ? pass("POST /internal/events unsigned", "401 with error shape") : fail("POST /internal/events unsigned", `status ${ev.res.status}${shape ? `; ${shape}` : ""}`));
   }
 
-  const unknown = `/api/v1/smoke-unknown-route-${Date.now().toString(36)}`;
-  const u = await get(unknown);
+  const unknown = `/api/v1/smoke-unknown-route-${(yield* Clock.currentTimeMillis).toString(36)}`;
+  const u = yield* get(unknown);
   if ("error" in u) out.push(fail("unknown API route", u.error));
   else {
     const shape = errorShapeProblem(u.body);
     out.push(u.res.status >= 400 && u.res.status < 500 && !shape ? pass("unknown API route", `${u.res.status} ${u.body.trim()}`) : fail("unknown API route", `status ${u.res.status}${shape ? `; ${shape}` : ""}`));
   }
   return out;
-}
+});
 
 /** ADR 0029: the read-only MCP server answers initialize and one tools/call, and refuses GET (stateless, no SSE). */
-export async function mcpChecks(o: SmokeOptions, get = getter(o)): Promise<CheckResult[]> {
+export async function mcpChecks(o: SmokeOptions, get?: Get): Promise<CheckResult[]> {
+  return Effect.runPromise(mcpProbes(getter(o, get)));
+}
+
+const mcpProbes = Effect.fnUntraced(function* (get: Probe) {
   const out: CheckResult[] = [];
   const rpc = (id: number, method: string, params: unknown) => get(MCP_PATH, { method: "POST", headers: MCP_HEADERS, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) });
   const parse = (body: string): Record<string, unknown> | null => {
@@ -156,7 +173,7 @@ export async function mcpChecks(o: SmokeOptions, get = getter(o)): Promise<Check
       return null;
     }
   };
-  const init = await rpc(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "shrincs-smoke", version: "1" } });
+  const init = yield* rpc(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "shrincs-smoke", version: "1" } });
   if ("error" in init) out.push(fail("MCP initialize", init.error));
   else {
     const r = parse(init.body)?.result as { serverInfo?: { name?: string }; protocolVersion?: string } | undefined;
@@ -164,7 +181,7 @@ export async function mcpChecks(o: SmokeOptions, get = getter(o)): Promise<Check
       ? pass("MCP initialize", `200 ${r.serverInfo.name} protocol ${r.protocolVersion}`)
       : fail("MCP initialize", `status ${init.res.status}: ${init.body.slice(0, 200)}`));
   }
-  const call = await rpc(2, "tools/call", { name: "status", arguments: {} });
+  const call = yield* rpc(2, "tools/call", { name: "status", arguments: {} });
   if ("error" in call) out.push(fail("MCP tools/call status", call.error));
   else {
     const content = (parse(call.body)?.result as { content?: { text?: string }[] } | undefined)?.content;
@@ -172,14 +189,18 @@ export async function mcpChecks(o: SmokeOptions, get = getter(o)): Promise<Check
     const version = (status?.protocol as { version?: string } | undefined)?.version;
     out.push(call.res.status === 200 && typeof version === "string" ? pass("MCP tools/call status", `protocol ${version}`) : fail("MCP tools/call status", `status ${call.res.status}: ${call.body.slice(0, 200)}`));
   }
-  const g = await get(MCP_PATH);
+  const g = yield* get(MCP_PATH);
   out.push("error" in g ? fail("GET /api/v1/mcp", g.error) : g.res.status === 405 ? pass("GET /api/v1/mcp", "405 (POST only)") : fail("GET /api/v1/mcp", `status ${g.res.status}`));
   return out;
+});
+
+export async function artifactChecks(o: SmokeOptions, get?: Get): Promise<CheckResult[]> {
+  return Effect.runPromise(artifactProbes(o, getter(o, get)));
 }
 
-export async function artifactChecks(o: SmokeOptions, get = getter(o)): Promise<CheckResult[]> {
+const artifactProbes = Effect.fnUntraced(function* (o: SmokeOptions, get: Probe) {
   if (!o.artifacts || !o.logPath) return [];
-  const r = await get(o.logPath, { origin: o.artifacts });
+  const r = yield* get(o.logPath, { origin: o.artifacts });
   const name = `artifacts ${o.logPath}`;
   if ("error" in r) return [fail(name, r.error)];
   const csp = r.res.headers.get("content-security-policy") ?? "";
@@ -189,11 +210,13 @@ export async function artifactChecks(o: SmokeOptions, get = getter(o)): Promise<
     r.res.headers.get("x-content-type-options")?.toLowerCase() === "nosniff" ? pass(`${name} nosniff`, "present") : fail(`${name} nosniff`, "missing"),
     r.res.headers.get("set-cookie") ? fail(`${name} no cookies`, "sets a cookie") : pass(`${name} no cookies`, "none"),
   ];
-}
+});
 
 export async function smoke(o: SmokeOptions): Promise<CheckResult[]> {
   const get = getter(o);
-  return [...(await staticChecks(o, get)), ...(await apiChecks(o, get)), ...(await mcpChecks(o, get)), ...(await artifactChecks(o, get))];
+  return Effect.runPromise(Effect.all([
+    staticProbes(o, get), apiProbes(get), mcpProbes(get), artifactProbes(o, get),
+  ], { concurrency: 1 }).pipe(Effect.map((groups) => groups.flat())));
 }
 
 // ---- phase exit (03 §5) -------------------------------------------------------------------------------
@@ -244,30 +267,39 @@ export const POST_MAIN_MANUAL: ManualItem[] = [
 ];
 
 /** With `--finding FND-…`: the leased test PR's intake page renders (03 §5 phase 2: within 5 minutes of the PR). */
-export async function postMainChecks(o: SmokeOptions & { finding?: string }, get = getter(o)): Promise<CheckResult[]> {
+export async function postMainChecks(o: SmokeOptions & { finding?: string }, get?: Get): Promise<CheckResult[]> {
+  const probe = getter(o, get);
   if (!o.finding) return [];
   const name = `intake page /findings/${o.finding}`;
-  const r = await get(`/findings/${o.finding}`);
-  if ("error" in r) return [fail(name, r.error)];
-  const noindex = /noindex/i.test(r.res.headers.get("x-robots-tag") ?? "") || /<meta name="robots" content="noindex/i.test(r.body);
-  return [r.res.status === 200 && noindex ? pass(name, "200 noindex") : fail(name, `status ${r.res.status}, noindex=${noindex}`)];
+  return Effect.runPromise(Effect.map(probe(`/findings/${o.finding}`), (r) => {
+    if ("error" in r) return [fail(name, r.error)];
+    const noindex = /noindex/i.test(r.res.headers.get("x-robots-tag") ?? "") || /<meta name="robots" content="noindex/i.test(r.body);
+    return [r.res.status === 200 && noindex ? pass(name, "200 noindex") : fail(name, `status ${r.res.status}, noindex=${noindex}`)];
+  }));
 }
 
-export async function phaseChecks(phase: 1 | 2, o: SmokeOptions & { allowHttp?: boolean; deviceFlow?: boolean }): Promise<CheckResult[]> {
+type PhaseOptions = SmokeOptions & { allowHttp?: boolean; deviceFlow?: boolean };
+
+/** Run only the selected phase's probes, including device start solely on explicit opt-in. */
+export function phaseChecks(phase: 1 | 2, o: PhaseOptions): Promise<CheckResult[]> {
+  return Effect.runPromise(phaseProbes(phase, o));
+}
+
+const phaseProbes = Effect.fnUntraced(function* (phase: 1 | 2, o: PhaseOptions) {
   const get = getter(o);
   const out: CheckResult[] = [];
   const https = new URL(o.base).protocol === "https:";
   out.push(https ? pass("base is https", o.base) : o.allowHttp ? pass("base is https", "skipped (--allow-http, test only)") : fail("base is https", `${o.base} is not https`));
   if (phase === 1) {
-    out.push(...(await staticChecks(o, get)));
-    const h = await get("/healthz");
+    out.push(...(yield* staticProbes(o, get)));
+    const h = yield* get("/healthz");
     out.push("error" in h ? fail("GET /healthz", h.error) : h.res.status === 200 ? pass("GET /healthz", "200 via CloudFront") : fail("GET /healthz", `status ${h.res.status}`));
-    out.push(...(await artifactChecks(o, get)));
+    out.push(...(yield* artifactProbes(o, get)));
     return out;
   }
-  out.push(...(await apiChecks(o, get)));
-  out.push(...(await mcpChecks(o, get)));
-  const st = await get("/api/v1/status");
+  out.push(...(yield* apiProbes(get)));
+  out.push(...(yield* mcpProbes(get)));
+  const st = yield* get("/api/v1/status");
   if ("error" in st) out.push(fail("GET /api/v1/status", st.error));
   else {
     let ok = false;
@@ -279,16 +311,16 @@ export async function phaseChecks(phase: 1 | 2, o: SmokeOptions & { allowHttp?: 
     }
     out.push(ok ? pass("GET /api/v1/status", "protocol version + sha256") : fail("GET /api/v1/status", `status ${st.res.status}`));
   }
-  const pr = await get("/api/v1/protocol/latest");
+  const pr = yield* get("/api/v1/protocol/latest");
   out.push("error" in pr ? fail("GET /api/v1/protocol/latest", pr.error) : pr.res.status === 200 ? pass("GET /api/v1/protocol/latest", "200") : fail("GET /api/v1/protocol/latest", `status ${pr.res.status}`));
-  const fnd = await get("/findings/FND-999999");
+  const fnd = yield* get("/findings/FND-999999");
   if ("error" in fnd) out.push(fail("unknown intake page", fnd.error));
   else {
     const noindex = /noindex/i.test(fnd.res.headers.get("x-robots-tag") ?? "") || /<meta name="robots" content="noindex/i.test(fnd.body);
     out.push(fnd.res.status === 404 && noindex ? pass("unknown intake page", "404 noindex") : fail("unknown intake page", `status ${fnd.res.status}, noindex=${noindex}`));
   }
   if (o.deviceFlow) {
-    const d = await get("/api/v1/auth/device/start", { method: "POST", body: "{}", headers: { "content-type": "application/json", "user-agent": "shrincs-smoke/1" } });
+    const d = yield* get("/api/v1/auth/device/start", { method: "POST", body: "{}", headers: { "content-type": "application/json", "user-agent": "shrincs-smoke/1" } });
     if ("error" in d) out.push(fail("device flow start", d.error));
     else {
       let ok = false;
@@ -302,4 +334,4 @@ export async function phaseChecks(phase: 1 | 2, o: SmokeOptions & { allowHttp?: 
     }
   }
   return out;
-}
+});
