@@ -32,7 +32,8 @@ export interface TaskApiAdapterOptions {
  */
 export class TaskApiAdapter implements TaskApiPort {
   private credential: { runId: string; token: string } | undefined;
-  private intakeCache: IntakeItem[] | undefined;
+  // Shared while pending: the pass reads intake and queue stats concurrently, and both need the same PR listing.
+  private intakePending: Promise<IntakeItem[]> | undefined;
   constructor(private readonly o: TaskApiAdapterOptions) {}
 
   async orchestratorPaused(): Promise<boolean> {
@@ -48,8 +49,15 @@ export class TaskApiAdapter implements TaskApiPort {
   }
 
   /** New findings: open PRs labelled `state:intake` on `t/…/FND-…` branches. Title and body are enveloped. */
-  async intake(): Promise<IntakeItem[]> {
-    if (this.intakeCache) return this.intakeCache;
+  intake(): Promise<IntakeItem[]> {
+    // A failed listing is not kept: the next call lists again.
+    return this.intakePending ??= this.listIntake().catch((e: unknown) => {
+      this.intakePending = undefined;
+      throw e;
+    });
+  }
+
+  private async listIntake(): Promise<IntakeItem[]> {
     const pulls = await this.o.github().paginate<GhPull>(`/repos/${this.o.github().repo}/pulls`, { state: "open", sort: "created", direction: "desc" }, undefined, 2);
     const out: IntakeItem[] = [];
     for (const p of pulls) {
@@ -58,7 +66,6 @@ export class TaskApiAdapter implements TaskApiPort {
       if (!labels.includes("state:intake") || b?.kind !== "finding" || !isFindingId(b.finding) || !isPosInt(p.number)) continue;
       out.push({ object_id: b.finding, kind: "finding", target: { type: "pr", number: p.number }, labels, text: envelope(`${p.title}\n${p.body ?? ""}`, b.finding, isPosInt(p.user?.id) ? p.user.id : null) });
     }
-    this.intakeCache = out;
     return out;
   }
 
