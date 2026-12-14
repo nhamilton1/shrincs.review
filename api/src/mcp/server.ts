@@ -13,7 +13,7 @@ import { Effect } from "effect";
 import { newBoundary, QUESTION_EXAMPLE, QUESTION_REWRITE_RULES, QUESTION_SHAPES } from "@shrincs/checker";
 import type { Ctx } from "../context.ts";
 import { protocolInfo } from "../snapshot.ts";
-import { BUG_LIMITS, bugJsonSchema, fileBug, previewBug } from "../bugreport.ts";
+import { BUG_LIMITS, bugJsonSchema, configuredFileBugEffect, previewBug } from "../bugreport.ts";
 import { askQuestion, howToAsk, QUESTION_MAX, queueView, TITLE_MAX, WHY_MAX } from "../questions.ts";
 import { ApiError } from "../util.ts";
 import { corpus } from "./corpus.ts";
@@ -311,18 +311,12 @@ function reviewQueuePrompt(ctx: Ctx) {
   return { description: REVIEW_QUEUE_PROMPT.description, messages: [{ role: "user" as const, content: { type: "text" as const, text } }] };
 }
 
-async function callReportBug(ctx: Ctx, args: unknown, auth: McpAuth): Promise<string> {
+const callReportBugEffect = Effect.fnUntraced(function* (ctx: Ctx, args: unknown, auth: McpAuth) {
   const a = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
-  try {
-    if (auth.person === null) return JSON.stringify(previewBug(ctx, a));
-    auth.takeWrite?.();
-    return JSON.stringify(await fileBug(ctx, auth.person, a, auth.requestId, ctx.issueFiler, { absence: ctx.issueFilerAbsence, budgetMs: ctx.issueFilingBudgetMs }));
-  } catch (e) {
-    if (e instanceof ApiError && e.category === "invalid-input") throw new McpError(ErrorCode.InvalidParams, e.message);
-    if (e instanceof ApiError) throw new McpError(-32000, e.message, e.retryAfter !== undefined ? { retry_after: e.retryAfter } : undefined);
-    throw e;
-  }
-}
+  if (auth.person === null) return yield* Effect.try({ try: () => previewBug(ctx, a), catch: (e) => e });
+  yield* Effect.try({ try: () => auth.takeWrite?.(), catch: (e) => e });
+  return yield* configuredFileBugEffect(ctx, auth.person, a, auth.requestId);
+});
 
 function getPrompt(ctx: Ctx, name: string, args: Record<string, string> | undefined) {
   if (name === REPORT_BUG_PROMPT.name) return reportBugPrompt(args);
@@ -365,7 +359,16 @@ function registerMcpHandlers(server: Server, ctx: Ctx, auth: McpAuth = { person:
       { ...REPORT_BUG_TOOL, annotations: { readOnlyHint: false, openWorldHint: true, destructiveHint: false, idempotentHint: false } }],
   }));
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
-    if (req.params.name === REPORT_BUG_TOOL.name) return { content: [{ type: "text", text: await callReportBug(ctx, req.params.arguments, auth) }] };
+    if (req.params.name === REPORT_BUG_TOOL.name) {
+      try {
+        const report = await Effect.runPromise(callReportBugEffect(ctx, req.params.arguments, auth));
+        return { content: [{ type: "text", text: JSON.stringify(report) }] };
+      } catch (e) {
+        if (e instanceof ApiError && e.category === "invalid-input") throw new McpError(ErrorCode.InvalidParams, e.message);
+        if (e instanceof ApiError) throw new McpError(-32000, e.message, e.retryAfter !== undefined ? { retry_after: e.retryAfter } : undefined);
+        throw e;
+      }
+    }
     if (QUESTION_TOOLS.some((t) => t.name === req.params.name)) return { content: [{ type: "text", text: guard(() => callQuestionTool(ctx, req.params.name, req.params.arguments, auth)) }] };
     const text = guard(() => callTool(ctx, req.params.name, req.params.arguments));
     return { content: [{ type: "text", text }] };

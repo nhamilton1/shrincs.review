@@ -370,9 +370,18 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
   }).pipe(Effect.ensuring(Effect.sync(() => releaseNewIssue())));
 }, Effect.uninterruptible);
 
-/** Promise boundary for REST mutation and MCP handlers; ApiError rejections retain their identity. */
+function provideBugReportFiler(filer: IssueFiler | undefined, opts: FilingOptions) {
+  return Effect.provideService(BugReportFiler, makeBugReportFiler(filer, opts));
+}
+
+/** Bind the request's issue filer and budget after REST or MCP authorizes the bug report. */
+export function configuredFileBugEffect(ctx: Ctx, person: number, body: Record<string, unknown>, requestId: string) {
+  return fileBugEffect(ctx, person, body, requestId).pipe(
+    provideBugReportFiler(ctx.issueFiler, { absence: ctx.issueFilerAbsence, budgetMs: ctx.issueFilingBudgetMs }),
+  );
+}
+
+/** Promise adapter for callers supplying an explicit issue filer; ApiError rejections retain their identity. */
 export function fileBug(ctx: Ctx, person: number, body: Record<string, unknown>, requestId: string, filer: IssueFiler | undefined, opts: FilingOptions = {}): Promise<Record<string, unknown>> {
-  return Effect.runPromise(fileBugEffect(ctx, person, body, requestId).pipe(
-    Effect.provideService(BugReportFiler, makeBugReportFiler(filer, opts)),
-  ));
+  return Effect.runPromise(fileBugEffect(ctx, person, body, requestId).pipe(provideBugReportFiler(filer, opts)));
 }

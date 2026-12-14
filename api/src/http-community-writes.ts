@@ -1,7 +1,7 @@
 import { Context, Effect, Layer, Schema } from "effect";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint as Endpoint, HttpApiGroup } from "effect/http-api";
 import type { Auth } from "./auth.ts";
-import { BUG_COMPONENTS, BUG_FREQUENCIES, BUG_SEVERITIES, BugReportFiler, fileBugEffect, makeBugReportFiler } from "./bugreport.ts";
+import { BUG_COMPONENTS, BUG_FREQUENCIES, BUG_SEVERITIES, configuredFileBugEffect } from "./bugreport.ts";
 import type { Ctx } from "./context.ts";
 import { attemptSync, checkedOutput } from "./http-boundary.ts";
 import { addAddressed, addAnswer, addContext, proposeFocus, requestSecondLook, respond } from "./implementers.ts";
@@ -127,12 +127,8 @@ function makeContributions(ctx: Ctx) {
       acceptAnswer(c, person, /^[1-9]\d*$/.test(n) ? Number(n) : Number.NaN, body, rid)),
     priorWork: contribute(reported, (c, person, body, rid) => report(c, person, "prior-work", body, rid)),
     concern: contribute(reported, (c, person, body, rid) => report(c, person, "content-concern", body, rid)),
-    bug: (auth: Auth, body: Record<string, unknown>, rid: string) => fileBugEffect(ctx, auth.person, body, rid).pipe(
-      Effect.provideService(BugReportFiler, makeBugReportFiler(ctx.issueFiler, {
-        absence: ctx.issueFilerAbsence, budgetMs: ctx.issueFilingBudgetMs,
-      })),
-      Effect.map(checkBug),
-    ),
+    bug: (auth: Auth, body: Record<string, unknown>, rid: string) =>
+      configuredFileBugEffect(ctx, auth.person, body, rid).pipe(Effect.map(checkBug)),
   };
 }
 
