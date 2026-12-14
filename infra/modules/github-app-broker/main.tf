@@ -115,7 +115,7 @@ locals {
       MAX_SCAN_PAGES         = "50"
       MAX_ENQUEUE_PER_RUN    = "250"
       MAX_API_CALLS_PER_RUN  = "1500"
-      DIRECT_MERGE_RECORDS   = "true"
+      DIRECT_MERGE_RECORDS   = "false"
       DIRECT_MERGE_PACE_MS   = "150"
     }
     reconciler = {
