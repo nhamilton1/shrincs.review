@@ -86,6 +86,8 @@ export async function extractTarGz(src: ReadableStream<Uint8Array> | AsyncIterab
   });
   const gunzip = input.pipe(createGunzip({ chunkSize: 128 * 1024 }));
   input.on("error", (e) => gunzip.destroy(e));
+  // A failed or abandoned gunzip unpipes, but the byte counter above keeps the source flowing: stop reading it.
+  gunzip.on("close", () => input.destroy());
 
   const root = normalize(dest);
   const res: TarResult = { files: 0, bytes: 0, skipped: [], special: [] };
