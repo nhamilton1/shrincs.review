@@ -597,9 +597,11 @@ function synthesize(ctx: Ctx, repo: RepoContent, requestId: string, actor: strin
   const closeReviewTasks = (id: string) => {
     if (openReviewSubjects.has(id)) closeSubjectReviewTasks(ctx, id, requestId, actor);
   };
+  const subjectAuthors = new Map<string, number[]>();
+  for (const x of repo.nodes) subjectAuthors.set(x.data.id, x.data.authors ?? []);
+  for (const x of repo.graveyard) if (!subjectAuthors.has(x.data.id)) subjectAuthors.set(x.data.id, x.data.authors ?? []);
   for (const r of nodeReviews) {
-    const subj = repo.nodes.find((x) => x.data.id === r.data.subject) ?? repo.graveyard.find((x) => x.data.id === r.data.subject);
-    recordReviewHistory(ctx, r.data.authors?.[0], subj?.data.authors ?? [], r.data.subject, r.data.created, "repo");
+    recordReviewHistory(ctx, r.data.authors?.[0], subjectAuthors.get(r.data.subject) ?? [], r.data.subject, r.data.created, "repo");
   }
   for (const node of repo.nodes) {
     const id = node.data.id;

@@ -668,9 +668,22 @@ export function supersessions(repo: RepoContent): Map<string, string[]> {
 export function deriveAll(repo: RepoContent, ctx: DeriveContext, releasedLeases: ReleasedLease[] = []): DerivedAll {
   const findings = repo.findings.map((b) => deriveFinding(b, ctx));
   const sup = supersessions(repo);
+  const reviewsBySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
+  for (const r of repo.reviews) {
+    const list = reviewsBySubject.get(r.data.subject);
+    if (list) list.push(r);
+    else reviewsBySubject.set(r.data.subject, [r]);
+  }
+  const decisionsBySubject = new Map<string, RecordFile<DecisionFrontMatter>[]>();
+  for (const d of repo.decisions) {
+    const list = decisionsBySubject.get(d.data.subject);
+    if (list) list.push(d);
+    else decisionsBySubject.set(d.data.subject, [d]);
+  }
   const nodes: Record<string, NodeStatus> = {};
   for (const n of [...repo.nodes, ...repo.graveyard] as RecordFile<CommonFrontMatter>[]) {
-    nodes[n.data.id] = deriveNodeStatus(n, repo.reviews, ctx, sup.get(n.data.id), repo.decisions);
+    const id = n.data.id;
+    nodes[id] = deriveNodeStatus(n, reviewsBySubject.get(id) ?? [], ctx, sup.get(id), decisionsBySubject.get(id) ?? []);
   }
   return { rule_version: ctx.policy.quorum.version, findings, nodes, graveyard: deriveGraveyard(repo, findings, releasedLeases) };
 }

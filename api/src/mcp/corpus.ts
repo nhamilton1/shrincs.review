@@ -64,6 +64,8 @@ export interface Corpus {
 }
 
 const cache = new WeakMap<RepoContent, { c: Corpus; dver: string }>();
+const tokCache = new WeakMap<RepoContent, Map<string, { all: string; title: string; tok: Set<string>; titleTok: Set<string> }>>();
+let activeTokCache: Map<string, { all: string; title: string; tok: Set<string>; titleTok: Set<string> }> | undefined;
 function designationVersion(ctx: Ctx): string {
   const r = get<{ n: number; m: string | null; c: string | null }>(ctx.db, "SELECT COUNT(*) AS n, MAX(at) AS m, MAX(confirmed_at) AS c FROM designations");
   return `${r?.n ?? 0}:${r?.m ?? ""}:${r?.c ?? ""}`;
@@ -78,9 +80,21 @@ const date = (v: unknown): string => (typeof v === "string" ? v : v instanceof D
 function mk(p: Partial<Entry> & Pick<Entry, "id" | "kind">): Entry {
   const text = p.text ?? {};
   const all = Object.values(text).join("\n");
+  const title = text.title ?? "";
+  let tok: Set<string>;
+  let titleTok: Set<string>;
+  const cached = activeTokCache?.get(p.id);
+  if (cached && cached.all === all && cached.title === title) {
+    tok = cached.tok;
+    titleTok = cached.titleTok;
+  } else {
+    tok = tokens(`${p.id} ${all}`);
+    titleTok = tokens(title);
+    activeTokCache?.set(p.id, { all, title, tok, titleTok });
+  }
   return {
     type: p.kind, path: null, baseline: null, state: null, severity: null, created: "", updated: "", authors: [], targets: [], links: [], pins: [],
-    trusted: false, facts: {}, ...p, text, tok: tokens(`${p.id} ${all}`), titleTok: tokens(text.title ?? ""),
+    trusted: false, facts: {}, ...p, text, tok, titleTok,
   };
 }
 
@@ -103,7 +117,15 @@ export function corpus(ctx: Ctx): Corpus {
   const dver = designationVersion(ctx);
   const hit = cache.get(repo);
   if (hit && hit.dver === dver) return hit.c;
-  const c = build(ctx, repo);
+  let tc = tokCache.get(repo);
+  if (!tc) { tc = new Map(); tokCache.set(repo, tc); }
+  activeTokCache = tc;
+  let c: Corpus;
+  try {
+    c = build(ctx, repo);
+  } finally {
+    activeTokCache = undefined;
+  }
   cache.set(repo, { c, dver });
   return c;
 }

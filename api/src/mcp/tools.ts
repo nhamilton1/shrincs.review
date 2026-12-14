@@ -4,7 +4,7 @@ import { subjectView } from "../implementers.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  STRATA, envelope, followUpPolicy, jaccard, lineageTree as buildLineageTree, lintContent, lintQuotes, newBoundary, nodeKindOf, normaliseText, parseFrontMatter, similar, tokens, validateRecord,
+  STRATA, envelope, followUpPolicy, jaccard, lineageTree as buildLineageTree, lintContent, lintQuotes, newBoundary, nodeKindOf, normaliseText, parseFrontMatter, tokens, validateRecord,
   type Issue, type LineageTreeNode, type PinFrontMatter, type QuotesPolicy, type RecordKind, type Stratum, type TopicCluster,
 } from "@shrincs/checker";
 import type { Ctx } from "../context.ts";
@@ -497,25 +497,90 @@ export function contextPack(ctx: Ctx, a: Record<string, unknown>, boundary: stri
 }
 const SPC_OR_CODE = (e: Entry) => SPEC_TYPES.has(e.type);
 
+interface DupCandidate {
+  e: Entry;
+  texts: { norm: string; toks: Set<string> }[];
+}
+interface DupIndex {
+  candidates: DupCandidate[];
+  byToken: Map<string, number[]>;
+  byNorm: Map<string, number[]>;
+}
+const dupIndexCache = new WeakMap<Corpus, DupIndex>();
+
+function getDupIndex(c: Corpus): DupIndex {
+  const hit = dupIndexCache.get(c);
+  if (hit) return hit;
+  const candidates: DupCandidate[] = [];
+  const byToken = new Map<string, number[]>();
+  const byNorm = new Map<string, number[]>();
+  for (const e of c.entries.values()) {
+    if (!((e.kind === "lead") || (e.kind === "task" && e.state !== "retired") || e.kind === "finding" || e.kind === "follow-up" || e.kind === "graveyard")) continue;
+    const rawTexts = [e.text.title, e.text.claim, e.text.hypothesis, e.text.question, e.text.summary].filter((x): x is string => !!x);
+    if (rawTexts.length === 0) continue;
+    const idx = candidates.length;
+    const texts: { norm: string; toks: Set<string> }[] = [];
+    const seenToks = new Set<string>();
+    const seenNorms = new Set<string>();
+    for (const t of rawTexts) {
+      const norm = normaliseText(t);
+      const toks = tokens(t);
+      texts.push({ norm, toks });
+      if (norm && !seenNorms.has(norm)) {
+        seenNorms.add(norm);
+        const list = byNorm.get(norm);
+        if (list) list.push(idx);
+        else byNorm.set(norm, [idx]);
+      }
+      for (const tok of toks) {
+        if (seenToks.has(tok)) continue;
+        seenToks.add(tok);
+        const list = byToken.get(tok);
+        if (list) list.push(idx);
+        else byToken.set(tok, [idx]);
+      }
+    }
+    candidates.push({ e, texts });
+  }
+  const index: DupIndex = { candidates, byToken, byNorm };
+  dupIndexCache.set(c, index);
+  return index;
+}
+
 function duplicateCheck(ctx: Ctx, a: Record<string, unknown>, boundary: string) {
   const c = corpus(ctx);
   const pol = followUpPolicy(ctx.policy);
   const drafts = [a.title as string, ...(a.question ? [a.question as string] : [])];
   if (!normaliseText(drafts.join(" "))) throw new InvalidParams("title: has no letters or digits");
-  const textsOf = (e: Entry): string[] => [e.text.title, e.text.claim, e.text.hypothesis, e.text.question, e.text.summary].filter((x): x is string => !!x);
-  const candidates = [...c.entries.values()].filter((e) =>
-    (e.kind === "lead") || (e.kind === "task" && e.state !== "retired") || e.kind === "finding" || e.kind === "follow-up" || e.kind === "graveyard");
-  const scored = candidates.map((e) => {
+  const preparedDrafts = drafts.map((d) => ({ norm: normaliseText(d), toks: tokens(d) }));
+  const index = getDupIndex(c);
+  const candidateIdxs = new Set<number>();
+  for (const d of preparedDrafts) {
+    if (d.norm) for (const i of index.byNorm.get(d.norm) ?? []) candidateIdxs.add(i);
+    for (const tok of d.toks) for (const i of index.byToken.get(tok) ?? []) candidateIdxs.add(i);
+  }
+  const scored: { e: Entry; best: number; dup: boolean }[] = [];
+  for (const idx of candidateIdxs) {
+    const { e, texts } = index.candidates[idx]!;
     let best = 0;
     let dup = false;
-    for (const d of drafts) {
-      for (const t of textsOf(e)) {
-        best = Math.max(best, normaliseText(d) === normaliseText(t) ? 1 : jaccard(tokens(d), tokens(t)));
-        if (similar(d, t, pol)) dup = true;
+    for (const d of preparedDrafts) {
+      if (!d.norm) continue;
+      for (const t of texts) {
+        if (!t.norm) continue;
+        if (d.norm === t.norm) {
+          best = 1;
+          dup = true;
+          continue;
+        }
+        const score = jaccard(d.toks, t.toks);
+        if (score > best) best = score;
+        if (d.toks.size >= pol.min_tokens && t.toks.size >= pol.min_tokens && score >= pol.similarity) dup = true;
       }
     }
-    return { e, best, dup };
-  }).filter((x) => x.best > 0).sort((x, y) => Number(y.dup) - Number(x.dup) || y.best - x.best || x.e.id.localeCompare(y.e.id));
+    if (best > 0) scored.push({ e, best, dup });
+  }
+  scored.sort((x, y) => Number(y.dup) - Number(x.dup) || y.best - x.best || x.e.id.localeCompare(y.e.id));
   const k = (a.limit as number | undefined) ?? 5;
   return {
     rule: `ADR 0016: duplicate when equal after normalisation, or token Jaccard ≥ ${pol.similarity} with at least ${pol.min_tokens} tokens each. The gate compares follow-ups with open leads, non-retired tasks, findings and earlier open follow-ups; graveyard and closed leads are shown for context.`,
