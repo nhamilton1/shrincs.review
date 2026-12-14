@@ -8,6 +8,8 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join, normalize, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy, type Policy } from "../../../checker/src/policy.ts";
 import { validateContent } from "../../../checker/src/validate.ts";
@@ -18,7 +20,8 @@ import type { GovernanceRoster, Tier } from "../../../checker/src/model.ts";
 import type { CommitInput, PrFile } from "../../../checker/src/pr.ts";
 import type { GitHubClient, GhPull } from "../lib/github.ts";
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
-import { realSleep, type Sleep } from "../lib/ports.ts";
+import { retryDelay, runHttpClient } from "../lib/http-attempt.ts";
+import type { Sleep } from "../lib/ports.ts";
 import { extractTarGz, type TarLimits } from "../lib/tar.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { GithubPort, PrDetails, TaskApiPort } from "./handler.ts";
@@ -281,20 +284,26 @@ export class MergeResultPendingError extends Error {
  * reads this throws MergeResultPendingError. It never falls back to the bare head tree.
  */
 export async function resolveMergeResult(gh: GitHubClient, number: number, headSha: string, o: MergeResultOptions = {}): Promise<MergeResult> {
-  const attempts = o.attempts ?? 4;
-  const sleep = o.sleep ?? realSleep;
-  for (let i = 0; i < attempts; i++) {
-    if (i > 0) await sleep(o.delayMs ?? 2000);
-    const p = await gh.getPr(number);
+  const attempts = Math.ceil(o.attempts ?? 4);
+  if (!(attempts > 0)) throw new MergeResultPendingError(number);
+  const read = Effect.gen(function* (): Effect.gen.Return<MergeResult | undefined, unknown> {
+    const p = yield* Effect.tryPromise({ try: () => gh.getPr(number), catch: (e) => e });
     if (p.state !== "open") return { state: "closed" };
-    if (p.head.sha !== headSha) throw new Error("hygiene: PR head changed during evaluation");
+    if (p.head.sha !== headSha) return yield* Effect.fail(new Error("hygiene: PR head changed during evaluation"));
     if (p.mergeable === false) return { state: "conflict" };
     const sha = p.merge_commit_sha;
-    if (p.mergeable !== true || typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) continue;
-    const parents = await gh.getCommitParents(sha);
+    if (p.mergeable !== true || typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) return undefined;
+    const parents = yield* Effect.tryPromise({ try: () => gh.getCommitParents(sha), catch: (e) => e });
     if (parents.length === 2 && parents[1] === headSha) return { state: "merged", sha };
-  }
-  throw new MergeResultPendingError(number);
+    return undefined;
+  });
+  const poll = Schedule.recurs(attempts - 1).pipe(
+    Schedule.while(({ input }) => input === undefined),
+    Schedule.tap(() => retryDelay(o.delayMs ?? 2000, o.sleep)),
+  );
+  const result = await runHttpClient(Effect.repeat(read, { schedule: poll }));
+  if (!result) throw new MergeResultPendingError(number);
+  return result;
 }
 
 /**
@@ -405,15 +414,12 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
       // A connection-level failure ("fetch failed": no HTTP response) is retried. Without this, one dropped connection
       // lost a merge group's result and the queue waited out check_response_timeout (2026-12-13). A duplicate completed
       // run is harmless: GitHub reads the newest run of a name. HTTP errors (rate limits, 4xx, 5xx) are not retried here.
-      for (let attempt = 0; ; attempt++) {
-        try {
-          await gh.createCheckRun(body, { noRetry: true });
-          return;
-        } catch (e) {
-          if (!(e instanceof TypeError) || attempt >= POST_NETWORK_RETRIES) throw e;
-          await new Promise((r) => setTimeout(r, 250 * 2 ** attempt));
-        }
-      }
+      const post = Effect.tryPromise({ try: () => gh.createCheckRun(body, { noRetry: true }), catch: (e) => e });
+      await Effect.runPromise(Effect.retry(post, {
+        schedule: Schedule.exponential(250),
+        times: POST_NETWORK_RETRIES,
+        while: (e) => e instanceof TypeError,
+      }));
     },
     async setLabels(n, change) {
       const p = await pull(n);
@@ -501,20 +507,15 @@ export const LEASE_RETRY_WAITS_MS: readonly number[] = [2_000, 5_000, 10_000];
  * failure without one (network error, timeout, 5xx, 429) is tried again. After the last wait the error is thrown
  * as before and the gate reports `lease-unverified`.
  */
-export async function verifyLeasePatiently<T>(lookup: () => Promise<T>, sleep: Sleep = realSleep, waits: readonly number[] = LEASE_RETRY_WAITS_MS): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await lookup();
-    } catch (e) {
-      const answered = e instanceof TaskApiError && e.status < 500 && e.status !== 429;
-      const wait = waits[attempt];
-      if (answered || wait === undefined) throw e;
-      await sleep(wait);
-    }
-  }
+export async function verifyLeasePatiently<T>(lookup: () => Promise<T>, sleep?: Sleep, waits: readonly number[] = LEASE_RETRY_WAITS_MS): Promise<T> {
+  const policy = Schedule.recurs(waits.length).pipe(
+    Schedule.while(({ input, output }) => waits[output] !== undefined && !(input instanceof TaskApiError && input.status < 500 && input.status !== 429)),
+    Schedule.tap(({ output }) => retryDelay(waits[output]!, sleep)),
+  );
+  return runHttpClient(Effect.retry(Effect.tryPromise({ try: () => lookup(), catch: (e) => e }), policy));
 }
 
-export function makeTaskApiPort(api: TaskApiClient, gh: GitHubClient, people: PeopleCache, trusted: TrustedConfig, event: NormalizedEvent, sleep: Sleep = realSleep): TaskApiPort {
+export function makeTaskApiPort(api: TaskApiClient, gh: GitHubClient, people: PeopleCache, trusted: TrustedConfig, event: NormalizedEvent, sleep?: Sleep): TaskApiPort {
   const maintainers = new Set(trusted.governance.maintainers.map((m) => m.id));
   return {
     async verifyLease(q) {

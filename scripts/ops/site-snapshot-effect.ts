@@ -1,32 +1,31 @@
-import * as Context from "effect/Context";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
-import type { Decision, ResolveDeps, SnapshotPlan } from "./site-snapshot-source.ts";
+import type { ResolveDeps, ResolveInput, snapshotPlan } from "./site-snapshot-source.ts";
 
-class SnapshotSource extends Context.Service<
-  SnapshotSource,
-  {
-    fetch: Effect.Effect<string, Error>;
-    sleep: (ms: number) => Effect.Effect<void>;
+/** Create a fresh snapshot plan per fiber, using its clock for both freshness and retry delays. */
+export const resolveSnapshotEffect = Effect.fnUntraced(function* (
+  makePlan: typeof snapshotPlan, input: ResolveInput, deps: ResolveDeps,
+) {
+  const clock = yield* Clock.Clock;
+  const plan = makePlan(input, () => deps.now?.() ?? clock.currentTimeMillisUnsafe());
+  const sleep = deps.sleep?.bind(deps);
+  const request = Effect.tryPromise({
+    try: (signal) => deps.fetchText(input.url, signal),
+    catch: (cause) => (cause as Error).message,
+  });
+  let step = plan.next();
+  while (!step.done) {
+    const ms = step.value;
+    if (ms) yield* sleep ? Effect.promise((signal) => sleep(ms, signal)) : Effect.sleep(ms);
+    const response = yield* Effect.result(request);
+    step = plan.next(Result.isFailure(response) ? { problem: response.failure } : { text: response.success });
   }
->()("@scripts/SnapshotSource") {}
+  return step.value;
+});
 
-/** Run one resolution at a time per plan; interruption cancels the in-flight request. */
-export function runSnapshotPlan(plan: SnapshotPlan, url: string, deps: ResolveDeps): Promise<Decision> {
-  const source = Layer.succeed(SnapshotSource, {
-    fetch: Effect.tryPromise({ try: (signal) => deps.fetchText(url, signal), catch: (cause) => cause as Error }),
-    sleep: (ms) => Effect.promise(() => deps.sleep(ms)),
-  });
-  const resolve = Effect.gen(function* () {
-    const io = yield* SnapshotSource;
-    let step = plan.next();
-    while (!step.done) {
-      if (step.value) yield* io.sleep(step.value);
-      const response = yield* Effect.result(io.fetch);
-      step = plan.next(Result.isFailure(response) ? { problem: response.failure.message } : { text: response.success });
-    }
-    return step.value;
-  });
-  return Effect.runPromise(resolve.pipe(Effect.provide(source)));
+/** Cancellation interrupts the entire resolution, including an in-flight GET or backoff. */
+export function runSnapshotPlan(makePlan: typeof snapshotPlan, input: ResolveInput, deps: ResolveDeps, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  return Effect.runPromise(resolveSnapshotEffect(makePlan, input, deps), { signal });
 }

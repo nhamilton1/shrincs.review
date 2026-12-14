@@ -5,10 +5,14 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import { TestClock } from "effect/testing";
 import { describe, expect, it } from "vitest";
 import { makeTar } from "../../infra/lambdas/site-deployer/untar.ts";
+import { resolveSnapshotEffect } from "../ops/site-snapshot-effect.ts";
 import {
-  ATTEMPTS, EMBEDDED_SNAPSHOT, contentHasTasks, readLastGood, resolveSnapshot, snapshotProblems, snapshotUrlProblem,
+  ATTEMPTS, EMBEDDED_SNAPSHOT, contentHasTasks, readLastGood, resolveSnapshot, snapshotPlan, snapshotProblems, snapshotUrlProblem,
   type LastGood, type ResolveDeps, type ResolveInput,
 } from "../ops/site-snapshot-source.ts";
 
@@ -83,6 +87,42 @@ describe("snapshot shape check", () => {
 });
 
 describe("resolveSnapshot", () => {
+  it("uses the Effect clock for backoff and rechecks freshness after each delay", async () => {
+    const d = deps([new Error("HTTP 503"), responseAt(-300_000), responseAt(15_000)]);
+    await Effect.runPromise(Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const fiber = yield* Effect.forkChild(resolveSnapshotEffect(snapshotPlan, input(), { fetchText: d.fetchText }));
+      yield* TestClock.adjust(4999);
+      expect(d.calls).toHaveLength(1);
+      yield* TestClock.adjust(10_000);
+      expect(d.calls).toHaveLength(2);
+      yield* TestClock.adjust(1);
+      expect(yield* Fiber.join(fiber)).toMatchObject({ source: "fresh", text: responseAt(15_000) });
+    }).pipe(Effect.provide(TestClock.layer())));
+  });
+
+  it.each(["fetch", "sleep"])("interrupts a pending %s without retrying or choosing a fallback", async (phase) => {
+    const controller = new AbortController();
+    let attempts = 0;
+    let pending: AbortSignal | undefined;
+    const block = (signal?: AbortSignal) => {
+      pending = signal;
+      controller.abort();
+      return new Promise<never>(() => {});
+    };
+    const result = resolveSnapshot(input(), {
+      fetchText: async (_, signal) => {
+        attempts++;
+        if (phase === "fetch") return block(signal);
+        throw new Error("HTTP 503");
+      },
+      sleep: (_, signal) => block(signal),
+    }, controller.signal);
+    await expect(result).rejects.toThrow();
+    expect(pending?.aborted).toBe(true);
+    expect(attempts).toBe(1);
+  });
+
   it("runs before install with the same retry delays and failure annotation, without resolving packages", async () => {
     const dir = mkdtempSync(join(tmpdir(), "snapshot-bootstrap-"));
     try {
@@ -100,8 +140,27 @@ describe("resolveSnapshot", () => {
           now: () => ${now}, sleep: async ms => sleeps.push(ms),
           fetchText: async () => { throw new Error("HTTP 503") },
         });
+        for (const phase of ["fetch", "sleep"]) {
+          const controller = new AbortController();
+          let calls = 0;
+          const stall = () => {
+            queueMicrotask(() => controller.abort());
+            return new Promise(() => {});
+          };
+          await resolveSnapshot(${JSON.stringify(args)}, {
+            sleep: stall,
+            fetchText: async () => {
+              calls++;
+              if (phase === "fetch") return stall();
+              throw new Error("HTTP 503");
+            },
+          }, controller.signal).then(
+            () => { throw new Error("unexpected fallback"); },
+            (error) => { if (error !== controller.signal.reason || calls !== 1) throw error; },
+          );
+        }
         console.log(JSON.stringify({ decision, sleeps }));
-      `], { cwd: dir, encoding: "utf8" });
+      `], { cwd: dir, encoding: "utf8", timeout: 10_000 });
       expect(bootstrap.status, bootstrap.stderr).toBe(0);
       expect(JSON.parse(bootstrap.stdout)).toEqual({ decision, sleeps: [5000, 10000] });
     } finally {

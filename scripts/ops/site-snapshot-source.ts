@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { TASK_STATES } from "../../checker/src/model.ts";
 import { parsePointer } from "../../infra/lambdas/site-deployer/handler.ts";
 import { untarGz } from "../../infra/lambdas/site-deployer/untar.ts";
@@ -115,9 +116,9 @@ export interface ResolveInput {
 }
 
 export interface ResolveDeps {
-  now(): number;
+  now?(): number;
   fetchText(url: string, signal?: AbortSignal): Promise<string>;
-  sleep(ms: number): Promise<void>;
+  sleep?(ms: number, signal?: AbortSignal): Promise<void>;
 }
 
 export interface Decision {
@@ -136,7 +137,8 @@ type ResponseData = { text: string } | { problem: string };
 /** Each yielded number is the delay before the next GET. Both runners use this same retry and fallback policy. */
 export type SnapshotPlan = Generator<number, Decision, ResponseData>;
 
-function* snapshotPlan(input: ResolveInput, nowMs: () => number): SnapshotPlan {
+/** Shared snapshot decision logic; the runner supplies the current time at each validation. */
+export function* snapshotPlan(input: ResolveInput, nowMs: () => number): SnapshotPlan {
   const fail = (msg: string): Decision => ({ source: "fail", annotations: [`::error title=API snapshot::${oneLine(msg)}`] });
   const empty = (msg: string, level: "notice" | "warning"): Decision => ({ source: "empty", annotations: [`::${level} title=API snapshot::${oneLine(msg)}`] });
 
@@ -199,22 +201,42 @@ function* snapshotPlan(input: ResolveInput, nowMs: () => number): SnapshotPlan {
   return fail(`${freshProblem}. Not publishing a site without API data; the live site stays as it is. ${EMPTY_HINT}.`);
 }
 
+// Before install there is no Effect runtime to interrupt a port that ignores the signal.
+async function bootstrapWait<A>(work: Promise<A>, signal?: AbortSignal): Promise<A> {
+  if (!signal) return work;
+  let abort: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+  });
+  try {
+    return await Promise.race([cancelled, work]);
+  } finally {
+    signal.removeEventListener("abort", abort!);
+  }
+}
+
 /** site.yml resolves before install. Never let Bun auto-install a dependency outside the frozen lockfile. */
-export async function resolveSnapshot(input: ResolveInput, deps: ResolveDeps): Promise<Decision> {
-  const plan = snapshotPlan(input, () => deps.now());
+export async function resolveSnapshot(input: ResolveInput, deps: ResolveDeps, signal?: AbortSignal): Promise<Decision> {
   if (existsSync(join(import.meta.dirname, "../../node_modules/effect/package.json"))) {
     const { runSnapshotPlan } = await import("./site-snapshot-effect.ts");
-    return runSnapshotPlan(plan, input.url, deps);
+    return runSnapshotPlan(snapshotPlan, input, deps, signal);
   }
+  signal?.throwIfAborted();
+  const plan = snapshotPlan(input, () => deps.now?.() ?? Date.now());
   let step = plan.next();
   while (!step.done) {
-    if (step.value) await deps.sleep(step.value);
+    if (step.value) await bootstrapWait(deps.sleep?.(step.value, signal) ?? delay(step.value, undefined, { signal }), signal);
+    signal?.throwIfAborted();
     let response: ResponseData;
     try {
-      response = { text: await deps.fetchText(input.url) };
+      response = { text: await bootstrapWait(deps.fetchText(input.url, signal), signal) };
     } catch (cause) {
+      signal?.throwIfAborted();
       response = { problem: (cause as Error).message };
     }
+    signal?.throwIfAborted();
     step = plan.next(response);
   }
   return step.value;
@@ -255,7 +277,7 @@ async function main(): Promise<number> {
       contentHasTasks: contentHasTasks(resolve(arg("--content-root") ?? ".")),
       lastGood: readLastGood(lastGoodDir),
     },
-    { now: Date.now, fetchText, sleep: (ms) => new Promise((r) => setTimeout(r, ms)) },
+    { fetchText },
   );
   for (const a of decision.annotations) console.log(a);
   if (decision.source === "fail") return 1;

@@ -45,6 +45,23 @@ export interface TaskApiClientOptions {
   now?: () => Date;
 }
 
+// Empty and non-JSON responses both leave data absent, including on HTTP errors.
+function parseTaskBody(text: string): unknown {
+  try {
+    return text ? JSON.parse(text) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface TaskCallOptions {
+  body?: unknown;
+  query?: Record<string, string | number | undefined>;
+  idempotent: boolean;
+  delivery?: string;
+  signed?: boolean;
+}
+
 export class TaskApiClient {
   private readonly base: string;
   private readonly fetchFn: FetchLike;
@@ -64,44 +81,56 @@ export class TaskApiClient {
    * One signed call. `idempotent` enables retries on network errors, timeouts and 5xx/429.
    * `delivery` defaults to a fresh UUID and is reused across retries.
    */
-  async call<T>(method: "GET" | "POST", path: string, o: { body?: unknown; query?: Record<string, string | number | undefined>; idempotent: boolean; delivery?: string; signed?: boolean }): Promise<{ status: number; data: T; duplicate: boolean }> {
-    const url = new URL(`${this.base}${path}`);
-    for (const [k, v] of Object.entries(o.query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));
-    const body = method === "GET" ? "" : JSON.stringify(o.body ?? {});
-    const headers: Record<string, string> = { accept: "application/json", "user-agent": "shrincs-review-lambda" };
-    if (method !== "GET") headers["content-type"] = "application/json";
-    if (o.signed !== false) {
-      const secret = await this.o.secret();
-      Object.assign(headers, signInternalNow(secret, body, { now: this.now(), delivery: o.delivery ?? randomUUID() }));
-    }
-    const replayable = method === "GET" || (o.signed !== false &&
-      ["/internal/events", "/internal/quotas/consume", "/internal/approvals/involvement"].includes(path));
-    const send = httpAttempt(this.fetchFn, url.toString(), {
-      method, headers, body: method === "GET" ? undefined : body, redirect: "manual",
-    }, this.timeoutMs);
-    const sleep = this.o.sleep;
-    let attempts = 0;
-    const attempt = Effect.gen(function* () {
-      const i = attempts++;
-      if (i > 0) yield* retryDelay(250 * 2 ** (i - 1), sleep);
-      const { res, text } = yield* send;
-      let data: unknown = undefined;
-      try {
-        data = text ? JSON.parse(text) : undefined;
-      } catch {
-        data = undefined;
+  call<T>(method: "GET" | "POST", path: string, o: TaskCallOptions): Promise<{ status: number; data: T; duplicate: boolean }> {
+    return runHttpClient(this.callEffect<T>(method, path, o));
+  }
+
+  // Each execution owns its delivery and attempt count. Only the send is retried, never signing.
+  private callEffect<T>(method: "GET" | "POST", path: string, o: TaskCallOptions) {
+    return Effect.gen({ self: this }, function* () {
+      const url = new URL(`${this.base}${path}`);
+      for (const [k, v] of Object.entries(o.query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));
+      const body = method === "GET" ? "" : JSON.stringify(o.body ?? {});
+      const headers: Record<string, string> = { accept: "application/json", "user-agent": "shrincs-review-lambda" };
+      if (method !== "GET") headers["content-type"] = "application/json";
+      const signed = o.signed !== false;
+      if (signed) {
+        const secret = yield* Effect.tryPromise({
+          try: () => this.o.secret(),
+          catch: (cause) => new HttpPortFailure("token", cause),
+        });
+        Object.assign(headers, signInternalNow(secret, body, { now: this.now(), delivery: o.delivery ?? randomUUID() }));
       }
-      if (res.ok) return { status: res.status, data: data as T, duplicate: false };
-      const err = (data ?? {}) as { error?: string; reason?: string };
-      // A caller-supplied delivery ID makes the call idempotent: a 409 duplicate-delivery means it was already applied
-      // (this attempt or an earlier invocation). With a random delivery only our own retry can explain it.
-      if (res.status === 409 && err.reason === "duplicate-delivery" && (i > 0 || o.delivery !== undefined)) return { status: 409, data: undefined as T, duplicate: true };
-      return yield* Effect.fail(new TaskApiError(res.status, path, String(err.error ?? "http"), String(err.reason ?? "")));
+
+      const send = httpAttempt(this.fetchFn, url.toString(), {
+        method, headers, body: method === "GET" ? undefined : body, redirect: "manual",
+      }, this.timeoutMs);
+      const sleep = this.o.sleep;
+      let attempts = 0;
+      const attempt = Effect.gen(function* () {
+        const i = attempts++;
+        if (i > 0) yield* retryDelay(250 * 2 ** (i - 1), sleep);
+        const { res, text } = yield* send;
+        const data = parseTaskBody(text);
+        if (res.ok) return { status: res.status, data: data as T, duplicate: false };
+        const err = (data ?? {}) as { error?: string; reason?: string };
+        // Only a supplied delivery can have been applied before the first attempt.
+        if (res.status === 409 && err.reason === "duplicate-delivery" && (i > 0 || o.delivery !== undefined)) {
+          return { status: 409, data: undefined as T, duplicate: true };
+        }
+        return yield* Effect.fail(new TaskApiError(res.status, path, String(err.error ?? "http"), String(err.reason ?? "")));
+      });
+
+      const replayable = method === "GET" || (signed &&
+        ["/internal/events", "/internal/quotas/consume", "/internal/approvals/involvement"].includes(path));
+      if (!o.idempotent || !replayable || this.retries === 0) return yield* attempt;
+      return yield* Effect.retry(attempt, {
+        times: this.retries,
+        while: (e) => e instanceof HttpPortFailure
+          ? e.phase === "fetch" || e.phase === "body"
+          : e.status >= 500 || e.status === 429,
+      });
     });
-    return runHttpClient(Effect.retry(attempt, {
-      times: o.idempotent && replayable ? this.retries : 0,
-      while: (e) => e instanceof HttpPortFailure ? e.phase === "fetch" || e.phase === "body" : e.status >= 500 || e.status === 429,
-    }));
   }
 
   /** POST /internal/events. Pass the upstream delivery ID (e.g. X-GitHub-Delivery) to make re-sends no-ops. */
@@ -111,13 +140,15 @@ export class TaskApiClient {
   }
 
   /** POST /internal/quotas/consume (idempotent by job_id on the server). */
-  async consumeQuota(q: QuotaRequest): Promise<QuotaResult> {
-    const r = await this.call<QuotaResult>("POST", "/internal/quotas/consume", { body: q, idempotent: true, delivery: `quota-${q.job_id}`.replace(/[^A-Za-z0-9-]/g, "-").slice(0, 100) });
-    if (r.duplicate) {
-      // The earlier attempt was applied; ask again under a new delivery: the server replays the stored decision.
-      return (await this.call<QuotaResult>("POST", "/internal/quotas/consume", { body: q, idempotent: false })).data;
-    }
-    return r.data;
+  consumeQuota(q: QuotaRequest): Promise<QuotaResult> {
+    return runHttpClient(Effect.gen({ self: this }, function* () {
+      const path = "/internal/quotas/consume";
+      const delivery = `quota-${q.job_id}`.replace(/[^A-Za-z0-9-]/g, "-").slice(0, 100);
+      const result = yield* this.callEffect<QuotaResult>("POST", path, { body: q, idempotent: true, delivery });
+      if (!result.duplicate) return result.data;
+      // New delivery, same job: recover the stored decision exactly once.
+      return (yield* this.callEffect<QuotaResult>("POST", path, { body: q, idempotent: false })).data;
+    }));
   }
 
   /** GET /internal/leases/verify. */
@@ -139,21 +170,29 @@ export class TaskApiClient {
   }
 
   /** GET /internal/leases/reassignable (ADR 5014): one page of expired/released, not-yet-reassigned leases. */
-  async reassignableLeases(q: { after?: string; limit?: number } = {}): Promise<ReassignablePage> {
-    return (await this.call<ReassignablePage>("GET", "/internal/leases/reassignable", { query: { after: q.after, limit: q.limit }, idempotent: true })).data;
+  reassignableLeases(q: { after?: string; limit?: number } = {}): Promise<ReassignablePage> {
+    return runHttpClient(this.leasePage(q));
+  }
+
+  private leasePage(query: { after?: string; limit?: number }) {
+    return this.callEffect<ReassignablePage>("GET", "/internal/leases/reassignable", {
+      query: { after: query.after, limit: query.limit }, idempotent: true,
+    }).pipe(Effect.map((response) => response.data));
   }
 
   /** All pages of reassignable leases, bounded by `maxPages` (default 10 × 500). */
-  async allReassignableLeases(o: { limit?: number; maxPages?: number } = {}): Promise<ReassignableLeaseInfo[]> {
-    const out: ReassignableLeaseInfo[] = [];
-    let after: string | undefined;
-    for (let i = 0; i < (o.maxPages ?? 10); i++) {
-      const page = await this.reassignableLeases({ after, limit: o.limit ?? 500 });
-      out.push(...page.leases);
-      if (!page.next_after) break;
-      after = page.next_after;
-    }
-    return out;
+  allReassignableLeases(o: { limit?: number; maxPages?: number } = {}): Promise<ReassignableLeaseInfo[]> {
+    return runHttpClient(Effect.gen({ self: this }, function* () {
+      const out: ReassignableLeaseInfo[] = [];
+      let after: string | undefined;
+      for (let i = 0; i < (o.maxPages ?? 10); i++) {
+        const page = yield* this.leasePage({ after, limit: o.limit ?? 500 });
+        out.push(...page.leases);
+        if (!page.next_after) break;
+        after = page.next_after;
+      }
+      return out;
+    }));
   }
 
   /** POST /internal/orchestrator/credential. Not retried: a lost response cannot be recovered. */

@@ -80,6 +80,31 @@ describe("merge-queue", () => {
     expect(calls.pages).toEqual([1, 2]);
   });
 
+  it("skips malformed IDs and rechecks a repeated valid target once before enqueue", async () => {
+    const { mq, deps } = setup([pr(1)]);
+    const lookup = vi.spyOn(deps.github, "getPull");
+    const ids = ["1", null, -1, 0, 1.5, Number.MAX_SAFE_INTEGER + 1, 1, 1] as number[];
+    const result = await mq.run({ kind: "check_run.completed", check: { head_sha: sha(1), pull_requests: ids } });
+    expect(lookup.mock.calls).toEqual([[1], [1]]); // discovery, then the live admission check
+    expect(result.enqueued).toEqual([1]);
+  });
+
+  it("stops pagination before dispatching an over-budget page and never admits a partial scan", async () => {
+    const { mq, calls } = setup([pr(1), pr(2), pr(3)], { pageSize: 1, maxApiCalls: 2 });
+    expect(await mq.run()).toEqual({ enqueued: [], skipped: {}, calls: 2, truncated: true });
+    expect(calls.pages).toEqual([1, 2]);
+  });
+
+  it("propagates the original enqueue failure without retrying it on a second look", async () => {
+    const pull = pr(1, { mergeable: null });
+    const { mq, deps } = setup([pull]);
+    deps.sleep = async () => { pull.mergeable = true; };
+    const failure = new Error("enqueue unavailable");
+    const enqueue = vi.spyOn(deps.github, "enqueuePullRequest").mockRejectedValue(failure);
+    await expect(mq.run()).rejects.toBe(failure);
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith({ pullRequestId: "PR_1", expectedHeadOid: sha(1) });
+  });
+
   it("is idempotent: a second run enqueues nothing", async () => {
     const { mq, calls } = setup([pr(1)]);
     await mq.run();
@@ -246,9 +271,12 @@ describe("merge-queue", () => {
   it("uses the commit association after finding a legacy untagged gate for an empty Actions suite", async () => {
     const { mq, deps, calls } = setup([pr(2)]);
     const gates = vi.spyOn(deps.github, "listCheckRunsForRef");
-    const lookup = vi.spyOn(deps.github, "listOpenPullNumbers");
+    const lookup = vi.spyOn(deps.github, "listOpenPullNumbers")
+      .mockResolvedValue([null, "2", 0, -1, 2.5, Number.MAX_SAFE_INTEGER + 1, 2, 2] as number[]);
+    const getPull = vi.spyOn(deps.github, "getPull");
 
     expect((await mq.run(actionsSuite(2))).enqueued).toEqual([2]);
+    expect(getPull.mock.calls).toEqual([[2], [2]]);
     expect(lookup).toHaveBeenCalledExactlyOnceWith(sha(2));
     expect(gates.mock.invocationCallOrder[0]).toBeLessThan(lookup.mock.invocationCallOrder[0]!);
     expect(calls.enqueued).toEqual([{ pullRequestId: "PR_2", expectedHeadOid: sha(2) }]);

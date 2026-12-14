@@ -4,6 +4,8 @@
 import { BedrockRuntimeClient, ConverseCommand } from "@aws-sdk/client-bedrock-runtime";
 import { SecretsManagerClient } from "@aws-sdk/client-secrets-manager";
 import { autoReviewDeliveryKey, type AutoReviewJob } from "@shrincs/checker";
+import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import { CachedSecretStore } from "../lib/aws/secrets.ts";
 import { TaskApiClient } from "../lib/task-api.ts";
 import { BedrockProvider, type ConverseOutput } from "../orchestrator/providers.ts";
@@ -50,18 +52,20 @@ async function fetchCappedTextOnce(url: string): Promise<string | null> {
   return Buffer.concat(chunks, total).toString("utf8");
 }
 
-async function fetchCappedText(url: string): Promise<string | null> {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      return await fetchCappedTextOnce(url);
-    } catch (e) {
-      const status = (e as { status?: number }).status;
-      const retryable = status === undefined || status === 429 || status >= 500;
-      if (!retryable || attempt === 3) throw e;
-      await new Promise((r) => setTimeout(r, 250 * 2 ** (attempt - 1) + Math.floor(Math.random() * 150)));
-    }
-  }
-  return null;
+const citationFetchRetry = Schedule.exponential(250).pipe(
+  Schedule.upTo({ times: 2 }),
+  Schedule.while(({ input }) => {
+    const status = (input as { status?: number }).status;
+    return status === undefined || status === 429 || status >= 500;
+  }),
+  Schedule.addDelay(() => Effect.sync(() => Math.floor(Math.random() * 150))),
+);
+
+function fetchCappedText(url: string): Promise<string | null> {
+  return Effect.tryPromise({ try: () => fetchCappedTextOnce(url), catch: (error) => error }).pipe(
+    Effect.retry(citationFetchRetry),
+    Effect.runPromise,
+  );
 }
 
 let cachedClients: { region: string; base: string; bedrock: BedrockRuntimeClient; secrets: CachedSecretStore; api: TaskApiClient } | undefined;

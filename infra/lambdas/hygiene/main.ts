@@ -3,6 +3,7 @@
 // Discussions: the current handler creates none, so the DISCUSSION_QUEUE_URL token bucket is not used yet (ADR 5025);
 // SQS records reaching this function are logged and acknowledged.
 import type { Tier } from "../../../checker/src/model.ts";
+import * as Effect from "effect/Effect";
 import { LambdaInvoker } from "../lib/aws/lambda.ts";
 import { S3ObjectStore } from "../lib/aws/s3.ts";
 import { CachedSecretStore } from "../lib/aws/secrets.ts";
@@ -65,7 +66,7 @@ export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
     const inner: FetchLike = ports.fetch ?? ((input, init) => fetch(input, init));
     return (input, init) => (times ? times.time(step, () => inner(input, init)) : inner(input, init));
   };
-  const innerSleep = ports.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const innerSleep = ports.sleep ?? ((ms: number) => Effect.runPromise(Effect.sleep(ms)));
   const timedSleep = (ms: number) => (times ? times.time("sleep", () => innerSleep(ms)) : innerSleep(ms));
   const api = new TaskApiClient({ base: cfg.TASK_API_BASE, secret: () => ports.secrets.getString(cfg.INTERNAL_HMAC_SECRET_ARN), fetch: timedFetch("api_http"), sleep: timedSleep });
   const trustedLoader = new TrustedConfigLoader(cfg.DEFAULT_BRANCH ?? "main", 5 * 60_000, Date.now, ports.scratchDir);

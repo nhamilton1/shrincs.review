@@ -7,8 +7,14 @@
 // mergeable. It never approves, merges directly, pushes or touches rulesets; the rulesets still decide what can
 // merge. Idempotent: PRs already in the queue are skipped, and the enqueue is pinned to the head SHA that was
 // checked (`expectedHeadOid`).
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { BudgetExhaustedError } from "../lib/github.ts";
-import type { CheckRun, MergeQueueDeps, OpenPull, PullSummary, QueueGroup, QueueRemoval } from "./ports.ts";
+import type { CheckRun, MergeQueueDeps, OpenPull, PullSummary, QueueRemoval } from "./ports.ts";
 
 // Matches merge_queue_schedule in infra/modules/github-app-broker/variables.tf (a test compares the two). It only
 // paces the scan rotation: one turn per scheduled scan.
@@ -33,6 +39,7 @@ export const GATE_BACKSTOP_GRACE_MS = 3 * 60_000;
 export const MERGEABLE_WAITS_MS: readonly number[] = [2_000, 4_000, 6_000];
 // The gate's own tag for a PR head (hygiene posts `external_id: pr:<number>`).
 const PR_GATE_ID = /^pr:([1-9]\d{0,9})$/;
+const isPullNumber = Schema.is(Schema.Int.check(Schema.isGreaterThan(0)));
 
 /** Labels that hold a PR out of the queue even when the gate passed. */
 export const HOLD_LABELS = new Set(["hygiene:lease-unverified", "hygiene:conflict", "hygiene:superseded", "kind:platform"]);
@@ -156,10 +163,15 @@ export class MergeQueue {
   private unknown: QueueCandidate[] = [];
   constructor(private readonly d: MergeQueueDeps) {}
 
-  private async call<T>(f: () => Promise<T>): Promise<T> {
-    if (this.calls >= this.d.config.maxApiCalls) throw new BudgetExhaustedError(this.d.config.maxApiCalls);
-    this.calls++;
-    return f();
+  private call<T>(f: () => Promise<T>) {
+    return Effect.tryPromise({
+      try: () => {
+        if (this.calls >= this.d.config.maxApiCalls) throw new BudgetExhaustedError(this.d.config.maxApiCalls);
+        this.calls++;
+        return f();
+      },
+      catch: (e) => e,
+    });
   }
 
   /**
@@ -201,26 +213,25 @@ export class MergeQueue {
    * the PRs after it. When they do not fit, it moves by as many PRs as the budget is sure to cover, so every
    * candidate is looked at within ceil(candidates / window) scans, however many PRs are open.
    */
-  private async *scan(time: string | undefined, res: MergeQueueResult): AsyncGenerator<PullSummary> {
+  private readonly scan = Effect.fnUntraced({ self: this }, function* (time: string | undefined, res: MergeQueueResult) {
     const { config: c, github } = this.d;
-    const open: OpenPull[] = [];
-    for (let after: string | undefined; ; ) {
-      const page = await this.call(() => github.listOpenPulls({ base: c.baseRef, gateCheckName: c.gateCheckName, first: c.pageSize, after }));
-      open.push(...page.pulls);
-      if (!(after = page.next)) break;
-    }
+    // Rotation needs the whole listing and the budget left after its last page.
+    const open = yield* Stream.paginate(undefined, (after: string | undefined) =>
+      this.call(() => github.listOpenPulls({ base: c.baseRef, gateCheckName: c.gateCheckName, first: c.pageSize, after })).pipe(
+        Effect.map(({ pulls, next }) => [pulls, next ? Option.some(next) : Option.none()] as const),
+      ),
+    ).pipe(Stream.runCollect);
     const candidates = open.filter((p) => {
       const why = this.screen(p);
       if (why) res.skipped[p.number] = why;
       return !why;
     });
-    if (!candidates.length) return;
+    if (!candidates.length) return [];
     const turn = time ? Math.floor(Date.parse(time) / SCAN_INTERVAL_MS) || 0 : 0;
     const window = Math.max(1, Math.floor((c.maxApiCalls - this.calls) / (CALLS_TO_UNKNOWN + CALLS_TO_ENQUEUE)));
     const start = (turn * (candidates.length > window ? window : 1)) % candidates.length;
-    yield* candidates.slice(start);
-    yield* candidates.slice(0, start);
-  }
+    return candidates.slice(start).concat(candidates.slice(0, start));
+  });
 
   // The required check, from the pinned App, on this exact head SHA; the newest run decides.
   private gateOf(runs: CheckRun[], sha: string): CheckRun | undefined {
@@ -229,41 +240,33 @@ export class MergeQueue {
       .sort((a, b) => b.id - a.id)[0];
   }
 
-  private async latestGateRun(sha: string) {
-    const { config: c, github } = this.d;
-    return this.gateOf(await this.call(() => github.listCheckRunsForRef(sha, { check_name: c.gateCheckName })), sha);
-  }
-
   // The gate webhook can arrive before GitHub accepts an enqueue. A later Actions suite has no
   // PR tag of its own, so read the live gate for a pointer and require that binding again in consider().
-  private async *resolveActionsSuite(sha: string): AsyncGenerator<QueueCandidate> {
-    const miss = (reason: string) => this.d.log("merge-queue.suite-discovery", { outcome: "miss", reason });
+  private readonly resolveActionsSuite = Effect.fnUntraced({ self: this }, function* (sha: string) {
+    const miss = (reason: string) => {
+      this.d.log("merge-queue.suite-discovery", { outcome: "miss", reason });
+      return [];
+    };
     if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) return miss("invalid-sha");
-    const gate = await this.latestGateRun(sha);
+    const runs = yield* this.call(() => this.d.github.listCheckRunsForRef(sha, { check_name: this.d.config.gateCheckName }));
+    const gate = this.gateOf(runs, sha);
     if (!gate) return miss("gate-missing");
     if (gate.status !== "completed") return miss("gate-pending");
     if (gate.conclusion !== "success") return miss("gate-failed");
     if (!gate.external_id) {
       this.d.log("merge-queue.suite-discovery", { outcome: "legacy-commit-lookup" });
-      const ids = await this.call(() => this.d.github.listOpenPullNumbers(sha));
-      yield* this.lookupPulls(ids);
-      return;
+      const ids = yield* this.call(() => this.d.github.listOpenPullNumbers(sha));
+      return ids.filter(isPullNumber);
     }
     const tag = PR_GATE_ID.exec(gate.external_id);
     if (!tag) return miss("invalid-gate-tag");
     const pr = Number(tag[1]);
     this.d.log("merge-queue.suite-discovery", { outcome: "recovered", pr });
-    const pull = await this.call(() => this.d.github.getPull(pr));
-    yield { ...pull, requireGateTag: true };
-  }
+    const pull = yield* this.call(() => this.d.github.getPull(pr));
+    return [{ ...pull, requireGateTag: true as const }];
+  });
 
-  private async *lookupPulls(ids: number[]): AsyncGenerator<PullSummary> {
-    for (const n of new Set(ids)) {
-      if (Number.isSafeInteger(n) && n > 0) yield await this.call(() => this.d.github.getPull(n));
-    }
-  }
-
-  private async *candidates(ev: MergeQueueEvent, res: MergeQueueResult): AsyncGenerator<QueueCandidate> {
+  private readonly candidates = Effect.fnUntraced({ self: this }, function* (ev: MergeQueueEvent, res: MergeQueueResult): Effect.fn.Return<(number | QueueCandidate)[], unknown> {
     const target = ev.pr?.number ?? ev.review?.pr;
     let ids = target !== undefined ? [target] : ev.check?.pull_requests;
     // Fork checks carry no PR numbers, and GitHub lists no PRs for a commit that only exists in a fork. The gate's
@@ -273,31 +276,29 @@ export class MergeQueue {
       const tag = ev.check.external_id;
       const m = PR_GATE_ID.exec(tag ?? "");
       if (m) ids = [Number(m[1])];
-      else if (tag) return; // a merge-group gate (`queue:`, `merge-group`, `revoked:`) names no PR to enqueue
+      else if (tag) return []; // a merge-group gate (`queue:`, `merge-group`, `revoked:`) names no PR to enqueue
       else if (ev.kind === "check_suite.completed" && ev.check.app_slug === "github-actions" && ev.check.conclusion === "success") {
-        yield* this.resolveActionsSuite(ev.check.head_sha);
-        return;
+        return yield* this.resolveActionsSuite(ev.check.head_sha);
       }
       // Untagged checks (suites, older gates): resolve the commit rather than scanning all open PRs.
-      else if (sha) ids = await this.call(() => this.d.github.listOpenPullNumbers(sha));
+      else if (sha) ids = yield* this.call(() => this.d.github.listOpenPullNumbers(sha));
     }
-    if (ids?.length) {
-      yield* this.lookupPulls(ids);
-    } else if (!ev.kind && !ev.check) {
-      yield* this.scan(ev.source === "aws.events" ? ev.time : undefined, res);
-    }
-  }
+    if (ids?.length || ev.kind || ev.check) return (ids ?? []).filter(isPullNumber);
+    return yield* this.scan(ev.source === "aws.events" ? ev.time : undefined, res);
+  });
 
   async run(ev: MergeQueueEvent = {}): Promise<MergeQueueResult> {
     this.calls = 0;
     this.attempts = 0;
     this.unknown = [];
     const res: MergeQueueResult = { enqueued: [], skipped: {}, calls: 0, truncated: false };
-    let capped = false;
-    try {
+    const admission = Effect.gen({ self: this }, function* () {
       // Recover missing head gates before admission can spend the scan's entire call budget.
-      if (!ev.kind && !ev.check && !ev.pr && !ev.review) await this.gateBackstop(res);
-      for await (const p of this.candidates(ev, res)) {
+      if (!ev.kind && !ev.check && !ev.pr && !ev.review) yield* this.gateBackstop(res);
+      const candidates = yield* this.candidates(ev, res);
+      // Resolve webhook targets one at a time so hitting the cap never fetches the next PR.
+      for (const candidate of new Set(candidates)) {
+        const p = typeof candidate === "number" ? yield* this.call(() => this.d.github.getPull(candidate)) : candidate;
         // Keep what the second look needs for every PR waiting for it: a first pass that spends the whole budget
         // would leave them unknown again on the next scan, whenever the base moved in between.
         if (this.unknown.length && this.d.config.maxApiCalls - this.calls < CALLS_TO_ENQUEUE * (this.unknown.length + 1)) {
@@ -306,78 +307,85 @@ export class MergeQueue {
         }
         if ("state" in p && p.state !== "open") res.skipped[p.number] = "closed";
         else if (ev.check && p.head.sha !== ev.check.head_sha) res.skipped[p.number] = "head-moved";
-        else await this.consider(p, res);
+        else yield* this.consider(p, res);
         if (this.attempts >= this.d.config.maxEnqueuePerRun) {
-          res.truncated = capped = true;
-          break;
+          res.truncated = true;
+          return;
         }
       }
-      if (!capped) await this.secondLook(res);
-    } catch (e) {
-      if (!(e instanceof BudgetExhaustedError)) throw e;
-      res.truncated = true;
-    }
+      yield* this.secondLook(res);
+    });
+    await Effect.runPromise(admission.pipe(Effect.catchIf(
+      (e) => e instanceof BudgetExhaustedError,
+      () => Effect.sync(() => { res.truncated = true; }),
+    )));
     res.calls = this.calls;
     return res;
   }
 
-  private async gateBackstop(res: MergeQueueResult): Promise<void> {
+  private readonly gateBackstop = Effect.fnUntraced({ self: this }, function* (res: MergeQueueResult) {
     const { config: c, github } = this.d;
     const request = this.d.requestGroupGate;
     if (!request || !github.listQueueGroups) return;
-    let groups: QueueGroup[];
-    try {
-      groups = await this.call(() => github.listQueueGroups!({ base: c.baseRef, first: GATE_BACKSTOP_ENTRIES, gateCheckName: c.gateCheckName, gateAppSlug: c.gateAppSlug }));
-    } catch (e) {
-      if (e instanceof BudgetExhaustedError) throw e;
+    const groups = yield* Effect.result(this.call(() => github.listQueueGroups!({ base: c.baseRef, first: GATE_BACKSTOP_ENTRIES, gateCheckName: c.gateCheckName, gateAppSlug: c.gateAppSlug })));
+    if (Result.isFailure(groups)) {
+      const e = groups.failure;
+      if (e instanceof BudgetExhaustedError) return yield* Effect.fail(e);
       // The backstop must never fail the scan that feeds the queue.
       this.d.log("merge-queue.gate-backstop-unavailable", { error: e instanceof Error ? e.message.slice(0, 200) : String(e) });
       return;
     }
     const now = Date.now();
-    for (const g of groups) {
+    for (const g of groups.success) {
       const age = now - Date.parse(g.created_at);
       // `gate === undefined`: the checks could not be read in full; asking again is not worth a wrong guess.
       if (g.gate !== false || !(age >= GATE_BACKSTOP_GRACE_MS)) continue;
-      try {
-        await request(g);
+      const requested = yield* Effect.result(Effect.tryPromise({ try: () => request(g), catch: (e) => e }));
+      if (Result.isSuccess(requested)) {
         (res.gate_requested ??= []).push(g.number);
         this.d.log("merge-queue.group-gate-requested", { pr: g.number, group_sha: g.head_sha, age_s: Math.round(age / 1000) });
-      } catch (e) {
+      } else {
+        const e = requested.failure;
         this.d.log("merge-queue.group-gate-request-failed", { pr: g.number, group_sha: g.head_sha, error: e instanceof Error ? e.message.slice(0, 200) : String(e) });
       }
     }
-  }
+  });
 
   /**
    * The first read of an uncomputed `mergeable` starts GitHub's computation. Without a second look the PR would
    * wait for the next scan, and again whenever the base moved in between. Same checks, same budget and cap.
    */
-  private async secondLook(res: MergeQueueResult): Promise<void> {
-    const sleep = this.d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-    for (let round = 0; this.unknown.length && round < MERGEABLE_WAITS_MS.length; round++) {
-      await sleep(MERGEABLE_WAITS_MS[round] as number);
+  private secondLook(res: MergeQueueResult) {
+    if (!this.unknown.length) return Effect.void;
+    const { sleep } = this.d;
+    const recheck = Effect.gen({ self: this }, function* () {
+      // The initial execution of repeat is round zero. Every round waits before reading GitHub.
+      const { attempt: round } = yield* Schedule.CurrentMetadata;
+      const ms = MERGEABLE_WAITS_MS[round]!;
+      yield* sleep ? Effect.tryPromise({ try: () => sleep(ms), catch: (e) => e }) : Effect.sleep(ms);
       // The last look does not put a PR back on the list: it then waits for the next event or scan.
       const last = round === MERGEABLE_WAITS_MS.length - 1;
       const again = this.unknown;
       this.unknown = [];
       for (const p of again) {
         delete res.skipped[p.number];
-        try {
-          await this.consider(p, res, last);
-        } catch (e) {
-          res.skipped[p.number] = "mergeable-unknown";
-          throw e;
-        }
+        yield* this.consider(p, res, last).pipe(
+          Effect.tapError(() => Effect.sync(() => { res.skipped[p.number] = "mergeable-unknown"; })),
+        );
         if (this.attempts >= this.d.config.maxEnqueuePerRun) {
           res.truncated = true;
-          return;
+          return false;
         }
       }
-    }
+      return this.unknown.length > 0;
+    });
+    return Effect.repeat(recheck, {
+      times: MERGEABLE_WAITS_MS.length - 1,
+      while: (pending) => pending,
+    });
   }
 
-  private async consider(p: QueueCandidate, res: MergeQueueResult, second = false): Promise<void> {
+  private readonly consider = Effect.fnUntraced({ self: this }, function* (p: QueueCandidate, res: MergeQueueResult, second = false) {
     const gh = this.d.github;
     const c = this.d.config;
     const skip = (why: Skip) => void (res.skipped[p.number] = why);
@@ -386,7 +394,7 @@ export class MergeQueue {
     if (p.labels.some((l) => HOLD_LABELS.has(l.name))) return skip("held");
     const sha = p.head.sha;
     // One read of every check on the head: the gate, and whether any other check failed.
-    const runs = await this.call(() => gh.listCheckRunsForRef(sha, {}));
+    const runs = yield* this.call(() => gh.listCheckRunsForRef(sha, {}));
     const gate = this.gateOf(runs, sha);
     // Older runs lack an external ID. Never let another PR's newer check clear a hold on a shared SHA.
     // A candidate discovered by its live tag must still have that binding when rechecked.
@@ -400,7 +408,7 @@ export class MergeQueue {
     }
     // Opt-in: a check that is still running may yet fail. Its suite's completion event brings the PR back.
     if (c.waitForChecks && pendingChecks(runs, sha, c.gateCheckName, c.ignoredChecks).length) return skip("check-pending");
-    const history = await this.call(() => gh.getQueueHistory(p.node_id));
+    const history = yield* this.call(() => gh.getQueueHistory(p.node_id));
     if (!history) return skip("closed");
     if (history.queued) return skip("queued");
     // A stale green gate must not keep re-enqueuing an ejected PR forever, nor permanently lock out a PR whose
@@ -416,7 +424,7 @@ export class MergeQueue {
       });
       return skip(hold);
     }
-    const detail = await this.call(() => gh.getPull(p.number));
+    const detail = yield* this.call(() => gh.getPull(p.number));
     if (detail.state !== "open") return skip("closed");
     if (detail.head.sha !== sha) return skip("head-moved");
     if (detail.draft) return skip("draft");
@@ -436,14 +444,14 @@ export class MergeQueue {
       }
       return skip("not-mergeable");
     }
-    const files = await this.call(() => gh.listPullFiles(p.number));
+    const files = yield* this.call(() => gh.listPullFiles(p.number));
     // A partial listing (GitHub stops at 3000 files) could hide a platform path: leave the PR to a human.
     if (detail.changed_files === undefined || files.length < detail.changed_files) return skip("files-incomplete");
     // A rename's old path counts too: moving a file out of a platform path changes that path.
     const paths = files.flatMap((f) => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
     if (touchesPlatform(paths, this.d.isPlatformPath)) return skip("platform");
     this.attempts++;
-    const outcome = await this.call(() => gh.enqueuePullRequest({ pullRequestId: p.node_id, expectedHeadOid: sha }));
+    const outcome = yield* this.call(() => gh.enqueuePullRequest({ pullRequestId: p.node_id, expectedHeadOid: sha }));
     if (outcome === "unprocessable") {
       this.d.log("merge-queue.enqueue-unprocessable", { pr: p.number, head_sha: sha });
       if (recent.length) {
@@ -463,7 +471,7 @@ export class MergeQueue {
       });
     }
     res.enqueued.push(p.number);
-  }
+  });
 }
 
 export function makeHandler(deps: MergeQueueDeps) {

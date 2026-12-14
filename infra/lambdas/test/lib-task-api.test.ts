@@ -18,6 +18,41 @@ function client(...routes: Parameters<typeof fakeFetch>) {
 }
 
 describe("TaskApiClient", () => {
+  it("propagates the original secret failure without retries or dispatch", async () => {
+    const failure = new Error("secret unavailable");
+    const fetch = fakeFetch();
+    let reads = 0;
+    const api = new TaskApiClient({
+      base: "https://api.shrincs.test", fetch, sleep: async () => {},
+      secret: async () => { reads++; throw failure; },
+    });
+    await expect(api.postEvent({ type: "push" })).rejects.toBe(failure);
+    expect(reads).toBe(1);
+    expect(fetch.requests).toHaveLength(0);
+  });
+
+  it("resets the retry budget, backoff and delivery for each lease page", async () => {
+    const delays: number[] = [];
+    let sends = 0;
+    const fetch = fakeFetch(() => {
+      if (++sends === 2) return jsonResponse({ leases: [{ id: "1" }], next_after: "a+b" });
+      return jsonResponse({ error: "busy" }, sends === 1 ? 429 : 503);
+    });
+    const api = new TaskApiClient({
+      base: "https://api.shrincs.test", fetch, secret: async () => KEY, now: () => NOW,
+      retries: 1, sleep: async (ms) => { delays.push(ms); },
+    });
+    await expect(api.allReassignableLeases({ limit: 1 })).rejects.toMatchObject({ status: 503, error: "busy" });
+    expect(delays).toEqual([250, 250]);
+    expect(fetch.requests.map((r) => r.url.search)).toEqual([
+      "?limit=1", "?limit=1", "?after=a%2Bb&limit=1", "?after=a%2Bb&limit=1",
+    ]);
+    expect(fetch.requests.every((r) => verified(r).ok)).toBe(true);
+    const deliveries = fetch.requests.map((r) => r.headers["x-shrincs-delivery"]);
+    expect(deliveries).toEqual([deliveries[0], deliveries[0], deliveries[2], deliveries[2]]);
+    expect(deliveries[0]).not.toBe(deliveries[2]);
+  });
+
   it("signs POST /internal/events over the exact body, reusing the given delivery id", async () => {
     const { api, f } = client((r) => (verified(r).ok && r.url.pathname === "/internal/events" ? jsonResponse({ delivery: r.headers["x-shrincs-delivery"], result: { ok: 1 } }) : jsonResponse({ error: "unauthenticated" }, 401)));
     const r = await api.postEvent({ type: "push", ref: "refs/heads/main" }, "gh-delivery-1");
@@ -92,6 +127,17 @@ describe("TaskApiClient", () => {
     expect(await api.consumeQuota({ job_id: "job-1", person: 7 })).toMatchObject({ allowed: true, replayed: true });
     expect(seen.slice(0, 2)).toEqual(["quota-job-1", "quota-job-1"]);
     expect(seen[2]).not.toBe("quota-job-1");
+  });
+
+  it("recovers a duplicate quota decision once, surfacing a failed fresh delivery", async () => {
+    const { api, f } = client((r) => r.headers["x-shrincs-delivery"] === "quota-job-1"
+      ? jsonResponse({ reason: "duplicate-delivery" }, 409)
+      : jsonResponse({ error: "unavailable" }, 503));
+    const job = { job_id: "job/1", person: 7 };
+    await expect(api.consumeQuota(job)).rejects.toMatchObject({ status: 503, error: "unavailable" });
+    expect(f.requests.map((r) => r.body)).toEqual([JSON.stringify(job), JSON.stringify(job)]);
+    expect(f.requests.every((r) => verified(r).ok)).toBe(true);
+    expect(f.requests[1]!.headers["x-shrincs-delivery"]).not.toBe("quota-job-1");
   });
 
   it("reads grace leases signed and public routes unsigned", async () => {
