@@ -1,0 +1,129 @@
+import { Effect, Layer, Schema } from "effect";
+import { HttpRouter } from "effect/http";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { attemptSync, finishRequest, taskMiddleware } from "../src/http-boundary.ts";
+import { api as catalogApi } from "../src/http-catalog.ts";
+import { ApiError } from "../src/util.ts";
+
+function diagnosticFixture(typedFailure?: unknown) {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => log.mockRestore());
+  const failure = new Error("private message", { cause: { token: "private cause" } });
+  const rows = Schema.Record(Schema.String, Schema.Struct({ version: Schema.Int }));
+  const routes = Layer.mergeAll(
+    HttpRouter.add("POST", "/sync/:id", finishRequest(attemptSync(() => { throw failure; }))),
+    HttpRouter.add("POST", "/typed/:id", Effect.fail(typedFailure ?? { _tag: "private tag", failure })),
+    HttpRouter.add("POST", "/defect/:id", Effect.die(failure)),
+    HttpRouter.add("POST", "/schema/:id", attemptSync(() => {
+      Schema.asserts(rows, { "private key": { version: "private value" } });
+      throw failure;
+    })),
+    HttpRouter.add("POST", "/limited", attemptSync(() => { throw new ApiError("rate-limited", "busy", 17); })),
+    HttpRouter.add("POST", "/interrupt", Effect.interrupt),
+  ).pipe(Layer.provide(taskMiddleware(() => { throw failure; })));
+  const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
+  onTestFinished(dispose);
+  const request = (path: string) => handler(new Request(`http://localhost${path}?private-query`, {
+    method: "POST", body: "private body", headers: { "X-Request-Id": "req_abcdefghijkl", authorization: "private" },
+  }));
+  return { request, log };
+}
+
+it("correlates each unexpected failure once using only generated IDs and registered templates", async () => {
+  const { request, log } = diagnosticFixture();
+  const cases = [
+    ["/sync/private", "/sync/:id", "sync"],
+    ["/typed/private%ZZ", "/typed/:id", "failure"],
+    ["/defect/private", "/defect/:id", "defect"],
+    ["/internal/private", undefined, "failure"],
+  ] as const;
+  const responses = await Promise.all(cases.map(([path]) => request(path)));
+  const ids = responses.map((response) => response.headers.get("x-request-id"));
+  expect(new Set(ids).size).toBe(cases.length);
+  expect(log).toHaveBeenCalledTimes(cases.length);
+  for (const [index, [, route, source]] of cases.entries()) {
+    const response = responses[index]!;
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: "unavailable", reason: "internal-error" });
+    expect(ids[index]).toMatch(/^req_[A-Za-z0-9_-]{12}$/);
+    expect(ids[index]).not.toBe("req_abcdefghijkl");
+    expect(log.mock.calls).toContainEqual(["http.unexpected_failure", {
+      requestId: ids[index], source, route, method: route ? "POST" : undefined,
+    }]);
+  }
+});
+
+it("keeps dynamic record keys and values out of correlated schema errors", async () => {
+  const { request, log } = diagnosticFixture();
+  const response = await request("/schema/private");
+  expect(response.status).toBe(503);
+  expect(log.mock.calls).toEqual([["http.schema_mismatch", "$[*].version", {
+    requestId: response.headers.get("x-request-id"), source: "sync", method: "POST", route: "/schema/:id",
+  }]]);
+});
+
+it.each(["slots", "active", "fulfilled"])("warns once for the public task %s field without exposing the row index", async (field) => {
+  // Each case needs a fresh once-per-route warning set.
+  vi.resetModules();
+  const { checkPublicProjection } = await import("../src/http-public-projection.ts");
+  const endpoint = catalogApi.groups.catalog.endpoints.tasks;
+  const task = {
+    id: "one", kind: "area-review", title: "Review", state: "open", slots: 1, active: 0, fulfilled: 0,
+    holders: [], flagged: false, skill_track: "", min_tier: "T1", tools_needed: [], priority: 1,
+    points_basis: "", targets: [], baseline: "R1", synthetic: false, subject: null, available_at: "", path: null,
+  };
+  const projection = { generated_at: "", tasks: [task, { ...task, id: "two", [field]: "private value" }] };
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  onTestFinished(() => warn.mockRestore());
+  checkPublicProjection(endpoint, projection);
+  checkPublicProjection(endpoint, projection);
+  expect(warn.mock.calls).toEqual([["public_projection.schema_mismatch", "/api/v1/tasks", `$.tasks[*].${field}`]]);
+});
+
+const issueBrand = "~effect/SchemaIssue/Issue";
+const forgedIssue = {
+  [issueBrand]: issueBrand, _tag: "Composite",
+  ast: { _tag: "Objects", propertySignatures: [{ name: "private-input" }] },
+  issues: [{ _tag: "Pointer", path: ["private-input"], issue: { _tag: "InvalidType" } }],
+};
+
+it.each([
+  ["forged schema issue", forgedIssue],
+  ["malformed issue", { [issueBrand]: issueBrand, _tag: "Composite" }],
+  ["throwing cause", Object.defineProperty(new Error("private"), "cause", {
+    get() { throw new Error("private getter"); },
+  })],
+] as const)("uses one generic diagnostic for a %s", async (_, failure) => {
+  const { request, log } = diagnosticFixture(failure);
+  const response = await request("/typed/private");
+  expect(response.status).toBe(503);
+  expect(await response.json()).toEqual({ error: "unavailable", reason: "internal-error" });
+  expect(log.mock.calls).toEqual([["http.unexpected_failure", {
+    requestId: response.headers.get("x-request-id"), source: "failure", method: "POST", route: "/typed/:id",
+  }]]);
+});
+
+it("masks record keys even when allowlisted and suppresses arbitrary declared names", async () => {
+  const schema = Schema.Record(Schema.String, Schema.Struct({ "private-field": Schema.Int }));
+  const result = Schema.decodeUnknownResult(schema)({ id: { "private-field": "private-value" } });
+  if (result._tag !== "Failure") throw new Error("expected schema failure");
+  const { request, log } = diagnosticFixture(result.failure);
+  const response = await request("/typed/private");
+  expect(response.status).toBe(503);
+  expect(log.mock.calls).toEqual([["http.schema_mismatch", "$[*][*]", {
+    requestId: response.headers.get("x-request-id"), source: "failure", method: "POST", route: "/typed/:id",
+  }]]);
+});
+
+it("keeps throttles, route misses and interruption quiet", async () => {
+  const { request, log } = diagnosticFixture();
+  const limited = await request("/limited");
+  expect(limited.status).toBe(429);
+  expect(limited.headers.get("retry-after")).toBe("17");
+  expect(await limited.json()).toEqual({ error: "rate-limited", reason: "busy", retry_after: 17 });
+  expect((await request("/missing")).status).toBe(404);
+  const interrupted = await request("/interrupt");
+  expect(interrupted.status).toBe(503);
+  expect(await interrupted.text()).toBe("");
+  expect(log).not.toHaveBeenCalled();
+});

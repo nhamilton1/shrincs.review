@@ -139,5 +139,7 @@ it("logs only static field paths on schema defects, masking record keys and inpu
   expect(await Effect.runPromise(Effect.flip(decode(clientResponse(response))))).toEqual({
     error: "unavailable", reason: "internal-error",
   });
-  expect(log.mock.calls).toEqual([["http.schema_mismatch", "$.rates[*].version"]]);
+  expect(log.mock.calls).toEqual([["http.schema_mismatch", "$.rates[*].version", {
+    requestId: response.headers.get("x-request-id"), source: "defect", method: "GET", route: "/drift",
+  }]]);
 });

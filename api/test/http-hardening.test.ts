@@ -116,7 +116,9 @@ describe("error logging and typed-failure middleware coverage (C08, #4905225709)
       const res = await env.req("GET", "/api/v1/status");
       expect(res.status).toBe(503);
       expect(await res.json()).toEqual({ error: "unavailable", reason: "internal-error" });
-      expect(errorSpy.mock.calls).toEqual([["http.schema_mismatch", "$.limits.rates.version"]]);
+      expect(errorSpy.mock.calls).toEqual([["http.schema_mismatch", "$.limits.rates.version", {
+        requestId: res.headers.get("x-request-id"), source: "defect", method: "GET", route: "/api/v1/status",
+      }]]);
     } finally {
       errorSpy.mockRestore();
     }
@@ -136,8 +138,10 @@ describe("error logging and typed-failure middleware coverage (C08, #4905225709)
     const { handler, dispose, ready } = HttpRouter.toWebHandler(routes, { disableLogger: true });
     try {
       await ready();
+      const ids = [];
       for (const path of ["/api/v1/admin/sql-fail", "/api/v1/admin/schema-fail"]) {
         const res = await handler(new Request(`http://localhost${path}`));
+        ids.push(res.headers.get("x-request-id"));
         expect(res.status, path).toBe(503);
         expect(res.headers.get("x-request-id")).toMatch(/^req_[A-Za-z0-9_-]+$/);
         expect(res.headers.get("x-content-type-options")).toBe("nosniff");
@@ -147,8 +151,12 @@ describe("error logging and typed-failure middleware coverage (C08, #4905225709)
         expect(await res.json()).toEqual({ error: "unavailable", reason: "internal-error" });
       }
       expect(errorSpy.mock.calls).toEqual([
-        [expect.any(CustomSqlError)],
-        ["http.schema_mismatch", "$[0][*].id"],
+        ["http.unexpected_failure", {
+          requestId: ids[0], source: "failure", method: "GET", route: "/api/v1/admin/sql-fail",
+        }],
+        ["http.schema_mismatch", "$[0][*].id", {
+          requestId: ids[1], source: "failure", method: "GET", route: "/api/v1/admin/schema-fail",
+        }],
       ]);
     } finally {
       errorSpy.mockRestore();
