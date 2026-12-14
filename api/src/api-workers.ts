@@ -27,7 +27,7 @@ interface ApiWorkers {
   contentIntervalSeconds?: number;
   exportData?: () => void;
   /** Check recorded-open pull requests against GitHub (pr-reconcile.ts). Resolves when the pass is over. */
-  reconcilePrs?: (shutdown: AbortSignal) => Promise<unknown>;
+  reconcilePrs?: (shutdown: AbortSignal) => Promise<unknown> | Effect.Effect<unknown, Cause.UnknownError>;
   reconcileIntervalSeconds?: number;
 }
 
@@ -167,7 +167,10 @@ export const startApiWorkers = Effect.fn("startApiWorkers")(function* (jobs: Api
     // One pass at a time: the first starts an interval after start, the next an interval after the last one ended.
     const seconds = jobs.reconcileIntervalSeconds;
     const interval = seconds !== undefined && Number.isFinite(seconds) ? Math.max(30, seconds) : 300;
-    const pass = monitor("pr-reconcile", Effect.tryPromise(() => reconcilePrs(shutdown.signal)));
+    const pass = monitor("pr-reconcile", Effect.gen(function* () {
+      const job = yield* Effect.try(() => reconcilePrs(shutdown.signal));
+      yield* (Effect.isEffect(job) ? job : Effect.tryPromise(() => job));
+    }));
     yield* Effect.forkScoped(Effect.schedule(pass, Schedule.spaced(interval * 1000)));
   }
 });

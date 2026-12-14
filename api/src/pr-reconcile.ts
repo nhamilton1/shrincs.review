@@ -4,6 +4,7 @@
 // blocks new leases after `attention_block_hours`, and a task whose work merged stays `awaiting-outcome`. Nothing the
 // author can do clears it. This worker asks GitHub for the state of a few recorded-open pull requests on a timer and
 // applies the `pr.merged` or `pr.closed` event that was missed. Reads only: `GET /repos/<repo>/pulls/<n>`.
+import { Effect, Result } from "effect";
 import type { Ctx } from "./context.ts";
 import { all } from "./db.ts";
 import { GITHUB_TIMEOUT_MS, type ReadCredential } from "./github.ts";
@@ -75,69 +76,81 @@ export interface ReconcileResult {
   asked: number;
   merged: number[];
   closed: number[];
-  /** Lookups that failed; the pass stops at the first one. */
+  /** Read failures stop the pass; local application failures count only against their row. */
   failed: number;
 }
 
-/**
- * One pass. Each lookup awaits GitHub; each state change is the same synchronous `pr.merged` / `pr.closed` event the
- * webhook would have posted, applied only if the row is still `open` when the answer arrives. Never throws.
- */
-export async function reconcilePrs(ctx: Ctx, reader: PullReader, checked: CheckedAt, signal?: AbortSignal, log: (line: string) => void = console.log): Promise<ReconcileResult> {
-  const res: ReconcileResult = { asked: 0, merged: [], closed: [], failed: 0 };
-  const allCandidates = reconcileCandidates(ctx, checked, Number.MAX_SAFE_INTEGER);
-  if (!allCandidates.length || signal?.aborted) return res;
-  let toAsk = allCandidates.slice(0, PR_RECONCILE.batch);
-  if (reader.openPullNumbers && allCandidates.length > 25) {
-    const openSet = await reader.openPullNumbers(signal).catch(() => null);
+// A webhook may have arrived during the read. Keep the recheck and event in one synchronous turn.
+function applyPullState(ctx: Ctx, checked: CheckedAt, pr: number, live: PullState | null, requestId: string, res: ReconcileResult) {
+  if (!live || live.state === "open") {
+    checked.set(pr, ctx.now().getTime());
+    return;
+  }
+  checked.delete(pr);
+  const row = all<{ state: string }>(ctx.db, "SELECT state FROM prs WHERE pr = ?", pr)[0];
+  if (row?.state !== "open") return;
+  if (live.merged) {
+    const mergedAt = live.merged_at && Number.isFinite(Date.parse(live.merged_at)) ? iso(new Date(live.merged_at)) : null;
+    handleEvent(ctx, { type: "pr.merged", pr, ...(mergedAt ? { merged_at: mergedAt } : {}) }, requestId);
+    res.merged.push(pr);
+  } else {
+    handleEvent(ctx, { type: "pr.closed", pr }, requestId);
+    res.closed.push(pr);
+  }
+}
+
+/** One sequential pull request reconciliation pass, interrupted with the worker scope. */
+export const reconcilePrsEffect = Effect.fn("reconcilePrsEffect")(
+  function* (ctx: Ctx, reader: PullReader, checked: CheckedAt, signal?: AbortSignal, log: (line: string) => void = console.log) {
+    const res: ReconcileResult = { asked: 0, merged: [], closed: [], failed: 0 };
     if (signal?.aborted) return res;
-    if (openSet) {
-      const checkedAt = ctx.now().getTime();
-      const missing: number[] = [];
-      for (const pr of allCandidates) {
-        if (openSet.has(pr)) checked.set(pr, checkedAt);
-        else missing.push(pr);
+    let candidates = yield* Effect.try(() => reconcileCandidates(ctx, checked, Number.MAX_SAFE_INTEGER));
+    if (!candidates.length || signal?.aborted) return res;
+    if (reader.openPullNumbers && candidates.length > 25) {
+      // Only a rejected listing falls back to individual reads. A synchronous throw fails the pass.
+      const open = yield* Effect.tryPromise(() => reader.openPullNumbers!(signal).catch(() => null));
+      if (signal?.aborted) return res;
+      if (open) {
+        candidates = yield* Effect.try(() => {
+          if (signal?.aborted) return [];
+          const checkedAt = ctx.now().getTime();
+          const missing: number[] = [];
+          for (const pr of candidates) {
+            if (open.has(pr)) checked.set(pr, checkedAt);
+            else missing.push(pr);
+          }
+          return missing;
+        });
       }
-      toAsk = missing.slice(0, PR_RECONCILE.batch);
     }
-  }
-  for (const pr of toAsk) {
-    if (signal?.aborted) break;
-    let live: PullState | null;
-    try {
+    for (const pr of candidates.slice(0, PR_RECONCILE.batch)) {
+      if (signal?.aborted) break;
       res.asked++;
-      live = await reader.pull(pr, signal);
-    } catch {
-      res.failed++;
-      break;
-    }
-    if (signal?.aborted) break;
-    const requestId = `pr-reconcile-${pr}-${ctx.now().getTime()}`;
-    try {
-      if (!live || live.state === "open") {
-        checked.set(pr, ctx.now().getTime());
-        continue;
+      const read = yield* Effect.result(Effect.tryPromise(() => reader.pull(pr, signal)));
+      if (Result.isFailure(read)) {
+        res.failed++;
+        break;
       }
-      checked.delete(pr);
-      // A webhook may have arrived while GitHub answered.
-      const row = all<{ state: string }>(ctx.db, "SELECT state FROM prs WHERE pr = ?", pr)[0];
-      if (row?.state !== "open") continue;
-      if (live.merged) {
-        const mergedAt = live.merged_at && Number.isFinite(Date.parse(live.merged_at)) ? iso(new Date(live.merged_at)) : null;
-        handleEvent(ctx, { type: "pr.merged", pr, ...(mergedAt ? { merged_at: mergedAt } : {}) }, requestId);
-        res.merged.push(pr);
-      } else {
-        handleEvent(ctx, { type: "pr.closed", pr }, requestId);
-        res.closed.push(pr);
-      }
-    } catch {
-      res.failed++;
+      yield* Effect.try(() => {
+        if (signal?.aborted) return;
+        const requestId = `pr-reconcile-${pr}-${ctx.now().getTime()}`;
+        try {
+          applyPullState(ctx, checked, pr, read.success, requestId, res);
+        } catch {
+          res.failed++;
+        }
+      });
     }
-  }
-  if (res.merged.length || res.closed.length || res.failed) {
-    log(JSON.stringify({ msg: "pr-reconcile.pass", asked: res.asked, merged: res.merged, closed: res.closed, failed: res.failed }));
-  }
-  return res;
+    if (res.merged.length || res.closed.length || res.failed) {
+      yield* Effect.try(() => log(JSON.stringify({ msg: "pr-reconcile.pass", ...res })));
+    }
+    return res;
+  },
+);
+
+/** Promise callers await an outstanding read even after abort; the pass discards its late answer. */
+export function reconcilePrs(...args: Parameters<typeof reconcilePrsEffect>): Promise<ReconcileResult> {
+  return Effect.runPromise(reconcilePrsEffect(...args).pipe(Effect.mapError((error) => error.cause)));
 }
 
 /** GitHub REST with the API's read credential. */

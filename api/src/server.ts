@@ -8,7 +8,7 @@ import { ContentSync, GitHubContentFetcher } from "./contentsync.ts";
 import { type Db, openDb } from "./db.ts";
 import { HttpGitHubClient } from "./github.ts";
 import { BrokerIssueFiler, brokerReadToken, lambdaInvoker } from "./issuefiler.ts";
-import { GitHubPullReader, PR_RECONCILE, reconcilePrs, type CheckedAt } from "./pr-reconcile.ts";
+import { GitHubPullReader, PR_RECONCILE, reconcilePrsEffect, type CheckedAt } from "./pr-reconcile.ts";
 import { BrokerPullOpener } from "./pullopener.ts";
 import { exportData } from "./snapshot.ts";
 import { systemClock } from "./util.ts";
@@ -141,7 +141,7 @@ export const serveApi = Effect.gen(function* () {
     contentIntervalSeconds: sync?.intervalSeconds,
     exportData: exportDir ? () => exportData(ctx, exportDir) : undefined,
     // Needs a GitHub read credential: anonymous reads are too few to spend here.
-    reconcilePrs: pullReader ? (shutdown) => reconcilePrs(ctx, pullReader, pullsChecked, shutdown) : undefined,
+    reconcilePrs: pullReader ? (shutdown) => reconcilePrsEffect(ctx, pullReader, pullsChecked, shutdown) : undefined,
     reconcileIntervalSeconds: PR_RECONCILE.intervalSeconds,
   });
   yield* Console.log(`task api listening on ${hostname}:${boundPort}`);
