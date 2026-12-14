@@ -1095,13 +1095,16 @@ export function answeredOrPendingTaskIds(ctx: Ctx): { answered: Set<string>; pen
       }
     }
   }
+  // Preserve node:sqlite's range error when reading an unsafe closing integer, even without a finding.
   for (const r of all<{ task: string; pstate: string; closing: number; finding_id: string | null }>(
     ctx.db,
     `SELECT l.task, COALESCE(p.state, 'open') AS pstate, s.closing, s.finding_id
      FROM submissions s
      JOIN leases l ON l.id = s.lease
      LEFT JOIN prs p ON p.pr = s.pr
-     WHERE COALESCE(p.state, 'open') IN ('open', 'merged')`,
+     WHERE (s.closing = 1 OR s.finding_id IS NOT NULL
+            OR (typeof(s.closing) = 'integer' AND s.closing NOT BETWEEN -9007199254740991 AND 9007199254740991))
+       AND COALESCE(p.state, 'open') IN ('open', 'merged')`,
   )) {
     if (r.pstate === "merged" && (r.closing === 1 || r.finding_id !== null)) answered.add(r.task);
     else if (r.pstate === "open" && (r.closing === 1 || r.finding_id !== null)) pending.add(r.task);
