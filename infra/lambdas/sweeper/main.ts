@@ -5,6 +5,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import * as Effect from "effect/Effect";
 import { loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import type { Issue } from "../../../checker/src/issues.ts";
@@ -127,6 +128,25 @@ export interface LambdaContext {
   getRemainingTimeInMillis?: () => number;
 }
 
+function loadMainArchive(gh: GitHubClient, sha: string, scratchDir?: string) {
+  const dir = join(scratchDir ?? tmpdir(), `sweeper-${sha}-${randomUUID()}`);
+  const readArchive = Effect.gen(function* () {
+    const archive = yield* Effect.tryPromise({ try: () => gh.downloadArchive(sha), catch: (e) => e });
+    yield* Effect.tryPromise({ try: () => extractTarGz(archive.body, dir), catch: (e) => e });
+    const issues: Issue[] = []; // malformed records are skipped, not fatal (CI rejects them at PR time)
+    return yield* Effect.try({
+      try: () => ({ sha, repo: loadRepo(dir, issues), policy: loadPolicy(dir) }),
+      catch: (e) => e,
+    });
+  });
+  // Propagate the read's Exit only after removal succeeds: a cleanup error wins as in JS finally.
+  return Effect.acquireUseRelease(
+    Effect.try({ try: () => mkdirSync(dir, { recursive: true }), catch: (e) => e }),
+    () => Effect.exit(readArchive),
+    () => Effect.try({ try: () => rmSync(dir, { recursive: true, force: true }), catch: (e) => e }),
+  ).pipe(Effect.flatten);
+}
+
 export function makeSweeperHandler(env: Record<string, string | undefined>, ports: SweeperPorts) {
   const e = readEnv(REQUIRED_ENV, OPTIONAL_ENV, { ...env, CONTENT_REPO: env.CONTENT_REPO ?? DEFAULT_REPO });
   const config = configFromEnv({ ...env, CONTENT_REPO: e.CONTENT_REPO });
@@ -145,15 +165,7 @@ export function makeSweeperHandler(env: Record<string, string | undefined>, port
       github: githubPort(gh, e.CONTENT_REPO),
       loadMain: async () => {
         const sha = await gh.getBranchSha(branch); // BaseBranchMissingError until main exists (ADR 5062)
-        const dir = join(ports.scratchDir ?? tmpdir(), `sweeper-${sha}-${randomUUID()}`);
-        mkdirSync(dir, { recursive: true });
-        try {
-          await extractTarGz((await gh.downloadArchive(sha)).body, dir);
-          const issues: Issue[] = []; // malformed records are skipped, not fatal (CI rejects them at PR time)
-          return { sha, repo: loadRepo(dir, issues), policy: loadPolicy(dir) };
-        } finally {
-          rmSync(dir, { recursive: true, force: true });
-        }
+        return Effect.runPromise(loadMainArchive(gh, sha, ports.scratchDir));
       },
       state: {
         getObject: async () => (await ports.store.get(e.CHECKPOINT_BUCKET, config.checkpointKey))?.toString("utf8"),

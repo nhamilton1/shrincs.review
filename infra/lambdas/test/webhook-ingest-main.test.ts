@@ -1,6 +1,6 @@
 // End-to-end-ish: a signed GitHub webhook through the webhook-ingest Lambda handler with fakes, reaching a fake
 // Task API that verifies the internal HMAC with the shared `verifyInternal`.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { verifyInternal } from "../../../checker/src/internal-hmac.ts";
 import { FakeInvoker, MemoryObjectStore, MemoryQueue, StaticSecrets, fakeFetch, jsonResponse } from "../lib/fakes.ts";
 import { SITE_TRIGGERS, bodyHash, signGithub, sideRoutesFor, toApiEvent } from "../webhook-ingest/core.ts";
@@ -342,6 +342,56 @@ describe("webhook-ingest dedup and replay protection", () => {
     expect(JSON.parse((await noIds.h(event("pull_request", labeled({ id: 999, login: "shrincs-review-bot[bot]" }), "c-3"))).body).outcome).toBe("ignored-bot-label");
     expect(parseBotSenderIds(undefined)).toBeUndefined();
     expect(() => parseBotSenderIds("12,abc")).toThrow(/numeric/);
+  });
+
+  it("S3Dedup reuses the original conditional create exactly once when the lock vanishes", async () => {
+    const store = new MemoryObjectStore();
+    const create = vi.spyOn(store, "putIfAbsent").mockResolvedValueOnce(false);
+    const read = vi.spyOn(store, "getVersioned");
+    const now = vi.fn(() => 100);
+    const worker = new S3Dedup(store, "b", 10, now);
+    const h = bodyHash("vanished");
+    expect(await worker.acquire(h)).toBe(true);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[1]).toEqual(create.mock.calls[0]);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(now).toHaveBeenCalledTimes(1);
+    await worker.release(h);
+    expect(store.objects.size).toBe(0);
+  });
+
+  it("S3Dedup propagates read errors without recreating the lock or repeating a failed release", async () => {
+    const store = new MemoryObjectStore();
+    const create = vi.spyOn(store, "putIfAbsent");
+    const failure = new Error("lock read failed");
+    const read = vi.spyOn(store, "getVersioned").mockRejectedValue(failure);
+    const h = bodyHash("read outage");
+    const holder = new S3Dedup(store, "b");
+    expect(await holder.acquire(h)).toBe(true);
+    expect(read).not.toHaveBeenCalled();
+    await expect(new S3Dedup(store, "b").acquire(h)).rejects.toBe(failure);
+    expect(create).toHaveBeenCalledTimes(2);
+    await expect(holder.release(h)).rejects.toBe(failure);
+    await holder.release(h);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(store.objects.size).toBe(1);
+  });
+
+  it("S3Dedup checks TTL after reading and never falls back to delete when release loses its ETag race", async () => {
+    const store = new MemoryObjectStore();
+    const h = bodyHash("expiry");
+    const key = `dedup/${h}/lock`;
+    await store.put("b", key, JSON.stringify({ at: 100, owner: "old" }));
+    const now = vi.fn(() => 110).mockReturnValueOnce(109);
+    const worker = new S3Dedup(store, "b", 10, now);
+    expect(await worker.acquire(h)).toBe(true);
+    expect(now).toHaveBeenCalledTimes(2);
+    const held = store.objects.get(`b/${key}`)!;
+    expect(JSON.parse(held.body.toString()).at).toBe(109);
+    const remove = vi.spyOn(store, "deleteIfMatch").mockResolvedValue(false);
+    await worker.release(h);
+    expect(remove).toHaveBeenCalledExactlyOnceWith("b", key, held.etag);
+    expect(store.objects.get(`b/${key}`)).toBe(held);
   });
 
   it("(e) S3Dedup eliminates TOCTOU races on concurrent stale takeover, vanish-during-check, and slow-holder release", async () => {

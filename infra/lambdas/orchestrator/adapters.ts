@@ -1,6 +1,7 @@
 // Real TaskApiPort / GithubPort for the orchestrator, built on the shared lib clients (infra/lambdas/lib).
 // User-written text read here (PR titles/bodies, graph node summaries) is wrapped in a REQ-572 envelope at once and
 // only ever reaches the reader step (REQ-578).
+import * as Effect from "effect/Effect";
 import { envelope } from "../../../checker/src/envelope.ts";
 import { parseFrontMatter } from "../../../checker/src/frontmatter.ts";
 import { parseBranch } from "../../../checker/src/pr.ts";
@@ -100,6 +101,28 @@ export interface GithubAdapterOptions {
   model: string;
 }
 
+// The client owns retry policy. Keep each dispatch lazy and preserve its rejection at the Promise port.
+function githubCall<A>(dispatch: () => Promise<A>) {
+  return Effect.tryPromise({ try: dispatch, catch: (cause) => cause });
+}
+
+function graphNode(file: { name: string; path: string }, text: string | undefined): GraphNodeInput | undefined {
+  if (text === undefined) return;
+  let data: Record<string, unknown>;
+  try {
+    data = parseFrontMatter(text, file.path).data;
+  } catch {
+    return;
+  }
+  // The ID must be exactly the file stem and a well-formed concept ID; anything else is dropped (REQ-578).
+  const id = data.id;
+  if (id !== file.name.replace(/\.md$/, "") || !isNodeId(id, "concept")) return;
+  const summary = typeof data.summary === "string" ? data.summary : "";
+  const authors = Array.isArray(data.authors) && isPosInt(data.authors[0]) ? data.authors[0] : null;
+  const links = Array.isArray(data.links) ? data.links.length : 0;
+  return { object_id: id, inbound_links: 0, outbound_links: links, text: envelope(summary, id, authors) };
+}
+
 export class GithubAdapter implements GithubPort {
   private readonly branch: string;
   constructor(private readonly o: GithubAdapterOptions) {
@@ -136,28 +159,15 @@ export class GithubAdapter implements GithubPort {
   }
 
   /** Concept nodes (up to 30 per pass, to bound GitHub calls). The summary text is enveloped. */
-  async graphNodes(): Promise<GraphNodeInput[]> {
-    const files = (await this.gh.listDir(this.branch, "graph/concepts")).filter((e) => /^CON-[a-z0-9-]+\.md$/.test(e.name)).slice(0, MAX_GRAPH_NODES);
-    const out: GraphNodeInput[] = [];
-    for (const f of files) {
-      const text = await this.gh.getFileContent(this.branch, f.path);
-      if (text === undefined) continue;
-      let data: Record<string, unknown>;
-      try {
-        data = parseFrontMatter(text, f.path).data;
-      } catch {
-        continue;
-      }
-      // The ID must be exactly the file stem and a well-formed concept ID; anything else is dropped (REQ-578).
-      const stem = f.name.replace(/\.md$/, "");
-      const id = data.id;
-      if (id !== stem || !isNodeId(id, "concept")) continue;
-      const summary = typeof data.summary === "string" ? data.summary : "";
-      const authors = Array.isArray(data.authors) && isPosInt(data.authors[0]) ? data.authors[0] : null;
-      const links = Array.isArray(data.links) ? data.links.length : 0;
-      out.push({ object_id: id, inbound_links: 0, outbound_links: links, text: envelope(summary, id, authors) });
-    }
-    return out;
+  graphNodes(): Promise<GraphNodeInput[]> {
+    return Effect.runPromise(Effect.gen({ self: this }, function* () {
+      const entries = yield* githubCall(() => this.gh.listDir(this.branch, "graph/concepts"));
+      const files = entries.filter((e) => /^CON-[a-z0-9-]+\.md$/.test(e.name)).slice(0, MAX_GRAPH_NODES);
+      const nodes = yield* Effect.forEach(files, (file) =>
+        Effect.map(githubCall(() => this.gh.getFileContent(this.branch, file.path)), (text) => graphNode(file, text)),
+        { concurrency: 1 });
+      return nodes.filter((node) => node !== undefined);
+    }));
   }
 
   async setLabel(target: { type: "issue" | "pr" | "discussion"; number: number }, op: "add" | "remove", label: string): Promise<void> {
@@ -167,17 +177,25 @@ export class GithubAdapter implements GithubPort {
   }
 
   /** One commit on a new `orchestrator/**` branch (tree → commit → ref), then the PR. */
-  async openPr(pr: PrExec): Promise<number> {
-    if (!pr.branch.startsWith("orchestrator/")) throw new Error("openPr: branch outside orchestrator/**");
-    const base = await this.gh.getRef(`heads/${this.branch}`);
-    const tree = await this.gh.request<{ sha: string }>("POST", this.repoPath("/git/trees"), {
-      body: { base_tree: base, tree: pr.files.map((f) => ({ path: f.path, mode: "100644", type: "blob", content: f.content })) },
-    });
-    const who = this.o.committer ?? { name: "shrincs-review-orchestrator[bot]", email: "shrincs-review-orchestrator[bot]@users.noreply.github.com" };
-    const message = `${pr.title}\n\nAgent: shrincs-review-orchestrator/${this.o.model}\nTask: none\nSigned-off-by: ${who.name} <${who.email}>\n`;
-    const commit = await this.gh.request<{ sha: string }>("POST", this.repoPath("/git/commits"), { body: { message, tree: tree.data.sha, parents: [base], author: who, committer: who } });
-    await this.gh.request("POST", this.repoPath("/git/refs"), { body: { ref: `refs/heads/${pr.branch}`, sha: commit.data.sha } });
-    const created = await this.gh.request<{ number: number }>("POST", this.repoPath("/pulls"), { body: { title: pr.title, head: pr.branch, base: this.branch, body: pr.body, maintainer_can_modify: false } });
-    return created.data.number;
+  openPr(pr: PrExec): Promise<number> {
+    return Effect.runPromise(Effect.gen({ self: this }, function* () {
+      if (!pr.branch.startsWith("orchestrator/")) return yield* Effect.fail(new Error("openPr: branch outside orchestrator/**"));
+      const base = yield* githubCall(() => this.gh.getRef(`heads/${this.branch}`));
+      const tree = yield* githubCall(() => this.gh.request<{ sha: string }>("POST", this.repoPath("/git/trees"), {
+        body: { base_tree: base, tree: pr.files.map((f) => ({ path: f.path, mode: "100644", type: "blob", content: f.content })) },
+      }));
+      const who = this.o.committer ?? { name: "shrincs-review-orchestrator[bot]", email: "shrincs-review-orchestrator[bot]@users.noreply.github.com" };
+      const message = `${pr.title}\n\nAgent: shrincs-review-orchestrator/${this.o.model}\nTask: none\nSigned-off-by: ${who.name} <${who.email}>\n`;
+      const commit = yield* githubCall(() => this.gh.request<{ sha: string }>("POST", this.repoPath("/git/commits"), {
+        body: { message, tree: tree.data.sha, parents: [base], author: who, committer: who },
+      }));
+      yield* githubCall(() => this.gh.request("POST", this.repoPath("/git/refs"), {
+        body: { ref: `refs/heads/${pr.branch}`, sha: commit.data.sha },
+      }));
+      const created = yield* githubCall(() => this.gh.request<{ number: number }>("POST", this.repoPath("/pulls"), {
+        body: { title: pr.title, head: pr.branch, base: this.branch, body: pr.body, maintainer_can_modify: false },
+      }));
+      return created.data.number;
+    }));
   }
 }

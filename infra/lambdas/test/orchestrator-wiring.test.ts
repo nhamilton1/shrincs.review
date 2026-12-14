@@ -4,7 +4,7 @@ import { ConverseCommand } from "@aws-sdk/client-bedrock-runtime";
 import { GetItemCommand } from "@aws-sdk/client-dynamodb";
 import { InvokeCommand } from "@aws-sdk/client-lambda";
 import { GetSecretValueCommand } from "@aws-sdk/client-secrets-manager";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { verifyInternal } from "../../../checker/src/internal-hmac.ts";
 import { BrokerTokenSource } from "../lib/broker-client.ts";
 import { FakeInvoker, fakeFetch, jsonResponse, StaticSecrets, type FakeRequest } from "../lib/fakes.ts";
@@ -26,21 +26,21 @@ const CREDS = { accessKeyId: "AKIDEXAMPLE", secretAccessKey: "secret" };
 
 // ---------------------------------------------------------------- a local CONNECT proxy that records targets
 
-let proxy: Server;
-let proxyUrl = "";
-const tunnels: string[] = [];
-beforeAll(async () => {
-  proxy = createServer((_req, res) => res.writeHead(403).end());
-  proxy.on("connect", (req, socket) => {
-    tunnels.push(String(req.url));
-    socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"); // deny: nothing leaves the test
-  });
-  await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", () => r()));
-  proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
-});
-afterAll(() => new Promise<void>((r) => proxy.close(() => r())));
-
 describe("egress proxy configuration (lib/proxy.ts)", () => {
+  let proxy: Server;
+  let proxyUrl = "";
+  const tunnels: string[] = [];
+  beforeAll(async () => {
+    proxy = createServer((_req, res) => res.writeHead(403).end());
+    proxy.on("connect", (req, socket) => {
+      tunnels.push(String(req.url));
+      socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"); // deny: nothing leaves the test
+    });
+    await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", () => r()));
+    proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+  });
+  afterAll(() => new Promise<void>((r) => proxy.close(() => r())));
+
   it("reads HTTPS_PROXY / NO_PROXY and fails closed on bad values", () => {
     expect(proxyConfig({})).toBeNull();
     expect(proxyConfig({ HTTPS_PROXY: "http://10.42.1.5:3128", NO_PROXY: "dynamodb.us-east-1.amazonaws.com, .s3.amazonaws.com" })).toEqual({ url: "http://10.42.1.5:3128/", noProxy: ["dynamodb.us-east-1.amazonaws.com", ".s3.amazonaws.com"] });
@@ -149,8 +149,33 @@ describe("TaskApiAdapter", () => {
 });
 
 describe("GithubAdapter", () => {
+  const R = "/repos/shrincsnet/shrincs.review";
+  const pr: PrExec = { kind: "pr", sub_pass: "task-refiner", proposal: "task-split", objects: ["TASK-000001"], branch: "orchestrator/sched-20261210T13/1", title: "orchestrator sched-20261210T13: task-split TASK-000001", body: "b", files: [{ path: "tasks/proposals/orchestrator-sched-20261210T13-1.md", content: "---\n---\n" }] };
+  const paths = ["/git/trees", "/git/commits", "/git/refs", "/pulls"];
+
+  it("stops before writing when the base ref lookup rejects", async () => {
+    const f = fakeFetch();
+    const { gh } = clients(f);
+    const failure = new Error("ref failed");
+    const lookup = vi.spyOn(gh, "getRef").mockRejectedValue(failure);
+    await expect(new GithubAdapter({ github: () => gh, model: "m" }).openPr(pr)).rejects.toBe(failure);
+    expect(lookup).toHaveBeenCalledExactlyOnceWith("heads/main");
+    expect(f.requests).toHaveLength(0);
+  });
+
+  it.each(paths)("stops at %s and preserves the rejection without replay", async (path) => {
+    const failure = new Error("dispatch failed");
+    const f = fakeFetch((r) => {
+      if (r.url.pathname === `${R}${path}`) throw failure;
+      return jsonResponse({ object: { sha: "base1" }, sha: "created" });
+    });
+    const { gh } = clients(f);
+    const a = new GithubAdapter({ github: () => gh, model: "m" });
+    await expect(a.openPr(pr)).rejects.toBe(failure);
+    expect(f.requests.map((r) => r.url.pathname.slice(R.length))).toEqual(["/git/ref/heads/main", ...paths.slice(0, paths.indexOf(path) + 1)]);
+  });
+
   it("opens a PR as tree → commit → ref → pull on orchestrator/**, and sets labels", async () => {
-    const R = "/repos/shrincsnet/shrincs.review";
     const f = fakeFetch(
       (r) => (r.url.pathname === `${R}/git/ref/heads/main` ? jsonResponse({ object: { sha: "base1" } }) : undefined),
       (r) => (r.url.pathname === `${R}/git/trees` ? jsonResponse({ sha: "tree1" }, 201) : undefined),
@@ -161,14 +186,17 @@ describe("GithubAdapter", () => {
     );
     const { gh } = clients(f);
     const a = new GithubAdapter({ github: () => gh, model: "us.anthropic.claude-opus-5-5" });
-    const pr: PrExec = { kind: "pr", sub_pass: "task-refiner", proposal: "task-split", objects: ["TASK-000001"], branch: "orchestrator/sched-20261210T13/1", title: "orchestrator sched-20261210T13: task-split TASK-000001", body: "b", files: [{ path: "tasks/proposals/orchestrator-sched-20261210T13-1.md", content: "---\n---\n" }] };
     expect(await a.openPr(pr)).toBe(77);
-    const body = (p: string) => JSON.parse(f.requests.find((r) => r.url.pathname === `${R}${p}` && r.method === "POST")?.body ?? "{}");
-    expect(body("/git/trees")).toMatchObject({ base_tree: "base1", tree: [{ path: pr.files[0]?.path, mode: "100644", type: "blob" }] });
-    expect(body("/git/commits").message).toMatch(/\n\nAgent: shrincs-review-orchestrator\/us\.anthropic\.claude-opus-5-5\nTask: none\nSigned-off-by: /);
-    expect(body("/git/refs")).toEqual({ ref: "refs/heads/orchestrator/sched-20261210T13/1", sha: "commit1" });
-    expect(body("/pulls")).toMatchObject({ head: pr.branch, base: "main", title: pr.title });
-    await expect(a.openPr({ ...pr, branch: "main" })).rejects.toThrow();
+    await expect(a.openPr({ ...pr, branch: "main" })).rejects.toThrow("openPr: branch outside orchestrator/**");
+    const bot = { name: "shrincs-review-orchestrator[bot]", email: "shrincs-review-orchestrator[bot]@users.noreply.github.com" };
+    const message = `${pr.title}\n\nAgent: shrincs-review-orchestrator/us.anthropic.claude-opus-5-5\nTask: none\nSigned-off-by: ${bot.name} <${bot.email}>\n`;
+    expect(f.requests.map((r) => [r.method, r.url.pathname, r.body])).toEqual([
+      ["GET", `${R}/git/ref/heads/main`, ""],
+      ["POST", `${R}/git/trees`, JSON.stringify({ base_tree: "base1", tree: [{ path: pr.files[0]?.path, mode: "100644", type: "blob", content: "---\n---\n" }] })],
+      ["POST", `${R}/git/commits`, JSON.stringify({ message, tree: "tree1", parents: ["base1"], author: bot, committer: bot })],
+      ["POST", `${R}/git/refs`, JSON.stringify({ ref: `refs/heads/${pr.branch}`, sha: "commit1" })],
+      ["POST", `${R}/pulls`, JSON.stringify({ title: pr.title, head: pr.branch, base: "main", body: "b", maintainer_can_modify: false })],
+    ]);
     await a.setLabel({ type: "pr", number: 5 }, "add", "triage:needs-info");
     await a.setLabel({ type: "pr", number: 5 }, "remove", "triage:needs-info");
     expect(f.requests.filter((r) => r.url.pathname.startsWith(`${R}/issues/5/labels`)).map((r) => r.method)).toEqual(["POST", "DELETE"]);
@@ -194,6 +222,33 @@ describe("makeOrchestrator wiring", () => {
 });
 
 describe("GithubAdapter.graphNodes ID checks", () => {
+  const dir = "/repos/shrincsnet/shrincs.review/contents/graph/concepts";
+  const names = Array.from({ length: 31 }, (_, i) => `CON-node-${i}.md`);
+  const entries = ["README.md", ...names].map((name) => ({ name, path: `graph/concepts/${name}`, type: "file", size: 1 }));
+
+  it("reads only the first 30 matching files, counting missing and malformed files", async () => {
+    const f = fakeFetch((r) => {
+      if (r.url.pathname === dir) return jsonResponse(entries);
+      if (r.url.pathname === `${dir}/${names[0]}`) return jsonResponse({}, 404);
+      if (r.url.pathname === `${dir}/${names[1]}`) return new Response("bad front matter");
+      return new Response(`---\nid: ${r.url.pathname.slice(dir.length + 1, -3)}\n---\n`);
+    });
+    const { gh } = clients(f);
+    const nodes = await new GithubAdapter({ github: () => gh, model: "m" }).graphNodes();
+    expect(f.requests.map((r) => r.url.pathname)).toEqual([dir, ...names.slice(0, 30).map((name) => `${dir}/${name}`)]);
+    expect(nodes.map((n) => n.object_id)).toEqual(names.slice(2, 30).map((name) => name.slice(0, -3)));
+  });
+
+  it("stops on a rejected file read without starting later reads", async () => {
+    const failure = new Error("read failed");
+    const f = fakeFetch(() => jsonResponse(entries));
+    const { gh } = clients(f);
+    const read = vi.spyOn(gh, "getFileContent").mockResolvedValueOnce(undefined).mockRejectedValue(failure);
+    await expect(new GithubAdapter({ github: () => gh, model: "m" }).graphNodes()).rejects.toBe(failure);
+    expect(f.requests.map((r) => r.url.pathname)).toEqual([dir]);
+    expect(read.mock.calls).toEqual([["main", `graph/concepts/${names[0]}`], ["main", `graph/concepts/${names[1]}`]]);
+  });
+
   it("drops nodes whose front-matter id is not exactly the file stem and a valid concept ID", async () => {
     const R = "/repos/shrincsnet/shrincs.review/contents/graph/concepts";
     const files: Record<string, string> = {

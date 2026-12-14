@@ -7,10 +7,16 @@
 // IAM: s3:GetObject, s3:PutObject, s3:DeleteObject on dedup/*, and s3:ListBucket (prefix dedup/) so a missing key reads
 // as 404 rather than 403.
 import { randomUUID } from "node:crypto";
+import * as Effect from "effect/Effect";
 import type { ObjectStore, VersionedObjectStore } from "../lib/ports.ts";
 import type { DedupStore, Route } from "./core.ts";
 
 export const DEDUP_PREFIX = "dedup/";
+
+// Only a resolved false or missing object signals contention or absence. Preserve port failures verbatim.
+function lockRequest<A>(request: () => Promise<A>) {
+  return Effect.tryPromise({ try: request, catch: (cause) => cause });
+}
 
 function isVersioned(store: ObjectStore): store is VersionedObjectStore {
   return typeof (store as Partial<VersionedObjectStore>).getVersioned === "function"
@@ -50,50 +56,49 @@ export class S3Dedup implements DedupStore {
     return (await this.store.get(this.bucket, this.key(h, "done"))) !== undefined;
   }
 
-  async acquire(h: string): Promise<boolean> {
-    const k = this.key(h, "lock");
-    const owner = randomUUID();
-    const body = JSON.stringify({ at: this.now(), owner });
-    // Fast path: atomic conditional create (`If-None-Match: *`). 412 / 409 resolves false.
-    if (await this.store.putIfAbsent(this.bucket, k, body, { contentType: "application/json" })) {
-      this.owners.set(h, owner);
-      return true;
-    }
-    if (!isVersioned(this.store)) return false;
-    const cur = await this.store.getVersioned(this.bucket, k);
-    if (!cur) {
-      // Lock vanished between putIfAbsent and getVersioned: retry conditional create without ever deleting.
-      if (await this.store.putIfAbsent(this.bucket, k, body, { contentType: "application/json" })) {
-        this.owners.set(h, owner);
-        return true;
+  acquire(h: string): Promise<boolean> {
+    return Effect.runPromise(Effect.gen({ self: this }, function* () {
+      const key = this.key(h, "lock");
+      const owner = randomUUID();
+      const body = JSON.stringify({ at: this.now(), owner });
+      const { store, bucket } = this;
+      const create = lockRequest(() => store.putIfAbsent(bucket, key, body, { contentType: "application/json" }));
+      let acquired = yield* create;
+      if (!acquired && isVersioned(store)) {
+        const cur = yield* lockRequest(() => store.getVersioned(bucket, key));
+        if (!cur) {
+          // The lock vanished: try the same conditional create once, with the original timestamp and owner.
+          acquired = yield* create;
+        } else {
+          const { at } = parseLock(cur.body);
+          if (this.now() - at < this.lockTtlMs) return false;
+          // Only the observed expired version may be replaced. A competing takeover resolves false.
+          acquired = yield* lockRequest(() => store.putIfMatch(bucket, key, body, cur.etag, { contentType: "application/json" }));
+        }
       }
-      return false;
-    }
-    const { at } = parseLock(cur.body);
-    if (this.now() - at < this.lockTtlMs) return false;
-    // Abandoned lock: atomic ETag CAS takeover (`If-Match`). Concurrent takers lose with 412/409 and never clobber.
-    if (await this.store.putIfMatch(this.bucket, k, body, cur.etag, { contentType: "application/json" })) {
-      this.owners.set(h, owner);
-      return true;
-    }
-    return false;
+      if (acquired) this.owners.set(h, owner);
+      return acquired;
+    }));
   }
 
-  async release(h: string): Promise<void> {
-    const owner = this.owners.get(h);
-    this.owners.delete(h);
-    if (!owner) return;
-    const k = this.key(h, "lock");
-    if (isVersioned(this.store)) {
-      const cur = await this.store.getVersioned(this.bucket, k);
-      if (!cur) return;
-      if (parseLock(cur.body).owner !== owner) return;
-      if (this.store.deleteIfMatch) {
-        await this.store.deleteIfMatch(this.bucket, k, cur.etag);
-        return;
+  release(h: string): Promise<void> {
+    return Effect.runPromise(Effect.gen({ self: this }, function* () {
+      const owner = this.owners.get(h);
+      this.owners.delete(h);
+      if (!owner) return;
+      const key = this.key(h, "lock");
+      const { store, bucket } = this;
+      if (isVersioned(store)) {
+        const cur = yield* lockRequest(() => store.getVersioned(bucket, key));
+        if (!cur || parseLock(cur.body).owner !== owner) return;
+        const deleteIfMatch = store.deleteIfMatch;
+        if (deleteIfMatch) {
+          yield* lockRequest(() => deleteIfMatch.call(store, bucket, key, cur.etag));
+          return;
+        }
       }
-    }
-    await this.store.delete(this.bucket, k);
+      yield* lockRequest(() => store.delete(bucket, key));
+    }));
   }
 
   async routeDone(h: string, route: Route): Promise<boolean> {
