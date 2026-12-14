@@ -419,7 +419,11 @@ export const REVIEWED_GRAVEYARD_KINDS: readonly string[] = ["null-result", "fail
 export function matchedObjectReviews(repo: RepoContent, ctx: DeriveContext): MatchedObjectReview[] {
   const sup = supersessions(repo);
   const bySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
-  for (const r of repo.reviews) bySubject.set(r.data.subject, [...(bySubject.get(r.data.subject) ?? []), r]);
+  for (const r of repo.reviews) {
+    const list = bySubject.get(r.data.subject);
+    if (list) list.push(r);
+    else bySubject.set(r.data.subject, [r]);
+  }
   const out: MatchedObjectReview[] = [];
   for (const n of reviewedObjects(repo)) {
     const id = n.data.id;
@@ -452,7 +456,11 @@ export function matchedObjectReviews(repo: RepoContent, ctx: DeriveContext): Mat
 export function mismatchedObjectReviews(repo: RepoContent, ctx: DeriveContext): MatchedObjectReview[] {
   const sup = supersessions(repo);
   const bySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
-  for (const r of repo.reviews) bySubject.set(r.data.subject, [...(bySubject.get(r.data.subject) ?? []), r]);
+  for (const r of repo.reviews) {
+    const list = bySubject.get(r.data.subject);
+    if (list) list.push(r);
+    else bySubject.set(r.data.subject, [r]);
+  }
   const out: MatchedObjectReview[] = [];
   for (const n of reviewedObjects(repo)) {
     const id = n.data.id;
@@ -487,7 +495,11 @@ export function mismatchedObjectReviews(repo: RepoContent, ctx: DeriveContext): 
 export function rejectedObjects(repo: RepoContent, ctx: DeriveContext): { subject: string; authors: number[] }[] {
   const sup = supersessions(repo);
   const bySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
-  for (const r of repo.reviews) bySubject.set(r.data.subject, [...(bySubject.get(r.data.subject) ?? []), r]);
+  for (const r of repo.reviews) {
+    const list = bySubject.get(r.data.subject);
+    if (list) list.push(r);
+    else bySubject.set(r.data.subject, [r]);
+  }
   const out: { subject: string; authors: number[] }[] = [];
   for (const n of reviewedObjects(repo)) {
     const id = n.data.id;
@@ -539,7 +551,11 @@ function cleanAuthors(a: unknown): number[] {
 export function acceptedObjects(repo: RepoContent, ctx: DeriveContext): AcceptedObject[] {
   const sup = supersessions(repo);
   const bySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
-  for (const r of repo.reviews) bySubject.set(r.data.subject, [...(bySubject.get(r.data.subject) ?? []), r]);
+  for (const r of repo.reviews) {
+    const list = bySubject.get(r.data.subject);
+    if (list) list.push(r);
+    else bySubject.set(r.data.subject, [r]);
+  }
   const out: AcceptedObject[] = [];
   const consider = (n: RecordFile<CommonFrontMatter>, event: string | undefined, links?: number) => {
     const id = n.data.id;

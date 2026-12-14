@@ -62,7 +62,14 @@ function isSettled(d: LedgerDraft): boolean {
  * set or adapter is then paid the policy's `vectors_by_outcome` / `adapter_by_outcome`).
  */
 function pointsLocked(ctx: Ctx): (subject: string) => number | null {
-  return (subject) => get<{ points_locked: number | null }>(ctx.db, "SELECT l.points_locked FROM lease_ids i JOIN leases l ON l.id = i.lease WHERE i.id = ?", subject)?.points_locked ?? null;
+  const byId = new Map<string, number>();
+  for (const row of all<{ id: string; points_locked: number }>(
+    ctx.db,
+    "SELECT i.id, l.points_locked FROM lease_ids i JOIN leases l ON l.id = i.lease WHERE l.points_locked IS NOT NULL",
+  )) {
+    byId.set(row.id, row.points_locked);
+  }
+  return (subject) => byId.get(subject) ?? null;
 }
 
 /**
@@ -135,15 +142,27 @@ function desiredFor(ctx: Ctx, repo: RepoContent, pp: PointsPolicy): LedgerDraft[
   ].filter(isSettled);
 }
 
-/** Latest not-yet-reversed row for the reversed (person, event, subject). */
-function reversalTarget(rows: LedgerRow[], d: LedgerDraft): number | null {
-  const event = d.note?.startsWith("reversal-of:") ? d.note.slice("reversal-of:".length) : undefined;
-  const reversed = new Set(rows.map((r) => r.reverses).filter((x): x is number => x !== null));
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const r = rows[i]!;
-    if (r.person === d.person && r.subject === d.subject && r.event === event && !reversed.has(r.seq)) return r.seq;
+/** Index of unreversed ledger rows by (person, event, subject), oldest to newest, for O(1) reversal targeting. */
+function buildReversalIndex(rows: LedgerRow[]): Map<string, number[]> {
+  const reversed = new Set<number>();
+  for (const r of rows) if (r.reverses !== null) reversed.add(r.reverses);
+  const byKey = new Map<string, number[]>();
+  for (const r of rows) {
+    if (reversed.has(r.seq)) continue;
+    const key = `${r.person}|${r.event}|${r.subject}`;
+    const list = byKey.get(key);
+    if (list) list.push(r.seq);
+    else byKey.set(key, [r.seq]);
   }
-  return null;
+  return byKey;
+}
+
+/** Pop the latest not-yet-reversed row for the reversed (person, event, subject). */
+function takeReversalTarget(index: Map<string, number[]>, d: LedgerDraft): number | null {
+  const event = d.note?.startsWith("reversal-of:") ? d.note.slice("reversal-of:".length) : undefined;
+  if (!event) return null;
+  const list = index.get(`${d.person}|${event}|${d.subject}`);
+  return list?.length ? list.pop()! : null;
 }
 
 type AgentBlock = Record<string, unknown>;
@@ -203,9 +222,10 @@ export function settleLedger(ctx: Ctx, repo: RepoContent, requestId: string): nu
   const delta = reconcileLedger(posted, desired, pp.version, { stands });
   const agentOf = agentLookup(repo);
   const bySeq = new Map(rows.map((r) => [r.seq, r]));
+  const revIndex = buildReversalIndex(rows);
   for (const d of delta) {
     // A take-back must point at the row it reverses, so the next settlement counts it (and never reverses twice).
-    const reverses = isReversalEvent(d.event) ? reversalTarget(rows, d) : null;
+    const reverses = isReversalEvent(d.event) ? takeReversalTarget(revIndex, d) : null;
     // A take-back carries the agent of the row it takes back; a row from before agents were recorded has none, so
     // the record on main is asked instead, under the event that was reversed.
     const reversed = reverses !== null ? bySeq.get(reverses) : undefined;

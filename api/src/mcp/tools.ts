@@ -524,7 +524,7 @@ function getDupIndex(c: Corpus): DupIndex {
     const seenNorms = new Set<string>();
     for (const t of rawTexts) {
       const norm = normaliseText(t);
-      const toks = tokens(t);
+      const toks = tokens(norm);
       texts.push({ norm, toks });
       if (norm && !seenNorms.has(norm)) {
         seenNorms.add(norm);
