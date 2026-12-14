@@ -1,4 +1,4 @@
-import type { GitHubClient } from "../lib/github.ts";
+import { parseLink, type GitHubClient } from "../lib/github.ts";
 
 const oid = /^[0-9a-f]{40}$/;
 
@@ -75,15 +75,25 @@ export async function liveQueueHead(gh: GitHubClient, group: QueueGroup): Promis
   return oid.test(pr.headRefOid) && pr.headRefOid !== group.sha ? pr.headRefOid : undefined;
 }
 
-/** Guard PR check writes: a partial queue listing cannot establish that a SHA is safe. */
+const MAX_QUEUE_REF_PAGES = 20;
+
+/** Guard PR check writes: follow any pagination and fail closed if the queue listing is truncated. */
 export async function isQueueTip(gh: GitHubClient, sha: string): Promise<boolean> {
   const path = `/repos/${gh.repo}/git/matching-refs/heads/gh-readonly-queue/main/`;
-  const { data, headers } = await gh.request<{ object: { sha: string } }[]>("GET", path, { query: { per_page: 100 } });
-  if (!Array.isArray(data)) throw new Error("Invalid merge queue ref listing");
-  for (const ref of data) {
-    if (!oid.test(ref.object.sha)) throw new Error("Invalid merge queue ref SHA");
-    if (ref.object.sha === sha) return true;
+  let next: string | undefined;
+  for (let page = 0; page < MAX_QUEUE_REF_PAGES; page++) {
+    const { data, headers } = next
+      ? await gh.request<{ object: { sha: string } }[]>("GET", path, { url: next })
+      : await gh.request<{ object: { sha: string } }[]>("GET", path, { query: { per_page: 100 } });
+    if (!Array.isArray(data)) throw new Error("Invalid merge queue ref listing");
+    for (const ref of data) {
+      if (!oid.test(ref?.object?.sha ?? "")) throw new Error("Invalid merge queue ref SHA");
+      if (ref.object.sha === sha) return true;
+    }
+    const link = headers.get("link");
+    if (!link) return false;
+    next = parseLink(link).next;
+    if (!next) return false;
   }
-  if (headers.has("link") || data.length >= 100) throw new Error("Incomplete merge queue ref listing");
-  return false;
+  throw new Error("Incomplete merge queue ref listing");
 }

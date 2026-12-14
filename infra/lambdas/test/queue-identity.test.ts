@@ -82,10 +82,29 @@ describe("isQueueTip", () => {
     expect(await isQueueTip(gh, head)).toBe(false);
   });
 
-  it("never clears a PR write on a partial listing or API failure", async () => {
+  it("accepts unpaginated listings over 100 refs and follows Link rel=next pagination", async () => {
+    const big = client(({ url }) => url.pathname === `/repos/${repo}/git/matching-refs/heads/gh-readonly-queue/main/`
+      ? jsonResponse(Array(123).fill({ object: { sha: parent } })) : undefined);
+    expect(await isQueueTip(big, head)).toBe(false);
+
+    let pages = 0;
+    const paged = client(({ url }) => {
+      if (url.pathname !== `/repos/${repo}/git/matching-refs/heads/gh-readonly-queue/main/`) return undefined;
+      pages++;
+      if (!url.searchParams.get("page")) {
+        return jsonResponse([{ object: { sha: parent } }], 200, { link: `<${url.origin}${url.pathname}?per_page=100&page=2>; rel="next"` });
+      }
+      return jsonResponse([{ object: { sha } }], 200, { link: `<${url.origin}${url.pathname}?per_page=100&page=1>; rel="prev"` });
+    });
+    expect(await isQueueTip(paged, sha)).toBe(true);
+    expect(pages).toBe(2);
+    expect(await isQueueTip(paged, head)).toBe(false);
+  });
+
+  it("never clears a PR write on a truncated listing, invalid entry, or API failure", async () => {
     for (const response of [
-      jsonResponse([], 200, { link: '<https://api.github.com/next>; rel="next"' }),
-      jsonResponse(Array(100).fill({ object: { sha } })),
+      jsonResponse([], 200, { link: '<https://api.github.test/repos/shrincsnet/shrincs.review/git/matching-refs/heads/gh-readonly-queue/main/?page=2>; rel="next"' }),
+      jsonResponse([], 200, { link: '<https://evil.example/next>; rel="next"' }),
       jsonResponse([{ object: {} }]),
       jsonResponse({}, 403),
     ]) {
