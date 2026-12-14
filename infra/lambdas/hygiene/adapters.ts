@@ -62,8 +62,9 @@ export class TrustedConfigLoader {
     }
     // A record-only merge advances main without changing any trusted YAML.
     const blobs = new Map<string, string>();
-    for (const dir of ["policy", "governance"]) {
-      const entries = await gh.listDir(sha, dir);
+    const dirs = ["policy", "governance"] as const;
+    const listings = await Promise.all(dirs.map(async (dir) => [dir, await gh.listDir(sha, dir)] as const));
+    for (const [dir, entries] of listings) {
       // Contents API listings at the 1,000-entry limit may be truncated.
       const files = entries.filter((e) => /^[a-z0-9-]+\.ya?ml$/.test(e.name));
       if (!files.length || entries.length >= 1000) throw new Error(`incomplete trusted directory listing: ${dir}`);
@@ -79,12 +80,17 @@ export class TrustedConfigLoader {
     }
     const root = join(this.scratch, `trusted-${randomUUID()}`);
     try {
-      for (const dir of ["policy", "governance"]) mkdirSync(join(root, dir), { recursive: true });
-      for (const path of blobs.keys()) {
-        const text = await gh.getFileContent(sha, path);
-        if (text === undefined) throw new Error(`missing trusted file: ${path}`);
-        writeFileSync(join(root, path), text);
-      }
+      for (const dir of dirs) mkdirSync(join(root, dir), { recursive: true });
+      const loaded = await Effect.runPromise(Effect.forEach([...blobs.keys()], (path) =>
+        Effect.tryPromise({
+          try: async () => {
+            const text = await gh.getFileContent(sha, path);
+            if (text === undefined) throw new Error(`missing trusted file: ${path}`);
+            return [path, text] as const;
+          },
+          catch: (e) => e,
+        }), { concurrency: 6 }));
+      for (const [path, text] of loaded) writeFileSync(join(root, path), text);
       const value: TrustedConfig = { sha, policy: loadPolicy(root), governance: loadGovernance(root) };
       this.cached = { value, at: this.now(), blobs };
       return value;
