@@ -650,6 +650,17 @@ describe("merge-queue", () => {
       expect(r1.pr_gate_requested).not.toContain(18);
       expect(r1.pr_gate_requested).not.toContain(2);
       expect(requested).toEqual(r1.pr_gate_requested);
+      // Fallback path: even when GraphQL listing lacks gateRuns, consider() still recovers up to 15 per scan.
+      requested.length = 0;
+      const origWithoutGate = deps.github.listOpenPulls.bind(deps.github);
+      deps.github.listOpenPulls = async (q) => {
+        const r = await origWithoutGate(q);
+        return { ...r, pulls: r.pulls.map((p) => ({ ...p, gateRuns: undefined })) };
+      };
+      const r2 = await mq.run({ time: "2026-12-12T18:05:00Z" });
+      expect(r2.pr_gate_requested?.length).toBeGreaterThan(0);
+      expect(r2.pr_gate_requested?.length).toBeLessThanOrEqual(15);
+      expect(r2.pr_gate_requested).not.toContain(18);
     } finally {
       clock.mockRestore();
     }

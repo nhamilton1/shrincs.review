@@ -112,7 +112,9 @@ export function githubPort(gh: GitHubClient, repo: string, warn: (msg: string, d
   return {
     listOpenPulls: async (q) => {
       type Page = { repository: { pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: OpenPullNode[] } } | null };
-      const read = () => gh.graphql<Page>(openPullsQuery(withGate), { owner, name, base: q.base, first: q.first, after: q.after ?? null, ...(withGate ? { gate: q.gateCheckName } : {}) });
+      const read = () => gh.graphql<Page>(openPullsQuery(withGate), {
+        owner, name, base: q.base, first: withGate ? Math.min(q.first, 50) : q.first, after: q.after ?? null, ...(withGate ? { gate: q.gateCheckName } : {}),
+      });
       const page = await read().catch((e: unknown) => {
         if (!withGate || !(e instanceof GitHubError) || e.status !== 200) throw e;
         withGate = false;

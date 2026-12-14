@@ -161,6 +161,8 @@ function relevantRemovals(removed: QueueRemoval[], passedAt: number, greenAt = p
 export class MergeQueue {
   private calls = 0;
   private attempts = 0;
+  private isScan = false;
+  private prGatesRequested = 0;
   /** PRs whose mergeability GitHub had not computed on the first look. */
   private unknown: QueueCandidate[] = [];
   constructor(private readonly d: MergeQueueDeps) {}
@@ -240,16 +242,7 @@ export class MergeQueue {
       const cap = 15;
       const offset = (turn * cap) % missingGate.length;
       const batch = missingGate.slice(offset).concat(missingGate.slice(0, offset)).slice(0, cap);
-      for (const p of batch) {
-        const requested = yield* Effect.result(Effect.tryPromise({ try: () => this.d.requestPrGate!(p), catch: (e) => e }));
-        if (Result.isSuccess(requested)) {
-          (res.pr_gate_requested ??= []).push(p.number);
-          this.d.log("merge-queue.pr-gate-requested", { pr: p.number, head_sha: p.head.sha });
-        } else {
-          const e = requested.failure;
-          this.d.log("merge-queue.pr-gate-request-failed", { pr: p.number, head_sha: p.head.sha, error: e instanceof Error ? e.message.slice(0, 200) : String(e) });
-        }
-      }
+      for (const p of batch) yield* this.requestMissingPrGate(p, res);
     }
     if (!candidates.length) return [];
     const window = Math.max(1, Math.floor((c.maxApiCalls - this.calls) / (CALLS_TO_UNKNOWN + CALLS_TO_ENQUEUE)));
@@ -314,6 +307,8 @@ export class MergeQueue {
   async run(ev: MergeQueueEvent = {}): Promise<MergeQueueResult> {
     this.calls = 0;
     this.attempts = 0;
+    this.prGatesRequested = 0;
+    this.isScan = !ev.kind && !ev.check && !ev.pr && !ev.review;
     this.unknown = [];
     const res: MergeQueueResult = { enqueued: [], skipped: {}, calls: 0, truncated: false };
     const admission = Effect.gen({ self: this }, function* () {
@@ -409,6 +404,20 @@ export class MergeQueue {
     });
   }
 
+  private readonly requestMissingPrGate = Effect.fnUntraced({ self: this }, function* (p: PullSummary & { updated_at?: string }, res: MergeQueueResult) {
+    if (!this.d.requestPrGate || this.prGatesRequested >= 15) return;
+    if (p.updated_at && Date.now() - Date.parse(p.updated_at) < 5 * 60_000) return;
+    this.prGatesRequested++;
+    const requested = yield* Effect.result(Effect.tryPromise({ try: () => this.d.requestPrGate!(p as OpenPull), catch: (e) => e }));
+    if (Result.isSuccess(requested)) {
+      (res.pr_gate_requested ??= []).push(p.number);
+      this.d.log("merge-queue.pr-gate-requested", { pr: p.number, head_sha: p.head.sha });
+    } else {
+      const e = requested.failure;
+      this.d.log("merge-queue.pr-gate-request-failed", { pr: p.number, head_sha: p.head.sha, error: e instanceof Error ? e.message.slice(0, 200) : String(e) });
+    }
+  });
+
   private readonly consider = Effect.fnUntraced({ self: this }, function* (p: QueueCandidate, res: MergeQueueResult, second = false) {
     const gh = this.d.github;
     const c = this.d.config;
@@ -422,7 +431,10 @@ export class MergeQueue {
     const gate = this.gateOf(runs, sha);
     // Older runs lack an external ID. Never let another PR's newer check clear a hold on a shared SHA.
     // A candidate discovered by its live tag must still have that binding when rechecked.
-    if (!gate || ((p.requireGateTag || gate.external_id) && gate.external_id !== `pr:${p.number}`)) return skip("gate-missing");
+    if (!gate || ((p.requireGateTag || gate.external_id) && gate.external_id !== `pr:${p.number}`)) {
+      if (this.isScan) yield* this.requestMissingPrGate(p as PullSummary & { updated_at?: string }, res);
+      return skip("gate-missing");
+    }
     if (gate.status !== "completed") return skip("gate-pending");
     if (gate.conclusion !== "success") return skip("gate-failed");
     const failed = failedChecks(runs, sha, c.gateCheckName, c.ignoredChecks);

@@ -407,7 +407,7 @@ describe("merge-queue main", () => {
     const r = await h({ source: "aws.events", time: "2026-12-12T12:00:00Z" });
     expect(r).toMatchObject({ enqueued: [6], skipped: { 1: "gate-failed", 2: "queued", 3: "not-mergeable", 4: "held", 5: "gate-failed" }, truncated: false });
     expect(r.calls).toBe(1 + 1 + 5); // the listing, PR 5's gate, PR 6 all the way
-    expect(seen).toEqual([{ gate: true, variables: { owner: REPO.split("/")[0], name: REPO.split("/")[1], base: "main", gate: "shrincs-gate", first: 100, after: null } }]);
+    expect(seen).toEqual([{ gate: true, variables: { owner: REPO.split("/")[0], name: REPO.split("/")[1], base: "main", gate: "shrincs-gate", first: 50, after: null } }]);
     expect(warned).toEqual([]);
 
     // A token that may not read checks through GraphQL: the listing is read again without them, and each gate
