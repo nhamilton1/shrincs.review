@@ -29,6 +29,8 @@ export interface OpenPull extends PullSummary {
   queued: boolean;
   /** The last two removals from the merge queue, oldest first. */
   removed: QueueRemoval[];
+  /** Last update timestamp (ISO 8601), used to avoid racing newly opened PR webhooks in the missing-gate backstop. */
+  updated_at?: string;
   /**
    * Every check run named `gateCheckName` on the head commit, from any App. Undefined when the listing could not
    * read all of them (more than it pages, or the token may not read checks through GraphQL).
@@ -113,4 +115,6 @@ export interface MergeQueueDeps {
    * It must not throw for a group that is gone; hygiene decides from GitHub.
    */
   requestGroupGate?(group: QueueGroup): Promise<void>;
+  /** Ask `hygiene` to evaluate an open PR whose initial gate run is missing. */
+  requestPrGate?(pr: OpenPull): Promise<void>;
 }

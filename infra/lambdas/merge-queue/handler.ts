@@ -59,6 +59,8 @@ export interface MergeQueueResult {
   base_missing?: true;
   /** PRs whose merge group had no gate run and for which the scan asked hygiene again (ADR 5034 backstop). */
   gate_requested?: number[];
+  /** Open PRs missing an initial gate run for which the scan asked hygiene to evaluate them. */
+  pr_gate_requested?: number[];
 }
 
 export interface MergeQueueEvent {
@@ -221,13 +223,35 @@ export class MergeQueue {
         Effect.map(({ pulls, next }) => [pulls, next ? Option.some(next) : Option.none()] as const),
       ),
     ).pipe(Stream.runCollect);
+    const missingGate: OpenPull[] = [];
+    const now = Date.now();
     const candidates = open.filter((p) => {
       const why = this.screen(p);
-      if (why) res.skipped[p.number] = why;
+      if (why) {
+        res.skipped[p.number] = why;
+        if (why === "gate-missing" && (!p.updated_at || now - Date.parse(p.updated_at) >= 5 * 60_000)) {
+          missingGate.push(p);
+        }
+      }
       return !why;
     });
-    if (!candidates.length) return [];
     const turn = time ? Math.floor(Date.parse(time) / SCAN_INTERVAL_MS) || 0 : 0;
+    if (this.d.requestPrGate && missingGate.length > 0) {
+      const cap = 15;
+      const offset = (turn * cap) % missingGate.length;
+      const batch = missingGate.slice(offset).concat(missingGate.slice(0, offset)).slice(0, cap);
+      for (const p of batch) {
+        const requested = yield* Effect.result(Effect.tryPromise({ try: () => this.d.requestPrGate!(p), catch: (e) => e }));
+        if (Result.isSuccess(requested)) {
+          (res.pr_gate_requested ??= []).push(p.number);
+          this.d.log("merge-queue.pr-gate-requested", { pr: p.number, head_sha: p.head.sha });
+        } else {
+          const e = requested.failure;
+          this.d.log("merge-queue.pr-gate-request-failed", { pr: p.number, head_sha: p.head.sha, error: e instanceof Error ? e.message.slice(0, 200) : String(e) });
+        }
+      }
+    }
+    if (!candidates.length) return [];
     const window = Math.max(1, Math.floor((c.maxApiCalls - this.calls) / (CALLS_TO_UNKNOWN + CALLS_TO_ENQUEUE)));
     const start = (turn * (candidates.length > window ? window : 1)) % candidates.length;
     return candidates.slice(start).concat(candidates.slice(0, start));

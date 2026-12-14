@@ -627,6 +627,34 @@ describe("merge-queue", () => {
     expect(configFromEnv(Object.fromEntries(REQUIRED_ENV.map((k) => [k, "x"]))).ignoredChecks).toEqual([]);
   });
 
+  it("recovers open gate-missing PRs in bounded rotating batches after the 5-minute grace period", async () => {
+    const oldTs = "2026-12-12T17:00:00Z";
+    const freshTs = "2026-12-12T17:58:00Z";
+    const prs = Array.from({ length: 18 }, (_, i) => pr(i + 1, { checks: [] }));
+    const requested: number[] = [];
+    const { mq, deps } = setup(prs);
+    const origList = deps.github.listOpenPulls.bind(deps.github);
+    deps.github.listOpenPulls = async (q) => {
+      const r = await origList(q);
+      return { ...r, pulls: r.pulls.map((p) => ({ ...p, updated_at: p.number === 18 ? freshTs : oldTs })) };
+    };
+    deps.requestPrGate = async (p) => {
+      if (p.number === 2) throw new Error("transient lambda error");
+      requested.push(p.number);
+    };
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-12T18:00:00Z"));
+    try {
+      const r1 = await mq.run({ time: "2026-12-12T18:00:00Z" });
+      // PR 18 is within the 5-minute grace period; PR 2 failed transiently without aborting the scan.
+      expect(r1.pr_gate_requested).toHaveLength(14);
+      expect(r1.pr_gate_requested).not.toContain(18);
+      expect(r1.pr_gate_requested).not.toContain(2);
+      expect(requested).toEqual(r1.pr_gate_requested);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("does not retry after a manual removal until a fresh gate result, even if another CI check finishes green", async () => {
     const p = pr(1, { removed: ["2026-12-12T12:01:00Z"], removedFor: ["manual"] });
     p.checks[0]!.completed_at = "2026-12-12T12:00:00Z";

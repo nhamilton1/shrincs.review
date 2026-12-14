@@ -43,7 +43,7 @@ const summary = (p: RawPull): PullSummary => ({
 });
 
 interface OpenPullNode {
-  number: number; id: string; isDraft: boolean; baseRefName: string; headRefName: string; headRefOid: string; mergeable: string;
+  number: number; id: string; isDraft: boolean; baseRefName: string; headRefName: string; headRefOid: string; mergeable: string; updatedAt?: string;
   labels: { nodes: { name: string }[] } | null;
   mergeQueueEntry: { state: string } | null;
   timelineItems: { nodes: { createdAt: string; reason?: string | null }[] };
@@ -63,7 +63,7 @@ export const openPullsQuery = (gate: boolean) => `query($owner: String!, $name: 
     pullRequests(states: OPEN, baseRefName: $base, first: $first, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number id isDraft baseRefName headRefName headRefOid mergeable
+        number id isDraft baseRefName headRefName headRefOid mergeable updatedAt
         labels(first: 50) { nodes { name } }
         mergeQueueEntry { state }
         timelineItems(last: 2, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { createdAt reason } } }
@@ -126,7 +126,7 @@ export function githubPort(gh: GitHubClient, repo: string, warn: (msg: string, d
           number: n.number, node_id: n.id, draft: n.isDraft, head: { sha: n.headRefOid, ref: n.headRefName }, base: { ref: n.baseRefName },
           labels: (n.labels?.nodes ?? []).map((l) => ({ name: l.name })),
           mergeable: n.mergeable === "MERGEABLE" ? true : n.mergeable === "CONFLICTING" ? false : null,
-          queued: !!n.mergeQueueEntry, removed: n.timelineItems.nodes.map((e) => ({ at: e.createdAt, reason: e.reason ?? null })), gateRuns: gateRuns(n),
+          queued: !!n.mergeQueueEntry, removed: n.timelineItems.nodes.map((e) => ({ at: e.createdAt, reason: e.reason ?? null })), updated_at: n.updatedAt, gateRuns: gateRuns(n),
         })),
         next: pageInfo.hasNextPage && pageInfo.endCursor ? pageInfo.endCursor : undefined,
       };
@@ -207,6 +207,20 @@ export function groupGateEvent(g: QueueGroup, baseRef: string, repo: string): No
   };
 }
 
+/**
+ * Rebuilt `pull_request.synchronize` event for an open PR whose initial hygiene webhook was missed.
+ * Hygiene reads all authoritative PR details from GitHub.
+ */
+export function prGateEvent(p: OpenPull, repo: string): NormalizedEvent {
+  return {
+    kind: "pull_request.synchronize", delivery: `merge-queue-pr-gate-${p.head.sha}`, repo, sender: { id: null, login: null },
+    pr: {
+      number: p.number, head_sha: p.head.sha, base_ref: p.base.ref, head_ref: p.head.ref, head_repo: null,
+      title: "", author_id: 0, author_login: "", state: "open", merged: false, merge_commit_sha: null,
+    },
+  };
+}
+
 export interface MergeQueuePorts {
   invoker: FunctionInvoker;
   tokens?: TokenSource;
@@ -223,6 +237,7 @@ export function makeMergeQueueHandler(env: Record<string, string | undefined>, p
   // Gate backstop (ADR 5034): only when the deployment names the hygiene function and lets this role invoke it.
   const hygiene = env.HYGIENE_FUNCTION_NAME;
   const requestGroupGate = hygiene ? (g: QueueGroup) => ports.invoker.invokeAsync(hygiene, groupGateEvent(g, config.baseRef, e.CONTENT_REPO)) : undefined;
+  const requestPrGate = hygiene ? (p: OpenPull) => ports.invoker.invokeAsync(hygiene, prGateEvent(p, e.CONTENT_REPO)) : undefined;
   let cachedPolicy: { at: number; globs: string[] } | undefined;
   const POLICY_CACHE_MS = 5 * 60_000;
   const run = async (event: MergeQueueEvent, gh: GitHubClient) => {
@@ -243,7 +258,7 @@ export function makeMergeQueueHandler(env: Record<string, string | undefined>, p
       if (text !== undefined) cachedPolicy = { at: now, globs };
     }
     const policy = { paths: { platform: globs } } as unknown as Policy;
-    return new MergeQueue({ config, github: githubPort(gh, e.CONTENT_REPO, (m, d) => log.warn(m, d)), isPlatformPath: (p) => isPlatformPath(p, policy), log: (m, d) => log.info(m, d), sleep: ports.sleep, requestGroupGate }).run(event ?? {});
+    return new MergeQueue({ config, github: githubPort(gh, e.CONTENT_REPO, (m, d) => log.warn(m, d)), isPlatformPath: (p) => isPlatformPath(p, policy), log: (m, d) => log.info(m, d), sleep: ports.sleep, requestGroupGate, requestPrGate }).run(event ?? {});
   };
   // Every admission needs REST reads. Coalesce webhook hints into the existing scheduled
   // scan only on confirmed core exhaustion. Never suppress the scan or its GraphQL gate backstop.
