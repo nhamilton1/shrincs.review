@@ -486,9 +486,9 @@ function mcpSdkError(): ApiError {
 }
 
 function closeMcpResource(resource: Server | WebStandardStreamableHTTPServerTransport) {
-  // A failed close must not turn an already completed report_bug into a retryable failure.
+  // Neither a failed close nor a throwing log sink may turn a committed write into a retryable failure.
   return Effect.tryPromise(() => resource.close()).pipe(
-    Effect.catch(() => Effect.logError("mcp.close_failed")),
+    Effect.catch(() => Effect.logError("mcp.close_failed").pipe(Effect.ignoreCause)),
   );
 }
 
