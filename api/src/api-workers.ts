@@ -1,4 +1,12 @@
-import { type Cause, Console, Effect, Fiber, Latch, Option, Queue, Schedule, Stream } from "effect";
+import * as Cause from "effect/Cause";
+import * as Console from "effect/Console";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Latch from "effect/Latch";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Schedule from "effect/Schedule";
+import * as Stream from "effect/Stream";
 import type { AutoReviewRuntime } from "./autoreview.ts";
 import type { ContentSync } from "./contentsync.ts";
 
@@ -23,16 +31,22 @@ interface ApiWorkers {
 const HTTP_DRAIN = "8 seconds";
 const WORKER_DRAIN = "5 seconds";
 
-// Keep the host's alert markers and recover per pass, so one failure can't retire a schedule.
-function monitor(stage: "sweep" | "dispatch" | "resettle" | "content-sync" | "export", task: Effect.Effect<unknown, Cause.UnknownError>) {
+type WorkerStage = "sweep" | "dispatch" | "resettle" | "content-sync" | "export";
+
+// The host matches the start of the line. Never inspect or stringify a thrown value.
+function monitor(stage: WorkerStage, task: Effect.Effect<unknown, Cause.UnknownError>, operation?: "trigger" | "drain" | "close") {
+  const alert = (error: "failure" | "defect") => {
+    const detail = JSON.stringify({ stage, operation, error });
+    if (stage === "dispatch" || stage === "resettle") return Console.log(`ALERT auto-review-failed ${detail}`);
+    if (stage === "content-sync") return Console.log(`ALERT content-sync-failed ${detail}`);
+    return Console.log(`ALERT api-worker-failed ${detail}`);
+  };
+  // Supervise one pass, not the whole consumer. A defect must not retire dispatch
+  // silently; only a fresh kick can start another pass. Preserve scope cancellation.
   return task.pipe(
     Effect.asVoid,
-    Effect.catch(({ cause }) => {
-      const detail = JSON.stringify({ stage, error: String(cause).slice(0, 300) });
-      if (stage === "dispatch" || stage === "resettle") return Console.log(`ALERT auto-review-failed ${detail}`);
-      if (stage === "content-sync") return Console.log(`ALERT content-sync-failed ${detail}`);
-      return Console.log(`ALERT api-worker-failed ${detail}`);
-    }),
+    Effect.catch(() => alert("failure")),
+    Effect.catchCauseIf((cause) => !Cause.hasInterruptsOnly(cause), () => alert("defect")),
   );
 }
 
@@ -85,7 +99,9 @@ export const startApiWorkers = Effect.fn("startApiWorkers")(function* (jobs: Api
     contentSync?.stop();
     const forceStop = Effect.tryPromise(async () => server.stop(true)).pipe(
       Effect.timeout("1 second"),
-      Effect.catch(() => Console.log("ALERT api-shutdown-failed: forced stop did not complete")),
+      Effect.catch((error) => Console.log(Cause.isTimeoutError(error)
+        ? "ALERT api-shutdown-failed: forced stop did not complete"
+        : "ALERT api-shutdown-failed: forced stop failed")),
     );
     let httpStopped = false;
     return Effect.gen(function* () {
@@ -94,9 +110,11 @@ export const startApiWorkers = Effect.fn("startApiWorkers")(function* (jobs: Api
         Effect.tap(() => Effect.sync(() => { httpStopped = true; })),
         Effect.andThen(requestsIdle.await),
         Effect.timeout(HTTP_DRAIN),
-        Effect.catch(() => Effect.gen(function* () {
+        Effect.catch((error) => Effect.gen(function* () {
           jobs.abortRequests?.();
-          yield* Console.log("ALERT api-shutdown-failed: http drain timed out");
+          yield* Console.log(Cause.isTimeoutError(error)
+            ? "ALERT api-shutdown-failed: http drain timed out"
+            : "ALERT api-shutdown-failed: http stop failed");
           if (!httpStopped) yield* forceStop;
         })),
       );
@@ -105,7 +123,7 @@ export const startApiWorkers = Effect.fn("startApiWorkers")(function* (jobs: Api
       yield* Effect.all([
         jobs.abortRequests ? requestsIdle.await : Effect.void,
         dispatching ? Fiber.await(dispatching) : Effect.void,
-        contentSync ? monitor("content-sync", Effect.tryPromise(() => contentSync.drain())) : Effect.void,
+        contentSync ? monitor("content-sync", Effect.tryPromise(() => contentSync.drain()), "drain") : Effect.void,
       ], { concurrency: "unbounded", discard: true }).pipe(
         Effect.timeout(WORKER_DRAIN),
         Effect.tap(() => Effect.sync(() => {
@@ -114,7 +132,7 @@ export const startApiWorkers = Effect.fn("startApiWorkers")(function* (jobs: Api
         Effect.catch(() => Effect.gen(function* () {
           yield* Console.log("ALERT api-shutdown-failed: worker drain timed out");
           if (jobs.retainResources) jobs.retainResources();
-          else if (contentSync?.close) yield* monitor("content-sync", Effect.tryPromise(() => contentSync.close!()));
+          else if (contentSync?.close) yield* monitor("content-sync", Effect.tryPromise(() => contentSync.close!()), "close");
         })),
       );
       yield* flushResettle;
@@ -133,7 +151,7 @@ export const startApiWorkers = Effect.fn("startApiWorkers")(function* (jobs: Api
   if (contentSync) {
     const seconds = jobs.contentIntervalSeconds;
     const interval = seconds !== undefined && Number.isFinite(seconds) ? Math.max(30, seconds) : 150;
-    const poll = monitor("content-sync", Effect.try(() => contentSync.trigger()));
+    const poll = monitor("content-sync", Effect.try(() => contentSync.trigger()), "trigger");
     yield* poll;
     yield* Effect.forkScoped(Effect.schedule(poll, Schedule.fixed(interval * 1000)));
   }
