@@ -79,7 +79,7 @@ const NOT_OFFERED = "(policy/dispatch.yaml single_answer_kinds)";
 describe("the repository policy (dispatch-5)", () => {
   it("covers all single-deliverable kinds and no kind that needs several independent people", () => {
     expect(POLICY.dispatch).toMatchObject({
-      version: "dispatch-7",
+      version: "dispatch-8",
       single_answer_kinds: [
         "lead-research", "proof-new", "proof-recheck", "crosstest-adapter",
         "model-section", "explainer-module", "graph-curation", "triage", "baseline-update",

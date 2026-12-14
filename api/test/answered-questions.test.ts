@@ -99,7 +99,7 @@ const SEVERAL_HOLDERS = { single_answer_kinds: [] };
 
 describe("the repository policy (dispatch-5)", () => {
   it("retires answered questions on merge and does not re-offer after already-reported, premise-doubtful or out-of-scope", () => {
-    expect(POLICY.dispatch).toMatchObject({ version: "dispatch-7", answered_retire_after: 0, no_reoffer_release_reasons: ["already-reported", "premise-doubtful", "out-of-scope"] });
+    expect(POLICY.dispatch).toMatchObject({ version: "dispatch-8", answered_retire_after: 0, no_reoffer_release_reasons: ["already-reported", "premise-doubtful", "out-of-scope"] });
   });
 });
 

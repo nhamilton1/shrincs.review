@@ -1,5 +1,5 @@
 # Next-task ordering (REQ-543). Applied in order; ties broken at random among the top candidates (REQ-592).
-version: dispatch-7
+version: dispatch-8
 order:
   - high-critical-review-slots
   - finding-review-slots
@@ -67,12 +67,12 @@ no_reoffer_release_reasons: [already-reported, premise-doubtful, out-of-scope]
 # leases already held finish and are paid.
 replenish:
   enabled: true
-  low_water: 200
-  target: 1000
+  low_water: 500
+  target: 2000
   questions_per_task: 100
   max_open_sourcing_tasks: 20
   per_person_concurrent: 1
-  per_person_tasks_per_day: 5
+  per_person_tasks_per_day: 10
   priority: 96
   area_pool: 12
   area_kinds: [SPC, COD]

@@ -10,7 +10,7 @@ describe("windowPolicy", () => {
   const policy = loadPolicy(ROOT);
 
   it("reads the shipped block (dispatch-7)", () => {
-    expect(policy.dispatch.version).toBe("dispatch-7");
+    expect(policy.dispatch.version).toBe("dispatch-8");
     expect(windowPolicy(policy)).toEqual({ enabled: true, size: 500, refill_below: 300, kinds: ["lead-research"], check_interval_seconds: 15 });
   });
 

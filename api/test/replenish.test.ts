@@ -83,7 +83,7 @@ const ask = (env: TestEnv, token: string, body: Record<string, unknown>) => env.
 describe("the shipped policy", () => {
   it("turns the rule on; the shared test policy turns it off", () => {
     const shipped = loadPolicy(REAL_ROOT);
-    expect(replenishPolicy(shipped)).toMatchObject({ enabled: true, low_water: 200, target: 1000, questions_per_task: 100, max_open_sourcing_tasks: 20, per_person_concurrent: 1 });
+    expect(replenishPolicy(shipped)).toMatchObject({ enabled: true, low_water: 500, target: 2000, questions_per_task: 100, max_open_sourcing_tasks: 20, per_person_concurrent: 1, per_person_tasks_per_day: 10 });
     expect(shipped.points).toMatchObject({ version: "points-6", question_batch_full: 100 });
     expect(replenishPolicy(POLICY).enabled).toBe(false);
   });
