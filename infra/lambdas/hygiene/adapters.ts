@@ -627,17 +627,33 @@ export class PersonNotFoundError extends Error {
  */
 export const LEASE_RETRY_WAITS_MS: readonly number[] = [2_000, 5_000, 10_000];
 
+function isRetryableLeaseLookupError(error: unknown): boolean {
+  return !(error instanceof TaskApiError && error.status < 500 && error.status !== 429);
+}
+
+/**
+ * Effect workflow for `verifyLeasePatiently`: retries transient Task API lease lookup stalls using
+ * the `waits` retry delay schedule (Effect Clock by default, or injected `sleep`), preserving error identity.
+ */
+export function verifyLeasePatientlyEffect<T>(
+  lookup: () => Promise<T>,
+  sleep?: Sleep,
+  waits: readonly number[] = LEASE_RETRY_WAITS_MS,
+): Effect.Effect<T, unknown> {
+  const policy = Schedule.recurs(waits.length).pipe(
+    Schedule.while(({ input, output }) => waits[output] !== undefined && isRetryableLeaseLookupError(input)),
+    Schedule.tap(({ output }) => retryDelay(waits[output]!, sleep)),
+  );
+  return Effect.retry(Effect.tryPromise({ try: () => lookup(), catch: (e) => e }), policy);
+}
+
 /**
  * A lease lookup that outlasts a short Task API stall. An answer from the API is final, whatever it says: only a
  * failure without one (network error, timeout, 5xx, 429) is tried again. After the last wait the error is thrown
  * as before and the gate reports `lease-unverified`.
  */
 export async function verifyLeasePatiently<T>(lookup: () => Promise<T>, sleep?: Sleep, waits: readonly number[] = LEASE_RETRY_WAITS_MS): Promise<T> {
-  const policy = Schedule.recurs(waits.length).pipe(
-    Schedule.while(({ input, output }) => waits[output] !== undefined && !(input instanceof TaskApiError && input.status < 500 && input.status !== 429)),
-    Schedule.tap(({ output }) => retryDelay(waits[output]!, sleep)),
-  );
-  return runHttpClient(Effect.retry(Effect.tryPromise({ try: () => lookup(), catch: (e) => e }), policy));
+  return runHttpClient(verifyLeasePatientlyEffect(lookup, sleep, waits));
 }
 
 export function makeTaskApiPort(api: TaskApiClient, gh: GitHubClient, people: PeopleCache, trusted: TrustedConfig, event: NormalizedEvent, sleep?: Sleep): TaskApiPort {
