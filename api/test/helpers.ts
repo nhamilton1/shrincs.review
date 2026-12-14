@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
-import { loadPolicy, type Policy } from "@shrincs/checker";
+import { loadPolicy, loadRepo, type Policy, type RepoContent } from "@shrincs/checker";
 import { afterAll, onTestFinished, TestRunner } from "vitest";
 import { createApp, type App } from "../src/app.ts";
 import type { AutoReviewRuntime } from "../src/autoreview.ts";
@@ -117,6 +117,11 @@ function registerFixtureCleanup(cleanup: () => Promise<void>): void {
 }
 
 /** Vitest releases the fixture automatically. Standalone callers await env.app.dispose() before closing env.ctx.db. */
+let cachedRealRepo: RepoContent | undefined;
+function getRealRepo(): RepoContent {
+  return (cachedRealRepo ??= loadRepo(REAL_ROOT));
+}
+
 export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => number; config?: Partial<ApiConfig>; policy?: Policy; autoReview?: AutoReviewRuntime } = {}): TestEnv {
   const clock = new FakeClock();
   const gh = new FakeGitHub();
@@ -130,16 +135,18 @@ export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => n
       if (db.isOpen) db.close();
     }
   });
+  const repoRoot = opts.root ?? FIXTURE;
   app = createApp({
     db,
     clock,
     github: gh,
-    repoRoot: opts.root ?? FIXTURE,
+    repoRoot,
     // Tests exercise the HTTP control routes; production default is off (ADR 0030, operator-controls.test.ts).
     config: defaultConfig({ adminHttpControls: true, ...opts.config }),
     secrets: { internalHmacKey: hmacKey, addressHashKey: randomBytes(16).toString("hex"), botRequestKey: randomBytes(16).toString("hex") },
     random: opts.random ?? (() => 0),
     policy: opts.policy ?? POLICY,
+    ...(repoRoot === REAL_ROOT ? { repo: getRealRepo() } : {}),
     ...(opts.autoReview ? { autoReview: opts.autoReview } : {}),
   });
   const env: TestEnv = {

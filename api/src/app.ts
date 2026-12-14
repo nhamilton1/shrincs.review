@@ -156,7 +156,7 @@ export interface App {
 
 export function createApp(deps: Deps): App {
   const ctx = makeCtx(deps);
-  importRepo(ctx, "startup", "system:import");
+  importRepo(ctx, "startup", "system:import", deps.repo ?? undefined);
   const limiter = new RateLimiter();
   const cache = new SnapshotCache();
   const getRates = () => ctx.policy.rates as unknown as Record<string, number>;

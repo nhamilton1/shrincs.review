@@ -3,10 +3,10 @@ import { describe, expect, it } from "vitest";
 import { checkImplementerContext, currentContext, loadRepo, validateRecord, type ImplementerContextIndex } from "../src/index.ts";
 import { resolve } from "node:path";
 
-const ROOT = resolve(import.meta.dirname, "..", "..");
+const FIXTURE = resolve(import.meta.dirname, "..", "..", "tests", "fixtures", "content");
 
 describe("review.implementer-context", () => {
-  const repo = loadRepo(ROOT);
+  const repo = loadRepo(FIXTURE);
   const rev = repo.findings.find((b) => b.reviews.length > 0)!;
   const r = rev.reviews[0]!;
   const fid = rev.finding.data.id;

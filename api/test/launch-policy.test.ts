@@ -55,7 +55,7 @@ describe("launch policy (ADR 0032)", () => {
     // The API boots and imports the repository's own content on this policy (what content sync does after the merge).
     const real = makeEnv({ root: REAL_ROOT });
     expect(real.ctx.policy.tiers.version).toBe("tiers-5");
-    expect(importRepo(real.ctx, "launch-phase").retired).toBe(0);
+    expect(importRepo(real.ctx, "launch-phase", "system:import", real.ctx.repo ?? undefined).retired).toBe(0);
     expect(real.ctx.governance.badges.map((b) => [b.id, b.path, b.granted_by, String(b.date)])).toEqual([[3104223, 4, "Rob1Ham", "2026-12-12"], [86306035, 4, "Rob1Ham", "2026-12-12"]]);
   });
 

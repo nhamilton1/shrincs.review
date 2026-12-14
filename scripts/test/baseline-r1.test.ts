@@ -1,11 +1,32 @@
 // Baseline R1 (ADR 0021): re-anchored on the current spec and the deployed code, cut from the operator's audit.
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
-import { loadRepo } from "../../checker/src/index.ts";
+import { parseFrontMatter, type PinFrontMatter, type RecordFile, type TaskFrontMatter } from "../../checker/src/index.ts";
 
 const root = join(import.meta.dirname, "..", "..");
-const repo = loadRepo(root);
+function loadRecords<F>(base: string, re: RegExp): RecordFile<F>[] {
+  const out: RecordFile<F>[] = [];
+  const walk = (dir: string) => {
+    if (!existsSync(dir)) return;
+    for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const p = join(dir, ent.name);
+      if (ent.isSymbolicLink() ? statSync(p).isDirectory() : ent.isDirectory()) walk(p);
+      else if (re.test(ent.name)) {
+        const rel = relative(root, p).split("\\").join("/");
+        const { data, body } = parseFrontMatter(readFileSync(p, "utf8"), rel);
+        out.push({ path: rel, data: data as unknown as F, body });
+      }
+    }
+  };
+  walk(base);
+  return out;
+}
+const repo = {
+  baselineCurrent: readFileSync(join(root, "baseline", "CURRENT"), "utf8").trim(),
+  pins: loadRecords<PinFrontMatter>(join(root, "baseline"), /^PIN-R\d+-.+\.md$/),
+  tasks: loadRecords<TaskFrontMatter>(join(root, "tasks"), /^TASK-\d+\.md$/),
+};
 const r1 = new Map(repo.pins.filter((p) => p.data.baseline === "R1").map((p) => [p.data.key, p]));
 const r0Keys = repo.pins.filter((p) => p.data.baseline === "R0").map((p) => p.data.key);
 const pin = (k: string) => r1.get(k)!.data;

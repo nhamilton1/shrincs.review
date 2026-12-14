@@ -5,10 +5,10 @@
 // with the stable marker "ALERT content-sync-failed". Reads only: GitHub's commits, compare and tarball endpoints.
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { rm, writeFile } from "node:fs/promises";
+import { open, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadPolicy, loadRepoAsync, type RepoContent } from "@shrincs/checker";
-import { Cause, Clock, Effect, Exit, type Fiber, Latch, Schema } from "effect";
+import { Cause, Clock, Effect, Exit, type Fiber, Latch, Schema, Stream } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
@@ -33,6 +33,8 @@ export interface ContentFetcher {
   commit(sha: string, signal?: AbortSignal): Promise<CommitInfo>;
   /** A gzip tarball of the repo at `sha` (GitHub's: one top directory `<owner>-<repo>-<short sha>/`). */
   tarball(sha: string, signal?: AbortSignal): Promise<Uint8Array>;
+  /** Stream the gzip tarball directly to `dest` on disk without buffering the full archive in memory. Optional. */
+  tarballToFile?(sha: string, dest: string, signal?: AbortSignal): Promise<void>;
   /** True when `sha` is already contained in `head` (the same commit or an ancestor of it). Optional. */
   contains?(head: string, sha: string, signal?: AbortSignal): Promise<boolean>;
   /**
@@ -169,6 +171,32 @@ export class GitHubContentFetcher implements ContentFetcher {
   tarball(sha: string, signal?: AbortSignal): Promise<Uint8Array> {
     return this.get(`tarball/${sha}`, HttpClientResponse.matchStatus({
       "2xx": (res) => Effect.map(res.arrayBuffer, (buffer) => new Uint8Array(buffer)),
+      orElse: unexpectedStatus,
+    }), { timeoutMs: 4 * this.timeoutMs, signal });
+  }
+  tarballToFile(sha: string, dest: string, signal?: AbortSignal): Promise<void> {
+    return this.get(`tarball/${sha}`, HttpClientResponse.matchStatus({
+      "2xx": (res) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const fh = yield* Effect.acquireRelease(
+              Effect.tryPromise({ try: () => open(dest, "w"), catch: (e) => e as Error }),
+              (handle) => Effect.promise(() => handle.close()).pipe(Effect.catch(() => Effect.void)),
+            );
+            yield* Stream.runForEach(res.stream, (chunk) =>
+              Effect.tryPromise({
+                try: async () => {
+                  for (let offset = 0; offset < chunk.byteLength; ) {
+                    const { bytesWritten } = await fh.write(chunk, offset, chunk.byteLength - offset);
+                    if (bytesWritten <= 0) throw new Error("short write while streaming tarball");
+                    offset += bytesWritten;
+                  }
+                },
+                catch: (e) => e as Error,
+              }),
+            );
+          }),
+        ),
       orElse: unexpectedStatus,
     }), { timeoutMs: 4 * this.timeoutMs, signal });
   }
@@ -467,10 +495,14 @@ export class ContentSync {
         Effect.catch(() => Effect.sync(() => this.log(JSON.stringify({ msg: "content-sync.cleanup_failed" })))),
       ),
     );
-    const tgz = yield* this.fetchContent((signal) => fetcher.tarball(sha, signal));
     const file = join(tmp, "content.tar.gz");
     const out = join(tmp, "x");
-    yield* Effect.uninterruptible(Effect.tryPromise(() => writeFile(file, tgz)));
+    if (fetcher.tarballToFile) {
+      yield* this.fetchContent((signal) => fetcher.tarballToFile!(sha, file, signal));
+    } else {
+      const tgz = yield* this.fetchContent((signal) => fetcher.tarball(sha, signal));
+      yield* Effect.uninterruptible(Effect.tryPromise(() => writeFile(file, tgz)));
+    }
     yield* Effect.try(() => mkdirSync(out));
     yield* runTarExtract(file, out);
     return yield* Effect.try(() => {

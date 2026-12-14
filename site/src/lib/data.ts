@@ -127,11 +127,17 @@ function reviewerInfo(id: number): ReviewerInfo {
   return { tier: p.tier ?? "T1", badge: p.badge };
 }
 
-/** Map lease → finding for the wait barrier. Leases carry a task ID; review slots use the finding ID or a task targeting it. */
-function leaseSubject(task: string): string | null {
-  if (/^FND-\d+$/.test(task)) return task;
-  const t = repo.tasks.find((x) => x.data.id === task);
-  return t?.data.targets?.find((x) => x.startsWith("FND-")) ?? null;
+/** Pre-indexed map of task ID -> finding ID for review leases (avoids O(findings * activeLeases * tasks) scan). */
+const taskTargetFinding = new Map<string, string>();
+for (const t of repo.tasks) {
+  const f = t.data.targets?.find((x) => x.startsWith("FND-"));
+  if (f) taskTargetFinding.set(t.data.id, f);
+}
+const activeReviewLeasesByFinding = new Map<string, number>();
+for (const l of snapshot.leases) {
+  if (l.state !== "active" || l.kind !== "finding-review") continue;
+  const fid = /^FND-\d+$/.test(l.task) ? l.task : taskTargetFinding.get(l.task);
+  if (fid) activeReviewLeasesByFinding.set(fid, (activeReviewLeasesByFinding.get(fid) ?? 0) + 1);
 }
 
 // ---------------------------------------------------------------- automatic designations (ADR 0035)
@@ -168,8 +174,7 @@ export const deriveCtx: DeriveContext = {
   // a designation are its input and do not decide the finding on their own. Uses the snapshot's explicit flag when
   // present and falls back to whether the snapshot carries any designation for older snapshots without it.
   requireFinalAutoReview: requireFinalAutoReviewFromSnapshot(snapshot),
-  activeReviewLeases: (fid) =>
-    snapshot.leases.filter((l) => l.state === "active" && l.kind === "finding-review" && leaseSubject(l.task) === fid).length,
+  activeReviewLeases: (fid) => activeReviewLeasesByFinding.get(fid) ?? 0,
   // The API says when a finding's escalation slots have closed (01 §5.11 step 4); without it a split vote never leaves escalated-review here.
   escalationClosed: escalationClosedFromSnapshot(snapshot),
 };

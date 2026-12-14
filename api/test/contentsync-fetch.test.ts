@@ -64,6 +64,29 @@ it("refreshes the credential for each GET and leaves the tarball redirect to Fet
   expect(requests.mock.calls[1]?.[1]?.redirect).toBe("follow");
 });
 
+it("streams tarballs directly to disk via tarballToFile without buffering the full response", async () => {
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const chunks = [new Uint8Array([1, 2, 3]), new Uint8Array([4, 5, 6, 7])];
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const c of chunks) controller.enqueue(c);
+      controller.close();
+    },
+  });
+  vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(stream)));
+  const dir = mkdtempSync(join(tmpdir(), "tarball-stream-"));
+  try {
+    const dest = join(dir, "out.tar.gz");
+    const github = new GitHubContentFetcher(repo);
+    await github.tarballToFile(candidate, dest);
+    expect(new Uint8Array(readFileSync(dest))).toEqual(new Uint8Array([1, 2, 3, 4, 5, 6, 7]));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("only treats a 304 as unchanged on main and rejects malformed commit metadata", async () => {
   vi.stubGlobal("fetch", vi.fn<typeof fetch>()
     .mockResolvedValueOnce(new Response(null, { status: 304 }))
