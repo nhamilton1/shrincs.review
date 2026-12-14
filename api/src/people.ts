@@ -1,9 +1,13 @@
 // People, tiers (01 §2.3, policy/tiers.yaml), probation, limits, conflicts and badges.
+import { Effect } from "effect";
+import { SqlClient, SqlError } from "effect/sql";
 import { REVERSAL_EVENT, activeException, activeImplementers, type SnapshotThroughput, type Tier, type TierException } from "@shrincs/checker";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
-import { all, get, run, tx } from "./db.ts";
+import { tx } from "./db.ts";
 import type { Viewer } from "./github.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { ApiError, DAY, GUARDRAIL_REASON, TIER_RANK, iso, parseJson, utcDay } from "./util.ts";
 import { getControl } from "./controls.ts";
 import { isSchnitzel, throughputOf, type PersonThroughput } from "./throughput.ts";
@@ -38,7 +42,16 @@ export const ACCEPTED_EVENTS = new Set([
 ]);
 
 export function personRow(ctx: Ctx, id: number): PersonRow | undefined {
-  return get<PersonRow>(ctx.db, "SELECT * FROM people WHERE id = ?", id);
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<PersonRow>`SELECT * FROM people WHERE id = ${id}`;
+      return rows[0];
+    }).pipe(
+      Effect.mapError((error) => (SqlError.isSqlError(error) && error.reason.cause instanceof Error ? error.reason.cause : error)),
+    ),
+  );
 }
 
 export function requirePerson(ctx: Ctx, id: number): PersonRow {
@@ -64,7 +77,14 @@ export function isConflicted(ctx: Ctx, p: PersonRow): boolean {
 /** Implementers (roster or accepted reservation) are conflicted on every SHRINCS finding (ADR 0025). */
 export function isImplementerId(ctx: Ctx, id: number): boolean {
   if (activeImplementers(ctx.governance, ctx.now()).some((e) => e.id === id)) return true;
-  return !!get<{ person: number }>(ctx.db, "SELECT person FROM implementer_accepted WHERE person = ?", id);
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ person: number }>`SELECT person FROM implementer_accepted WHERE person = ${id}`;
+      return rows.length > 0;
+    }),
+  );
 }
 
 /** The tier input each entry-bar requirement is measured by. */
@@ -184,10 +204,15 @@ function computeProjectInputs(entries: readonly LedgerInputRow[], reviews: reado
 /** Project-record inputs for T2/T3 (01 §2.3). */
 export function projectInputs(ctx: Ctx, id: number, now: Date): Record<string, number | boolean> {
   const since30 = iso(new Date(now.getTime() - 30 * DAY));
-  const entries = all<LedgerInputRow>(
-    ctx.db, "SELECT seq, event, subject, centipoints, at, reverses FROM ledger WHERE person = ? ORDER BY seq", id,
+  const { entries, reviews } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const entries = yield* sql<LedgerInputRow>`SELECT seq, event, subject, centipoints, at, reverses FROM ledger WHERE person = ${id} ORDER BY seq`;
+      const reviews = yield* sql<ReviewInputRow>`SELECT matched, at, violation FROM review_history WHERE reviewer = ${id}`;
+      return { entries, reviews };
+    }),
   );
-  const reviews = all<ReviewInputRow>(ctx.db, "SELECT matched, at, violation FROM review_history WHERE reviewer = ?", id);
   return computeProjectInputs(entries, reviews, since30);
 }
 
@@ -235,7 +260,13 @@ function applyTierRefresh(
   const inputs = { ...entry, ...proj, computed_tier: computed, exception };
   const nextInputs = JSON.stringify(inputs);
   if (!skipUnchangedWrite || p.tier !== tier || p.tier_inputs !== nextInputs || p.tier_checked_at === null) {
-    run(ctx.db, "UPDATE people SET tier = ?, tier_inputs = ?, tier_checked_at = ?, updated_at = ? WHERE id = ?", tier, nextInputs, nowIso, nowIso, p.id);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE people SET tier = ${tier}, tier_inputs = ${nextInputs}, tier_checked_at = ${nowIso}, updated_at = ${nowIso} WHERE id = ${p.id}`;
+      }),
+    );
   }
   const before = stored.exception && typeof stored.exception === "object" ? (stored.exception as { tier: string; issue: number; expires: string }) : null;
   const key = (e: { tier: string; issue: number; expires: string } | null) => (e ? `${e.tier}|${e.issue}|${e.expires}` : "");
@@ -269,20 +300,26 @@ const EMPTY_REVIEWS: readonly ReviewInputRow[] = [];
  * review history in 3 bulk queries and skipping redundant row rewrites when neither `tier` nor `tier_inputs` changed.
  */
 export function refreshAllTiers(ctx: Ctx, requestId: string): number {
-  const people = all<PersonRow>(ctx.db, "SELECT * FROM people ORDER BY id");
+  const { people, ledgerRows, reviewRows } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const people = yield* sql<PersonRow>`SELECT * FROM people ORDER BY id`;
+      if (people.length === 0) return { people, ledgerRows: [], reviewRows: [] };
+      const ledgerRows = yield* sql<LedgerInputRow & { person: number }>`SELECT person, seq, event, subject, centipoints, at, reverses FROM ledger ORDER BY person, seq`;
+      const reviewRows = yield* sql<ReviewInputRow & { reviewer: number }>`SELECT reviewer, matched, at, violation FROM review_history`;
+      return { people, ledgerRows, reviewRows };
+    }),
+  );
   if (people.length === 0) return 0;
   const ledgerByPerson = new Map<number, LedgerInputRow[]>();
-  for (const e of all<LedgerInputRow & { person: number }>(
-    ctx.db, "SELECT person, seq, event, subject, centipoints, at, reverses FROM ledger ORDER BY person, seq",
-  )) {
+  for (const e of ledgerRows) {
     const arr = ledgerByPerson.get(e.person);
     if (arr) arr.push(e);
     else ledgerByPerson.set(e.person, [e]);
   }
   const reviewsByPerson = new Map<number, ReviewInputRow[]>();
-  for (const r of all<ReviewInputRow & { reviewer: number }>(
-    ctx.db, "SELECT reviewer, matched, at, violation FROM review_history",
-  )) {
+  for (const r of reviewRows) {
     const arr = reviewsByPerson.get(r.reviewer);
     if (arr) arr.push(r);
     else reviewsByPerson.set(r.reviewer, [r]);
@@ -368,15 +405,38 @@ export function probation(ctx: Ctx, p: PersonRow): { on: boolean; until: string 
   let started = p.probation_started;
   if (started) {
     const until = new Date(new Date(started).getTime() + pol.pause_days * DAY);
-    const matchedSince = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM review_history WHERE reviewer = ? AND matched = 1 AND at >= ?", p.id, started)?.n ?? 0;
-    if (now < until && matchedSince < pol.or_matched_reviews) return { on: true, until: iso(until) };
+    const untilIso = iso(until);
+    const startedAt = started;
+    const matchedSince = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM review_history WHERE reviewer = ${p.id} AND matched = 1 AND at >= ${startedAt}`;
+        return rows[0]?.n ?? 0;
+      }),
+    );
+    if (now < until && matchedSince < pol.or_matched_reviews) return { on: true, until: untilIso };
     // Period over: a new trigger needs a new refutation after the period ended.
-    const newer = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM ledger WHERE person = ? AND event = 'finding-refuted' AND at > ?", p.id, iso(until))?.n ?? 0;
+    const newer = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM ledger WHERE person = ${p.id} AND event = 'finding-refuted' AND at > ${untilIso}`;
+        return rows[0]?.n ?? 0;
+      }),
+    );
     if (!(condition && newer > 0)) return { on: false, until: null };
     started = null;
   }
   if (condition && !started) {
-    run(ctx.db, "UPDATE people SET probation_started = ? WHERE id = ?", iso(now), p.id);
+    const startedIso = iso(now);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE people SET probation_started = ${startedIso} WHERE id = ${p.id}`;
+      }),
+    );
     return { on: true, until: iso(new Date(now.getTime() + pol.pause_days * DAY)) };
   }
   return { on: false, until: null };
@@ -409,12 +469,19 @@ export function limits(ctx: Ctx, p: PersonRow): Limits {
   if (personCap?.value.leases !== undefined) leases = personCap.value.leases;
   const h = ctx.policy.leases.hoarding;
   const since = iso(new Date(ctx.now().getTime() - h.slot_penalty_days * DAY));
-  const expiries = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'expired' AND ended_at >= ?", p.id, since)?.n ?? 0;
   // Releases the sweep made (`system_release_reasons`: no-progress) are not the holder's choice and do not count (issue 356).
   // Nor does a guardrail release (ADR 0043): the holder's model refused the work.
   const system = ctx.policy.leases.system_release_reasons ?? [];
-  const notSystem = system.length ? ` AND release_reason NOT IN (${system.map(() => "?").join(",")})` : "";
-  const releases = get<{ n: number }>(ctx.db, `SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'released' AND release_reason NOT IN ('submitted', '${GUARDRAIL_REASON}')${notSystem} AND ended_at >= ?`, p.id, ...system, since)?.n ?? 0;
+  const excludedReasons = ["submitted", GUARDRAIL_REASON, ...system];
+  const { expiries, releases } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const expRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'expired' AND ended_at >= ${since}`;
+      const relRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'released' AND release_reason NOT IN ${sql.in(excludedReasons)} AND ended_at >= ${since}`;
+      return { expiries: expRows[0]?.n ?? 0, releases: relRows[0]?.n ?? 0 };
+    }),
+  );
   const penalty = !isSchnitzel(p.id) && (expiries > h.expiries_per_7d || releases > h.non_submitted_releases_per_7d);
   if (penalty && leases > 0) leases = Math.max(h.min_slots, leases - 1);
   return { leases, open_prs: th.limits.open_prs ?? base.open_prs, submissions_per_day: th.limits.submissions_per_day, lease_penalty: penalty, throughput: th };
@@ -434,18 +501,31 @@ export function newAccountAllowance(ctx: Ctx, p: PersonRow): { total: number; us
   const created = new Date(p.created_at).getTime();
   if (!Number.isFinite(created) || ctx.now().getTime() - created >= under * DAY) return undefined;
   if (tierException(ctx, p.id) || throughput(ctx, p).profile) return undefined;
-  const used = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM leases WHERE holder = ?", p.id)?.n ?? 0;
+  const used = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id}`;
+      return rows[0]?.n ?? 0;
+    }),
+  );
   return { total, used, under_days: under };
 }
 
 export function upsertFromViewer(ctx: Ctx, v: Viewer): { person: PersonRow; created: boolean } {
   const now = iso(ctx.now());
   const existing = personRow(ctx, v.databaseId);
-  if (existing) {
-    run(ctx.db, "UPDATE people SET login = ?, created_at = ?, updated_at = ? WHERE id = ?", v.login, v.createdAt, now, v.databaseId);
-  } else {
-    run(ctx.db, "INSERT INTO people (id, login, created_at, updated_at) VALUES (?, ?, ?, ?)", v.databaseId, v.login, v.createdAt, now);
-  }
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      if (existing) {
+        yield* sql`UPDATE people SET login = ${v.login}, created_at = ${v.createdAt}, updated_at = ${now} WHERE id = ${v.databaseId}`;
+      } else {
+        yield* sql`INSERT INTO people (id, login, created_at, updated_at) VALUES (${v.databaseId}, ${v.login}, ${v.createdAt}, ${now})`;
+      }
+    }),
+  );
   return { person: requirePerson(ctx, v.databaseId), created: !existing };
 }
 
@@ -469,7 +549,14 @@ export function publicPerson(ctx: Ctx, p: PersonRow) {
 export function publicImplementer(ctx: Ctx, id: number): { scope: string[]; source: "roster" | "accepted"; since: string; expires: string | null; affiliation: string | null } | null {
   const r = activeImplementers(ctx.governance, ctx.now()).find((e) => e.id === id);
   if (r) return { scope: r.scope, source: "roster", since: r.granted_at, expires: r.expires, affiliation: r.affiliation };
-  const a = get<{ scope: string; at: string }>(ctx.db, "SELECT scope, at FROM implementer_accepted WHERE person = ?", id);
+  const a = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ scope: string; at: string }>`SELECT scope, at FROM implementer_accepted WHERE person = ${id}`;
+      return rows[0];
+    }),
+  );
   return a ? { scope: parseJson<string[]>(a.scope, []), source: "accepted", since: a.at, expires: null, affiliation: null } : null;
 }
 

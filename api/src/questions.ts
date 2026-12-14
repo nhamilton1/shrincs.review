@@ -7,13 +7,17 @@
 // read, the public audit entry, the synthetic task, asker-cannot-claim and the daily cap (`policy/rates.yaml`
 // `questions`). Credit follows ADR 0033: `follow_up_credit` only when someone else's finding from the task is accepted
 // (api/src/settle.ts followUpCredit).
+import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
 import { deriveFollowUps, envelope, followUpPolicy, newBoundary, QUESTION_TEXT_MAX, QUESTION_TITLE_MAX, QUESTION_WHY_MAX, similar, type SnapshotQuestion } from "@shrincs/checker";
 import type { Ctx } from "./context.ts";
-import { all, get, run, tx } from "./db.ts";
+import { tx } from "./db.ts";
 import { appendAudit } from "./audit.ts";
 import { askPolicy, asksToday, contributorText, dailyCap, isImplementer, openAskTask, QUESTION_ASK, storeAsk, type EntryRow } from "./implementers.ts";
 import { effectiveTier, isMaintainer, requirePerson, syncException, type PersonRow } from "./people.ts";
 import { afterSourcedQuestion, checkSourcedQuestion, requireSourcingRoom, sourcedDuplicateOf, sourcingLeaseFor, SOURCED_SUBJECT_PREFIX } from "./replenish.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { liveState, taskRow } from "./tasks.ts";
 import { ApiError, iso } from "./util.ts";
 
@@ -73,13 +77,27 @@ function uncapped(ctx: Ctx, person: number): boolean {
 }
 
 function pendingCount(ctx: Ctx): number {
-  return get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM question_reviews WHERE decision = 'pending'")?.n ?? 0;
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM question_reviews WHERE decision = 'pending'`;
+      return rows[0]?.n ?? 0;
+    }),
+  );
 }
 
 /** Questions this person sent to the review queue today (UTC), whatever became of them. */
 function queuedToday(ctx: Ctx, person: number): number {
   const day = iso(ctx.now()).slice(0, 10);
-  return get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM question_reviews r JOIN implementer_entries e ON e.id = r.question WHERE e.author = ? AND substr(r.queued_at, 1, 10) = ?", person, day)?.n ?? 0;
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM question_reviews r JOIN implementer_entries e ON e.id = r.question WHERE e.author = ${person} AND substr(r.queued_at, 1, 10) = ${day}`;
+      return rows[0]?.n ?? 0;
+    }),
+  );
 }
 
 function targetsOf(v: unknown): string[] {
@@ -99,8 +117,17 @@ function targetsOf(v: unknown): string[] {
 export function duplicateOf(ctx: Ctx, title: string, question: string, except: string | null = null): string | null {
   const p = followUpPolicy(ctx.policy);
   const hit = (texts: string[]) => texts.some((t) => similar(t, title, p) || similar(t, question, p));
-  const rejected = new Set(all<{ question: string }>(ctx.db, "SELECT question FROM question_reviews WHERE decision = 'rejected'").map((r) => r.question));
-  for (const e of all<EntryRow>(ctx.db, "SELECT * FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id")) {
+  const { rejectedRows, entries } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rejectedRows = yield* sql<{ question: string }>`SELECT question FROM question_reviews WHERE decision = 'rejected'`;
+      const entries = yield* sql<EntryRow>`SELECT * FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id`;
+      return { rejectedRows, entries };
+    }),
+  );
+  const rejected = new Set(rejectedRows.map((r) => r.question));
+  for (const e of entries) {
     if (e.id === except || rejected.has(e.id)) continue;
     const { state } = taskStateOf(ctx, e.round_task);
     if (state !== null && CLOSED.has(state)) continue;
@@ -168,7 +195,13 @@ export function askQuestion(ctx: Ctx, person: number, body: Record<string, unkno
     if (queued) {
       const { entry } = storeAsk(ctx, QUESTION_ASK, person, { title, question, why, targets, subject: "general" }, false, requestId);
       const at = iso(ctx.now());
-      run(ctx.db, "INSERT INTO question_reviews (question, decision, queued_at) VALUES (?, 'pending', ?)", entry.id, at);
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT INTO question_reviews (question, decision, queued_at) VALUES (${entry.id}, 'pending', ${at})`;
+        }),
+      );
       appendAudit(ctx.db, { at, actor: `u${person}`, op: QUEUE_OP, object: entry.id, prior_state: null, new_state: "pending", request_id: requestId, data: { tier: effectiveTier(ctx, asker) } });
       return {
         question: queuedView(ctx, entry), state: "pending-review", task: null,
@@ -190,9 +223,17 @@ export function askQuestion(ctx: Ctx, person: number, body: Record<string, unkno
 export function questionView(ctx: Ctx, r: EntryRow, b = newBoundary()): SnapshotQuestion {
   const s = split(r.body);
   const t = taskStateOf(ctx, r.round_task);
+  const askerLogin = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ login: string }>`SELECT login FROM people WHERE id = ${r.author}`;
+      return rows[0]?.login ?? null;
+    }),
+  );
   return {
     id: r.id, label: QUESTION_LABEL, asker: r.author,
-    asker_login: get<{ login: string }>(ctx.db, "SELECT login FROM people WHERE id = ?", r.author)?.login ?? null,
+    asker_login: askerLogin,
     at: r.at, targets: r.link ? r.link.split(",") : [], task: r.round_task, task_state: t.state,
     state: t.state !== null && CLOSED.has(t.state) ? "closed" : "open", priority: t.priority,
     title: envelope(s.title, r.id, r.author, b), question: envelope(s.question, r.id, r.author, b),
@@ -205,8 +246,14 @@ export function questionView(ctx: Ctx, r: EntryRow, b = newBoundary()): Snapshot
  * snapshot, export). A question waiting in the review queue or rejected there is not on it (ADR 0041).
  */
 export function questionViews(ctx: Ctx, boundary = newBoundary()): SnapshotQuestion[] {
-  return all<EntryRow>(ctx.db, "SELECT * FROM implementer_entries WHERE kind = 'question' AND id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved') ORDER BY at, id")
-    .map((r) => questionView(ctx, r, boundary));
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<EntryRow>`SELECT * FROM implementer_entries WHERE kind = 'question' AND id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved') ORDER BY at, id`;
+    }),
+  );
+  return rows.map((r) => questionView(ctx, r, boundary));
 }
 
 // ---- the review queue (ADR 0041) -------------------------------------------------------------------------------
@@ -215,7 +262,14 @@ export type QueuedQuestion = Omit<SnapshotQuestion, "state" | "task" | "task_sta
 
 function queuedView(ctx: Ctx, r: EntryRow, b = newBoundary()): QueuedQuestion {
   const { state: _s, task: _t, task_state: _ts, priority: _p, ...rest } = questionView(ctx, r, b);
-  const q = get<ReviewRow>(ctx.db, "SELECT * FROM question_reviews WHERE question = ?", r.id);
+  const q = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<ReviewRow>`SELECT * FROM question_reviews WHERE question = ${r.id}`;
+      return rows[0];
+    }),
+  );
   return { ...rest, state: "pending-review", queued_at: q?.queued_at ?? r.at };
 }
 
@@ -236,12 +290,19 @@ function howToReview(): Record<string, unknown> {
  * counts, and the most recent decisions. A rejected question's text is not repeated here; it stays in the audit log.
  */
 export function queueView(ctx: Ctx, boundary = newBoundary()): Record<string, unknown> {
-  const pending = all<EntryRow>(ctx.db, "SELECT e.* FROM implementer_entries e JOIN question_reviews r ON r.question = e.id WHERE r.decision = 'pending' ORDER BY r.queued_at, e.id")
-    .map((r) => queuedView(ctx, r, boundary));
-  const counts = Object.fromEntries(all<{ decision: string; n: number }>(ctx.db, "SELECT decision, COUNT(*) AS n FROM question_reviews GROUP BY decision").map((r) => [r.decision, r.n]));
-  const decided = all<ReviewRow & { author: number; round_task: string | null }>(ctx.db,
-    "SELECT r.*, e.author, e.round_task FROM question_reviews r JOIN implementer_entries e ON e.id = r.question WHERE r.decision != 'pending' ORDER BY r.decided_at DESC, r.question DESC LIMIT 50")
-    .map((r) => ({ id: r.question, asker: r.author, decision: r.decision, reason: r.reason, note: r.note, by: r.by, at: r.decided_at, task: r.round_task }));
+  const { pendingRows, countRows, decidedRows } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const pendingRows = yield* sql<EntryRow>`SELECT e.* FROM implementer_entries e JOIN question_reviews r ON r.question = e.id WHERE r.decision = 'pending' ORDER BY r.queued_at, e.id`;
+      const countRows = yield* sql<{ decision: string; n: number }>`SELECT decision, COUNT(*) AS n FROM question_reviews GROUP BY decision`;
+      const decidedRows = yield* sql<ReviewRow & { author: number; round_task: string | null }>`SELECT r.*, e.author, e.round_task FROM question_reviews r JOIN implementer_entries e ON e.id = r.question WHERE r.decision != 'pending' ORDER BY r.decided_at DESC, r.question DESC LIMIT 50`;
+      return { pendingRows, countRows, decidedRows };
+    }),
+  );
+  const pending = pendingRows.map((r) => queuedView(ctx, r, boundary));
+  const counts = Object.fromEntries(countRows.map((r) => [r.decision, r.n]));
+  const decided = decidedRows.map((r) => ({ id: r.question, asker: r.author, decision: r.decision, reason: r.reason, note: r.note, by: r.by, at: r.decided_at, task: r.round_task }));
   const qp = queuePolicy(ctx);
   return {
     counts: { pending: counts.pending ?? 0, approved: counts.approved ?? 0, rejected: counts.rejected ?? 0 },
@@ -267,22 +328,44 @@ export function reviewQuestions(ctx: Ctx, maintainer: number, body: Record<strin
       if (d.decision !== "approve" && d.decision !== "reject") throw new ApiError("invalid-input", "decision: approve | reject");
       const note = d.note === undefined || d.note === null || d.note === "" ? null : contributorText(ctx, d.note, "note", 3, NOTE_MAX);
       return tx(ctx.db, () => {
-        const row = get<ReviewRow>(ctx.db, "SELECT * FROM question_reviews WHERE question = ?", id);
-        const e = row ? get<EntryRow>(ctx.db, "SELECT * FROM implementer_entries WHERE id = ? AND kind = 'question'", id) : undefined;
+        const { row, entry: e } = runSqlRead(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const row = (yield* sql<ReviewRow>`SELECT * FROM question_reviews WHERE question = ${id}`)[0];
+            const entry = row
+              ? (yield* sql<EntryRow>`SELECT * FROM implementer_entries WHERE id = ${id} AND kind = 'question'`)[0]
+              : undefined;
+            return { row, entry };
+          }),
+        );
         if (!row || !e) throw new ApiError("invalid-input", "id: not a question in the review queue");
         if (row.decision !== "pending") throw new ApiError("invalid-input", `already ${row.decision}`);
         const at = iso(ctx.now());
         if (d.decision === "reject") {
           if (!(REJECT_REASONS as readonly unknown[]).includes(d.reason)) throw new ApiError("invalid-input", `reason: ${REJECT_REASONS.join(" | ")}`);
-          run(ctx.db, "UPDATE question_reviews SET decision = 'rejected', reason = ?, note = ?, by = ?, decided_at = ? WHERE question = ?", d.reason as string, note, maintainer, at, id);
-          appendAudit(ctx.db, { at, actor: `u${maintainer}`, op: REVIEW_OP, object: id, prior_state: "pending", new_state: "rejected", reason: d.reason as string, request_id: requestId, data: { reason: d.reason, note, by: maintainer, asker: e.author } });
+          const reason = d.reason as string;
+          runSqlSync(
+            ctx.db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`UPDATE question_reviews SET decision = 'rejected', reason = ${reason}, note = ${note}, by = ${maintainer}, decided_at = ${at} WHERE question = ${id}`;
+            }),
+          );
+          appendAudit(ctx.db, { at, actor: `u${maintainer}`, op: REVIEW_OP, object: id, prior_state: "pending", new_state: "rejected", reason, request_id: requestId, data: { reason: d.reason, note, by: maintainer, asker: e.author } });
           return { id, decision: "rejected", reason: d.reason };
         }
         const s = split(e.body);
         const dup = d.force === true ? null : duplicateOf(ctx, s.title, s.question, id);
         if (dup) throw new ApiError("invalid-input", `duplicate-of ${dup}: reject it with reason "duplicate", or approve with "force": true`);
         const task = openAskTask(ctx, QUESTION_ASK, e, requestId, `u${maintainer}`);
-        run(ctx.db, "UPDATE question_reviews SET decision = 'approved', note = ?, by = ?, decided_at = ? WHERE question = ?", note, maintainer, at, id);
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`UPDATE question_reviews SET decision = 'approved', note = ${note}, by = ${maintainer}, decided_at = ${at} WHERE question = ${id}`;
+          }),
+        );
         appendAudit(ctx.db, { at, actor: `u${maintainer}`, op: REVIEW_OP, object: id, prior_state: "pending", new_state: "approved", request_id: requestId, data: { note, by: maintainer, asker: e.author, task } });
         return { id, decision: "approved", task };
       });

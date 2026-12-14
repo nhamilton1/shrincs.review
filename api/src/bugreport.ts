@@ -3,11 +3,14 @@
 // issue filer, or return Markdown and a prefilled form URL when no filer with
 // `issues: write` is configured. Filing only ever targets ctx.config.contentRepo (shrincsnet/shrincs.review, F4).
 import { Context, Effect, Result, Schema } from "effect";
+import { SqlClient } from "effect/sql";
 import { releaseVersion } from "./release.ts";
-import { all, get, run, tx } from "./db.ts";
+import { tx } from "./db.ts";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { protocolInfo } from "./snapshot.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { ApiError, iso, randomToken, utcDay } from "./util.ts";
 import { ISSUE_FILING_BUDGET_MS } from "./issuefiler.ts";
 
@@ -188,7 +191,13 @@ function serverFacts(ctx: Ctx, b: BugInput, reporter: string | null): ServerFact
   const proto = protocolInfo(ctx, "latest");
   // Never run audit DB lookups on unauthenticated preview calls (prevents full-table scan DoS via MCP report_bug).
   const requests = reporter === null ? [] : ((b.request_ids as string[] | undefined) ?? []).map((id) => {
-    const rows = all<{ op: string; at: string; new_state: string | null }>(ctx.db, "SELECT op, at, new_state FROM audit WHERE request_id = ? ORDER BY seq LIMIT 5", id);
+    const rows = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<{ op: string; at: string; new_state: string | null }>`SELECT op, at, new_state FROM audit WHERE request_id = ${id} ORDER BY seq LIMIT 5`;
+      }),
+    );
     return { id, recorded: rows.length ? rows.map((r) => `${r.op}${r.new_state ? ` → ${r.new_state}` : ""} at ${r.at}`).join("; ") : "no state change recorded (a rejected request leaves none)" };
   });
   return { reported_at: iso(ctx.now()), protocol_version: proto?.version ?? ctx.config.protocolVersion, protocol_sha256: proto?.sha256 ?? "", release: releaseVersion(), reporter, requests };
@@ -281,10 +290,23 @@ export function previewBug(ctx: Ctx, body: Record<string, unknown>) {
 
 function reserveComment(ctx: Ctx, id: string, person: number, day: string, issue: string): boolean {
   return tx(ctx.db, () => {
-    const counts = get<{ n: number; same: number }>(ctx.db, `SELECT COUNT(*) AS n, COUNT(CASE WHEN issue_url = ? THEN 1 END) AS same
-      FROM bug_reports WHERE reporter = ? AND day = ? AND issue_url IS NOT NULL AND outcome IN ('plus-one','pending')`, issue, person, day)!;
+    const counts = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ n: number; same: number }>`SELECT COUNT(*) AS n, COUNT(CASE WHEN issue_url = ${issue} THEN 1 END) AS same
+          FROM bug_reports WHERE reporter = ${person} AND day = ${day} AND issue_url IS NOT NULL AND outcome IN ('plus-one','pending')`;
+        return rows[0]!;
+      }),
+    );
     if (Number(counts.n) >= BUG_LIMITS.plusOnePerPersonPerDay || Number(counts.same)) return false;
-    run(ctx.db, "UPDATE bug_reports SET issue_url = ? WHERE id = ?", issue, id);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE bug_reports SET issue_url = ${issue} WHERE id = ${id}`;
+      }),
+    );
     return true;
   });
 }
@@ -313,7 +335,14 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
   ctx: Ctx, person: number, body: Record<string, unknown>, requestId: string,
 ) {
   const { clean, removed } = redact(yield* Effect.fromResult(parseBug(body)));
-  const login = get<{ login: string }>(ctx.db, "SELECT login FROM people WHERE id = ?", person)?.login ?? `u${person}`;
+  const login = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ login: string }>`SELECT login FROM people WHERE id = ${person}`;
+      return rows[0]?.login ?? `u${person}`;
+    }),
+  );
   const d = utcDay(ctx.now());
   let releaseNewIssue = (): void => {};
   return yield* Effect.gen(function* () {
@@ -324,11 +353,26 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
     const id = `BUG-${randomToken(8)}`;
     const issues = yield* BugReportFiler;
     const limit = tx(ctx.db, () => {
-      const counts = get<{ mine: number }>(ctx.db, `SELECT COUNT(*) AS mine
-        FROM bug_reports WHERE reporter = ? AND day = ? AND outcome IN ('filed','manual','pending')`, person, d)!;
+      const counts = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ mine: number }>`SELECT COUNT(*) AS mine
+            FROM bug_reports WHERE reporter = ${person} AND day = ${d} AND outcome IN ('filed','manual','pending')`;
+          return rows[0]!;
+        }),
+      );
       if (Number(counts.mine) >= BUG_LIMITS.perPersonPerDay) return "bug-reports-per-person-per-day";
-      run(ctx.db, "INSERT INTO bug_reports (id, reporter, day, component, severity, title, outcome, at) VALUES (?,?,?,?,?,?,'pending',?)",
-        id, person, d, component, clean.severity as string, title, iso(ctx.now()));
+      const severity = clean.severity as string;
+      const at = iso(ctx.now());
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT INTO bug_reports (id, reporter, day, component, severity, title, outcome, at)
+            VALUES (${id}, ${person}, ${d}, ${component}, ${severity}, ${title}, 'pending', ${at})`;
+        }),
+      );
       return null;
     });
     if (limit) return yield* Effect.fail(new ApiError("rate-limited", limit, 3600));
@@ -339,11 +383,24 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
      */
     const reserveNewIssue = (): boolean => tx(ctx.db, () => {
       const byDay = newIssuesByDay(ctx.db);
-      const committed = Number(get<{ n: number }>(ctx.db, `SELECT COUNT(*) AS n
-        FROM bug_reports WHERE day = ? AND outcome IN ('filed','manual')`, d)?.n ?? 0);
+      const committed = Number(runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n
+            FROM bug_reports WHERE day = ${d} AND outcome IN ('filed','manual')`;
+          return rows[0]?.n ?? 0;
+        }),
+      ));
       const active = byDay.get(d) ?? 0;
       if (committed + active >= BUG_LIMITS.globalPerDay) {
-        run(ctx.db, "DELETE FROM bug_reports WHERE id = ? AND outcome = 'pending'", id);
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`DELETE FROM bug_reports WHERE id = ${id} AND outcome = 'pending'`;
+          }),
+        );
         return false;
       }
       byDay.set(d, active + 1);
@@ -359,7 +416,13 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
     });
     const record = (outcome: "manual" | "filed" | "plus-one", issue: string | null) => tx(ctx.db, () => {
       const now = iso(ctx.now());
-      const updated = run(ctx.db, "UPDATE bug_reports SET outcome = ?, issue_url = ?, at = ? WHERE id = ? AND outcome = 'pending'", outcome, issue, now, id);
+      const updated = runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return (yield* sql`UPDATE bug_reports SET outcome = ${outcome}, issue_url = ${issue}, at = ${now} WHERE id = ${id} AND outcome = 'pending'`.raw) as { changes: number | bigint };
+        }),
+      );
       if (!Number(updated.changes)) throw new Error("Bug report reservation missing");
       appendAudit(ctx.db, { at: now, actor: `u${person}`, op: `report.bug.${outcome}`, object: id, new_state: outcome, request_id: requestId, data: { kind, component, severity: clean.severity, issue, redacted: removed.length } });
     });

@@ -2,9 +2,12 @@
 // Only SHA-256 hashes of tokens are stored. GitHub tokens are used once and discarded.
 import { once } from "node:events";
 import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
-import { all, get, getMeta, run, setMeta, tx, type SyncTxResult } from "./db.ts";
+import { getMeta, setMeta, tx, type SyncTxResult } from "./db.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { ApiError, DAY, HOUR, MIN, addMs, iso, randomToken, safeEqual, sha256, utcDay } from "./util.ts";
 import { standing } from "./onboarding.ts";
 import { entryBar, isMaintainer, refreshTier, requirePerson, upsertFromViewer, personRow } from "./people.ts";
@@ -56,11 +59,18 @@ export function createSession(ctx: Ctx, person: number, role: Role, channel: Cha
   const id = `ses_${randomToken(12)}`;
   const accessExp = iso(addMs(now, opts.ttlMs ?? ACCESS_TTL));
   const refreshExp = refresh ? iso(addMs(now, REFRESH_TTL)) : null;
-  run(
+  const nowIso = iso(now);
+  const accessHash = sha256(access);
+  const refreshHash = refresh ? sha256(refresh) : null;
+  const csrfHash = csrf ? sha256(csrf) : null;
+  const runId = opts.runId ?? null;
+  runSqlSync(
     ctx.db,
-    "INSERT INTO sessions (id, person, role, channel, access_hash, access_expires, refresh_hash, refresh_expires, csrf_hash, run_id, created_at, authenticated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-    id, person, role, channel, sha256(access), accessExp, refresh ? sha256(refresh) : null, refreshExp, csrf ? sha256(csrf) : null,
-    opts.runId ?? null, iso(now), iso(now),
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO sessions (id, person, role, channel, access_hash, access_expires, refresh_hash, refresh_expires, csrf_hash, run_id, created_at, authenticated_at)
+        VALUES (${id}, ${person}, ${role}, ${channel}, ${accessHash}, ${accessExp}, ${refreshHash}, ${refreshExp}, ${csrfHash}, ${runId}, ${nowIso}, ${nowIso})`;
+    }),
   );
   const out: IssuedTokens = { access_token: access, refresh_token: refresh, access_expires_at: accessExp, refresh_expires_at: refreshExp, session_id: id };
   if (csrf) out.csrf_token = csrf;
@@ -68,7 +78,15 @@ export function createSession(ctx: Ctx, person: number, role: Role, channel: Cha
 }
 
 export function sessionByAccess(ctx: Ctx, token: string): SessionRow | undefined {
-  return get<SessionRow>(ctx.db, "SELECT * FROM sessions WHERE access_hash = ?", sha256(token));
+  const hash = sha256(token);
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<SessionRow>`SELECT * FROM sessions WHERE access_hash = ${hash}`;
+      return rows[0];
+    }),
+  );
 }
 
 export function authenticate(ctx: Ctx, authorization: string | undefined, cookie: string | undefined): Auth | null {
@@ -190,9 +208,17 @@ export const deviceStartEffect = Effect.fnUntraced(function* (ctx: Ctx, requestI
   const now = ctx.now();
   const pollHash = sha256(poll);
   yield* authTransaction(ctx, cancellation, () => {
-    run(ctx.db, "INSERT INTO device_flows (poll_hash, device_code, interval, expires_at, created_at) VALUES (?,?,?,?,?)",
-      pollHash, d.device_code, d.interval, iso(addMs(now, d.expires_in * 1000)), iso(now));
-    appendAudit(ctx.db, { at: iso(now), actor: "public", op: "auth.device.start", object: `device:${pollHash.slice(0, 16)}`, new_state: "pending", request_id: requestId, reason: "device_code redacted" });
+    const expiresAt = iso(addMs(now, d.expires_in * 1000));
+    const createdAt = iso(now);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO device_flows (poll_hash, device_code, interval, expires_at, created_at)
+          VALUES (${pollHash}, ${d.device_code}, ${d.interval}, ${expiresAt}, ${createdAt})`;
+      }),
+    );
+    appendAudit(ctx.db, { at: createdAt, actor: "public", op: "auth.device.start", object: `device:${pollHash.slice(0, 16)}`, new_state: "pending", request_id: requestId, reason: "device_code redacted" });
   });
   return { user_code: d.user_code, verification_uri: d.verification_uri, poll_token: poll, interval: d.interval, expires_in: d.expires_in };
 });
@@ -223,7 +249,14 @@ export const devicePollEffect = Effect.fnUntraced(function* (ctx: Ctx, pollToken
   );
   if (!owner) {
     // The owner may already have consumed the code. Leave its one replay for a later retry.
-    const flow = get<{ interval: number }>(ctx.db, "SELECT interval FROM device_flows WHERE poll_hash = ?", pollHash);
+    const flow = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ interval: number }>`SELECT interval FROM device_flows WHERE poll_hash = ${pollHash}`;
+        return rows[0];
+      }),
+    );
     if (!flow) return yield* Effect.fail(new ApiError("invalid-input", "unknown-poll-token"));
     return { status: 200, body: { status: "pending", interval: flow.interval } };
   }
@@ -231,7 +264,17 @@ export const devicePollEffect = Effect.fnUntraced(function* (ctx: Ctx, pollToken
   if (replay) {
     // Replay at most once, and only while the tokens it hands back are still the session's current ones.
     const b = replay.body as { session_id?: string; access_token?: string; refresh_token?: string };
-    const s = b.session_id ? get<SessionRow>(ctx.db, "SELECT * FROM sessions WHERE id = ?", b.session_id) : undefined;
+    const sessionId = b.session_id;
+    const s = sessionId
+      ? runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<SessionRow>`SELECT * FROM sessions WHERE id = ${sessionId}`;
+          return rows[0];
+        }),
+      )
+      : undefined;
     if (replay.replays === 0 && s && !s.revoked_at && b.refresh_token && b.access_token && s.refresh_hash === sha256(b.refresh_token) && s.access_hash === sha256(b.access_token)) {
       replay.replays++;
       return { status: 200, body: replay.body as Record<string, unknown> };
@@ -239,11 +282,24 @@ export const devicePollEffect = Effect.fnUntraced(function* (ctx: Ctx, pollToken
     tokenReplay.delete(`poll:${pollHash}`);
     return yield* Effect.fail(new ApiError("invalid-input", "poll-token-already-exchanged"));
   }
-  const flow = get<{ device_code: string; interval: number; expires_at: string; done: number }>(ctx.db, "SELECT * FROM device_flows WHERE poll_hash = ?", pollHash);
+  const flow = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ device_code: string; interval: number; expires_at: string; done: number }>`SELECT * FROM device_flows WHERE poll_hash = ${pollHash}`;
+      return rows[0];
+    }),
+  );
   if (!flow) return yield* Effect.fail(new ApiError("invalid-input", "unknown-poll-token"));
   if (flow.done) return yield* Effect.fail(new ApiError("invalid-input", "poll-token-already-exchanged"));
   if (flow.expires_at <= iso(ctx.now())) {
-    run(ctx.db, "UPDATE device_flows SET done = 1, device_code = '' WHERE poll_hash = ?", pollHash);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE device_flows SET done = 1, device_code = '' WHERE poll_hash = ${pollHash}`;
+      }),
+    );
     return { status: 200, body: { status: "expired" } };
   }
   // GitHub may consume the code as soon as we dispatch. Only forced shutdown
@@ -252,11 +308,23 @@ export const devicePollEffect = Effect.fnUntraced(function* (ctx: Ctx, pollToken
   const r = yield* githubRequestEffect(shutdownOnly, (signal) => ctx.github.pollDeviceFlow(flow.device_code, signal));
   if (r.status === "pending") return { status: 200, body: { status: "pending", interval: flow.interval } };
   if (r.status === "slow_down") {
-    run(ctx.db, "UPDATE device_flows SET interval = ? WHERE poll_hash = ?", r.interval, pollHash);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE device_flows SET interval = ${r.interval} WHERE poll_hash = ${pollHash}`;
+      }),
+    );
     return { status: 200, body: { status: "pending", interval: r.interval } };
   }
   if (r.status === "denied" || r.status === "expired") {
-    run(ctx.db, "UPDATE device_flows SET done = 1, device_code = '' WHERE poll_hash = ?", pollHash);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE device_flows SET done = 1, device_code = '' WHERE poll_hash = ${pollHash}`;
+      }),
+    );
     return { status: 200, body: { status: r.status } };
   }
   const body = yield* signInEffect(ctx, r.token, "device", requestId, pollHash, shutdownOnly);
@@ -276,9 +344,24 @@ export const signInEffect = Effect.fnUntraced(function* (ctx: Ctx, githubToken: 
     ctx.github.fetchViewer(githubToken, new Date(now.getTime() - 365 * DAY), now, signal));
   const bar = entryBar(ctx, viewer, now);
   return yield* authTransaction(ctx, cancellation, () => {
-    if (pollHash) run(ctx.db, "UPDATE device_flows SET done = 1, device_code = '' WHERE poll_hash = ?", pollHash);
+    if (pollHash) {
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE device_flows SET done = 1, device_code = '' WHERE poll_hash = ${pollHash}`;
+        }),
+      );
+    }
     const { created } = upsertFromViewer(ctx, viewer);
-    const existingPerson = get<{ suspended_reason: string | null }>(ctx.db, "SELECT suspended_reason FROM people WHERE id = ?", viewer.databaseId);
+    const existingPerson = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ suspended_reason: string | null }>`SELECT suspended_reason FROM people WHERE id = ${viewer.databaseId}`;
+        return rows[0];
+      }),
+    );
     if (existingPerson?.suspended_reason) throw new ApiError("unauthenticated", "account-suspended");
     const t = refreshTier(ctx, viewer.databaseId, bar.inputs, requestId);
     const role: Role = channel === "browser" && isMaintainer(ctx, viewer.databaseId) ? "maintainer" : "contributor";
@@ -308,14 +391,28 @@ export function refreshSession(ctx: Ctx, refreshToken: string, requestId: string
   const revokeForReuse = (s: SessionRow | undefined) => {
     tokenReplay.delete(key);
     if (!s || s.revoked_at) return;
-    run(ctx.db, "UPDATE sessions SET revoked_at = ? WHERE id = ?", iso(now), s.id);
-    appendAudit(ctx.db, { at: iso(now), actor: "system:auth", op: "auth.session.revoke", object: s.id, prior_state: "active", new_state: "revoked", reason: "refresh-token-reuse", request_id: requestId });
+    const revokedAt = iso(now);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE sessions SET revoked_at = ${revokedAt} WHERE id = ${s.id}`;
+      }),
+    );
+    appendAudit(ctx.db, { at: revokedAt, actor: "system:auth", op: "auth.session.revoke", object: s.id, prior_state: "active", new_state: "revoked", reason: "refresh-token-reuse", request_id: requestId });
   };
   const replay = replayGet(key, now.getTime());
   if (replay) {
     const body = replay.body as IssuedTokens;
     const replayed = tx(ctx.db, (): IssuedTokens | null => {
-      const s = get<SessionRow>(ctx.db, "SELECT * FROM sessions WHERE id = ?", body.session_id);
+      const s = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<SessionRow>`SELECT * FROM sessions WHERE id = ${body.session_id}`;
+          return rows[0];
+        }),
+      );
       // Only once, and only while the tokens it hands back are still the session's current ones (not rotated again).
       if (replay.replays === 0 && s && !s.revoked_at && body.refresh_token && s.refresh_hash === sha256(body.refresh_token) && s.access_hash === sha256(body.access_token)) {
         replay.replays++;
@@ -328,33 +425,72 @@ export function refreshSession(ctx: Ctx, refreshToken: string, requestId: string
     return replayed as unknown as Record<string, unknown>;
   }
   // Fast read-only pre-check so invalid/garbage refresh tokens never acquire a SQLite BEGIN IMMEDIATE write lock.
-  const preCurrent = get<{ id: string }>(ctx.db, "SELECT id FROM sessions WHERE refresh_hash = ?", h);
-  if (!preCurrent) {
-    const preRetired = get<{ session: string }>(ctx.db, "SELECT session FROM refresh_retired WHERE hash = ?", h);
-    const prePrev = preRetired ? null : get<{ id: string }>(ctx.db, "SELECT id FROM sessions WHERE prev_refresh_hash = ?", h);
-    if (!preRetired && !prePrev) throw new ApiError("unauthenticated", "refresh-token-invalid");
-  }
+  const knownRefresh = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const preCurrent = yield* sql<{ id: string }>`SELECT id FROM sessions WHERE refresh_hash = ${h}`;
+      if (preCurrent.length > 0) return true;
+      const preRetired = yield* sql<{ session: string }>`SELECT session FROM refresh_retired WHERE hash = ${h}`;
+      if (preRetired.length > 0) return true;
+      const prePrev = yield* sql<{ id: string }>`SELECT id FROM sessions WHERE prev_refresh_hash = ${h}`;
+      return prePrev.length > 0;
+    }),
+  );
+  if (!knownRefresh) throw new ApiError("unauthenticated", "refresh-token-invalid");
   const res = tx(ctx.db, (): Record<string, unknown> | null => {
-    const s = get<SessionRow>(ctx.db, "SELECT * FROM sessions WHERE refresh_hash = ?", h);
+    const s = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<SessionRow>`SELECT * FROM sessions WHERE refresh_hash = ${h}`;
+        return rows[0];
+      }),
+    );
     if (!s) {
       // Any earlier generation of this session's refresh token (prev_refresh_hash: rotated before refresh_retired).
-      const retired = get<{ session: string }>(ctx.db, "SELECT session FROM refresh_retired WHERE hash = ?", h);
-      revokeForReuse(retired
-        ? get<SessionRow>(ctx.db, "SELECT * FROM sessions WHERE id = ?", retired.session)
-        : get<SessionRow>(ctx.db, "SELECT * FROM sessions WHERE prev_refresh_hash = ?", h));
+      const reusedSession = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const retired = (yield* sql<{ session: string }>`SELECT session FROM refresh_retired WHERE hash = ${h}`)[0];
+          const rows = retired
+            ? yield* sql<SessionRow>`SELECT * FROM sessions WHERE id = ${retired.session}`
+            : yield* sql<SessionRow>`SELECT * FROM sessions WHERE prev_refresh_hash = ${h}`;
+          return rows[0];
+        }),
+      );
+      revokeForReuse(reusedSession);
       return null;
     }
     if (s.revoked_at || !s.refresh_expires || s.refresh_expires <= iso(now)) throw new ApiError("unauthenticated", "refresh-token-expired");
-    const personRow = get<{ suspended_reason: string | null }>(ctx.db, "SELECT suspended_reason FROM people WHERE id = ?", s.person);
+    const personRow = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ suspended_reason: string | null }>`SELECT suspended_reason FROM people WHERE id = ${s.person}`;
+        return rows[0];
+      }),
+    );
     // `suspend` revokes the person's sessions itself (ops.ts); this refuses a session that predates that rule.
     if (personRow?.suspended_reason) throw new ApiError("unauthenticated", "account-suspended");
     const access = `shr_at_${randomToken()}`;
     const refresh = `shr_rt_${randomToken()}`;
     const accessExp = iso(addMs(now, ACCESS_TTL));
-    run(ctx.db, "UPDATE sessions SET access_hash = ?, access_expires = ?, prev_refresh_hash = refresh_hash, refresh_hash = ? WHERE id = ?", sha256(access), accessExp, sha256(refresh), s.id);
-    run(ctx.db, "INSERT OR IGNORE INTO refresh_retired (hash, session, at) VALUES (?, ?, ?)", h, s.id, iso(now));
-    run(ctx.db, "DELETE FROM refresh_retired WHERE at < ?", iso(addMs(now, -RETIRED_KEEP_MS)));
-    appendAudit(ctx.db, { at: iso(now), actor: `u${s.person}`, op: "auth.session.refresh", object: s.id, new_state: "active", request_id: requestId });
+    const accessHash = sha256(access);
+    const refreshHash = sha256(refresh);
+    const nowIso = iso(now);
+    const retiredCutoff = iso(addMs(now, -RETIRED_KEEP_MS));
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE sessions SET access_hash = ${accessHash}, access_expires = ${accessExp}, prev_refresh_hash = refresh_hash, refresh_hash = ${refreshHash} WHERE id = ${s.id}`;
+        yield* sql`INSERT OR IGNORE INTO refresh_retired (hash, session, at) VALUES (${h}, ${s.id}, ${nowIso})`;
+        yield* sql`DELETE FROM refresh_retired WHERE at < ${retiredCutoff}`;
+      }),
+    );
+    appendAudit(ctx.db, { at: nowIso, actor: `u${s.person}`, op: "auth.session.refresh", object: s.id, new_state: "active", request_id: requestId });
     const body: IssuedTokens = { access_token: access, refresh_token: refresh, access_expires_at: accessExp, refresh_expires_at: s.refresh_expires, session_id: s.id };
     replaySet(key, now.getTime(), body);
     return { ...body };
@@ -364,17 +500,38 @@ export function refreshSession(ctx: Ctx, refreshToken: string, requestId: string
 }
 
 export function listSessions(ctx: Ctx, person: number, currentId?: string): Record<string, unknown>[] {
-  return all<SessionRow>(ctx.db, "SELECT * FROM sessions WHERE person = ? AND revoked_at IS NULL AND (refresh_expires > ? OR access_expires > ?) ORDER BY created_at", person, iso(ctx.now()), iso(ctx.now()))
-    .map((s) => ({ session_id: s.id, role: s.role, channel: s.channel, created_at: s.created_at, access_expires_at: s.access_expires, refresh_expires_at: s.refresh_expires, current: s.id === currentId }));
+  const nowIso = iso(ctx.now());
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<SessionRow>`SELECT * FROM sessions WHERE person = ${person} AND revoked_at IS NULL AND (refresh_expires > ${nowIso} OR access_expires > ${nowIso}) ORDER BY created_at`;
+    }),
+  );
+  return rows.map((s) => ({ session_id: s.id, role: s.role, channel: s.channel, created_at: s.created_at, access_expires_at: s.access_expires, refresh_expires_at: s.refresh_expires, current: s.id === currentId }));
 }
 
 export function revokeSession(ctx: Ctx, person: number, sessionId: string, requestId: string): Record<string, unknown> {
   return tx(ctx.db, () => {
-    const s = get<SessionRow>(ctx.db, "SELECT * FROM sessions WHERE id = ? AND person = ?", sessionId, person);
+    const s = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<SessionRow>`SELECT * FROM sessions WHERE id = ${sessionId} AND person = ${person}`;
+        return rows[0];
+      }),
+    );
     if (!s) throw new ApiError("invalid-input", "not-found: session (use session_id from device/poll or GET /api/v1/auth/sessions, or DELETE /api/v1/auth/sessions/current)", undefined, 404);
     if (!s.revoked_at) {
-      run(ctx.db, "UPDATE sessions SET revoked_at = ? WHERE id = ?", iso(ctx.now()), s.id);
-      appendAudit(ctx.db, { at: iso(ctx.now()), actor: `u${person}`, op: "auth.session.revoke", object: s.id, prior_state: "active", new_state: "revoked", request_id: requestId });
+      const revokedAt = iso(ctx.now());
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE sessions SET revoked_at = ${revokedAt} WHERE id = ${s.id}`;
+        }),
+      );
+      appendAudit(ctx.db, { at: revokedAt, actor: `u${person}`, op: "auth.session.revoke", object: s.id, prior_state: "active", new_state: "revoked", request_id: requestId });
     }
     return { session_id: s.id, state: "revoked" };
   });
