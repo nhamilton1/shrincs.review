@@ -10,7 +10,8 @@ import { StaticTokenSource } from "../lib/broker-client.ts";
 import { FakeInvoker, MemoryObjectStore, StaticSecrets, fakeFetch, jsonResponse, type FakeRequest } from "../lib/fakes.ts";
 import { extractTarGz, safeRelative, TarLimitError } from "../lib/tar.ts";
 import { configFromEnv, makeHygieneHandler, REQUIRED_ENV } from "../hygiene/main.ts";
-import { POST_NETWORK_RETRIES, TrustedConfigLoader } from "../hygiene/adapters.ts";
+import { HeadTrees, POST_NETWORK_RETRIES, TrustedConfigLoader } from "../hygiene/adapters.ts";
+import type { GitHubClient } from "../lib/github.ts";
 import { normalize, type NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { HygieneResult } from "../hygiene/handler.ts";
 
@@ -57,6 +58,28 @@ function tgz(...entries: Buffer[]): Buffer {
 }
 
 describe("tar extractor", () => {
+  it("writes only selected PR files but always validates a complete tree, even for the same SHA", async () => {
+    const bytes = tgz(entry("top/unrelated.md", "unchanged"), pax("top/reviews/changed.md"),
+      entry("placeholder", "changed"), entry("top/link", "", "2"));
+    const downloadArchive = vi.fn(async () => ({ body: new Response(new Uint8Array(bytes)).body }));
+    const trees = new HeadTrees({ downloadArchive } as unknown as GitHubClient);
+    try {
+      await trees.prepareHead(HEAD, new Set(["reviews/changed.md", "link", "absent"]));
+      const changed = await trees.file(HEAD, "reviews/changed.md");
+      expect(readFileSync(changed!.abs, "utf8")).toBe("changed");
+      expect(existsSync(join(changed!.abs, "../../unrelated.md"))).toBe(false);
+      expect(await trees.isSpecial(HEAD, "link")).toBe(true);
+      expect(await trees.file(HEAD, "absent")).toBeUndefined();
+      expect(downloadArchive).toHaveBeenCalledTimes(1);
+      const full = await trees.root(HEAD);
+      expect(readFileSync(join(full, "unrelated.md"), "utf8")).toBe("unchanged");
+      expect((await trees.file(HEAD, "unrelated.md"))?.abs).toBe(join(full, "unrelated.md"));
+      expect(downloadArchive).toHaveBeenCalledTimes(2);
+    } finally {
+      trees.cleanup();
+    }
+  });
+
   it("extracts regular files under the stripped top directory, honours pax paths and skips links and traversal", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tar-"));
     const long = `top/${"d".repeat(120)}/long.md`;
@@ -76,6 +99,7 @@ describe("tar extractor", () => {
   it("enforces size limits (tar-bomb)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tar-"));
     const big = tgz(entry("top/big.bin", Buffer.alloc(300_000)));
+    await expect(extractTarGz([big], dir, { maxCompressedBytes: 1e9, maxTotalBytes: 100_000, maxEntries: 10, maxFileBytes: 1e9 }, new Set(["other"]))).rejects.toBeInstanceOf(TarLimitError);
     await expect(extractTarGz([big], dir, { maxCompressedBytes: 1e9, maxTotalBytes: 100_000, maxEntries: 10, maxFileBytes: 1e9 })).rejects.toBeInstanceOf(TarLimitError);
     const r = await extractTarGz([big], dir, { maxCompressedBytes: 1e9, maxTotalBytes: 1e9, maxEntries: 10, maxFileBytes: 1000 });
     expect(r.skipped).toEqual(["big.bin"]);
@@ -763,7 +787,7 @@ describe("hygiene main", () => {
     expect(logged.find((l) => l.msg === "hygiene.done")).toMatchObject({ rate_limit: { limit: 15000, remaining: 14321 } });
     // Where the run's time went: one whole number of milliseconds per step, and nothing but numbers.
     const steps = logged.find((l) => l.msg === "hygiene.done")!.step_ms as Record<string, number>;
-    expect(Object.keys(steps)).toEqual(expect.arrayContaining(["archives", "archive", "extract", "load", "validate", "github_http", "api_http", "total"]));
+    expect(Object.keys(steps)).toEqual(expect.arrayContaining(["archives", "archive", "extract_head", "extract", "load", "validate", "github_http", "api_http", "total"]));
     for (const v of Object.values(steps)) expect(Number.isInteger(v) && v >= 0).toBe(true);
     expect(steps.archives).toBeGreaterThanOrEqual(1);
     // Without the variable (or with it empty, as the module sets it when no queue App is configured) nothing changes.

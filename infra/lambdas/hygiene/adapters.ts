@@ -139,6 +139,7 @@ export class StepTimes {
 
 export class HeadTrees {
   private readonly roots = new Map<string, Promise<string>>();
+  private readonly heads = new Map<string, { paths: ReadonlySet<string>; root: Promise<string> }>();
   /** Per head SHA: paths the tarball held as symlinks, hard links or other non-regular entries (never extracted). */
   private readonly specials = new Map<string, Set<string>>();
   constructor(
@@ -148,28 +149,42 @@ export class HeadTrees {
     readonly times?: StepTimes,
   ) {}
 
+  private async extract(sha: string, paths?: ReadonlySet<string>): Promise<string> {
+    const dir = join(this.scratch, `tree-${sha}-${randomUUID()}`);
+    mkdirSync(dir, { recursive: true });
+    try {
+      const t = this.times;
+      t?.count("archives");
+      const a = t ? await t.time("archive", () => this.gh.downloadArchive(sha)) : await this.gh.downloadArchive(sha);
+      // Includes streamed transfer and decompression even when we only write changed files.
+      const unpack = () => extractTarGz(a.body, dir, this.limits, paths);
+      const r = t ? await t.time(paths ? "extract_head" : "extract", unpack) : await unpack();
+      this.specials.set(sha, new Set(r.special));
+      return dir;
+    } catch (error) {
+      rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  /** Only full roots can serve merged-tree validation, even for an already inspected PR head. */
   root(sha: string): Promise<string> {
     let p = this.roots.get(sha);
-    if (!p) {
-      p = (async () => {
-        const dir = join(this.scratch, `tree-${sha}-${randomUUID()}`);
-        mkdirSync(dir, { recursive: true });
-        const t = this.times;
-        t?.count("archives");
-        // The archive is streamed: `archive` ends when GitHub starts answering, `extract` covers the transfer of the
-        // body, the decompression and the writes to /tmp.
-        const a = t ? await t.time("archive", () => this.gh.downloadArchive(sha)) : await this.gh.downloadArchive(sha);
-        const r = t ? await t.time("extract", () => extractTarGz(a.body, dir, this.limits)) : await extractTarGz(a.body, dir, this.limits);
-        this.specials.set(sha, new Set(r.special));
-        return dir;
-      })();
-      this.roots.set(sha, p);
-    }
+    if (!p) this.roots.set(sha, (p = this.extract(sha)));
     return p;
   }
 
+  /** PR metadata and contents only need the changed paths, not a second complete checkout. */
+  async prepareHead(sha: string, paths: ReadonlySet<string>): Promise<void> {
+    if (!paths.size || this.roots.has(sha) || this.heads.has(sha)) return;
+    const root = this.extract(sha, paths);
+    this.heads.set(sha, { paths, root });
+    await root;
+  }
+
   async file(sha: string, path: string): Promise<{ abs: string; size: number } | undefined> {
-    const root = normalize(await this.root(sha));
+    const head = this.heads.get(sha);
+    const root = normalize(await (head?.paths.has(path) ? head.root : this.root(sha)));
     const abs = normalize(join(root, path));
     if (!abs.startsWith(root + sep) || !existsSync(abs)) return undefined;
     const st = statSync(abs);
@@ -178,12 +193,14 @@ export class HeadTrees {
 
   /** Whether the head tree holds a symlink or other non-regular entry at `path`. */
   async isSpecial(sha: string, path: string): Promise<boolean> {
-    await this.root(sha);
+    await (this.heads.get(sha)?.root ?? this.root(sha));
     return this.specials.get(sha)?.has(path) ?? false;
   }
 
   cleanup(): void {
-    for (const p of this.roots.values()) void p.then((d) => rmSync(d, { recursive: true, force: true })).catch(() => {});
+    const all = [...this.roots.values(), ...Array.from(this.heads.values(), (h) => h.root)];
+    for (const p of all) void p.then((d) => rmSync(d, { recursive: true, force: true })).catch(() => {});
+    this.heads.clear();
     this.roots.clear();
     this.specials.clear();
   }
@@ -361,6 +378,11 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
     async listFiles(n): Promise<PrFile[]> {
       const p = await pull(n);
       const files = await gh.listPrFiles(n);
+      // A conflicting or unresolved PR may need its entire head for validation. Groups
+      // always validate their own commit, regardless of the individual PR's mergeability.
+      if (event.merge_group || p.mergeable === true) {
+        await trees.prepareHead(p.head.sha, new Set(files.filter((f) => f.status !== "removed").map((f) => f.filename)));
+      }
       const out: PrFile[] = [];
       for (const f of files) {
         const status = STATUS[f.status] ?? "modified";

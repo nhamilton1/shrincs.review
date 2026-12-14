@@ -76,7 +76,7 @@ export function safeRelative(name: string): string | undefined {
   return parts.join("/");
 }
 
-export async function extractTarGz(src: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array> | Iterable<Uint8Array>, dest: string, limits: TarLimits = DEFAULT_TAR_LIMITS): Promise<TarResult> {
+export async function extractTarGz(src: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array> | Iterable<Uint8Array>, dest: string, limits: TarLimits = DEFAULT_TAR_LIMITS, selected?: ReadonlySet<string>): Promise<TarResult> {
   const input = (typeof (src as ReadableStream).getReader === "function" ? Readable.fromWeb(src as never) : Readable.from(src as AsyncIterable<Uint8Array> | Iterable<Uint8Array>));
   let compressed = 0;
   input.on("data", (c: Buffer) => {
@@ -141,7 +141,9 @@ export async function extractTarGz(src: ReadableStream<Uint8Array> | AsyncIterab
         const meta = type === "x" || type === "L" || type === "g";
         if (!meta) nextPath = undefined;
         const regular = type === "0" || type === "\0" || type === "7";
-        const path = regular ? safeRelative(rawName) : undefined;
+        // Filter only the materialized files. Still parse metadata and charge the entire archive to all limits.
+        const relPath = regular ? safeRelative(rawName) : undefined;
+        const path = relPath && selected && !selected.has(relPath) ? undefined : relPath;
         if (!meta && !regular && type !== "5") {
           const rel = safeRelative(rawName);
           if (rel !== undefined) res.special.push(rel);

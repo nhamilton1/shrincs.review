@@ -90,6 +90,7 @@ describe("native merge queue CI with verification disabled", () => {
       sha: "f".repeat(40), policy: loadPolicy(root), governance: loadGovernance(root),
     });
     const tree = vi.spyOn(HeadTrees.prototype, "root").mockResolvedValue(`${root}/tests/fixtures/content`);
+    const prepare = vi.spyOn(HeadTrees.prototype, "prepareHead").mockResolvedValue(undefined);
     try {
       await expect(h(request)).resolves.toMatchObject({ evaluated: [5] });
       expect(fetch.requests[0]?.url.pathname).toBe(rulesPath);
@@ -101,6 +102,7 @@ describe("native merge queue CI with verification disabled", () => {
         external_id: "merge-group", head_sha: request.merge_group.head_sha, status: "completed", conclusion: "success",
       });
     } finally {
+      prepare.mockRestore();
       tree.mockRestore();
       trusted.mockRestore();
     }
