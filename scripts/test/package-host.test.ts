@@ -106,8 +106,9 @@ describe("host release", () => {
       expect(existsSync(join(rel, p)), p).toBe(true);
     }
     expect(existsSync(join(rel, "host/src"))).toBe(false);
-    const sums = spawnSync("sha256sum", ["--strict", "-c", "SHA256SUMS"], { cwd: rel, encoding: "utf8" });
-    expect(sums.status, sums.stderr + sums.stdout).toBe(0);
+    // Match install.sh: per-file success lines can exceed spawnSync's output buffer.
+    const sums = spawnSync("sha256sum", ["--quiet", "--strict", "-c", "SHA256SUMS"], { cwd: rel, encoding: "utf8" });
+    expect(sums.status, sums.error?.message ?? sums.stderr + sums.stdout).toBe(0);
     expect(spawnSync("test", ["-x", join(rel, "host/install.sh")]).status).toBe(0);
     expect(spawnSync("test", ["-x", join(rel, "bin/bun")]).status).toBe(0);
     expect(JSON.parse(readFileSync(join(rel, "release.json"), "utf8"))).toMatchObject({ version: "t1", bun: "1.4.5" });
