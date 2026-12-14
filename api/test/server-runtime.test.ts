@@ -5,13 +5,14 @@ import { Agent, get, type IncomingMessage, request as httpRequest } from "node:h
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeAll, expect, it, vi } from "@effect/vitest";
-import { ConfigProvider, Effect, Fiber, Latch, Layer } from "effect";
+import { ConfigProvider, Console, Effect, Exit, Fiber, Latch, Layer } from "effect";
 import { SqlClient } from "effect/sql";
 import { TestClock, TestConsole } from "effect/testing";
 import * as Workers from "../src/api-workers.ts";
 import * as App from "../src/app.ts";
 import * as Review from "../src/autoreview.ts";
 import { ContentSync, GitHubContentFetcher } from "../src/contentsync.ts";
+import * as Database from "../src/db.ts";
 import { HttpGitHubClient } from "../src/github.ts";
 import * as Broker from "../src/issuefiler.ts";
 import { serveApi } from "../src/server.ts";
@@ -96,6 +97,61 @@ it.effect("unwinds a SIGTERM during router startup without binding or starting w
       workers.mockRestore();
     }
   }));
+
+for (const mode of ["SIGTERM", "startup failure", "startup failure with throwing console"] as const) {
+  it.effect(`alerts once on SQLite close failure without changing the outcome of ${mode}`, () =>
+    Effect.gen(function* () {
+      const terms = process.rawListeners("SIGTERM");
+      const failure = new Error("router startup failed");
+      const db = Database.openDb();
+      const open = vi.spyOn(Database, "openDb").mockReturnValue(db);
+      const close = vi.spyOn(db, "close").mockImplementation(() => {
+        throw new Error("private SQLite details");
+      });
+      const create = App.createApp;
+      const startup = vi.spyOn(App, "createApp").mockImplementation((deps) => {
+        const result = create(deps);
+        const ready = result.app.ready;
+        result.app.ready = async () => {
+          await ready();
+          if (mode !== "SIGTERM") throw failure;
+          process.rawListeners("SIGTERM").find((listener) => !terms.includes(listener))!();
+        };
+        return result;
+      });
+      try {
+        const server = serveApi.pipe(Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord(environment)));
+        if (mode === "startup failure with throwing console") {
+          const sink = yield* Console.Console;
+          const exit = yield* Effect.exit(server.pipe(Effect.provideService(Console.Console, {
+            ...sink,
+            log(message: string) {
+              sink.log(message);
+              if (message.startsWith("ALERT")) throw new Error("console unavailable");
+            },
+          })));
+          if (Exit.isSuccess(exit)) throw new Error("expected router startup failure");
+          expect(exit.cause.reasons).toHaveLength(1);
+          const reason = exit.cause.reasons[0]!;
+          expect(reason._tag === "Fail" && "cause" in reason.error && reason.error.cause).toBe(failure);
+        } else if (mode === "startup failure") expect(yield* Effect.flip(server)).toHaveProperty("cause", failure);
+        else yield* server;
+        expect(close).toHaveBeenCalledOnce();
+        expect(db.isOpen).toBe(true);
+        expect(process.rawListeners("SIGTERM")).toEqual(terms);
+        const lines = yield* TestConsole.logLines;
+        expect(lines.join("\n")).not.toContain("private SQLite details");
+        expect(lines.filter((line) => typeof line === "string" && line.startsWith("ALERT"))).toEqual([
+          "ALERT api-shutdown-failed: database close failed",
+        ]);
+      } finally {
+        startup.mockRestore();
+        open.mockRestore();
+        close.mockRestore();
+        if (db.isOpen) db.close();
+      }
+    }));
+}
 
 for (const mode of ["SIGTERM", "interrupt", "forced"] as const) {
   it.effect(`keeps signal guards through ${mode} teardown and releases only idle resources`, () =>

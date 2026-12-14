@@ -25,10 +25,18 @@ function healthz(db: Db): Response {
 
 /** Run the API until shutdown, releasing acquired resources even when startup fails. */
 export const serveApi = Effect.gen(function* () {
+  const sink = yield* Console.Console;
+  const logShutdownMessage = (message: string) => {
+    try {
+      sink.log(message);
+    } catch {
+      // A broken console must not change the server exit cause or escape a signal handler.
+    }
+  };
   // Register first so repeated signals stay handled through the last resource release.
   const signal = yield* Deferred.make<string>();
   const onTerm = () => {
-    if (!Deferred.doneUnsafe(signal, Effect.succeed("SIGTERM"))) console.log("ignoring duplicate SIGTERM during shutdown");
+    if (!Deferred.doneUnsafe(signal, Effect.succeed("SIGTERM"))) logShutdownMessage("ignoring duplicate SIGTERM during shutdown");
   };
   const onInt = () => { Deferred.doneUnsafe(signal, Effect.succeed("SIGINT")); };
   yield* Effect.acquireRelease(Effect.sync(() => {
@@ -40,14 +48,16 @@ export const serveApi = Effect.gen(function* () {
   }));
   const settings = yield* loadApiConfig;
   const { config, repoRoot, contentSync: sync, exportDir, hostname, port } = settings;
-  const logShutdown = Deferred.await(signal).pipe(Effect.flatMap((name) => Console.log(`task api shutting down (${name})`)));
+  const logShutdown = Deferred.await(signal).pipe(Effect.map((name) => logShutdownMessage(`task api shutting down (${name})`)));
   if (yield* Deferred.isDone(signal)) return yield* logShutdown;
   // On forced exit, unfinished promises may still use both the app and SQLite.
   let retained = false;
   const retainResources = () => { retained = true; };
   const db = yield* Effect.acquireRelease(
     Effect.sync(() => openDb(settings.dbPath)),
-    (db) => retained ? Effect.void : Effect.try(() => db.close()).pipe(Effect.ignore),
+    (db) => retained ? Effect.void : Effect.try(() => db.close()).pipe(
+      Effect.catch(() => Effect.sync(() => logShutdownMessage("ALERT api-shutdown-failed: database close failed"))),
+    ),
   );
   // One broker client serves both reads and issue filing. A fixed read token takes precedence.
   const broker = settings.broker.functionName
@@ -80,7 +90,7 @@ export const serveApi = Effect.gen(function* () {
       Effect.timeout("1 second"),
       Effect.catch(() => {
         retainResources();
-        return Console.log("ALERT api-shutdown-failed: app disposal did not complete");
+        return Effect.sync(() => logShutdownMessage("ALERT api-shutdown-failed: app disposal did not complete"));
       }),
     ),
   );
