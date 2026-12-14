@@ -82,26 +82,31 @@ export function loadBundledRoots(file: { roots?: unknown[] } = trustedRootsFile 
 
 // ---------------------------------------------------------------- adapters from lib to the handler's ports
 
-/** Read a stream into memory, refusing more than `maxBytes`. */
+/** Read a capped download into memory; release the reader lock before settling, cancel only on overflow. */
 export async function readCapped(body: ReadableStream<Uint8Array>, declared: number | undefined, maxBytes: number): Promise<Uint8Array> {
   if (declared !== undefined && declared > maxBytes) {
     await body.cancel().catch(() => {});
     throw new Error(`download: ${declared} bytes exceeds the ${maxBytes}-byte cap`);
   }
-  const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.length;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error(`download: more than the ${maxBytes}-byte cap`);
+  return Effect.runPromise(Effect.gen(function* () {
+    const reader = yield* Effect.acquireRelease(
+      Effect.try({ try: () => body.getReader(), catch: (error) => error }),
+      (reader) => Effect.sync(() => reader.releaseLock()),
+    );
+    const read = Effect.tryPromise({ try: () => reader.read(), catch: (error) => error });
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = yield* read;
+      if (done) return Buffer.concat(chunks, total);
+      total += value.length;
+      if (total > maxBytes) {
+        yield* Effect.tryPromise({ try: () => reader.cancel().catch(() => {}), catch: (error) => error });
+        return yield* Effect.fail(new Error(`download: more than the ${maxBytes}-byte cap`));
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks, total);
+  }).pipe(Effect.scoped));
 }
 
 /**
