@@ -16,11 +16,11 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseFrontMatter } from "./frontmatter.ts";
 import { err, type Issue } from "./issues.ts";
-import { isAdapterRecord, loadGovernance, nameMatches, repoPath } from "./loader.ts";
+import { isAdapterRecord, loadGovernance } from "./loader.ts";
 import type {
   CommonFrontMatter,
   DecisionFrontMatter,
@@ -73,9 +73,9 @@ interface WalkItem {
 }
 
 function walkItems(
-  root: string,
+  relPrefix: string,
   dir: string,
-  pred: (p: string) => boolean,
+  pred: (name: string, rel: string) => boolean,
   kindOf: RecordKind | ((rel: string) => RecordKind | undefined),
   strict = false,
   out: WalkItem[] = [],
@@ -85,11 +85,11 @@ function walkItems(
   const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const ent of entries) {
     const abs = join(dir, ent.name);
+    const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
     const sym = parentSymlink || ent.isSymbolicLink();
     const isDir = ent.isSymbolicLink() ? statSync(abs).isDirectory() : ent.isDirectory();
-    if (isDir) walkItems(root, abs, pred, kindOf, strict, out, sym);
-    else if (pred(abs)) {
-      const rel = repoPath(root, abs);
+    if (isDir) walkItems(rel, abs, pred, kindOf, strict, out, sym);
+    else if (pred(ent.name, rel)) {
       out.push({ abs, rel, kind: typeof kindOf === "function" ? kindOf(rel) : kindOf, strict, isSymlink: sym });
     }
   }
@@ -309,12 +309,12 @@ export async function loadValidatedRepoAsync(
   const items: WalkItem[] = [];
   const addWalk = (dir: string, re: RegExp, kindOf: RecordKind | ((rel: string) => RecordKind | undefined), strict = false) => {
     const start = items.length;
-    walkItems(root, join(root, dir), nameMatches(re), kindOf, strict, items);
+    walkItems(dir, join(root, dir), (name) => re.test(name), kindOf, strict, items);
     return [start, items.length] as const;
   };
   const addAdapters = () => {
     const start = items.length;
-    walkItems(root, join(root, "crosstest/adapters"), isAdapterRecord, nodeKindOf, true, items);
+    walkItems("crosstest/adapters", join(root, "crosstest/adapters"), (_name, rel) => isAdapterRecord(`/${rel}`), nodeKindOf, true, items);
     return [start, items.length] as const;
   };
 
@@ -345,20 +345,21 @@ export async function loadValidatedRepoAsync(
       const dir = join(fbase, name);
       const fp = join(dir, "finding.md");
       if (!existsSync(fp)) continue;
+      const dirRel = `findings/${name}`;
       const findingIdx = items.length;
       const dirSym = lstatSync(dir).isSymbolicLink();
-      items.push({ abs: fp, rel: repoPath(root, fp), kind: "finding", strict: false, isSymlink: dirSym || lstatSync(fp).isSymbolicLink() });
-      const reviewsRange = addWalk(relative(root, join(dir, "reviews")), /^REV-\d+\.md$/, "review");
-      const decisionsRange = addWalk(relative(root, join(dir, "decisions")), /^DEC-\d+\.md$/, "decision");
+      items.push({ abs: fp, rel: `${dirRel}/finding.md`, kind: "finding", strict: false, isSymlink: dirSym || lstatSync(fp).isSymbolicLink() });
+      const reviewsRange = addWalk(`${dirRel}/reviews`, /^REV-\d+\.md$/, "review");
+      const decisionsRange = addWalk(`${dirRel}/decisions`, /^DEC-\d+\.md$/, "decision");
       for (let i = reviewsRange[0]; i < reviewsRange[1]; i++) items[i]!.parentFindingIdx = findingIdx;
       for (let i = decisionsRange[0]; i < decisionsRange[1]; i++) items[i]!.parentFindingIdx = findingIdx;
       const wp = join(dir, "withdrawal.md");
       let withdrawalIdx = -1;
       if (existsSync(wp)) {
         withdrawalIdx = items.length;
-        items.push({ abs: wp, rel: repoPath(root, wp), kind: "withdrawal", strict: false, isSymlink: dirSym || lstatSync(wp).isSymbolicLink(), parentFindingIdx: findingIdx });
+        items.push({ abs: wp, rel: `${dirRel}/withdrawal.md`, kind: "withdrawal", strict: false, isSymlink: dirSym || lstatSync(wp).isSymbolicLink(), parentFindingIdx: findingIdx });
       }
-      findingSpecs.push({ dirRel: repoPath(root, dir), findingIdx, reviewsRange, decisionsRange, withdrawalIdx });
+      findingSpecs.push({ dirRel, findingIdx, reviewsRange, decisionsRange, withdrawalIdx });
     }
   }
 
@@ -403,26 +404,11 @@ export async function loadValidatedRepoAsync(
       const nowNs = BigInt(Date.now()) * 1_000_000n;
       const nowS = Math.floor(Date.now() / 1000);
 
-      // Load matching L1+L2 rows for this worktree and context_sha in ONE SQLite JOIN query (no 25k point queries or content_sha buffers).
-      const warmMap = new Map<string, WarmRow>();
-      for (const r of db
-        .query(
-          `SELECT l1.rel_path, l1.dev, l1.ino, l1.size, l1.mtime_ns, l1.ctime_ns, l1.written_ns,
-                  l2.kind, l2.parse_error, l2.issues_json, l2.compact_json
-             FROM l1_stat l1
-             JOIN l2_record l2
-               ON l2.content_sha = l1.content_sha
-              AND l2.rel_path = l1.rel_path
-              AND l2.context_sha = ?
-            WHERE l1.worktree_id = ?`,
-        )
-        .iterate(contextSha, worktreeId) as IterableIterator<WarmRow>) {
-        warmMap.set(r.rel_path, r);
-      }
+      // Stat all non-symlink files concurrently first, then stream the SQLite JOIN cursor directly into `loaded[]`
+      // without materializing a 25k-entry `warmMap` of `compact_json` strings.
+      const idxByRel = new Map<string, number>();
+      for (let i = 0; i < items.length; i++) idxByRel.set(items[i]!.rel, i);
 
-      const getL2 = db.query("SELECT parse_error, issues_json, compact_json FROM l2_record WHERE content_sha = ? AND rel_path = ? AND kind = ? AND context_sha = ?");
-
-      // Stat all non-symlink files concurrently (bounded async pool).
       interface StatInfo {
         dev: number;
         ino: number;
@@ -444,12 +430,13 @@ export async function loadValidatedRepoAsync(
         }
       });
 
-      const toRead: number[] = [];
+      const getL2 = db.query("SELECT parse_error, issues_json, compact_json FROM l2_record WHERE content_sha = ? AND rel_path = ? AND kind = ? AND context_sha = ?");
+
       let l1Hits = 0;
       let l2Hits = 0;
       let misses = 0;
 
-      // Consume L2 hits immediately into `loaded[]` (no intermediate `results[]` array holding 25k JSON strings).
+      // Consume L2 hits immediately into `loaded[]` (no intermediate array holding 25k JSON strings).
       const applyRow = (idx: number, it: WalkItem, row: L2Row): void => {
         if (row.parse_error !== null) {
           if (it.strict) throw new Error(`${it.rel}: ${row.parse_error}`);
@@ -463,35 +450,48 @@ export async function loadValidatedRepoAsync(
         loaded[idx] = rec;
       };
 
-      // Deferred parse errors for items whose parent finding might fail (replayed in order after reads finish).
+      // Deferred parse errors and finding children (replayed in order after reads finish).
       const pendingRows = new Map<number, L2Row>();
+      const hitMask = new Uint8Array(items.length);
 
-      for (let i = 0; i < items.length; i++) {
+      for (const w of db
+        .query(
+          `SELECT l1.rel_path, l1.dev, l1.ino, l1.size, l1.mtime_ns, l1.ctime_ns, l1.written_ns,
+                  l2.kind, l2.parse_error, l2.issues_json, l2.compact_json
+             FROM l1_stat l1
+             JOIN l2_record l2
+               ON l2.content_sha = l1.content_sha
+              AND l2.rel_path = l1.rel_path
+              AND l2.context_sha = ?
+            WHERE l1.worktree_id = ?`,
+        )
+        .iterate(contextSha, worktreeId) as IterableIterator<WarmRow>) {
+        const i = idxByRel.get(w.rel_path);
+        if (i === undefined || hitMask[i]) continue;
         const it = items[i]!;
         const st = stats[i];
-        if (!it.isSymlink && st) {
-          const w = warmMap.get(it.rel);
-          if (w) warmMap.delete(it.rel);
-          if (
-            w &&
-            w.kind === (it.kind ?? "") &&
-            w.dev === st.dev &&
-            w.ino === st.ino &&
-            w.size === st.size &&
-            BigInt(w.mtime_ns) === st.mtimeNs &&
-            BigInt(w.ctime_ns) === st.ctimeNs &&
-            st.mtimeNs < BigInt(w.written_ns) - RACY_NS
-          ) {
-            stats[i] = undefined;
-            if (it.parentFindingIdx !== undefined || w.parse_error !== null) pendingRows.set(i, w);
-            else applyRow(i, it, w);
-            l1Hits++;
-            continue;
-          }
+        if (
+          !it.isSymlink &&
+          st &&
+          w.kind === (it.kind ?? "") &&
+          w.dev === st.dev &&
+          w.ino === st.ino &&
+          w.size === st.size &&
+          BigInt(w.mtime_ns) === st.mtimeNs &&
+          BigInt(w.ctime_ns) === st.ctimeNs &&
+          st.mtimeNs < BigInt(w.written_ns) - RACY_NS
+        ) {
+          hitMask[i] = 1;
+          stats[i] = undefined;
+          if (it.parentFindingIdx !== undefined || w.parse_error !== null) pendingRows.set(i, w);
+          else applyRow(i, it, w);
+          l1Hits++;
         }
-        toRead.push(i);
       }
-      warmMap.clear();
+      idxByRel.clear();
+
+      const toRead: number[] = [];
+      for (let i = 0; i < items.length; i++) if (!hitMask[i]) toRead.push(i);
 
       // Queue DB writes to flush in one transaction.
       const l1Writes: [string, string, number, number, number, string, string, string, Buffer][] = [];
@@ -645,14 +645,14 @@ export async function loadValidatedRepoAsync(
   return { repo, prechecked: streamed.results, pinIssuesByPath: streamed.pinIssuesByPath, cacheStats };
 }
 
-/** Bounded async uncached loader (used in CI, when cache is disabled, or on SQLite fallback). */
+/** Bounded async uncached loader with double-buffered chunk reads (used in CI, when cache is disabled, or on SQLite fallback). */
 async function loadUncachedAsync(
   items: WalkItem[],
   loaded: (RecordFile<unknown> | undefined)[],
   issues: Issue[],
   onRecord: (rec: RecordFile<unknown>, kind: RecordKind | undefined) => void,
 ): Promise<void> {
-  for (let offset = 0; offset < items.length; offset += UNCACHED_CHUNK) {
+  const readChunk = async (offset: number): Promise<(string | Error)[]> => {
     const end = Math.min(offset + UNCACHED_CHUNK, items.length);
     const texts: (string | Error)[] = Array.from({ length: end - offset });
     await runPool(end - offset, IO_CONCURRENCY, async (k) => {
@@ -662,7 +662,15 @@ async function loadUncachedAsync(
         texts[k] = e as Error;
       }
     });
-    for (let k = 0; k < end - offset; k++) {
+    return texts;
+  };
+  let nextPromise = items.length > 0 ? readChunk(0) : undefined;
+  for (let offset = 0; offset < items.length; offset += UNCACHED_CHUNK) {
+    const texts = await nextPromise!;
+    const nextOffset = offset + UNCACHED_CHUNK;
+    // Overlap I/O for the next chunk with synchronous parsing/validation of the current chunk.
+    nextPromise = nextOffset < items.length ? readChunk(nextOffset) : undefined;
+    for (let k = 0; k < texts.length; k++) {
       const idx = offset + k;
       const it = items[idx]!;
       if (it.parentFindingIdx !== undefined && !loaded[it.parentFindingIdx]) continue;

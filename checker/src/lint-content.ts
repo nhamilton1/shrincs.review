@@ -111,7 +111,7 @@ export function lintContent(text: string, path: string, policy: ContentLintPolic
   if (hasEncodedBlob(text, policy.max_encoded_blob_chars)) out.push(flag(path, "content.encoded-blob", `encoded blob longer than ${policy.max_encoded_blob_chars} characters`));
   if (text.includes("<!--")) out.push(flag(path, "content.html-comment", "hidden HTML comment"));
   // Testing rules (AGENTS.md Hard rules, owner decision 2026-12-11): signet/regtest only, no committed wallet secrets.
-  if (MAINNET_ADDRESS.test(text)) out.push(flag(path, "content.mainnet-address", "looks like a mainnet bech32 address (bc1q/bc1p/bc1z); testing uses only the SHRINCSNET signet or regtest"));
+  if (text.length >= 42 && MAINNET_ADDRESS.test(text)) out.push(flag(path, "content.mainnet-address", "looks like a mainnet bech32 address (bc1q/bc1p/bc1z); testing uses only the SHRINCSNET signet or regtest"));
   if (text.includes("secrets") && MCP_SECRETS.test(text)) out.push(flag(path, "content.wallet-secrets", "looks like a wallet `secrets` object; MCP wallet secrets are test-only and never committed"));
   if (text.includes("://")) {
     const offList = new Set<string>();

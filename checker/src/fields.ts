@@ -69,8 +69,16 @@ export const prob: V = (v, c, f) => {
 
 /** ISO date (YYYY-MM-DD) or ISO date-time with zone. YAML core schema keeps these as strings. */
 export const DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/;
+const VALID_SHORT_DATES = new Set<string>();
 export const date: V = (v, c, f) => {
-  if (typeof v !== "string" || !DATE_RE.test(v) || Number.isNaN(Date.parse(v))) bad(c, "schema.date", f, "must be an ISO date or date-time");
+  if (typeof v === "string") {
+    if (v.length === 10 && VALID_SHORT_DATES.has(v)) return;
+    if (DATE_RE.test(v) && !Number.isNaN(Date.parse(v))) {
+      if (v.length === 10 && VALID_SHORT_DATES.size < 2000) VALID_SHORT_DATES.add(v);
+      return;
+    }
+  }
+  bad(c, "schema.date", f, "must be an ISO date or date-time");
 };
 
 export const array = (item: V, opts: { min?: number; max?: number } = {}): V => (v, c, f) => {

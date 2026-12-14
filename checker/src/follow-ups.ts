@@ -175,9 +175,55 @@ export function deriveFollowUps(repo: RepoContent): DerivedLead[] {
 
 // ---------------------------------------------------------------- dedupe
 
-/** Lowercase, Unicode-normalised, punctuation to spaces, collapsed. */
+/** Lowercase, Unicode-normalised, punctuation to spaces, collapsed. Fast ASCII path avoids NFKC + Unicode regex. */
 export function normaliseText(s: string): string {
-  return s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const len = s.length;
+  let allAscii = true;
+  for (let i = 0; i < len; i++) {
+    if (s.charCodeAt(i) >= 128) {
+      allAscii = false;
+      break;
+    }
+  }
+  if (!allAscii) return s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  let out = "";
+  let hasOutput = false;
+  let needSpace = false;
+  let runStart = -1;
+  for (let i = 0; i < len; i++) {
+    const c = s.charCodeAt(i);
+    const isLower = c >= 97 && c <= 122;
+    const isDigit = c >= 48 && c <= 57;
+    const isUpper = c >= 65 && c <= 90;
+    if (isLower || isDigit) {
+      if (runStart < 0) {
+        if (needSpace) {
+          out += " ";
+          needSpace = false;
+        }
+        runStart = i;
+        hasOutput = true;
+      }
+    } else if (isUpper) {
+      if (runStart >= 0) {
+        out += s.slice(runStart, i);
+        runStart = -1;
+      } else if (needSpace) {
+        out += " ";
+        needSpace = false;
+      }
+      out += String.fromCharCode(c + 32);
+      hasOutput = true;
+    } else {
+      if (runStart >= 0) {
+        out += s.slice(runStart, i);
+        runStart = -1;
+      }
+      if (hasOutput) needSpace = true;
+    }
+  }
+  if (runStart >= 0) out += s.slice(runStart, len);
+  return out;
 }
 
 /** Distinct words of three or more characters (drops "a", "of", "to", "in", ...). */
@@ -268,7 +314,7 @@ export class SimilarTexts {
   private readonly tokenOff: number[] = [0];
   private readonly owners: number[] = [];
   private readonly wordToId = new Map<string, number>();
-  private readonly byNorm = new Map<string, number[]>();
+  private readonly byNorm = new Map<string, number | number[]>();
   private readonly byToken: number[][] = [];
   /** With no usable threshold or word minimum the shortcut above does not hold: compare with everything. */
   private readonly exhaustive: boolean;
@@ -302,13 +348,20 @@ export class SimilarTexts {
       return;
     }
     const ids: number[] = [];
+    let isAsciiNorm = true;
+    for (let k = 0; k < norm.length; k++) {
+      if (norm.charCodeAt(k) >= 128) {
+        isAsciiNorm = false;
+        break;
+      }
+    }
     for (let pos = 0, nLen = norm.length; pos < nLen; ) {
       let end = norm.indexOf(" ", pos);
       if (end < 0) end = nLen;
       const wLen = end - pos;
       if (wLen >= 3) {
         const w = norm.slice(pos, end);
-        if (wLen >= 6 || [...w].length >= 3) {
+        if (isAsciiNorm || wLen >= 6 || [...w].length >= 3) {
           let id = this.wordToId.get(w);
           if (id === undefined) {
             id = this.byToken.length;
@@ -332,8 +385,9 @@ export class SimilarTexts {
     }
     this.tokenOff.push(this.tokenBuf.length);
     const same = this.byNorm.get(norm);
-    if (same) same.push(i);
-    else this.byNorm.set(norm, [i]);
+    if (same === undefined) this.byNorm.set(norm, i);
+    else if (typeof same === "number") this.byNorm.set(norm, [same, i]);
+    else same.push(i);
   }
 
   /** Owners of every added text that is `similar` to `text`, each once, in no particular order. */
@@ -355,7 +409,9 @@ export class SimilarTexts {
       }
       return out;
     }
-    for (const i of this.byNorm.get(norm) ?? []) out.add(this.owners[i]!);
+    const normHit = this.byNorm.get(norm);
+    if (typeof normHit === "number") out.add(this.owners[normHit]!);
+    else if (normHit !== undefined) for (const i of normHit) out.add(this.owners[i]!);
     if (qIds.length < this.p.min_tokens) return out;
     const need = Math.ceil(this.p.similarity * qIds.length - 1e-9);
     const probes = Math.min(qIds.length, Math.max(1, qIds.length - need + 1));
