@@ -38,7 +38,7 @@ import { ApiError, hmacHex, iso } from "./util.ts";
 export { PUBLIC_BODY_LIMIT, INTERNAL_BODY_LIMIT } from "./http-boundary.ts";
 const CACHE_MS = 15_000;
 const CACHE_MAX = 2_000;
-export const CACHE_MAX_BYTES = 64 * 1024 * 1024;
+export const CACHE_MAX_BYTES = 256 * 1024 * 1024;
 /** Query parameters each cached public read uses; anything else is left out of the cache key (and ignored by handlers). */
 const CACHE_PARAMS_BY_PATH = new Map<string, readonly string[]>([
   ["/api/v1/tasks", ["kind", "state"]],

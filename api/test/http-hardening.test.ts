@@ -224,7 +224,7 @@ describe("snapshotCache scoping, delimiter safety, byte cap, and expiry pruning 
   });
 
   it("enforces byte budget via LRU eviction and prunes expired entries", () => {
-    expect(CACHE_MAX_BYTES).toBe(64 * 1024 * 1024);
+    expect(CACHE_MAX_BYTES).toBe(256 * 1024 * 1024);
 
     const cache = new SnapshotCache({ ttlMs: 15_000, maxEntries: 10, maxBytes: 100 });
     const makeRes = (n: number) => HttpServerResponse.raw(new Uint8Array(n), { status: 200, contentType: "application/json" });

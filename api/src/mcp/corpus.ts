@@ -1,12 +1,11 @@
 // Read-only index over the API's last import of main (ctx.repo) for the MCP server (ADR 0029).
 // No second data path: records come from the same RepoContent the API imported at start/after each merge, and tasks
 // from the same DB rows the public /tasks route serves. Built once per imported repo object and cached.
-import { createHash } from "node:crypto";
 import { designationLookup, publicDesignation, type DesignationRow } from "../autoreview.ts";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
-  buildKnowledgeAtlas, deriveAll, deriveFollowUps, defaultContext, tokens, type DerivedLead, type FindingOutcome, type KnowledgeAtlas, type Link, type PinRef, type RepoContent,
+  buildKnowledgeAtlas, deriveAll, deriveFollowUps, defaultContext, type DerivedLead, type FindingOutcome, type KnowledgeAtlas, type Link, type PinRef, type RepoContent,
 } from "@shrincs/checker";
 import type { Ctx } from "../context.ts";
 import { all, get } from "../db.ts";
@@ -38,9 +37,6 @@ export interface Entry {
   trusted: boolean;
   /** Extra structured, non-prose fields safe to return as is (enums, IDs, numbers). */
   facts: Record<string, unknown>;
-  /** Token set for search. */
-  tok: Set<string>;
-  titleTok: Set<string>;
 }
 
 export interface SpecVersions {
@@ -73,18 +69,8 @@ interface StaticCorpus {
   lastUpdated: string;
 }
 
-interface CachedTokens {
-  hash: string;
-  tok: Set<string>;
-  titleTok: Set<string>;
-}
 const staticCache = new WeakMap<RepoContent, StaticCorpus>();
 const cache = new WeakMap<RepoContent, { c: Corpus; dver: string }>();
-// Keyed by long-lived Ctx (not RepoContent) so unchanged records reuse tokens across contentsync repo swaps;
-// stores a 28-byte SHA-1 hash instead of retaining full record bodies in memory.
-const tokCache = new WeakMap<Ctx, Map<string, CachedTokens>>();
-let activeTokCache: Map<string, CachedTokens> | undefined;
-let activeSeenIds: Set<string> | undefined;
 function designationVersion(ctx: Ctx): string {
   const r = get<{ n: number; m: string | null; c: string | null }>(ctx.db, "SELECT COUNT(*) AS n, MAX(at) AS m, MAX(confirmed_at) AS c FROM designations");
   return `${r?.n ?? 0}:${r?.m ?? ""}:${r?.c ?? ""}`;
@@ -98,29 +84,9 @@ const date = (v: unknown): string => (typeof v === "string" ? v : v instanceof D
 
 function mk(p: Partial<Entry> & Pick<Entry, "id" | "kind">): Entry {
   const text = p.text ?? {};
-  const all = Object.values(text).join("\n");
-  const title = text.title ?? "";
-  let tok: Set<string>;
-  let titleTok: Set<string>;
-  if (activeTokCache) {
-    activeSeenIds?.add(p.id);
-    const hash = createHash("sha1").update(title).update("\0").update(all).digest("base64");
-    const cached = activeTokCache.get(p.id);
-    if (cached && cached.hash === hash) {
-      tok = cached.tok;
-      titleTok = cached.titleTok;
-    } else {
-      tok = tokens(`${p.id} ${all}`);
-      titleTok = tokens(title);
-      activeTokCache.set(p.id, { hash, tok, titleTok });
-    }
-  } else {
-    tok = tokens(`${p.id} ${all}`);
-    titleTok = tokens(title);
-  }
   return {
     type: p.kind, path: null, baseline: null, state: null, severity: null, created: "", updated: "", authors: [], targets: [], links: [], pins: [],
-    trusted: false, facts: {}, ...p, text, tok, titleTok,
+    trusted: false, facts: {}, ...p, text,
   };
 }
 
@@ -143,21 +109,7 @@ export function corpus(ctx: Ctx): Corpus {
   const dver = designationVersion(ctx);
   const hit = cache.get(repo);
   if (hit && hit.dver === dver) return hit.c;
-  let tc = tokCache.get(ctx);
-  if (!tc) { tc = new Map(); tokCache.set(ctx, tc); }
-  const seen = new Set<string>();
-  activeTokCache = tc;
-  activeSeenIds = seen;
-  let c: Corpus;
-  try {
-    c = build(ctx, repo);
-    if (seen.size > 0) {
-      for (const id of tc.keys()) if (!seen.has(id)) tc.delete(id);
-    }
-  } finally {
-    activeTokCache = undefined;
-    activeSeenIds = undefined;
-  }
+  const c = build(ctx, repo);
   cache.set(repo, { c, dver });
   return c;
 }
@@ -404,13 +356,33 @@ function build(ctx: Ctx, repo: RepoContent): Corpus {
   };
 }
 
+function isWordChar(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 97 && code <= 122);
+}
+
+/** True when `tok` (lowercase ASCII/alnum token) occurs as a standalone word in `lower`. */
+function hasWord(lower: string, tok: string): boolean {
+  let pos = lower.indexOf(tok);
+  while (pos >= 0) {
+    const leftOk = pos === 0 || !isWordChar(lower.charCodeAt(pos - 1));
+    const end = pos + tok.length;
+    const rightOk = end === lower.length || !isWordChar(lower.charCodeAt(end));
+    if (leftOk && rightOk) return true;
+    pos = lower.indexOf(tok, pos + 1);
+  }
+  return false;
+}
+
 /** Score an entry against a query token set (title hits weigh 3, other text 1; exact ID match wins). */
 export function score(e: Entry, q: Set<string>, raw: string): number {
   if (raw && e.id.toLowerCase() === raw.toLowerCase()) return 1000;
+  if (q.size === 0) return 0;
+  const lowerTitle = (e.text.title ?? "").toLowerCase();
+  const lowerAll = `${e.id} ${Object.values(e.text).join("\n")}`.toLowerCase();
   let s = 0;
   for (const t of q) {
-    if (e.titleTok.has(t)) s += 3;
-    else if (e.tok.has(t)) s += 1;
+    if (lowerTitle && hasWord(lowerTitle, t)) s += 3;
+    else if (hasWord(lowerAll, t)) s += 1;
   }
   return s;
 }
