@@ -74,12 +74,16 @@ class StubFetcher implements ContentFetcher {
   }
 }
 
-function setup(minGapMs = 0) {
+function setup(minGapMs = 0, throwOnLog = false) {
   const env = makeEnv();
   const stateDir = join(tmp(), "content");
   const f = new StubFetcher();
   const lines: string[] = [];
-  const sync = new ContentSync(env.ctx, { stateDir, fetcher: f, minGapMs, log: (l) => lines.push(l) }, { sha: SHA_A, date: "2026-12-10T16:00:00Z" });
+  const log = (line: string) => {
+    lines.push(line);
+    if (throwOnLog) throw new Error("injected logger failure");
+  };
+  const sync = new ContentSync(env.ctx, { stateDir, fetcher: f, minGapMs, log }, { sha: SHA_A, date: "2026-12-10T16:00:00Z" });
   env.ctx.contentSync = sync;
   return { env, stateDir, f, sync, lines };
 }
@@ -270,8 +274,8 @@ describe("content sync (ADR 0031)", () => {
     }
   });
 
-  it("restores state independently and keeps the link backup when rollback itself fails", async () => {
-    const { sync, env, f, stateDir, lines } = setup();
+  it.each([false, true])("restores state and keeps the link backup after rollback fails (throwing logger: %s)", async (throwOnLog) => {
+    const { sync, env, f, stateDir, lines } = setup(0, throwOnLog);
     const current = join(stateDir, "current");
     const state = join(stateDir, "state.json");
     mkdirSync(stateDir);
@@ -293,7 +297,13 @@ describe("content sync (ADR 0031)", () => {
       expect(readFileSync(state, "utf8")).toBe("prior");
       const backup = readdirSync(stateDir).find((path) => path.startsWith(".publish-"));
       expect(readlinkSync(join(stateDir, backup!, "prior-current"))).toBe(SHA_A);
-      expect(lines.some((line) => line.includes("content-sync.rollback_failed"))).toBe(true);
+      expect(lines).toEqual([
+        'ALERT content-sync-failed {"msg":"content-sync.rollback_failed","target":"current"}',
+        'ALERT content-sync-failed {"msg":"content-sync.failed","stage":"publish","reason":"publish failed"}',
+      ]);
+      expect(env.ctx.db.prepare("SELECT object, new_state, reason FROM audit WHERE op = 'content.sync'").all()).toEqual([
+        { object: SHA_B, new_state: "failed", reason: "publish failed" },
+      ]);
       expect(sync.currentSha).toBe(SHA_A);
     } finally {
       fault.mockRestore();
