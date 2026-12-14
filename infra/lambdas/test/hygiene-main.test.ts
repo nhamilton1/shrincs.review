@@ -1011,6 +1011,18 @@ None.
       expect(check(s)?.output.summary).toContain("reasons: ok\nerrors: 0");
       expect(f.requests.filter((q) => q.url.pathname.includes("/tarball/")).map((q) => q.url.pathname.split("/").pop())).toEqual([MERGE]);
     });
+    it("skips the PR-head tarball even when mergeable is initially null before resolving to true", async () => {
+      const s = setup(true, { extra: [own], mergeable: [{ mergeable: null, merge_commit_sha: null }, { mergeable: true, merge_commit_sha: MERGE }] });
+      const raw = Buffer.from(own.data, "utf8");
+      const sha = createHash("sha1").update(`blob ${raw.length}\0`).update(raw).digest("hex");
+      const headApi = (r: FakeRequest) => (r.url.pathname === `/repos/${REPO}/contents/${own.name}` && r.url.searchParams.get("ref") === HEAD
+        ? jsonResponse({ type: "file", encoding: "base64", path: own.name, size: raw.length, sha, content: raw.toString("base64") }) : undefined);
+      const f = fakeFetch(headApi, s.gh.route, s.api.route);
+      const h = makeHygieneHandler(configFromEnv(env), { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: new FakeInvoker(), tokens: new StaticTokenSource("ghs_hygiene"), fetch: f, sleep: async () => {}, scratchDir: s.scratchDir, logger: quiet });
+      await h(prEvent());
+      expect(check(s)?.output.summary).toContain("reasons: ok\nerrors: 0");
+      expect(f.requests.filter((q) => q.url.pathname.includes("/tarball/")).map((q) => q.url.pathname.split("/").pop())).toEqual([MERGE]);
+    });
     it("fails a stale branch that is only over the follow-up rate limit once merged (the case of PRs 557, 569, 573, 585, 591, 600)", async () => {
       const s = setup(true, { extra: [own], mergeExtra: onMain, rates });
       const r = await s.h(prEvent()) as HygieneResult;

@@ -452,9 +452,9 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
     async listFiles(n): Promise<PrFile[]> {
       const p = await pull(n);
       const files = await gh.listPrFiles(n);
-      // A conflicting or unresolved PR may need its entire head for validation. Groups
-      // always validate their own commit, regardless of the individual PR's mergeability.
-      if (event.merge_group || p.mergeable === true) {
+      // Only a known conflict needs the complete head tree for validation; unresolved PRs
+      // usually resolve to a test merge, and fall back to loadValidationRepo if they conflict.
+      if (event.merge_group || p.mergeable !== false) {
         await trees.prepareHead(p.head.sha, new Set(files.filter((f) => f.status !== "removed").map((f) => f.filename)));
       }
       const out: PrFile[] = [];
