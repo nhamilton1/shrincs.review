@@ -9,11 +9,15 @@
 // `task.import` / `task.synthesize` carry `backlog: true` for a task that entered the backlog, `window.promote` lists
 // the tasks of one promotion batch, `window.trim` the tasks kept when the window was applied to an overfull queue,
 // and `window.release` records the flags cleared when the window is switched off or a kind leaves it.
+import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
 import { pickPromotions, windowArea, windowPolicy, type WindowCandidate, type WindowPolicy } from "@shrincs/checker";
 import { appendAudit, suppressed, type AuditEntry } from "./audit.ts";
 import type { Ctx } from "./context.ts";
-import { all, get, run, tx, type Db } from "./db.ts";
+import { tx, type Db } from "./db.ts";
 import { TitleIndex } from "./dedup.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { answeredOrPendingTaskIds } from "./tasks.ts";
 import { iso, parseJson } from "./util.ts";
 
@@ -39,9 +43,8 @@ export const TRIM_ABOVE_SIZES = 2;
  */
 const SOURCING_SUFFIX = "#sourcing";
 const MISALIGNMENT_SUFFIX = "#misalignment";
-const notSourcing = (alias: string): string =>
-  `(${alias}synthetic = 0 OR ${alias}subject IS NULL OR (${alias}subject NOT LIKE '%${SOURCING_SUFFIX}' AND ${alias}subject NOT LIKE '%${MISALIGNMENT_SUFFIX}'))`;
-const marks = (list: readonly unknown[]): string => list.map(() => "?").join(",");
+const SOURCING_LIKE = `%${SOURCING_SUFFIX}`;
+const MISALIGNMENT_LIKE = `%${MISALIGNMENT_SUFFIX}`;
 
 interface Windowable {
   kind: string;
@@ -64,23 +67,22 @@ export function isBacklogged(ctx: Ctx, t: { base_state: string; backlog?: number
 }
 
 /**
- * Whether a task already has live or merged work via leases/submissions/PRs: an active or fulfilled lease, or a
- * closing/finding submission or gate-linked PR (`prs.lease`) that is still open or already merged.
- */
-const HAS_LIVE_OR_MERGED_WORK_SQL = (taskIdExpr: string): string =>
-  `EXISTS (SELECT 1 FROM leases l WHERE l.task = ${taskIdExpr} AND (l.state IN ('active','fulfilled') OR EXISTS (SELECT 1 FROM submissions s LEFT JOIN prs p ON p.pr = s.pr WHERE s.lease = l.id AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') IN ('open','merged')) OR EXISTS (SELECT 1 FROM prs p WHERE p.lease = l.id AND p.state IN ('open','merged'))))`;
-
-/**
  * The areas of the windowed tasks on offer now, one entry per task: open, active, no active or fulfilled lease, and
  * no open or merged answer PR. Reads active rows only. Its length is the number the window keeps between
  * `refill_below` and `size`.
  */
 function onOfferAreas(ctx: Ctx, pol: WindowPolicy): string[] {
-  return all<{ targets: string }>(ctx.db,
-    `SELECT t.targets FROM tasks t INDEXED BY tasks_active_available
-     WHERE t.base_state = 'open' AND t.backlog = 0 AND t.kind IN (${marks(pol.kinds)}) AND t.slots > 0 AND ${notSourcing("t.")}
-       AND NOT ${HAS_LIVE_OR_MERGED_WORK_SQL("t.id")}`, ...pol.kinds)
-    .map((r) => windowArea(parseJson<unknown>(r.targets, [])));
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ targets: string }>`SELECT t.targets FROM tasks t INDEXED BY tasks_active_available
+        WHERE t.base_state = 'open' AND t.backlog = 0 AND t.kind IN ${sql.in(pol.kinds)} AND t.slots > 0
+          AND (t.synthetic = 0 OR t.subject IS NULL OR (t.subject NOT LIKE ${SOURCING_LIKE} AND t.subject NOT LIKE ${MISALIGNMENT_LIKE}))
+          AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.task = t.id AND (l.state IN ('active','fulfilled') OR EXISTS (SELECT 1 FROM submissions s LEFT JOIN prs p ON p.pr = s.pr WHERE s.lease = l.id AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') IN ('open','merged')) OR EXISTS (SELECT 1 FROM prs p WHERE p.lease = l.id AND p.state IN ('open','merged'))))`;
+    }),
+  );
+  return rows.map((r) => windowArea(parseJson<unknown>(r.targets, [])));
 }
 
 interface ActiveWindowRow {
@@ -92,11 +94,17 @@ interface ActiveWindowRow {
 }
 
 /** All open active-window rows of `pol.kinds`, tagging which ones are currently on offer (one index scan). */
-function activeWindowRows(ctx: Ctx, pol: WindowPolicy): ActiveWindowRow[] {
-  return all<ActiveWindowRow>(ctx.db,
-    `SELECT t.id, t.kind, t.title, t.targets, CASE WHEN NOT ${HAS_LIVE_OR_MERGED_WORK_SQL("t.id")} THEN 1 ELSE 0 END AS on_offer
-     FROM tasks t INDEXED BY tasks_active_available
-     WHERE t.base_state = 'open' AND t.backlog = 0 AND t.kind IN (${marks(pol.kinds)}) AND t.slots > 0 AND ${notSourcing("t.")}`, ...pol.kinds);
+function activeWindowRows(ctx: Ctx, pol: WindowPolicy): ReadonlyArray<ActiveWindowRow> {
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<ActiveWindowRow>`SELECT t.id, t.kind, t.title, t.targets, CASE WHEN NOT EXISTS (SELECT 1 FROM leases l WHERE l.task = t.id AND (l.state IN ('active','fulfilled') OR EXISTS (SELECT 1 FROM submissions s LEFT JOIN prs p ON p.pr = s.pr WHERE s.lease = l.id AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') IN ('open','merged')) OR EXISTS (SELECT 1 FROM prs p WHERE p.lease = l.id AND p.state IN ('open','merged')))) THEN 1 ELSE 0 END AS on_offer
+        FROM tasks t INDEXED BY tasks_active_available
+        WHERE t.base_state = 'open' AND t.backlog = 0 AND t.kind IN ${sql.in(pol.kinds)} AND t.slots > 0
+          AND (t.synthetic = 0 OR t.subject IS NULL OR (t.subject NOT LIKE ${SOURCING_LIKE} AND t.subject NOT LIKE ${MISALIGNMENT_LIKE}))`;
+    }),
+  );
 }
 
 /** Windowed tasks on offer now (see `onOfferAreas`). */
@@ -105,16 +113,23 @@ export function windowOnOffer(ctx: Ctx, pol: WindowPolicy = taskWindow(ctx)): nu
 }
 
 export const BACKLOG_COUNT_SQL = "SELECT COUNT(*) AS n FROM tasks INDEXED BY tasks_backlog_kind WHERE base_state = 'open' AND backlog = 1";
-const ANY_BACKLOG_SQL = "SELECT 1 AS x FROM tasks INDEXED BY tasks_backlog_kind WHERE base_state = 'open' AND backlog = 1 LIMIT 1";
 /** The promotion's read of the backlog: best first, straight from the index, skipping tasks with live/merged PRs, `LIMIT` rows and no more. */
 export const PROMOTION_POOL_SQL = `SELECT id, kind, title, priority, available_at, targets FROM tasks INDEXED BY tasks_backlog_order
-       WHERE base_state = 'open' AND backlog = 1 AND NOT ${HAS_LIVE_OR_MERGED_WORK_SQL("tasks.id")}
+       WHERE base_state = 'open' AND backlog = 1 AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.task = tasks.id AND (l.state IN ('active','fulfilled') OR EXISTS (SELECT 1 FROM submissions s LEFT JOIN prs p ON p.pr = s.pr WHERE s.lease = l.id AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') IN ('open','merged')) OR EXISTS (SELECT 1 FROM prs p WHERE p.lease = l.id AND p.state IN ('open','merged'))))
        ORDER BY priority DESC, available_at, id LIMIT ?`;
 
 /** Open tasks waiting in the backlog. Counted from the backlog index; no task row is read. */
 export function backlogCount(ctx: Ctx, kinds?: readonly string[]): number {
-  const byKind = kinds && kinds.length ? ` AND kind IN (${marks(kinds)})` : "";
-  return get<{ n: number }>(ctx.db, `${BACKLOG_COUNT_SQL}${byKind}`, ...(byKind ? (kinds as string[]) : []))?.n ?? 0;
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = kinds && kinds.length > 0
+        ? yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM tasks INDEXED BY tasks_backlog_kind WHERE base_state = 'open' AND backlog = 1 AND kind IN ${sql.in(kinds)}`
+        : yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM tasks INDEXED BY tasks_backlog_kind WHERE base_state = 'open' AND backlog = 1`;
+      return rows[0]?.n ?? 0;
+    }),
+  );
 }
 
 // ---- placing a new task --------------------------------------------------------------------------------------------
@@ -169,7 +184,16 @@ const kindsChecked = new WeakMap<Db, string>();
  * are cleared too, so one that reopens later does not come back as backlog.
  */
 function releaseUnlisted(db: Db, kinds: readonly string[]): number {
-  return Number(run(db, `UPDATE tasks SET backlog = 0 WHERE backlog = 1${kinds.length ? ` AND kind NOT IN (${marks(kinds)})` : ""}`, ...kinds).changes);
+  return runSqlSync(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const res = (kinds.length > 0
+        ? yield* sql`UPDATE tasks SET backlog = 0 WHERE backlog = 1 AND kind NOT IN ${sql.in(kinds)}`.raw
+        : yield* sql`UPDATE tasks SET backlog = 0 WHERE backlog = 1`.raw) as { changes: number | bigint };
+      return Number(res.changes);
+    }),
+  );
 }
 
 /**
@@ -179,15 +203,31 @@ function releaseUnlisted(db: Db, kinds: readonly string[]): number {
  */
 function demoteAllBut(db: Db, kinds: readonly string[], kept: readonly string[]): number {
   if (!kinds.length) return 0;
-  return Number(run(db,
-    `UPDATE tasks SET backlog = 1
-     WHERE backlog = 0 AND kind IN (${marks(kinds)}) AND slots > 0 AND ${notSourcing("")} AND id NOT IN (SELECT value FROM json_each(?))
-       AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.task = tasks.id AND (l.state IN ('active','fulfilled') OR EXISTS (SELECT 1 FROM submissions s WHERE s.lease = l.id)))`,
-    ...kinds, JSON.stringify(kept)).changes);
+  const keptJson = JSON.stringify(kept);
+  return runSqlSync(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const res = (yield* sql`UPDATE tasks SET backlog = 1
+        WHERE backlog = 0 AND kind IN ${sql.in(kinds)} AND slots > 0
+          AND (synthetic = 0 OR subject IS NULL OR (subject NOT LIKE ${SOURCING_LIKE} AND subject NOT LIKE ${MISALIGNMENT_LIKE}))
+          AND id NOT IN (SELECT value FROM json_each(${keptJson}))
+          AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.task = tasks.id AND (l.state IN ('active','fulfilled') OR EXISTS (SELECT 1 FROM submissions s WHERE s.lease = l.id)))`.raw) as { changes: number | bigint };
+      return Number(res.changes);
+    }),
+  );
 }
 
 function promote(db: Db, ids: readonly string[]): void {
-  if (ids.length) run(db, "UPDATE tasks SET backlog = 0 WHERE backlog = 1 AND id IN (SELECT value FROM json_each(?))", JSON.stringify(ids));
+  if (!ids.length) return;
+  const idsJson = JSON.stringify(ids);
+  runSqlSync(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE tasks SET backlog = 0 WHERE backlog = 1 AND id IN (SELECT value FROM json_each(${idsJson}))`;
+    }),
+  );
 }
 
 const candidate = (r: { id: string; priority: number; available_at: string; targets: string }): WindowCandidate =>
@@ -222,7 +262,15 @@ export function refillWindow(ctx: Ctx, requestId: string, opts: { force?: boolea
   out.ran = true;
   const at = iso(ctx.now());
   if (!pol.enabled) {
-    if (!get(db, ANY_BACKLOG_SQL)) return out;
+    const anyBacklog = runSqlRead(
+      db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM tasks INDEXED BY tasks_backlog_kind WHERE base_state = 'open' AND backlog = 1 LIMIT 1`;
+        return rows.length > 0;
+      }),
+    );
+    if (!anyBacklog) return out;
     tx(db, () => {
       out.released = releaseUnlisted(db, []);
       appendAudit(db, { at, actor: "system:window", op: WINDOW_RELEASE, object: WINDOW_OBJECT, new_state: "off", request_id: requestId, reason: "window-off", data: { kinds: [], released: out.released } });
@@ -241,21 +289,35 @@ export function refillWindow(ctx: Ctx, requestId: string, opts: { force?: boolea
     const areas = activeRows.filter((r) => r.on_offer === 1).map((r) => windowArea(parseJson<unknown>(r.targets, [])));
     out.on_offer = areas.length;
     if (areas.length > pol.size * TRIM_ABOVE_SIZES) {
-      const pool = all<{ id: string; priority: number; available_at: string; targets: string }>(db,
-        `SELECT t.id, t.priority, t.available_at, t.targets FROM tasks t INDEXED BY tasks_active_available
-         WHERE t.base_state = 'open' AND t.backlog = 0 AND t.kind IN (${marks(pol.kinds)}) AND t.slots > 0 AND ${notSourcing("t.")}
-           AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.task = t.id AND (l.state IN ('active','fulfilled') OR EXISTS (SELECT 1 FROM submissions s WHERE s.lease = l.id) OR EXISTS (SELECT 1 FROM prs p WHERE p.lease = l.id)))
-         ORDER BY t.priority DESC, t.available_at, t.id LIMIT ?`, ...pol.kinds, pol.size * PROMOTION_POOL_FACTOR);
+      const trimLimit = pol.size * PROMOTION_POOL_FACTOR;
+      const pool = runSqlRead(
+        db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql<{ id: string; priority: number; available_at: string; targets: string }>`SELECT t.id, t.priority, t.available_at, t.targets FROM tasks t INDEXED BY tasks_active_available
+            WHERE t.base_state = 'open' AND t.backlog = 0 AND t.kind IN ${sql.in(pol.kinds)} AND t.slots > 0
+              AND (t.synthetic = 0 OR t.subject IS NULL OR (t.subject NOT LIKE ${SOURCING_LIKE} AND t.subject NOT LIKE ${MISALIGNMENT_LIKE}))
+              AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.task = t.id AND (l.state IN ('active','fulfilled') OR EXISTS (SELECT 1 FROM submissions s WHERE s.lease = l.id) OR EXISTS (SELECT 1 FROM prs p WHERE p.lease = l.id)))
+            ORDER BY t.priority DESC, t.available_at, t.id LIMIT ${trimLimit}`;
+        }),
+      );
       const kept = pickPromotions(pool.map(candidate), pol.size);
       // Tasks kept active solely because of a gate-linked PR (`prs.lease`, which is not audited) are recorded in
       // `protected` so `replayWindow` reproduces the exact same active set on rebuild (REQ-614).
-      const prProtected = all<{ id: string }>(db,
-        `SELECT DISTINCT t.id FROM prs p
-         JOIN leases l ON l.id = p.lease
-         JOIN tasks t ON t.id = l.task
-         WHERE t.backlog = 0 AND t.kind IN (${marks(pol.kinds)}) AND t.slots > 0 AND ${notSourcing("t.")}
-           AND NOT EXISTS (SELECT 1 FROM leases l2 WHERE l2.task = t.id AND (l2.state IN ('active','fulfilled') OR EXISTS (SELECT 1 FROM submissions s WHERE s.lease = l2.id)))
-         ORDER BY t.id`, ...pol.kinds).map((r) => r.id);
+      const prProtected = runSqlRead(
+        db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ id: string }>`SELECT DISTINCT t.id FROM prs p
+            JOIN leases l ON l.id = p.lease
+            JOIN tasks t ON t.id = l.task
+            WHERE t.backlog = 0 AND t.kind IN ${sql.in(pol.kinds)} AND t.slots > 0
+              AND (t.synthetic = 0 OR t.subject IS NULL OR (t.subject NOT LIKE ${SOURCING_LIKE} AND t.subject NOT LIKE ${MISALIGNMENT_LIKE}))
+              AND NOT EXISTS (SELECT 1 FROM leases l2 WHERE l2.task = t.id AND (l2.state IN ('active','fulfilled') OR EXISTS (SELECT 1 FROM submissions s WHERE s.lease = l2.id)))
+            ORDER BY t.id`;
+          return rows.map((r) => r.id);
+        }),
+      );
       out.demoted = demoteAllBut(db, pol.kinds, prProtected.length ? [...kept, ...prProtected] : kept);
       appendAudit(db, { at, actor: "system:window", op: WINDOW_TRIM, object: WINDOW_OBJECT, new_state: String(kept.length), request_id: requestId, reason: "far-more-on-offer-than-size",
         data: { kinds: pol.kinds, size: pol.size, on_offer_before: areas.length, kept, ...(prProtected.length ? { protected: prProtected } : {}), demoted: out.demoted } });
@@ -263,7 +325,16 @@ export function refillWindow(ctx: Ctx, requestId: string, opts: { force?: boolea
     }
     if (areas.length >= pol.refill_below) return;
     const need = pol.size - areas.length;
-    const pool = all<{ id: string; kind: string; title: string; priority: number; available_at: string; targets: string }>(db, PROMOTION_POOL_SQL, need * PROMOTION_POOL_FACTOR);
+    const poolLimit = need * PROMOTION_POOL_FACTOR;
+    const pool = runSqlRead(
+      db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<{ id: string; kind: string; title: string; priority: number; available_at: string; targets: string }>`SELECT id, kind, title, priority, available_at, targets FROM tasks INDEXED BY tasks_backlog_order
+       WHERE base_state = 'open' AND backlog = 1 AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.task = tasks.id AND (l.state IN ('active','fulfilled') OR EXISTS (SELECT 1 FROM submissions s LEFT JOIN prs p ON p.pr = s.pr WHERE s.lease = l.id AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') IN ('open','merged')) OR EXISTS (SELECT 1 FROM prs p WHERE p.lease = l.id AND p.state IN ('open','merged'))))
+       ORDER BY priority DESC, available_at, id LIMIT ${poolLimit}`;
+      }),
+    );
     const { answered, pending } = answeredOrPendingTaskIds(ctx);
     const seenByKind = new Map<string, TitleIndex>();
     const seenFor = (kind: string): TitleIndex => {
@@ -308,8 +379,16 @@ export interface WindowStatus {
 export function windowStatus(ctx: Ctx): WindowStatus | undefined {
   const pol = taskWindow(ctx);
   if (!pol.enabled) return undefined;
-  const active = get<{ n: number }>(ctx.db,
-    `SELECT COUNT(*) AS n FROM tasks t INDEXED BY tasks_active_available WHERE t.base_state = 'open' AND t.backlog = 0 AND t.kind IN (${marks(pol.kinds)}) AND t.slots > 0 AND ${notSourcing("t.")}`, ...pol.kinds)?.n ?? 0;
+  const active = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM tasks t INDEXED BY tasks_active_available
+        WHERE t.base_state = 'open' AND t.backlog = 0 AND t.kind IN ${sql.in(pol.kinds)} AND t.slots > 0
+          AND (t.synthetic = 0 OR t.subject IS NULL OR (t.subject NOT LIKE ${SOURCING_LIKE} AND t.subject NOT LIKE ${MISALIGNMENT_LIKE}))`;
+      return rows[0]?.n ?? 0;
+    }),
+  );
   return { enabled: true, size: pol.size, refill_below: pol.refill_below, kinds: pol.kinds, on_offer: windowOnOffer(ctx, pol), active, backlog: backlogCount(ctx) };
 }
 
@@ -342,6 +421,13 @@ export function replayWindow(ctx: Ctx, e: AuditEntry): boolean {
 /** Replay the placement of a created task (`task.import`, `task.synthesize`): backlog when the entry says so, active otherwise. */
 export function replayPlacement(ctx: Ctx, e: AuditEntry): boolean {
   const backlog = (e.data as Record<string, unknown> | null | undefined)?.backlog === true;
-  run(ctx.db, "UPDATE tasks SET backlog = ? WHERE id = ?", backlog ? 1 : 0, e.object);
+  const flag = backlog ? 1 : 0;
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE tasks SET backlog = ${flag} WHERE id = ${e.object}`;
+    }),
+  );
   return backlog;
 }

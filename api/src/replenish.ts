@@ -7,6 +7,8 @@
 // is in, or when the holder says the part has no more questions (POST /api/v1/leases/:id/sourcing-done).
 // Everything here is rebuilt from the audit log: `task.synthesize` carries the task text, `question.ask` the
 // questions (their subject names the lease), `task.state`, `lease.fulfill` and `ledger.post` the rest.
+import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
 import {
   batchPay, deriveFollowUps, followUpPolicy, pickArea, plainQuestionIssue, rankAreas, replenishPolicy, similar, sourcingTasksNeeded,
   type AgentDeclaration, type Area, type AreaMention, type RepoContent, type ReplenishPolicy,
@@ -14,8 +16,10 @@ import {
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { pausedScopes } from "./controls.ts";
-import { all, get, run, tx } from "./db.ts";
+import { tx, type Db } from "./db.ts";
 import { postLedger } from "./ops.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { ANSWERABLE_KINDS, allSlotCounts, answeredOrPendingTaskIds, ensureSynthetic, liveState, taskRow, type SlotCounts, type SynthSpec, type TaskRow } from "./tasks.ts";
 import { ApiError, iso, parseJson } from "./util.ts";
 import { backlogCount, taskWindow } from "./window.ts";
@@ -48,21 +52,53 @@ export function isSourcing(t: Pick<TaskRow, "kind" | "synthetic" | "subject"> | 
   return !!t && t.synthetic === 1 && t.kind === "lead-research" && !!t.subject?.endsWith(SOURCING_SUFFIX);
 }
 
-const SOURCING_TASKS = `kind = 'lead-research' AND synthetic = 1 AND subject LIKE '%${SOURCING_SUFFIX}'`;
-/** The same condition on a `tasks` row aliased `t`. */
-const SOURCING_T = `t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE '%${SOURCING_SUFFIX}'`;
+const SOURCING_LIKE = `%${SOURCING_SUFFIX}`;
+
+function hasActiveLease(db: Db, taskId: string): boolean {
+  return runSqlRead(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM leases WHERE task = ${taskId} AND state = 'active' LIMIT 1`;
+      return rows.length > 0;
+    }),
+  );
+}
 
 /** Questions accepted as new under a sourcing task (all its leases), or under one lease. */
 export function sourcedUnderTask(ctx: Ctx, taskId: string): number {
-  return get<{ n: number }>(ctx.db, `SELECT COUNT(*) AS n FROM implementer_entries WHERE kind = 'question' AND subject IN (SELECT '${SOURCED_SUBJECT_PREFIX}' || id FROM leases WHERE task = ?)`, taskId)?.n ?? 0;
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM implementer_entries WHERE kind = 'question' AND subject IN (SELECT ${SOURCED_SUBJECT_PREFIX} || id FROM leases WHERE task = ${taskId})`;
+      return rows[0]?.n ?? 0;
+    }),
+  );
 }
 export function sourcedUnderLease(ctx: Ctx, leaseId: string): number {
-  return get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM implementer_entries WHERE kind = 'question' AND subject = ?", `${SOURCED_SUBJECT_PREFIX}${leaseId}`)?.n ?? 0;
+  const subject = `${SOURCED_SUBJECT_PREFIX}${leaseId}`;
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM implementer_entries WHERE kind = 'question' AND subject = ${subject}`;
+      return rows[0]?.n ?? 0;
+    }),
+  );
 }
 
 /** When the questions of a sourcing lease came in: progress for the stuck-lease rule (they stand in for notes). */
 export function sourcingProgress(ctx: Ctx, leaseId: string): string[] {
-  return all<{ at: string }>(ctx.db, "SELECT at FROM implementer_entries WHERE kind = 'question' AND subject = ?", `${SOURCED_SUBJECT_PREFIX}${leaseId}`).map((r) => r.at);
+  const subject = `${SOURCED_SUBJECT_PREFIX}${leaseId}`;
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ at: string }>`SELECT at FROM implementer_entries WHERE kind = 'question' AND subject = ${subject}`;
+      return rows.map((r) => r.at);
+    }),
+  );
 }
 
 // ---- the pool ------------------------------------------------------------------------------------------------------
@@ -90,11 +126,16 @@ export function issuableQuestions(ctx: Ctx, cap = Number.MAX_SAFE_INTEGER): numb
   const slotMap = allSlotCounts(ctx);
   const { answered, pending } = answeredOrPendingTaskIds(ctx);
   let n = waiting;
-  for (const t of all<TaskRow>(
+  const openTasks = runSqlRead(
     ctx.db,
-    `SELECT * FROM tasks WHERE base_state = 'open'${window ? " AND backlog = 0" : ""} AND kind IN (${ANSWERABLE_KINDS.map(() => "?").join(",")}) ORDER BY id`,
-    ...ANSWERABLE_KINDS,
-  )) {
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return window
+        ? yield* sql<TaskRow>`SELECT * FROM tasks WHERE base_state = 'open' AND backlog = 0 AND kind IN ${sql.in(ANSWERABLE_KINDS)} ORDER BY id`
+        : yield* sql<TaskRow>`SELECT * FROM tasks WHERE base_state = 'open' AND kind IN ${sql.in(ANSWERABLE_KINDS)} ORDER BY id`;
+    }),
+  );
+  for (const t of openTasks) {
     if (n >= cap) break;
     if (isSourcing(t) || ps.kinds.has(t.kind) || ps.tasks.has(t.id)) continue;
     if (answered.has(t.id) || pending.has(t.id)) continue;
@@ -110,8 +151,14 @@ export function issuableQuestions(ctx: Ctx, cap = Number.MAX_SAFE_INTEGER): numb
 
 /** Questions the API holds (ASK-, and implementer focus IMN-) with the records they name, for the count per part. */
 function askedMentions(ctx: Ctx): AreaMention[] {
-  return all<{ id: string; link: string | null }>(ctx.db, "SELECT id, link FROM implementer_entries WHERE kind IN ('question', 'focus') AND link IS NOT NULL")
-    .map((e) => ({ id: e.id, targets: String(e.link).split(",") }));
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ id: string; link: string | null }>`SELECT id, link FROM implementer_entries WHERE kind IN ('question', 'focus') AND link IS NOT NULL`;
+      return rows.map((e) => ({ id: e.id, targets: String(e.link).split(",") }));
+    }),
+  );
 }
 
 /** The parts of the subject, least explored first (`rankAreas` over the last imported `main` plus the API's questions). */
@@ -160,7 +207,16 @@ function sourcingSpec(ctx: Ctx, pol: ReplenishPolicy, a: Area, round: number): S
 /** Rebuild (REQ-614): a sourcing task is not derivable from the repo, so it is restored from its `task.synthesize` entry. */
 export function restoreSourcingTask(ctx: Ctx, taskId: string, data: Record<string, unknown>): void {
   const subject = String(data.subject ?? "");
-  if (!subject.endsWith(SOURCING_SUFFIX) || get(ctx.db, "SELECT id FROM tasks WHERE id = ?", taskId)) return;
+  if (!subject.endsWith(SOURCING_SUFFIX)) return;
+  const exists = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ id: string }>`SELECT id FROM tasks WHERE id = ${taskId} LIMIT 1`;
+      return rows.length > 0;
+    }),
+  );
+  if (exists) return;
   const list = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
   ensureSynthetic(ctx, {
     restore: { id: taskId, available_at: String(data.available_at ?? iso(ctx.now())) },
@@ -185,7 +241,13 @@ export interface ReplenishResult {
 const lastRun = new WeakMap<object, number>();
 
 function closeTask(ctx: Ctx, t: Pick<TaskRow, "id">, reason: string, requestId: string, actor: string, data: Record<string, unknown> = {}): void {
-  run(ctx.db, "UPDATE tasks SET base_state = 'done' WHERE id = ? AND base_state = 'open'", t.id);
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE tasks SET base_state = 'done' WHERE id = ${t.id} AND base_state = 'open'`;
+    }),
+  );
   appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.state", object: t.id, prior_state: "open", new_state: "done", request_id: requestId, reason, data });
 }
 
@@ -196,12 +258,19 @@ const DECLINED_REASONS = ["already-reported", "premise-doubtful", "out-of-scope"
  * Close the open sourcing tasks that `close_after_declined` different people released with nothing accepted and a
  * reason that says there is nothing to ask. Without this such a task would be handed from person to person.
  */
-function closeDeclined(ctx: Ctx, pol: ReplenishPolicy, open: TaskRow[], requestId: string): string[] {
+function closeDeclined(ctx: Ctx, pol: ReplenishPolicy, open: readonly TaskRow[], requestId: string): string[] {
   const closed: string[] = [];
   if (!(pol.close_after_declined > 0)) return closed;
   for (const t of open) {
-    const n = get<{ n: number }>(ctx.db, `SELECT COUNT(DISTINCT holder) AS n FROM leases WHERE task = ? AND state = 'released' AND release_reason IN (${DECLINED_REASONS.map(() => "?").join(",")})`, t.id, ...DECLINED_REASONS)?.n ?? 0;
-    if (n < pol.close_after_declined || sourcedUnderTask(ctx, t.id) > 0 || get(ctx.db, "SELECT 1 AS x FROM leases WHERE task = ? AND state = 'active' LIMIT 1", t.id)) continue;
+    const n = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ n: number }>`SELECT COUNT(DISTINCT holder) AS n FROM leases WHERE task = ${t.id} AND state = 'released' AND release_reason IN ${sql.in(DECLINED_REASONS)}`;
+        return rows[0]?.n ?? 0;
+      }),
+    );
+    if (n < pol.close_after_declined || sourcedUnderTask(ctx, t.id) > 0 || hasActiveLease(ctx.db, t.id)) continue;
     closeTask(ctx, t, SOURCING_EXHAUSTED, requestId, "system:replenish", { declined_by: n });
     closed.push(t.id);
   }
@@ -210,22 +279,24 @@ function closeDeclined(ctx: Ctx, pol: ReplenishPolicy, open: TaskRow[], requestI
 
 /** Parts whose last sourcing task ended with the holder saying there are no more questions: not chosen again. */
 function exhaustedAreas(ctx: Ctx, pol: ReplenishPolicy): string[] {
-  if (!pol.recycle_productive_areas) {
-    return all<{ subject: string }>(ctx.db,
-      `SELECT DISTINCT t.subject FROM tasks t JOIN audit a ON a.object = t.id AND a.op = 'task.state' AND a.reason = ? WHERE ${SOURCING_T}`, SOURCING_EXHAUSTED)
-      .map((r) => r.subject.slice(0, -SOURCING_SUFFIX.length));
-  }
-  // With recycle_productive_areas enabled, only permanently exclude parts whose latest sourcing round yielded zero
-  // accepted questions (declined by close_after_declined independent holders). Productive areas stay eligible.
-  return all<{ subject: string }>(ctx.db,
-    `SELECT DISTINCT t.subject
-     FROM tasks t
-     JOIN audit a ON a.object = t.id AND a.op = 'task.state' AND a.reason = ?
-     WHERE ${SOURCING_T}
-       AND t.subject_round = (SELECT MAX(t2.subject_round) FROM tasks t2 WHERE t2.synthetic = 1 AND t2.kind = 'lead-research' AND t2.subject = t.subject)
-       AND COALESCE(CAST(json_extract(a.data, '$.questions') AS INTEGER), 0) = 0`,
-    SOURCING_EXHAUSTED)
-    .map((r) => r.subject.slice(0, -SOURCING_SUFFIX.length));
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      if (!pol.recycle_productive_areas) {
+        return yield* sql<{ subject: string }>`SELECT DISTINCT t.subject FROM tasks t JOIN audit a ON a.object = t.id AND a.op = 'task.state' AND a.reason = ${SOURCING_EXHAUSTED} WHERE t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ${SOURCING_LIKE}`;
+      }
+      // With recycle_productive_areas enabled, only permanently exclude parts whose latest sourcing round yielded zero
+      // accepted questions (declined by close_after_declined independent holders). Productive areas stay eligible.
+      return yield* sql<{ subject: string }>`SELECT DISTINCT t.subject
+        FROM tasks t
+        JOIN audit a ON a.object = t.id AND a.op = 'task.state' AND a.reason = ${SOURCING_EXHAUSTED}
+        WHERE t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ${SOURCING_LIKE}
+          AND t.subject_round = (SELECT MAX(t2.subject_round) FROM tasks t2 WHERE t2.synthetic = 1 AND t2.kind = 'lead-research' AND t2.subject = t.subject)
+          AND COALESCE(CAST(json_extract(a.data, '$.questions') AS INTEGER), 0) = 0`;
+    }),
+  );
+  return rows.map((r) => r.subject.slice(0, -SOURCING_SUFFIX.length));
 }
 
 /**
@@ -244,15 +315,28 @@ export function replenish(ctx: Ctx, requestId: string, opts: { force?: boolean }
   if (!opts.force && last !== undefined && now - last < pol.check_interval_seconds * 1000 && now >= last) return out;
   lastRun.set(ctx.db as object, now);
   out.ran = true;
-  const any = get(ctx.db, `SELECT 1 AS x FROM tasks WHERE ${SOURCING_TASKS} LIMIT 1`);
+  const any = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM tasks WHERE kind = 'lead-research' AND synthetic = 1 AND subject LIKE ${SOURCING_LIKE} LIMIT 1`;
+      return rows.length > 0;
+    }),
+  );
   if (!pol.enabled && !any) return out; // the switch is off and it never ran: nothing to look at
   tx(ctx.db, () => {
     out.paid = settleSourcingPay(ctx, requestId);
-    let open = all<TaskRow>(ctx.db, `SELECT * FROM tasks WHERE ${SOURCING_TASKS} AND base_state = 'open' ORDER BY id`);
+    let open: ReadonlyArray<TaskRow> = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<TaskRow>`SELECT * FROM tasks WHERE kind = 'lead-research' AND synthetic = 1 AND subject LIKE ${SOURCING_LIKE} AND base_state = 'open' ORDER BY id`;
+      }),
+    );
     const declined = closeDeclined(ctx, pol, open, requestId);
     out.closed.push(...declined);
     open = open.filter((t) => !declined.includes(t.id));
-    const unheld = () => open.filter((t) => !get(ctx.db, "SELECT 1 AS x FROM leases WHERE task = ? AND state = 'active' LIMIT 1", t.id));
+    const unheld = () => open.filter((t) => !hasActiveLease(ctx.db, t.id));
     const closeUnheld = (reason: string, data: Record<string, unknown>) => {
       for (const t of unheld()) {
         closeTask(ctx, t, reason, requestId, "system:replenish", data);
@@ -277,9 +361,23 @@ export function replenish(ctx: Ctx, requestId: string, opts: { force?: boolean }
       exclude.add(area.id);
       openAreas.add(area.id);
       const subject = `${area.id}${SOURCING_SUFFIX}`;
-      const round = (get<{ m: number | null }>(ctx.db, "SELECT MAX(subject_round) AS m FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ?", subject)?.m ?? 0) + 1;
+      const round = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ m: number | null }>`SELECT MAX(subject_round) AS m FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ${subject}`;
+          return (rows[0]?.m ?? 0) + 1;
+        }),
+      );
       ensureSynthetic(ctx, sourcingSpec(ctx, pol, area, round), requestId, "system:replenish");
-      const id = (get<{ id: string }>(ctx.db, "SELECT id FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ? AND subject_round = ?", subject, round) as { id: string }).id;
+      const id = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ id: string }>`SELECT id FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ${subject} AND subject_round = ${round} LIMIT 1`;
+          return rows[0]!.id;
+        }),
+      );
       out.opened.push(id);
     }
     if (out.opened.length) {
@@ -296,12 +394,18 @@ export function replenish(ctx: Ctx, requestId: string, opts: { force?: boolean }
 export function sourcingRefusal(ctx: Ctx, person: number, t: TaskRow): string | null {
   if (!isSourcing(t)) return null;
   const pol = replenishPolicy(ctx.policy);
-  const mine = `FROM leases l JOIN tasks t ON t.id = l.task WHERE l.holder = ? AND ${SOURCING_T}`;
-  const active = get<{ n: number }>(ctx.db, `SELECT COUNT(*) AS n ${mine} AND l.state = 'active'`, person)?.n ?? 0;
-  if (active >= pol.per_person_concurrent) return "sourcing:concurrent-cap";
-  const today = get<{ n: number }>(ctx.db, `SELECT COUNT(*) AS n ${mine} AND substr(l.issued_at, 1, 10) = ?`, person, iso(ctx.now()).slice(0, 10))?.n ?? 0;
-  if (today >= pol.per_person_tasks_per_day) return "sourcing:daily-cap";
-  return null;
+  const day = iso(ctx.now()).slice(0, 10);
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const activeRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases l JOIN tasks t ON t.id = l.task WHERE l.holder = ${person} AND t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ${SOURCING_LIKE} AND l.state = 'active'`;
+      if ((activeRows[0]?.n ?? 0) >= pol.per_person_concurrent) return "sourcing:concurrent-cap";
+      const todayRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases l JOIN tasks t ON t.id = l.task WHERE l.holder = ${person} AND t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ${SOURCING_LIKE} AND substr(l.issued_at, 1, 10) = ${day}`;
+      if ((todayRows[0]?.n ?? 0) >= pol.per_person_tasks_per_day) return "sourcing:daily-cap";
+      return null;
+    }),
+  );
 }
 
 // ---- sending questions under a sourcing lease ---------------------------------------------------------------------
@@ -316,7 +420,14 @@ export interface SourcingLease {
 /** The caller's active sourcing lease named in a question's `lease` field. */
 export function sourcingLeaseFor(ctx: Ctx, person: number, leaseId: unknown): SourcingLease {
   if (typeof leaseId !== "string") throw new ApiError("invalid-input", "lease: the ID of your question-sourcing lease");
-  const lease = get<LeaseLite>(ctx.db, "SELECT id, task, holder, state, issued_at, agent FROM leases WHERE id = ?", leaseId);
+  const lease = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<LeaseLite>`SELECT id, task, holder, state, issued_at, agent FROM leases WHERE id = ${leaseId} LIMIT 1`;
+      return rows[0];
+    }),
+  );
   if (!lease || lease.holder !== person) throw new ApiError("invalid-input", `not-found: ${leaseId}`, undefined, 404);
   const task = taskRow(ctx, lease.task);
   if (!task || !isSourcing(task)) throw new ApiError("invalid-input", "lease: not a question-sourcing lease; leave the field out to ask a question of your own");
@@ -339,7 +450,14 @@ export function checkSourcedQuestion(src: SourcingLease, title: string, question
 export function sourcedDuplicateOf(ctx: Ctx, title: string, question: string): string | null {
   const p = followUpPolicy(ctx.policy);
   const hit = (texts: unknown[]) => texts.some((t) => typeof t === "string" && t !== "" && (similar(t, title, p) || similar(t, question, p)));
-  for (const e of all<{ id: string; body: string }>(ctx.db, "SELECT id, body FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id")) {
+  const entries = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ id: string; body: string }>`SELECT id, body FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id`;
+    }),
+  );
+  for (const e of entries) {
     const cut = e.body.indexOf("\n\n");
     if (hit(cut >= 0 ? [e.body.slice(0, cut), e.body.slice(cut + 2)] : [e.body])) return e.id;
   }
@@ -366,7 +484,15 @@ function agentOf(l: LeaseLite): AgentDeclaration | null {
 
 /** Pay one ended sourcing lease for the questions it brought, once (ledger event `question-batch`, subject the lease). */
 function payLease(ctx: Ctx, l: LeaseLite, requestId: string): number {
-  if (get(ctx.db, "SELECT 1 AS x FROM ledger WHERE event = ? AND subject = ? LIMIT 1", QUESTION_BATCH_EVENT, l.id)) return 0;
+  const alreadyPaid = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM ledger WHERE event = ${QUESTION_BATCH_EVENT} AND subject = ${l.id} LIMIT 1`;
+      return rows.length > 0;
+    }),
+  );
+  if (alreadyPaid) return 0;
   const pol = replenishPolicy(ctx.policy);
   const full = Number((ctx.policy.points as Record<string, unknown>).question_batch_full ?? 0);
   const cp = batchPay(full, pol.questions_per_task, sourcedUnderLease(ctx, l.id));
@@ -381,10 +507,16 @@ function payLease(ctx: Ctx, l: LeaseLite, requestId: string): number {
  */
 export function settleSourcingPay(ctx: Ctx, requestId: string): number {
   let n = 0;
-  for (const l of all<LeaseLite>(ctx.db,
-    `SELECT l.id, l.task, l.holder, l.state, l.issued_at, l.agent FROM leases l JOIN tasks t ON t.id = l.task
-     WHERE ${SOURCING_T} AND l.state != 'active'
-       AND NOT EXISTS (SELECT 1 FROM ledger g WHERE g.event = '${QUESTION_BATCH_EVENT}' AND g.subject = l.id) ORDER BY l.id`)) {
+  const leases = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<LeaseLite>`SELECT l.id, l.task, l.holder, l.state, l.issued_at, l.agent FROM leases l JOIN tasks t ON t.id = l.task
+        WHERE t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ${SOURCING_LIKE} AND l.state != 'active'
+          AND NOT EXISTS (SELECT 1 FROM ledger g WHERE g.event = ${QUESTION_BATCH_EVENT} AND g.subject = l.id) ORDER BY l.id`;
+    }),
+  );
+  for (const l of leases) {
     if (payLease(ctx, l, requestId) > 0) n++;
   }
   return n;
@@ -393,7 +525,13 @@ export function settleSourcingPay(ctx: Ctx, requestId: string): number {
 function fulfil(ctx: Ctx, src: SourcingLease, reason: string, requestId: string): number {
   const now = iso(ctx.now());
   const mine = sourcedUnderLease(ctx, src.lease.id);
-  run(ctx.db, "UPDATE leases SET state = 'fulfilled', ended_at = COALESCE(ended_at, ?) WHERE id = ?", now, src.lease.id);
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE leases SET state = 'fulfilled', ended_at = COALESCE(ended_at, ${now}) WHERE id = ${src.lease.id}`;
+    }),
+  );
   appendAudit(ctx.db, { at: now, actor: `u${src.lease.holder}`, op: "lease.fulfill", object: src.lease.id, prior_state: "active", new_state: "fulfilled", request_id: requestId, reason, data: { sourcing: true, questions: mine } });
   closeTask(ctx, src.task, reason, requestId, "system:replenish", { lease: src.lease.id, questions: sourcedUnderTask(ctx, src.task.id) });
   return payLease(ctx, { ...src.lease, state: "fulfilled" }, requestId);
