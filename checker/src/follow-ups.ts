@@ -13,6 +13,7 @@ import type {
   AgentDeclaration, FollowUp, LeadFrontMatter, RecordFile, RepoContent, Severity, TaskKind,
 } from "./model.ts";
 import type { Policy } from "./policy.ts";
+import type { RecordCache } from "./record-cache.ts";
 import type { RecordKind } from "./schema.ts";
 import { nodeKindOf } from "./schema.ts";
 
@@ -438,8 +439,7 @@ interface Comparable {
   texts: string[];
 }
 
-/** Open work a follow-up must not duplicate: open leads, non-retired tasks, findings, and earlier open follow-ups. */
-function openWork(repo: RepoContent): Comparable[] {
+function openLeadWork(repo: RepoContent): Comparable[] {
   const out: Comparable[] = [];
   for (const l of repo.leads) {
     const s = l.data.state;
@@ -449,11 +449,21 @@ function openWork(repo: RepoContent): Comparable[] {
     if (typeof l.data.hypothesis === "string") texts.push(l.data.hypothesis);
     out.push({ id: l.data.id, created: String(l.data.created ?? ""), texts });
   }
+  return out;
+}
+
+function openTaskWork(repo: RepoContent): Comparable[] {
+  const out: Comparable[] = [];
   for (const t of repo.tasks) {
     if (t.data.retired) continue;
     const texts = typeof t.data.title === "string" ? [t.data.title] : [];
     out.push({ id: t.data.id, created: String(t.data.created ?? ""), texts });
   }
+  return out;
+}
+
+function openFindingWork(repo: RepoContent): Comparable[] {
+  const out: Comparable[] = [];
   for (const b of repo.findings) {
     const f = b.finding.data;
     const texts: string[] = [];
@@ -462,6 +472,36 @@ function openWork(repo: RepoContent): Comparable[] {
     out.push({ id: f.id, created: String(f.created ?? ""), texts });
   }
   return out;
+}
+
+interface FollowUpMemo {
+  policyKey: string;
+  tasks: readonly RecordFile<unknown>[];
+  taskWork?: Comparable[];
+  taskTexts?: SimilarTexts;
+  full?: {
+    leads: readonly RecordFile<unknown>[];
+    findings: readonly RecordFile<unknown>[];
+    findingDecisions: readonly (readonly RecordFile<unknown>[])[];
+    carriers: readonly RecordFile<unknown>[];
+    nodeIds: readonly string[];
+    issues: readonly Issue[];
+  };
+}
+
+const FOLLOW_UP_MEMO = new WeakMap<RecordCache, FollowUpMemo>();
+
+function sameRefs<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function sameNodeIds(index: ReadonlyMap<string, unknown>, prev: readonly string[]): boolean {
+  if (index.size !== prev.length) return false;
+  let i = 0;
+  for (const k of index.keys()) if (k !== prev[i++]) return false;
+  return true;
 }
 
 // ---------------------------------------------------------------- validation
@@ -473,11 +513,27 @@ const DAY_MS = 86_400_000;
  * allowed kinds, per-record cap, target resolution, dedupe, per-person rolling rate limit, content lint of the text,
  * and promotion rules (known IDs, promoted once, empty `asker_credit`).
  */
-export function validateFollowUps(repo: RepoContent, policy: Policy, repoIndex?: { nodes: ReadonlyMap<string, unknown> }): Issue[] {
+export function validateFollowUps(repo: RepoContent, policy: Policy, repoIndex?: { nodes: ReadonlyMap<string, unknown> }, cache?: RecordCache): Issue[] {
   const p = followUpPolicy(policy);
-  const out: Issue[] = [];
   const all = carriers(repo, true);
   const index = (repoIndex ?? indexRepo(repo)).nodes;
+  const policyKey = cache ? JSON.stringify([p, policy.contentLint]) : "";
+  const prev = cache ? FOLLOW_UP_MEMO.get(cache) : undefined;
+  const tasksSame = !!prev && prev.policyKey === policyKey && sameRefs(repo.tasks, prev.tasks);
+  if (tasksSame && prev.full) {
+    const f = prev.full;
+    const carrierRecs = all.map((c) => c.rec);
+    if (
+      sameRefs(repo.leads, f.leads) &&
+      repo.findings.length === f.findings.length &&
+      repo.findings.every((b, i) => b.finding === f.findings[i] && sameRefs(b.decisions, f.findingDecisions[i]!)) &&
+      sameRefs(carrierRecs, f.carriers) &&
+      sameNodeIds(index, f.nodeIds)
+    ) {
+      return [...f.issues];
+    }
+  }
+  const out: Issue[] = [];
   for (const c of all) {
     if (!FOLLOW_UP_KINDS.includes(c.kind)) {
       out.push(err(c.rec.path, "follow-up.not-allowed", `follow_ups: not allowed on ${c.kind} records (only ${FOLLOW_UP_KINDS.join(", ")})`));
@@ -508,12 +564,26 @@ export function validateFollowUps(repo: RepoContent, policy: Policy, repoIndex?:
   }
   const resultingTasks = new Map(repo.leads.map((l) => [l.data.id, new Set(l.data.resulting_tasks ?? [])]));
 
+  let taskWork: Comparable[] | undefined = tasksSame ? prev.taskWork : undefined;
+  let taskTexts: SimilarTexts | undefined = tasksSame ? prev.taskTexts : undefined;
+
   // Dedupe: against open work created on or before the carrying record, and against earlier still-open follow-ups.
   // The first match in each list's order is reported, as a loop over the lists would find it.
   if (derived.length > 0) {
-    const work = openWork(repo);
-    const workTexts = new SimilarTexts(p);
-    work.forEach((w, i) => w.texts.forEach((t) => workTexts.add(i, t)));
+    const leadWork = openLeadWork(repo);
+    const leadTexts = new SimilarTexts(p);
+    leadWork.forEach((w, i) => w.texts.forEach((t) => leadTexts.add(i, t)));
+
+    if (!taskWork || !taskTexts) {
+      taskWork = openTaskWork(repo);
+      taskTexts = new SimilarTexts(p);
+      taskWork.forEach((w, i) => w.texts.forEach((t) => taskTexts!.add(i, t)));
+    }
+
+    const findingWork = openFindingWork(repo);
+    const findingTexts = new SimilarTexts(p);
+    findingWork.forEach((w, i) => w.texts.forEach((t) => findingTexts.add(i, t)));
+
     const earlier: DerivedLead[] = [];
     const earlierTitles = new SimilarTexts(p);
     const earlierQuestions = new SimilarTexts(p);
@@ -525,8 +595,11 @@ export function validateFollowUps(repo: RepoContent, policy: Policy, repoIndex?:
     for (const d of derived) {
       const excluded = new Set<string>([d.source, ...(promoting.get(d.id) ?? [])]);
       for (const l of promoting.get(d.id) ?? []) for (const t of resultingTasks.get(l) ?? []) excluded.add(t);
+      const okWork = (w: Comparable) => !excluded.has(w.id) && w.created <= d.created;
       const hit =
-        first(work, new Set([...workTexts.ownersOfSimilar(d.title), ...workTexts.ownersOfSimilar(d.question)]), (w) => !excluded.has(w.id) && w.created <= d.created) ??
+        first(leadWork, new Set([...leadTexts.ownersOfSimilar(d.title), ...leadTexts.ownersOfSimilar(d.question)]), okWork) ??
+        first(taskWork, new Set([...taskTexts.ownersOfSimilar(d.title), ...taskTexts.ownersOfSimilar(d.question)]), okWork) ??
+        first(findingWork, new Set([...findingTexts.ownersOfSimilar(d.title), ...findingTexts.ownersOfSimilar(d.question)]), okWork) ??
         first(earlier, new Set([...earlierTitles.ownersOfSimilar(d.title), ...earlierQuestions.ownersOfSimilar(d.question)]), (e) => e.state === "proposed" && e.source !== d.source);
       if (hit) out.push(err(d.source_path, "follow-up.duplicate", `follow_ups[${d.index - 1}] (${d.id}) duplicates ${hit.id}; link to it in your notes instead`));
       earlierTitles.add(earlier.length, d.title);
@@ -590,6 +663,22 @@ export function validateFollowUps(repo: RepoContent, policy: Policy, repoIndex?:
     if ((l.data.asker_credit ?? []).length > 0) {
       out.push(err(l.path, "follow-up.no-points", "asker_credit: must be empty on a lead promoted from follow-ups; follow-up credit is attribution only (ADR 0016)"));
     }
+  }
+  if (cache) {
+    FOLLOW_UP_MEMO.set(cache, {
+      policyKey,
+      tasks: [...repo.tasks],
+      taskWork,
+      taskTexts,
+      full: {
+        leads: [...repo.leads],
+        findings: repo.findings.map((b) => b.finding),
+        findingDecisions: repo.findings.map((b) => [...b.decisions]),
+        carriers: all.map((c) => c.rec),
+        nodeIds: [...index.keys()],
+        issues: Object.freeze([...out]),
+      },
+    });
   }
   return out;
 }

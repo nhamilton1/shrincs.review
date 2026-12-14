@@ -300,7 +300,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
     issues.push(...checkCycles(links, policy, index));
     issues.push(...checkRequiredLinks(index, links));
   }
-  issues.push(...validateFollowUps(repo, policy, index));
+  issues.push(...validateFollowUps(repo, policy, index, opts.cache));
   issues.push(...checkImplementerContext(repo, opts.implementerContext));
   return issues;
 }
