@@ -1,9 +1,15 @@
+import { setImmediate } from "node:timers/promises";
+import * as Effect from "effect/Effect";
 import { describe, expect, it, vi } from "vitest";
 import {
   markRevocationPublished, pendingQueueCorrections, queueRevocationStatus, recordQueueAttempt, reserveQueueAttempt,
-  revokeQueueEntry, setQueueCorrection, type QueueAttempt,
+  revokeQueueEntry, setQueueCorrection, withQueueAttempt, type QueueAttempt,
 } from "../hygiene/queue-attempt.ts";
-import { MemoryObjectStore } from "../lib/fakes.ts";
+import { mergeCiWorkflow } from "../hygiene/merge-group-ci.ts";
+import { reconcileQueueGate } from "../hygiene/queue-gate.ts";
+import { AnonymousTokenSource } from "../lib/broker-client.ts";
+import { fakeFetch, jsonResponse, MemoryObjectStore } from "../lib/fakes.ts";
+import { GitHubClient } from "../lib/github.ts";
 
 const sha = "a".repeat(40);
 const key = `queue-ci/${sha}.json`;
@@ -14,6 +20,115 @@ const next = { id: 102, run_number: 9, run_attempt: 1 };
 function checkpoint() {
   return { bucket: "test", store: new MemoryObjectStore() };
 }
+
+describe("queue attempt lifetime", () => {
+  it.each([
+    { outcome: "resolve", writes: [{ revoked: true }] },
+    { outcome: "throw", writes: [{ revoked: true }, { ...first, owner: null, until: 0 }] },
+  ])("preserves conditional write order when revocation races a publisher ($outcome)", async ({ outcome, writes }) => {
+    const cp = checkpoint();
+    const write = vi.spyOn(cp.store, "putIfMatch");
+    const error = new Error("publish failed");
+    let revocation: Promise<void> | undefined;
+    const result = Effect.runPromise(withQueueAttempt(cp, sha, first, () => {
+      revocation = revokeQueueEntry(cp, sha);
+      if (outcome === "throw") throw error;
+      return Promise.resolve(1);
+    }));
+    if (outcome === "throw") await expect(result).rejects.toBe(error);
+    else await expect(result).resolves.toBe(1);
+    await revocation;
+    expect(write.mock.calls.map(([, , body]) => JSON.parse(body.toString()))).toEqual(writes);
+    expect(await queueRevocationStatus(cp, sha)).toBe("pending");
+  });
+
+  it("observes concurrent revocation before releasing after a rejected queue check POST", async () => {
+    const cp = checkpoint();
+    const repo = "shrincsnet/shrincs.review";
+    const parent = { oid: "b".repeat(40) };
+    const branch = `gh-readonly-queue/main/pr-42-${parent.oid}`;
+    const headCommit = { oid: sha, parents: { totalCount: 1, nodes: [parent] } };
+    const repository = { id: 1490990366, full_name: repo };
+    const run = {
+      ...first, workflow_id: mergeCiWorkflow.id, path: mergeCiWorkflow.path, event: "merge_group",
+      head_branch: branch, head_sha: sha, status: "in_progress", conclusion: null, repository, head_repository: repository,
+    };
+    const fetch = fakeFetch(({ url }) => {
+      if (url.pathname === "/graphql") return jsonResponse({ data: { repository: {
+        ref: { target: { oid: sha } }, mergeQueue: { configuration: { mergeMethod: "SQUASH", mergingStrategy: "ALLGREEN" } },
+        pullRequest: { state: "OPEN", baseRefName: "main", headRefOid: "c".repeat(40), mergeQueueEntry: { baseCommit: parent, headCommit } },
+      } } });
+      if (url.pathname.endsWith("/runs")) return jsonResponse({ total_count: 1, workflow_runs: [run] });
+      if (url.pathname.endsWith("/check-runs")) return jsonResponse({ total_count: 0, check_runs: [] });
+    });
+    const gh = new GitHubClient({ repo, tokens: new AnonymousTokenSource(), fetch, maxRetries: 0 });
+    const error = new Error("queue check POST failed");
+    const write = vi.spyOn(cp.store, "putIfMatch");
+    let revocation: Promise<void> | undefined;
+    vi.spyOn(gh, "createCheckRun").mockImplementation(() => {
+      write.mockClear();
+      revocation = revokeQueueEntry(cp, sha);
+      return Promise.reject(error);
+    });
+    await expect(reconcileQueueGate(gh, {
+      repo, kind: "merge_group.checks_requested", merge_group: { head_sha: sha, head_ref: branch },
+      delivery: "test", sender: { id: null, login: null },
+    }, vi.fn(), cp)).rejects.toBe(error);
+    await revocation;
+    expect(write.mock.calls.map(([, , body]) => JSON.parse(body.toString()))).toEqual([{ revoked: true }]);
+  });
+
+  it("finishes a nested correction before releasing either lease on interruption", async () => {
+    const cp = checkpoint();
+    const nested = "b".repeat(40);
+    const controller = new AbortController();
+    const events: string[] = [];
+    const write = cp.store.putIfMatch.bind(cp.store);
+    vi.spyOn(cp.store, "putIfMatch").mockImplementation(async (...args) => {
+      events.push(args[1] === key ? "outer release" : "inner release");
+      return write(...args);
+    });
+    const attempt = withQueueAttempt(cp, sha, first, outer =>
+      Effect.runPromise(withQueueAttempt(cp, nested, next, async inner => {
+        controller.abort();
+        if (await outer() && await inner()) events.push("correction");
+      })));
+    const exit = await Effect.runPromiseExit(attempt, { signal: controller.signal });
+    expect(exit._tag).toBe("Failure");
+    expect(events).toEqual(["correction", "inner release", "outer release"]);
+  });
+
+  it("joins in-flight publication before releasing on interruption", async () => {
+    const cp = checkpoint();
+    const controller = new AbortController();
+    const events: string[] = [];
+    const write = cp.store.putIfMatch.bind(cp.store);
+    vi.spyOn(cp.store, "putIfMatch").mockImplementation(async (...args) => {
+      events.push("release");
+      return write(...args);
+    });
+    const exit = await Effect.runPromiseExit(withQueueAttempt(cp, sha, first, async currentOwner => {
+      controller.abort();
+      // Give an interruptible wrapper a chance to run its release before the port settles.
+      await setImmediate();
+      events.push(await currentOwner() ? "still owned" : "released early");
+    }), { signal: controller.signal });
+    expect(exit._tag).toBe("Failure");
+    expect(events).toEqual(["still owned", "release"]);
+    expect(JSON.parse((await cp.store.get(cp.bucket, key))!.toString())).toEqual({ ...first, owner: null, until: 0 });
+  });
+
+  it("preserves publication errors unless release itself fails", async () => {
+    const cp = checkpoint();
+    const publication = new Error("publication failed");
+    const release = new Error("release failed");
+    const attempt = withQueueAttempt(cp, sha, first, async () => { throw publication; });
+    await expect(Effect.runPromise(attempt)).rejects.toBe(publication);
+    await cp.store.delete(cp.bucket, key);
+    vi.spyOn(cp.store, "putIfMatch").mockRejectedValueOnce(release);
+    await expect(Effect.runPromise(attempt)).rejects.toBe(release);
+  });
+});
 
 describe("queue entry revocation", () => {
   it("preserves concurrent corrections across publication and independent acknowledgments", async () => {

@@ -90,6 +90,30 @@ describe("authorChecks: what the Task API records for the attention list (protoc
 });
 
 describe("hygiene handler", () => {
+  it.each([true, false])("a failed reconciliation blocks only success and preserves the original error (valid lease: %s)", async valid => {
+    const { deps, calls } = fake(valid ? {} : { api: { verifyLease: async () => ({ valid: false, reason: "lease-expired" }) } });
+    const failure = new Error("queue reconciliation failed");
+    const revocations: boolean[] = [];
+    deps.reconcileQueueEligibility = async (_, revoke) => { revocations.push(revoke); throw failure; };
+    await expect(handleHygiene(ev(), deps)).rejects.toBe(failure);
+    expect(revocations).toEqual([!valid]);
+    expect(calls.checks).toEqual(valid ? [] : [expect.objectContaining({ conclusion: "failure" })]);
+    expect(calls.closed).toEqual(valid ? [] : [[5, "no-lease"]]);
+    expect(calls.events).toHaveLength(valid ? 1 : 0);
+  });
+  it("prioritizes moderation errors over the queue guard, then the guard over reconciliation", async () => {
+    const { deps, calls } = fake();
+    const guard = new Error("queue lookup failed");
+    const labels = new Error("label update failed");
+    deps.reconcileQueueEligibility = async () => { throw new Error("queue reconciliation failed"); };
+    deps.isQueueTip = async () => { throw guard; };
+    await expect(handleHygiene(ev(), deps)).rejects.toBe(guard);
+    expect(calls.events).toHaveLength(1);
+    deps.github.setLabels = async () => { throw labels; };
+    await expect(handleHygiene(ev(), deps)).rejects.toBe(labels);
+    expect(calls.events).toHaveLength(1);
+    expect(calls.checks).toEqual([]);
+  });
   it.each(["queue-tip", "lookup-error"])("keeps PR labels, intake and closure without publishing a check: %s", async (mode) => {
     const head = "a".repeat(40); // The current PR head differs from the webhook SHA.
     const error = new Error("Queue tip lookup failed");

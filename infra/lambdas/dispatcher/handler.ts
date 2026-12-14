@@ -8,7 +8,8 @@
 // DISPATCH_MODE (CONTRACT §1, ADR 5094): `live` runs PR events and drops `test` messages; `quarantine` drops PR events
 // and runs phase 4 `test` messages (fixture from `test-fixtures/` instead of a GitHub tarball, no person, no GitHub).
 import { createHash } from "node:crypto";
-import { TransformStream, type ReadableStream } from "node:stream/web";
+import { TransformStream } from "node:stream/web";
+import * as Effect from "effect/Effect";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import {
   BOOT_GRACE_MIN, HOLD_MAX_SECONDS, JOB_TYPES, MAX_EVIDENCE_DIRS, SELFTESTS, TEST_EVIDENCE_DIRS, TEST_PR, TEST_SCENARIOS, TEST_SHA, evidenceDirs, instanceKey, jobHoursUsed, jobId,
@@ -189,30 +190,35 @@ function iso(d: Date): string {
 export class Dispatcher {
   constructor(private readonly d: DispatcherDeps) {}
 
-  async handle(msg: DispatchMessage): Promise<Outcome[]> {
+  handle(msg: DispatchMessage): Promise<Outcome[]> {
+    return Effect.runPromise(this.dispatch(msg));
+  }
+
+  private readonly dispatch = Effect.fnUntraced({ self: this }, function* (msg: DispatchMessage) {
     const mode = this.d.config.mode;
     if (msg.type === "test" || msg.type === "invalid-test") {
       // Test messages only ever run in quarantine (ADR 5094): in live mode webhook-ingest also holds SendMessage.
       if (mode !== "quarantine") return ["ignored:test-disabled"];
       if (msg.type === "invalid-test") return [`rejected:${msg.reason}`];
-      return [await this.runTest(msg)];
+      return [yield* this.runTest(msg)];
     }
-    if (msg.type === "requeue") return [await this.requeue(msg.job_id, msg.deferrals ?? 0)];
+    if (msg.type === "requeue") return [yield* this.requeue(msg.job_id, msg.deferrals ?? 0)];
     if (mode !== "live") return ["quarantine:ignored"];
     const ev = msg.event;
     if (!jobWorthy(ev)) return ["ignored"];
     if (msg.type === "event") {
       // Debounce (03 §2.3 B, 2 minutes): remember the newest head and look again when the window has passed.
-      await this.d.jobs.putItem({ kind: "latest", job_id: latestKey(ev.pr.number), head_sha: ev.pr.head_sha, at: iso(this.d.now()), expires_at: ttl(this.d.now()) });
-      await this.d.sqs.sendMessage({ MessageBody: JSON.stringify({ type: "debounced", event: ev, deferrals: 0 }), DelaySeconds: Math.min(900, this.d.config.debounceSeconds) });
+      const now = this.d.now();
+      yield* dispatchCall(() => this.d.jobs.putItem({ kind: "latest", job_id: latestKey(ev.pr.number), head_sha: ev.pr.head_sha, at: iso(now), expires_at: ttl(now) }));
+      yield* dispatchCall(() => this.d.sqs.sendMessage({ MessageBody: JSON.stringify({ type: "debounced", event: ev, deferrals: 0 }), DelaySeconds: Math.min(900, this.d.config.debounceSeconds) }));
       return ["debouncing"];
     }
-    const latest = await this.d.jobs.getItem(latestKey(ev.pr.number));
+    const latest = yield* dispatchCall(() => this.d.jobs.getItem(latestKey(ev.pr.number)));
     if (latest && latest.kind === "latest" && latest.head_sha !== ev.pr.head_sha) return ["superseded"];
     const out: Outcome[] = [];
-    const cancelled = await this.cancelObsolete(ev.pr.number, ev.pr.head_sha);
+    const cancelled = yield* this.cancelObsoleteJobs(ev.pr.number, ev.pr.head_sha);
     if (cancelled.length) out.push(`cancelled:${cancelled.join(",")}`);
-    const { files } = await this.d.github.compareCommits(this.d.config.baseRef, ev.pr.head_sha);
+    const { files } = yield* dispatchCall(() => this.d.github.compareCommits(this.d.config.baseRef, ev.pr.head_sha));
     const touched = files.filter((f) => f.status !== "removed").map((f) => f.filename);
     const types = jobTypesFor(touched, this.d.config.enabledJobTypes);
     if (types.length === 0) return [...out, "no-job"];
@@ -221,92 +227,98 @@ export class Dispatcher {
       // harness-untrusted runs per evidence dir; `FND-*` matching a non-numeric ID leaves nothing to run.
       if (t === "harness-untrusted" && evidence.length === 0) out.push(`no-evidence:${t}`);
       // More than the contract allows: fail the job visibly instead of running a subset (no VM, no quota).
-      else if (t === "harness-untrusted" && evidence.length > MAX_EVIDENCE_DIRS) out.push(await this.refuse(ev, t, "too-many-evidence-dirs", evidence.length));
-      else out.push(await this.dispatchOne(ev, t, msg.deferrals, t === "harness-untrusted" ? evidence : []));
+      else if (t === "harness-untrusted" && evidence.length > MAX_EVIDENCE_DIRS) out.push(yield* this.refuse(ev, t, "too-many-evidence-dirs", evidence.length));
+      else out.push(yield* this.dispatchOne(ev, t, msg.deferrals, t === "harness-untrusted" ? evidence : []));
     }
     return out;
-  }
+  });
 
   /** REQ-585: at most one job per PR and type; a newer push cancels the job for the old commit. */
-  async cancelObsolete(pr: number, headSha: string): Promise<string[]> {
-    const jobs = await this.d.jobs.scanJobs();
+  cancelObsolete(pr: number, headSha: string): Promise<string[]> {
+    return Effect.runPromise(this.cancelObsoleteJobs(pr, headSha));
+  }
+
+  private readonly cancelObsoleteJobs = Effect.fnUntraced({ self: this }, function* (pr: number, headSha: string) {
+    const jobs = yield* dispatchCall(() => this.d.jobs.scanJobs());
     // Test rows (pr 0) are never obsolete: real PR numbers are >= 1, and the explicit guard keeps it that way.
     const old = jobs.filter((j) => !j.test && j.pr === pr && j.head_sha !== headSha && (j.state === "QUEUED" || j.state === "RUNNING"));
     const done: string[] = [];
     for (const j of old) {
-      const ok = await this.d.jobs.updateItem(j.job_id, { state: "CANCELLED", reason: "superseded", finished_at: iso(this.d.now()) }, { state_in: sourcesOf("CANCELLED") });
+      const ok = yield* dispatchCall(() => this.d.jobs.updateItem(j.job_id, { state: "CANCELLED", reason: "superseded", finished_at: iso(this.d.now()) }, { state_in: sourcesOf("CANCELLED") }));
       if (!ok) continue;
       done.push(j.job_id);
-      if (j.instance_id) {
-        await this.d.ec2.terminateInstances([j.instance_id]);
-        await this.d.lambda.invokeCollector({ instance_id: j.instance_id, outcome: "cancelled", reason: "superseded" });
+      const instanceId = j.instance_id;
+      if (instanceId) {
+        yield* dispatchCall(() => this.d.ec2.terminateInstances([instanceId]));
+        yield* dispatchCall(() => this.d.lambda.invokeCollector({ instance_id: instanceId, outcome: "cancelled", reason: "superseded" }));
       }
     }
     return done;
-  }
+  });
 
   /** Cap check: running VMs and daily job-hours (03 §2.3 B). Returns a deferral reason or undefined. */
-  private async capReason(jobType: string): Promise<string | undefined> {
-    const jobs = await this.d.jobs.scanJobs();
-    if (runningCount(jobs, this.d.now()) >= this.d.config.maxRunningVms) return "cap-running-vms";
-    const hours = jobHoursUsed(jobs, utcDay(this.d.now())) + (JOB_TYPES[jobType]?.timeout_min ?? 90) / 60;
+  private readonly capReason = Effect.fnUntraced({ self: this }, function* (jobType: string) {
+    const jobs = yield* dispatchCall(() => this.d.jobs.scanJobs());
+    const now = this.d.now();
+    if (runningCount(jobs, now) >= this.d.config.maxRunningVms) return "cap-running-vms";
+    const hours = jobHoursUsed(jobs, utcDay(now)) + (JOB_TYPES[jobType]?.timeout_min ?? 90) / 60;
     if (hours > this.d.config.maxJobHoursPerDay) return "cap-job-hours";
     return undefined;
-  }
+  });
 
-  private async defer(body: Record<string, unknown>, deferrals: number, reason: string): Promise<Outcome> {
+  private readonly defer = Effect.fnUntraced({ self: this }, function* (body: Record<string, unknown>, deferrals: number, reason: string) {
     if (deferrals >= this.d.config.maxDeferrals) {
       this.d.log("dispatcher: dropped after deferrals", { reason, deferrals });
       return `dropped:${reason}`;
     }
-    await this.d.sqs.sendMessage({ MessageBody: JSON.stringify({ ...body, deferrals: deferrals + 1 }), DelaySeconds: Math.min(900, this.d.config.capRetrySeconds) });
+    yield* dispatchCall(() => this.d.sqs.sendMessage({ MessageBody: JSON.stringify({ ...body, deferrals: deferrals + 1 }), DelaySeconds: Math.min(900, this.d.config.capRetrySeconds) }));
     return `deferred:${reason}`;
-  }
+  });
 
-  private async dispatchOne(ev: NormalizedEvent & { pr: NonNullable<NormalizedEvent["pr"]> }, jobType: string, deferrals: number, evidence: string[]): Promise<Outcome> {
+  private readonly dispatchOne = Effect.fnUntraced({ self: this }, function* (ev: NormalizedEvent & { pr: NonNullable<NormalizedEvent["pr"]> }, jobType: string, deferrals: number, evidence: string[]) {
     const pr = ev.pr;
     const id = jobId(pr.number, jobType, pr.head_sha);
-    const existing = await this.d.jobs.getItem(id);
+    const existing = yield* dispatchCall(() => this.d.jobs.getItem(id));
     if (existing && existing.kind === "job" && existing.state !== "QUEUED") return `exists:${id}`;
-    const cap = await this.capReason(jobType);
-    if (cap) return this.defer({ type: "debounced", event: ev }, deferrals, cap);
+    const cap = yield* this.capReason(jobType);
+    if (cap) return yield* this.defer({ type: "debounced", event: ev }, deferrals, cap);
     // Eligibility (REQ-585): T1+ within quota, or a maintainer exact-SHA approval. The API decides both and is
     // idempotent by job_id, so a retry after a crash does not consume twice. Unreachable → throw → SQS retry.
-    const q = await this.d.api.consumeQuota({ job_id: id, person: pr.author_id, job_type: jobType, pr: pr.number, head_sha: pr.head_sha });
+    const q = yield* dispatchCall(() => this.d.api.consumeQuota({ job_id: id, person: pr.author_id, job_type: jobType, pr: pr.number, head_sha: pr.head_sha }));
     if (!q.allowed) return `not-eligible:${q.reason}`;
     const now = this.d.now();
     const job: JobRecord = existing && existing.kind === "job" ? existing : {
       kind: "job", job_id: id, pr: pr.number, head_sha: pr.head_sha, job_type: jobType, author_id: pr.author_id,
       market: "spot", attempt: 1, state: "QUEUED", created_at: iso(now), expires_at: ttl(now), evidence_dirs: evidence,
     };
-    if (!existing) await this.d.jobs.putItem(job, { ifAbsent: true });
-    return this.launch(job, "spot");
-  }
+    if (!existing) yield* dispatchCall(() => this.d.jobs.putItem(job, { ifAbsent: true }));
+    return yield* this.launch(job, "spot");
+  });
 
   /** A terminal FAILED row for a job refused before launch (no VM, no quota consumed). */
-  private async refuse(ev: NormalizedEvent & { pr: NonNullable<NormalizedEvent["pr"]> }, jobType: string, reason: string, count: number): Promise<Outcome> {
+  private readonly refuse = Effect.fnUntraced({ self: this }, function* (ev: NormalizedEvent & { pr: NonNullable<NormalizedEvent["pr"]> }, jobType: string, reason: string, count: number) {
     const pr = ev.pr;
     const id = jobId(pr.number, jobType, pr.head_sha);
-    const existing = await this.d.jobs.getItem(id);
+    const existing = yield* dispatchCall(() => this.d.jobs.getItem(id));
     if (existing && existing.kind === "job" && existing.state !== "QUEUED") return `exists:${id}`;
     const now = this.d.now();
     this.d.log("dispatcher: job refused", { job_id: id, reason, evidence_dirs: count, max: MAX_EVIDENCE_DIRS });
     if (existing && existing.kind === "job") {
-      await this.d.jobs.updateItem(id, { state: "FAILED", reason, finished_at: iso(now) }, { state_in: ["QUEUED"] });
+      yield* dispatchCall(() => this.d.jobs.updateItem(id, { state: "FAILED", reason, finished_at: iso(now) }, { state_in: ["QUEUED"] }));
     } else {
-      await this.d.jobs.putItem({
+      yield* dispatchCall(() => this.d.jobs.putItem({
         kind: "job", job_id: id, pr: pr.number, head_sha: pr.head_sha, job_type: jobType, author_id: pr.author_id,
         market: "spot", attempt: 1, state: "FAILED", reason, created_at: iso(now), finished_at: iso(now), expires_at: ttl(now),
-      }, { ifAbsent: true });
+      }, { ifAbsent: true }));
     }
     return `failed:${reason}`;
-  }
+  });
 
   /** CONTRACT §2: a phase 4 test message (quarantine only). No person, no GitHub; caps still apply. */
-  private async runTest(m: TestMessage): Promise<Outcome> {
+  private readonly runTest = Effect.fnUntraced({ self: this }, function* (m: TestMessage) {
     if (!this.d.config.enabledJobTypes.includes(m.job_type)) return "rejected:job-type-disabled";
     const id = `test-${m.test_id}`;
-    const existing = await this.d.jobs.getItem(id);
+    const existing = yield* dispatchCall(() => this.d.jobs.getItem(id));
     if (existing && (existing.kind !== "job" || existing.state !== "QUEUED")) return `exists:${id}`;
     if (m.scenario === "eligibility") {
       // Checked before any quota is consumed: a repeated test_id (any existing row) never consumes again, and only
@@ -329,37 +341,38 @@ export class Dispatcher {
     if (m.scenario === "eligibility") {
       // The real Task API decision for the person named in the message; no VM, a terminal row at once.
       const e = m.eligibility!;
-      const q = await this.d.api.consumeQuota({ job_id: id, person: e.author_id, job_type: m.job_type, pr: e.pr, head_sha: e.head_sha });
+      const q = yield* dispatchCall(() => this.d.api.consumeQuota({ job_id: id, person: e.author_id, job_type: m.job_type, pr: e.pr, head_sha: e.head_sha }));
       const verdict = q.allowed ? "eligible" : "not-eligible";
       const done: JobRecord = { ...row, state: q.allowed ? "DONE" : "FAILED", reason: `${verdict}:${q.reason}`, finished_at: iso(now) };
-      if (!(await this.d.jobs.putItem(done, { ifAbsent: true }))) return `exists:${id}`;
+      const inserted = yield* dispatchCall(() => this.d.jobs.putItem(done, { ifAbsent: true }));
+      if (!inserted) return `exists:${id}`;
       return `${verdict}:${q.reason}`;
     }
-    const cap = await this.capReason(m.job_type);
+    const cap = yield* this.capReason(m.job_type);
     if (cap) {
       const { deferrals, ...body } = m;
-      return this.defer(body, deferrals, cap);
+      return yield* this.defer(body, deferrals, cap);
     }
-    if (!existing) await this.d.jobs.putItem(row, { ifAbsent: true });
-    return this.launch(row, m.market);
-  }
+    if (!existing) yield* dispatchCall(() => this.d.jobs.putItem(row, { ifAbsent: true }));
+    return yield* this.launch(row, m.market);
+  });
 
   /** Reaper re-enqueue after a Spot interruption: one on-demand re-run that reuses the parent's check run. */
-  private async requeue(parentId: string, deferrals: number): Promise<Outcome> {
-    const parent = await this.d.jobs.getItem(parentId);
+  private readonly requeue = Effect.fnUntraced({ self: this }, function* (parentId: string, deferrals: number) {
+    const parent = yield* dispatchCall(() => this.d.jobs.getItem(parentId));
     if (!parent || parent.kind !== "job" || parent.attempt !== 1 || parent.requeued !== true) return "ignored";
     // A test parent re-runs only in quarantine; a real parent only in live.
     if (parent.test && this.d.config.mode !== "quarantine") return "ignored:test-disabled";
     if (!parent.test && this.d.config.mode !== "live") return "quarantine:ignored";
     if (!parent.test) {
-      const latest = await this.d.jobs.getItem(latestKey(parent.pr));
+      const latest = yield* dispatchCall(() => this.d.jobs.getItem(latestKey(parent.pr)));
       if (latest && latest.kind === "latest" && latest.head_sha !== parent.head_sha) return "superseded";
     }
     const id = parent.test ? `${parent.job_id}-a2` : jobId(parent.pr, parent.job_type, parent.head_sha, 2);
-    const existing = await this.d.jobs.getItem(id);
+    const existing = yield* dispatchCall(() => this.d.jobs.getItem(id));
     if (existing && existing.kind === "job" && existing.state !== "QUEUED") return `exists:${id}`;
-    const cap = await this.capReason(parent.job_type);
-    if (cap) return this.defer({ type: "requeue", job_id: parentId, market: "on-demand" }, deferrals, cap);
+    const cap = yield* this.capReason(parent.job_type);
+    if (cap) return yield* this.defer({ type: "requeue", job_id: parentId, market: "on-demand" }, deferrals, cap);
     const now = this.d.now();
     const job: JobRecord = existing && existing.kind === "job" ? existing : {
       kind: "job", job_id: id, pr: parent.pr, head_sha: parent.head_sha, job_type: parent.job_type, author_id: parent.author_id,
@@ -368,9 +381,9 @@ export class Dispatcher {
       ...(parent.evidence_dirs ? { evidence_dirs: parent.evidence_dirs } : {}),
       ...(parent.test ? { test: parent.test } : {}),
     };
-    if (!existing) await this.d.jobs.putItem(job, { ifAbsent: true });
-    return this.launch(job, "on-demand");
-  }
+    if (!existing) yield* dispatchCall(() => this.d.jobs.putItem(job, { ifAbsent: true }));
+    return yield* this.launch(job, "on-demand");
+  });
 
   private runRequest(job: JobRecord, market: Market, template: string): RunInstancesRequest {
     const subnets = this.d.config.subnets;
@@ -399,82 +412,90 @@ export class Dispatcher {
     };
   }
 
-  private async launch(job: JobRecord, market: Market): Promise<Outcome> {
-    const template = this.d.config.launchTemplates[job.job_type];
-    if (!template || this.d.config.subnets.length === 0 || this.d.config.securityGroupIds.length === 0) {
-      await this.d.jobs.updateItem(job.job_id, { state: "FAILED", reason: "no-launch-template", finished_at: iso(this.d.now()) }, { state_in: ["QUEUED"] });
-      return `failed:no-launch-template`;
-    }
-    let instanceId: string;
-    try {
-      instanceId = (await this.d.ec2.runInstances(this.runRequest(job, market, template))).InstanceId;
-    } catch (e) {
-      // Only genuine Spot capacity errors fall back; anything else (IAM, bad parameters, throttling) is rethrown so
-      // the SQS message fails visibly and is retried / dead-lettered instead of silently costing on-demand.
-      if (market !== "spot" || !CAPACITY_ERRORS.has((e as Error).name)) throw e;
-      market = "on-demand"; // no Spot capacity: fall back at once rather than leave the job queued
-      instanceId = (await this.d.ec2.runInstances(this.runRequest(job, market, template))).InstanceId;
-    }
-    const now = this.d.now();
-    const timeout = JOB_TYPES[job.job_type]?.timeout_min ?? 90;
-    const deadlineMin = job.test?.deadline_minutes ?? timeout + BOOT_GRACE_MIN;
-    await this.d.jobs.putItem({ kind: "instance", job_id: instanceKey(instanceId), target: job.job_id, expires_at: job.expires_at });
-    const ok = await this.d.jobs.updateItem(job.job_id, {
-      state: "RUNNING", instance_id: instanceId, market, started_at: iso(now), day: utcDay(now),
-      deadline_at: iso(new Date(now.getTime() + deadlineMin * 60_000)),
-    }, { state_in: sourcesOf("RUNNING") });
-    if (!ok) {
-      // Cancelled while we launched: do not leave the VM behind.
-      await this.d.ec2.terminateInstances([instanceId]);
-      return `cancelled-during-launch:${job.job_id}`;
-    }
-    await this.d.lambda.invokeCollector({ type: "job-started", instance_id: instanceId });
-    try {
-      // Per-VM prefix `<runner role unique id>:<instance id>` = the VM's `${aws:userid}` (CONTRACT §0).
-      const prefix = `jobs/${this.d.config.runnerRoleId}:${instanceId}`;
-      if (job.test) await this.stageFixture(job.test, prefix);
-      else await this.stage(job, prefix);
-      // The ready marker, strictly after the input (CONTRACT §3).
-      const evidence = job.test ? [...TEST_EVIDENCE_DIRS] : (job.evidence_dirs ?? []);
-      await this.d.s3.putObjectText({ Bucket: this.d.config.stagingBucket, Key: `${prefix}/job.json`, Body: jobFile(job, instanceId, evidence), ContentType: "application/json" });
-    } catch (e) {
-      const n = (e as Error).name;
-      const reason = n === "InputTooLarge" ? "input-too-large" : n === "FixtureMismatch" ? "fixture-mismatch" : "staging-failed";
-      this.d.log("dispatcher: staging failed", { job_id: job.job_id, reason });
-      await this.d.ec2.terminateInstances([instanceId]);
-      await this.d.lambda.invokeCollector({ instance_id: instanceId, outcome: "failure", reason });
-      return `failed:${reason}`;
-    }
-    return `launched:${job.job_id}`;
-  }
-
-  /**
-   * Quarantine test input: stream `test-fixtures/<sha256>.tar.gz` to the job prefix, checking size (≤ tarball cap)
-   * and sha256 on the way. A missing or mismatching fixture ends the row FAILED with `fixture-mismatch`.
-   */
-  private async stageFixture(test: TestSpec, prefix: string): Promise<void> {
-    const sha = test.fixture_sha256!;
-    const obj = await this.d.s3.getObjectStream({ Bucket: this.d.config.stagingBucket, Key: `test-fixtures/${sha}.tar.gz` });
-    if (!obj) throw named("FixtureMismatch", "fixture missing");
-    if (obj.ContentLength !== undefined && obj.ContentLength > this.d.config.tarballMaxBytes) {
-      await obj.Body.cancel();
-      throw named("InputTooLarge", "fixture too large");
-    }
-    const body = obj.Body.pipeThrough(limitBytes(this.d.config.tarballMaxBytes)).pipeThrough(verifySha256(sha));
-    await this.d.s3.putObject({ Bucket: this.d.config.stagingBucket, Key: `${prefix}/input.tar.gz`, Body: body, ContentType: "application/gzip" });
-  }
-
-  /** T-11: stream the tarball at head_sha to S3 (≤ tarballMaxBytes); never buffered or unpacked in Lambda. */
-  private async stage(job: JobRecord, prefix: string): Promise<void> {
-    const { body, contentLength } = await this.d.github.downloadTarballArchive(job.head_sha);
-    if (contentLength !== undefined && contentLength > this.d.config.tarballMaxBytes) {
-      await body.cancel();
-      throw named("InputTooLarge", "input too large");
-    }
-    const limited: ReadableStream<Uint8Array> = body.pipeThrough(limitBytes(this.d.config.tarballMaxBytes));
-    await this.d.s3.putObject({ Bucket: this.d.config.stagingBucket, Key: `${prefix}/input.tar.gz`, Body: limited, ContentType: "application/gzip" });
+  private launch(job: JobRecord, requested: Market) {
+    const d = this.d;
+    const template = d.config.launchTemplates[job.job_type];
+    return Effect.gen({ self: this }, function* () {
+      if (!template || d.config.subnets.length === 0 || d.config.securityGroupIds.length === 0) {
+        yield* dispatchCall(() => d.jobs.updateItem(job.job_id, { state: "FAILED", reason: "no-launch-template", finished_at: iso(d.now()) }, { state_in: ["QUEUED"] }));
+        return "failed:no-launch-template";
+      }
+      const run = (market: Market) => dispatchCall(() => d.ec2.runInstances(this.runRequest(job, market, template))).pipe(
+        Effect.map(({ InstanceId }) => ({ instanceId: InstanceId, market })),
+      );
+      // Fall back once for Spot capacity only. All other launch errors go back to SQS.
+      const { instanceId, market } = yield* run(requested).pipe(
+        Effect.catchIf((e) => requested === "spot" && CAPACITY_ERRORS.has((e as Error).name), () => run("on-demand")),
+      );
+      const terminate = dispatchCall(() => d.ec2.terminateInstances([instanceId]));
+      const claimed = yield* claimInstance(d, job, instanceId, market);
+      if (!claimed) {
+        yield* terminate;
+        return `cancelled-during-launch:${job.job_id}`;
+      }
+      yield* dispatchCall(() => d.lambda.invokeCollector({ type: "job-started", instance_id: instanceId }));
+      // Only staging failures compensate. After job.json the runner owns the VM.
+      return yield* stageJob(d, job, instanceId).pipe(Effect.matchEffect({
+        onSuccess: () => Effect.succeed(`launched:${job.job_id}`),
+        onFailure: (reason) => Effect.gen(function* () {
+          d.log("dispatcher: staging failed", { job_id: job.job_id, reason });
+          yield* terminate;
+          yield* dispatchCall(() => d.lambda.invokeCollector({ instance_id: instanceId, outcome: "failure", reason }));
+          return `failed:${reason}`;
+        }),
+      }));
+    });
   }
 }
+
+/** Keep port errors intact for Spot capacity checks and per-record SQS logging. */
+function dispatchCall<A>(call: () => Promise<A>) {
+  return Effect.tryPromise({ try: call, catch: (error) => error });
+}
+
+const claimInstance = Effect.fnUntraced(function* (d: DispatcherDeps, job: JobRecord, instanceId: string, market: Market) {
+  const now = d.now();
+  const timeout = JOB_TYPES[job.job_type]?.timeout_min ?? 90;
+  const deadlineMin = job.test?.deadline_minutes ?? timeout + BOOT_GRACE_MIN;
+  yield* dispatchCall(() => d.jobs.putItem({ kind: "instance", job_id: instanceKey(instanceId), target: job.job_id, expires_at: job.expires_at }));
+  return yield* dispatchCall(() => d.jobs.updateItem(job.job_id, {
+    state: "RUNNING", instance_id: instanceId, market, started_at: iso(now), day: utcDay(now),
+    deadline_at: iso(new Date(now.getTime() + deadlineMin * 60_000)),
+  }, { state_in: sourcesOf("RUNNING") }));
+});
+
+function stagingReason(error: unknown) {
+  const name = (error as Error).name;
+  return name === "InputTooLarge" ? "input-too-large" : name === "FixtureMismatch" ? "fixture-mismatch" : "staging-failed";
+}
+
+/** T-11: stream both sources through the byte cap; quarantine fixtures also require a matching digest. */
+const stageJob = Effect.fnUntraced(function* (d: DispatcherDeps, job: JobRecord, instanceId: string) {
+  const { stagingBucket: Bucket, tarballMaxBytes } = d.config;
+  // Per-VM prefix is the VM's `${aws:userid}` (CONTRACT §0).
+  const prefix = `jobs/${d.config.runnerRoleId}:${instanceId}`;
+  const sha = job.test?.fixture_sha256;
+  const input = job.test
+    ? yield* dispatchCall(() => d.s3.getObjectStream({ Bucket, Key: `test-fixtures/${sha}.tar.gz` }))
+    : yield* dispatchCall(() => d.github.downloadTarballArchive(job.head_sha)).pipe(
+      Effect.map(({ body, contentLength }) => ({ Body: body, ContentLength: contentLength })),
+    );
+  if (!input) return yield* Effect.fail(named("FixtureMismatch", "fixture missing"));
+  if (input.ContentLength !== undefined && input.ContentLength > tarballMaxBytes) {
+    yield* dispatchCall(() => input.Body.cancel());
+    return yield* Effect.fail(named("InputTooLarge", job.test ? "fixture too large" : "input too large"));
+  }
+  yield* dispatchCall(() => {
+    const limited = input.Body.pipeThrough(limitBytes(tarballMaxBytes));
+    const Body = job.test ? limited.pipeThrough(verifySha256(sha!)) : limited;
+    return d.s3.putObject({ Bucket, Key: `${prefix}/input.tar.gz`, Body, ContentType: "application/gzip" });
+  });
+  // The ready marker, strictly after the input (CONTRACT §3).
+  yield* dispatchCall(() => {
+    const evidence = job.test ? [...TEST_EVIDENCE_DIRS] : (job.evidence_dirs ?? []);
+    return d.s3.putObjectText({ Bucket, Key: `${prefix}/job.json`, Body: jobFile(job, instanceId, evidence), ContentType: "application/json" });
+  });
+}, Effect.mapError(stagingReason));
 
 /** Lambda SQS entry: one message per batch (batch_size 1); transient errors are reported for SQS retry. */
 export function makeHandler(deps: DispatcherDeps) {

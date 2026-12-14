@@ -106,6 +106,84 @@ describe("orchestrator pass", () => {
     expect(await runPass(down.deps, SCHEDULED)).toMatchObject({ status: "skipped", reason: "task-api-unreachable" });
   });
 
+  it("starts all seven inputs together and propagates a failed read before any model or action", async () => {
+    const h = harness({ brain: honest, env: { ORCHESTRATOR_DRY_RUN: "false" } });
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => { release = resolve; });
+    let started = 0;
+    const read = async <A>(value: A) => {
+      if (++started === 7) release();
+      await barrier;
+      return value;
+    };
+    const failure = new Error("graph unavailable");
+    h.deps.taskApi.intake = () => read(h.inputs.intake);
+    h.deps.taskApi.reassignableLeases = () => read(h.inputs.leases);
+    h.deps.taskApi.taskStats = () => read(h.inputs.tasks);
+    h.deps.taskApi.queueStats = () => read(h.inputs.queue);
+    h.deps.github.orchestratorPrStats = () => read(h.inputs.prs);
+    h.deps.github.graphNodes = async () => { await read(h.inputs.graph); throw failure; };
+    h.deps.github.areas = () => read(h.inputs.areas);
+    await expect(runPass(h.deps, SCHEDULED)).rejects.toBe(failure);
+    expect(started).toBe(7);
+    expect(h.model.requests).toEqual([]);
+    expect(h.calls).toEqual({ labels: [], prs: [], reassign: [], reports: [] });
+  });
+
+  it("settles each model call before the next dispatch, booking an ambiguous error once", async () => {
+    const h = harness({ brain: (req, role) => {
+      if (req.user.includes('"sub_pass":"queue-balance"')) throw new Error("lost response");
+      return honest(req, role);
+    } });
+    const complete = h.model.complete.bind(h.model);
+    const transactions: number[] = [];
+    h.model.complete = (req) => {
+      transactions.push(h.ledger.transactCalls);
+      return complete(req);
+    };
+    const r = await runPass(h.deps, SCHEDULED);
+    if (r.status !== "completed") throw new Error("not completed");
+    expect(transactions).toEqual([2, 4, 6, 8]); // admission, then reserve and settle per dispatch
+    expect(r.report.calls.map((c) => c.call_id)).toEqual([
+      "001-intake-triage-reader", "002-intake-triage-planner", "003-queue-balance-planner", "004-task-refiner-planner",
+    ]);
+    const failed = r.report.calls[2]!;
+    expect(failed.outcome).toBe("provider-error");
+    expect(failed.reserved_micros).toBeGreaterThan(0);
+    const actual = [15_000, 15_000, failed.reserved_micros, 15_000];
+    expect(r.report.calls.map((c) => c.actual_micros)).toEqual(actual);
+    for (const c of r.report.calls) {
+      expect(await h.ledger.get(ledgerKeys.call(r.report.id, c.call_id))).toMatchObject({
+        state: "settled", amount: c.reserved_micros, actual: c.actual_micros,
+      });
+    }
+    expect(r.report.spend_usd).toBe((45_000 + failed.reserved_micros) / 1_000_000);
+    expect(r.report.budget.day_committed_usd).toBe(r.report.spend_usd);
+    expect(r.report.budget.month_committed_usd).toBe(r.report.spend_usd);
+  });
+
+  it("joins each write, records partial failure and waits for best-effort publication", async () => {
+    const h = harness({ brain: honest, env: { ORCHESTRATOR_DRY_RUN: "false" } });
+    const events: string[] = [];
+    h.deps.github.setLabel = async (_, __, label) => {
+      events.push(label);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (label === "triage:needs-expert") { events.push("failed"); throw new Error("label failed"); }
+      events.push("done");
+    };
+    h.deps.github.openPr = async () => { events.push("pr"); return 101; };
+    h.deps.taskApi.publishRunReport = async () => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      events.push("publish");
+      throw new Error("unavailable");
+    };
+    h.deps.log = (line) => events.push(String(line.msg));
+    const r = await runPass(h.deps, SCHEDULED);
+    if (r.status !== "completed") throw new Error("not completed");
+    expect(r.report.actions.map((a) => a.status)).toEqual(["done", "failed", "done", "done"]);
+    expect(events).toEqual(["triage:needs-expert", "failed", "triage:area-contexts", "done", "pr", "publish", "run report not published", "orchestrator pass"]);
+  });
+
   it("dry run (default) records planned actions and executes nothing", async () => {
     const h = harness({ brain: honest });
     const r = await runPass(h.deps, SCHEDULED);

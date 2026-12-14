@@ -82,29 +82,44 @@ function recordReader(root: string, issues?: Issue[], cache?: RecordCache) {
     walk(join(root, dir), nameMatches(re)).flatMap((p) => tryRead<F>(root, p, issues, cache));
 }
 
-function readYaml<T>(path: string, fallback: T, issues?: Issue[]): T {
-  if (!existsSync(path)) return fallback;
-  try {
-    return (parseYaml(readFileSync(path, "utf8"), { schema: "core", uniqueKeys: true }) as T) ?? fallback;
-  } catch (e) {
-    if (!issues) throw e;
-    issues.push(err(path, "schema.yaml", (e as Error).message));
-    return fallback;
-  }
+/** Governance files in diagnostic order, shared by synchronous and concurrent reads. */
+export function governancePaths(root: string) {
+  const g = join(root, "governance");
+  return {
+    maintainers: join(g, "maintainers.yaml"),
+    badges: join(g, "badges.yaml"),
+    exceptions: join(g, "exceptions.yaml"),
+    conflicts: join(g, "conflicts.yaml"),
+    throughput: join(g, "throughput.yaml"),
+    implementers: join(g, "implementers.yaml"),
+    org_admins: join(g, "org-admins.yaml"),
+  } satisfies Record<keyof GovernanceRoster, string>;
 }
 
+/** Missing files default to empty lists; read and YAML errors share the same strict/collecting policy. */
+export function parseGovernance(
+  paths: ReturnType<typeof governancePaths>, read: (path: string) => string | undefined, issues?: Issue[],
+): GovernanceRoster {
+  const roster: GovernanceRoster = { maintainers: [], badges: [], exceptions: [], conflicts: [] };
+  function load<K extends keyof GovernanceRoster>(key: K) {
+    const path = paths[key];
+    try {
+      const text = read(path);
+      const data = text === undefined ? undefined : parseYaml(text, { schema: "core", uniqueKeys: true }) as GovernanceRoster;
+      roster[key] = data?.[key] ?? [];
+    } catch (e) {
+      if (!issues) throw e;
+      issues.push(err(path, "schema.yaml", (e as Error).message));
+      roster[key] = [];
+    }
+  }
+  for (const key of Object.keys(paths) as (keyof GovernanceRoster)[]) load(key);
+  return roster;
+}
+
+/** Synchronous adapter for callers that do not load the Effect runtime. */
 export function loadGovernance(root: string, issues?: Issue[]): GovernanceRoster {
-  const g = join(root, "governance");
-  const read = <T>(name: string, fallback: T) => readYaml(join(g, name), fallback, issues);
-  return {
-    maintainers: read("maintainers.yaml", { maintainers: [] as GovernanceRoster["maintainers"] }).maintainers ?? [],
-    badges: read("badges.yaml", { badges: [] as GovernanceRoster["badges"] }).badges ?? [],
-    exceptions: read("exceptions.yaml", { exceptions: [] as GovernanceRoster["exceptions"] }).exceptions ?? [],
-    conflicts: read("conflicts.yaml", { conflicts: [] as GovernanceRoster["conflicts"] }).conflicts ?? [],
-    throughput: read("throughput.yaml", { throughput: [] as NonNullable<GovernanceRoster["throughput"]> }).throughput ?? [],
-    implementers: read("implementers.yaml", { implementers: [] as NonNullable<GovernanceRoster["implementers"]> }).implementers ?? [],
-    org_admins: read("org-admins.yaml", { org_admins: [] as NonNullable<GovernanceRoster["org_admins"]> }).org_admins ?? [],
-  };
+  return parseGovernance(governancePaths(root), (path) => existsSync(path) ? readFileSync(path, "utf8") : undefined, issues);
 }
 
 export function loadFindings(root: string, issues?: Issue[], cache?: RecordCache): FindingBundle[] {

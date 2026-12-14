@@ -2,6 +2,10 @@
 // label changes, a close with a reason code, and (for finding PRs passing submission-gate) an intake event to the
 // Task API. GitHub and Task API access are injected ports so this stays testable without network or AWS SDKs.
 // The handler holds no LLM key and never posts PR comments (REQ-762): output is the check run + labels only.
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Result from "effect/Result";
 import { parseFrontMatter } from "../../../checker/src/frontmatter.ts";
 import type { Issue } from "../../../checker/src/issues.ts";
 import type { Policy } from "../../../checker/src/policy.ts";
@@ -133,21 +137,24 @@ export function formLeaseId(value: string | undefined): string | undefined {
   return m ? `LSE-${(m[1] ?? "").padStart(6, "0")}` : undefined;
 }
 
-async function verify(deps: HygieneDeps, pr: PrDetails, contents: Record<string, string>): Promise<LeaseVerification> {
+// Preserve the original port error, including BudgetExhaustedError on rechecks.
+function port<A>(call: () => Promise<A>) {
+  return Effect.tryPromise({ try: call, catch: error => error });
+}
+
+const verify = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, contents: Record<string, string>): Effect.fn.Return<LeaseVerification> {
   const b = parseBranch(pr.head_ref);
-  if (b?.kind === "review" && b.review) return verifyReview(deps, pr, b.review, contents);
-  if (!b?.lease) return { status: "none" };
-  let r: LeaseVerifyResponse;
-  try {
-    r = await deps.api.verifyLease({ lease: b.lease, holder: pr.author_id, finding: b.finding });
-  } catch {
-    return { status: "unreachable" };
-  }
+  if (b?.kind === "review" && b.review) return yield* verifyReview(deps, pr, b.review, contents);
+  const lease = b?.lease;
+  if (!lease) return { status: "none" };
+  const verified = yield* Effect.result(port(() => deps.api.verifyLease({ lease, holder: pr.author_id, finding: b.finding })));
+  if (Result.isFailure(verified)) return { status: "unreachable" };
+  const r = verified.success;
   const kind = r.kind as TaskKind | undefined;
   if (r.reason === "finding-id-not-reserved") return { status: "active", lease: b.lease, owns_finding_id: false, task_kind: kind, reserved_ids: reservedFor(r) };
   if (!r.valid) return { status: "none", lease: b.lease, task_kind: kind };
   return { status: r.in_grace ? "grace" : "active", lease: b.lease, owns_finding_id: b.finding ? true : undefined, task_kind: kind, reserved_ids: reservedFor(r) };
-}
+});
 
 /** The `lease:` front-matter field of the PR's own review record (`…/<REV-id>.md`), if the PR changes one. */
 function recordLease(review: string, contents: Record<string, string>): string | undefined {
@@ -171,19 +178,16 @@ function recordLease(review: string, contents: Record<string, string>): string |
  * `no-lease` and the PR stays open for the author to add it, issue 1181). A fulfilled lease still counts (the API
  * reports it valid), so a corrected PR for the same REV ID passes after an earlier one was closed.
  */
-async function verifyReview(deps: HygieneDeps, pr: PrDetails, review: string, contents: Record<string, string>): Promise<LeaseVerification> {
+const verifyReview = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, review: string, contents: Record<string, string>): Effect.fn.Return<LeaseVerification> {
   const lease = formLeaseId(parsePrForm(pr.body ?? "").lease) ?? recordLease(review, contents);
   if (!lease) return { status: "unnamed" };
-  let r: LeaseVerifyResponse;
-  try {
-    r = await deps.api.verifyLease({ lease, holder: pr.author_id });
-  } catch {
-    return { status: "unreachable" };
-  }
+  const verified = yield* Effect.result(port(() => deps.api.verifyLease({ lease, holder: pr.author_id })));
+  if (Result.isFailure(verified)) return { status: "unreachable" };
+  const r = verified.success;
   const kind = r.kind as TaskKind | undefined;
   if (!r.valid || !(r.reserved_ids ?? []).includes(review)) return { status: "none", lease, task_kind: kind };
   return { status: r.in_grace ? "grace" : "active", lease, task_kind: kind, reserved_ids: reservedFor(r) };
-}
+});
 
 const TEXT = /\.(?:md|ya?ml|json|txt|lean|v|toml|csv)$/;
 
@@ -191,43 +195,45 @@ const TEXT = /\.(?:md|ya?ml|json|txt|lean|v|toml|csv)$/;
  * Evaluate the current PR head without writing checks, labels or intake events. Path rules use the PR's own diff;
  * tree rules use the merge result (`mergeGroupSha`: the merge group commit the PR is being evaluated in).
  */
-export async function evaluatePr(deps: HygieneDeps, event: "pull_request" | "merge_group", number: number, mergeGroupSha?: string): Promise<{ pr: PrDetails; decision: GateDecision }> {
+export function evaluatePr(deps: HygieneDeps, event: "pull_request" | "merge_group", number: number, mergeGroupSha?: string): Promise<{ pr: PrDetails; decision: GateDecision }> {
+  return Effect.runPromise(evaluatePrEffect(deps, event, number, mergeGroupSha));
+}
+
+const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, event: "pull_request" | "merge_group", number: number, mergeGroupSha?: string) {
   const gh = deps.github;
-  const pr = await gh.getPr(number);
-  const [commits, files, rawApprovals] = await Promise.all([gh.listCommits(number), gh.listFiles(number), gh.listApprovals(number)]);
-  const maintainer = await gh.isMaintainer(pr.author_id);
-  let author: { tier: Tier; open_prs: number; open_prs_limit?: number };
-  let authorUnverified = false;
-  try {
-    author = await deps.api.person(pr.author_id);
-  } catch (e) {
-    if (e instanceof Error && e.name === "PersonNotFoundError") {
-      // Account absent from the API snapshot has not passed T1 sign-in: fail closed as T0.
-      author = { tier: "T0", open_prs: 0 };
-    } else {
-      // API or GitHub search unreachable: fail closed as unverified (mark, never silently grant open_prs=0).
-      author = { tier: "T1", open_prs: 0 };
-      authorUnverified = true;
-    }
-  }
+  const pr = yield* port(() => gh.getPr(number));
+  const [commits, files, rawApprovals] = yield* Effect.all([
+    port(() => gh.listCommits(number)), port(() => gh.listFiles(number)), port(() => gh.listApprovals(number)),
+  ], { concurrency: "unbounded" });
+  const maintainer = yield* port(() => gh.isMaintainer(pr.author_id));
+  const person = yield* Effect.result(port(() => deps.api.person(pr.author_id)));
+  // An absent account has not passed T1 sign-in. An outage must instead mark the author unverified.
+  const missing = Result.isFailure(person) && person.failure instanceof Error && person.failure.name === "PersonNotFoundError";
+  const authorUnverified = Result.isFailure(person) && !missing;
+  const author: Awaited<ReturnType<TaskApiPort["person"]>> = Result.isSuccess(person)
+    ? person.success : { tier: missing ? "T0" : "T1", open_prs: 0 };
   const ids = rawApprovals.map((a) => a.user_id);
   let approvals: Approval[] = [];
   if (ids.length > 0) {
     // Fails closed: when the API cannot answer, no approval counts.
-    const info = await deps.api.approvers(number, ids, { author: pr.author_id, commits }).catch(() => []);
-    approvals = await Promise.all(info.map(async (a) => ({ ...a, maintainer: await gh.isMaintainer(a.user_id) })));
+    const info = yield* Effect.result(port(() => deps.api.approvers(number, ids, { author: pr.author_id, commits })));
+    if (Result.isSuccess(info)) {
+      approvals = yield* Effect.forEach(info.success, a =>
+        Effect.map(port(() => gh.isMaintainer(a.user_id)), maintainer => ({ ...a, maintainer })),
+      { concurrency: "unbounded" });
+    }
   }
   const changed = files.filter((f) => f.status !== "removed");
   const contents: Record<string, string> = {};
   for (const f of changed) {
     if (!TEXT.test(f.path)) continue;
-    const t = await gh.readFile(pr.head_sha, f.path);
+    const t = yield* port(() => gh.readFile(pr.head_sha, f.path));
     if (t !== undefined) contents[f.path] = t;
   }
   // After the contents: a review PR may name its lease only in the review record it adds.
-  const lease = await verify(deps, pr, contents);
+  const lease = yield* verify(deps, pr, contents);
   const tiers = authorUnverified ? undefined : new Map<number, Tier>([[pr.author_id, maintainer ? "T3" : author.tier]]);
-  const treeIssues = await deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers);
+  const treeIssues = yield* port(() => deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers));
   const body = pr.body ?? "";
   const decision = evaluateGate({
     event,
@@ -238,7 +244,7 @@ export async function evaluatePr(deps: HygieneDeps, event: "pull_request" | "mer
     orchestratorBotUserId: deps.orchestratorBotUserId,
   }, deps.policy);
   return { pr, decision };
-}
+});
 
 /** Check-run text is built only from structured fields (REQ-577): reason codes, rule IDs and paths. */
 export function checkOutput(d: GateDecision): { title: string; summary: string } {
@@ -258,20 +264,21 @@ export function authorChecks(d: GateDecision): "passing" | "failing" {
   return d.conclusion === "success" || waitsOnOthers(d.reasons) ? "passing" : "failing";
 }
 
-async function intakeEvent(deps: HygieneDeps, pr: PrDetails, d: GateDecision): Promise<Record<string, unknown>> {
+const intakeEvent = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, d: GateDecision) {
   const ev: Record<string, unknown> = {
     type: "pr.opened", pr: pr.number, author: pr.author_id, author_login: pr.author_login,
     lease: parseBranch(pr.head_ref)?.lease ?? null, checks: authorChecks(d),
     pr_url: `${deps.repoUrl}/pull/${pr.number}`,
   };
-  if (d.intake) {
-    const text = await deps.github.readFile(pr.head_sha, `findings/${d.intake.finding_id}/finding.md`);
+  const intake = d.intake;
+  if (intake) {
+    const text = yield* port(() => deps.github.readFile(pr.head_sha, `findings/${intake.finding_id}/finding.md`));
     if (text !== undefined) {
       try {
         const { data, body } = parseFrontMatter(text);
         ev.submission_gate = "passed";
         ev.finding = {
-          id: d.intake.finding_id, title: String(data.title ?? ""), claim: String(data.claim ?? ""), body,
+          id: intake.finding_id, title: String(data.title ?? ""), claim: String(data.claim ?? ""), body,
           finding_type: String(data.finding_type ?? ""), claimed_severity: String(data.claimed_severity ?? ""),
         };
       } catch {
@@ -280,7 +287,7 @@ async function intakeEvent(deps: HygieneDeps, pr: PrDetails, d: GateDecision): P
     }
   }
   return ev;
-}
+});
 
 export interface HygieneResult {
   evaluated: number[];
@@ -308,25 +315,26 @@ export const RECHECK_DEADLINE_MS = 25_000;
  * re-posts `shrincs-gate` and the labels; it never closes a PR and records no intake. Each PR counts the author's
  * open PRs afresh, so the ones still over the limit keep waiting. One failed evaluation does not stop the others.
  */
-async function recheckWaiting(deps: HygieneDeps, authorLogin: string, res: HygieneResult): Promise<HygieneResult> {
+const recheckWaiting = Effect.fnUntraced(function* (deps: HygieneDeps, authorLogin: string, res: HygieneResult) {
   if (!deps.github.listOpenPrsByAuthor || !authorLogin) return res;
   const now = deps.nowMs ?? Date.now;
   const start = now();
-  const waiting = (await deps.github.listOpenPrsByAuthor(authorLogin, OPEN_PR_LIMIT_LABEL)).slice(0, RECHECK_MAX);
-  let failure: { error: unknown } | undefined;
-  for (const n of waiting) {
+  const waiting = yield* port(() => deps.github.listOpenPrsByAuthor!(authorLogin, OPEN_PR_LIMIT_LABEL));
+  let failure: Cause.Cause<unknown> | undefined;
+  for (const n of waiting.slice(0, RECHECK_MAX)) {
     if (now() - start > RECHECK_DEADLINE_MS) break;
-    try {
-      res.evaluated.push(...(await handlePrGate(deps, n, RECHECK_KIND)).evaluated);
-    } catch (error) {
+    const result = yield* Effect.exit(handlePrGate(deps, n, RECHECK_KIND));
+    if (Exit.isSuccess(result)) {
+      res.evaluated.push(...result.value.evaluated);
+    } else {
       // Out of GitHub calls for this invocation: the rest wait for the next closed PR (or their own next event).
-      if (error instanceof BudgetExhaustedError) break;
-      failure ??= { error };
+      if (Cause.squash(result.cause) instanceof BudgetExhaustedError) break;
+      failure ??= result.cause;
     }
   }
-  if (failure) throw failure.error;
+  if (failure) return yield* Effect.failCause(failure);
   return res;
-}
+});
 
 /** `handlePrGate` kind for a re-evaluation that must not close the PR or record intake. */
 const RECHECK_KIND = "recheck.open-pr-limit";
@@ -335,7 +343,11 @@ const RECHECK_KIND = "recheck.open-pr-limit";
  * Entry point for `pull_request.*`, `pull_request_review.submitted|dismissed` and `merge_group.checks_requested`
  * events routed to `hygiene`.
  */
-export async function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): Promise<HygieneResult> {
+export function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): Promise<HygieneResult> {
+  return Effect.runPromise(handleHygieneEffect(event, deps));
+}
+
+const handleHygieneEffect = Effect.fnUntraced(function* (event: NormalizedEvent, deps: HygieneDeps) {
   const res: HygieneResult = { evaluated: [], closed: [], intake: [] };
   if (event.review && REVIEW_REEVALUATE.test(event.kind)) {
     // A maintainer approval (or a dismissal) changes the approvals the gate counts: re-post `shrincs-gate` and the
@@ -344,16 +356,16 @@ export async function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): 
     if (!Number.isInteger(n) || n <= 0) return res;
     // A plain comment review changes no approval (listApprovals ignores COMMENTED), so it costs no API calls.
     if (event.kind === "pull_request_review.submitted" && event.review.state.toLowerCase() === "commented") return res;
-    const current = await deps.github.getPr(n);
+    const current = yield* port(() => deps.github.getPr(n));
     if (current.state !== undefined && current.state !== "open") return res;
-    return handlePrGate(deps, n, event.kind);
+    return yield* handlePrGate(deps, n, event.kind);
   }
   if (event.merge_group) {
     if (event.kind !== "merge_group.checks_requested") return res;
     // One check run on the synthetic merge-group SHA: success only when every PR in the batch passes.
-    const nums = await deps.github.prsForMergeGroup(event.merge_group.head_sha);
     const groupSha = event.merge_group.head_sha;
-    const decisions = await Promise.all(nums.map((n) => evaluatePr(deps, "merge_group", n, groupSha)));
+    const nums = yield* port(() => deps.github.prsForMergeGroup(groupSha));
+    const decisions = yield* Effect.forEach(nums, n => evaluatePrEffect(deps, "merge_group", n, groupSha), { concurrency: "unbounded" });
     const failing = decisions.filter((x) => x.decision.conclusion === "failure");
     const summary = [
       `prs: ${nums.join(", ") || "unresolved"}`,
@@ -361,58 +373,49 @@ export async function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): 
       ...failing.map(({ pr, decision }) => `pr ${pr.number}: ${decision.reasons.join(", ")}`),
     ];
     res.evaluated = nums;
-    await deps.github.postCheckRun({
-      name: CHECK_NAME, head_sha: event.merge_group.head_sha, external_id: "merge-group",
+    yield* port(() => deps.github.postCheckRun({
+      name: CHECK_NAME, head_sha: groupSha, external_id: "merge-group",
       conclusion: nums.length > 0 && failing.length === 0 ? "success" : "failure",
       output: { title: `${CHECK_NAME}: merge group`, summary: "```\n" + summary.join("\n") + "\n```" },
-    });
+    }));
     return res;
   }
-  if (event.pr && event.kind === "pull_request.closed") return recheckWaiting(deps, event.pr.author_login, res);
+  if (event.pr && event.kind === "pull_request.closed") return yield* recheckWaiting(deps, event.pr.author_login, res);
   if (!event.pr || !PR_REEVALUATE.test(event.kind)) return res;
   if (event.pr.state !== "open") return res;
-  return handlePrGate(deps, event.pr.number, event.kind);
-}
+  return yield* handlePrGate(deps, event.pr.number, event.kind);
+});
 
-async function handlePrGate(deps: HygieneDeps, number: number, kind: string): Promise<HygieneResult> {
-  const { pr, decision } = await evaluatePr(deps, "pull_request", number);
+const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: number, kind: string) {
+  const { pr, decision } = yield* evaluatePrEffect(deps, "pull_request", number);
   const res: HygieneResult = { evaluated: [pr.number], closed: [], intake: [] };
-  // Only the check is SHA-scoped. Defer a failed lookup until PR-number moderation completes.
-  let invalidationFailure: { error: unknown } | undefined;
   // The open-PR limit is admission-only. All other holds, including an unreachable lease
   // service, are binding on a queued entry. Never issue a queue success from a PR event.
   const revoke = decision.reasons.some(reason => reason !== "ok" && reason !== "limit-open-prs");
-  try {
-    await deps.reconcileQueueEligibility?.(pr, revoke);
-  } catch (error) {
-    invalidationFailure = { error };
+  const reconciliation = yield* Effect.result(port(() => deps.reconcileQueueEligibility?.(pr, revoke) ?? Promise.resolve()));
+  // Only the check is SHA-scoped. Defer queue failures until PR-number moderation completes.
+  const tip = yield* Effect.result(port(() => deps.isQueueTip(pr.head_sha)));
+  if (Result.isSuccess(tip)) {
+    if (tip.success) res.skipped = "queue-tip";
+    else if (Result.isSuccess(reconciliation) || decision.conclusion === "failure") {
+      yield* port(() => deps.github.postCheckRun({ name: CHECK_NAME, head_sha: pr.head_sha, external_id: `pr:${pr.number}`, conclusion: decision.conclusion, output: checkOutput(decision) }));
+    }
   }
-  let guardFailure: { error: unknown } | undefined;
-  try {
-    if (await deps.isQueueTip(pr.head_sha)) res.skipped = "queue-tip";
-  } catch (error) {
-    guardFailure = { error };
-  }
-  if (!guardFailure && !res.skipped && (!invalidationFailure || decision.conclusion === "failure")) {
-    await deps.github.postCheckRun({ name: CHECK_NAME, head_sha: pr.head_sha, external_id: `pr:${pr.number}`, conclusion: decision.conclusion, output: checkOutput(decision) });
-  }
-  if (decision.labels.add.length || decision.labels.remove.length) await deps.github.setLabels(pr.number, decision.labels);
-  if (decision.close && !REVIEW_REEVALUATE.test(kind) && kind !== RECHECK_KIND) {
-    await deps.github.close(pr.number, decision.close);
+  if (decision.labels.add.length || decision.labels.remove.length) yield* port(() => deps.github.setLabels(pr.number, decision.labels));
+  const close = decision.close;
+  if (close && !REVIEW_REEVALUATE.test(kind) && kind !== RECHECK_KIND) {
+    yield* port(() => deps.github.close(pr.number, close));
     res.closed.push(pr.number);
   }
   // Record the PR with the Task API (REQ-1211 intake only once submission-gate passed; never for closed PRs).
-  if (!decision.close && /^pull_request\.(?:opened|reopened|synchronize|edited)$/.test(kind)) {
-    const ev = await intakeEvent(deps, pr, decision);
+  if (!close && /^pull_request\.(?:opened|reopened|synchronize|edited)$/.test(kind)) {
+    const ev = yield* intakeEvent(deps, pr, decision);
     if (kind === "pull_request.synchronize") ev.type = "pr.synchronized";
-    try {
-      await deps.api.postEvent(ev);
-      if (ev.submission_gate === "passed") res.intake.push(decision.intake!.finding_id);
-    } catch {
-      // The reconciler sweeper retries from GitHub state (REQ-741); never fail the check for this.
-    }
+    // The reconciler sweeper retries from GitHub state (REQ-741); never fail the check for this.
+    const posted = yield* Effect.isSuccess(port(() => deps.api.postEvent(ev)));
+    if (posted && ev.submission_gate === "passed") res.intake.push(decision.intake!.finding_id);
   }
-  if (guardFailure) throw guardFailure.error;
-  if (invalidationFailure) throw invalidationFailure.error;
+  if (Result.isFailure(tip)) return yield* Effect.fail(tip.failure);
+  if (Result.isFailure(reconciliation)) return yield* Effect.fail(reconciliation.failure);
   return res;
-}
+});

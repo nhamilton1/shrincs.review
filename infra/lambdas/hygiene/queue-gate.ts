@@ -1,10 +1,11 @@
+import * as Effect from "effect/Effect";
 import type { GitHubClient } from "../lib/github.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import { CHECK_NAME, evaluatePr, type HygieneDeps, type HygieneResult, type PrDetails } from "./handler.ts";
 import { latestCiRun, mergeCiWorkflow, verifyMergeGroupCi } from "./merge-group-ci.ts";
 import {
-  markRevocationPublished, pendingQueueCorrections, queueRevocationStatus, recordQueueAttempt, reserveQueueAttempt,
-  revokeQueueEntry, setQueueCorrection, type QueueAttempt, type QueueCheckpoint,
+  markRevocationPublished, pendingQueueCorrections, queueRevocationStatus, recordQueueAttempt,
+  revokeQueueEntry, setQueueCorrection, withQueueAttempt, type QueueAttempt, type QueueCheckpoint,
 } from "./queue-attempt.ts";
 import { isQueueTip, liveQueueHead, parseQueueGroup, queueGroupForPr, type QueueGroup } from "./queue-identity.ts";
 
@@ -131,18 +132,14 @@ export async function reconcileQueueGate(gh: GitHubClient, event: NormalizedEven
   }
   const { id, run_number, run_attempt } = run;
   const attempt = { id, run_number, run_attempt };
-  const reservation = await reserveQueueAttempt(checkpoint, group.sha, attempt);
-  if (!reservation) {
-    if (request) throw new Error("hygiene: waiting for latest queue attempt");
-    return result;
-  }
-  try {
+  const published = await Effect.runPromise(withQueueAttempt(checkpoint, group.sha, attempt, currentOwner => {
     const completed = run.status === "completed" || (event.kind === "workflow_run.completed" &&
       wake?.id === id && wake.run_number === run_number && wake.run_attempt === run_attempt);
-    return await publishQueueAttempt(gh, loadDeps, group, head, attempt, checkpoint, reservation.current, !!request, completed);
-  } finally {
-    await reservation.release();
-  }
+    return publishQueueAttempt(gh, loadDeps, group, head, attempt, checkpoint, currentOwner, !!request, completed);
+  }));
+  if (published) return published;
+  if (request) throw new Error("hygiene: waiting for latest queue attempt");
+  return result;
 }
 
 async function publishQueueAttempt(

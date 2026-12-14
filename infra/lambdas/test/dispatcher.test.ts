@@ -149,6 +149,7 @@ describe("dispatcher", () => {
     expect(calls.put).toMatchObject([{ Key: `jobs/${ROLE}:${iid}/input.tar.gz`, size: 1000 }]);
     // job.json is the ready marker: written after the input, with the touched evidence dirs (CONTRACT §3).
     expect(calls.order).toEqual([`jobs/${ROLE}:${iid}/input.tar.gz`, `jobs/${ROLE}:${iid}/job.json`]);
+    expect(calls.terminated).toEqual([]);
     expect(JSON.parse(calls.text[0]!.Body)).toEqual({ schema: "shrincs-job-1", job_id: id, instance_id: iid, job_type: "harness-untrusted", timeout_minutes: 15, evidence_dirs: ["findings/FND-000010/evidence"], test: null });
     expect(run.TagSpecifications[0]!.Tags.map((t) => t.Key)).not.toContain("shrincs:test");
     expect(calls.collector).toEqual([{ type: "job-started", instance_id: iid }]);
@@ -177,6 +178,34 @@ describe("dispatcher", () => {
     expect(calls.collector).toContainEqual({ instance_id: "i-00000000000000001", outcome: "cancelled", reason: "superseded" });
     expect(jobs.job(jobId(7, "harness-untrusted", SHA1)).state).toBe("CANCELLED");
     expect(jobs.job(jobId(7, "harness-untrusted", SHA2)).state).toBe("RUNNING");
+  });
+
+  it("leaves the VM and collector alone if completion wins the cancellation race", async () => {
+    const { d, calls, jobs } = setup();
+    await d.handle(await arrive(d, calls, prEvent()));
+    const id = jobId(7, "harness-untrusted", SHA1);
+    const scan = jobs.scanJobs.bind(jobs);
+    jobs.scanJobs = async () => {
+      const snapshot = await scan();
+      await jobs.updateItem(id, { state: "DONE" });
+      return snapshot;
+    };
+    expect(await d.cancelObsolete(7, SHA2)).toEqual([]);
+    expect(jobs.job(id).state).toBe("DONE");
+    expect(calls.terminated).toEqual([]);
+    expect(calls.collector).toHaveLength(1); // initial job-started only
+  });
+
+  it("propagates termination errors before notifying the collector or admitting the next head", async () => {
+    const { d, calls, deps } = setup();
+    await d.handle(await arrive(d, calls, prEvent()));
+    const next = await arrive(d, calls, prEvent(SHA2));
+    const failure = new Error("termination unavailable");
+    deps.ec2.terminateInstances = async () => { throw failure; };
+    await expect(d.handle(next)).rejects.toBe(failure);
+    expect(calls.collector).toHaveLength(1);
+    expect(calls.quota).toHaveLength(1);
+    expect(calls.run).toHaveLength(1);
   });
 
   it("runs nothing when no touched path needs a job", async () => {
@@ -246,6 +275,56 @@ describe("dispatcher", () => {
       expect(await makeHandler(deps)({ Records: [{ messageId: "m9", body: JSON.stringify(m) }] })).toEqual({ batchItemFailures: [{ itemIdentifier: "m9" }] });
       expect(calls.run.every((r) => r.InstanceMarketOptions)).toBe(true);
     }
+  });
+
+  it("terminates a VM that loses the RUNNING claim without starting or staging the job", async () => {
+    const { d, calls, deps } = setup();
+    deps.jobs.updateItem = async () => false;
+    const id = jobId(7, "harness-untrusted", SHA1);
+    expect(await d.handle(await arrive(d, calls, prEvent()))).toEqual([`cancelled-during-launch:${id}`]);
+    expect(calls.terminated).toEqual(["i-00000000000000001"]);
+    expect(calls.collector).toEqual([]);
+    expect(calls.order).toEqual([]);
+  });
+
+  it("compensates a failed ready marker after upload, terminating before reporting failure", async () => {
+    const { d, calls, deps } = setup();
+    const iid = "i-00000000000000001";
+    deps.s3.putObjectText = async () => { throw new Error("marker unavailable"); };
+    deps.ec2.terminateInstances = async (ids) => {
+      calls.terminated.push(...ids);
+      calls.order.push("terminate");
+    };
+    deps.lambda.invokeCollector = async (payload) => {
+      calls.collector.push(payload);
+      calls.order.push(String(payload.type ?? payload.outcome));
+    };
+    expect(await d.handle(await arrive(d, calls, prEvent()))).toEqual(["failed:staging-failed"]);
+    expect(calls.order).toEqual(["job-started", `jobs/${ROLE}:${iid}/input.tar.gz`, "terminate", "failure"]);
+    expect(calls.terminated).toEqual([iid]);
+    expect(calls.collector.at(-1)).toEqual({ instance_id: iid, outcome: "failure", reason: "staging-failed" });
+  });
+
+  it("retries only the record whose compensation failed and leaves the next delivered VM running", async () => {
+    const { deps, calls } = setup();
+    const putMarker = deps.s3.putObjectText;
+    deps.s3.putObjectText = async (r) => {
+      if (r.Key.includes("i-00000000000000001")) throw new Error("marker unavailable");
+      await putMarker(r);
+    };
+    deps.ec2.terminateInstances = async (ids) => {
+      calls.terminated.push(...ids);
+      throw new Error("termination unavailable");
+    };
+    const Records = [7, 8].map((number) => {
+      const event = prEvent();
+      event.pr!.number = number;
+      return { messageId: String(number), body: JSON.stringify({ type: "debounced", event, deferrals: 0 }) };
+    });
+    expect(await makeHandler(deps)({ Records })).toEqual({ batchItemFailures: [{ itemIdentifier: "7" }] });
+    expect(calls.terminated).toEqual(["i-00000000000000001"]);
+    expect(calls.text.map((r) => r.Key)).toEqual([`jobs/${ROLE}:i-00000000000000002/job.json`]);
+    expect(calls.collector.map((p) => p.type)).toEqual(["job-started", "job-started"]);
   });
 
   it("terminates the VM and reports failure when the tarball exceeds the cap (T-11)", async () => {

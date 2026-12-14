@@ -6,7 +6,7 @@ import { afterEach, expect, it } from "vitest";
 import { FrontMatterError } from "../src/frontmatter.ts";
 import type { Issue } from "../src/issues.ts";
 import { loadRepo, loadRepoAsync } from "../src/loader.ts";
-import { CheckoutFiles, loadCheckout } from "../src/repo-load.ts";
+import { CheckoutFiles, checkoutLayer, loadCheckout } from "../src/repo-load.ts";
 
 const roots: string[] = [];
 function checkout(paths: string[]) {
@@ -50,6 +50,57 @@ it("matches sync order, missing data and skipped malformed bundles with independ
   writeFileSync(join(root, "graph/spec/SPC-root.md"), "bad");
   await expect(loadRepoAsync(root)).rejects.toThrow("ADP-a.md: missing front matter");
   await expect(loadRepoAsync(root, [])).rejects.toThrow("ADP-a.md: missing front matter");
+  await expect(Effect.runPromise(loadCheckout(root, { order: "cli" }).pipe(Effect.provide(checkoutLayer))))
+    .rejects.toThrow("SPC-root.md: missing front matter");
+});
+
+it("reports governance parse and read errors in roster order and keeps later entries", async () => {
+  const root = checkout(["governance/maintainers.yaml", "governance/badges.yaml", "governance/org-admins.yaml"]);
+  const failure = new Error("badges unavailable");
+  const load = (issues?: Issue[]) => Effect.runPromise(loadCheckout(root, { issues }).pipe(
+    Effect.updateService(CheckoutFiles, (files) => ({
+      ...files,
+      read: (path) => {
+        if (path.endsWith("badges.yaml")) return Effect.fail(failure);
+        if (path.endsWith("maintainers.yaml")) return Effect.as(Effect.yieldNow, "maintainers: []\nmaintainers: []");
+        return Effect.succeed("org_admins: [{id: 42}]");
+      },
+    })),
+    Effect.provide(checkoutLayer),
+  ));
+  await expect(load()).rejects.toThrow(/unique/);
+  const issues: Issue[] = [];
+  const { governance } = await load(issues);
+  expect(issues.map(({ path, rule }) => [path, rule])).toEqual([
+    [join(root, "governance/maintainers.yaml"), "schema.yaml"],
+    [join(root, "governance/badges.yaml"), "schema.yaml"],
+  ]);
+  expect(issues[1]?.message).toBe(failure.message);
+  expect(governance).toMatchObject({ maintainers: [], badges: [], org_admins: [{ id: 42 }] });
+  rmSync(join(root, "governance/maintainers.yaml"));
+  await expect(load()).rejects.toBe(failure);
+});
+
+it("returns directory discovery errors through the typed failure channel", async () => {
+  const root = checkout(["tasks"]);
+  const result = await Effect.runPromise(loadCheckout(root, { issues: [] }).pipe(Effect.provide(checkoutLayer), Effect.result));
+  expect(result).toMatchObject({ _tag: "Failure", failure: { code: "ENOTDIR" } });
+});
+
+it("lets the event loop run between full batches even when reads complete synchronously", async () => {
+  const root = checkout(["tasks/TASK-1.md", "tasks/TASK-2.md"]);
+  let yielded = false;
+  const repo = await Effect.runPromise(loadCheckout(root, { yieldEvery: 1 }).pipe(
+    Effect.updateService(CheckoutFiles, (files) => ({
+      ...files,
+      read: (path) => Effect.sync(() => {
+        if (path.endsWith("TASK-1.md")) setImmediate(() => { yielded = true; });
+        return `---\nyielded: ${yielded}\n---\nbody`;
+      }),
+    })),
+    Effect.provide(checkoutLayer),
+  ));
+  expect(repo.tasks.map(({ data }) => data)).toEqual([{ yielded: false }, { yielded: true }]);
 });
 
 it("bounds concurrent reads and reports the first file even if a later read fails first", async () => {
@@ -57,7 +108,8 @@ it("bounds concurrent reads and reports the first file even if a later read fail
   let active = 0;
   let peak = 0;
   const load = loadCheckout(root).pipe(
-    Effect.provideService(CheckoutFiles, {
+    Effect.updateService(CheckoutFiles, (files) => ({
+      ...files,
       read: (path) =>
         Effect.gen(function* () {
           peak = Math.max(peak, ++active);
@@ -66,9 +118,9 @@ it("bounds concurrent reads and reports the first file even if a later read fail
           active--;
           return yield* Effect.fail(new Error(path));
         }),
-    }),
+    })),
+    Effect.provide(checkoutLayer),
   );
   await expect(Effect.runPromise(load)).rejects.toThrow("TASK-0.md");
-  expect(peak).toBeGreaterThan(1);
-  expect(peak).toBeLessThanOrEqual(8);
+  expect(peak).toBe(8);
 });

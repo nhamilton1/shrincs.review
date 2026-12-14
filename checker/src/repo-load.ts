@@ -7,7 +7,7 @@ import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import { parseFrontMatter } from "./frontmatter.ts";
 import { err, type Issue } from "./issues.ts";
-import { isAdapterRecord, loadGovernance, nameMatches, repoPath } from "./loader.ts";
+import { governancePaths, isAdapterRecord, nameMatches, parseGovernance, repoPath } from "./loader.ts";
 import { nodeKindOf, type RecordKind } from "./schema.ts";
 import type {
   CommonFrontMatter,
@@ -40,16 +40,24 @@ function walkFast(dir: string, pred: (p: string) => boolean, out: string[] = [])
   return out;
 }
 
-/** File reads are interruptible; parsing and issue reporting stay in checkout order. */
+const checked = <A>(run: () => A) => Effect.try({ try: run, catch: (cause) => cause as Error });
+
+/** Discovery is sorted; content reads are interruptible. */
 export class CheckoutFiles extends Context.Service<
   CheckoutFiles,
   {
     read: (path: string) => Effect.Effect<string, Error>;
+    exists: (path: string) => Effect.Effect<boolean>;
+    list: (dir: string) => Effect.Effect<string[], Error>;
+    walk: (dir: string, pred: (path: string) => boolean) => Effect.Effect<string[], Error>;
   }
 >()("@checker/CheckoutFiles") {}
 
 /** One filesystem implementation for the checker commands and content importer. */
 export const checkoutLayer = Layer.succeed(CheckoutFiles, {
+  exists: (path) => Effect.sync(() => existsSync(path)),
+  list: (dir) => checked(() => existsSync(dir) ? readdirSync(dir).sort() : []),
+  walk: (dir, pred) => checked(() => walkFast(dir, pred)),
   read: (path) =>
     Effect.tryPromise({
       try: (signal) => readFile(path, { encoding: "utf8", signal }),
@@ -77,12 +85,14 @@ export const loadCheckout = Effect.fn("Checker.loadCheckout")(function* (
 ) {
   const files = yield* CheckoutFiles;
   const width = Number.isSafeInteger(yieldEvery) && yieldEvery > 0 ? Math.min(yieldEvery, 64) : 64;
+  // Replay failures in path order so a later I/O error cannot beat an earlier parse error.
+  const readBatch = (paths: string[]) =>
+    Effect.forEach(paths, (path) => Effect.result(files.read(path)), { concurrency: 8 });
   function* batch<F>(paths: string[], kindOf: RecordKind | ((path: string) => RecordKind | undefined), strict = false) {
     const out: RecordFile<F>[] = [];
     for (let i = 0; i < paths.length; i += width) {
       const chunk = paths.slice(i, i + width);
-      // Capture failures as values so a later I/O error cannot win a race with an earlier parse error.
-      const reads = yield* Effect.forEach(chunk, (path) => Effect.result(files.read(path)), { concurrency: 8 });
+      const reads = yield* readBatch(chunk);
       for (const [index, read] of reads.entries()) {
         const path = repoPath(root, chunk[index]!);
         let rec: RecordFile<F>;
@@ -108,17 +118,16 @@ export const loadCheckout = Effect.fn("Checker.loadCheckout")(function* (
     return out;
   }
   function* records<F>(dir: string, re: RegExp, kindOf: RecordKind | ((path: string) => RecordKind | undefined)) {
-    return yield* batch<F>(walkFast(join(root, dir), nameMatches(re)), kindOf);
+    return yield* batch<F>(yield* files.walk(join(root, dir), nameMatches(re)), kindOf);
   }
   function* findings() {
     const base = join(root, "findings");
     const out: FindingBundle[] = [];
-    if (!existsSync(base)) return out;
-    for (const name of readdirSync(base).sort()) {
+    for (const name of yield* files.list(base)) {
       if (!/^FND-\d{6,}$/.test(name)) continue;
       const dir = join(base, name);
       const path = join(dir, "finding.md");
-      if (!existsSync(path)) continue;
+      if (!(yield* files.exists(path))) continue;
       const [finding] = yield* batch<FindingFrontMatter>([path], "finding");
       if (!finding) continue;
       const withdrawal = join(dir, "withdrawal.md");
@@ -127,16 +136,31 @@ export const loadCheckout = Effect.fn("Checker.loadCheckout")(function* (
         finding,
         reviews: yield* records<ReviewFrontMatter>(join("findings", name, "reviews"), /^REV-\d+\.md$/, "review"),
         decisions: yield* records<DecisionFrontMatter>(join("findings", name, "decisions"), /^DEC-\d+\.md$/, "decision"),
-        withdrawal: existsSync(withdrawal) ? (yield* batch<WithdrawalFrontMatter>([withdrawal], "withdrawal"))[0] : undefined,
-        evidence: walkFast(join(dir, "evidence"), () => true).map((p) => repoPath(root, p)),
+        withdrawal: (yield* files.exists(withdrawal)) ? (yield* batch<WithdrawalFrontMatter>([withdrawal], "withdrawal"))[0] : undefined,
+        evidence: (yield* files.walk(join(dir, "evidence"), () => true)).map((p) => repoPath(root, p)),
       });
     }
     return out;
   }
+  function* governance() {
+    const paths = governancePaths(root);
+    const present: string[] = [];
+    for (const path of Object.values(paths)) {
+      if (yield* files.exists(path)) present.push(path);
+    }
+    const reads = yield* readBatch(present);
+    const byPath = new Map(present.map((path, i) => [path, reads[i]!]));
+    return yield* checked(() => parseGovernance(paths, (path) => {
+      const read = byPath.get(path);
+      return read && Result.getOrThrow(read);
+    }, issues));
+  }
   const current = join(root, "baseline", "CURRENT");
-  const baselineCurrent = existsSync(current) ? (yield* files.read(current)).trim() : "R0";
+  const baselineCurrent = (yield* files.exists(current)) ? (yield* files.read(current)).trim() : "R0";
   // The importer historically checks strict adapters first. CLI errors follow loadRepo's graph-first order.
-  const readAdapters = () => batch<CommonFrontMatter>(walkFast(join(root, "crosstest/adapters"), isAdapterRecord), nodeKindOf, true);
+  function* readAdapters() {
+    return yield* batch<CommonFrontMatter>(yield* files.walk(join(root, "crosstest/adapters"), isAdapterRecord), nodeKindOf, true);
+  }
   const adapters = order === "import" ? yield* readAdapters() : undefined;
   const nodes = [
     ...(yield* records<CommonFrontMatter>("graph", /^(CON|SPC|COD|IMP|QST)-.+\.md$/, nodeKindOf)),
@@ -158,7 +182,7 @@ export const loadCheckout = Effect.fn("Checker.loadCheckout")(function* (
     nodes,
     coverage: yield* records<Record<string, unknown>>("findings/coverage", /^COV-.+\.md$/, "coverage"),
     people: yield* records<PersonFile>("people", /^u\d+\.md$/, "person"),
-    governance: yield* Effect.try({ try: () => loadGovernance(root, issues), catch: (cause) => cause as Error }),
+    governance: yield* governance(),
   } satisfies RepoContent;
 });
 
@@ -169,7 +193,7 @@ export const loadCheckout = Effect.fn("Checker.loadCheckout")(function* (
 export const loadPinData = Effect.fn("Checker.loadPinData")(function* (root: string) {
   const files = yield* CheckoutFiles;
   const out: PinFrontMatter[] = [];
-  for (const abs of walkFast(join(root, "baseline"), nameMatches(PIN_FILE))) {
+  for (const abs of yield* files.walk(join(root, "baseline"), nameMatches(PIN_FILE))) {
     const read = yield* Effect.result(files.read(abs));
     if (Result.isFailure(read)) continue;
     try {

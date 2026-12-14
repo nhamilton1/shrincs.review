@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import * as Effect from "effect/Effect";
 import type { VersionedObjectStore } from "../lib/ports.ts";
 
 /** Only conditional writes to the queue-ci/ prefix, never audit records. */
@@ -141,6 +142,25 @@ export async function pendingQueueCorrections(checkpoint: QueueCheckpoint, sha: 
 /** Record a newer queue attempt without taking a lease or disturbing an equal or newer writer. */
 export async function recordQueueAttempt(checkpoint: QueueCheckpoint, sha: string, attempt: QueueAttempt): Promise<void> {
   await advanceQueueAttempt(checkpoint, sha, attempt, null);
+}
+
+/** Hold the queue lease until publication and any superseded-success correction have settled. */
+export function withQueueAttempt<A>(
+  checkpoint: QueueCheckpoint, sha: string, attempt: QueueAttempt,
+  publish: (currentOwner: () => Promise<boolean>) => Promise<A>,
+): Effect.Effect<A | undefined, unknown> {
+  const acquire = Effect.tryPromise({ try: () => reserveQueueAttempt(checkpoint, sha, attempt), catch: error => error });
+  return Effect.acquireUseRelease(
+    acquire,
+    // These Promise ports cannot be cancelled. Join them even on interruption, and
+    // defer rethrowing until after release so a release error still wins as in finally.
+    // Async adoption also orders release against revocation started by the publisher.
+    lease => Effect.exit(Effect.uninterruptible(Effect.tryPromise({
+      try: async () => lease ? publish(lease.current) : undefined,
+      catch: error => error,
+    }))),
+    lease => lease ? Effect.tryPromise({ try: lease.release, catch: error => error }) : Effect.void,
+  ).pipe(Effect.flatten);
 }
 
 /** Serialize queue attempt verification; stale attempts cannot claim even a released lease. */

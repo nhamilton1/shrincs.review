@@ -4,6 +4,8 @@
 //   policy executor) → execute (or record, in dry-run) → health reporter (run report, REQ-815).
 // GitHub, the Task API, the ledger and the model providers are ports; main.ts wires the real ones.
 import { randomUUID } from "node:crypto";
+import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import { BudgetGuard, microsToUsd, type LedgerStore, type Micros } from "./budget.ts";
 import type { OrchestratorConfig } from "./config.ts";
 import { PolicyExecutor, type ExecAction, type PrExec, type PrPause } from "./executor.ts";
@@ -81,7 +83,30 @@ export function parseTrigger(event: unknown, now: Date): Trigger | null {
 
 const BLOCKING = ["blocked-tool", "blocked-knowledge", "premise-doubtful"];
 
-export async function runPass(deps: OrchestratorDeps, event: unknown): Promise<PassResult> {
+class PassPortFailure {
+  readonly _tag = "Orchestrator.PassPortFailure";
+  constructor(readonly cause: unknown) {}
+}
+
+function portCall<A>(call: () => Promise<A>) {
+  return Effect.tryPromise({ try: call, catch: (cause) => new PassPortFailure(cause) });
+}
+
+// These ports cannot cancel a dispatched write. Join it, including gateway settlement,
+// before observing interruption; keep the boundary between writes interruptible.
+function mutation<A>(call: () => Promise<A>) {
+  return Effect.uninterruptible(portCall(call));
+}
+
+/** Run one scoped pass, preserving original port errors for the Lambda caller. */
+export function runPass(deps: OrchestratorDeps, event: unknown): Promise<PassResult> {
+  return Effect.runPromise(passWorkflow(deps, event).pipe(
+    Effect.scoped,
+    Effect.mapError((error) => error.cause),
+  ));
+}
+
+const passWorkflow = Effect.fnUntraced(function* (deps: OrchestratorDeps, event: unknown): Effect.fn.Return<PassResult, PassPortFailure> {
   const { config, taskApi, github } = deps;
   const policy = config.policy;
   const now = deps.now ?? (() => new Date());
@@ -92,27 +117,28 @@ export async function runPass(deps: OrchestratorDeps, event: unknown): Promise<P
   if (!trigger) return { status: "ignored", reason: "unknown-trigger" };
 
   // Kill switch in the Task API (REQ-816): fail closed if it can't be read.
-  let paused: boolean;
-  try {
-    paused = await taskApi.orchestratorPaused();
-  } catch {
-    return { status: "skipped", reason: "task-api-unreachable" };
-  }
-  if (paused) return { status: "skipped", reason: "paused" };
+  const paused = yield* Effect.result(portCall(() => taskApi.orchestratorPaused()));
+  if (Result.isFailure(paused)) return { status: "skipped", reason: "task-api-unreachable" };
+  if (paused.success) return { status: "skipped", reason: "paused" };
 
-  const admitted = await admitPass(deps.ledger, policy, trigger, nonce);
+  const admitted = yield* mutation(() => admitPass(deps.ledger, policy, trigger, nonce));
   if (!admitted.ok) return { status: "skipped", reason: admitted.reason, run_id: admitted.runId };
   const runId = admitted.runId;
   const provider = deps.providers[0];
   if (!provider) return { status: "skipped", reason: "no-provider", run_id: runId };
 
   // ---- inputs (01 §8.2)
-  const [rawIntake, rawLeases, rawTasks, rawQueue, rawPrs, rawGraph, rawAreas] = await Promise.all([
-    taskApi.intake(), taskApi.reassignableLeases(), taskApi.taskStats(), taskApi.queueStats(),
-    github.orchestratorPrStats(policy.approval_monitor.window_days), github.graphNodes(), github.areas(),
-  ]);
+  const raw = yield* Effect.all({
+    intake: portCall(() => taskApi.intake()),
+    leases: portCall(() => taskApi.reassignableLeases()),
+    tasks: portCall(() => taskApi.taskStats()),
+    queue: portCall(() => taskApi.queueStats()),
+    prs: portCall(() => github.orchestratorPrStats(policy.approval_monitor.window_days)),
+    graph: portCall(() => github.graphNodes()),
+    areas: portCall(() => github.areas()),
+  }, { concurrency: 7 });
   // Strict ID/integer validation of everything that can reach the planner or the executor (REQ-578).
-  const clean = sanitizeInputs({ intake: rawIntake, leases: rawLeases, tasks: rawTasks, queue: rawQueue, prs: rawPrs, graph: rawGraph, areas: rawAreas });
+  const clean = sanitizeInputs(raw);
   const { intake, leases, tasks, queue, prs, graph, areas } = clean.inputs;
   const dropped: Dropped[] = clean.dropped.map((kind) => ({ stage: "reader", type: `input-${kind}`, reason: "bad-id" }));
   const texts = new Map<string, { text: string; author_id: number | null }>();
@@ -149,7 +175,7 @@ export async function runPass(deps: OrchestratorDeps, event: unknown): Promise<P
   for (const l of leases) if ((l.state === "expired" || l.state === "released") && !l.reassigned) exec.admit({ type: "reassign", sub_pass: "lease-steward", lease: l.id });
 
   /** Reader over enveloped items, sized so the planner call of the same sub-pass still fits. */
-  const read = async (subPass: SubPass, items: ReaderInput[]): Promise<ReaderItem[]> => {
+  const read = Effect.fnUntraced(function* (subPass: SubPass, items: ReaderInput[]): Effect.fn.Return<ReaderItem[], PassPortFailure> {
     if (items.length === 0) return [];
     const price = gw.priceFor(provider);
     if (!price) { dropped.push({ stage: "reader", type: "call", reason: "no-price" }); return []; }
@@ -165,7 +191,8 @@ export async function runPass(deps: OrchestratorDeps, event: unknown): Promise<P
     }
     deferred += items.length - batch.length;
     if (batch.length === 0) return [];
-    const res = await gw.call(provider, subPass, "reader", buildReaderRequest(batch, areas, knownIds, policy.model_calls.reader_max_tokens));
+    const req = buildReaderRequest(batch, areas, knownIds, policy.model_calls.reader_max_tokens);
+    const res = yield* mutation(() => gw.call(provider, subPass, "reader", req));
     if (!res.ok) { dropped.push({ stage: "reader", type: "call", reason: res.reason }); return []; }
     const v = validateReaderOutput(res.text, {
       batch: new Map(batch.map((b) => [b.id, lineCount(envelopeText(b.envelope) ?? "")])),
@@ -173,7 +200,7 @@ export async function runPass(deps: OrchestratorDeps, event: unknown): Promise<P
     });
     dropped.push(...v.dropped);
     return v.items;
-  };
+  });
 
   /** Worst case of the planner call that follows a reader call over `n` items (its payload is IDs and enums). */
   const plannerReserve = (n: number): Micros => {
@@ -184,33 +211,33 @@ export async function runPass(deps: OrchestratorDeps, event: unknown): Promise<P
   };
 
 
-  const plan = async (subPass: SubPass, items: (ReaderItem & { kind: string; labels: string[] })[], extra: { tasks?: TaskStat[]; queue?: QueueStats }) => {
+  const plan = Effect.fnUntraced(function* (subPass: SubPass, items: (ReaderItem & { kind: string; labels: string[] })[], extra: { tasks?: TaskStat[]; queue?: QueueStats }) {
     const caps = policy.sub_passes[subPass];
     const req = buildPlannerRequest({ subPass, items, labelVocabulary: vocab, remaining: { labels: caps.labels, prs: prPause ? 0 : caps.prs }, ...extra }, policy.model_calls.planner_max_tokens);
-    const res = await gw.call(provider, subPass, "planner", req);
+    const res = yield* mutation(() => gw.call(provider, subPass, "planner", req));
     if (!res.ok) { dropped.push({ stage: "planner", type: "call", reason: res.reason }); return; }
     const v = validatePlannerOutput(res.text, subPass);
     dropped.push(...v.dropped);
     for (const a of v.actions) exec.admit(a as PlannedAction);
-  };
+  });
 
   const safeLabels = (ls: string[]) => ls.filter((l) => /^[a-z]+:[a-z0-9-]{1,60}$/.test(l));
 
   // ---- intake triage
   if (goodIntake.length > 0) {
-    const read1 = await read("intake-triage", goodIntake.map((i) => ({ id: i.object_id, kind: i.kind, envelope: i.text })));
+    const read1 = yield* read("intake-triage", goodIntake.map((i) => ({ id: i.object_id, kind: i.kind, envelope: i.text })));
     const byId = new Map(goodIntake.map((i) => [i.object_id, i]));
-    if (read1.length > 0) await plan("intake-triage", read1.map((r) => ({ ...r, kind: byId.get(r.id)?.kind ?? "unknown", labels: safeLabels(byId.get(r.id)?.labels ?? []) })), {});
+    if (read1.length > 0) yield* plan("intake-triage", read1.map((r) => ({ ...r, kind: byId.get(r.id)?.kind ?? "unknown", labels: safeLabels(byId.get(r.id)?.labels ?? []) })), {});
   }
   // ---- queue balance (structured inputs only)
-  if (tasks.length > 0 && (queue.review_backlog > 0 || queue.intake_last_24h > 0)) await plan("queue-balance", [], { tasks, queue });
+  if (tasks.length > 0 && (queue.review_backlog > 0 || queue.intake_last_24h > 0)) yield* plan("queue-balance", [], { tasks, queue });
   // ---- task refiner: tasks with repeated blocked-* / premise-doubtful releases
   const troubled = tasks.filter((t) => BLOCKING.reduce((a, r) => a + (t.releases[r] ?? 0), 0) >= 2);
-  if (troubled.length > 0) await plan("task-refiner", [], { tasks: troubled });
+  if (troubled.length > 0) yield* plan("task-refiner", [], { tasks: troubled });
   // ---- graph gardener
   if (goodGraph.length > 0) {
-    const read2 = await read("graph-gardener", goodGraph.map((g) => ({ id: g.object_id, kind: "graph-node", envelope: g.text })));
-    if (read2.length > 0) await plan("graph-gardener", read2.map((r) => ({ ...r, kind: "graph-node", labels: [] })), {});
+    const read2 = yield* read("graph-gardener", goodGraph.map((g) => ({ id: g.object_id, kind: "graph-node", envelope: g.text })));
+    if (read2.length > 0) yield* plan("graph-gardener", read2.map((r) => ({ ...r, kind: "graph-node", labels: [] })), {});
   }
 
   // ---- execute (or record)
@@ -219,18 +246,17 @@ export async function runPass(deps: OrchestratorDeps, event: unknown): Promise<P
   for (const a of exec.admitted) {
     const entry = describe(a);
     if (config.dryRun) { actions.push({ ...entry, status: "planned" }); if (a.kind === "pr") prUrls.push(`planned:${a.branch}`); continue; }
-    try {
-      if (a.kind === "label") await github.setLabel(a.target, a.op, a.label);
-      else if (a.kind === "reassign") await taskApi.reassign(a.lease, `orchestrator ${runId}: lease steward returns a ${leases.find((l) => l.id === a.lease)?.state ?? "dead"} slot to the queue`, `${runId}-${a.lease}`, runId);
-      else prUrls.push(`#${await github.openPr(a)}`);
-      actions.push({ ...entry, status: "done" });
-    } catch {
-      actions.push({ ...entry, status: "failed" });
-    }
+    const outcome = yield* Effect.result(mutation<void | number>(() => {
+      if (a.kind === "label") return github.setLabel(a.target, a.op, a.label);
+      if (a.kind === "reassign") return taskApi.reassign(a.lease, `orchestrator ${runId}: lease steward returns a ${leases.find((l) => l.id === a.lease)?.state ?? "dead"} slot to the queue`, `${runId}-${a.lease}`, runId);
+      return github.openPr(a);
+    }));
+    if (Result.isSuccess(outcome) && a.kind === "pr") prUrls.push(`#${outcome.success}`);
+    actions.push({ ...entry, status: Result.isSuccess(outcome) ? "done" : "failed" });
   }
 
   // ---- health reporter (REQ-815)
-  const usage = await guard.read(runId).catch(() => ({ run: 0, day: 0, month: 0 }));
+  const usage = yield* portCall(() => guard.read(runId)).pipe(Effect.orElseSucceed(() => ({ run: 0, day: 0, month: 0 })));
   const report: RunReport = {
     id: runId,
     at: now().toISOString(),
@@ -248,14 +274,11 @@ export async function runPass(deps: OrchestratorDeps, event: unknown): Promise<P
       monthly_cap_usd: microsToUsd(config.limits.monthlyCap), month_committed_usd: microsToUsd(usage.month), day_committed_usd: microsToUsd(usage.day),
     },
   };
-  try {
-    await taskApi.publishRunReport(report);
-  } catch {
-    log({ msg: "run report not published", run: runId });
-  }
+  const published = yield* Effect.isSuccess(mutation(() => taskApi.publishRunReport(report)));
+  if (!published) log({ msg: "run report not published", run: runId });
   log({ msg: "orchestrator pass", run: runId, dry_run: config.dryRun, actions: actions.length, dropped: report.dropped.length, spend_usd: report.spend_usd });
   return { status: "completed", report };
-}
+});
 
 function describe(a: ExecAction): { type: string; object: string; inverse: string } {
   switch (a.kind) {
