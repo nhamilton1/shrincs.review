@@ -7,11 +7,12 @@ import { Cause, ConfigProvider, Effect, Exit, Redacted } from "effect";
 import { loadApiConfig } from "../src/api-config.ts";
 import * as App from "../src/app.ts";
 import * as AutoReview from "../src/autoreview.ts";
+import { ContentSync } from "../src/contentsync.ts";
+import { serveApi } from "../src/server.ts";
+import { makeEnv, FakeClock, FakeGitHub, POLICY, REAL_ROOT } from "./helpers.ts";
 import { defaultConfig } from "../src/context.ts";
 import { all, openDb, run } from "../src/db.ts";
-import { serveApi } from "../src/server.ts";
 import { deriveCtx } from "../src/tasks.ts";
-import { FakeClock, FakeGitHub, POLICY, REAL_ROOT } from "./helpers.ts";
 
 const credentials = {
   GITHUB_CLIENT_ID: "test-client",
@@ -51,6 +52,52 @@ it.effect("rejects absent or empty required credentials by name without leaking 
     }
   }));
 
+it.effect("rejects invalid effective numeric settings by name without echoing their values", () =>
+  Effect.gen(function* () {
+    const invalid = ["", "  ", "private-value", "NaN", "Infinity", "-Infinity", "1e308"];
+    for (const [name, values] of Object.entries({
+      API_PORT: [...invalid, "-1", "65536", "1.5"],
+      PORT: [...invalid, "65536"],
+      JOB_QUOTA_PER_DAY: [...invalid, "-1", "1.5", "9007199254740992"],
+      CONTENT_SYNC_MIN_GAP_SECONDS: invalid,
+      CONTENT_SYNC_INTERVAL_SECONDS: invalid,
+      AUTO_REVIEW_MAX_IN_FLIGHT: [...invalid, "0"],
+    })) {
+      for (const value of values) {
+        const error = yield* Effect.flip(loadApiConfig.pipe(environment({
+          CONTENT_SYNC: "1", AUTO_REVIEW_FUNCTION_NAME: "reviewer", [name]: value,
+        })));
+        expect(error.message).toBe(`invalid environment variable ${name}`);
+      }
+    }
+    const settings = yield* loadApiConfig.pipe(environment({
+      API_PORT: "65535", PORT: "ignored", CONTENT_SYNC_MIN_GAP_SECONDS: "ignored", AUTO_REVIEW_MAX_IN_FLIGHT: "ignored",
+    }));
+    expect(settings.port).toBe(65535);
+  }));
+
+it.effect("reports project and keyring failures without exposing filesystem paths or file contents", () =>
+  Effect.gen(function* () {
+    const root = yield* Effect.acquireRelease(
+      Effect.sync(() => mkdtempSync(join(tmpdir(), "private-path-"))),
+      (path) => Effect.sync(() => rmSync(path, { recursive: true, force: true })),
+    );
+    const failure = Effect.flip(loadApiConfig.pipe(environment({ CONTENT_ROOT: root })));
+    expect((yield* failure).message).toBe("cannot read config/project.json");
+    mkdirSync(join(root, "config"));
+    writeFileSync(join(root, "config/project.json"), JSON.stringify({
+      siteOrigin: "https://example.test", apiBase: "/api", protocolVersion: "1", contentRepo: "sample/repo",
+    }));
+    const keyring = join(root, "protocol/signing-keys.json");
+    mkdirSync(keyring, { recursive: true });
+    expect((yield* failure).message).toBe("cannot read protocol/signing-keys.json");
+    rmSync(keyring, { recursive: true });
+    for (const text of ["private-value", '{"keys":[{"pubkey":"private-value"}]}']) {
+      writeFileSync(keyring, text);
+      expect((yield* failure).message).toBe("invalid protocol/signing-keys.json");
+    }
+  }));
+
 it.effect("takes project and database defaults from newer synced content unless sync is disabled", () =>
   Effect.gen(function* () {
     const dir = yield* Effect.acquireRelease(
@@ -81,6 +128,55 @@ it.effect("takes project and database defaults from newer synced content unless 
     });
     const pinned = yield* loadApiConfig.pipe(environment({ ...paths, DATABASE_PATH: "local.sqlite", PORT: "8090" }));
     expect(pinned).toMatchObject({ repoRoot: release, dbPath: "local.sqlite", port: 8090, config: { protocolVersion: "1" } });
+  }));
+
+it.effect("checks only effective project settings at boot and before activating synced content", () =>
+  Effect.gen(function* () {
+    const dir = yield* Effect.acquireRelease(
+      Effect.sync(() => mkdtempSync(join(tmpdir(), "api-project-"))),
+      (path) => Effect.sync(() => rmSync(path, { recursive: true, force: true })),
+    );
+    const sha = "c".repeat(40);
+    const candidate = join(dir, sha);
+    const project = { siteOrigin: false, protocolVersion: "2", contentRepo: {}, minisignPubkey: [], exceptionTemplate: null };
+    for (const root of [dir, candidate]) mkdirSync(join(root, "config"), { recursive: true });
+    writeFileSync(join(dir, "config/project.json"), JSON.stringify(project));
+    const env = {
+      CONTENT_ROOT: dir, CONTENT_STATE_DIR: dir, CONTENT_SYNC: "1", SITE_ORIGIN: "https://host.test",
+      API_BASE: "/api", CONTENT_REPO: "host/repo", MINISIGN_PUBKEY: "",
+    };
+    const settings = yield* loadApiConfig.pipe(environment(env));
+    expect(settings.config).toMatchObject({
+      siteOrigin: env.SITE_ORIGIN, apiBase: env.API_BASE, contentRepo: env.CONTENT_REPO,
+      protocolVersion: "2", minisignPubkey: "", exceptionTemplate: "eligibility-exception.yml",
+    });
+    for (const [name, key] of [["API_BASE", "apiBase"], ["SITE_ORIGIN", "siteOrigin"], ["MINISIGN_PUBKEY", "minisignPubkey"]] as const) {
+      const error = yield* Effect.flip(loadApiConfig.pipe(environment({ ...env, [name]: undefined })));
+      expect(error.message).toBe(`invalid config/project.json: ${key}`);
+    }
+    const file = join(candidate, "config/project.json");
+    const boot = settings.contentSync!.boot;
+    writeFileSync(file, JSON.stringify(project));
+    yield* boot.validateProject(candidate);
+    mkdirSync(join(candidate, "protocol"));
+    const keyring = join(candidate, "protocol/signing-keys.json");
+    writeFileSync(keyring, "not JSON");
+    expect((yield* Effect.flip(boot.validateProject(candidate))).message).toBe("invalid protocol/signing-keys.json");
+    rmSync(keyring);
+    writeFileSync(file, JSON.stringify({ ...project, protocolVersion: ["private value"] }));
+    const { ctx } = makeEnv();
+    const sync = new ContentSync(ctx, {
+      stateDir: dir, log: () => {},
+      fetcher: {
+        async latest() { return { sha, date: "" }; },
+        async commit() { throw new Error("unexpected lookup"); },
+        async tarball() { throw new Error("unexpected download"); },
+      },
+    }, boot);
+    expect(yield* Effect.promise(() => sync.sync())).toEqual({ status: "failed", sha, error: "invalid config/project.json: protocolVersion" });
+    expect(sync.currentSha).toBeNull();
+    const override = yield* loadApiConfig.pipe(environment({ ...env, CONTENT_ROOT: candidate, PROTOCOL_VERSION: "3" }));
+    expect(override.config.protocolVersion).toBe("3");
   }));
 
 it.effect("preserves alias precedence, exact switches and broker reads when filing is disabled", () =>
@@ -209,6 +305,28 @@ it.effect("allows env overrides when synced project.json omits fields or sets ex
     if (Exit.isFailure(missingExit)) {
       expect(Cause.hasDies(missingExit.cause)).toBe(false);
     }
+  }));
+
+it.effect("validates the next boot checkout using host overrides, not the current checkout's defaults", () =>
+  Effect.gen(function* () {
+    const root = yield* Effect.acquireRelease(
+      Effect.sync(() => mkdtempSync(join(tmpdir(), "next-boot-"))),
+      (path) => Effect.sync(() => rmSync(path, { recursive: true, force: true })),
+    );
+    const settings = yield* loadApiConfig.pipe(environment({
+      CONTENT_SYNC: "1", CONTENT_STATE_DIR: root, SITE_ORIGIN: "https://host.test",
+    }));
+    const validate = settings.contentSync!.boot.validateProject;
+    mkdirSync(join(root, "config"));
+    const file = join(root, "config/project.json");
+    const project = { siteOrigin: false, apiBase: "/api", protocolVersion: "2", contentRepo: "org/repo" };
+    writeFileSync(file, JSON.stringify({ ...project, protocolVersion: "  " }));
+    expect((yield* Effect.flip(validate(root))).message).toBe("invalid config/project.json: protocolVersion");
+    writeFileSync(file, JSON.stringify(project));
+    yield* validate(root);
+    mkdirSync(join(root, "protocol"));
+    writeFileSync(join(root, "protocol/signing-keys.json"), "not JSON");
+    expect((yield* Effect.flip(validate(root))).message).toBe("invalid protocol/signing-keys.json");
   }));
 
 it.effect("reports missing config files and invalid signing keyrings as typed failures rather than defects", () =>

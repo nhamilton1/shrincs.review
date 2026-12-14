@@ -3,14 +3,18 @@ import { guardrailStats } from "./guardrail.ts";
 import { allDesignations, replayAutoReview } from "./autoreview.ts";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { deriveFollowUps, effectiveKeyring, followUpViews, minisignVerifyKeyring, protocolDate, renderMarkdown, type ApiSnapshot, type SnapshotFollowUp, type SnapshotIntake, type SnapshotLease, type SnapshotLedgerEntry, type Tier } from "@shrincs/checker";
+import { deriveFollowUps, effectiveKeyring, followUpViews, minisignVerifyKeyring, protocolDate, renderMarkdown, type ApiSnapshot, type SnapshotFollowUp, type SnapshotIntake, type SnapshotLease, type SnapshotLedgerEntry } from "@shrincs/checker";
 import { allAudit, auditTail, suppressed, verifyChain, type AuditEntry } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { mode, pauses } from "./controls.ts";
 import { all, run, tx } from "./db.ts";
-import type { LeaseRow } from "./leases.ts";
+import { Effect, Scheduler, Schema } from "effect";
+import { SqlClient } from "effect/sql";
+import { PublicLeaseRow, leaseFields } from "./leases.ts";
+import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
+import { readLedgerEntries } from "./ledger-reads.ts";
 import { publicPerson, type PersonRow } from "./people.ts";
-import { ANSWERED_RETIRED, ANSWER_REVERTED, ESCALATION_SUFFIX, ROUND_SUPERSEDED, allTasksPublic, bumpCounter, closedEscalations, importRepo, repairTaskCounters } from "./tasks.ts";
+import { ANSWERED_RETIRED, ANSWER_REVERTED, ESCALATION_SUFFIX, ROUND_SUPERSEDED, readTaskSummaries, bumpCounter, closedEscalations, importRepo, repairTaskCounters } from "./tasks.ts";
 import { FOCUS_SUFFIX, QUESTION_OP, QUESTION_SUFFIX, restoreAskTask, restoreSecondLook, snapshotSection } from "./implementers.ts";
 import { QUEUE_OP, REVIEW_OP, questionViews } from "./questions.ts";
 import { SOURCING_CLOSE_REASONS, SOURCING_SUFFIX, restoreSourcingTask } from "./replenish.ts";
@@ -95,49 +99,77 @@ export function statusObject(ctx: Ctx): ApiSnapshot["status"] {
   };
 }
 
-export function snapshotLeases(ctx: Ctx, where = "state = 'active'"): SnapshotLease[] {
-  const rows = all<LeaseRow>(ctx.db, `SELECT * FROM leases WHERE ${where} ORDER BY id`);
+const leaseColumns = Object.keys(PublicLeaseRow.fields).map((key) => `l.${key}`).join(", ");
+const decodeLeases = decodeSqlRows(Schema.Struct({ ...PublicLeaseRow.fields, login: Schema.NullOr(Schema.String) }));
+const decodeIds = decodeSqlRows(Schema.Struct({ lease: Schema.String, id: Schema.String }));
+const decodeSubmissions = decodeSqlRows(Schema.Struct({ lease: Schema.String, pr_url: Schema.String }));
+const decodeNotes = decodeSqlRows(Schema.Struct({
+  lease: Schema.String, type: Schema.String, at: Schema.String, content: Schema.String,
+}));
+
+type LeaseSelection = { active: true } | { graceSince: string } | { recentSince: string } | { id: string } | { all: true };
+
+/** Bind cutoffs and detail IDs. Only fetch children for the selected leases, in wire order. */
+export const readLeases = Effect.fn("Leases.read")(function* (selection: LeaseSelection) {
+  const sql = yield* SqlClient.SqlClient;
+  const where = "id" in selection ? sql`l.id = ${selection.id}`
+    : "graceSince" in selection ? sql`l.state = 'active' OR (l.state IN ('expired','released') AND l.ended_at >= ${selection.graceSince})`
+    : "recentSince" in selection ? sql`l.state = 'active' OR l.ended_at >= ${selection.recentSince}`
+    : "all" in selection ? sql`1 = 1` : sql`l.state = 'active'`;
+  const rows = yield* decodeLeases(yield* sql`SELECT ${sql.literal(leaseColumns)}, p.login FROM leases l LEFT JOIN people p ON p.id = l.holder
+    WHERE ${where} ORDER BY l.id`);
   if (rows.length === 0) return [];
+  const selected = "id" in selection ? sql`lease = ${selection.id}`
+    : "all" in selection ? sql`lease IS NOT NULL`
+    : sql`lease IN (SELECT value FROM json_each(${JSON.stringify(rows.map((r) => r.id))}))`;
   const idsByLease = new Map<string, string[]>();
-  for (const r of all<{ lease: string; id: string }>(ctx.db, "SELECT lease, id FROM lease_ids WHERE lease IS NOT NULL ORDER BY lease, id")) {
+  for (const r of yield* decodeIds(yield* sql`SELECT lease, id FROM lease_ids WHERE ${selected} ORDER BY lease, id`)) {
     let arr = idsByLease.get(r.lease);
     if (!arr) { arr = []; idsByLease.set(r.lease, arr); }
     arr.push(r.id);
   }
   const subsByLease = new Map<string, string[]>();
-  for (const r of all<{ lease: string; pr_url: string }>(ctx.db, "SELECT lease, pr_url FROM submissions ORDER BY lease, at")) {
+  for (const r of yield* decodeSubmissions(yield* sql`SELECT lease, pr_url FROM submissions WHERE ${selected} ORDER BY lease, at`)) {
     let arr = subsByLease.get(r.lease);
     if (!arr) { arr = []; subsByLease.set(r.lease, arr); }
     arr.push(r.pr_url);
   }
-  const loginByPerson = new Map<number, string>();
-  for (const r of all<{ id: number; login: string }>(ctx.db, "SELECT id, login FROM people")) loginByPerson.set(r.id, r.login);
   const notesByLease = new Map<string, { type: string; at: string; content: string }[]>();
-  for (const r of all<{ lease: string; type: string; at: string; content: string }>(ctx.db, "SELECT lease, type, at, content FROM notes ORDER BY lease, seq")) {
+  const notes = "id" in selection ? [] : yield* decodeNotes(yield* sql`SELECT lease, type, at, content FROM notes WHERE ${selected} ORDER BY lease, seq`);
+  for (const r of notes) {
     let arr = notesByLease.get(r.lease);
     if (!arr) { arr = []; notesByLease.set(r.lease, arr); }
     arr.push({ type: r.type, at: r.at, content: r.content });
   }
   return rows.map((l) => {
-    const out: Record<string, unknown> = {
-      id: l.id, task: l.task, slot: l.slot, holder: l.holder, holder_login: loginByPerson.get(l.holder) ?? "", kind: l.kind,
-      agent_declared: parseJson(l.agent, {}), issued_at: l.issued_at, last_heartbeat_at: l.last_heartbeat_at,
-      expires_at: l.expires_at, hard_deadline: l.hard_deadline, extensions_used: l.extensions_used, points_locked: l.points_locked,
-      state: l.state, release_reason: l.release_reason, reserved_ids: idsByLease.get(l.id) ?? [], submissions: subsByLease.get(l.id) ?? [],
+    return {
+      ...leaseFields(l, l.login ?? "", idsByLease.get(l.id) ?? [], subsByLease.get(l.id) ?? []),
       notes: notesByLease.get(l.id) ?? [],
+      ...(l.public_reason ? { public_reason: l.public_reason } : {}),
     };
-    if (l.public_reason) out.public_reason = l.public_reason;
-    return out as unknown as SnapshotLease;
   });
+});
+
+/** Synchronous snapshot and export use the same lease projection as HTTP. */
+export function snapshotLeases(ctx: Ctx, selection: LeaseSelection = { active: true }): SnapshotLease[] {
+  return runSqlRead(ctx.db, readLeases(selection));
 }
 
 export function ledgerEntries(ctx: Ctx): SnapshotLedgerEntry[] {
-  return all<SnapshotLedgerEntry & { agent: string | null }>(ctx.db, "SELECT * FROM ledger ORDER BY seq").map((e) => ({ ...e, agent: parseJson(e.agent as unknown as string, null) }));
+  return runSqlRead(ctx.db, readLedgerEntries("snapshot"));
 }
 
+const readIntake = Effect.fn("Snapshot.intake")(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  // Positive projection: body, redaction and future private columns must not reach the export.
+  const rows = yield* sql<SnapshotIntake>`SELECT id, pr, pr_url, title, claim, finding_type, claimed_severity,
+    author, author_login, received_at, state FROM intake
+    WHERE state IN ('intake','intake-rejected','withdrawn','redacted') ORDER BY id`;
+  return [...rows];
+});
+
 export function intakeItems(ctx: Ctx): SnapshotIntake[] {
-  return all<SnapshotIntake & { body: string; redaction: string | null }>(ctx.db, "SELECT * FROM intake WHERE state IN ('intake','intake-rejected','withdrawn','redacted') ORDER BY id")
-    .map(({ body: _b, redaction: _r, ...rest }) => rest);
+  return runSqlRead(ctx.db, readIntake());
 }
 
 /** Derived follow-up leads from the last imported main (ADR 0016), text in untrusted envelopes with one boundary. */
@@ -145,43 +177,49 @@ export function followUpItems(ctx: Ctx, boundary?: string): SnapshotFollowUp[] {
   return ctx.repo ? followUpViews(deriveFollowUps(ctx.repo), boundary) : [];
 }
 
-/**
- * The public snapshot. With the active task window on (ADR 0041), `tasks` leaves out the open tasks waiting in the
- * backlog, so the snapshot no longer grows with the backlog: such a task has no lease, no holder and nothing
- * fulfilled, which is what a reader assumes for a task that is not listed (the site shows a `tasks/` file without a
- * live row as open with nothing leased). Their number is `status.task_window.backlog`. `opts.allTasks` lists them
- * too, for the full data export.
- */
-export function buildSnapshot(ctx: Ctx, auditTailSize = 500, opts: { allTasks?: boolean } = {}): ApiSnapshot {
-  const now = iso(ctx.now());
+/** One instant for status, lease cutoffs and time-dependent public profiles. */
+function snapshotContext(ctx: Ctx): Ctx {
+  const now = ctx.now();
+  return { ...ctx, now: () => now };
+}
+
+/** Export needs the full history, while HTTP bounds both leases and audit. */
+const readSnapshotSegments = Effect.fn("Snapshot.segments")(function* (ctx: Ctx, history: "all" | number, allTasks = history === "all") {
+  const sql = yield* SqlClient.SqlClient;
+  // Projecting a profile can audit a throughput grant or expiry. Include it in this same audit head.
+  const people = (yield* sql<PersonRow>`SELECT * FROM people ORDER BY id`).map((p) => publicPerson(ctx, p));
+  return {
+    status: statusObject(ctx),
+    tasks: (yield* readTaskSummaries(ctx, allTasks)) as ApiSnapshot["tasks"],
+    leases: yield* readLeases(history === "all" ? { all: true } : { recentSince: iso(new Date(ctx.now().getTime() - 7 * 86_400_000)) }),
+    audit: history === "all" ? allAudit(ctx.db) : history === 0 ? [] : auditTail(ctx.db, history),
+    ledger: yield* readLedgerEntries("snapshot"),
+    people,
+    intake: yield* readIntake(),
+  };
+});
+
+/** Keep the borrowed connection on one synchronous turn, in snapshot wire order. */
+export const readSnapshot = Effect.fn("Snapshot.read")(function* (source: Ctx, auditTailSize = 500, opts: { allTasks?: boolean } = {}) {
+  const ctx = snapshotContext(source);
+  const sql = yield* SqlClient.SqlClient;
   return {
     schema: "shrincs-api-snapshot/1",
-    generated_at: now,
-    status: statusObject(ctx),
-    // One slim entry per task: the site reads the rest from the task file. A generated task has no file, so its
-    // entry also carries the labels the board shows (issue 6058), from the same bulk read; defaults are left out.
-    tasks: allTasksPublic(ctx, { backlog: opts.allTasks === true }).map((p) => ({
-      id: p.id, state: p.state as ApiSnapshot["tasks"][number]["state"], slots: p.slots, active: p.active, fulfilled: p.fulfilled, holders: p.holders, flagged: p.flagged,
-      ...(p.synthetic && {
-        title: p.title, kind: p.kind, min_tier: p.min_tier as Tier,
-        ...(p.skill_track !== "general" && { skill_track: p.skill_track }),
-        ...(p.targets.length > 0 && { targets: p.targets }),
-        ...(p.priority !== 0 && { priority: p.priority }),
-      }),
-    })),
-    leases: snapshotLeases(ctx, "state = 'active' OR ended_at >= '" + iso(new Date(ctx.now().getTime() - 7 * 86_400_000)) + "'"),
-    audit: auditTail(ctx.db, auditTailSize),
-    ledger: ledgerEntries(ctx),
-    people: all<PersonRow>(ctx.db, "SELECT * FROM people ORDER BY id").map((p) => publicPerson(ctx, p)),
-    intake: intakeItems(ctx),
-    orchestrator_runs: all<{ data: string }>(ctx.db, "SELECT data FROM orchestrator_runs ORDER BY at").map((r) => JSON.parse(r.data) as ApiSnapshot["orchestrator_runs"][number]),
+    generated_at: iso(ctx.now()),
+    ...(yield* readSnapshotSegments(ctx, auditTailSize, opts.allTasks)),
+    orchestrator_runs: (yield* sql<{ data: string }>`SELECT data FROM orchestrator_runs ORDER BY at`)
+      .map((r) => JSON.parse(r.data) as ApiSnapshot["orchestrator_runs"][number]),
     follow_ups: followUpItems(ctx),
     escalations_closed: closedEscalations(ctx),
     implementer: snapshotSection(ctx) as unknown as ApiSnapshot["implementer"],
     designations: allDesignations(ctx) as unknown as ApiSnapshot["designations"],
     questions: questionViews(ctx),
     guardrails: guardrailStats(ctx),
-  };
+  } satisfies ApiSnapshot;
+}, Effect.provideService(Scheduler.PreventSchedulerYield, true));
+
+export function buildSnapshot(ctx: Ctx, auditTailSize = 500, opts: { allTasks?: boolean } = {}): ApiSnapshot {
+  return runSqlRead(ctx.db, readSnapshot(ctx, auditTailSize, opts));
 }
 
 export interface ManifestFile {
@@ -204,22 +242,27 @@ export function exportData(ctx: Ctx, dir: string, segmentSize = 1000): { manifes
     if (!existsSync(join(dir, path))) writeFileSync(join(dir, path), text);
     files.push({ kind, path, sha256: h, bytes: Buffer.byteLength(text), ...extra });
   };
-  const audit = allAudit(ctx.db);
+  // Keep the audit head and every segment on one DB revision. Release before hashing or writing files.
+  const { snap, followUps, questions } = tx(ctx.db, () => {
+    const view = snapshotContext(ctx);
+    const snap = runSqlRead(ctx.db, readSnapshotSegments(view, "all"));
+    return { snap, followUps: followUpItems(view), questions: questionViews(view) };
+  });
+  const { audit } = snap;
   for (let i = 0; i < audit.length; i += segmentSize) {
     const seg = audit.slice(i, i + segmentSize);
     put("audit", seg, { first_seq: seg[0]?.seq, last_seq: seg[seg.length - 1]?.seq });
   }
-  const snap = buildSnapshot(ctx, 0, { allTasks: true });
   put("ledger", snap.ledger);
-  put("leases", snapshotLeases(ctx, "1 = 1"));
+  put("leases", snap.leases);
   put("tasks", snap.tasks);
   put("people", snap.people);
   put("intake", snap.intake);
-  put("follow-ups", snap.follow_ups ?? []);
-  put("questions", snap.questions ?? []);
+  put("follow-ups", followUps);
+  put("questions", questions);
   put("status", snap.status);
   const chain = verifyChain(audit);
-  const manifest = { schema: "shrincs-api-manifest/1", generated_at: iso(ctx.now()), audit_head: chain.head, audit_entries: audit.length, chain_ok: chain.ok, files };
+  const manifest = { schema: "shrincs-api-manifest/1", generated_at: snap.status.generated_at, audit_head: chain.head, audit_entries: audit.length, chain_ok: chain.ok, files };
   writeFileSync(join(dir, "api-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   return { manifest: join(dir, "api-manifest.json"), files };
 }

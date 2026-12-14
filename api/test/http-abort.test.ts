@@ -7,13 +7,43 @@ import { defaultConfig } from "../src/context.ts";
 import { openDb } from "../src/db.ts";
 import { HttpGitHubClient } from "../src/github.ts";
 import { FakeClock, FIXTURE, makeEnv, POLICY } from "./helpers.ts";
+import type { GitHubClient } from "../src/github.ts";
+import { ApiError } from "../src/util.ts";
+
+it.each([false, true])("joins a transient failure without retrying in-flight (shutdown=%s)", async (shutdown) => {
+  const env = makeEnv();
+  const token = await env.signIn(103, "late");
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const lookup = vi.spyOn(env.gh, "fetchUser").mockImplementationOnce(async () => {
+    await gate;
+    throw new ApiError("unavailable", "temporary");
+  });
+  const post = (body = "{}") => env.req("POST", "/api/v1/auth/recheck-tier", { token, key: "same-recheck", body });
+  const requests = [post(), post(), post()];
+  await vi.waitFor(() => expect(lookup).toHaveBeenCalledOnce());
+  expect((await post("{ }")).status).toBe(409);
+  if (shutdown) env.app.abortRequests();
+  release();
+  const responses = await Promise.all(requests);
+  expect(responses.map(r => r.status)).toEqual([503, 503, 503]);
+  expect(lookup).toHaveBeenCalledOnce();
+  if (!shutdown) {
+    expect((await post()).status).toBe(200);
+    expect((await post()).headers.get("Idempotent-Replayed")).toBe("true");
+    expect(lookup).toHaveBeenCalledTimes(2);
+  }
+});
 
 function gatedDeviceStart() {
   const { app, gh, ctx: { db } } = makeEnv();
   const entered = Latch.makeUnsafe();
   const release = Latch.makeUnsafe();
   const start = gh.startDeviceFlow.bind(gh);
-  gh.startDeviceFlow = async () => {
+  const client: GitHubClient = gh;
+  let signal: AbortSignal | undefined;
+  client.startDeviceFlow = async (input) => {
+    signal = input;
     entered.openUnsafe();
     await Effect.runPromise(release.await);
     return start();
@@ -23,28 +53,58 @@ function gatedDeviceStart() {
     method: "POST", signal: controller.signal,
   });
   const flowCount = () => db.prepare("SELECT COUNT(*) n FROM device_flows").get()?.n;
-  return { app, db, request, controller, entered, release, flowCount };
+  return { app, db, request, controller, entered, release, flowCount, aborted: () => signal?.aborted };
 }
 
 for (const method of ["fetch", "request"] as const) {
-  it.effect(`app.${method} finishes an aborted device start before settling`, () =>
+  it.effect(`app.${method} waits for the device flow write before returning 499 after abort`, () =>
     Effect.gen(function* () {
-      const { app, db, request, controller, entered, release, flowCount } = gatedDeviceStart();
-      const response = yield* Effect.forkScoped(Effect.promise(() => app[method](request)));
+      const { app, request, controller, entered, release, flowCount, aborted } = gatedDeviceStart();
+      const response = yield* Effect.forkScoped(Effect.promise(async () => {
+        const result = await app[method](request);
+        return { status: result.status, flowsAtReturn: flowCount() };
+      }));
       yield* entered.await;
       controller.abort();
+      expect(aborted()).toBe(true);
       yield* TestClock.adjust("1 second");
       expect(response.pollUnsafe()).toBeUndefined();
       expect(flowCount()).toBe(0);
       yield* release.open;
-      expect((yield* Fiber.join(response)).status).toBe(499);
-      expect(flowCount()).toBe(1);
-      yield* Effect.promise(app.dispose);
-      db.close();
+      expect(yield* Fiber.join(response)).toEqual({ status: 499, flowsAtReturn: 1 });
     }));
 }
 
-it.effect("listener shutdown joins a disconnected handler before draining content, app.dispose, and db.close", () =>
+it.effect("drain timeout stops a pending body read without waiting for source cleanup", () =>
+  Effect.gen(function* () {
+    const { app, gh } = makeEnv();
+    const started = vi.spyOn(gh, "startDeviceFlow");
+    const entered = Latch.makeUnsafe();
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const body = new ReadableStream<Uint8Array>({ pull() { entered.openUnsafe(); }, cancel }, { highWaterMark: 0 });
+    const init: RequestInit = { method: "POST", body, duplex: "half" };
+    const result = yield* Effect.forkScoped(Effect.promise(() => app.request("/api/v1/auth/device/start", init)));
+    yield* entered.await;
+    app.abortRequests();
+    expect((yield* Fiber.join(result)).status).toBe(503);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(started).not.toHaveBeenCalled();
+  }));
+
+it.effect("drain timeout cuts off a noncooperative GitHub result before the device write", () =>
+  Effect.gen(function* () {
+    const { app, request, entered, release, flowCount, aborted } = gatedDeviceStart();
+    const response = yield* Effect.forkScoped(Effect.promise(() => app.fetch(request)));
+    yield* entered.await;
+    app.abortRequests();
+    expect((yield* Fiber.join(response)).status).toBe(503);
+    expect(aborted()).toBe(true);
+    yield* release.open;
+    yield* TestClock.adjust("1 second");
+    expect(flowCount()).toBe(0);
+  }));
+
+it.effect("listener shutdown joins a disconnected handler before draining content", () =>
   Effect.gen(function* () {
     const { app, db, request, controller, entered, release, flowCount } = gatedDeviceStart();
     const events: string[] = [];

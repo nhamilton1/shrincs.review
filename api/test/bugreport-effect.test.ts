@@ -10,6 +10,40 @@ import { makeEnv } from "./helpers.ts";
 const bug = { title: "Missing task", component: "api", severity: "major", steps: "Read task", expected: "200", actual: "404" };
 const issue = { number: 7, url: "issue/7", title: bug.title, labels: ["bug", "component:api"] };
 
+for (const stage of ["broker", "search", "create", "comment"]) {
+  it.effect(`filing budget aborts the actual ${stage} request before falling back`, () =>
+    Effect.gen(function* () {
+      const { ctx } = makeEnv();
+      const started = yield* Latch.make();
+      let pending: AbortSignal | null | undefined;
+      function stall<A>(signal?: AbortSignal | null) {
+        pending = signal;
+        started.openUnsafe();
+        return new Promise<A>(() => {});
+      }
+      const invoke: Invoker["invoke"] = async (_, __, signal) => stage === "broker" ? stall(signal) : {
+        token: "stub", expires_at: new Date(Date.now() + 3_600_000).toISOString(), permissions: { issues: "write" },
+      };
+      const send = vi.fn<typeof fetch>(async (url, init) => {
+        if (stage === "search" || init?.method === "POST") return stall<Response>(init?.signal);
+        return Response.json(stage === "comment" ? [{ ...issue, html_url: issue.url }] : []);
+      });
+      const filer = new BrokerIssueFiler({ invoke }, "broker", "owner/repo", { fetch: send });
+      const fiber = yield* fileBugEffect(ctx, 501, bug, "req_abort").pipe(
+        Effect.provideService(BugReportFiler, makeBugReportFiler(filer, { budgetMs: 100 })),
+        Effect.forkScoped,
+      );
+      yield* started.await;
+      expect(pending?.aborted).toBe(false);
+      yield* TestClock.adjust(100);
+      expect(yield* Fiber.join(fiber)).toMatchObject({ filed: false, reason: "issue-filer-unavailable" });
+      expect(pending?.aborted).toBe(true);
+      expect(send).toHaveBeenCalledTimes(stage === "broker" ? 0 : stage === "search" ? 1 : 2);
+      if (stage === "comment") expect(String(send.mock.calls[1]?.[0])).toMatch(/issues\/7\/comments$/);
+      if (stage === "create") expect(String(send.mock.calls[1]?.[0])).toMatch(/\/issues$/);
+    }));
+}
+
 it.effect("shares the budget across search and create and ignores the late POST result", () =>
   Effect.gen(function* () {
     const { ctx } = makeEnv();
@@ -281,16 +315,16 @@ it("does not fall back to manual() when post-create DB recording fails after Git
     comment: async () => ({ url: "comment/1" }),
   };
 
-  // Fail only the first INSERT into bug_reports (simulating transient SQLITE_BUSY); if manual() ran, a 2nd INSERT would commit outcome='manual'.
+  // Fail both local settlement attempts after reservation and GitHub success.
   const origPrepare = ctx.db.prepare.bind(ctx.db);
-  let insertAttempts = 0;
+  let settlementAttempts = 0;
   const prepareSpy = vi.spyOn(ctx.db, "prepare").mockImplementation(((sql: string) => {
     const stmt = origPrepare(sql);
-    if (sql.includes("INSERT INTO bug_reports")) {
+    if (sql.includes("UPDATE bug_reports SET outcome")) {
       const origRun = stmt.run.bind(stmt);
       stmt.run = ((...args: Parameters<typeof origRun>) => {
-        insertAttempts++;
-        if (insertAttempts === 1) {
+        settlementAttempts++;
+        if (settlementAttempts <= 2) {
           const busy = Object.assign(new Error("database is locked"), { code: "ERR_SQLITE_ERROR", errcode: 5 });
           throw busy;
         }
@@ -307,8 +341,8 @@ it("does not fall back to manual() when post-create DB recording fails after Git
     ));
     expect(result).toMatchObject({ filed: true, issue_url: createdIssue.url, issue_number: 777 });
     expect(result).not.toHaveProperty("form_url");
-    expect(insertAttempts).toBe(1);
-    expect(all(ctx.db, "SELECT outcome, issue_url FROM bug_reports")).toEqual([]);
+    expect(settlementAttempts).toBe(2);
+    expect(all(ctx.db, "SELECT outcome, issue_url FROM bug_reports")).toEqual([{ outcome: "pending", issue_url: null }]);
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("ALERT bug-report-record-failed"));
   } finally {
     prepareSpy.mockRestore();

@@ -8,11 +8,18 @@
 //   Lambda -> POST /internal/events {type: "auto-review.result"} (HMAC) -> applyResult: validate again, store the
 //   designation, settle spend, audit, then re-settle the ledger and re-check tiers.
 //
+// Dispatch has no inline retry. An explicit transient refusal is eligible for the next sweep; a permanent
+// payload rejection fails without charging this attempt. ALERT auto-review-failed with kind "uncertain" means the Event
+// may have been accepted: leave it dispatched, count its reservation, and allow a late result until normal
+// expiry books the worst case. Only an operator can retry after expiry. This protects local accounting,
+// not exactly-once Lambda execution (asynchronous delivery can itself duplicate events).
+//
 // Off switch: AUTO_REVIEW=0 (or no AUTO_REVIEW_FUNCTION_NAME): nothing is queued, dispatched or invoked; stored
 // designations keep their effect until a maintainer clears them (`auto-review clear`).
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { Effect, Option, Result, Schema } from "effect";
 import {
   classifyReviews, currentRound, designationEffect, isProofRelated, deriveFinding, deriveNodeStatus, envelope, parseAutoReviewOutput,
   type AutoReviewJob, type AutoReviewKind, type AutoReviewSwarmReview, type CitationRef, type Designation, type FindingBundle, type RecordFile, type RepoContent, type ReviewFrontMatter, type Severity,
@@ -41,7 +48,7 @@ const DISPATCH_TIMEOUT_MS = 20 * 60_000;
 export interface AutoReviewRuntime {
   functionName: string;
   model: string;
-  invoke(functionName: string, payload: AutoReviewJob): Promise<void>;
+  invoke(functionName: string, payload: AutoReviewJob, signal?: AbortSignal): Promise<void>;
   limits?: { perItemUsd: number; perDayUsd: number; perMonthUsd: number };
   /** Max concurrent dispatched jobs in flight (default DEFAULT_MAX_IN_FLIGHT = 20). */
   maxInFlight?: number;
@@ -49,8 +56,6 @@ export interface AutoReviewRuntime {
   onResult?: () => void;
   /** Optional server hook: coalesce/debounce resettle() off the /internal/events request path. */
   scheduleResettle?: (requestId: string) => void;
-  /** Optional server hook: true once shutdown has started so dispatch stops before invoking more jobs. */
-  shouldStop?: () => boolean;
   log?: (line: string) => void;
 }
 
@@ -254,9 +259,9 @@ export function spend(ctx: Ctx, now = ctx.now()): { day_micros: number; month_mi
 
 export type BudgetRefusal = "day-cap" | "month-cap";
 
-export function budgetCheck(ctx: Ctx, perItem: number): BudgetRefusal | null {
+export function budgetCheck(ctx: Ctx, perItem: number, now = ctx.now()): BudgetRefusal | null {
   const l = ctx.autoReview?.limits ?? AUTO_REVIEW_LIMITS;
-  const s = spend(ctx);
+  const s = spend(ctx, now);
   if (s.month_micros + perItem > l.perMonthUsd * M) return "month-cap";
   if (s.day_micros + perItem > l.perDayUsd * M) return "day-cap";
   return null;
@@ -322,7 +327,7 @@ function swarmReviewsForJob(ctx: Ctx, bundle: FindingBundle): AutoReviewSwarmRev
   });
 }
 
-export function buildJob(ctx: Ctx, j: JobRow, budgetMicros: number): AutoReviewJob {
+export function buildJob(ctx: Ctx, j: JobRow, budgetMicros: number, now = ctx.now()): AutoReviewJob {
   const repo = ctx.repo;
   if (!repo) throw new Error("no content imported");
   const findingBundle = j.kind === "finding" ? repo.findings.find((b) => b.finding.data.id === j.object) : undefined;
@@ -343,7 +348,7 @@ export function buildJob(ctx: Ctx, j: JobRow, budgetMicros: number): AutoReviewJ
     neighbours: j.kind === "finding" ? neighbours(repo, j.object, `${String(rec.data.title)}\n${String(rec.data.claim ?? "")}`) : [],
     ...(reviews && reviews.length > 0 ? { reviews } : {}),
     severity_policy: severityPolicy, budget_micros: budgetMicros, model: ctx.autoReview?.model ?? DEFAULT_AUTO_REVIEW_MODEL,
-    dispatched_at: iso(ctx.now()),
+    dispatched_at: iso(now),
   };
   const rawBytes = Buffer.byteLength(JSON.stringify(job), "utf8");
   if (rawBytes > MAX_LAMBDA_EVENT_BYTES) {
@@ -356,89 +361,168 @@ export function buildJob(ctx: Ctx, j: JobRow, budgetMicros: number): AutoReviewJ
 
 // ---------------------------------------------------------------- dispatch (sweep)
 
-let lastBudgetAlert = "";
+const lastBudgetAlert = new WeakMap<Ctx, string>();
 
-/** Reserve and invoke queued jobs; fail dispatched jobs that never reported back. Never throws. */
-export async function dispatch(
-  ctx: Ctx,
-  opts?: { shouldStop?: () => boolean },
-): Promise<{ dispatched: string[]; refused: BudgetRefusal | null; timed_out: string[] }> {
-  const rt = ctx.autoReview;
-  const out = { dispatched: [] as string[], refused: null as BudgetRefusal | null, timed_out: [] as string[] };
-  if (!rt) return out;
-  const stopping = () => Boolean(opts?.shouldStop?.() || rt.shouldStop?.() || ctx.shutdownSignal?.aborted);
-  const now = ctx.now();
-  const nowIso = iso(now);
-  for (const j of all<JobRow>(ctx.db, "SELECT * FROM auto_review_jobs WHERE state = 'dispatched' AND updated_at < ?", iso(new Date(now.getTime() - DISPATCH_TIMEOUT_MS)))) {
-    failJob(ctx, j, "no result before the dispatch timeout", "auto-review-timeout");
-    out.timed_out.push(j.id);
-  }
-  const perItem = Math.round((rt.limits ?? AUTO_REVIEW_LIMITS).perItemUsd * M);
-  const inFlight = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM auto_review_jobs WHERE state = 'dispatched'")?.n ?? 0;
-  const maxInFlight = Math.max(1, rt.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT);
-  const limit = Math.min(DISPATCH_PER_SWEEP, Math.max(0, maxInFlight - inFlight));
-  if (limit === 0 || stopping()) return out;
-  for (const j of all<JobRow>(ctx.db, "SELECT * FROM auto_review_jobs WHERE state = 'queued' ORDER BY created_at, id LIMIT ?", limit)) {
-    if (stopping()) break;
-    // Enforced BEFORE each call: the item's worst case must fit the day and month caps with everything in flight.
-    const refused = budgetCheck(ctx, perItem);
+type DispatchClaim =
+  | { kind: "claimed"; payload: AutoReviewJob; at: string }
+  | { kind: "refused"; reason: BudgetRefusal }
+  | { kind: "skip" | "full" };
+
+function inFlightCount(ctx: Ctx) {
+  return get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM auto_review_jobs WHERE state = 'dispatched'")?.n ?? 0;
+}
+
+// A sweep's snapshot can be stale after any invoke. Recheck capacity and spend under the same
+// SQLite write lock as the claim. No asynchronous work is allowed inside that transaction.
+function claimReview(ctx: Ctx, j: JobRow, perItem: number, maxInFlight: number): DispatchClaim {
+  return tx<DispatchClaim>(ctx.db, () => {
+    if (inFlightCount(ctx) >= maxInFlight) return { kind: "full" };
+    if (!get(ctx.db, "SELECT 1 FROM auto_review_jobs WHERE id = ? AND state = 'queued' AND updated_at = ?", j.id, j.updated_at)) return { kind: "skip" };
+    const now = ctx.now();
+    const at = iso(now);
+    const refused = budgetCheck(ctx, perItem, now);
     if (refused) {
-      out.refused = refused;
-      const key = `${nowIso.slice(0, 10)}:${refused}`;
-      if (lastBudgetAlert !== key) {
-        lastBudgetAlert = key;
-        log(ctx, `ALERT auto-review-budget-exhausted ${JSON.stringify({ refused, ...spend(ctx) })}`);
-        appendAudit(ctx.db, { at: nowIso, actor: "system:auto-review", op: "auto-review.budget", object: refused, new_state: "refused", request_id: "auto-review", data: spend(ctx) });
+      const key = `${at.slice(0, 10)}:${refused}`;
+      if (lastBudgetAlert.get(ctx) !== key) {
+        const data = spend(ctx, now);
+        appendAudit(ctx.db, { at, actor: "system:auto-review", op: "auto-review.budget", object: refused, new_state: "refused", request_id: "auto-review", data });
+        lastBudgetAlert.set(ctx, key);
+        log(ctx, `ALERT auto-review-budget-exhausted ${JSON.stringify({ refused, ...data })}`);
       }
-      break;
+      return { kind: "refused", reason: refused };
     }
     let payload: AutoReviewJob;
     try {
-      payload = buildJob(ctx, j, perItem);
-    } catch (e) {
-      failJob(ctx, j, String((e as Error).message), "auto-review-failed");
-      continue;
+      payload = buildJob(ctx, j, perItem, now);
+    } catch (error) {
+      failJob(ctx, j, error instanceof Error ? error.message : String(error), "auto-review-failed");
+      return { kind: "skip" };
     }
-    run(ctx.db, "UPDATE auto_review_jobs SET state = 'dispatched', reserved_micros = ?, day = ?, month = ?, updated_at = ? WHERE id = ? AND state = 'queued'", perItem, nowIso.slice(0, 10), nowIso.slice(0, 7), nowIso, j.id);
-    try {
-      await rt.invoke(rt.functionName, payload);
-      appendAudit(ctx.db, { at: nowIso, actor: "system:auto-review", op: "auto-review.dispatch", object: j.object, prior_state: "queued", new_state: "dispatched", request_id: "auto-review", data: { job: j.id, reserved_micros: perItem, model: payload.model } });
-      out.dispatched.push(j.id);
-    } catch (e) {
-      const msg = String((e as Error).message).slice(0, 300);
-      // Permanent client/payload rejection (e.g. >256 KiB RequestEntityTooLargeException): fail this job so it never
-      // wedges the head of the queue; transient errors release the reservation and stop this sweep.
-      if (/RequestEntityTooLarge|InvalidParameter|ValidationException|\b(400|413)\b/i.test(msg)) {
-        run(ctx.db, "UPDATE auto_review_jobs SET reserved_micros = 0, day = NULL, month = NULL WHERE id = ?", j.id);
-        failJob(ctx, { ...j, state: "queued", reserved_micros: 0 }, `invoke rejected: ${msg}`, "auto-review-failed", 0);
-        continue;
-      }
-      // Not invoked: release the reservation and keep the job queued for the next sweep.
-      run(ctx.db, "UPDATE auto_review_jobs SET state = 'queued', reserved_micros = 0, day = NULL, month = NULL, error = ?, updated_at = ? WHERE id = ?", msg, nowIso, j.id);
-      log(ctx, `ALERT auto-review-failed ${JSON.stringify({ job: j.id, object: j.object, error: msg, stage: "invoke" })}`);
-      break;
-    }
-  }
-  return out;
+    const claim = run(ctx.db, "UPDATE auto_review_jobs SET state = 'dispatched', reserved_micros = ?, day = ?, month = ?, updated_at = ? WHERE id = ? AND state = 'queued'", perItem, at.slice(0, 10), at.slice(0, 7), at, j.id);
+    return Number(claim.changes) === 1 ? { kind: "claimed", payload, at } : { kind: "skip" };
+  });
 }
 
-function failJob(ctx: Ctx, j: JobRow, error: string, marker: string, actualMicros?: number): void {
+type InvokeFailure = { kind: "rejected" | "transient" | "uncertain"; message: string };
+
+const decodeInvokeError = Schema.decodeUnknownOption(Schema.Struct({
+  name: Schema.optional(Schema.String),
+  code: Schema.optional(Schema.String),
+  $metadata: Schema.optional(Schema.Struct({ httpStatusCode: Schema.optional(Schema.Number), attempts: Schema.optional(Schema.Number) })),
+}));
+const permanentRejection = /^(?:Request(?:Entity)?TooLargeException|InvalidParameter(?:Value)?Exception|InvalidRequestContentException|ValidationException)$/;
+const retryableRejection = /^(?:TooManyRequestsException|Throttling(?:Exception)?|ECONNREFUSED|ENOTFOUND|EAI_AGAIN)$/;
+const ambiguousTransport = /^(?:EPIPE|ETIMEDOUT|ECONNRESET|AbortError|TimeoutError|RequestTimeoutException)$/;
+
+// Event acceptance and receiving the response are separate. Only an explicit rejection or
+// pre-connect failure proves it is safe to release spend. Never infer HTTP status from prose.
+function invokeFailure(error: unknown): InvokeFailure {
+  const message = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+  const info = Option.getOrUndefined(decodeInvokeError(error));
+  const status = info?.$metadata?.httpStatusCode;
+  const attempts = info?.$metadata?.attempts;
+  const code = info?.code || info?.name || (error instanceof Error ? error.name : "");
+  // A final rejection cannot rule out acceptance on an earlier SDK attempt.
+  if ((attempts !== undefined && attempts !== 1) || ambiguousTransport.test(code) || ambiguousTransport.test(info?.name ?? "") ||
+      (status !== undefined && (status >= 500 || status === 408))) return { kind: "uncertain", message };
+  if (attempts === 1 && ((code === "AccessDeniedException" && status === 403) ||
+      (code === "ResourceNotFoundException" && status === 404))) return { kind: "transient", message: code };
+  if (status === 403 || status === 404 || code === "AccessDeniedException" || code === "ResourceNotFoundException") return { kind: "uncertain", message };
+  if (status === 429 || retryableRejection.test(code)) return { kind: "transient", message };
+  if (status === 400 || status === 413 || permanentRejection.test(code)) return { kind: "rejected", message };
+  // Legacy adapters report just the exception prefix or a literal busy rejection.
+  if (status === undefined && (!code || code === "Error")) {
+    if (message === "service busy") return { kind: "transient", message };
+    if (permanentRejection.test(message.split(":", 1)[0]!)) return { kind: "rejected", message };
+  }
+  return { kind: "uncertain", message };
+}
+
+/** One sequential dispatch pass. Only the next scheduled pass retries a known transient rejection. */
+export const dispatchReviews = Effect.fn("AutoReview.dispatch")(function* (ctx: Ctx, shutdown?: AbortSignal) {
+  const rt = ctx.autoReview;
+  const out = { dispatched: [] as string[], refused: null as BudgetRefusal | null, timed_out: [] as string[] };
+  if (!rt) return out;
+  const now = ctx.now();
+  const perItem = Math.round((rt.limits ?? AUTO_REVIEW_LIMITS).perItemUsd * M);
+  const maxInFlight = Math.max(1, rt.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT);
+  const jobs = yield* Effect.try(() => {
+    for (const j of all<JobRow>(ctx.db, "SELECT * FROM auto_review_jobs WHERE state = 'dispatched' AND updated_at < ?", iso(new Date(now.getTime() - DISPATCH_TIMEOUT_MS)))) {
+      if (failJob(ctx, j, "no result before the dispatch timeout", "auto-review-timeout")) out.timed_out.push(j.id);
+    }
+    const limit = Math.min(DISPATCH_PER_SWEEP, Math.max(0, maxInFlight - inFlightCount(ctx)));
+    return all<JobRow>(ctx.db, "SELECT * FROM auto_review_jobs WHERE state = 'queued' ORDER BY created_at, id LIMIT ?", limit);
+  });
+  for (const j of jobs) {
+    // Account for the current invoke, but leave the next reservation for restart.
+    if (shutdown?.aborted || ctx.shutdownSignal?.aborted) break;
+    const claim = yield* Effect.try(() => claimReview(ctx, j, perItem, maxInFlight));
+    if (claim.kind === "full") break;
+    if (claim.kind === "refused") {
+      out.refused = claim.reason;
+      break;
+    }
+    if (claim.kind !== "claimed") continue;
+    const { at, payload } = claim;
+    const invocation = yield* Effect.tryPromise({
+      try: (signal) => rt.invoke(rt.functionName, payload, signal),
+      catch: invokeFailure,
+    }).pipe(
+      Effect.timeoutOrElse({ duration: "10 seconds", orElse: () => Effect.fail<InvokeFailure>({ kind: "uncertain", message: "invoke timed out" }) }),
+      Effect.result,
+    );
+    if (Result.isSuccess(invocation)) {
+      // Audit failure is not a transport rejection. The reviewer may already be running.
+      yield* Effect.try(() => appendAudit(ctx.db, { at, actor: "system:auto-review", op: "auto-review.dispatch", object: j.object, prior_state: "queued", new_state: "dispatched", request_id: "auto-review", data: { job: j.id, reserved_micros: perItem, model: payload.model } }));
+      out.dispatched.push(j.id);
+      continue;
+    }
+    const { kind, message } = invocation.failure;
+    // A timeout or interruption cannot prove non-delivery. Leave the reservation for a late
+    // result or the normal 20-minute expiry. Never overwrite a result received during invoke.
+    if (kind !== "uncertain") {
+      yield* Effect.try(() => tx(ctx.db, () => {
+        const released = run(ctx.db, `UPDATE auto_review_jobs SET state = 'queued', reserved_micros = 0, day = ?, month = ?, error = ?, updated_at = ?
+          WHERE id = ? AND state = 'dispatched' AND updated_at = ?`, j.day, j.month, message, at, j.id, at);
+        if (Number(released.changes) && kind === "rejected") failJob(ctx, { ...j, updated_at: at }, `invoke rejected: ${message}`, "auto-review-failed", 0);
+      }));
+      if (kind === "rejected") continue;
+    }
+    log(ctx, `ALERT auto-review-failed ${JSON.stringify({ job: j.id, object: j.object, stage: "invoke", kind })}`);
+    break;
+  }
+  return out;
+});
+
+/** Promise boundary: operational failures reject; handled invoke outcomes follow the sweep policy. */
+export function dispatch(ctx: Ctx, shutdown?: AbortSignal) {
+  return Effect.runPromise(dispatchReviews(ctx, shutdown));
+}
+
+function failJob(ctx: Ctx, j: JobRow, error: string, marker: string, actualMicros?: number): boolean {
   const now = iso(ctx.now());
   // actual_micros carries spend from earlier attempts of a retried job (0 on a first attempt); this attempt adds to it.
   // Without a reported cost (timeout), a dispatched job books its whole reservation.
   const booked = actualMicros ?? (j.state === "dispatched" ? j.reserved_micros : 0);
-  run(ctx.db, "UPDATE auto_review_jobs SET state = 'auto-review-failed', error = ?, actual_micros = ?, updated_at = ? WHERE id = ?", error.slice(0, 500), j.actual_micros + booked, now, j.id);
-  appendAudit(ctx.db, { at: now, actor: "system:auto-review", op: "auto-review.fail", object: j.object, prior_state: j.state, new_state: "auto-review-failed", reason: error.slice(0, 300), request_id: "auto-review", data: { job: j.id } });
+  const failed = tx(ctx.db, () => {
+    const updated = run(ctx.db, `UPDATE auto_review_jobs SET state = 'auto-review-failed', error = ?, actual_micros = actual_micros + ?, updated_at = ?
+      WHERE id = ? AND state = ? AND updated_at = ?`, error.slice(0, 500), booked, now, j.id, j.state, j.updated_at);
+    if (!Number(updated.changes)) return false;
+    appendAudit(ctx.db, { at: now, actor: "system:auto-review", op: "auto-review.fail", object: j.object, prior_state: j.state, new_state: "auto-review-failed", reason: error.slice(0, 300), request_id: "auto-review", data: { job: j.id } });
+    return true;
+  });
+  if (!failed) return false;
   log(ctx, `ALERT ${marker} ${JSON.stringify({ job: j.id, object: j.object, error: error.slice(0, 300) })}`);
+  return true;
 }
 
 // ---------------------------------------------------------------- result (HMAC /internal/events)
 
-/** Recompute outcomes, ledger and tiers after a designation changed (points and tiers re-check every time). */
 /** Tests only: the ledger re-settle every designation change runs. */
 export const resettleForTest = (ctx: Ctx, requestId: string): number => resettle(ctx, requestId);
 
-function resettle(ctx: Ctx, requestId: string): number {
+/** Recompute outcomes, ledger and tiers after a designation changed (points and tiers re-check every time). */
+export function resettle(ctx: Ctx, requestId: string): number {
   if (!ctx.repo) return 0;
   const n = settleLedger(ctx, ctx.repo, requestId);
   tx(ctx.db, () => refreshAllTiers(ctx, requestId));
@@ -481,8 +565,10 @@ export function applyResult(ctx: Ctx, ev: Record<string, unknown>, requestId: st
   const effect = designationEffect(j.kind, v.severity, v.verdict);
   const proofRelated = (j.kind === "finding" && proofRelatedRecord(ctx, j.object)) || v.proof_related;
   const prior = designationRow(ctx, j.object);
-  tx(ctx.db, () => {
-    run(ctx.db, "UPDATE auto_review_jobs SET state = 'done', actual_micros = ?, updated_at = ? WHERE id = ?", j.actual_micros + cost, now, j.id);
+  const applied = tx(ctx.db, () => {
+    const updated = run(ctx.db, `UPDATE auto_review_jobs SET state = 'done', actual_micros = actual_micros + ?, updated_at = ?
+      WHERE id = ? AND state = 'dispatched' AND updated_at = ?`, cost, now, j.id, j.updated_at);
+    if (!Number(updated.changes)) return false;
     run(ctx.db, `INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, duplicate_of, citations, reasoning, model, cost_micros, effect, confirmed_by, confirmed_at, at, proof_related)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?) ON CONFLICT(object) DO UPDATE SET kind=excluded.kind, job=excluded.job, content_hash=excluded.content_hash,
       verdict=excluded.verdict, severity=excluded.severity, confidence=excluded.confidence, duplicate_of=excluded.duplicate_of, citations=excluded.citations,
@@ -493,7 +579,9 @@ export function applyResult(ctx: Ctx, ev: Record<string, unknown>, requestId: st
       at: now, actor: "system:auto-review", op: "auto-review.designate", object: j.object, prior_state: prior ? prior.verdict : null, new_state: v.verdict, request_id: requestId,
       data: { job: j.id, kind: j.kind, content_hash: j.content_hash, verdict: v.verdict, severity: v.severity, confidence: v.confidence, duplicate_of: v.duplicate_of, citations: v.citations, reasoning: v.reasoning, model, cost_micros: cost, effect, at: now, proof_related: proofRelated },
     });
+    return true;
   });
+  if (!applied) return { job: j.id, ignored: true, state: get<JobRow>(ctx.db, "SELECT state FROM auto_review_jobs WHERE id = ?", j.id)?.state };
   let posted = 0;
   if (ctx.autoReview?.scheduleResettle) ctx.autoReview.scheduleResettle(requestId);
   else posted = resettle(ctx, requestId);
@@ -650,8 +738,8 @@ export async function asyncLambdaInvoker(env: Record<string, string | undefined>
   const { LambdaClient, InvokeCommand } = await import("@aws-sdk/client-lambda");
   const { awsRequestHandler } = await import("./issuefiler.ts");
   const client = new LambdaClient({ requestHandler: await awsRequestHandler(env), maxAttempts: 1 });
-  return async (functionName, payload) => {
-    const r = await client.send(new InvokeCommand({ FunctionName: functionName, InvocationType: "Event", Payload: Buffer.from(JSON.stringify(payload)) }));
-    if (r.StatusCode !== 202) throw new Error(`${functionName}: async invoke status ${r.StatusCode}`);
+  return async (functionName, payload, signal) => {
+    const r = await client.send(new InvokeCommand({ FunctionName: functionName, InvocationType: "Event", Payload: Buffer.from(JSON.stringify(payload)) }), { abortSignal: signal });
+    if (r.StatusCode !== 202) throw Object.assign(new Error(`${functionName}: async invoke status ${r.StatusCode}`), { $metadata: r.$metadata });
   };
 }

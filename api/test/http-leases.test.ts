@@ -9,6 +9,34 @@ import { sqliteReadLayer } from "../src/sqlite-reads.ts";
 import { ApiError } from "../src/util.ts";
 import { AGENT, makeEnv } from "./helpers.ts";
 
+it("includes the grace cutoff but keeps recent fulfilled leases exclusive to snapshot", async () => {
+  const env = makeEnv();
+  const { db, policy } = env.ctx;
+  const cutoff = env.clock.now().getTime() - policy.leases.grace_minutes * 60_000;
+  for (const [i, state] of ["released", "expired", "released", "fulfilled"].entries()) {
+    const at = new Date(cutoff - (i === 2 ? 1 : 0)).toISOString();
+    run(db, `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at,
+      expires_at, hard_deadline, state, last_checkpoint_at, ended_at)
+      VALUES (?, 'TASK-000001', 1, 42, 'review', '{}', ?, ?, ?, ?, ?, ?, ?)`,
+      `L-${i}`, at, at, at, at, state, at, at);
+  }
+  for (const id of ["Z", "A"]) {
+    run(db, `INSERT INTO lease_ids (id, lease, prefix, person, at) VALUES (?, 'L-0', 'T', 42, '')`, id);
+    run(db, `INSERT INTO notes (lease, task, author, type, content, at) VALUES ('L-0', 'T', 42, 'progress', ?, ?)`, id, id);
+    run(db, `INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, closing, at)
+      VALUES ('L-0', ?, ?, '', '', 0, ?)`, id.charCodeAt(0), id, id);
+  }
+  const response = await env.internal("/api/v1/leases?include_grace=1", undefined, { method: "GET" });
+  const { leases } = await response.json() as { leases: { id: string }[] };
+  expect(leases.map((l) => l.id)).toEqual(["L-0", "L-1"]);
+  expect(leases[0]).toMatchObject({
+    reserved_ids: ["A", "Z"], submissions: ["A", "Z"], notes: [{ content: "Z" }, { content: "A" }],
+  });
+  const snapshot = await (await env.req("GET", "/api/v1/snapshot")).json() as { leases: { id: string }[] };
+  expect(snapshot.leases.map((l) => l.id)).toEqual(["L-0", "L-1", "L-2", "L-3"]);
+  expect(await (await env.req("GET", "/api/v1/leases")).json()).toMatchObject({ leases: [] });
+});
+
 it("uses the first include_grace value for both cache bypass and HMAC authentication", async () => {
   const env = makeEnv();
   const path = "/api/v1/leases";

@@ -2,23 +2,29 @@ import { Effect, Schema } from "effect";
 import { SchemaJITCompiler } from "effect/schema";
 import { SqlClient } from "effect/sql";
 import type { Ctx } from "./context.ts";
+import { warnProjectionMismatch } from "./http-public-projection.ts";
 import { sqliteReadLayer } from "./sqlite-reads.ts";
+import { PublicTaskSlots } from "./task-slots.ts";
 import { liveState, MERGED_LEASE_SQL } from "./tasks.ts";
 import { iso } from "./util.ts";
 
-const occupancy = { slots: Schema.Int, active: Schema.Int, fulfilled: Schema.Int };
+const counts = { active: Schema.Int, fulfilled: Schema.Int };
 const holders = Schema.Array(Schema.String);
+// SQLite INTEGER affinity also accepts REAL and text from unchecked front matter.
+// JSON.stringify represents non-finite numbers as null.
+const boardSlots = Schema.NullOr(Schema.Union([Schema.Finite, Schema.String]));
 
 /** Board wire format: only login names identify active holders. */
 export const PublicBoard = Schema.Struct({
   schema: Schema.Literal("shrincs-board/1"),
   generated_at: Schema.String,
-  tasks: Schema.Array(Schema.Struct({ id: Schema.String, state: Schema.String, ...occupancy, holders })),
+  tasks: Schema.Array(Schema.Struct({ id: Schema.String, state: Schema.String, slots: boardSlots, ...counts, holders })),
 });
 export interface PublicBoard extends Schema.Schema.Type<typeof PublicBoard> {}
 
 const BoardRows = Schema.Array(Schema.Struct({
-  id: Schema.String, base_state: Schema.String, ...occupancy, merged: Schema.Int, logins: holders,
+  id: Schema.String, base_state: Schema.String, slots: PublicTaskSlots,
+  ...counts, merged: Schema.Int, logins: holders,
 }));
 
 // Compile only the two large arrays: the SQL result and the HttpApi response's tasks.
@@ -57,10 +63,13 @@ export const readPublicBoard = Effect.fn("Board.read")(function* (ctx: Ctx) {
   return {
     schema: "shrincs-board/1",
     generated_at: now,
-    tasks: tasks.map((task) => ({
-      id: task.id, state: liveState(ctx, task, task), slots: task.slots,
-      active: task.active, fulfilled: task.fulfilled, holders: task.logins,
-    })),
+    tasks: tasks.map((task) => {
+      const { id, base_state, slots, active, fulfilled, logins } = task;
+      if (!Number.isSafeInteger(slots)) warnProjectionMismatch("/api/v1/board");
+      const state = liveState(ctx, { id, base_state, slots }, task);
+      const wireSlots = typeof slots === "string" || Number.isFinite(slots) ? slots : null;
+      return { id, state, slots: wireSlots, active, fulfilled, holders: logins };
+    }),
   } satisfies PublicBoard;
 });
 

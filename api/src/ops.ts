@@ -2,6 +2,9 @@
 import { applyResult } from "./autoreview.ts";
 import type { LeaseVerifyResult, QuotaResult } from "@shrincs/checker/internal-dto";
 import { verifyInternal } from "@shrincs/checker/internal-hmac";
+import { Effect } from "effect";
+import { readLedgerEntries } from "./ledger-reads.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { deleteControl, getControl, setControl } from "./controls.ts";
@@ -133,9 +136,14 @@ export function reverseLedger(ctx: Ctx, seq: number, actor: string, requestId: s
   return postLedger(ctx, { person: e.person, centipoints: -e.centipoints, event: "reversal", subject: e.subject }, actor, requestId, seq);
 }
 
+/** Reversals are signed entries and contribute to the same balance. */
+export const readMyLedger = Effect.fn("Ledger.mine")(function* (ctx: Ctx, person: number) {
+  const entries = yield* readLedgerEntries({ person });
+  return { entries, total_centipoints: entries.reduce((s, e) => s + e.centipoints, 0), holds: [], policy_version: ctx.policy.points.version };
+});
+
 export function myLedger(ctx: Ctx, person: number): Record<string, unknown> {
-  const entries = all<Record<string, unknown>>(ctx.db, "SELECT * FROM ledger WHERE person = ? ORDER BY seq", person).map((e): Record<string, unknown> => ({ ...e, agent: parseJson<unknown>(e.agent as string, null) }));
-  return { entries, total_centipoints: entries.reduce((s, e) => s + Number(e.centipoints), 0), holds: [], policy_version: ctx.policy.points.version };
+  return runSqlRead(ctx.db, readMyLedger(ctx, person));
 }
 
 // ---- reports (REQ-556, REQ-573) -------------------------------------------------------------------------

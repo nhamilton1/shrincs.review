@@ -83,7 +83,7 @@ describe("host release", () => {
     expect(r.status, r.stderr).toBe(0);
   });
 
-  it("builds a verifiable tarball whose bundled API serves /healthz", async () => {
+  it("builds a verifiable tarball whose bundled API serves /healthz", async ({ task }) => {
     const bunTgz = join(tmp, "bun.tgz");
     const ls = join(tmp, "ls.tgz");
     await import("node:fs").then((fs) => { fs.writeFileSync(bunTgz, fakeBunTgz); fs.writeFileSync(ls, fakeLsTgz); });
@@ -112,6 +112,13 @@ describe("host release", () => {
     expect(spawnSync("test", ["-x", join(rel, "bin/bun")]).status).toBe(0);
     expect(JSON.parse(readFileSync(join(rel, "release.json"), "utf8"))).toMatchObject({ version: "t1", bun: "1.4.5" });
 
+    // Load the real ExecStartPre bundle. Stop at argument validation, before any secret lookup.
+    const hostctl = spawnSync("bun", [join(rel, "app/hostctl.js"), "fetch-secrets", "--out"], {
+      cwd: rel, env: { PATH: process.env.PATH ?? "", HOME: tmp }, encoding: "utf8", timeout: 10_000,
+    });
+    expect(hostctl.status, hostctl.stderr).toBe(1);
+    expect(hostctl.stderr).toContain("hostctl: --out needs a path");
+
     // Run the bundled API from the extracted release with the local Bun (the shipped one is arm64).
     const port = await freePort();
     const data = join(tmp, "data");
@@ -121,16 +128,18 @@ describe("host release", () => {
         GITHUB_CLIENT_ID: "x", GITHUB_CLIENT_SECRET: "x", INTERNAL_HMAC_KEY: "k", ADDRESS_HASH_KEY: "a", BOT_REQUEST_KEY: "b" },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    let stderr = "";
-    proc.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
+    let logs = "";
+    proc.stdout.on("data", (d: Buffer) => { logs += d.toString(); });
+    proc.stderr.on("data", (d: Buffer) => { logs += d.toString(); });
     try {
       let res: Response | null = null;
-      // Up to 90 s: the API imports every task on main before it listens, and that time grows with their number
-      // (about 15 s at 13,000 tasks on 2026-12-13; the earlier 10 s wait failed).
-      for (let i = 0; i < 900 && !res; i++) {
-        try { res = await fetch(`http://127.0.0.1:${port}/healthz`); } catch { await new Promise((r) => setTimeout(r, 100)); }
+      // The extracted server imports the full repository before binding. Honor a longer
+      // Vitest timeout on loaded hosts while keeping the normal 90 s startup budget.
+      const deadline = Date.now() + Math.max(90_000, task.timeout - 60_000);
+      while (!res && proc.exitCode === null && proc.signalCode === null && Date.now() < deadline) {
+        try { res = await fetch(`http://127.0.0.1:${port}/healthz`); } catch { await new Promise((r) => setTimeout(r, 250)); }
       }
-      expect(res?.status, stderr).toBe(200);
+      expect(res?.status, `exit=${proc.exitCode ?? proc.signalCode ?? "running"}\n${logs}`).toBe(200);
       expect(await res!.json()).toEqual({ ok: true });
       const nf = await fetch(`http://127.0.0.1:${port}/api/v1/does-not-exist`);
       expect(nf.status).toBe(404);
@@ -138,5 +147,5 @@ describe("host release", () => {
     } finally {
       proc.kill("SIGTERM");
     }
-  }, 60_000);
+  });
 });

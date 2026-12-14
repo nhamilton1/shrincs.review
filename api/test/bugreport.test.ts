@@ -1,8 +1,8 @@
 // Platform bug reports (session 16): POST /api/v1/reports/bug and MCP report_bug.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { all } from "../src/db.ts";
 import { appendAudit } from "../src/audit.ts";
-import { BUG_LIMITS, redact, validateBug, type IssueFiler } from "../src/bugreport.ts";
+import { BUG_LIMITS, fileBug, redact, validateBug, type IssueFiler } from "../src/bugreport.ts";
 import { makeEnv, type TestEnv } from "./helpers.ts";
 
 const BUG = {
@@ -14,6 +14,12 @@ const BUG = {
 /** Obviously fake; every path that returns a report must return it redacted. */
 const DUMMY_SECRET = "session_dummy_123456";
 const REPORT_WITH_COOKIE = { ...BUG, actual: `500 internal (cookie=${DUMMY_SECRET})` };
+
+function filingGate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(open => { resolve = open; });
+  return { resolve, promise };
+}
 
 function expectRedactedCookie(output: unknown) {
   expect(output).toContain("[removed: cookie or session]");
@@ -84,6 +90,71 @@ describe("bug report validation and redaction", () => {
 });
 
 describe("POST /api/v1/reports/bug", () => {
+  it("joins concurrent retries but conflicts on a different raw body while creation is pending", async () => {
+    const { env, token, filer } = await setup();
+    const started = filingGate(), release = filingGate();
+    const create = filer.create.bind(filer);
+    filer.create = async (...args) => {
+      started.resolve();
+      await release.promise;
+      return create(...args);
+    };
+    const post = (body = JSON.stringify(BUG)) => env.req("POST", "/api/v1/reports/bug", { token, key: "same-report", body });
+    const first = post();
+    await started.promise;
+    const retry = post();
+    const conflict = await post(` ${JSON.stringify(BUG)}`);
+    release.resolve();
+    expect(conflict.status).toBe(409);
+    expect((await retry).headers.get("Idempotent-Replayed")).toBe("true");
+    expect(await (await retry).text()).toBe(await (await first).text());
+    expect(filer.issues).toHaveLength(1);
+    expect(all(env.ctx.db, "SELECT outcome FROM bug_reports")).toEqual([{ outcome: "filed" }]);
+  });
+  it("does not repeat an uncertain issue creation or tell the caller to retry every second", async () => {
+    const { env, token, filer } = await setup();
+    const post = () => env.req("POST", "/api/v1/reports/bug", { token, key: "lost-reply", body: JSON.stringify(BUG) });
+    env.ctx.db.exec(`CREATE TRIGGER lose_reply BEFORE UPDATE ON idempotency
+      BEGIN SELECT RAISE(FAIL, 'cannot settle'); END`);
+    expect((await post()).status).toBe(503);
+    env.ctx.db.exec("DROP TRIGGER lose_reply");
+    // The previous server replays SQLite status and JSON directly after rollback.
+    const row = env.ctx.db.prepare("SELECT status, body FROM idempotency WHERE key = 'lost-reply'").get()!;
+    expect(row.status).toBe(503);
+    expect(JSON.parse(String(row.body))).toMatchObject({ error: "unavailable", reason: "mutation-outcome-unknown" });
+    const retry = await post();
+    expect(retry.status).toBe(503);
+    expect(retry.headers.get("retry-after")).toBeNull();
+    expect(await retry.json()).toEqual({ error: "unavailable", reason: "mutation-outcome-unknown" });
+    expect(filer.issues).toHaveLength(1);
+  });
+  it("reserves both daily limits before any concurrent provider can finish", async () => {
+    const { env, filer } = await setup();
+    const submit = (person: number, i: number) => fileBug(env.ctx, person, { ...BUG, title: `problem${i}` }, `req_${i}`, filer);
+    const mine = await Promise.allSettled(Array.from({ length: 10 }, (_, i) => submit(501, i)));
+    expect(mine.filter(r => r.status === "fulfilled")).toHaveLength(BUG_LIMITS.perPersonPerDay);
+    const global = await Promise.allSettled(Array.from({ length: BUG_LIMITS.globalPerDay }, (_, i) => submit(600 + i, 100 + i)));
+    expect(global.filter(r => r.status === "rejected")).toHaveLength(BUG_LIMITS.perPersonPerDay);
+    expect(filer.issues).toHaveLength(BUG_LIMITS.globalPerDay);
+  });
+  it("retries only settlement after a transient DB failure; a persistent failure still returns and replays the issue", async () => {
+    const { env, token, filer } = await setup();
+    const create = filer.create.bind(filer);
+    filer.create = async (...args) => {
+      const issue = await create(...args);
+      vi.spyOn(env.ctx.db, "exec").mockImplementationOnce(() => { throw new Error("SQLITE_BUSY"); });
+      return issue;
+    };
+    const post = (key: string) => env.req("POST", "/api/v1/reports/bug", { token, key, body: { ...BUG, title: key } });
+    expect(await (await post("transient")).json()).toMatchObject({ filed: true, issue_number: 1 });
+    expect(all(env.ctx.db, "SELECT outcome, issue_url FROM bug_reports")).toEqual([{ outcome: "filed", issue_url: filer.issues[0]!.url }]);
+    env.ctx.db.exec("CREATE TRIGGER fail_settlement BEFORE UPDATE ON bug_reports BEGIN SELECT RAISE(ABORT, 'failed'); END");
+    const second = await (await post("persistent")).json();
+    expect(second).toMatchObject({ filed: true, issue_number: 2, issue_url: filer.issues[1]!.url });
+    expect(await (await post("persistent")).json()).toEqual(second);
+    expect(filer.issues).toHaveLength(2);
+    expect(all(env.ctx.db, "SELECT op FROM audit WHERE op LIKE 'report.bug.%'")).toEqual([{ op: "report.bug.filed" }]);
+  });
   it("needs auth", async () => {
     const { env } = await setup();
     expect((await env.req("POST", "/api/v1/reports/bug", { body: BUG })).status).toBe(401);
@@ -154,6 +225,24 @@ describe("MCP report_bug", () => {
     const j = (await r.json()) as { result?: { content: { text: string }[] }; error?: { code: number } };
     return j.error ? { error: j.error } : { data: JSON.parse(j.result?.content[0]?.text ?? "null") as Record<string, unknown> };
   }
+  it("reserves a single +1 across concurrent authenticated MCP and REST calls", async () => {
+    const { env, token, filer } = await setup();
+    await call(env, BUG, token);
+    const started = filingGate(), release = filingGate();
+    const comment = filer.comment.bind(filer);
+    filer.comment = async (...args) => {
+      started.resolve();
+      await release.promise;
+      return comment(...args);
+    };
+    const mcp = call(env, BUG, token);
+    await started.promise;
+    const rest = await env.req("POST", "/api/v1/reports/bug", { token, body: BUG });
+    release.resolve();
+    expect(await rest.json()).toMatchObject({ comment_url: null });
+    expect((await mcp).data).toMatchObject({ comment_url: "x#1" });
+    expect(filer.comments).toHaveLength(1);
+  });
   it("without auth preserves request IDs without audit enrichment or shell output", async () => {
     const { env, filer, token } = await setup();
     appendAudit(env.ctx.db, { at: env.ctx.now().toISOString(), actor: "u501", op: "test.recorded", object: "TASK-000412", request_id: BUG.request_ids[0]! });

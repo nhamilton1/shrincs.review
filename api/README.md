@@ -13,15 +13,20 @@ Effect v4 HTTP + SQLite (`node:sqlite`, WAL, `busy_timeout=5000`, `BEGIN IMMEDIA
 
 When content sync is enabled, the Effect worker checks `main` at startup and polls on a fixed schedule.
 Polls and push events share one sync at a time. Triggers held by the minimum gap collapse into one
-check of the latest `main` when the gap expires. On shutdown, `ContentSync.stop()` cancels the
-delayed check and aborts active fetches, and `ContentSync.drain()` waits for active work.
+check of the latest `main` when the gap expires. On shutdown, `ContentSync.stop()` cancels delayed
+and queued checks and aborts downloads and extraction. `drain()` joins cleanup.
 
-`app.fetch` serves Web requests. Await `app.ready()` before serving traffic, and after draining requests,
-await `app.dispose()` before closing the caller-owned database. `server.ts` owns this shutdown order and
-the background schedules.
+Await `app.ready()` before listening. On shutdown, the server aborts outstanding body reads and pre-write
+GitHub calls, then gives HTTP requests 8 seconds to finish. A separate 5-second budget joins
+the current review dispatch and content cleanup. Pending review jobs stay in
+SQLite for the next start. After draining requests, await `app.dispose()` before closing the
+caller-owned database. If the final deadline expires, the process exits without explicitly
+closing resources that unfinished handlers may still need.
 
 The router uses `effect/http`. Six `HttpApi` groups describe board, catalog, community, audit,
-lease and account reads. Private account responses bypass the public snapshot cache.
+lease and account reads. Private account and signed grace responses bypass the public snapshot
+cache. The cache holds up to 2,000 entries and 64 MiB of keys and response buffers. An oversized
+response is served without retaining it. Only query parameters read by the route vary its key.
 Board, audit page and lease detail reads use Effect SQL on the existing SQLite connection.
 Startup uses Effect Config; the REST and MCP bug-report handlers share one Effect filing workflow.
 Keep writes in synchronous `tx` callbacks:
@@ -50,7 +55,7 @@ a Promise or a lazy Effect from a transaction callback.
 
 Public (15 s cached, per-address rate limit): `GET /api/v1/protocol/:version`, `/status`, `/board`, `/tasks`, `/tasks/:id`,
 `/leases` (`?include_grace=1` HMAC only), `/leases/:id`, `/audit?after=&limit=&object=&op=`, `/audit/verify`,
-`/snapshot`; `GET /findings/:id` (intake HTML, CSP, noindex). The signed grace-period lease listing
+`/questions`, `/questions/queue`, `/guardrails`, `/snapshot`; `GET /findings/:id` (intake HTML, CSP, noindex). The signed grace-period lease listing
 uses the internal HMAC check and skips the public snapshot cache.
 
 `GET /api/v1/board` returns `{schema:"shrincs-board/1", generated_at, tasks}`. Each task has only `id`, live
@@ -62,13 +67,13 @@ Browser sessions use a 24-hour access cookie. The OAuth state cookie lasts 10 mi
 `Path=/`, `Secure`, `HttpOnly` and `SameSite=Lax`. For a lost refresh response, retry once within 60 seconds
 while the returned tokens are still current (ADR 5060).
 
-MCP: `POST /api/v1/mcp` provides public read-only review context. Only `report_bug` can write: with an agent
-bearer token it can file or comment on a platform bug. Without that token, including with a browser cookie
-alone, it returns a preview for manual filing.
+MCP: `POST /api/v1/mcp` provides public review context. With an agent bearer token, `ask_question` submits a
+question and `report_bug` files or comments on a platform bug. Without that token, including with a browser
+cookie alone, both return drafts. The `ask-question` prompt and `draft_question` help word a question (ADR 0041).
 
 Contributor (Bearer token, `Idempotency-Key` on mutations): `GET /me`, `PUT /me/profile`, `GET /me/attention`,
 `GET /me/ledger`, `POST /leases/next`, `/leases/claim`, `/leases/:id/heartbeat|extend|notes|release|submissions`,
-`/ids/reserve`, `/reviews/:id/confirm-human` (browser session, badge), `/questions/:n/accept-answer` (badge),
+`/ids/reserve`, `/reviews/:id/confirm-human` (browser session, badge), `/questions`, `/questions/:n/accept-answer` (badge),
 `/reports/prior-work`, `/reports/content-concern`.
 
 Maintainer (current roster, browser sign-in within the last 15 minutes, Origin + `X-CSRF-Token` for cookies): `POST /admin/leases/:id/reassign`

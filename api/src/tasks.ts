@@ -5,6 +5,10 @@ import {
   FOLLOW_UP_SUBJECT_PREFIX, GENERATED_TASK_ID_FLOOR, LEAD_AUTO_ID, autoTaskFollowUps, deriveFinding, deriveFollowUps, deriveNodeStatus, followUpPolicy, loadGovernance, loadRepo, type DeriveContext, type RepoContent, type Severity, type Tier, type CommonFrontMatter, type RecordFile,
 } from "@shrincs/checker";
 import { appendAudit, suppressed } from "./audit.ts";
+import { Effect, Schema } from "effect";
+import { SqlClient } from "effect/sql";
+import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
+import { PublicTaskSlots } from "./task-slots.ts";
 import type { Ctx } from "./context.ts";
 import { all, get, run, tx, type Db } from "./db.ts";
 import { TitleIndex } from "./dedup.ts";
@@ -63,15 +67,28 @@ export function slotCounts(ctx: Ctx, taskId: string): SlotCounts {
   return { active: r?.a ?? 0, fulfilled: r?.f ?? 0 };
 }
 
-/** Bulk `slotCounts` for every task with an active or fulfilled lease (1 query instead of N). */
-export function allSlotCounts(ctx: Ctx): Map<string, SlotCounts> {
+const countsSql = `SELECT task, SUM(CASE WHEN state = 'active' THEN 1 ELSE 0 END) AS a,
+  SUM(CASE WHEN state = 'fulfilled' THEN 1 ELSE 0 END) AS f FROM leases WHERE state IN ('active','fulfilled')`;
+const CountRow = Schema.Struct({ task: Schema.String, a: Schema.Int, f: Schema.Int });
+const decodeCounts = decodeSqlRows(CountRow);
+
+function slotCountMap(rows: readonly (typeof CountRow.Type)[]) {
   const map = new Map<string, SlotCounts>();
-  for (const r of all<{ task: string; a: number; f: number }>(ctx.db,
-    "SELECT task, SUM(CASE WHEN state = 'active' THEN 1 ELSE 0 END) AS a, SUM(CASE WHEN state = 'fulfilled' THEN 1 ELSE 0 END) AS f FROM leases WHERE state IN ('active','fulfilled') GROUP BY task")) {
-    map.set(r.task, { active: r.a ?? 0, fulfilled: r.f ?? 0 });
-  }
+  for (const r of rows) map.set(r.task, { active: r.a, fulfilled: r.f });
   return map;
 }
+
+/** Bulk slot counts for synchronous dispatch inside the lease transaction. */
+export function allSlotCounts(ctx: Ctx): Map<string, SlotCounts> {
+  return slotCountMap(all(ctx.db, `${countsSql} GROUP BY task`));
+}
+
+/** A missing group has no active or fulfilled leases. */
+export const readSlotCounts = Effect.fn("Tasks.slotCounts")(function* (id?: string) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql`${sql.literal(countsSql)} ${id === undefined ? sql.literal("") : sql`AND task = ${id}`} GROUP BY task`;
+  return slotCountMap(yield* decodeCounts(rows));
+});
 
 /** Shared by the board and single-task queries; `l` is the lease being counted. */
 export const MERGED_LEASE_SQL = `l.state = 'fulfilled'
@@ -88,27 +105,19 @@ export function mergedSlots(ctx: Ctx, taskId: string): number {
     `SELECT COUNT(*) AS n FROM leases l WHERE l.task = ? AND ${MERGED_LEASE_SQL}`, taskId)?.n ?? 0;
 }
 
-/** Bulk `mergedSlots` for every task with at least one merged fulfilled lease (1 query instead of N). */
-export function allMergedSlots(ctx: Ctx): Map<string, number> {
-  const map = new Map<string, number>();
-  for (const r of all<{ task: string; n: number }>(ctx.db,
-    `SELECT l.task, COUNT(*) AS n FROM leases l WHERE ${MERGED_LEASE_SQL} GROUP BY l.task`)) {
-    map.set(r.task, r.n);
-  }
-  return map;
-}
-
 /**
  * Live task state (§4.1): stored base state plus the automatic open/full/awaiting-outcome/done moves (REQ-402).
  * A task whose slots are all fulfilled is `awaiting-outcome` while a submitted pull request is still open, and
  * `done` once every slot's work is merged (REQ-403). A slot whose only pull request was closed unmerged keeps the
  * task in `awaiting-outcome`: no policy says when such a slot is offered again.
  */
-export function liveState(ctx: Ctx, t: Pick<TaskRow, "id" | "base_state" | "slots">, counts = slotCounts(ctx, t.id)): string {
+export function liveState(ctx: Ctx, t: Pick<TaskRow, "id" | "base_state"> & { slots: number | string }, counts = slotCounts(ctx, t.id)): string {
   if (t.base_state !== "open") return t.base_state;
   if (t.slots === UNBOUNDED) return "open";
-  if (counts.fulfilled >= t.slots) return (counts.merged ?? mergedSlots(ctx, t.id)) >= t.slots ? "done" : "awaiting-outcome";
-  if (counts.active + counts.fulfilled >= t.slots) return "full";
+  // Only numeric zero means unbounded; legacy text still uses numeric comparisons.
+  const slots = Number(t.slots);
+  if (counts.fulfilled >= slots) return (counts.merged ?? mergedSlots(ctx, t.id)) >= slots ? "done" : "awaiting-outcome";
+  if (counts.active + counts.fulfilled >= slots) return "full";
   return "open";
 }
 
@@ -1300,7 +1309,7 @@ export function recordReviewHistory(ctx: Ctx, reviewer: number | undefined, auth
 }
 
 /** Give synthetic questions and follow-ups safe task labels, including rows stored before the boundary fix. */
-export function taskDisplayTitle(t: TaskRow): string {
+export function taskDisplayTitle(t: Pick<TaskRow, "synthetic" | "kind" | "subject" | "title">): string {
   if (t.synthetic && t.kind === "lead-research") {
     const ask = /^(ASK-\d+)#question$/.exec(t.subject ?? "");
     if (ask) return `Question: ${ask[1]}`;
@@ -1311,11 +1320,31 @@ export function taskDisplayTitle(t: TaskRow): string {
   return t.title;
 }
 
-export function taskPublic(
-  ctx: Ctx,
-  t: TaskRow,
-  pre?: { counts: SlotCounts; holders: { holder: number; id: string; login: string | null }[] },
-) {
+const TaskSummary = Schema.Struct({
+  id: Schema.String, base_state: Schema.String, slots: Schema.Int, flagged: Schema.Int, backlog: Schema.Int,
+});
+const SnapshotTaskRow = Schema.Struct({
+  ...TaskSummary.fields,
+  kind: Schema.String, title: Schema.String, skill_track: Schema.String,
+  min_tier: Schema.String, priority: Schema.Union([Schema.Finite, Schema.String]), targets: Schema.String, synthetic: Schema.Int, subject: Schema.NullOr(Schema.String),
+});
+const CatalogRow = Schema.Struct({
+  ...SnapshotTaskRow.fields, priority: Schema.Finite,
+  tools: Schema.String, points_basis: Schema.String, baseline: Schema.String,
+  available_at: Schema.String, path: Schema.NullOr(Schema.String),
+});
+
+// Preserve SQLite text drift until the response schema checks the filtered catalog.
+const PublicCatalogRow = Schema.Struct({
+  ...CatalogRow.fields, slots: PublicTaskSlots, priority: SnapshotTaskRow.fields.priority,
+});
+
+interface Occupancy {
+  counts: SlotCounts;
+  holders: readonly { holder: number; id: string; login: string | null }[];
+}
+
+function taskOccupancy(ctx: Ctx, t: Pick<typeof PublicCatalogRow.Type, keyof typeof TaskSummary.fields>, pre?: Occupancy) {
   const counts = pre?.counts ?? slotCounts(ctx, t.id);
   const holders = pre?.holders ?? all<{ holder: number; id: string; login: string | null }>(ctx.db,
     "SELECT l.holder, l.id, p.login FROM leases l LEFT JOIN people p ON p.id = l.holder WHERE l.task = ? AND l.state = 'active' ORDER BY l.slot", t.id);
@@ -1323,16 +1352,24 @@ export function taskPublic(
   // claimed yet. Never while the window is off.
   const waiting = isBacklogged(ctx, t);
   return {
-    id: t.id,
-    kind: t.kind,
-    title: taskDisplayTitle(t),
     state: waiting ? "backlog" : liveState(ctx, t, counts),
-    ...(waiting ? { backlog: true } : {}),
     slots: t.slots,
     active: counts.active,
     fulfilled: counts.fulfilled,
     holders: holders.map((h) => ({ id: h.holder, login: h.login ?? "", lease: h.id })),
     flagged: t.flagged === 1,
+  };
+}
+
+export function taskPublic(ctx: Ctx, t: typeof PublicCatalogRow.Type, pre?: Occupancy) {
+  const { state, ...occupancy } = taskOccupancy(ctx, t, pre);
+  return {
+    id: t.id,
+    kind: t.kind,
+    title: taskDisplayTitle(t),
+    state,
+    ...(state === "backlog" ? { backlog: true as const } : {}),
+    ...occupancy,
     skill_track: t.skill_track,
     min_tier: t.min_tier,
     tools_needed: parseJson<string[]>(t.tools, []),
@@ -1347,27 +1384,85 @@ export function taskPublic(
   };
 }
 
-/**
- * Bulk `taskPublic` across all tasks (3 aggregate queries instead of 3*N). `opts.backlog: false` leaves out the open
- * tasks waiting in the backlog of the active task window (ADR 0041); the query drops them, so none is built.
- */
-export function allTasksPublic(ctx: Ctx, opts: { backlog?: boolean } = {}) {
-  const countsMap = allSlotCounts(ctx);
-  const mergedMap = allMergedSlots(ctx);
-  const holdersMap = new Map<string, { holder: number; id: string; login: string | null }[]>();
-  for (const h of all<{ task: string; holder: number; id: string; login: string | null }>(ctx.db,
-    "SELECT l.task, l.holder, l.id, p.login FROM leases l LEFT JOIN people p ON p.id = l.holder WHERE l.state = 'active' ORDER BY l.task, l.slot")) {
+const decodeCatalog = decodeSqlRows(CatalogRow);
+const decodePublicCatalog = decodeSqlRows(PublicCatalogRow);
+const catalogColumns = Object.keys(CatalogRow.fields).join(", ");
+const decodeSummaries = decodeSqlRows(SnapshotTaskRow);
+const summaryColumns = Object.keys(SnapshotTaskRow.fields).join(", ");
+const decodeMerged = decodeSqlRows(Schema.Struct({ task: Schema.String, n: Schema.Int }));
+const Holder = Schema.Struct({ task: Schema.String, holder: Schema.Int, id: Schema.String, login: Schema.NullOr(Schema.String) });
+const decodeHolders = decodeSqlRows(Holder);
+
+const readMergedSlots = Effect.fn("Tasks.mergedSlots")(function* (id?: string) {
+  const sql = yield* SqlClient.SqlClient;
+  const filter = id === undefined ? sql.literal("") : sql`AND l.task = ${id}`;
+  const rows = yield* sql`SELECT l.task, COUNT(*) AS n FROM leases l
+    WHERE ${sql.literal(MERGED_LEASE_SQL)} ${filter} GROUP BY l.task`;
+  return new Map((yield* decodeMerged(rows)).map((r) => [r.task, r.n]));
+});
+
+/** Only tasks with at least one merged fulfilled lease appear in this map. */
+export function allMergedSlots(ctx: Ctx): Map<string, number> {
+  return runSqlRead(ctx.db, readMergedSlots());
+}
+
+const readOccupancy = Effect.fn("Tasks.occupancy")(function* (id?: string) {
+  const sql = yield* SqlClient.SqlClient;
+  const countsMap = yield* readSlotCounts(id);
+  const mergedMap = yield* readMergedSlots(id);
+  const taskFilter = id === undefined ? sql.literal("") : sql`AND l.task = ${id}`;
+  const holders = yield* decodeHolders(yield* sql`SELECT l.task, l.holder, l.id, p.login FROM leases l
+    LEFT JOIN people p ON p.id = l.holder WHERE l.state = 'active' ${taskFilter} ORDER BY l.task, l.slot`);
+  const holdersMap = new Map<string, (typeof Holder.Type)[]>();
+  for (const h of holders) {
     let arr = holdersMap.get(h.task);
     if (!arr) { arr = []; holdersMap.set(h.task, arr); }
     arr.push(h);
   }
   const zero: SlotCounts = { active: 0, fulfilled: 0, merged: 0 };
-  const rows = opts.backlog === false && taskWindow(ctx).enabled
-    ? all<TaskRow>(ctx.db, "SELECT * FROM tasks WHERE NOT (base_state = 'open' AND backlog = 1) ORDER BY id")
-    : all<TaskRow>(ctx.db, "SELECT * FROM tasks ORDER BY id");
-  return rows.map((t) => {
-    const base = countsMap.get(t.id);
-    const counts: SlotCounts = base ? { ...base, merged: mergedMap.get(t.id) ?? 0 } : zero;
-    return taskPublic(ctx, t, { counts, holders: holdersMap.get(t.id) ?? [] });
+  return (task: string): Occupancy => {
+    const base = countsMap.get(task);
+    const counts = base ? { ...base, merged: mergedMap.get(task) ?? 0 } : zero;
+    return { counts, holders: holdersMap.get(task) ?? [] };
+  };
+});
+
+/** Bound the public snapshot at the SQL query; exports include the whole backlog. */
+function backlogFilter(ctx: Ctx, includeBacklog: boolean) {
+  return !includeBacklog && taskWindow(ctx).enabled ? "WHERE NOT (base_state = 'open' AND backlog = 1)" : "";
+}
+
+/** Detail uses the same projection with an indexed predicate on each of the four reads. */
+export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, id?: string, mode: "strict" | "public" = "strict", includeBacklog = true) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql`SELECT ${sql.literal(catalogColumns)} FROM tasks
+    ${id === undefined ? sql.literal(backlogFilter(ctx, includeBacklog)) : sql`WHERE id = ${id}`} ORDER BY id`;
+  const tasks = yield* (mode === "public" ? decodePublicCatalog : decodeCatalog)(rows);
+  if (!tasks.length) return [];
+  const occupancy = yield* readOccupancy(id);
+  return tasks.map((t) => taskPublic(ctx, t, occupancy(t.id)));
+});
+
+/** Only generated tasks need board labels in the snapshot; the site reads other labels from task files. */
+export const readTaskSummaries = Effect.fn("Tasks.summaries")(function* (ctx: Ctx, includeBacklog = false) {
+  const sql = yield* SqlClient.SqlClient;
+  const tasks = yield* decodeSummaries(yield* sql`SELECT ${sql.literal(summaryColumns)} FROM tasks
+    ${sql.literal(backlogFilter(ctx, includeBacklog))} ORDER BY id`);
+  const occupancy = yield* readOccupancy();
+  return tasks.map((t) => {
+    const summary = { id: t.id, ...taskOccupancy(ctx, t, occupancy(t.id)) };
+    if (t.synthetic !== 1) return summary;
+    const targets = parseJson<string[]>(t.targets, []);
+    return {
+      ...summary, title: taskDisplayTitle(t), kind: t.kind, min_tier: t.min_tier,
+      ...(t.skill_track !== "general" && { skill_track: t.skill_track }),
+      ...(targets.length > 0 && { targets }),
+      ...(t.priority !== 0 && { priority: t.priority }),
+    };
   });
+});
+
+/** Synchronous task catalog, including the caller's uncommitted changes. */
+export function allTasksPublic(ctx: Ctx, opts: { backlog?: boolean } = {}) {
+  return runSqlRead(ctx.db, readTaskCatalog(ctx, undefined, "public", opts.backlog !== false));
 }

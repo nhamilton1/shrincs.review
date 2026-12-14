@@ -1,9 +1,11 @@
 // ADR 0035: automatic AI review and designation.
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "@effect/vitest";
+import { Effect, Fiber } from "effect";
+import { TestClock } from "effect/testing";
 import { buildAutoReviewPrompt } from "@shrincs/checker";
 import { autoReviewDeliveryKey, deriveFinding, deriveNodeStatus, isProofRelated, loadRepo, parseAutoReviewOutput, type AutoReviewJob, type RecordFile, type ReviewFrontMatter } from "@shrincs/checker";
-import { AUTO_REVIEW_LIMITS, applyResult, autoReviewStatus, backfill, confirmDesignation, dispatch, failedWithoutUsage, proverVerified, resettleForTest, retryFailed, spend, type AutoReviewRuntime } from "../src/autoreview.ts";
+import { AUTO_REVIEW_LIMITS, applyResult, autoReviewStatus, backfill, confirmDesignation, dispatch, dispatchReviews, failedWithoutUsage, proverVerified, resettleForTest, retryFailed, spend, type AutoReviewRuntime } from "../src/autoreview.ts";
 import { allAudit } from "../src/audit.ts";
 import { all, get, openDb } from "../src/db.ts";
 import { makeCtx } from "../src/context.ts";
@@ -271,6 +273,125 @@ describe("auto-review provider rejection and retry (session 23)", () => {
   const throwing = (e: () => Error): ModelProvider => ({ name: "bedrock", model: "us.anthropic.claude-opus-5-5", complete: async () => { throw e(); } });
   const jobRow = (env: ReturnType<typeof setup>["env"], id: string) => get<{ state: string; actual_micros: number; reserved_micros: number; error: string | null }>(env.ctx.db, "SELECT * FROM auto_review_jobs WHERE id = ?", id)!;
 
+  it.each([
+    { code: "ETIMEDOUT" }, { code: "EPIPE", $metadata: { httpStatusCode: 400 } }, { name: "TimeoutError" },
+    { $metadata: { httpStatusCode: 503 }, name: "ValidationException" }, {},
+    { name: "AccessDeniedException", code: "ECONNRESET", $metadata: { httpStatusCode: 403, attempts: 1 } },
+    { name: "TimeoutError", code: "ResourceNotFoundException", $metadata: { httpStatusCode: 404, attempts: 1 } },
+    { name: "AccessDeniedException", $metadata: { httpStatusCode: 403, attempts: 2 } },
+    { name: "AccessDeniedException", $metadata: { httpStatusCode: 400, attempts: 1 } },
+    { name: "ResourceNotFoundException", $metadata: { httpStatusCode: 404 } },
+    { $metadata: { httpStatusCode: 403, attempts: 1 } },
+    { name: "TooManyRequestsException", $metadata: { httpStatusCode: 429, attempts: 2 } },
+  ])("does not retry a possibly accepted Event: %j", async (details) => {
+    const s = setup();
+    const { ctx } = s.env;
+    ctx.autoReview!.invoke = async (_, job) => {
+      s.jobs.push(job);
+      throw Object.assign(new Error("connection failed after 400 ms (413 bytes)"), details);
+    };
+    const [job] = await queueAndDispatch(s, "finding");
+    await dispatch(ctx);
+    expect(s.jobs).toHaveLength(1);
+    expect(s.lines).toEqual([`ALERT auto-review-failed ${JSON.stringify({ job: job!.job_id, object: job!.object, stage: "invoke", kind: "uncertain" })}`]);
+    expect(jobRow(s.env, job!.job_id)).toMatchObject({ state: "dispatched", reserved_micros: 2_000_000 });
+    applyResult(ctx, { job_id: job!.job_id, ok: false, cost_micros: 87 }, "late");
+    expect(spend(ctx).day_micros).toBe(87);
+  });
+
+  it.each([
+    { name: "TooManyRequestsException" }, { $metadata: { httpStatusCode: 429 } }, { code: "ECONNREFUSED" },
+    { name: "AccessDeniedException", $metadata: { httpStatusCode: 403, attempts: 1 } },
+    { name: "ResourceNotFoundException", $metadata: { httpStatusCode: 404, attempts: 1 } },
+  ])("releases a known transient rejection for a later sweep: %j", async (details) => {
+    const s = setup();
+    const { ctx } = s.env;
+    ctx.autoReview!.maxInFlight = 1;
+    ctx.autoReview!.invoke = async (_, job) => {
+      s.jobs.push(job);
+      if (s.jobs.length === 1) throw Object.assign(new Error("not delivered"), details);
+    };
+    const [job] = await queueAndDispatch(s, "finding");
+    expect(s.jobs).toHaveLength(1);
+    expect(s.lines).toEqual([`ALERT auto-review-failed ${JSON.stringify({ job: job!.job_id, object: job!.object, stage: "invoke", kind: "transient" })}`]);
+    expect(jobRow(s.env, job!.job_id)).toMatchObject({ state: "queued", reserved_micros: 0, actual_micros: 0 });
+    expect(spend(ctx).day_micros).toBe(0);
+    expect((await dispatch(ctx)).dispatched).toEqual([job!.job_id]);
+  });
+
+  it("rejects an operational dispatch failure without releasing an accepted event", async () => {
+    const { env, jobs } = setup();
+    backfill(env.ctx, { kind: "finding" }, "operator:test", "bf");
+    env.ctx.db.exec(`CREATE TRIGGER reject_audit BEFORE INSERT ON audit
+      WHEN NEW.op = 'auto-review.dispatch' BEGIN SELECT RAISE(ABORT, 'audit failed'); END`);
+    await expect(dispatch(env.ctx)).rejects.toBeDefined();
+    await dispatch(env.ctx);
+    expect(jobs).toHaveLength(1);
+    expect(spend(env.ctx).day_micros).toBe(2_000_000);
+  });
+
+  it.effect("an ambiguous invoke deadline keeps the reservation and accepts a late result exactly once", () =>
+    Effect.gen(function* () {
+      const { env, jobs } = setup();
+      const { ctx } = env;
+      let signal: AbortSignal | undefined;
+      ctx.autoReview!.invoke = (_, job, cancellation) => {
+        jobs.push(job);
+        signal = cancellation;
+        return new Promise(() => {});
+      };
+      backfill(ctx, { kind: "finding" }, "operator:test", "bf");
+      const pass = yield* Effect.forkScoped(dispatchReviews(ctx));
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(pass);
+      expect(signal?.aborted).toBe(true);
+      yield* dispatchReviews(ctx);
+      expect(jobs).toHaveLength(1);
+      expect(spend(ctx).day_micros).toBe(2_000_000);
+      const result = { job_id: jobs[0]!.job_id, ok: false, error: "model failure", cost_micros: 123 };
+      applyResult(ctx, result, "first");
+      expect(applyResult(ctx, result, "duplicate")).toMatchObject({ ignored: true });
+      expect(spend(ctx).day_micros).toBe(123);
+      expect(allAudit(ctx.db).filter((e) => e.op === "auto-review.fail")).toHaveLength(1);
+    }));
+
+  it.each(["service busy", "413 RequestEntityTooLarge"])("an early result survives a late invoke error: %s", async (message) => {
+    const s = setup();
+    const { ctx } = s.env;
+    ctx.autoReview!.invoke = async (_, job) => {
+      s.jobs.push(job);
+      applyResult(ctx, { job_id: job.job_id, ok: false, error: "settled", cost_micros: 42 }, "first");
+      throw new Error(message);
+    };
+    const [job] = await queueAndDispatch(s, "finding");
+    await dispatch(ctx);
+    expect(s.jobs).toHaveLength(1);
+    expect(jobRow(s.env, job!.job_id)).toMatchObject({ state: "auto-review-failed", actual_micros: 42, error: "settled" });
+    expect(spend(ctx).day_micros).toBe(42);
+  });
+
+  it("overlapping sweeps cannot invoke the same queued row twice", async () => {
+    const { env, jobs } = setup();
+    backfill(env.ctx, {}, "operator:test", "bf");
+    await Promise.all([dispatch(env.ctx), dispatch(env.ctx)]);
+    expect(jobs.length).toBeGreaterThan(1);
+    expect(new Set(jobs.map((j) => j.job_id)).size).toBe(jobs.length);
+    expect(spend(env.ctx).day_micros).toBe(2_000_000 * jobs.length);
+  });
+
+  it("a transient rejection releases the claim and stops until the next sweep", async () => {
+    const s = setup();
+    const { ctx } = s.env;
+    ctx.autoReview!.invoke = async (_, job) => {
+      s.jobs.push(job);
+      if (s.jobs.length === 1) throw new Error("service busy");
+    };
+    const [job] = await queueAndDispatch(s);
+    expect(s.jobs).toHaveLength(1);
+    expect(spend(ctx).day_micros).toBe(0);
+    expect((await dispatch(ctx)).dispatched).toContain(job!.job_id);
+  });
+
   it("a call rejected before inference books zero spend and releases the reservation", async () => {
     const s = setup();
     const [job] = await queueAndDispatch(s, "finding");
@@ -457,6 +578,17 @@ describe("two-stage cumulative swarm + Claude review & scaling guards (2026-12-1
     expect(post.verified_severity).toBe("medium");
     expect(post.designation?.applied).toBe(true);
     expect(post.designation?.overturned).toBe(false);
+  });
+
+  it("accounts for the current invoke on shutdown without reserving the next queued item", async () => {
+    const { env: { ctx } } = setup();
+    backfill(ctx, {}, "operator:test", "bf");
+    const shutdown = new AbortController();
+    ctx.autoReview!.invoke = async () => shutdown.abort();
+    const result = await dispatch(ctx, shutdown.signal);
+    expect(result.dispatched).toHaveLength(1);
+    expect(spend(ctx).day_micros).toBe(2_000_000);
+    expect(all(ctx.db, "SELECT id FROM auto_review_jobs WHERE state = 'queued' AND reserved_micros = 0").length).toBeGreaterThan(0);
   });
 
   it("caps in-flight dispatches at maxInFlight and does not wedge the queue on permanent invoke rejections", async () => {

@@ -1,28 +1,30 @@
 import { AUTO_REVIEW_VERDICTS, CITATION_CHECKS, SEVERITIES } from "@shrincs/checker";
-import { Effect, Schema } from "effect";
-import { HttpServerResponse } from "effect/http";
+import { Effect, Layer, Schema } from "effect";
+import { publicProjectionJson } from "./http-public-projection.ts";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
 import { SchemaJITCompiler } from "effect/schema";
 import { allDesignations, designationRow, publicDesignation } from "./autoreview.ts";
 import type { Ctx } from "./context.ts";
-import { CurrentRequest, commonErrors } from "./http-boundary.ts";
-import { queueSnapshot } from "./internal.ts";
+import { CurrentRequest } from "./http-boundary.ts";
+import { readErrors } from "./http-read-errors.ts";
+import { TaskReads, taskReadLayer } from "./task-reads.ts";
 import { protocolInfo, statusObject } from "./snapshot.ts";
-import { allTasksPublic, taskPublic, taskRow } from "./tasks.ts";
 import { iso } from "./util.ts";
 
 const nullableString = Schema.NullOr(Schema.String);
+const optionalNullableNumber = Schema.optionalKey(Schema.NullOr(Schema.Number));
 const strings = Schema.Array(Schema.String);
 const Task = Schema.Struct({
   id: Schema.String, kind: Schema.String, title: Schema.String, state: Schema.String,
-  slots: Schema.Number, active: Schema.Int, fulfilled: Schema.Int,
+  backlog: Schema.optionalKey(Schema.Literal(true)),
+  slots: Schema.Int, active: Schema.Int, fulfilled: Schema.Int,
   holders: Schema.Array(Schema.Struct({ id: Schema.Int, login: Schema.String, lease: Schema.String })),
   flagged: Schema.Boolean, skill_track: Schema.String, min_tier: Schema.String, tools_needed: strings,
-  priority: Schema.Number, points_basis: Schema.String, targets: strings, baseline: Schema.String,
+  priority: Schema.Finite, points_basis: Schema.String, targets: strings, baseline: Schema.String,
   synthetic: Schema.Boolean, subject: nullableString, available_at: Schema.String, path: nullableString,
 });
 const Tasks = Schema.Struct({ generated_at: Schema.String, tasks: Schema.Array(Task) });
-// Keep this array JSON-native so HttpApi's JSON codec reuses the compiled schema.
+// Compile the large array for the public projection check.
 SchemaJITCompiler.enable(Tasks.fields.tasks.ast);
 
 const openCounts = { open_tasks: Schema.Int, open_slots: Schema.Int };
@@ -36,11 +38,11 @@ const Protocol = Schema.Struct({
   minisign_key_id: nullableString, url: Schema.String,
 });
 
-const optionalNullableNumber = Schema.optionalKey(Schema.NullOr(Schema.Number));
 // Policies publish additional, version-specific limits alongside the required fields.
 const TierLimits = Schema.StructWithRest(Schema.Struct({
   leases: optionalNullableNumber, open_prs: optionalNullableNumber, submissions_per_day: optionalNullableNumber,
 }), [Schema.JsonObject]);
+const RatesVersion = Schema.Struct({ limits: Schema.Struct({ rates: Schema.Struct({ version: Schema.String }) }) });
 const Status = Schema.Struct({
   generated_at: Schema.String,
   components: Schema.Array(Schema.Struct({ name: Schema.String, state: Schema.Literals(["ok", "degraded", "down", "paused"]) })),
@@ -54,7 +56,7 @@ const Status = Schema.Struct({
     tiers: Schema.Record(Schema.String, TierLimits),
     rates: Schema.StructWithRest(Schema.Struct({ version: Schema.String }), [Schema.JsonObject]),
     leases: Schema.Struct({
-      ttl_hours: Schema.Record(Schema.String, Schema.Number), max_extensions: optionalNullableNumber,
+      ttl_hours: Schema.Record(Schema.String, Schema.Finite), max_extensions: optionalNullableNumber,
       grace_minutes: optionalNullableNumber, hoarding: Schema.StructWithRest(Schema.Struct({
         cannot_assess_per_24h: optionalNullableNumber, cooldown_hours: optionalNullableNumber, expiries_per_7d: optionalNullableNumber,
         non_submitted_releases_per_7d: optionalNullableNumber, slot_penalty_days: optionalNullableNumber, min_slots: optionalNullableNumber,
@@ -100,51 +102,53 @@ const byId = { id: Schema.String };
 /** Public catalog reads, including cacheable resource misses. */
 export const api = HttpApi.make("CatalogApi").add(
   HttpApiGroup.make("catalog").add(
-    HttpApiEndpoint.get("tasks", "/api/v1/tasks", { query: { kind: filter, state: filter }, success: Tasks, error: commonErrors }),
-    HttpApiEndpoint.get("task", "/api/v1/tasks/:id", { params: byId, success: Task, error: [NotFound, ...commonErrors] }),
-    HttpApiEndpoint.get("queue", "/api/v1/queue", { success: Queue, error: commonErrors }),
+    HttpApiEndpoint.get("tasks", "/api/v1/tasks", { query: { kind: filter, state: filter }, success: Tasks, error: readErrors }),
+    HttpApiEndpoint.get("task", "/api/v1/tasks/:id", { params: byId, success: Task, error: [NotFound, ...readErrors] }),
+    HttpApiEndpoint.get("queue", "/api/v1/queue", { success: Queue, error: readErrors }),
     HttpApiEndpoint.get("protocol", "/api/v1/protocol/:version", {
-      params: { version: Schema.String }, success: Protocol, error: [NotFound, ...commonErrors],
+      params: { version: Schema.String }, success: Protocol, error: [NotFound, ...readErrors],
     }),
-    HttpApiEndpoint.get("status", "/api/v1/status", { success: Status, error: commonErrors }),
-    HttpApiEndpoint.get("designations", "/api/v1/designations", { success: Designations, error: commonErrors }),
+    HttpApiEndpoint.get("status", "/api/v1/status", { success: Status, error: readErrors }),
+    HttpApiEndpoint.get("designations", "/api/v1/designations", { success: Designations, error: readErrors }),
     HttpApiEndpoint.get("designation", "/api/v1/designations/:id", {
-      params: byId, success: Designation, error: [NotFound, ...commonErrors],
+      params: byId, success: Designation, error: [NotFound, ...readErrors],
     }),
   ),
 );
 
 const missing = (reason: typeof NotFound.Type.reason) => Effect.fail({ error: "invalid-input", reason } as const);
 
-// Policy and citation keys follow the source documents' order, not the schema's.
-function orderedJson(schema: Schema.Constraint, value: unknown) {
-  Schema.asserts(schema, value);
-  return HttpServerResponse.jsonUnsafe(value);
-}
-
 /** Reuse bulk projections so listing tasks never queries individual holders or slots. */
-export const layer = (ctx: Ctx) => HttpApiBuilder.group(api, "catalog", (handlers) => handlers
-  .handle("tasks", () => Effect.map(CurrentRequest, ({ query }) => {
+export const layer = (ctx: Ctx) => HttpApiBuilder.group(api, "catalog", (handlers) => Effect.gen(function* () {
+  const reads = yield* TaskReads;
+  return handlers
+  .handle("tasks", ({ endpoint }) => Effect.gen(function* () {
+    const { query } = yield* CurrentRequest;
     // The cache key and filters both take the first occurrence, including an empty value.
     const kind = query.get("kind");
     const state = query.get("state");
-    let tasks = allTasksPublic(ctx);
+    let tasks = yield* Effect.orDie(reads.catalog());
     if (kind || state) tasks = tasks.filter((t) => (!kind || t.kind === kind) && (!state || t.state === state));
-    return { generated_at: iso(ctx.now()), tasks };
+    return publicProjectionJson(endpoint, { generated_at: iso(ctx.now()), tasks });
   }))
-  .handle("task", ({ params }) => Effect.suspend(() => {
-    const task = taskRow(ctx, params.id);
-    return task ? Effect.succeed(taskPublic(ctx, task)) : missing("not-found: task");
+  .handle("task", ({ endpoint, params }) => Effect.gen(function* () {
+    const [task] = yield* Effect.orDie(reads.catalog(params.id));
+    return task ? publicProjectionJson(endpoint, task) : yield* missing("not-found: task");
   }))
-  .handle("queue", () => Effect.sync(() => queueSnapshot(ctx)))
+  .handle("queue", ({ endpoint }) => Effect.map(Effect.orDie(reads.queue), (queue) => publicProjectionJson(endpoint, queue)))
   .handle("protocol", ({ params }) => Effect.suspend(() => {
     const protocol = protocolInfo(ctx, params.version);
     return protocol ? Effect.succeed(protocol) : missing("not-found: protocol version");
   }))
-  .handle("status", () => Effect.sync(() => orderedJson(Status, statusObject(ctx))))
-  .handle("designations", () => Effect.sync(() => orderedJson(Designations, { designations: allDesignations(ctx) })))
-  .handle("designation", ({ params }) => Effect.suspend(() => {
+  .handle("status", ({ endpoint }) => Effect.sync(() => {
+    const status = statusObject(ctx);
+    // A malformed rates version invalidates the contract; policy extensions remain public.
+    Schema.asserts(RatesVersion, status);
+    return publicProjectionJson(endpoint, status);
+  }))
+  .handle("designations", ({ endpoint }) => Effect.sync(() => publicProjectionJson(endpoint, { designations: allDesignations(ctx) })))
+  .handle("designation", ({ endpoint, params }) => Effect.suspend(() => {
     const designation = publicDesignation(designationRow(ctx, params.id));
-    return designation ? Effect.succeed(orderedJson(Designation, designation)) : missing("not-found: designation");
-  })),
-);
+    return designation ? Effect.succeed(publicProjectionJson(endpoint, designation)) : missing("not-found: designation");
+  }));
+})).pipe(Layer.provide(taskReadLayer(ctx)));

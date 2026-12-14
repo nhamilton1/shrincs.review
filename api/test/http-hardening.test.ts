@@ -108,7 +108,7 @@ describe("requestPath percent-escape synthesis hardening (C02)", () => {
 });
 
 describe("error logging and typed-failure middleware coverage (C08, #4905225709)", () => {
-  it("logs formatted SchemaIssue field path when Schema.asserts fails on a response", async () => {
+  it("logs only the declared field path when Schema.asserts fails on a response", async () => {
     const env = makeEnv();
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
@@ -116,12 +116,7 @@ describe("error logging and typed-failure middleware coverage (C08, #4905225709)
       const res = await env.req("GET", "/api/v1/status");
       expect(res.status).toBe(503);
       expect(await res.json()).toEqual({ error: "unavailable", reason: "internal-error" });
-      expect(errorSpy).toHaveBeenCalledTimes(1);
-      const [formatted, thrown] = errorSpy.mock.calls[0] ?? [];
-      expect(typeof formatted).toBe("string");
-      expect(formatted).toContain("Expected string");
-      expect(formatted).toContain('["rates"]["version"]');
-      expect(thrown).toBeInstanceOf(Error);
+      expect(errorSpy.mock.calls).toEqual([["http.schema_mismatch", "$.limits.rates.version"]]);
     } finally {
       errorSpy.mockRestore();
     }
@@ -129,7 +124,8 @@ describe("error logging and typed-failure middleware coverage (C08, #4905225709)
 
   it("applies security headers to every non-interrupt typed failure escaping a route", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const decodeFail = Schema.decodeUnknownEffect(Schema.Struct({ id: Schema.String }))({ id: 42 });
+    const rows = Schema.Array(Schema.Record(Schema.String, Schema.Struct({ id: Schema.Int })));
+    const decodeFail = Schema.decodeUnknownEffect(rows)([{ "private-key": { id: "private-value" } }]);
     const routes = Layer.mergeAll(
       HttpRouter.add("GET", "/api/v1/admin/sql-fail", Effect.fail(new CustomSqlError({ message: "sqlite busy" }))),
       HttpRouter.add("GET", "/api/v1/admin/schema-fail", decodeFail.pipe(Effect.as(HttpServerResponse.empty()))),
@@ -150,6 +146,10 @@ describe("error logging and typed-failure middleware coverage (C08, #4905225709)
         expect(res.headers.get("referrer-policy")).toBe("no-referrer");
         expect(await res.json()).toEqual({ error: "unavailable", reason: "internal-error" });
       }
+      expect(errorSpy.mock.calls).toEqual([
+        [expect.any(CustomSqlError)],
+        ["http.schema_mismatch", "$[0][*].id"],
+      ]);
     } finally {
       errorSpy.mockRestore();
       await dispose();

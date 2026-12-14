@@ -8,7 +8,11 @@ import { clusters, mode } from "./controls.ts";
 import { all, get, run } from "./db.ts";
 import { leaseRow, type LeaseRow } from "./leases.ts";
 import { effectiveTier, isConflicted, isMaintainer, type PersonRow } from "./people.ts";
-import { UNBOUNDED, allSlotCounts, singleAnswerKinds, withheldSets, type TaskRow } from "./tasks.ts";
+import { Effect, Schema } from "effect";
+import { SqlClient } from "effect/sql";
+import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
+import { PublicTaskSlots } from "./task-slots.ts";
+import { UNBOUNDED, readSlotCounts, singleAnswerKinds, withheldSets } from "./tasks.ts";
 import { ApiError, DAY, iso } from "./util.ts";
 import { taskWindow } from "./window.ts";
 
@@ -23,32 +27,42 @@ export interface QueueKind {
   unbounded_tasks: number;
 }
 
-export function queueSnapshot(ctx: Ctx): { generated_at: string; mode: string; open_tasks: number; open_slots: number; active_leases: number; kinds: QueueKind[] } {
+const decodeQueueTasks = decodeSqlRows(Schema.Struct({ id: Schema.String, kind: Schema.String, slots: PublicTaskSlots }));
+
+/** Active leases include tasks outside the available queue, even when leasing is paused. */
+export const readQueue = Effect.fn("Tasks.queue")(function* (ctx: Ctx) {
+  const sql = yield* SqlClient.SqlClient;
   const now = iso(ctx.now());
   const byKind = new Map<string, QueueKind>();
-  const countsMap = allSlotCounts(ctx);
+  const countsMap = yield* readSlotCounts();
   const strictKinds = new Set(singleAnswerKinds(ctx));
   const strict = strictKinds.size ? withheldSets(ctx) : null;
-  // With the active task window on (ADR 0041) the queue is what is on offer: backlog tasks are not read or counted
-  // here; their number is in the status output (`task_window.backlog`).
-  const window = taskWindow(ctx).enabled;
-  for (const t of all<TaskRow>(ctx.db, `SELECT * FROM tasks WHERE base_state = 'open'${window ? " AND backlog = 0" : ""} AND available_at <= ? ORDER BY id`, now)) {
+  const onOffer = sql.literal(taskWindow(ctx).enabled ? "AND backlog = 0" : "");
+  const tasks = yield* decodeQueueTasks(yield* sql`SELECT id, kind, slots FROM tasks
+    WHERE base_state = 'open' ${onOffer} AND available_at <= ${now} ORDER BY id`);
+  for (const t of tasks) {
     const counts = countsMap.get(t.id) ?? { active: 0, fulfilled: 0 };
-    if (t.slots !== UNBOUNDED && counts.active + counts.fulfilled >= t.slots) continue;
+    if (t.slots !== UNBOUNDED && counts.active + counts.fulfilled >= Number(t.slots)) continue;
     const isStrict = strictKinds.has(t.kind);
     if (isStrict && strict && (strict.answered.has(t.id) || strict.inReview.has(t.id) || strict.held.has(t.id))) continue;
     const k = byKind.get(t.kind) ?? { kind: t.kind, open_tasks: 0, open_slots: 0, unbounded_tasks: 0 };
     k.open_tasks++;
     if (t.slots === UNBOUNDED) k.unbounded_tasks++;
-    else k.open_slots += isStrict ? 1 : Math.max(0, t.slots - counts.active - counts.fulfilled);
+    else k.open_slots += isStrict ? 1 : Math.max(0, Number(t.slots) - counts.active - counts.fulfilled);
     byKind.set(t.kind, k);
   }
   const kinds = [...byKind.values()].sort((a, b) => (a.kind < b.kind ? -1 : 1));
-  const active = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM leases WHERE state = 'active'")?.n ?? 0;
+  let active = 0;
+  for (const counts of countsMap.values()) active += counts.active;
   return {
     generated_at: now, mode: mode(ctx), open_tasks: kinds.reduce((s, k) => s + k.open_tasks, 0), open_slots: kinds.reduce((s, k) => s + k.open_slots, 0),
     active_leases: active, kinds,
   };
+});
+
+/** Synchronous queue summary for domain callers. */
+export function queueSnapshot(ctx: Ctx) {
+  return runSqlRead(ctx.db, readQueue(ctx));
 }
 
 // ---- POST /internal/approvals/involvement -------------------------------------------------------------

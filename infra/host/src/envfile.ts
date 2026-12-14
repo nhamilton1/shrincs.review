@@ -38,7 +38,7 @@ export function parseSecretArns(v: string | undefined): [string, string][] {
   return out;
 }
 
-/** Required API secrets (api/src/server.ts `need(...)`). GITHUB_APP_READ_TOKEN is optional. */
+/** Required API secrets (api/src/api-config.ts `requiredSecret`). GITHUB_APP_READ_TOKEN is optional. */
 export const REQUIRED_SECRETS = ["GITHUB_CLIENT_SECRET", "INTERNAL_HMAC_KEY", "ADDRESS_HASH_KEY", "BOT_REQUEST_KEY"] as const;
 
 export function renderSecretsEnv(values: [string, string][]): string {

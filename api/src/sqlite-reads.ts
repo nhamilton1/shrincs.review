@@ -1,7 +1,20 @@
-import { Effect, Layer, Stream } from "effect";
+import { SchemaJITCompiler } from "effect/schema";
+import { Effect, Layer, Schema, Stream } from "effect";
 import { Reactivity } from "effect/reactivity";
 import { SqlClient, type SqlConnection, SqlError, Statement } from "effect/sql";
 import type { Db } from "./db.ts";
+
+/** Compile a bulk read once; decode the entire result without creating a fiber per row. */
+export function decodeSqlRows<A>(row: Schema.Decoder<A>) {
+  const rows = Schema.Array(row);
+  SchemaJITCompiler.enable(rows.ast);
+  return Schema.decodeUnknownEffect(rows);
+}
+
+/** Synchronous domain callers, including callers inside db.tx, borrow the same connection. */
+export function runSqlRead<A, E>(db: Db, read: Effect.Effect<A, E, SqlClient.SqlClient>): A {
+  return Effect.runSync(read.pipe(Effect.provide(sqliteReadLayer(db))));
+}
 
 const unsupported = new SqlError.SqlError({
   reason: new SqlError.UnknownError({

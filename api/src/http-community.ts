@@ -2,7 +2,8 @@ import { Effect, Schema } from "effect";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
 import { SchemaJITCompiler } from "effect/schema";
 import type { Ctx } from "./context.ts";
-import { commonErrors } from "./http-boundary.ts";
+import { publicProjectionJson } from "./http-public-projection.ts";
+import { readErrors } from "./http-read-errors.ts";
 import {
   allEntries, contextIndex, ENTRY_KINDS, IMPLEMENTER_LABEL, readIndex, snapshotSection, subjectView,
 } from "./implementers.ts";
@@ -25,11 +26,11 @@ const Entry = Schema.Struct({
   round_task: nullableText, at: Schema.String, body: Envelope,
 });
 const Entries = Schema.Array(Entry);
-// ContentSync can introduce new follow-up kinds, severities, or states before the API binary restarts.
 const FollowUps = Schema.Array(Schema.Struct({
-  id: Schema.String, source: Schema.String, state: Schema.String,
+  id: Schema.String, source: Schema.String,
+  state: Schema.Literals(["proposed", "open", "investigating", "produced-findings", "null-result", "dropped"]),
   promoted_to: nullableText, suggested_kind: Schema.String, severity_guess: nullableText,
-  targets: strings, credited: Schema.Array(Schema.Number), created: Schema.String, points: Schema.Literal(0),
+  targets: strings, credited: Schema.Array(Schema.Int), created: Schema.String, points: Schema.Literal(0),
   title: Envelope, question: Envelope, why: Envelope,
 }));
 const PriorityProposals = Schema.Array(Schema.Struct({
@@ -95,35 +96,39 @@ export const api = HttpApi.make("CommunityApi").add(
   HttpApiGroup.make("community").add(
     HttpApiEndpoint.get("followUps", "/api/v1/follow-ups", {
       success: Schema.Struct({ generated_at: Schema.String, follow_ups: FollowUps, priority_proposals: PriorityProposals }),
-      error: commonErrors,
+      error: readErrors,
     }),
-    HttpApiEndpoint.get("implementer", "/api/v1/implementer", { success: Implementer, error: commonErrors }),
+    HttpApiEndpoint.get("implementer", "/api/v1/implementer", { success: Implementer, error: readErrors }),
     HttpApiEndpoint.get("subject", "/api/v1/implementer/subjects/:id", {
-      params: { id: Schema.String }, success: Subject, error: commonErrors,
+      params: { id: Schema.String }, success: Subject, error: readErrors,
     }),
     HttpApiEndpoint.get("questions", "/api/v1/questions", {
       success: Schema.Struct({ generated_at: Schema.String, questions: Questions, ask: Ask }),
-      error: commonErrors,
+      error: readErrors,
     }),
-    HttpApiEndpoint.get("focus", "/api/v1/implementer/focus", { success: Schema.Struct({ proposals: Entries }), error: commonErrors }),
+    HttpApiEndpoint.get("focus", "/api/v1/implementer/focus", { success: Schema.Struct({ proposals: Entries }), error: readErrors }),
     HttpApiEndpoint.get("contextIndex", "/api/v1/implementer/context-index", {
       success: Schema.Struct({ generated_at: Schema.String, context: ContextIndex }),
-      error: commonErrors,
+      error: readErrors,
     }),
   ),
 );
 
 /** Reuse the snapshot projections so public reads share their ordering, live state and envelope boundaries. */
 export const layer = (ctx: Ctx) => HttpApiBuilder.group(api, "community", (handlers) => handlers.handleAll({
-  followUps: () => Effect.sync(() => ({
+  followUps: ({ endpoint }) => Effect.sync(() => publicProjectionJson(endpoint, {
     generated_at: iso(ctx.now()), follow_ups: followUpItems(ctx),
     priority_proposals: allEntries(ctx, "kind = 'focus'").map((e) => ({
       ...e, state: e.round_task ? "open" : "proposed", task: e.round_task, priority: true,
     } as const)),
   })),
-  implementer: () => Effect.sync(() => ({ generated_at: iso(ctx.now()), ...snapshotSection(ctx), reads: readIndex() })),
-  subject: ({ params }) => Effect.sync(() => subjectView(ctx, params.id)),
-  questions: () => Effect.sync(() => ({ generated_at: iso(ctx.now()), questions: questionViews(ctx), ask: howToAsk(ctx) })),
-  focus: () => Effect.sync(() => ({ proposals: allEntries(ctx, "kind = 'focus'") })),
+  implementer: ({ endpoint }) => Effect.sync(() => publicProjectionJson(endpoint, {
+    generated_at: iso(ctx.now()), ...snapshotSection(ctx), reads: readIndex(),
+  })),
+  subject: ({ endpoint, params }) => Effect.sync(() => publicProjectionJson(endpoint, subjectView(ctx, params.id))),
+  questions: ({ endpoint }) => Effect.sync(() => publicProjectionJson(endpoint, {
+    generated_at: iso(ctx.now()), questions: questionViews(ctx), ask: howToAsk(ctx),
+  })),
+  focus: ({ endpoint }) => Effect.sync(() => publicProjectionJson(endpoint, { proposals: allEntries(ctx, "kind = 'focus'") })),
   contextIndex: () => Effect.sync(() => ({ generated_at: iso(ctx.now()), context: contextIndex(ctx) })),
 }));

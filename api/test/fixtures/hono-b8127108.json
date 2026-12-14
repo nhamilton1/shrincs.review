@@ -1,0 +1,185 @@
+[
+  {
+    "method": "HEAD",
+    "path": "/api/v1/status",
+    "status": 200,
+    "headers": {
+      "cache-control": "public, max-age=15",
+      "content-type": "application/json",
+      "x-content-type-options": "nosniff",
+      "x-request-id": "<request-id>",
+      "x-robots-tag": "noindex, nofollow"
+    },
+    "body": ""
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/tasks?kind=area-review&kind=unknown&state=open",
+    "status": 200,
+    "headers": {
+      "cache-control": "public, max-age=15",
+      "content-type": "application/json",
+      "x-content-type-options": "nosniff",
+      "x-request-id": "<request-id>"
+    },
+    "body": "{\"generated_at\":\"2026-12-10T12:00:00.000Z\",\"tasks\":[{\"id\":\"TASK-000001\",\"kind\":\"area-review\",\"title\":\"Area review of the signing state machine\",\"state\":\"open\",\"slots\":2,\"active\":0,\"fulfilled\":0,\"holders\":[],\"flagged\":false,\"skill_track\":\"cryptography\",\"min_tier\":\"T1\",\"tools_needed\":[],\"priority\":5,\"points_basis\":\"by-outcome\",\"targets\":[\"SPC-signing\"],\"baseline\":\"R0\",\"synthetic\":false,\"subject\":null,\"available_at\":\"2026-12-10T12:00:00.000Z\",\"path\":\"tasks/TASK-000001.md\"}]}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/tasks?state=open&kind=area-review&ignored=1",
+    "status": 200,
+    "headers": {
+      "cache-control": "public, max-age=10",
+      "content-type": "application/json",
+      "x-content-type-options": "nosniff",
+      "x-request-id": "<request-id>"
+    },
+    "body": "{\"generated_at\":\"2026-12-10T12:00:00.000Z\",\"tasks\":[{\"id\":\"TASK-000001\",\"kind\":\"area-review\",\"title\":\"Area review of the signing state machine\",\"state\":\"open\",\"slots\":2,\"active\":0,\"fulfilled\":0,\"holders\":[],\"flagged\":false,\"skill_track\":\"cryptography\",\"min_tier\":\"T1\",\"tools_needed\":[],\"priority\":5,\"points_basis\":\"by-outcome\",\"targets\":[\"SPC-signing\"],\"baseline\":\"R0\",\"synthetic\":false,\"subject\":null,\"available_at\":\"2026-12-10T12:00:00.000Z\",\"path\":\"tasks/TASK-000001.md\"}]}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/tasks/TASK%2D000001",
+    "status": 200,
+    "headers": {
+      "cache-control": "public, max-age=15",
+      "content-type": "application/json",
+      "x-content-type-options": "nosniff",
+      "x-request-id": "<request-id>"
+    },
+    "body": "{\"id\":\"TASK-000001\",\"kind\":\"area-review\",\"title\":\"Area review of the signing state machine\",\"state\":\"open\",\"slots\":2,\"active\":0,\"fulfilled\":0,\"holders\":[],\"flagged\":false,\"skill_track\":\"cryptography\",\"min_tier\":\"T1\",\"tools_needed\":[],\"priority\":5,\"points_basis\":\"by-outcome\",\"targets\":[\"SPC-signing\"],\"baseline\":\"R0\",\"synthetic\":false,\"subject\":null,\"available_at\":\"2026-12-10T12:00:00.000Z\",\"path\":\"tasks/TASK-000001.md\"}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/tasks/TASK%2F000001",
+    "status": 404,
+    "headers": {
+      "cache-control": "public, max-age=15",
+      "content-type": "application/json",
+      "x-content-type-options": "nosniff",
+      "x-request-id": "<request-id>"
+    },
+    "body": "{\"error\":\"invalid-input\",\"reason\":\"not-found: task\"}"
+  },
+  {
+    "method": "HEAD",
+    "path": "/api/v1/tasks/missing",
+    "status": 404,
+    "headers": {
+      "cache-control": "public, max-age=15",
+      "content-type": "application/json",
+      "x-content-type-options": "nosniff",
+      "x-request-id": "<request-id>",
+      "x-robots-tag": "noindex, nofollow"
+    },
+    "body": ""
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/status",
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "x-content-type-options": "nosniff",
+      "x-request-id": "<request-id>",
+      "x-robots-tag": "noindex, nofollow"
+    },
+    "body": "{\"error\":\"invalid-input\",\"reason\":\"not-found: route\"}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/mcp",
+    "status": 405,
+    "headers": {
+      "allow": "POST",
+      "cache-control": "no-store",
+      "content-type": "application/json",
+      "x-content-type-options": "nosniff",
+      "x-request-id": "<request-id>"
+    },
+    "body": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"method not allowed: POST JSON-RPC messages to this endpoint\"}}"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/mcp",
+    "status": 406,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json",
+      "x-content-type-options": "nosniff",
+      "x-request-id": "<request-id>",
+      "x-robots-tag": "noindex, nofollow"
+    },
+    "body": "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":\"Not Acceptable: Client must accept both application/json and text/event-stream\"},\"id\":null}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/leases?include_grace=1&include_grace=0",
+    "status": 401,
+    "headers": {
+      "content-type": "application/json",
+      "x-content-type-options": "nosniff",
+      "x-request-id": "<request-id>"
+    },
+    "body": "{\"error\":\"unauthenticated\",\"reason\":\"missing-signature-headers\"}"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/me",
+    "status": 401,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "x-request-id": "<request-id>"
+    },
+    "body": "{\"error\":\"unauthenticated\"}"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/me/profile",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "x-request-id": "<request-id>",
+      "x-robots-tag": "noindex, nofollow"
+    },
+    "body": "{\"capability\":{\"tracks\":[\"cryptography\"],\"tools\":[],\"time_budget_minutes\":null,\"languages\":[]}}"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/me/profile",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json",
+      "idempotent-replayed": "true",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "x-request-id": "<request-id>",
+      "x-robots-tag": "noindex, nofollow"
+    },
+    "body": "{\"capability\":{\"tracks\":[\"cryptography\"],\"tools\":[],\"time_budget_minutes\":null,\"languages\":[]}}"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/me/profile",
+    "status": 409,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "x-request-id": "<request-id>",
+      "x-robots-tag": "noindex, nofollow"
+    },
+    "body": "{\"error\":\"idempotency-conflict\"}"
+  }
+]

@@ -1,0 +1,268 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { Agent, get, type IncomingMessage, request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { beforeAll, expect, it, vi } from "@effect/vitest";
+import { ConfigProvider, Effect, Fiber, Latch, Layer } from "effect";
+import { SqlClient } from "effect/sql";
+import { TestClock, TestConsole } from "effect/testing";
+import * as Workers from "../src/api-workers.ts";
+import * as App from "../src/app.ts";
+import * as Review from "../src/autoreview.ts";
+import { ContentSync, GitHubContentFetcher } from "../src/contentsync.ts";
+import { HttpGitHubClient } from "../src/github.ts";
+import * as Broker from "../src/issuefiler.ts";
+import { serveApi } from "../src/server.ts";
+import * as Reads from "../src/sqlite-reads.ts";
+import { FIXTURE, REAL_ROOT } from "./helpers.ts";
+
+const environment = {
+  CONTENT_ROOT: "",
+  HOST: "127.0.0.1", API_PORT: "0", DB_PATH: ":memory:", CONTENT_SYNC: "0", AUTO_REVIEW: "0",
+  GITHUB_CLIENT_ID: "test-client", GITHUB_CLIENT_SECRET: "test-oauth",
+  INTERNAL_HMAC_KEY: "test-hmac", ADDRESS_HASH_KEY: "test-address", BOT_REQUEST_KEY: "test-bot",
+};
+
+beforeAll(() => {
+  const root = mkdtempSync(join(tmpdir(), "api-runtime-"));
+  cpSync(FIXTURE, root, { recursive: true });
+  cpSync(join(REAL_ROOT, "policy"), join(root, "policy"), { recursive: true });
+  cpSync(join(REAL_ROOT, "config/project.json"), join(root, "config/project.json"));
+  environment.CONTENT_ROOT = root;
+  return () => rmSync(root, { recursive: true, force: true });
+});
+
+it.effect("rejects a failed router build before workers or listen and disposes the app before SQLite", () =>
+  Effect.gen(function* () {
+    const failure = new Error("router SQL layer failed");
+    const reads = vi.spyOn(Reads, "sqliteReadLayer").mockReturnValue(Layer.effect(SqlClient.SqlClient, Effect.die(failure)));
+    const workers = vi.spyOn(Workers, "startApiWorkers");
+    const create = App.createApp;
+    const disposed = vi.fn();
+    const startup = vi.spyOn(App, "createApp").mockImplementation((deps) => {
+      const result = create(deps);
+      const dispose = result.app.dispose;
+      result.app.dispose = async () => {
+        await dispose();
+        disposed(deps.db.isOpen);
+      };
+      return result;
+    });
+    try {
+      const error = yield* Effect.flip(serveApi.pipe(
+        Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord(environment)),
+      ));
+      expect(error).toMatchObject({ cause: failure });
+      expect(workers).not.toHaveBeenCalled();
+      expect(disposed).toHaveBeenCalledWith(true);
+      expect(startup.mock.calls[0]![0].db.isOpen).toBe(false);
+    } finally {
+      startup.mockRestore();
+      workers.mockRestore();
+      reads.mockRestore();
+    }
+  }));
+
+it.effect("unwinds a SIGTERM during router startup without binding or starting workers", () =>
+  Effect.gen(function* () {
+    const terms = process.rawListeners("SIGTERM");
+    const workers = vi.spyOn(Workers, "startApiWorkers");
+    const create = App.createApp;
+    const disposed = vi.fn();
+    const startup = vi.spyOn(App, "createApp").mockImplementation((deps) => {
+      const result = create(deps);
+      const { ready, dispose } = result.app;
+      result.app.ready = async () => {
+        process.rawListeners("SIGTERM").find((listener) => !terms.includes(listener))!();
+        await ready();
+      };
+      result.app.dispose = async () => {
+        await dispose();
+        disposed(deps.db.isOpen);
+      };
+      return result;
+    });
+    try {
+      yield* serveApi.pipe(Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord(environment)));
+      expect(workers).not.toHaveBeenCalled();
+      expect(disposed).toHaveBeenCalledWith(true);
+      expect(startup.mock.calls[0]![0].db.isOpen).toBe(false);
+      expect(process.rawListeners("SIGTERM")).toEqual(terms);
+      expect(yield* TestConsole.logLines).toContain("task api shutting down (SIGTERM)");
+    } finally {
+      startup.mockRestore();
+      workers.mockRestore();
+    }
+  }));
+
+for (const mode of ["SIGTERM", "interrupt", "forced"] as const) {
+  it.effect(`keeps signal guards through ${mode} teardown and releases only idle resources`, () =>
+    Effect.gen(function* () {
+      const terms = process.rawListeners("SIGTERM");
+      const ints = process.rawListeners("SIGINT");
+      const polling = yield* Latch.make();
+      const entered = yield* Latch.make();
+      const release = yield* Latch.make();
+      const stop = vi.fn();
+      let fetch!: (request: Request) => Promise<Response>;
+      vi.stubGlobal("Bun", { serve: (options: { port: number; fetch: typeof fetch }) => {
+        expect(options.port).toBe(0);
+        fetch = options.fetch;
+        return { port: 1234, stop };
+      } });
+      const broker = vi.spyOn(Broker, "lambdaInvoker").mockResolvedValue({ invoke: vi.fn() });
+      const invoker = vi.spyOn(Review, "asyncLambdaInvoker").mockResolvedValue(vi.fn());
+      const draining = yield* Latch.make();
+      const drainContent = ContentSync.prototype.drain;
+      const drain = vi.spyOn(ContentSync.prototype, "drain").mockImplementation(function (this: ContentSync) {
+        draining.openUnsafe();
+        return drainContent.call(this);
+      });
+      const latest = vi.spyOn(GitHubContentFetcher.prototype, "latest").mockImplementation(async () => {
+        polling.openUnsafe();
+        await Effect.runPromise(release.await);
+        return null;
+      });
+      const start = vi.spyOn(HttpGitHubClient.prototype, "startDeviceFlow").mockImplementation(async (signal) => {
+        entered.openUnsafe();
+        await new Promise<void>((resolve) => signal!.addEventListener("abort", () => resolve(), { once: true }));
+        throw new Error("cancelled");
+      });
+      const create = vi.spyOn(App, "createApp");
+      try {
+        const server = yield* Effect.forkScoped(serveApi.pipe(
+          Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord({
+            ...environment, CONTENT_SYNC: "1", CONTENT_STATE_DIR: join(environment.CONTENT_ROOT, "state"),
+            AUTO_REVIEW: "1", AUTO_REVIEW_FUNCTION_NAME: "review", BROKER_REPORTER_FUNCTION_NAME: "broker",
+          })),
+        ));
+        // Binding precedes the boot poll. Wait until the worker really owns in-flight I/O.
+        yield* polling.await;
+        const { app, ctx } = create.mock.results[0]!.value as App.App;
+        const dispose = app.dispose;
+        const disposed = vi.fn();
+        app.dispose = async () => {
+          await dispose();
+          disposed(ctx.db.isOpen);
+        };
+        const request = fetch(new Request("http://localhost/api/v1/auth/device/start", { method: "POST" }));
+        yield* entered.await;
+        expect(latest).toHaveBeenCalledOnce();
+        expect(broker).toHaveBeenCalledOnce();
+        expect(invoker).toHaveBeenCalledOnce();
+        const term = process.rawListeners("SIGTERM").find((listener) => !terms.includes(listener))!;
+        if (mode === "interrupt") yield* Effect.forkScoped(Fiber.interrupt(server));
+        else term();
+        yield* TestClock.adjust("1 second");
+        expect(stop).toHaveBeenCalledOnce();
+        expect(process.rawListeners("SIGTERM")).toContain(term);
+        term();
+        expect(start.mock.calls[0]![0]!.aborted).toBe(true);
+        yield* Effect.promise(() => request);
+        yield* draining.await;
+        expect(drain).toHaveBeenCalledOnce();
+        expect(ctx.db.isOpen).toBe(true);
+        expect(disposed).not.toHaveBeenCalled();
+        if (mode === "forced") yield* TestClock.adjust("5 seconds");
+        else yield* release.open;
+        if (mode === "interrupt") yield* Fiber.await(server);
+        else yield* Fiber.join(server);
+        expect(process.rawListeners("SIGTERM")).toEqual(terms);
+        expect(process.rawListeners("SIGINT")).toEqual(ints);
+        if (mode === "forced") {
+          expect(ctx.db.isOpen).toBe(true);
+          expect(disposed).not.toHaveBeenCalled();
+          yield* release.open;
+          yield* Effect.promise(() => drain.mock.results[0]!.value);
+          yield* Effect.promise(dispose);
+          ctx.db.close();
+        } else {
+          expect(disposed).toHaveBeenCalledWith(true);
+          expect(ctx.db.isOpen).toBe(false);
+        }
+      } finally {
+        yield* release.open;
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+      }
+    }), 10_000);
+}
+
+it.each(["idle keep-alive", "slow POST"])("serves traffic under Bun and exits on SIGTERM (%s)", async (mode) => {
+  const child = spawn("bun", ["--no-env-file", "src/server.ts"], {
+    cwd: new URL("../", import.meta.url),
+    env: { PATH: process.env.PATH, ...environment },
+    timeout: 45_000, killSignal: "SIGKILL",
+  });
+  const closed = once(child, "close");
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  let slow: ReturnType<typeof httpRequest> | undefined;
+  let logs = "";
+  child.stderr.on("data", (data) => { logs += data; });
+  try {
+    const port = await new Promise<number>((resolve, reject) => {
+      child.stdout.on("data", (data) => {
+        logs += data;
+        const match = /task api listening on 127\.0\.0\.1:(\d+)\r?\n/.exec(logs);
+        if (match) resolve(Number(match[1]));
+      });
+      closed.then(() => reject(new Error(`Bun exited before listening: ${logs}`)), reject);
+    });
+    async function request(path: string) {
+      const req = get({ host: environment.HOST, port, path, agent });
+      const response = await new Promise<IncomingMessage>((resolve, reject) => {
+        req.once("response", resolve);
+        req.once("error", reject);
+      });
+      let body = "";
+      for await (const chunk of response) body += chunk;
+      expect(response.statusCode, body).toBe(200);
+      return { req, headers: response.headers, body: JSON.parse(body) };
+    }
+    const health = await request("/healthz");
+    expect(health.body).toEqual({ ok: true });
+    expect(health.headers["cache-control"]).toBe("no-store");
+    const status = await request("/api/v1/status");
+    expect(status.body.protocol.version).toEqual(expect.any(String));
+    expect(status.headers["content-type"]).toMatch(/^application\/json(?:; charset=utf-8)?$/i);
+    expect(status.req.reusedSocket).toBe(true);
+    expect(status.req.socket?.destroyed).toBe(false);
+    if (mode === "slow POST") {
+      // Reuse the established connection. Leave the JSON body incomplete so no
+      // authentication call can run, then round-trip a second socket as a barrier.
+      slow = httpRequest({
+        host: environment.HOST, port, agent, path: "/api/v1/auth/device/poll", method: "POST",
+        headers: { "Content-Type": "application/json", "Content-Length": "100" },
+      });
+      slow.on("error", () => {}); // The server can reset the socket on forced close.
+      await new Promise<void>((resolve, reject) => slow!.write("{", (error) => error ? reject(error) : resolve()));
+      expect(slow.reusedSocket).toBe(true);
+      const health = await fetch(`http://${environment.HOST}:${port}/healthz`);
+      expect(await health.json()).toEqual({ ok: true });
+      expect(slow.destroyed).toBe(false);
+    }
+    const start = performance.now();
+    child.kill("SIGTERM");
+    if (slow) {
+      await new Promise<void>((resolve, reject) => {
+        const check = () => { if (logs.includes("task api shutting down (SIGTERM)")) resolve(); };
+        child.stdout.on("data", check);
+        check();
+        closed.then(() => reject(new Error(`Bun exited before draining: ${logs}`)), reject);
+      });
+      expect(child.kill("SIGTERM")).toBe(true);
+    }
+    expect(await closed, logs).toEqual([0, null]);
+    const elapsed = performance.now() - start;
+    expect(logs).toContain("task api shutting down (SIGTERM)");
+    expect(elapsed).toBeLessThan(8_000);
+    expect(logs).not.toContain("ALERT api-shutdown-failed");
+  } finally {
+    slow?.destroy();
+    agent.destroy();
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await closed;
+  }
+}, 50_000);

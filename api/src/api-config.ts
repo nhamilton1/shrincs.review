@@ -1,55 +1,93 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseKeyring } from "@shrincs/checker";
-import { Config, Console, Effect, Schema } from "effect";
+import { Config, Console, Effect, Predicate, Schema } from "effect";
 import { autoReviewEnabled } from "./autoreview.ts";
 import { bootContentRoot, releaseInfo } from "./contentsync.ts";
 import { defaultConfig } from "./context.ts";
 import { issueFilerEnabled } from "./issuefiler.ts";
 
-const optionalProjectString = Schema.optionalKey(Schema.NullOr(Schema.String));
-const decodeProject = Schema.decodeEffect(Schema.fromJsonString(Schema.Struct({
-  siteOrigin: optionalProjectString,
-  apiBase: optionalProjectString,
-  protocolVersion: optionalProjectString,
-  contentRepo: optionalProjectString,
-  minisignPubkey: optionalProjectString,
-  exceptionTemplate: optionalProjectString,
-})));
-
 const optional = (name: string) => Config.String(name).pipe(Config.withDefault(undefined));
+const optionalNumber = (name: string, valid: (value: number) => boolean) => Effect.gen(function* () {
+  const raw = yield* optional(name);
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (!raw.trim() || !Number.isFinite(value) || !valid(value)) {
+    return yield* Effect.fail(new Error(`invalid environment variable ${name}`));
+  }
+  return value;
+});
+const portNumber = (name: string) => optionalNumber(name, (n) => Number.isInteger(n) && n >= 0 && n <= 65535);
+const syncSeconds = (name: string) => optionalNumber(name, (n) => Number.isFinite(Math.max(0, n) * 1000));
+
+const readKeyring = Effect.fn("ApiConfig.readKeyring")(function* (root: string) {
+  const text = yield* Effect.try({
+    try: () => readFileSync(join(root, "protocol", "signing-keys.json"), "utf8"),
+    catch: (cause) => cause,
+  }).pipe(Effect.catch((cause) => Predicate.hasProperty(cause, "code") && cause.code === "ENOENT"
+    ? Effect.succeed(undefined)
+    : Effect.fail(new Error("cannot read protocol/signing-keys.json"))));
+  if (text === undefined) return [];
+  return yield* Effect.try({
+    try: () => {
+      // parseKeyring drops malformed entries, including an entirely invalid document.
+      const file: unknown = JSON.parse(text);
+      const keys = parseKeyring(text);
+      if (!Predicate.hasProperty(file, "keys") || !Array.isArray(file.keys) || keys.length !== file.keys.length) {
+        throw new Error("invalid keyring");
+      }
+      return keys;
+    },
+    catch: () => new Error("invalid protocol/signing-keys.json"),
+  });
+});
+
+const projectOverrides = Config.all({
+  siteOrigin: optional("SITE_ORIGIN"),
+  apiBase: optional("API_BASE"),
+  protocolVersion: optional("PROTOCOL_VERSION"),
+  contentRepo: optional("CONTENT_REPO"),
+  minisignPubkey: optional("MINISIGN_PUBKEY"),
+});
+const decodeProject = Schema.decodeEffect(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)));
+const projectString = Schema.decodeUnknownEffect(Schema.String.check(Schema.isPattern(/\S/)));
+const nullableString = Schema.decodeUnknownEffect(Schema.NullOr(Schema.String));
+
+// Capture only host overrides: a candidate checkout must supply its own non-overridden defaults.
+const projectReader = Config.map(projectOverrides, (overrides) => Effect.fn("ApiConfig.readProject")(function* (root: string) {
+  const text = yield* Effect.try({
+    try: () => readFileSync(join(root, "config", "project.json"), "utf8"),
+    catch: () => new Error("cannot read config/project.json"),
+  });
+  const file = yield* decodeProject(text).pipe(Effect.mapError(() => new Error("invalid config/project.json")));
+  const invalid = (key: string) => () => new Error(`invalid config/project.json: ${key}`);
+  const required = (key: keyof typeof overrides) =>
+    projectString(overrides[key] ?? file[key]).pipe(Effect.mapError(invalid(key)));
+  return {
+    siteOrigin: yield* required("siteOrigin"),
+    apiBase: yield* required("apiBase"),
+    protocolVersion: yield* required("protocolVersion"),
+    contentRepo: yield* required("contentRepo"),
+    minisignPubkey: yield* nullableString(overrides.minisignPubkey ?? file.minisignPubkey ?? null).pipe(Effect.mapError(invalid("minisignPubkey"))),
+    exceptionTemplate: yield* nullableString(file.exceptionTemplate ?? null).pipe(Effect.mapError(invalid("exceptionTemplate"))),
+  };
+}));
+
 const requiredSecret = (name: string) => Config.schema(Schema.Redacted(Schema.NonEmptyString), name).pipe(
   Effect.mapError((error) => error.cause._tag === "SourceError" ? error : new Error(`missing required environment variable ${name}`)),
 );
-const readConfigFile = (path: string) => Effect.try({
-  try: () => readFileSync(path, "utf8"),
-  catch: (cause) => new Error(`failed to read ${path}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause }),
-});
-const parseFiniteNumber = (name: string, raw: string) => {
-  const trimmed = raw.trim();
-  const value = trimmed.length > 0 ? Number(trimmed) : Number.NaN;
-  if (!Number.isFinite(value)) {
-    return Effect.fail(new Error(`invalid numeric environment variable ${name}: expected a finite number`));
-  }
-  return Effect.succeed(value);
-};
-const resolveProjectString = (envName: string, fieldName: string, fallback: string | null | undefined) =>
-  Effect.gen(function* () {
-    const override = yield* optional(envName);
-    const value = override !== undefined ? override : fallback;
-    if (typeof value !== "string" || value.trim().length === 0) {
-      return yield* Effect.fail(new Error(`missing required configuration ${envName} (or config/project.json ${fieldName})`));
-    }
-    return value;
-  });
 
 // Use the same feature switches and limits as hostctl. Disabling issue filing never disables broker reads.
-const reviewConfig = Config.all({
-  AUTO_REVIEW: optional("AUTO_REVIEW"),
-  AUTO_REVIEW_FUNCTION_NAME: optional("AUTO_REVIEW_FUNCTION_NAME"),
-  AUTO_REVIEW_MODEL: optional("AUTO_REVIEW_MODEL"),
-  AUTO_REVIEW_MAX_IN_FLIGHT: optional("AUTO_REVIEW_MAX_IN_FLIGHT"),
-}).pipe(Config.map(autoReviewEnabled));
+const reviewConfig = Effect.gen(function* () {
+  const env = yield* Config.all({
+    AUTO_REVIEW: optional("AUTO_REVIEW"),
+    AUTO_REVIEW_FUNCTION_NAME: optional("AUTO_REVIEW_FUNCTION_NAME"),
+    AUTO_REVIEW_MODEL: optional("AUTO_REVIEW_MODEL"),
+  });
+  if (!autoReviewEnabled(env)) return null;
+  const max = yield* optionalNumber("AUTO_REVIEW_MAX_IN_FLIGHT", (n) => n >= 1 && n <= Number.MAX_SAFE_INTEGER);
+  return autoReviewEnabled({ ...env, AUTO_REVIEW_MAX_IN_FLIGHT: max?.toString() });
+});
 
 const brokerConfig = Config.all({
   BROKER_REPORTER_FUNCTION_NAME: optional("BROKER_REPORTER_FUNCTION_NAME"),
@@ -70,47 +108,33 @@ export const loadApiConfig = Effect.gen(function* () {
     : { root: releaseRoot, source: "release", sha: releaseInfo(releaseRoot).sha ?? null, date: null };
   const repoRoot = boot.root;
   yield* Console.log(JSON.stringify({ msg: "content.boot", source: boot.source, sha: boot.sha, root: repoRoot }));
-  const projectRaw = yield* readConfigFile(join(repoRoot, "config", "project.json"));
-  const project = yield* decodeProject(projectRaw);
-  const keyring = join(repoRoot, "protocol", "signing-keys.json");
-  const minisignKeys = existsSync(keyring)
-    ? yield* readConfigFile(keyring).pipe(
-      Effect.flatMap((raw) => Effect.try({
-        try: () => parseKeyring(raw),
-        catch: (cause) => new Error(`invalid signing keyring ${keyring}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause }),
-      })),
-    )
-    : [];
-  const quotaRaw = yield* optional("JOB_QUOTA_PER_DAY");
-  const jobQuotaPerDay = quotaRaw === undefined ? undefined : yield* parseFiniteNumber("JOB_QUOTA_PER_DAY", quotaRaw);
+  const readProject = yield* projectReader;
+  const { exceptionTemplate, ...project } = yield* readProject(repoRoot);
+  const quota = yield* optionalNumber("JOB_QUOTA_PER_DAY", (n) => Number.isSafeInteger(n) && n >= 0);
   const config = defaultConfig({
-    siteOrigin: yield* resolveProjectString("SITE_ORIGIN", "siteOrigin", project.siteOrigin),
-    apiBase: yield* resolveProjectString("API_BASE", "apiBase", project.apiBase),
-    protocolVersion: yield* resolveProjectString("PROTOCOL_VERSION", "protocolVersion", project.protocolVersion),
-    contentRepo: yield* resolveProjectString("CONTENT_REPO", "contentRepo", project.contentRepo),
-    minisignPubkey: yield* Config.String("MINISIGN_PUBKEY").pipe(Config.withDefault(project.minisignPubkey ?? null)),
+    ...project,
     adminHttpControls: (yield* optional("ADMIN_HTTP_CONTROLS")) === "1",
-    ...(jobQuotaPerDay === undefined ? {} : { jobQuotaPerDay }),
-    ...(project.exceptionTemplate ? { exceptionTemplate: project.exceptionTemplate } : {}),
-    minisignKeys,
+    ...(quota === undefined ? {} : { jobQuotaPerDay: quota }),
+    ...(exceptionTemplate ? { exceptionTemplate } : {}),
+    minisignKeys: yield* readKeyring(repoRoot),
   });
 
   const dbPath = (yield* optional("DB_PATH")) ?? (yield* optional("DATABASE_PATH")) ?? join(repoRoot, "api", "data", "api.sqlite");
-  // Keep port 0 (ephemeral bind) and the worker's fallback for absent or non-finite intervals.
-  const apiPortRaw = yield* optional("API_PORT");
-  const portRaw = apiPortRaw !== undefined ? apiPortRaw : yield* optional("PORT");
-  const port = portRaw === undefined ? 8080 : yield* parseFiniteNumber(apiPortRaw !== undefined ? "API_PORT" : "PORT", portRaw);
-  const minGapRaw = syncEnabled ? yield* optional("CONTENT_SYNC_MIN_GAP_SECONDS") : undefined;
-  const minGapSeconds = minGapRaw === undefined ? 300 : yield* parseFiniteNumber("CONTENT_SYNC_MIN_GAP_SECONDS", minGapRaw);
+  // Port 0 requests an ephemeral bind. Only validate the effective alias.
+  const port = (yield* portNumber("API_PORT")) ?? (yield* portNumber("PORT")) ?? 8080;
   return {
     config, dbPath, port, repoRoot,
     hostname: yield* Config.String("HOST").pipe(Config.withDefault("0.0.0.0")),
     exportDir: yield* optional("EXPORT_DIR"),
     contentSync: syncEnabled ? {
       stateDir,
-      boot: { ...(boot.sha ? { sha: boot.sha } : {}), ...(boot.date ? { date: boot.date } : {}) },
-      minGapMs: Math.max(0, minGapSeconds) * 1000,
-      intervalSeconds: yield* Config.String("CONTENT_SYNC_INTERVAL_SECONDS").pipe(Config.map(Number), Config.withDefault(undefined)),
+      boot: {
+        ...(boot.sha ? { sha: boot.sha } : {}), ...(boot.date ? { date: boot.date } : {}),
+        // A synced checkout becomes the next boot root. Check both files before publishing it.
+        validateProject: (root: string) => readProject(root).pipe(Effect.andThen(readKeyring(root)), Effect.asVoid),
+      },
+      minGapMs: Math.max(0, (yield* syncSeconds("CONTENT_SYNC_MIN_GAP_SECONDS")) ?? 300) * 1000,
+      intervalSeconds: yield* syncSeconds("CONTENT_SYNC_INTERVAL_SECONDS"),
     } : undefined,
     autoReview: yield* reviewConfig,
     broker: yield* brokerConfig,

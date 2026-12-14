@@ -286,6 +286,7 @@ it.effect("runs worker drain with its own 5 second budget even after HTTP drain 
 
 it.effect("worker drain times out after its own 5 second budget when workers stay stuck", () =>
   Effect.gen(function* () {
+    const retainResources = vi.fn();
     let finishHttp!: () => void;
     const http = new Promise<void>((resolve) => { finishHttp = resolve; });
     const contentSync = {
@@ -295,7 +296,7 @@ it.effect("worker drain times out after its own 5 second budget when workers sta
     };
     const stop = vi.fn(async () => { await http; });
     const server = yield* Effect.forkScoped(Effect.scoped(startApiWorkers({
-      fetch, listen: () => ({ stop }), sweep: vi.fn(), contentSync,
+      fetch, listen: () => ({ stop }), sweep: vi.fn(), contentSync, retainResources,
     })));
     yield* TestClock.adjust("6 seconds");
     finishHttp();
@@ -303,6 +304,7 @@ it.effect("worker drain times out after its own 5 second budget when workers sta
     expect(server.pollUnsafe()).toBeUndefined();
     yield* TestClock.adjust("1 second");
     yield* Fiber.join(server);
+    expect(retainResources).toHaveBeenCalledOnce();
     expect(stop).toHaveBeenCalledExactlyOnceWith();
     expect(yield* TestConsole.logLines).toEqual(["ALERT api-shutdown-failed: worker drain timed out"]);
   }));
@@ -349,4 +351,134 @@ it.effect("forces shutdown after 8 second HTTP drain and bounds even a stuck for
       "ALERT api-shutdown-failed: http drain timed out",
       "ALERT api-shutdown-failed: forced stop did not complete",
     ]);
+  }));
+
+it.effect("keeps SQLite open through a scheduled poll and discards late pushes on stop", () =>
+  Effect.gen(function* () {
+    const { ctx } = makeEnv();
+    const sha = "a".repeat(40);
+    let finishPoll!: () => void;
+    const poll = new Promise<null>((resolve) => { finishPoll = () => resolve(null); });
+    const latest = vi.fn(() => poll).mockResolvedValueOnce(null);
+    const commit = vi.fn(async (sha: string) => ({ sha, date: "2026-12-11T03:00:00Z" }));
+    const contentSync = new ContentSync(ctx, { stateDir: "", fetcher: { latest, commit, tarball: vi.fn() } }, { sha });
+    const shutdown = yield* Latch.make();
+    const server = yield* Effect.forkScoped(Effect.scoped(Effect.gen(function* () {
+      yield* Effect.addFinalizer(() => Effect.sync(() => ctx.db.close()));
+      yield* startApiWorkers({ fetch, listen: () => ({ stop() { contentSync.trigger(sha); } }), sweep: vi.fn(), contentSync });
+      yield* shutdown.await;
+    })));
+    yield* TestClock.adjust("150 seconds");
+    expect(latest).toHaveBeenCalledTimes(2);
+    yield* shutdown.open;
+    yield* TestClock.adjust("1 second");
+    expect(ctx.db.isOpen).toBe(true);
+    expect(commit).not.toHaveBeenCalled();
+    finishPoll();
+    yield* Fiber.join(server);
+    expect(commit).not.toHaveBeenCalled();
+    expect(ctx.db.isOpen).toBe(false);
+  }));
+
+it.effect("gives workers a fresh deadline after HTTP drains and retains resources on timeout", () =>
+  Effect.gen(function* () {
+    let finishHttp!: () => void;
+    const http = new Promise<void>((resolve) => { finishHttp = resolve; });
+    const retainResources = vi.fn();
+    const contentSync = {
+      stop() {},
+      trigger: () => scheduled,
+      drain: vi.fn(() => new Promise<void>(() => {})),
+    };
+    const stop = vi.fn(() => http);
+    const server = yield* Effect.forkScoped(Effect.scoped(startApiWorkers({
+      fetch, listen: () => ({ stop }), sweep: vi.fn(), contentSync, retainResources,
+    })));
+    yield* TestClock.adjust("5 seconds");
+    finishHttp();
+    yield* TestClock.adjust("4 seconds");
+    expect(contentSync.drain).toHaveBeenCalledOnce();
+    expect(retainResources).not.toHaveBeenCalled();
+    expect(server.pollUnsafe()).toBeUndefined();
+    yield* TestClock.adjust("1 second");
+    yield* Fiber.join(server);
+    expect(retainResources).toHaveBeenCalledOnce();
+    expect(stop).toHaveBeenCalledExactlyOnceWith();
+    expect(yield* TestConsole.logLines).toEqual(["ALERT api-shutdown-failed: worker drain timed out"]);
+  }));
+
+it.effect("a forced drain aborts content and joins cancellation before database disposal", () =>
+  Effect.gen(function* () {
+    const { ctx } = makeEnv();
+    const settle = vi.fn();
+    const aborted = vi.fn();
+    const reading = yield* Latch.make();
+    const sync = new ContentSync(ctx, {
+      stateDir: "",
+      fetcher: {
+        latest: (signal) => new Promise(() => {
+          signal!.addEventListener("abort", () => aborted(ctx.db.isOpen));
+          reading.openUnsafe();
+        }),
+        commit: vi.fn(), tarball: vi.fn(), settle,
+      },
+    });
+    const worker = yield* Effect.forkScoped(Effect.scoped(Effect.gen(function* () {
+      yield* Effect.addFinalizer(() => Effect.sync(() => ctx.db.close()));
+      yield* startApiWorkers({ fetch, listen, sweep: vi.fn(), contentSync: sync });
+      yield* reading.await;
+    })));
+    yield* TestClock.adjust("5 seconds");
+    yield* Fiber.join(worker);
+    expect(aborted).toHaveBeenCalledExactlyOnceWith(true);
+    expect(settle).toHaveBeenCalledExactlyOnceWith(false);
+    expect(ctx.db.isOpen).toBe(false);
+  }));
+
+it.effect("aborts pre-write I/O at the HTTP deadline and joins the actual handler and both workers", () =>
+  Effect.gen(function* () {
+    const release = yield* Latch.make();
+    const stop = vi.fn(() => Effect.runPromise(release.await));
+    const handler = yield* Latch.make();
+    const invoke = yield* Latch.make();
+    const started = yield* Latch.make();
+    const abortRequests = vi.fn();
+    const contentDrain = vi.fn(drain);
+    const server = yield* Effect.forkScoped(Effect.scoped(Effect.gen(function* () {
+      yield* startApiWorkers({
+        abortRequests,
+        fetch: vi.fn(fetch).mockImplementationOnce(async () => {
+          await Effect.runPromise(handler.await);
+          return new Response();
+        }),
+        dispatch: () => {
+          started.openUnsafe();
+          return Effect.runPromise(invoke.await);
+        },
+        contentSync: { trigger: () => scheduled, stop() {}, drain: contentDrain },
+        listen: (handle, hooks) => {
+          hooks.onResult();
+          void handle(new Request("http://localhost/stuck"));
+          void handle(new Request("http://localhost/quick"));
+          return { stop };
+        },
+        sweep: vi.fn(),
+      });
+      yield* started.await;
+    })));
+    yield* TestClock.adjust("5 seconds");
+    yield* release.open;
+    yield* TestClock.adjust("2 seconds");
+    expect(server.pollUnsafe()).toBeUndefined();
+    expect(abortRequests).not.toHaveBeenCalled();
+    yield* TestClock.adjust("1 second");
+    expect(abortRequests).toHaveBeenCalledOnce();
+    expect(contentDrain).toHaveBeenCalledOnce();
+    yield* invoke.open;
+    yield* TestClock.adjust("1 second");
+    expect(server.pollUnsafe()).toBeUndefined();
+    yield* handler.open;
+    yield* Fiber.join(server);
+    expect(stop).toHaveBeenCalledExactlyOnceWith();
+    expect(yield* TestConsole.logLines).toEqual(["ALERT api-shutdown-failed: http drain timed out"]);
   }));

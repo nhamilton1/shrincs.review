@@ -1,14 +1,21 @@
 // Content sync from main (ADR 0031): fetch, verify, import, swap; keep the last good content on any failure.
-import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import * as childProcess from "node:child_process";
+import { PassThrough } from "node:stream";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Effect } from "effect";
+import * as Checker from "@shrincs/checker";
 import { startApiWorkers } from "../src/api-workers.ts";
 import { bootContentRoot, ContentSync, GitHubContentFetcher, type CommitInfo, type ContentFetcher } from "../src/contentsync.ts";
 import { taskRow } from "../src/tasks.ts";
 import { FIXTURE, REAL_ROOT, makeEnv } from "./helpers.ts";
+
+vi.mock("node:child_process", async (original) => {
+  const mod = await original<typeof childProcess>();
+  return { ...mod, spawn: vi.fn(mod.spawn) };
+});
 
 const SHA_A = "a".repeat(40);
 const SHA_B = "b".repeat(40);
@@ -42,7 +49,7 @@ function tarOf(tree: string, top: string): Uint8Array {
   const stage = tmp();
   cpSync(tree, join(stage, top), { recursive: true });
   const out = join(tmp(), "c.tar.gz");
-  const r = spawnSync("tar", ["-czf", out, "-C", stage, top]);
+  const r = childProcess.spawnSync("tar", ["-czf", out, "-C", stage, top]);
   expect(r.status).toBe(0);
   return readFileSync(out);
 }
@@ -78,6 +85,265 @@ function setup(minGapMs = 0) {
 }
 
 describe("content sync (ADR 0031)", () => {
+  it("reclaims only dead owners' extraction directories even on an unchanged poll", async () => {
+    const { sync, stateDir } = setup();
+    const dead = process.pid + 1, live = process.pid + 2, denied = process.pid + 3;
+    const prefix = `.tmp-${SHA_B}-`;
+    const stale = join(stateDir, `${prefix}${dead}`);
+    mkdirSync(stale, { recursive: true });
+    const keep = [
+      `${prefix}${process.pid}`, `${prefix}${live}`, `${prefix}${denied}`,
+      `${prefix}0`, `${prefix}0${dead}`, `${prefix}2147483648`, `${prefix}${dead}.old`, `.tmp-abc-${dead}`,
+    ];
+    for (const name of keep) mkdirSync(join(stateDir, name));
+    const target = tmp();
+    writeFileSync(join(target, "keep"), "untouched");
+    symlinkSync(target, join(stale, "nested"));
+    const link = `.tmp-${SHA_A}-${dead}`;
+    symlinkSync(target, join(stateDir, link));
+    const file = `.tmp-${SHA_C}-${dead}`;
+    writeFileSync(join(stateDir, file), "keep");
+    const probe = vi.spyOn(process, "kill").mockImplementation((pid) => {
+      if (pid === live) return true;
+      throw Object.assign(new Error("probe"), { code: pid === denied ? "EPERM" : "ESRCH" });
+    });
+    try {
+      expect(await sync.sync()).toEqual({ status: "unchanged", sha: SHA_A });
+      expect(probe.mock.calls.sort()).toEqual([[dead, 0], [live, 0], [denied, 0]].sort());
+      expect(readdirSync(stateDir).sort()).toEqual([...keep, link, file].sort());
+      expect(readlinkSync(join(stateDir, link))).toBe(target);
+      expect(readFileSync(join(target, "keep"), "utf8")).toBe("untouched");
+    } finally {
+      probe.mockRestore();
+    }
+  });
+
+  it("stop before dispatch drops queued and late zero-gap pushes without touching SQLite", async () => {
+    const { sync, env, f, lines } = setup();
+    const settle = vi.fn();
+    (f as ContentFetcher).settle = settle;
+    const prepare = vi.spyOn(env.ctx.db, "prepare");
+    try {
+      const first = sync.sync();
+      sync.trigger(SHA_B);
+      sync.stop();
+      await sync.drain();
+      sync.trigger(SHA_C);
+      expect(await sync.sync()).toMatchObject({ status: "failed" });
+      expect(await first).toMatchObject({ status: "failed", error: "content sync cancelled" });
+      expect(settle).toHaveBeenCalledExactlyOnceWith(false);
+      expect(f.calls).toBe(0);
+      expect(lines).toEqual([]);
+      expect(prepare).not.toHaveBeenCalled();
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
+  it("stop aborts the GitHub tarball body and drain removes its workspace", async () => {
+    const { env, stateDir } = setup();
+    let started!: (signal: AbortSignal) => void;
+    const downloading = new Promise<AbortSignal>((resolve) => { started = resolve; });
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ sha: SHA_B }))
+      .mockImplementationOnce(async (_, init) => {
+        started(init!.signal!);
+        return new Response(new ReadableStream());
+      }));
+    const sync = new ContentSync(env.ctx, { stateDir, fetcher: new GitHubContentFetcher("owner/repo") });
+    const first = sync.sync();
+    const signal = await Promise.race([downloading, first.then(() => { throw new Error("sync ended before download"); })]);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(signal.aborted).toBe(false);
+    sync.stop();
+    await sync.drain();
+    expect(signal.aborted).toBe(true);
+    expect(await first).toMatchObject({ status: "failed", error: "content sync cancelled" });
+    expect(readdirSync(stateDir)).toEqual([]);
+  });
+
+  it("kills tar and waits for close before removing the extraction directory", async () => {
+    const { sync, stateDir, f } = setup();
+    f.tars.set(SHA_B, new Uint8Array());
+    let started!: () => void;
+    const extracting = new Promise<void>((resolve) => { started = resolve; });
+    const child = Object.assign(new childProcess.ChildProcess(), { stderr: new PassThrough(), kill: vi.fn(() => true) });
+    const spawn = vi.mocked(childProcess.spawn).mockImplementationOnce(() => {
+      started();
+      return child;
+    });
+    try {
+      const first = sync.sync(SHA_B);
+      await Promise.race([extracting, first.then(() => { throw new Error("sync ended before extraction"); })]);
+      sync.stop();
+      const finished = vi.fn();
+      const drained = sync.drain().then(finished);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+      expect(finished).not.toHaveBeenCalled();
+      expect(readdirSync(stateDir)).toEqual([expect.stringMatching(/^\.tmp-/)]);
+      child.emit("close", null, "SIGKILL");
+      await drained;
+      expect(await first).toMatchObject({ status: "failed", error: "content sync cancelled" });
+      expect(readdirSync(stateDir)).toEqual([]);
+    } finally {
+      spawn.mockRestore();
+    }
+  });
+
+  it.each([true, false])("joins the cooperative reader without publishing after stop (cached: %s)", async (cached) => {
+    const { sync, env, f, stateDir } = setup();
+    const tree = contentTree("TASK-000912");
+    if (cached) cpSync(tree, join(stateDir, SHA_B), { recursive: true });
+    else f.tars.set(SHA_B, tarOf(tree, `owner-repo-${SHA_B.slice(0, 7)}`));
+    let started!: () => void, release!: () => void;
+    const reading = new Promise<void>((resolve) => { started = resolve; });
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const load = vi.spyOn(Checker, "loadRepoAsync").mockImplementationOnce(async (root) => {
+      started();
+      await pending;
+      return Checker.loadRepo(root);
+    });
+    try {
+      const first = sync.sync(SHA_B);
+      await Promise.race([reading, first.then(() => { throw new Error("sync ended before loading"); })]);
+      sync.stop();
+      const finished = vi.fn();
+      const drained = sync.drain().then(finished);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(finished).not.toHaveBeenCalled();
+      release();
+      await drained;
+      expect(await first).toMatchObject({ status: "failed", error: "content sync cancelled" });
+      expect(sync.currentSha).toBe(SHA_A);
+      expect(taskRow(env.ctx, "TASK-000912")).toBeFalsy();
+      expect(readdirSync(stateDir)).toEqual(cached ? [SHA_B] : []);
+    } finally {
+      release();
+      load.mockRestore();
+    }
+  });
+
+  it("closing before the first microtask settles once without fetching or touching SQLite", async () => {
+    const { sync, env, f } = setup();
+    const settle = vi.fn();
+    (f as ContentFetcher).settle = settle;
+    const prepare = vi.spyOn(env.ctx.db, "prepare");
+    const first = sync.sync();
+    sync.trigger(SHA_B);
+    await sync.close();
+    expect(await first).toMatchObject({ status: "failed", error: "content sync cancelled" });
+    expect(settle).toHaveBeenCalledExactlyOnceWith(false);
+    expect(f.calls).toBe(0);
+    expect(prepare).not.toHaveBeenCalled();
+    prepare.mockRestore();
+  });
+
+  it("joins a cached reader on close without importing its late result", async () => {
+    const { sync, env, f, stateDir } = setup();
+    const cached = join(stateDir, SHA_B);
+    cpSync(contentTree("TASK-000912"), cached, { recursive: true });
+    f.head = { sha: SHA_B, date: "" };
+    let started!: () => void, release!: () => void;
+    const reading = new Promise<void>((resolve) => { started = resolve; });
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const load = vi.spyOn(Checker, "loadRepoAsync").mockImplementationOnce(async (root) => {
+      started();
+      await pending;
+      return Checker.loadRepo(root);
+    });
+    try {
+      const first = sync.sync();
+      await reading;
+      const finished = vi.fn();
+      const closed = sync.close().then(finished);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(finished).not.toHaveBeenCalled();
+      release();
+      await closed;
+      expect(await first).toMatchObject({ status: "failed", error: "content sync cancelled" });
+      expect(sync.currentSha).toBe(SHA_A);
+      expect(taskRow(env.ctx, "TASK-000912")).toBeFalsy();
+    } finally {
+      release();
+      load.mockRestore();
+    }
+  });
+
+  it("restores state independently and keeps the link backup when rollback itself fails", async () => {
+    const { sync, env, f, stateDir, lines } = setup();
+    const current = join(stateDir, "current");
+    const state = join(stateDir, "state.json");
+    mkdirSync(stateDir);
+    symlinkSync(SHA_A, current);
+    writeFileSync(state, "prior");
+    f.head = { sha: SHA_B, date: "" };
+    f.tars.set(SHA_B, tarOf(contentTree(), `review-${SHA_B.slice(0, 7)}`));
+    const exec = env.ctx.db.exec.bind(env.ctx.db);
+    const fault = vi.spyOn(env.ctx.db, "exec").mockImplementation((sql) => {
+      if (sql === "COMMIT" && readlinkSync(current) === SHA_B) {
+        rmSync(current);
+        mkdirSync(current); // POSIX rename cannot replace a directory with a symlink.
+        throw new Error("injected commit failure");
+      }
+      return exec(sql);
+    });
+    try {
+      expect(await sync.sync()).toMatchObject({ status: "failed", error: "injected commit failure" });
+      expect(readFileSync(state, "utf8")).toBe("prior");
+      const backup = readdirSync(stateDir).find((path) => path.startsWith(".publish-"));
+      expect(readlinkSync(join(stateDir, backup!, "prior-current"))).toBe(SHA_A);
+      expect(lines.some((line) => line.includes("content-sync.rollback_failed"))).toBe(true);
+      expect(sync.currentSha).toBe(SHA_A);
+    } finally {
+      fault.mockRestore();
+    }
+  });
+
+  it("rejects cached symlinks and invalid main SHAs before reading outside the state directory", async () => {
+    const { sync, f, stateDir } = setup();
+    mkdirSync(stateDir);
+    symlinkSync(contentTree(), join(stateDir, SHA_B));
+    f.head = { sha: SHA_B, date: "" };
+    expect(await sync.sync()).toMatchObject({ status: "failed", error: "cached content is not a directory" });
+    f.head = { sha: "../escape", date: "" };
+    expect(await sync.sync()).toMatchObject({ status: "failed", error: "invalid commit sha" });
+    expect(sync.currentSha).toBe(SHA_A);
+  });
+
+  it("rolls back the imported task and removes staging files if the publication audit fails", async () => {
+    const { env, sync, f, stateDir } = setup();
+    const before = env.ctx.repo;
+    env.ctx.db.exec(`CREATE TRIGGER refuse_publish BEFORE INSERT ON audit
+      WHEN NEW.op = 'content.sync' AND NEW.new_state = 'imported' BEGIN SELECT RAISE(ABORT, 'publication failed'); END`);
+    f.head = { sha: SHA_B, date: "" };
+    f.tars.set(SHA_B, tarOf(contentTree("TASK-000912"), `review-${SHA_B.slice(0, 7)}`));
+    expect(await sync.sync()).toMatchObject({ status: "failed", error: expect.stringContaining("publication failed") });
+    expect(taskRow(env.ctx, "TASK-000912")).toBeFalsy();
+    expect(env.ctx.repo).toBe(before);
+    expect(sync.currentSha).toBe(SHA_A);
+    expect(readdirSync(stateDir)).toEqual([SHA_B]);
+  });
+  it.each(["fresh", "cached"])("validates a %s project before importing or activating it", async (source) => {
+    const { env, stateDir, f } = setup();
+    const before = env.ctx.repoRoot;
+    const tree = contentTree("TASK-000900");
+    if (source === "cached") cpSync(tree, join(stateDir, SHA_B), { recursive: true });
+    else f.tars.set(SHA_B, tarOf(tree, `repo-${SHA_B.slice(0, 7)}`));
+    const validateProject = vi.fn((root: string) => {
+      expect(existsSync(join(root, "config/project.json"))).toBe(true);
+      return Effect.fail(new Error("invalid project"));
+    });
+    const sync = new ContentSync(env.ctx, { stateDir, fetcher: f, log: () => {} }, { sha: SHA_A, validateProject });
+    expect(await sync.sync(SHA_B)).toMatchObject({ status: "failed", error: "invalid project" });
+    expect(validateProject).toHaveBeenCalledOnce();
+    expect(sync.currentSha).toBe(SHA_A);
+    expect(env.ctx.repoRoot).toBe(before);
+    expect(taskRow(env.ctx, "TASK-000900")).toBeFalsy();
+    expect(existsSync(join(stateDir, "current"))).toBe(false);
+    expect(existsSync(join(stateDir, SHA_B))).toBe(source === "cached");
+  });
+
   it("imports the latest main into a versioned dir, then swaps current", async () => {
     const { env, stateDir, f, sync } = setup();
     expect(taskRow(env.ctx, "TASK-000900")).toBeFalsy();
@@ -239,7 +505,7 @@ describe("content sync (ADR 0031)", () => {
 
   it("shutdown cancels a held import before a slow HTTP stop and ignores delayed pushes during it", async () => {
     const { sync, f } = setup(300);
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       yield* startApiWorkers({
         fetch: async () => new Response(), sweep() {}, contentSync: sync,
@@ -254,6 +520,18 @@ describe("content sync (ADR 0031)", () => {
       sync.trigger(SHA_B);
     })));
     expect(f.calls).toBe(1);
+  });
+
+  it("a direct sync supersedes the armed gap timer", async () => {
+    const { sync, f } = setup(300);
+    vi.useFakeTimers();
+    await sync.sync();
+    sync.trigger(SHA_B);
+    await vi.advanceTimersByTimeAsync(250);
+    await sync.sync();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(f.calls).toBe(2);
   });
 
   it("drain cancels a held latest-main lookup", async () => {
@@ -273,10 +551,15 @@ describe("content sync (ADR 0031)", () => {
     vi.useFakeTimers();
     let finish!: () => void;
     const pending = new Promise<null>((resolve) => { finish = () => resolve(null); });
-    const latest = vi.spyOn(f, "latest").mockReturnValueOnce(pending);
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const latest = vi.spyOn(f, "latest").mockImplementationOnce(() => {
+      entered();
+      return pending;
+    });
     const commit = vi.spyOn(f, "commit");
     sync.trigger();
-    await Promise.resolve();
+    await started;
     sync.trigger(SHA_B);
     const drained = vi.fn();
     const done = sync.drain().then(drained);
@@ -295,18 +578,22 @@ describe("content sync (ADR 0031)", () => {
     let joined: ReturnType<ContentSync["sync"]> | undefined;
     const settled = vi.fn();
     (f as ContentFetcher).settle = settled;
-    const latest = vi.spyOn(f, "latest").mockImplementationOnce(async () => {
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const latest = vi.spyOn<ContentFetcher, "latest">(f, "latest").mockImplementationOnce(async (signal) => {
       joined = sync.sync();
       sync.trigger(SHA_B);
       sync.trigger();
+      entered();
+      await new Promise<void>((resolve) => signal!.addEventListener("abort", () => resolve(), { once: true }));
       return null;
     });
     const first = sync.sync();
-    await Promise.resolve();
+    await started;
     await sync.drain();
     expect(joined).toBe(first);
     expect(latest).toHaveBeenCalledOnce();
-    expect(settled).not.toHaveBeenCalled();
+    expect(settled).toHaveBeenCalledExactlyOnceWith(false);
   });
 
   it("stop blocks trigger in both zero-gap and minGapMs modes", async () => {
@@ -362,7 +649,7 @@ describe("content sync (ADR 0031)", () => {
     // Temp directory was created before tarball() started.
     expect(readdirSync(stateDir).some((d) => d.startsWith(".tmp-"))).toBe(true);
     await sync.drain();
-    expect(await running).toEqual({ status: "unchanged", sha: SHA_A });
+    expect(await running).toMatchObject({ status: "failed", error: "content sync cancelled" });
     expect(sawSignalAborted).toBe(true);
     expect(readdirSync(stateDir).filter((d) => d.startsWith(".tmp-"))).toEqual([]);
     expect(existsSync(join(stateDir, SHA_B))).toBe(false);
@@ -379,7 +666,7 @@ describe("content sync (ADR 0031)", () => {
       return tgz;
     };
     const out = await sync.sync();
-    expect(out).toEqual({ status: "unchanged", sha: SHA_A });
+    expect(out).toMatchObject({ status: "failed", error: "content sync cancelled" });
     expect(taskRow(env.ctx, "TASK-000913")).toBeFalsy();
     expect(existsSync(join(stateDir, SHA_B))).toBe(false);
     expect(readdirSync(stateDir).filter((d) => d.startsWith(".tmp-"))).toEqual([]);

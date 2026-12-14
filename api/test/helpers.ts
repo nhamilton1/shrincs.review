@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { loadPolicy, type Policy } from "@shrincs/checker";
 import { afterAll, onTestFinished, TestRunner } from "vitest";
 import { createApp, type App } from "../src/app.ts";
+import type { AutoReviewRuntime } from "../src/autoreview.ts";
 import { defaultConfig, type ApiConfig } from "../src/context.ts";
 import { openDb } from "../src/db.ts";
 import type { DeviceFlowPoll, DeviceFlowStart, GitHubClient, Viewer } from "../src/github.ts";
@@ -116,7 +117,7 @@ function registerFixtureCleanup(cleanup: () => Promise<void>): void {
 }
 
 /** Vitest releases the fixture automatically. Standalone callers await env.app.dispose() before closing env.ctx.db. */
-export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => number; config?: Partial<ApiConfig>; policy?: Policy } = {}): TestEnv {
+export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => number; config?: Partial<ApiConfig>; policy?: Policy; autoReview?: AutoReviewRuntime } = {}): TestEnv {
   const clock = new FakeClock();
   const gh = new FakeGitHub();
   const hmacKey = randomBytes(32).toString("hex");
@@ -139,6 +140,7 @@ export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => n
     secrets: { internalHmacKey: hmacKey, addressHashKey: randomBytes(16).toString("hex"), botRequestKey: randomBytes(16).toString("hex") },
     random: opts.random ?? (() => 0),
     policy: opts.policy ?? POLICY,
+    ...(opts.autoReview ? { autoReview: opts.autoReview } : {}),
   });
   const env: TestEnv = {
     ...app,

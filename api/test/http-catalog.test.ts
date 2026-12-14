@@ -9,8 +9,31 @@ import * as Catalog from "../src/http-catalog.ts";
 import * as Community from "../src/http-community.ts";
 import * as History from "../src/http-history.ts";
 import * as Leases from "../src/http-leases.ts";
+import { queueSnapshot } from "../src/internal.ts";
 import { statusObject } from "../src/snapshot.ts";
+import { taskPublic, taskRow } from "../src/tasks.ts";
 import { makeEnv, POLICY } from "./helpers.ts";
+
+it("matches single-task state for merged slots and counts active leases outside the available queue", async () => {
+  const env = makeEnv();
+  const { db } = env.ctx;
+  const now = env.clock.now().toISOString();
+  run(db, "UPDATE tasks SET slots = 1, base_state = 'open', available_at = ? WHERE id = 'TASK-000001'", now);
+  run(db, `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at,
+    expires_at, hard_deadline, state, last_checkpoint_at)
+    VALUES ('merged', 'TASK-000001', 1, 42, 'review', '{}', '', '', '', '', 'fulfilled', ''),
+           ('outside', 'T-removed', 1, 42, 'review', '{}', '', '', '', '', 'active', '')`);
+  run(db, "INSERT INTO prs (pr, author, state, updated_at) VALUES (1, 42, 'merged', ?)", now);
+  run(db, `INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, closing, at)
+    VALUES ('merged', 1, 'url', '', '', 1, ?)`, now);
+  const task = taskPublic(env.ctx, taskRow(env.ctx, "TASK-000001")!);
+  expect(task.state).toBe("done");
+  expect(await (await env.req("GET", "/api/v1/tasks/TASK-000001")).text()).toBe(JSON.stringify(task));
+  expect(await (await env.req("GET", "/api/v1/tasks?state=done")).json()).toMatchObject({
+    tasks: expect.arrayContaining([task]),
+  });
+  expect(await (await env.req("GET", "/api/v1/queue")).json()).toMatchObject({ active_leases: 1 });
+});
 
 it("uses the first task filter even when empty, matching the snapshot cache key", async () => {
   const env = makeEnv();
@@ -24,6 +47,34 @@ it("uses the first task filter even when empty, matching the snapshot cache key"
   const cached = await env.req("GET", "/api/v1/tasks?state=&junk=1&kind=area-review");
   expect(cached.headers.get("cache-control")).toBe("public, max-age=13");
   expect(await cached.text()).toBe(body);
+});
+
+it("keeps backlog detail and filtered listings distinct from the cached active snapshot and queue", async () => {
+  const policy = structuredClone(POLICY);
+  (policy.dispatch as Record<string, unknown>).active_window = { enabled: true, kinds: ["lead-research"], size: 5, refill_below: 3 };
+  const env = makeEnv({ policy });
+  run(env.ctx.db, "UPDATE tasks SET kind = 'lead-research', backlog = 1 WHERE id = 'TASK-000001'");
+  const read = async (path: string) => {
+    const response = await env.req("GET", `/api/v1/${path}`);
+    expect(response.status, path).toBe(200);
+    return response.json();
+  };
+  const waiting = { id: "TASK-000001", state: "backlog", backlog: true };
+  expect(await read("tasks/TASK-000001")).toMatchObject(waiting);
+  expect(await read("tasks?state=backlog")).toMatchObject({ tasks: [waiting] });
+  expect(await read("tasks?state=open")).toMatchObject({ tasks: expect.not.arrayContaining([expect.objectContaining({ id: waiting.id })]) });
+  const status = statusObject(env.ctx);
+  expect(status.task_window?.backlog).toBe(1);
+  expect(await read("status")).toEqual(status);
+  expect(await read("queue")).toEqual(queueSnapshot(env.ctx));
+  expect(await read("snapshot")).toMatchObject({
+    status, tasks: expect.not.arrayContaining([expect.objectContaining({ id: waiting.id })]),
+  });
+  run(env.ctx.db, "UPDATE tasks SET backlog = 0 WHERE id = 'TASK-000001'");
+  expect(await read("tasks?state=backlog")).toMatchObject({ tasks: [waiting] });
+  env.clock.advance(16_000);
+  expect(await read("tasks?state=backlog")).toMatchObject({ tasks: [] });
+  expect(await read("tasks/TASK-000001")).not.toHaveProperty("backlog");
 });
 
 it("retains policy extensions and stored citation key order in catalog JSON", async () => {

@@ -1,7 +1,7 @@
 // broker-reporter IssueFiler (session 18): stub broker + stub GitHub; manual fallback when the broker fails.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import { BUG_COMPONENTS } from "../src/bugreport.ts";
 import { all } from "../src/db.ts";
@@ -23,7 +23,7 @@ function stubs(opts: { permissions?: Record<string, string>; brokerFails?: boole
   };
   const fetchStub = (async (url: string, init: RequestInit) => {
     const body = init.body ? JSON.parse(String(init.body)) : undefined;
-    calls.push({ method: init.method ?? "GET", url, auth: String((init.headers as Record<string, string>).Authorization), body });
+    calls.push({ method: init.method ?? "GET", url, auth: String(new Headers(init.headers).get("authorization")), body });
     if (opts.githubStatus) return new Response("{}", { status: opts.githubStatus });
     if (init.method === "GET") return Response.json(opts.open ?? []);
     if (url.endsWith("/comments")) return Response.json({ html_url: `https://github.com/${REPO}/issues/7#issuecomment-1` });
@@ -41,6 +41,33 @@ async function post(filer: BrokerIssueFiler) {
 }
 
 describe("BrokerIssueFiler", () => {
+  it("shares a pending refresh and invalidates 401 credentials without retrying a write", async () => {
+    const invoke = vi.fn(async () => ({
+      token: "stub", expires_at: new Date(Date.now() + 3_600_000).toISOString(), permissions: { issues: "write" },
+    }));
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status: 401 }));
+    const filer = new BrokerIssueFiler({ invoke }, "broker", REPO, { fetch: send });
+    expect(await Promise.all([filer.hasIssuesWrite(), filer.hasIssuesWrite()])).toEqual([true, true]);
+    expect(invoke).toHaveBeenCalledOnce();
+    await expect(filer.comment(1, "test")).rejects.toThrow("401");
+    expect(send).toHaveBeenCalledOnce();
+    await filer.hasIssuesWrite();
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("aborts an unanswered broker call and allows a new caller to refresh", async ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    const invoke = vi.fn<Invoker["invoke"]>().mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce({ token: "stub", expires_at: new Date(Date.now() + 3_600_000).toISOString(), permissions: { issues: "write" } });
+    const filer = new BrokerIssueFiler({ invoke }, "broker", REPO, { timeoutMs: 100 });
+    const failed = expect(filer.hasIssuesWrite()).rejects.toThrow("timed out");
+    await vi.advanceTimersByTimeAsync(100);
+    await failed;
+    expect(invoke.mock.calls[0]?.[2]?.aborted).toBe(true);
+    expect(await filer.hasIssuesWrite()).toBe(true);
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
   it("files through the broker token: no scope sent, duplicate search then create with the labels", async () => {
     const { filer, invocations, calls } = stubs();
     const j = await post(filer);
@@ -93,18 +120,41 @@ describe("session 20: the filing path is bounded, proxied and says why it did no
     return { j, ms: Date.now() - t0, env };
   }
   it("a broker invoke that never resolves falls back within the budget and still records the row and audit entry", async () => {
-    const hang: Invoker = { invoke: () => new Promise(() => {}) };
+    let brokerSignal: AbortSignal | undefined;
+    const hang: Invoker = { invoke: (_fn, _payload, signal) => {
+      brokerSignal = signal;
+      return new Promise(() => {});
+    } };
     const filer = new BrokerIssueFiler(hang, "shrincs-broker-reporter", REPO);
     const { j, ms, env } = await postWith((e) => {
       e.ctx.issueFiler = filer;
       e.ctx.issueFilingBudgetMs = 200;
     });
     expect(ms).toBeLessThan(2_000);
+    expect(brokerSignal?.aborted).toBe(true);
     expect(j.filed).toBe(false);
     expect(j.reason).toBe("issue-filer-unavailable");
     expect(all(env.ctx.db, "SELECT outcome FROM bug_reports")).toEqual([{ outcome: "manual" }]);
     expect(all(env.ctx.db, "SELECT op FROM audit WHERE op LIKE 'report.bug.%'")).toEqual([{ op: "report.bug.manual" }]);
   }, 12_000);
+  it("aborts the actual GitHub POST at the shared budget, before the fetch timeout", async () => {
+    let postSignal: AbortSignal | null | undefined;
+    const filer = new BrokerIssueFiler({
+      invoke: async () => ({ token: "stub", expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { issues: "write" } }),
+    }, "reporter", REPO, {
+      fetch: (async (_url, init) => {
+        if (init?.method === "GET") return Response.json([]);
+        postSignal = init?.signal;
+        return new Promise<Response>((_, reject) => postSignal?.addEventListener("abort", () => reject(new Error("aborted"))));
+      }) as typeof fetch,
+    });
+    const { j } = await postWith(e => {
+      e.ctx.issueFiler = filer;
+      e.ctx.issueFilingBudgetMs = 100;
+    });
+    expect(j.reason).toBe("issue-filer-unavailable");
+    expect(postSignal?.aborted).toBe(true);
+  });
   it("ISSUE_FILER=0 says issue-filer-disabled; no broker says issue-filer-unconfigured", async () => {
     expect((await postWith((e) => { e.ctx.issueFilerAbsence = "disabled"; })).j.reason).toBe("issue-filer-disabled");
     expect((await postWith(() => {})).j.reason).toBe("issue-filer-unconfigured");
@@ -136,6 +186,42 @@ describe("bug-report labels are in policy/labels.yaml", () => {
 });
 
 describe("brokerReadToken (Recheck tier read credential, ADR 4004 amendment)", () => {
+  it("a cancelled first reader cannot interrupt another caller's refresh or poison the cache", async () => {
+    let finish!: (value: unknown) => void;
+    const pending = new Promise<unknown>((done) => { finish = done; });
+    const invoke = vi.fn<Invoker["invoke"]>(() => pending);
+    const token = brokerReadToken({ invoke }, "broker");
+    const first = new AbortController();
+    const cancelled = expect(token(first.signal)).rejects.toBeDefined();
+    const second = token();
+    first.abort();
+    await cancelled;
+    expect(invoke.mock.calls[0]?.[2]?.aborted).toBe(false);
+    finish({ token: "shared", expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+    expect(await second).toBe("shared");
+    expect(await token()).toBe("shared");
+    expect(invoke).toHaveBeenCalledOnce();
+  });
+
+  it("forwards cancellation and never caches a late broker response", async () => {
+    const controller = new AbortController();
+    let brokerSignal: AbortSignal | undefined;
+    let calls = 0;
+    const get = brokerReadToken({
+      async invoke(_, __, signal) {
+        if (++calls === 1) {
+          // The shared refresh owns its own signal until the last reader cancels.
+          brokerSignal = signal;
+          controller.abort();
+        }
+        return { token: `test-${calls}`, expires_at: new Date(Date.now() + 3600_000).toISOString() };
+      },
+    }, "broker");
+    await expect(get(controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(brokerSignal?.aborted).toBe(true);
+    expect(await get()).toBe("test-2");
+  });
+
   it("asks broker-reporter for a token, reuses it until 5 minutes before expiry, then asks again", async () => {
     let now = Date.parse("2026-12-12T00:00:00Z");
     const invocations: { fn: string; payload: unknown }[] = [];

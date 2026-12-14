@@ -4,7 +4,8 @@ import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from "effect/h
 import { SqlClient } from "effect/sql";
 import { AuditPage, readAuditPage, verifyDbChain } from "./audit.ts";
 import type { Ctx } from "./context.ts";
-import { CurrentRequest, commonErrors } from "./http-boundary.ts";
+import { CurrentRequest } from "./http-boundary.ts";
+import { readErrors } from "./http-read-errors.ts";
 
 // Repeated parameters are legal. Use the first value, just like the snapshot cache key.
 const parameter = Schema.optionalKey(Schema.Union([Schema.String, Schema.Array(Schema.String)]));
@@ -14,12 +15,11 @@ export const api = HttpApi.make("HistoryApi").add(
   HttpApiGroup.make("history").add(
     HttpApiEndpoint.get("list", "/api/v1/audit", {
       query: { after: parameter, limit: parameter, object: parameter, op: parameter },
-      success: AuditPage,
-      error: commonErrors,
+      success: AuditPage, error: readErrors,
     }),
     HttpApiEndpoint.get("verify", "/api/v1/audit/verify", {
       success: Schema.Struct({ ok: Schema.Boolean, bad_seq: Schema.NullOr(Schema.Int), head: Schema.String }),
-      error: commonErrors,
+      error: readErrors,
     }),
   ),
 );

@@ -95,10 +95,58 @@ Plain `KEY=VALUE` lines, no quotes, no secret values (install.sh refuses the fou
 
 - Restore test (phase 1 exit): `litestream restore -config /etc/shrincs/litestream.yml -o /tmp/r.sqlite /var/lib/shrincs/api.sqlite`; snapshot: download one object, `zstd -d`, `sqlite3 r.sqlite 'PRAGMA integrity_check'`.
 - Logs: `journalctl -u shrincs-api -u litestream -u shrincs-snapshot -u shrincs-export`.
-- Worker & shutdown alerts (monitored by CloudWatch metric filters + SNS alarms in `modules/observability`):
-  - `ALERT api-worker-failed`: a scheduled API host worker pass (`sweep` or `export`) failed; the schedule continues running (`journalctl -u shrincs-api | grep 'ALERT api-worker-failed'`).
-  - `ALERT api-shutdown-failed`: graceful shutdown exceeded the HTTP drain (`8s`), forced stop (`1s`), worker drain (`5s`), or app disposal (`1s`) budget (`journalctl -u shrincs-api | grep 'ALERT api-shutdown-failed'`).
 - Content refresh: see "Content sync from main" below (ADR 0031). A release is no longer needed for new merges.
+
+### API worker and shutdown alarms
+
+`shrincs-api.service` writes to the systemd journal. **Check delivery first:** the stock host provisions
+`/<name_prefix>/api-host` and grants the instance role log writes, but does not install a journal forwarder.
+Configure the host log collector to follow `_SYSTEMD_UNIT=shrincs-api.service` across restarts and send the
+two markers below to that group through the API proxy. Send only the marker, keeping error details local.
+For example, with Fluent Bit's systemd input and a writable cursor directory (substitute the actual prefix):
+
+```ini
+[INPUT]
+    Name systemd
+    Tag api.alert
+    Systemd_Filter _SYSTEMD_UNIT=shrincs-api.service
+    DB /var/lib/fluent-bit/api-alert.db
+    Read_From_Tail On
+[FILTER]
+    Name grep
+    Match api.alert
+    Regex MESSAGE ^ALERT api-(worker-failed |shutdown-failed:)
+[FILTER]
+    Name modify
+    Match api.alert
+    Condition Key_value_matches MESSAGE ^ALERT api-worker-failed
+    Set marker ALERT api-worker-failed
+[FILTER]
+    Name modify
+    Match api.alert
+    Condition Key_value_matches MESSAGE ^ALERT api-shutdown-failed
+    Set marker ALERT api-shutdown-failed
+[OUTPUT]
+    Name cloudwatch_logs
+    Match api.alert
+    region us-east-1
+    log_group_name /<name_prefix>/api-host
+    log_stream_prefix journal-
+    log_key marker
+    auto_create_group false
+```
+
+Compare a new journal occurrence with the corresponding log event and `Shrincs/Api` metric (`ApiWorkerFailed`
+or `ApiShutdownFailed`). One event in five minutes trips the matching SNS alarm; missing data does not. Until verified,
+monitor directly with `journalctl -fu shrincs-api -g 'ALERT api-(worker|shutdown)-failed'`.
+
+- `ALERT api-worker-failed`: inspect `stage` and `error`. For `sweep`, check SQLite locks, disk space and the
+  last policy import; verify overdue leases expire after the next 30-second pass. Dispatch still runs and
+  `/healthz` can stay green. For `export`, check the configured export directory's space and permissions,
+  then verify fresh files after the next 15-minute pass. The separate `shrincs-export.timer` publishes to S3.
+- `ALERT api-shutdown-failed`: inspect the suffix for an HTTP (8s) or worker (5s) drain timeout, forced stop (1s)
+  or app disposal (1s) failure. Correlate with `journalctl -u shrincs-api --since '15 minutes ago'`, verify the replacement is
+  healthy if a restart was expected, and check outstanding reviews and content sync for interrupted work.
 
 ## Content sync from main (ADR 0031)
 

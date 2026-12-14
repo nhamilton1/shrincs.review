@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { devicePoll, deviceStart } from "../src/auth.ts";
 import { get } from "../src/db.ts";
 import { HttpGitHubClient, type ReadCredential } from "../src/github.ts";
+import { GitHubContentFetcher } from "../src/contentsync.ts";
+import { brokerReadToken, type Invoker } from "../src/issuefiler.ts";
 import { ApiError } from "../src/util.ts";
 import { makeEnv } from "./helpers.ts";
 
@@ -28,6 +30,23 @@ function github(replies: unknown[], credential: ReadCredential | null = null) {
 }
 
 describe("HttpGitHubClient", () => {
+  it("a timed-out lookup leaves a shared broker read alive until the last content caller cancels", async ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    const invoke = vi.fn<Invoker["invoke"]>(() => new Promise(() => {}));
+    const credential = brokerReadToken({ invoke }, "broker");
+    const client = new HttpGitHubClient("id", "secret", callback, credential, { timeoutMs: 100 });
+    const content = new GitHubContentFetcher("owner/repo", credential, 200);
+    const lookup = expect(client.fetchUser("alice", from, to)).rejects.toMatchObject({ reason: "github-app-credential-unavailable" });
+    const poll = expect(content.latest()).rejects.toThrow("timed out");
+    await vi.advanceTimersByTimeAsync(100);
+    await lookup;
+    expect(invoke).toHaveBeenCalledOnce();
+    expect(invoke.mock.calls[0]?.[2]?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(100);
+    await poll;
+    expect(invoke.mock.calls[0]?.[2]?.aborted).toBe(true);
+  });
   it("sends the client secret only on web exchange, with no trace headers or extra scopes", async () => {
     const { client, requests } = github([device, { access_token: "user" }, { access_token: "web" }]);
     expect(Object.fromEntries(new URL(client.webAuthorizeUrl("a&b")).searchParams)).toEqual({
@@ -158,19 +177,42 @@ describe("HttpGitHubClient", () => {
     await expect(exchange).rejects.not.toHaveProperty("cause");
   });
 
-  it("keeps the same poll token usable after an empty GitHub response", async ({ onTestFinished }) => {
+  it("keeps the same poll token usable after malformed, transient and unknown GitHub errors", async ({ onTestFinished }) => {
     const env = makeEnv();
     onTestFinished(async () => {
       await env.app.dispose();
       env.ctx.db.close();
     });
-    const { client } = github([device, {}, { error: "authorization_pending" }]);
+    const failures = [{}, ...["temporarily_unavailable", "server_error", "upstream_error"].map((error) => ({ error }))];
+    const { client } = github([device, ...failures, { error: "authorization_pending" }, { error: "incorrect_device_code" }]);
     const ctx = { ...env.ctx, github: client };
     const poll = String((await deviceStart(ctx, "start")).poll_token);
-    await expect(devicePoll(ctx, poll, "first")).rejects.toMatchObject({
-      reason: "github-device-poll-invalid-json", httpStatus: 503,
-    });
+    for (const failure of failures) {
+      await expect(devicePoll(ctx, poll, "first")).rejects.toMatchObject({
+        reason: "error" in failure ? "github-device-poll-unavailable" : "github-device-poll-invalid-json", httpStatus: 503,
+      });
+      await expect(github([failure]).client.exchangeWebCode("code")).rejects.toMatchObject({ httpStatus: 503 });
+    }
     expect((await devicePoll(ctx, poll, "retry")).body).toEqual({ status: "pending", interval: 5 });
+    expect((await devicePoll(ctx, poll, "expired")).body).toEqual({ status: "expired" });
+    await expect(devicePoll(ctx, poll, "spent")).rejects.toMatchObject({ reason: "poll-token-already-exchanged" });
+  });
+
+  it.for(["broker", "oauth"])("interrupts stalled %s I/O even if the transport ignores abort", async (stage) => {
+    const controller = new AbortController();
+    let transport: AbortSignal | null | undefined;
+    function stall<A>(signal?: AbortSignal | null): Promise<A> {
+      transport = signal;
+      queueMicrotask(() => controller.abort());
+      return new Promise(() => {});
+    }
+    const fetch = vi.fn<typeof globalThis.fetch>((_, init) => stall<Response>(init?.signal));
+    const client = new HttpGitHubClient("id", "secret", callback, (signal) => stall<string>(signal), { fetch });
+    const request = stage === "broker" ? client.fetchUser("alice", from, to, controller.signal)
+      : client.exchangeWebCode("code", controller.signal);
+    await expect(request).rejects.toMatchObject({ httpStatus: 503, reason: "request-aborted" });
+    expect(transport?.aborted).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(stage === "broker" ? 0 : 1);
   });
 
   it.for([[], {}, { access_token: "" }, { error: " " }, { access_token: "user", error: "access_denied" }])(

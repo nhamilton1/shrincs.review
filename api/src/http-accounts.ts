@@ -1,13 +1,17 @@
 import { THROUGHPUT_KEYS, TIERS } from "@shrincs/checker";
-import { Effect, Schema } from "effect";
+import { Effect, Layer, Schema } from "effect";
 import { HttpServerResponse } from "effect/http";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
 import { SchemaJITCompiler } from "effect/schema";
 import { listSessions, type Auth } from "./auth.ts";
 import type { Ctx } from "./context.ts";
-import { CurrentRequest, commonErrors, type TaskRequest } from "./http-boundary.ts";
+import { CurrentRequest, type TaskRequest } from "./http-boundary.ts";
+import { readErrors } from "./http-read-errors.ts";
 import { attention } from "./leases.ts";
-import { me, myLedger } from "./ops.ts";
+import { me } from "./ops.ts";
+import { TaskReads, taskReadLayer } from "./task-reads.ts";
+import { LedgerEntry } from "./ledger-reads.ts";
+import { sqliteReadLayer } from "./sqlite-reads.ts";
 import { ApiError } from "./util.ts";
 
 const tier = Schema.Literals(TIERS);
@@ -71,11 +75,7 @@ const Attention = Schema.Struct({
 });
 
 const Ledger = Schema.Struct({
-  entries: Schema.Array(Schema.Struct({
-    seq: Schema.Int, person: Schema.Int, centipoints: Schema.Finite, event: Schema.String,
-    subject: Schema.String, policy_version: Schema.String, at: Schema.String,
-    agent: Schema.Json, reverses: Schema.NullOr(Schema.Int),
-  })),
+  entries: Schema.Array(LedgerEntry),
   total_centipoints: Schema.Number,
   holds: Schema.Tuple([]),
   policy_version: Schema.String,
@@ -95,15 +95,16 @@ const Sessions = Schema.Struct({
 const Unauthenticated = Schema.Struct({
   error: Schema.Literal("unauthenticated"), reason: Schema.optionalKey(Schema.String),
 }).pipe(HttpApiSchema.status(401));
+const accountErrors = [Unauthenticated, ...readErrors] as const;
 
 /** Private account reads, including the browser alias for listing sessions. */
 export const api = HttpApi.make("AccountsApi").add(
   HttpApiGroup.make("accounts").add(
-    HttpApiEndpoint.get("me", "/api/v1/me", { success: Account, error: [Unauthenticated, ...commonErrors] }),
-    HttpApiEndpoint.get("attention", "/api/v1/me/attention", { success: Attention, error: [Unauthenticated, ...commonErrors] }),
-    HttpApiEndpoint.get("ledger", "/api/v1/me/ledger", { success: Ledger, error: [Unauthenticated, ...commonErrors] }),
-    HttpApiEndpoint.get("sessions", "/api/v1/auth/sessions", { success: Sessions, error: [Unauthenticated, ...commonErrors] }),
-    HttpApiEndpoint.get("sessionsAlias", "/auth/sessions", { success: Sessions, error: [Unauthenticated, ...commonErrors] }),
+    HttpApiEndpoint.get("me", "/api/v1/me", { success: Account, error: accountErrors }),
+    HttpApiEndpoint.get("attention", "/api/v1/me/attention", { success: Attention, error: accountErrors }),
+    HttpApiEndpoint.get("ledger", "/api/v1/me/ledger", { success: Ledger, error: accountErrors }),
+    HttpApiEndpoint.get("sessions", "/api/v1/auth/sessions", { success: Sessions, error: accountErrors }),
+    HttpApiEndpoint.get("sessionsAlias", "/auth/sessions", { success: Sessions, error: accountErrors }),
   ),
 );
 
@@ -116,16 +117,17 @@ const encodeUnauthenticated = Schema.encodeUnknownEffect(Unauthenticated);
 
 /** Authenticate once per request before reading any private state or synchronizing account standing. */
 export const layer = (ctx: Ctx, requireAuth: (c: TaskRequest) => Auth) =>
-  HttpApiBuilder.group(api, "accounts", (handlers) => {
-    const read = (schema: Schema.Encoder<unknown>, account: (auth: Auth, requestId: string) => unknown) => {
+  HttpApiBuilder.group(api, "accounts", (handlers) => Effect.gen(function* () {
+    const reads = yield* TaskReads;
+    const read = (schema: Schema.Encoder<unknown>, account: (auth: Auth, requestId: string) => Effect.Effect<unknown, unknown>) => {
       const encode = Schema.encodeUnknownEffect(schema);
       const response = Effect.gen(function* () {
         const request = yield* CurrentRequest;
-        const result = yield* Effect.try({
+        const operation = yield* Effect.try({
           try: () => account(requireAuth(request), request.requestId),
           catch: (cause) => cause,
         });
-        return accountJson(yield* encode(result));
+        return accountJson(yield* encode(yield* operation));
       }).pipe(
         Effect.catchIf((e) => e instanceof ApiError, (e) =>
           e.category === "unauthenticated" && e.httpStatus === 401 && e.retryAfter === undefined
@@ -135,12 +137,12 @@ export const layer = (ctx: Ctx, requireAuth: (c: TaskRequest) => Auth) =>
       );
       return () => response;
     };
-    const sessions = read(Sessions, (a) => ({ sessions: listSessions(ctx, a.person, a.session.id) }));
+    const sessions = read(Sessions, (a) => Effect.succeed({ sessions: listSessions(ctx, a.person, a.session.id) }));
     return handlers.handleAll({
-      me: read(Account, (a, requestId) => me(ctx, a.person, requestId)),
-      attention: read(Attention, (a) => attention(ctx, a.person)),
-      ledger: read(Ledger, (a) => myLedger(ctx, a.person)),
+      me: read(Account, (a, requestId) => Effect.succeed(me(ctx, a.person, requestId))),
+      attention: read(Attention, (a) => Effect.succeed(attention(ctx, a.person))),
+      ledger: read(Ledger, (a) => reads.ledger(a.person)),
       sessions,
       sessionsAlias: sessions,
     });
-  });
+  })).pipe(Layer.provide(taskReadLayer(ctx)), Layer.provide(sqliteReadLayer(ctx.db)));

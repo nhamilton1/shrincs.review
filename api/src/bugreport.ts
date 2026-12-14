@@ -4,7 +4,7 @@
 // `issues: write` is configured. Filing only ever targets ctx.config.contentRepo (shrincsnet/shrincs.review, F4).
 import { Context, Effect, Result, Schema } from "effect";
 import { releaseVersion } from "./release.ts";
-import { all, get, run, tx, type Db } from "./db.ts";
+import { all, get, run, tx } from "./db.ts";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { protocolInfo } from "./snapshot.ts";
@@ -240,10 +240,14 @@ export function previewBug(ctx: Ctx, body: Record<string, unknown>) {
   return { filed: false, reason: "not-signed-in: reports are never filed anonymously; file this one by hand", title, body: md, redacted: removed, ...manualFiling(ctx, title, clean.component as string) };
 }
 
-function canComment(ctx: Ctx, person: number, day: string, issue: string): boolean {
-  const plus = Number(get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM bug_reports WHERE reporter = ? AND day = ? AND outcome = 'plus-one'", person, day)?.n ?? 0);
-  const same = get<{ id: string }>(ctx.db, "SELECT id FROM bug_reports WHERE reporter = ? AND issue_url = ? AND outcome = 'plus-one' AND day = ?", person, issue, day);
-  return plus < BUG_LIMITS.plusOnePerPersonPerDay && !same;
+function reserveComment(ctx: Ctx, id: string, person: number, day: string, issue: string): boolean {
+  return tx(ctx.db, () => {
+    const counts = get<{ n: number; same: number }>(ctx.db, `SELECT COUNT(*) AS n, COUNT(CASE WHEN issue_url = ? THEN 1 END) AS same
+      FROM bug_reports WHERE reporter = ? AND day = ? AND issue_url IS NOT NULL AND outcome IN ('plus-one','pending')`, issue, person, day)!;
+    if (Number(counts.n) >= BUG_LIMITS.plusOnePerPersonPerDay || Number(counts.same)) return false;
+    run(ctx.db, "UPDATE bug_reports SET issue_url = ? WHERE id = ?", issue, id);
+    return true;
+  });
 }
 
 function plusOneBody(login: string, clean: BugInput): string {
@@ -253,77 +257,39 @@ function plusOneBody(login: string, clean: BugInput): string {
   return details.join("\n");
 }
 
-interface InFlightQuota {
-  byDay: Map<string, number>;
-  byPersonDay: Map<string, number>;
-}
-const inFlightQuotas = new WeakMap<Db, InFlightQuota>();
-
-function quotaState(db: Db): InFlightQuota {
-  let state = inFlightQuotas.get(db);
-  if (!state) {
-    state = { byDay: new Map(), byPersonDay: new Map() };
-    inFlightQuotas.set(db, state);
-  }
-  return state;
-}
-
-/** Atomically check committed + in-flight counts and reserve one filing slot before external I/O. */
-function reserveQuota(db: Db, person: number, day: string): Result.Result<() => void, ApiError> {
-  const state = quotaState(db);
-  const personKey = `${person}:${day}`;
-  const committedMine = Number(get<{ n: number }>(db, "SELECT COUNT(*) AS n FROM bug_reports WHERE reporter = ? AND day = ? AND outcome IN ('filed','manual')", person, day)?.n ?? 0);
-  const activeMine = state.byPersonDay.get(personKey) ?? 0;
-  if (committedMine + activeMine >= BUG_LIMITS.perPersonPerDay) {
-    return Result.fail(new ApiError("rate-limited", "bug-reports-per-person-per-day", 3600));
-  }
-  const committedGlobal = Number(get<{ n: number }>(db, "SELECT COUNT(*) AS n FROM bug_reports WHERE day = ? AND outcome IN ('filed','manual')", day)?.n ?? 0);
-  const activeGlobal = state.byDay.get(day) ?? 0;
-  if (committedGlobal + activeGlobal >= BUG_LIMITS.globalPerDay) {
-    return Result.fail(new ApiError("rate-limited", "bug-reports-global-per-day", 3600));
-  }
-  state.byPersonDay.set(personKey, activeMine + 1);
-  state.byDay.set(day, activeGlobal + 1);
-  let released = false;
-  return Result.succeed(() => {
-    if (released) return;
-    released = true;
-    const nextPerson = (state.byPersonDay.get(personKey) ?? 1) - 1;
-    if (nextPerson > 0) state.byPersonDay.set(personKey, nextPerson);
-    else state.byPersonDay.delete(personKey);
-    const nextGlobal = (state.byDay.get(day) ?? 1) - 1;
-    if (nextGlobal > 0) state.byDay.set(day, nextGlobal);
-    else state.byDay.delete(day);
-  });
-}
-
-/** Authenticated bug reports share one deadline and one accounting transaction across REST and MCP. */
+/** REST and MCP reserve quota before provider I/O and settle the report and audit together afterwards. */
 export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
   ctx: Ctx, person: number, body: Record<string, unknown>, requestId: string,
 ) {
   const { clean, removed } = redact(yield* Effect.fromResult(parseBug(body)));
   const login = get<{ login: string }>(ctx.db, "SELECT login FROM people WHERE id = ?", person)?.login ?? `u${person}`;
   const d = utcDay(ctx.now());
-  const release = yield* Effect.fromResult(reserveQuota(ctx.db, person, d));
   return yield* Effect.gen(function* () {
     const title = issueTitle(clean);
     const md = formatBody(clean, serverFacts(ctx, clean, login), removed);
     const component = clean.component as string;
     const id = `BUG-${randomToken(8)}`;
+    const issues = yield* BugReportFiler;
+    const limit = tx(ctx.db, () => {
+      const counts = get<{ mine: number; total: number }>(ctx.db, `SELECT COUNT(CASE WHEN reporter = ? THEN 1 END) AS mine, COUNT(*) AS total
+        FROM bug_reports WHERE day = ? AND outcome IN ('filed','manual','pending')`, person, d)!;
+      if (Number(counts.mine) >= BUG_LIMITS.perPersonPerDay) return "bug-reports-per-person-per-day";
+      if (Number(counts.total) >= BUG_LIMITS.globalPerDay) return "bug-reports-global-per-day";
+      run(ctx.db, "INSERT INTO bug_reports (id, reporter, day, component, severity, title, outcome, at) VALUES (?,?,?,?,?,?,'pending',?)",
+        id, person, d, component, clean.severity as string, title, iso(ctx.now()));
+      return null;
+    });
+    if (limit) return yield* Effect.fail(new ApiError("rate-limited", limit, 3600));
     const record = (outcome: "manual" | "filed" | "plus-one", issue: string | null) => tx(ctx.db, () => {
       const now = iso(ctx.now());
-      run(ctx.db, "INSERT INTO bug_reports (id, reporter, day, component, severity, title, outcome, issue_url, at) VALUES (?,?,?,?,?,?,?,?,?)", id, person, d, component, clean.severity as string, title, outcome, issue, now);
+      const updated = run(ctx.db, "UPDATE bug_reports SET outcome = ?, issue_url = ?, at = ? WHERE id = ? AND outcome = 'pending'", outcome, issue, now, id);
+      if (!Number(updated.changes)) throw new Error("Bug report reservation missing");
       appendAudit(ctx.db, { at: now, actor: `u${person}`, op: `report.bug.${outcome}`, object: id, new_state: outcome, request_id: requestId, data: { component, severity: clean.severity, issue, redacted: removed.length } });
     });
     const manual = (reason: string, operator_step: string) => {
-      try {
-        record("manual", null);
-      } finally {
-        release();
-      }
+      record("manual", null);
       return { report: id, filed: false, reason, operator_step, title, body: md, redacted: removed, ...manualFiling(ctx, title, component) };
     };
-    const issues = yield* BugReportFiler;
     switch (issues.status) {
       case "disabled": return manual("issue-filer-disabled", "the operator turned the issue filer off (ISSUE_FILER=0); file this report by hand");
       case "unconfigured": return manual("issue-filer-unconfigured", "no reporter broker is configured (BROKER_REPORTER_FUNCTION_NAME); file this report by hand");
@@ -335,7 +301,7 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
         const issue = yield* issues.create(component, title, md);
         return { outcome: "filed" as const, issue };
       }
-      const allowed = yield* Effect.try({ try: () => canComment(ctx, person, d, match.url), catch: unavailable });
+      const allowed = yield* Effect.try({ try: () => reserveComment(ctx, id, person, d, match.url), catch: unavailable });
       const comment = allowed ? (yield* issues.comment(match.number, plusOneBody(login, clean))).url : null;
       return { outcome: "plus-one" as const, issue: match, comment };
     });
@@ -352,20 +318,17 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
         : manual(reason, "the reporter broker or GitHub did not answer; file this report by hand");
     }
     const { outcome, issue } = result.success;
-    // Never fall back to manual() after GitHub already accepted the create/comment.
-    try {
-      record(outcome, issue.url);
-    } catch (err) {
-      console.error(`ALERT bug-report-record-failed: ${id} (${outcome}, ${issue.url}): ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      release();
-    }
+    // Retry only local settlement. Keep the reservation and return the known GitHub result on failure.
+    yield* Effect.try(() => record(outcome, issue.url)).pipe(
+      Effect.retry({ times: 1 }),
+      Effect.catch(() => Effect.sync(() => console.error(`ALERT bug-report-record-failed: ${id} (${outcome}, issue ${issue.number})`))),
+    );
     if (result.success.outcome === "filed") {
       return { report: id, filed: true, issue_url: issue.url, issue_number: issue.number, title, redacted: removed };
     }
     const { comment } = result.success;
     return { report: id, filed: false, duplicate_of: issue.url, issue_number: issue.number, comment_url: comment, comment_skipped: comment ? null : "rate-limited: one +1 per issue per day, at most 10 a day", redacted: removed };
-  }).pipe(Effect.ensuring(Effect.sync(release)));
+  });
 }, Effect.uninterruptible);
 
 /** Promise boundary for REST mutation and MCP handlers; ApiError rejections retain their identity. */

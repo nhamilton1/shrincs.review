@@ -7,15 +7,17 @@ type ReviewHooks = Required<Pick<AutoReviewRuntime, "onResult" | "scheduleResett
 
 interface ApiWorkers {
   fetch: FetchHandler;
+  onShutdown?: () => void;
+  abortRequests?: () => void;
+  /** Keep the app and database alive if work outlasts the forced shutdown deadline. */
+  retainResources?: () => void;
   listen: (fetch: FetchHandler, hooks: ReviewHooks) => { stop(closeActiveConnections?: boolean): void | Promise<void> };
   sweep: () => void;
-  dispatch?: () => Promise<unknown>;
+  dispatch?: (shutdown: AbortSignal) => Promise<unknown> | Effect.Effect<unknown, Cause.UnknownError>;
   resettle?: (requestId: string) => void;
-  contentSync?: Pick<ContentSync, "trigger" | "stop" | "drain">;
+  contentSync?: Pick<ContentSync, "trigger" | "stop" | "drain"> & Partial<Pick<ContentSync, "close">>;
   contentIntervalSeconds?: number;
   exportData?: () => void;
-  /** Called at the start of shutdown before HTTP drain (e.g. abort pre-write I/O and dispatch loop). */
-  onShutdown?: () => void;
 }
 
 const HTTP_DRAIN = "8 seconds";
@@ -39,11 +41,16 @@ export const startApiWorkers = Effect.fn("startApiWorkers")(function* (jobs: Api
   const { contentSync, dispatch, resettle, exportData } = jobs;
 
   // One consumer serializes dispatch; results and ticks share one pending rerun.
-  let shuttingDown = false;
   const kicks = yield* Queue.dropping<void, Cause.Done>(1);
-  const kickDispatch = () => { if (dispatch && !shuttingDown) Queue.offerUnsafe(kicks, undefined); };
+  const shutdown = new AbortController();
+  const kickDispatch = () => { if (dispatch) Queue.offerUnsafe(kicks, undefined); };
   const dispatching = dispatch
-    ? yield* Effect.forkScoped(Stream.runForEach(Stream.fromQueue(kicks), () => monitor("dispatch", Effect.tryPromise(dispatch))))
+    ? yield* Effect.forkScoped(Stream.runForEach(Stream.fromQueue(kicks), () =>
+      monitor("dispatch", Effect.gen(function* () {
+        if (shutdown.signal.aborted) return;
+        const pass = yield* Effect.try(() => dispatch(shutdown.signal));
+        yield* (Effect.isEffect(pass) ? pass : Effect.tryPromise(() => pass));
+      }))))
     : undefined;
 
   // Peek starts the window on the first result. Only the latest request ID survives until flush.
@@ -61,6 +68,7 @@ export const startApiWorkers = Effect.fn("startApiWorkers")(function* (jobs: Api
   const requestsIdle = yield* Latch.make(true);
   let activeRequests = 0;
   const fetch: FetchHandler = async (request) => {
+    if (shutdown.signal.aborted) return new Response(null, { status: 503 });
     if (++activeRequests === 1) requestsIdle.closeUnsafe();
     try {
       return await jobs.fetch(request);
@@ -69,47 +77,48 @@ export const startApiWorkers = Effect.fn("startApiWorkers")(function* (jobs: Api
     }
   };
 
-  // Schedules finalize first. Separate HTTP and worker drain budgets ensure a slow request never skips
-  // worker or ContentSync teardown.
+  // Schedules finalize first. Queued reviews are durable; only join the current invoke.
   yield* Effect.acquireRelease(Effect.sync(() => jobs.listen(fetch, hooks)), (server) => {
-    // Stop delayed/queued background work immediately and let callers abort pre-write I/O.
-    shuttingDown = true;
+    shutdown.abort();
     jobs.onShutdown?.();
-    contentSync?.stop();
-    // End with Cause.Done before shutdown so buffered kicks are discarded without interrupting the joiner.
-    Queue.endUnsafe(kicks);
     Queue.shutdownUnsafe(kicks);
-
+    contentSync?.stop();
     const forceStop = Effect.tryPromise(async () => server.stop(true)).pipe(
       Effect.timeout("1 second"),
       Effect.catch(() => Console.log("ALERT api-shutdown-failed: forced stop did not complete")),
     );
     let httpStopped = false;
-    const httpDrain = Effect.gen(function* () {
+    return Effect.gen(function* () {
       yield* flushResettle;
-      yield* Effect.tryPromise(async () => server.stop()).pipe(Effect.catch(() => forceStop));
-      httpStopped = true;
-      yield* requestsIdle.await;
-    }).pipe(
-      Effect.timeout(HTTP_DRAIN),
-      Effect.catch(() => Console.log("ALERT api-shutdown-failed: http drain timed out").pipe(
-        Effect.andThen(httpStopped ? Effect.void : forceStop),
-      )),
-    );
-    const workerDrain = Effect.all([
-      dispatching ? Fiber.join(dispatching) : Effect.void,
-      contentSync ? monitor("content-sync", Effect.tryPromise(() => contentSync.drain())) : Effect.void,
-    ], { concurrency: "unbounded" }).pipe(
-      Effect.asVoid,
-      Effect.timeout(WORKER_DRAIN),
-      Effect.catch(() => Console.log("ALERT api-shutdown-failed: worker drain timed out")),
-    );
-
-    return httpDrain.pipe(
-      Effect.andThen(workerDrain),
-      // A result may still arrive from a handler while HTTP is draining.
-      Effect.ensuring(flushResettle),
-    );
+      yield* Effect.tryPromise(async () => server.stop()).pipe(
+        Effect.tap(() => Effect.sync(() => { httpStopped = true; })),
+        Effect.andThen(requestsIdle.await),
+        Effect.timeout(HTTP_DRAIN),
+        Effect.catch(() => Effect.gen(function* () {
+          jobs.abortRequests?.();
+          yield* Console.log("ALERT api-shutdown-failed: http drain timed out");
+          if (!httpStopped) yield* forceStop;
+        })),
+      );
+      // If cancellation started at the deadline, give the handler time to unwind.
+      // Queue shutdown interrupts the idle consumer; await its exit without propagating it.
+      yield* Effect.all([
+        jobs.abortRequests ? requestsIdle.await : Effect.void,
+        dispatching ? Fiber.await(dispatching) : Effect.void,
+        contentSync ? monitor("content-sync", Effect.tryPromise(() => contentSync.drain())) : Effect.void,
+      ], { concurrency: "unbounded", discard: true }).pipe(
+        Effect.timeout(WORKER_DRAIN),
+        Effect.tap(() => Effect.sync(() => {
+          if (activeRequests > 0) jobs.retainResources?.();
+        })),
+        Effect.catch(() => Effect.gen(function* () {
+          yield* Console.log("ALERT api-shutdown-failed: worker drain timed out");
+          if (jobs.retainResources) jobs.retainResources();
+          else if (contentSync?.close) yield* monitor("content-sync", Effect.tryPromise(() => contentSync.close!()));
+        })),
+      );
+      yield* flushResettle;
+    });
   });
 
   if (resettle) {
@@ -118,10 +127,9 @@ export const startApiWorkers = Effect.fn("startApiWorkers")(function* (jobs: Api
       Effect.forever,
     ));
   }
-  const sweep = monitor("sweep", Effect.try(jobs.sweep)).pipe(
-    Effect.ensuring(Effect.sync(kickDispatch)),
-  );
-  yield* Effect.forkScoped(Effect.schedule(sweep, Schedule.fixed("30 seconds")));
+  // Dispatch also expires stalled reviews, even when lease maintenance fails.
+  const tick = monitor("sweep", Effect.try(() => jobs.sweep())).pipe(Effect.andThen(Effect.sync(kickDispatch)));
+  yield* Effect.forkScoped(Effect.schedule(tick, Schedule.fixed("30 seconds")));
   if (contentSync) {
     const seconds = jobs.contentIntervalSeconds;
     const interval = seconds !== undefined && Number.isFinite(seconds) ? Math.max(30, seconds) : 150;

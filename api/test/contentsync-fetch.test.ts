@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ContentSync, GitHubContentFetcher, type ContentFetcher, type SyncOutcome } from "../src/contentsync.ts";
 import { defaultConfig, makeCtx } from "../src/context.ts";
 import { openDb } from "../src/db.ts";
-import { FakeClock, FakeGitHub, FIXTURE, POLICY } from "./helpers.ts";
+import { FakeClock, FakeGitHub, FIXTURE, makeEnv, POLICY } from "./helpers.ts";
 
 const head = "a".repeat(40);
 const candidate = "b".repeat(40);
@@ -11,6 +11,33 @@ const repo = "shrincsnet/shrincs.review";
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it("rejects a pre-aborted content request before acquiring credentials or starting HTTP", async () => {
+  const token = vi.fn(async () => "unused");
+  const requests = vi.fn<typeof fetch>();
+  vi.stubGlobal("fetch", requests);
+  const github = new GitHubContentFetcher(repo, token);
+  const signal = AbortSignal.abort(new Error("cancelled"));
+  await expect(github.latest(signal)).rejects.toThrow("cancelled");
+  await expect(github.commit(candidate, signal)).rejects.toThrow("cancelled");
+  await expect(github.contains(head, candidate, signal)).rejects.toThrow("cancelled");
+  await expect(github.tarball(candidate, signal)).rejects.toThrow("cancelled");
+  expect(token).not.toHaveBeenCalled();
+  expect(requests).not.toHaveBeenCalled();
+});
+
+it("bounds credential acquisition and reports only the operation and sanitized reason", async () => {
+  vi.useFakeTimers();
+  const token = vi.fn<(signal?: AbortSignal) => Promise<string>>()
+    .mockImplementationOnce(() => new Promise(() => {}))
+    .mockRejectedValueOnce(new Error("secret provider payload"));
+  const github = new GitHubContentFetcher(repo, token, 100);
+  const first = expect(github.latest()).rejects.toThrow("timed out");
+  await vi.advanceTimersByTimeAsync(100);
+  await first;
+  expect(token.mock.calls[0]?.[0]?.aborted).toBe(true);
+  await expect(github.latest()).rejects.toMatchObject({ message: "commits/main: GitHub read credential unavailable" });
 });
 
 it("refreshes the credential for each GET and leaves the tarball redirect to Fetch", async () => {
@@ -61,6 +88,27 @@ it("distinguishes a missing comparison from an invalid or unavailable ancestry a
   expect(await github.contains(head, candidate)).toBe(true);
   await expect(github.contains(head, candidate)).rejects.toThrow("invalid response");
   await expect(github.contains(head, candidate)).rejects.toThrow(`compare/${candidate}...${head}: HTTP 403`);
+});
+
+it.each([
+  [new Error("getaddrinfo ENOTFOUND private-host"), "ENOTFOUND"],
+  [new Error("DNS lookup failed for private-host"), "DNS lookup failed"],
+  [new Error("TLS handshake failed for private-host"), "TLS failure"],
+  [Object.assign(new Error("private-host"), { code: "CERT_HAS_EXPIRED" }), "CERT_HAS_EXPIRED"],
+  [Object.assign(new Error("private-host"), { code: "ECONNREFUSED" }), "ECONNREFUSED"],
+  [new Error("private-host"), null],
+] as const)("keeps only safe transport diagnostics in the alert and audit row: %s", async (cause, diagnostic) => {
+  const { ctx } = makeEnv();
+  const token = "test-read-credential";
+  vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockRejectedValue(new TypeError(`fetch failed: Bearer ${token}`, { cause })));
+  const lines: string[] = [];
+  const sync = new ContentSync(ctx, {
+    stateDir: "", fetcher: new GitHubContentFetcher(repo, token), log: (line) => lines.push(line),
+  }, { sha: head });
+  const error = `commits/main: Transport error${diagnostic ? `: ${diagnostic}` : ""}`;
+  expect(await sync.sync()).toEqual({ status: "failed", sha: null, error });
+  expect(lines).toEqual([`ALERT content-sync-failed ${JSON.stringify({ msg: "content-sync.failed", sha: null, kept: head, error })}`]);
+  expect(ctx.db.prepare("SELECT new_state, reason FROM audit WHERE op = 'content.sync'").all()).toEqual([{ new_state: "failed", reason: error }]);
 });
 
 it("aborts stalled headers and bodies at the request deadline, with four times as long for tarballs", async () => {
@@ -115,6 +163,40 @@ it("joins even a reentrant sync and coalesces triggers to one latest poll after 
   expect(db.prepare("SELECT new_state FROM audit WHERE op = 'content.sync'").all()).toEqual([{ new_state: "failed" }]);
 });
 
+it.each([
+  [new Error("getaddrinfo ENOTFOUND private-host"), "ENOTFOUND"],
+  [new Error("DNS lookup failed for private-host"), "DNS lookup failed"],
+  [new Error("TLS handshake failed for private-host"), "TLS failure"],
+  [Object.assign(new Error("private-host"), { code: "CERT_HAS_EXPIRED" }), "CERT_HAS_EXPIRED"],
+  [Object.assign(new Error("private-host"), { code: "ECONNREFUSED" }), "ECONNREFUSED"],
+  [new Error("private-host"), null],
+] as const)("keeps only safe transport diagnostics in the alert and audit row: %s", async (cause, diagnostic) => {
+  const { ctx } = makeEnv();
+  const token = "test-read-credential";
+  vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockRejectedValue(new TypeError(`fetch failed: Bearer ${token}`, { cause })));
+  const lines: string[] = [];
+  const sync = new ContentSync(ctx, {
+    stateDir: "", fetcher: new GitHubContentFetcher(repo, token), log: (line) => lines.push(line),
+  }, { sha: head });
+  const error = `commits/main: Transport error${diagnostic ? `: ${diagnostic}` : ""}`;
+  expect(await sync.sync()).toEqual({ status: "failed", sha: null, error });
+  expect(lines).toEqual([`ALERT content-sync-failed ${JSON.stringify({ msg: "content-sync.failed", sha: null, kept: head, error })}`]);
+  expect(ctx.db.prepare("SELECT new_state, reason FROM audit WHERE op = 'content.sync'").all()).toEqual([{ new_state: "failed", reason: error }]);
+});
+
+it("aborts credential acquisition and hides broker errors", async () => {
+  const controller = new AbortController();
+  const credential = vi.fn((signal: AbortSignal) => new Promise<string>((_, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("private-host")), { once: true });
+  })).mockRejectedValueOnce(new Error("private-host"));
+  const github = new GitHubContentFetcher(repo, credential);
+  await expect(github.latest()).rejects.toThrow(/^commits\/main: GitHub read credential unavailable$/);
+  const request = github.latest(controller.signal);
+  controller.abort();
+  await expect(request).rejects.toThrow("commits/main: aborted");
+  expect(credential.mock.calls[1]![0].aborted).toBe(true);
+});
+
 it("preserves transport and decode error root causes without leaking auth headers", async () => {
   const token = "ghs_secret_do_not_log";
   const dnsErr = new TypeError("fetch failed", { cause: new Error("getaddrinfo ENOTFOUND api.github.com") });
@@ -125,16 +207,17 @@ it("preserves transport and decode error root causes without leaking auth header
   const github = new GitHubContentFetcher(repo, token);
   const err1 = await github.latest().catch((e: Error) => e.message);
   expect(err1).toContain("commits/main:");
-  expect(err1).toContain("connect ECONNREFUSED 10.0.0.1:3128");
+  expect(err1).toBe("commits/main: Transport error: ECONNREFUSED");
   expect(err1).not.toContain(token);
 
   const err2 = await github.commit(candidate).catch((e: Error) => e.message);
-  expect(err2).toContain("getaddrinfo ENOTFOUND api.github.com");
+  expect(err2).toBe(`commits/${candidate}: Transport error: ENOTFOUND`);
   expect(err2).not.toContain(token);
 
   const err3 = await github.latest().catch((e: Error) => e.message);
   expect(err3).toContain("commits/main:");
   expect(err3).toMatch(/JSON|Unexpected token|parse/i);
+  expect(err3).not.toContain("bad gateway");
   expect(err3).not.toContain(token);
 });
 

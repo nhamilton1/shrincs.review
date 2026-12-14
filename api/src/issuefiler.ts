@@ -2,6 +2,8 @@
 // with the fixed scope {issues: write} on the content repository. The API sends no scope; the broker's own
 // configuration fixes it. Duplicate search uses the same token (issues: write includes issues: read).
 // Any broker or GitHub failure throws; fileBug turns that into the manual-filing fallback.
+import { Effect, Schema } from "effect";
+import { FetchHttpClient, HttpBody, HttpClient, HttpClientResponse } from "effect/http";
 import type { IssueFiler } from "./bugreport.ts";
 
 export interface BrokerToken {
@@ -19,65 +21,94 @@ export const ISSUE_FILER_TIMEOUT_MS = 10_000;
 /** Hard budget for the whole filing path (broker invoke, duplicate search, create or comment); CloudFront's origin timeout is 30 s. */
 export const ISSUE_FILING_BUDGET_MS = 8_000;
 
+const TokenResponse = Schema.Struct({
+  token: Schema.NonEmptyString,
+  expires_at: Schema.String.check(Schema.makeFilter((value) => Number.isFinite(Date.parse(value)))),
+  permissions: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+});
+const IssueResponse = Schema.Struct({ number: Schema.Number, html_url: Schema.String });
+const CommentResponse = Schema.Struct({ html_url: Schema.String });
+const OpenIssues = Schema.Array(Schema.Struct({
+  ...IssueResponse.fields,
+  title: Schema.String,
+  labels: Schema.Array(Schema.Union([Schema.String, Schema.Struct({ name: Schema.optionalKey(Schema.String) })])),
+  pull_request: Schema.optionalKey(Schema.Unknown),
+}));
+
+// Share only the pending fetch. Absolute broker expiry (including the five-minute margin)
+// and 401 invalidation decide whether a completed credential can be reused.
+function brokerCredential(invoker: Invoker, functionName: string, now: () => number = Date.now, timeoutMs = ISSUE_FILER_TIMEOUT_MS) {
+  let cached: BrokerToken | undefined;
+  const refresh = Effect.gen(function* () {
+    const raw = yield* Effect.tryPromise({
+      try: (signal) => invoker.invoke(functionName, { action: "token" }, signal),
+      catch: (cause) => cause instanceof Error ? cause : new Error("broker-reporter: invoke failed"),
+    });
+    const result = yield* Schema.decodeUnknownEffect(TokenResponse)(raw).pipe(
+      Effect.mapError(() => new Error("broker-reporter: malformed token response")),
+    );
+    cached = { ...result, permissions: result.permissions ?? {} };
+    return cached;
+  }).pipe(Effect.timeout(timeoutMs), Effect.cachedWithTTL(0), Effect.runSync);
+  return {
+    get: Effect.suspend(() => cached && Date.parse(cached.expires_at) - 5 * 60_000 > now() ? Effect.succeed(cached) : refresh),
+    invalidate: (used: BrokerToken) => { if (cached === used) cached = undefined; },
+  };
+}
+
 export class BrokerIssueFiler implements IssueFiler {
-  private cached: BrokerToken | undefined;
+  private readonly credential: ReturnType<typeof brokerCredential>;
 
   constructor(
-    private readonly invoker: Invoker,
-    private readonly functionName: string,
+    invoker: Invoker,
+    functionName: string,
     private readonly repo: string,
     private readonly opts: { fetch?: typeof fetch; now?: () => number; apiBase?: string; timeoutMs?: number } = {},
-  ) {}
-
-  private async broker(signal?: AbortSignal): Promise<BrokerToken> {
-    signal?.throwIfAborted();
-    const now = (this.opts.now ?? Date.now)();
-    const c = this.cached;
-    if (c && Date.parse(c.expires_at) - 5 * 60_000 > now) return c;
-    const r = (await this.invoker.invoke(this.functionName, { action: "token" }, signal)) as Partial<BrokerToken> | null;
-    if (!r || typeof r.token !== "string" || !r.token || typeof r.expires_at !== "string") throw new Error("broker-reporter: malformed token response");
-    this.cached = { token: r.token, expires_at: r.expires_at, permissions: r.permissions ?? {} };
-    return this.cached;
+  ) {
+    this.credential = brokerCredential(invoker, functionName, opts.now, opts.timeoutMs);
   }
 
-  private async gh<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-    const { token } = await this.broker(signal);
-    signal?.throwIfAborted();
-    const f = this.opts.fetch ?? fetch;
-    const timeoutSignal = AbortSignal.timeout(this.opts.timeoutMs ?? ISSUE_FILER_TIMEOUT_MS);
-    const fetchSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
-    const res = await f(`${this.opts.apiBase ?? "https://api.github.com"}${path}`, {
-      method,
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "shrincs-review-api", ...(body ? { "Content-Type": "application/json" } : {}) },
-      ...(body ? { body: JSON.stringify(body) } : {}),
-      signal: fetchSignal,
-    });
-    if (res.status === 401) this.cached = undefined;
-    if (!res.ok) throw new Error(`github: ${method} ${path.split("?")[0]} -> ${res.status}`);
-    return (await res.json()) as T;
+  private gh<A>(schema: Schema.Decoder<A>, path: string, signal?: AbortSignal, body?: unknown): Promise<A> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    const url = `${this.opts.apiBase ?? "https://api.github.com"}${path}`;
+    const transport = this.opts.fetch;
+    const method = body === undefined ? "GET" : "POST";
+    return Effect.gen({ self: this }, function* () {
+      const credential = yield* this.credential.get;
+      const client = HttpClient.withScope(yield* HttpClient.HttpClient);
+      const headers = { Authorization: `Bearer ${credential.token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "shrincs-review-api" };
+      const res = yield* (method === "GET" ? client.get(url, { headers }) :
+        client.post(url, { headers, body: HttpBody.raw(JSON.stringify(body), { contentType: "application/json" }) }));
+      if (res.status === 401) this.credential.invalidate(credential);
+      if (res.status < 200 || res.status >= 300) return yield* Effect.fail(new Error(`github: ${method} ${path.split("?")[0]} -> ${res.status}`));
+      return yield* HttpClientResponse.schemaBodyJson(schema)(res);
+    }).pipe(
+      Effect.scoped,
+      Effect.timeout(this.opts.timeoutMs ?? ISSUE_FILER_TIMEOUT_MS),
+      Effect.provide(FetchHttpClient.layer),
+      Effect.provideService(FetchHttpClient.Fetch, transport ? (url, init) => transport(String(url), init) : fetch),
+      Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+      (request) => Effect.runPromise(request, { signal }),
+    );
   }
 
   async hasIssuesWrite(signal?: AbortSignal): Promise<boolean> {
-    return (await this.broker(signal)).permissions.issues === "write";
+    signal?.throwIfAborted();
+    return (await Effect.runPromise(this.credential.get, { signal })).permissions.issues === "write";
   }
 
   async searchOpenBugs(signal?: AbortSignal) {
-    const rows = await this.gh<{ number: number; html_url: string; title: string; labels: ({ name?: string } | string)[]; pull_request?: unknown }[]>(
-      "GET",
-      `/repos/${this.repo}/issues?state=open&labels=bug&per_page=100`,
-      undefined,
-      signal,
-    );
+    const rows = await this.gh(OpenIssues, `/repos/${this.repo}/issues?state=open&labels=bug&per_page=100`, signal);
     return rows.filter((i) => !i.pull_request).map((i) => ({ number: i.number, url: i.html_url, title: i.title, labels: i.labels.map((l) => (typeof l === "string" ? l : (l.name ?? ""))) }));
   }
 
   async create(title: string, body: string, labels: string[], signal?: AbortSignal) {
-    const r = await this.gh<{ number: number; html_url: string }>("POST", `/repos/${this.repo}/issues`, { title, body, labels }, signal);
+    const r = await this.gh(IssueResponse, `/repos/${this.repo}/issues`, signal, { title, body, labels });
     return { number: r.number, url: r.html_url };
   }
 
   async comment(issue: number, body: string, signal?: AbortSignal) {
-    const r = await this.gh<{ html_url: string }>("POST", `/repos/${this.repo}/issues/${issue}/comments`, { body }, signal);
+    const r = await this.gh(CommentResponse, `/repos/${this.repo}/issues/${issue}/comments`, signal, { body });
     return { url: r.html_url };
   }
 }
@@ -121,10 +152,7 @@ export async function lambdaInvoker(env: Record<string, string | undefined> = pr
   const client = new LambdaClient({ requestHandler: await awsRequestHandler(env), maxAttempts: 1 });
   return {
     async invoke(functionName, payload, signal) {
-      const r = await client.send(
-        new InvokeCommand({ FunctionName: functionName, InvocationType: "RequestResponse", Payload: Buffer.from(JSON.stringify(payload ?? {})) }),
-        signal ? { abortSignal: signal } : undefined,
-      );
+      const r = await client.send(new InvokeCommand({ FunctionName: functionName, InvocationType: "RequestResponse", Payload: Buffer.from(JSON.stringify(payload ?? {})) }), { abortSignal: signal });
       const text = r.Payload ? Buffer.from(r.Payload).toString("utf8") : "";
       if (r.FunctionError) throw new Error(`${functionName}: ${r.FunctionError}`);
       return text ? JSON.parse(text) : undefined;
@@ -138,15 +166,15 @@ export async function lambdaInvoker(env: Record<string, string | undefined> = pr
  * holds no App key and no long-lived GitHub token (03 §2.1 principle 2). The query reads public data only; the
  * token's `issues: write` scope on the content repository is not used. Throws when the broker gives no token.
  */
-export function brokerReadToken(invoker: Invoker, functionName: string, now: () => number = Date.now): () => Promise<string> {
-  let cached: { token: string; expires: number } | undefined;
-  return async () => {
-    if (cached && cached.expires - 5 * 60_000 > now()) return cached.token;
-    const r = (await invoker.invoke(functionName, { action: "token" })) as Partial<BrokerToken> | null;
-    const expires = typeof r?.expires_at === "string" ? Date.parse(r.expires_at) : NaN;
-    if (!r || typeof r.token !== "string" || !r.token || !Number.isFinite(expires)) throw new Error("broker-reporter: malformed token response");
-    cached = { token: r.token, expires };
-    return cached.token;
+export function brokerReadToken(invoker: Invoker, functionName: string, now: () => number = Date.now) {
+  const token = Effect.map(brokerCredential(invoker, functionName, now).get, (credential) => credential.token);
+  return async (signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    try {
+      return await Effect.runPromise(token, { signal });
+    } finally {
+      signal?.throwIfAborted();
+    }
   };
 }
 

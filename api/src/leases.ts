@@ -4,7 +4,7 @@ import { GUARDRAIL_REASON, guardrailHeldTaskIds, heldFromAgent, isGuardrailHeld,
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { MAX_SUBAGENTS, envelope, followUpPolicy, newBoundary, similar, tokens, type AgentDeclaration, type Envelope, type SubagentDeclaration } from "@shrincs/checker";
-import { Schema } from "effect";
+import { Schema, Struct } from "effect";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { clusters, isPaused, mode, pausedScopes } from "./controls.ts";
@@ -24,6 +24,7 @@ export const LeaseRow = Schema.Struct({
   id: Schema.String, task: Schema.String, slot: Schema.Int, holder: Schema.Int, kind: Schema.String,
   agent: Schema.String, issued_at: Schema.String, last_heartbeat_at: Schema.String,
   expires_at: Schema.String, hard_deadline: Schema.String, extensions_used: Schema.Int,
+  // The writer converts an unbounded decimal points_basis to Number; SQLite can store it as REAL.
   points_locked: Schema.NullOr(Schema.Number),
   state: Schema.Literals(["active", "released", "expired", "fulfilled", "revoked"]),
   release_reason: Schema.NullOr(Schema.String), ended_at: Schema.NullOr(Schema.String),
@@ -32,7 +33,7 @@ export const LeaseRow = Schema.Struct({
 });
 export interface LeaseRow extends Schema.Schema.Type<typeof LeaseRow> {}
 
-/** Shared by synchronous transaction callers and the Effect SQL detail read. */
+/** Synchronous transaction callers need the entire stored lease. */
 export const LEASE_BY_ID_SQL = "SELECT * FROM leases WHERE id = ?";
 export const leaseRow = (ctx: Ctx, id: string): LeaseRow | undefined => get<LeaseRow>(ctx.db, LEASE_BY_ID_SQL, id);
 
@@ -997,16 +998,27 @@ export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
   };
 }
 
-export function leasePublic(ctx: Ctx, l: LeaseRow, boundary?: string) {
-  const reserved = all<{ id: string }>(ctx.db, "SELECT id FROM lease_ids WHERE lease = ? ORDER BY id", l.id).map((r) => r.id);
-  const subs = all<{ pr_url: string }>(ctx.db, "SELECT pr_url FROM submissions WHERE lease = ? ORDER BY at", l.id).map((r) => r.pr_url);
-  const login = get<{ login: string }>(ctx.db, "SELECT login FROM people WHERE id = ?", l.holder)?.login ?? "";
-  const out: Record<string, unknown> = {
+/** Omit heartbeat counters and other private bookkeeping from the public read. */
+export const PublicLeaseRow = Schema.Struct(Struct.pick(LeaseRow.fields, [
+  "id", "task", "slot", "holder", "kind", "agent", "issued_at", "last_heartbeat_at", "expires_at",
+  "hard_deadline", "extensions_used", "points_locked", "state", "release_reason", "public_reason",
+]));
+
+/** Shared detail and listing fields; list-only notes precede the optional public reason. */
+export function leaseFields(l: typeof PublicLeaseRow.Type, login: string, reserved: string[], subs: string[]) {
+  return {
     id: l.id, task: l.task, slot: l.slot, holder: l.holder, holder_login: login, kind: l.kind,
     agent_declared: parseJson<AgentDeclaration>(l.agent, {} as AgentDeclaration), issued_at: l.issued_at, last_heartbeat_at: l.last_heartbeat_at,
     expires_at: l.expires_at, hard_deadline: l.hard_deadline, extensions_used: l.extensions_used, points_locked: l.points_locked,
     state: l.state, release_reason: l.release_reason, reserved_ids: reserved, submissions: subs,
   };
+}
+
+export function leasePublic(ctx: Ctx, l: LeaseRow, boundary?: string) {
+  const reserved = all<{ id: string }>(ctx.db, "SELECT id FROM lease_ids WHERE lease = ? ORDER BY id", l.id).map((r) => r.id);
+  const subs = all<{ pr_url: string }>(ctx.db, "SELECT pr_url FROM submissions WHERE lease = ? ORDER BY at", l.id).map((r) => r.pr_url);
+  const login = get<{ login: string }>(ctx.db, "SELECT login FROM people WHERE id = ?", l.holder)?.login ?? "";
+  const out: Record<string, unknown> = leaseFields(l, login, reserved, subs);
   if (l.public_reason) out.public_reason = boundary ? envelope(l.public_reason, l.id, null, boundary) : l.public_reason;
   return out;
 }

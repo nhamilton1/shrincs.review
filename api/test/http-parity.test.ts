@@ -1,6 +1,7 @@
-// HTTP contract and behavioral regression suite against createApp().
-// Guards HTTP-layer semantics: methods, HEAD, error headers, redirects, cookies,
-// encoded paths, caching, and route aliases.
+// Hand-written characterization tests for the current app. See hono-golden.test.ts
+// for the separate comparison with responses captured from Hono at b8127108.
+// Guards HTTP-layer semantics at risk when replacing Hono: methods, HEAD, error headers,
+// redirects, cookies, encoded paths, caching, and route aliases.
 import { describe, expect, it } from "vitest";
 import { PUBLIC_BODY_LIMIT } from "../src/app.ts";
 import { INTAKE_CSP } from "../src/snapshot.ts";
@@ -118,6 +119,7 @@ describe("HEAD requests", () => {
     const env = makeEnv();
     seedIntake(env, "FND-000042");
 
+    const generatedAt = env.clock.now().toISOString();
     const statusHead = await env.req("HEAD", "/api/v1/status", { key: null });
     expect(statusHead.status).toBe(200);
     expectBaseHeaders(statusHead);
@@ -134,7 +136,7 @@ describe("HEAD requests", () => {
     expect(statusGet.headers.get("x-robots-tag")).toBeNull();
     const body = await statusGet.json() as Record<string, unknown>;
     expect(Object.keys(body).length).toBeGreaterThan(0);
-    expect(body).toMatchObject({ mode: "normal", generated_at: expect.any(String), components: expect.any(Array) });
+    expect(body).toMatchObject({ mode: "normal", generated_at: generatedAt, components: expect.any(Array) });
 
     const intakeHead = await env.req("HEAD", "/findings/FND-000042", { key: null });
     expect(intakeHead.status).toBe(200);
@@ -344,6 +346,19 @@ describe("encoded paths and trailing slashes", () => {
     const put2 = await env.req("PUT", "/api/v1/%6de/profile", { token, key: "enc-path-idem-1", body: { tracks: ["writing"] } });
     expect(put2.status).toBe(200);
     expect(put2.headers.get("idempotent-replayed")).toBe("true");
+  });
+
+  it("rejects idempotency replay between a synthesized escape and a question ID", async () => {
+    const env = makeEnv();
+    const token = await env.signIn(9252, "literal");
+    const options = { token, key: "idem-c02-0001", body: { type: "progress", content: "Checking notes." } };
+    const first = await env.req("POST", "/api/v1/leases/Q%%32%331/notes", options);
+    expect(first.status).toBe(404);
+    expect(await first.json()).toMatchObject({ reason: "not-found: Q%231" });
+    const conflict = await env.req("POST", "/api/v1/leases/Q%231/notes", options);
+    expect(conflict.status).toBe(409);
+    expect(conflict.headers.get("idempotent-replayed")).toBeNull();
+    expect(await conflict.json()).toMatchObject({ error: "idempotency-conflict" });
   });
 
   it("distinguishes malformed and escaped percent signs in idempotency keys", async () => {

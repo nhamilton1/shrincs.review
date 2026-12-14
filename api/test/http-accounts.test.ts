@@ -1,38 +1,34 @@
-import { Layer } from "effect";
-import { HttpRouter, HttpServer } from "effect/http";
-import { HttpApiBuilder } from "effect/http-api";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it } from "vitest";
 import { authenticate, createSession, listSessions } from "../src/auth.ts";
-import type { Ctx } from "../src/context.ts";
 import { run } from "../src/db.ts";
-import { api, layer } from "../src/http-accounts.ts";
-import { taskMiddleware } from "../src/http-boundary.ts";
 import { attention } from "../src/leases.ts";
 import { me, myLedger, postLedger, reverseLedger } from "../src/ops.ts";
-import { ApiError } from "../src/util.ts";
 import { makeEnv } from "./helpers.ts";
 
-function accounts(ctx: Ctx) {
-  const routes = HttpApiBuilder.layer(api).pipe(
-    Layer.provide(layer(ctx, ({ headers }) => {
-      const auth = authenticate(ctx, headers.authorization, headers.cookie);
-      if (!auth) throw new ApiError("unauthenticated");
-      return auth;
-    })),
-    Layer.provide(HttpServer.layerServices),
-    Layer.provide(taskMiddleware(() => {})),
-  );
-  const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
-  onTestFinished(dispose);
-  return (path: string, token?: string) => handler(new Request(`http://localhost${path}`, {
-    headers: token ? { authorization: `Bearer ${token}` } : {},
-  }));
-}
+it("keeps /me out of the public snapshot cache across consecutive callers", async () => {
+  const env = makeEnv();
+  const alice = await env.signIn(11, "alice");
+  const bob = await env.signIn(12, "bob");
+  run(env.ctx.db, "UPDATE people SET capability = ? WHERE id = 11", '{"tools":["private-tool"]}');
 
-it("preserves private response bytes, including stored metadata, and scopes sessions to the caller", async () => {
+  const first = await env.req("GET", "/api/v1/me", { token: alice });
+  const second = await env.req("GET", "/api/v1/me", { token: bob });
+  const anonymous = await env.req("GET", "/api/v1/me");
+  expect(first.status).toBe(200);
+  expect(second.status).toBe(200);
+  expect(first.headers.get("cache-control")).toBe("no-store");
+  expect(second.headers.get("cache-control")).toBe("no-store");
+  expect(await first.json()).toMatchObject({ id: 11, login: "alice", capability: { tools: ["private-tool"] } });
+  const profile = await second.json() as { capability: unknown };
+  expect(profile).toMatchObject({ id: 12, login: "bob" });
+  expect(profile.capability).toEqual({});
+  expect(anonymous.status).toBe(401);
+  expect(await anonymous.json()).toEqual({ error: "unauthenticated" });
+});
+
+it("encodes account data and stored metadata in the same field order as the domain results", async () => {
   const env = makeEnv();
   const { ctx } = env;
-  const get = accounts(ctx);
   await env.signIn(11, "alice");
   await env.signIn(12, "bob");
   const session = createSession(ctx, 11, "orchestrator", "run");
@@ -56,14 +52,14 @@ it("preserves private response bytes, including stored metadata, and scopes sess
     ["/api/v1/auth/sessions", sessions],
     ["/auth/sessions", sessions],
   ] as const) {
-    const response = await get(`${path}?person=12&person=11`, session.access_token);
+    const response = await env.req("GET", `${path}?person=12&person=11`, { token: session.access_token });
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("application/json");
     expect(response.headers.has("content-length")).toBe(false);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(await response.text()).toBe(JSON.stringify(expected));
 
-    const denied = await get(path);
+    const denied = await env.req("GET", path);
     expect(denied.status).toBe(401);
     expect(denied.headers.has("content-length")).toBe(false);
     expect(await denied.text()).toBe('{"error":"unauthenticated"}');
@@ -71,9 +67,9 @@ it("preserves private response bytes, including stored metadata, and scopes sess
 });
 
 it("retains the reason when an authenticated run has no corresponding person", async () => {
-  const { ctx } = makeEnv();
-  const session = createSession(ctx, 0, "orchestrator", "run");
-  const response = await accounts(ctx)("/api/v1/me", session.access_token);
+  const env = makeEnv();
+  const session = createSession(env.ctx, 0, "orchestrator", "run");
+  const response = await env.req("GET", "/api/v1/me", { token: session.access_token });
   expect(response.status).toBe(401);
   expect(await response.text()).toBe('{"error":"unauthenticated","reason":"unknown-person"}');
 });

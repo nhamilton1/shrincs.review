@@ -4,13 +4,102 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Effect, Option } from "effect";
 import { SqlClient, SqlError, SqlSchema } from "effect/sql";
-import { expect, it } from "vitest";
-import { appendAudit, readAuditPage } from "../src/audit.ts";
+import { expect, it, vi } from "vitest";
+import { appendAudit, listAudit, readAuditPage } from "../src/audit.ts";
 import { publicBoard } from "../src/board.ts";
 import { get, openDb, run, tx, type Db } from "../src/db.ts";
 import { LEASE_BY_ID_SQL, LeaseRow } from "../src/leases.ts";
 import { sqliteReadLayer } from "../src/sqlite-reads.ts";
+import { queueSnapshot } from "../src/internal.ts";
+import { myLedger } from "../src/ops.ts";
+import { buildSnapshot, snapshotLeases } from "../src/snapshot.ts";
+import { allTasksPublic, readTaskCatalog, taskPublic, taskRow } from "../src/tasks.ts";
 import { makeEnv } from "./helpers.ts";
+
+it("keeps catalog, queue, snapshot and ledger reads inside the caller's rollback boundary", () => {
+  const { ctx } = makeEnv();
+  const before = buildSnapshot(ctx);
+  const active = queueSnapshot(ctx).active_leases;
+  expect(() => tx(ctx.db, () => {
+    run(ctx.db, "UPDATE tasks SET slots = 2 WHERE id = 'TASK-000001'");
+    for (const slot of [2, 1]) {
+      run(ctx.db, `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at,
+        expires_at, hard_deadline, state, last_checkpoint_at)
+        VALUES (?, 'TASK-000001', ?, ?, 'review', '{}', '', '', '', '', 'active', '')`, `L-${3 - slot}`, slot, slot);
+    }
+    run(ctx.db, `INSERT INTO ledger VALUES (1, 1, 25, 'credit', 'task', 'pv', '', null, null)`);
+    const expected = taskPublic(ctx, taskRow(ctx, "TASK-000001")!);
+    const prepare = vi.spyOn(ctx.db, "prepare");
+    try {
+      const task = allTasksPublic(ctx).find((t) => t.id === "TASK-000001");
+      expect(prepare.mock.calls.length).toBeLessThanOrEqual(4);
+      expect(task).toEqual(expected);
+      expect(task?.holders.map((h) => h.lease)).toEqual(["L-2", "L-1"]);
+      prepare.mockClear();
+      expect(snapshotLeases(ctx).map((l) => l.id)).toEqual(["L-1", "L-2"]);
+      expect(prepare.mock.calls.length).toBeLessThanOrEqual(4);
+    } finally {
+      prepare.mockRestore();
+    }
+    expect(queueSnapshot(ctx).active_leases).toBe(active + 2);
+    expect(myLedger(ctx, 1).total_centipoints).toBe(25);
+    expect(myLedger(ctx, 2).entries).toEqual([]);
+    expect(buildSnapshot(ctx).ledger).toHaveLength(1);
+    throw new Error("rollback reads");
+  })).toThrow("rollback reads");
+  expect(buildSnapshot(ctx)).toEqual(before);
+});
+
+it("distinguishes missing tasks from malformed rows and SQL failures", () => {
+  const { ctx } = makeEnv();
+  const check = Effect.gen(function* () {
+    expect(yield* readTaskCatalog(ctx, "' OR 1=1 --")).toEqual([]);
+    run(ctx.db, "UPDATE tasks SET slots = 'broken' WHERE id = 'TASK-000001'");
+    expect((yield* Effect.flip(readTaskCatalog(ctx)))._tag).toBe("SchemaError");
+    ctx.db.exec("DROP TABLE tasks");
+    expect(yield* Effect.flip(readTaskCatalog(ctx))).toBeInstanceOf(SqlError.SqlError);
+  });
+  Effect.runSync(check.pipe(Effect.provide(sqliteReadLayer(ctx.db))));
+});
+
+it("classifies node:sqlite SQLITE_BUSY as retryable and retains the native error", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sqlite-busy-"));
+  const path = join(dir, "locked.sqlite");
+  const writer = new DatabaseSync(path);
+  const reader = new DatabaseSync(path);
+  try {
+    writer.exec("PRAGMA journal_mode = DELETE; CREATE TABLE locked (id INTEGER); BEGIN EXCLUSIVE");
+    reader.exec("PRAGMA busy_timeout = 0");
+    const error = Effect.runSync(Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* Effect.flip(sql`SELECT * FROM locked`);
+    }).pipe(Effect.provide(sqliteReadLayer(reader))));
+    expect(error.reason._tag).toBe("LockTimeoutError");
+    expect(error.isRetryable).toBe(true);
+    expect(error.reason.cause).toBeInstanceOf(Error);
+    expect(error.reason.cause).toMatchObject({ errcode: 5, code: "ERR_SQLITE_ERROR" });
+  } finally {
+    reader.close();
+    writer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("sanitizes direct audit pagination before binding SQLite parameters", () => {
+  const db = openDb();
+  try {
+    const entries = Array.from({ length: 101 }, () => appendAudit(db, {
+      at: "2026-12-12T00:00:00Z", actor: "test", op: "history.list", object: "batch", request_id: "history",
+    }));
+    for (const value of [NaN, Infinity, -Infinity]) {
+      expect(listAudit(db, { after: value, limit: value })).toEqual(entries.slice(0, 100));
+    }
+    expect(listAudit(db, { after: 1.9, limit: 2.9 })).toEqual(entries.slice(1, 3));
+    expect(listAudit(db, { after: -1, limit: 0 })).toEqual(entries.slice(0, 1));
+  } finally {
+    db.close();
+  }
+});
 
 it("reads the caller's uncommitted board changes synchronously and leaves rollback to tx", () => {
   const { ctx } = makeEnv();

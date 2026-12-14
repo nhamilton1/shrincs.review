@@ -9,6 +9,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { Effect } from "effect";
 import { newBoundary, QUESTION_EXAMPLE, QUESTION_REWRITE_RULES, QUESTION_SHAPES } from "@shrincs/checker";
 import type { Ctx } from "../context.ts";
 import { protocolInfo } from "../snapshot.ts";
@@ -350,11 +351,14 @@ function getPrompt(ctx: Ctx, name: string, args: Record<string, string> | undefi
   return { description: p.description, messages: [{ role: "user" as const, content: { type: "text" as const, text } }] };
 }
 
-export function buildServer(ctx: Ctx, auth: McpAuth = { person: null, requestId: "mcp" }): Server {
-  const server = new Server(
+function createMcpServer(): Server {
+  return new Server(
     { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION, title: "shrincs.review — review context and bug reports" },
     { capabilities: { tools: {}, resources: {}, prompts: {} }, instructions: INSTRUCTIONS },
   );
+}
+
+function registerMcpHandlers(server: Server, ctx: Ctx, auth: McpAuth = { person: null, requestId: "mcp" }): Server {
   server.setRequestHandler(ListToolsRequestSchema, () => ({
     tools: [...TOOLS.map((t) => ({ name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, annotations: { readOnlyHint: true, openWorldHint: false, destructiveHint: false, idempotentHint: true } })),
       ...QUESTION_TOOLS.map((t) => ({ name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, annotations: { readOnlyHint: !t.write, openWorldHint: false, destructiveHint: false, idempotentHint: !t.write } })),
@@ -384,15 +388,39 @@ export function buildServer(ctx: Ctx, auth: McpAuth = { person: null, requestId:
   return server;
 }
 
-/** Handle one POST /api/v1/mcp request (body already read and size-checked by the route). */
-export async function handleMcp(ctx: Ctx, req: Request, parsedBody: unknown, auth?: McpAuth): Promise<Response> {
-  const server = buildServer(ctx, auth);
-  const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-  await server.connect(transport);
-  try {
-    return await transport.handleRequest(req, { parsedBody });
-  } finally {
-    void transport.close();
-    void server.close();
-  }
+/** Build a standalone MCP server; the caller owns its lifetime. */
+export function buildServer(ctx: Ctx, auth?: McpAuth): Server {
+  return registerMcpHandlers(createMcpServer(), ctx, auth);
+}
+
+function mcpSdkError(): ApiError {
+  return new ApiError("unavailable", "internal-error");
+}
+
+function closeMcpResource(resource: Server | WebStandardStreamableHTTPServerTransport) {
+  // A failed close must not turn an already completed report_bug into a retryable failure.
+  return Effect.tryPromise(() => resource.close()).pipe(
+    Effect.catch(() => Effect.logError("mcp.close_failed")),
+  );
+}
+
+/** Handle one size-checked MCP POST. JSON mode resolves with a self-contained Web response. */
+export const handleMcpEffect = Effect.fnUntraced(function* (ctx: Ctx, req: Request, parsedBody: unknown, auth?: McpAuth) {
+  const server = yield* Effect.acquireRelease(Effect.try({ try: createMcpServer, catch: mcpSdkError }), closeMcpResource);
+  yield* Effect.try({ try: () => registerMcpHandlers(server, ctx, auth), catch: mcpSdkError });
+  const transport = yield* Effect.acquireRelease(
+    Effect.try({
+      try: () => new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true }),
+      catch: mcpSdkError,
+    }),
+    // LIFO: transport.close fires the SDK's onclose, detaching it before server.close.
+    closeMcpResource,
+  );
+  yield* Effect.tryPromise({ try: () => server.connect(transport), catch: mcpSdkError });
+  return yield* Effect.tryPromise({ try: () => transport.handleRequest(req, { parsedBody }), catch: mcpSdkError });
+}, Effect.scoped);
+
+/** Promise entry point for callers outside the request Effect. */
+export function handleMcp(ctx: Ctx, req: Request, parsedBody: unknown, auth?: McpAuth): Promise<Response> {
+  return Effect.runPromise(handleMcpEffect(ctx, req, parsedBody, auth));
 }

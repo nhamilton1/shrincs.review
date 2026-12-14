@@ -1,37 +1,13 @@
-import { Context, Effect, Schema, SchemaIssue } from "effect";
+import { Context, Effect, Schema, type Types } from "effect";
 import { HttpRouter, HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http";
-import { HttpApiSchema } from "effect/http-api";
+import { schemaFailurePath } from "./http-schema-path.ts";
+import type { AuthCancellation } from "./auth.ts";
 import { ApiError, notFound, randomToken } from "./util.ts";
-
-const RateLimitedBody = Schema.Struct({
-  error: Schema.Literal("rate-limited"),
-  reason: Schema.String,
-  retry_after: Schema.Int,
-}).pipe(HttpApiSchema.status(429));
-
-/** Shared 429 response contract carrying the Retry-After header alongside the JSON body. */
-export const RateLimited = RateLimitedBody.pipe(
-  HttpApiSchema.encodeToWithHeaders(
-    { body: RateLimitedBody, headers: { "retry-after": Schema.Int } },
-    {
-      decode: ({ body }) => body,
-      encode: (body) => ({ body, headers: { "retry-after": body.retry_after } }),
-    },
-  ),
-);
-
-/** Shared 503 response contract for internal or shutdown unavailability. */
-export const Unavailable = Schema.Struct({
-  error: Schema.Literal("unavailable"),
-  reason: Schema.optionalKey(Schema.String),
-}).pipe(HttpApiSchema.status(503));
-
-/** Runtime boundary errors that every HttpApi endpoint can return via rate limiting or middleware. */
-export const commonErrors = [RateLimited, Unavailable] as const;
 
 /** Request metadata shared by the rate limiter, cache and authenticated handlers. */
 export interface TaskRequest {
   readonly request: Request;
+  readonly cancellation?: AuthCancellation;
   readonly headers: HttpServerRequest.HttpServerRequest["headers"];
   readonly path: string;
   readonly query: URLSearchParams;
@@ -41,16 +17,12 @@ export interface TaskRequest {
 /** Set once by the global middleware, including for unmatched routes. */
 export const CurrentRequest = Context.Service<TaskRequest>("TaskApi.CurrentRequest");
 
-const formatSchemaIssue = SchemaIssue.makeFormatterDefault();
-
 function apiError(error: unknown): ApiError {
   if (error instanceof ApiError) return error;
   if (HttpServerError.isHttpServerError(error) && error.reason._tag === "RouteNotFound") return notFound("route");
-  if (error instanceof Error && SchemaIssue.isIssue(error.cause)) {
-    console.error(formatSchemaIssue(error.cause), error);
-  } else {
-    console.error(error);
-  }
+  const path = schemaFailurePath(error);
+  if (path !== undefined) console.error("http.schema_mismatch", path);
+  else console.error(error);
   return new ApiError("unavailable", "internal-error");
 }
 
@@ -61,6 +33,92 @@ function errorResponse(error: unknown) {
     contentType: "application/json",
     headers: e.retryAfter === undefined ? {} : { "Retry-After": String(e.retryAfter) },
   });
+}
+
+/** A started write must finish through its last SQLite write, even after a disconnect. */
+export function finishRequest<R>(work: Effect.Effect<HttpServerResponse.HttpServerResponse, ApiError, R>) {
+  return work.pipe(Effect.catch((e) => Effect.succeed(errorResponse(e))), Effect.uninterruptible);
+}
+
+/** Synchronous transactions run to completion; only protocol errors are recoverable. */
+export function attemptSync<A>(work: () => A) {
+  return Effect.try({ try: work, catch: apiError });
+}
+
+export const PUBLIC_BODY_LIMIT = 64 * 1024;
+export const INTERNAL_BODY_LIMIT = 512 * 1024;
+
+/** Keep the exact Web text for HMAC and idempotency, including whitespace and key order. */
+export function readBody(c: TaskRequest, limit: number) {
+  return Effect.tryPromise({
+    try: (interrupt) => readRequestText(c, limit, interrupt),
+    catch: (error) => error,
+  }).pipe(Effect.catch((error) => error instanceof ApiError ? Effect.fail(error) : Effect.die(error)));
+}
+
+async function readRequestText(c: TaskRequest, limit: number, interrupt: AbortSignal): Promise<string> {
+  const tooLarge = () => new ApiError("invalid-input", `body larger than ${limit} bytes`, undefined, 413);
+  const len = Number(c.headers["content-length"] ?? "0");
+  if (len > limit) throw tooLarge();
+  const signal = AbortSignal.any([c.cancellation?.signal ?? c.request.signal, interrupt]);
+  const aborted = () => new ApiError("unavailable", c.cancellation?.shutdown.aborted ? "shutting-down" : "request-aborted");
+  if (signal.aborted) throw aborted();
+  if (!c.request.body) return "";
+  const reader = c.request.body.getReader();
+  // cancel settles pending reads immediately, even when the source's cleanup never resolves.
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    const decoder = new TextDecoder();
+    let text = "";
+    let bytes = 0;
+    for (;;) {
+      const chunk = await reader.read();
+      if (signal.aborted) throw aborted();
+      if (chunk.done) break;
+      bytes += chunk.value.byteLength;
+      if (bytes > limit) {
+        cancel();
+        throw tooLarge();
+      }
+      text += decoder.decode(chunk.value, { stream: true });
+    }
+    // Invalid UTF-8 can expand to three-byte replacement characters, including at EOF.
+    text += decoder.decode();
+    if (Buffer.byteLength(text) > limit) throw tooLarge();
+    return text;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+}
+
+const isBody = Schema.is(Schema.Record(Schema.String, Schema.Unknown));
+
+/** Blank bodies mean {}; preserve unknown keys for alias conflicts and domain diagnostics. */
+export function parseJsonObject(text: string) {
+  return Effect.try({
+    try: () => {
+      const body: unknown = text.trim() ? JSON.parse(text) : {};
+      if (!isBody(body)) throw new Error("not an object");
+      return body;
+    },
+    catch: () => new ApiError("invalid-input", "body must be a JSON object"),
+  });
+}
+
+/** Validate in place: re-encoding would reorder keys and drop extension fields on replay. */
+export function checkedOutput<S extends Schema.Constraint>(schema: S) {
+  const valid = Schema.is(schema);
+  return (value: unknown): S["Type"] => {
+    if (!valid(value)) throw new Error("Task API output does not match its contract");
+    return value;
+  };
+}
+
+/** No implicit Content-Length or charset, including on HEAD. */
+export function jsonReply(body: unknown, status = 200) {
+  return HttpServerResponse.raw(JSON.stringify(body), { status, contentType: "application/json" });
 }
 
 function responseHeaders({ request, requestId, path, query }: TaskRequest): Record<string, string> {
@@ -149,15 +207,16 @@ export const requiredPathParams = HttpRouter.middleware((next) => Effect.gen(fun
 })).layer;
 
 /** Apply the internal rate limit before any body read, even on a route miss. */
-export function taskMiddleware(limitInternal: (request: TaskRequest) => void) {
-  return HttpRouter.middleware<{ provides: TaskRequest; handles: ApiError | HttpServerError.HttpServerError }>()(
+export function taskMiddleware(limitInternal: (request: TaskRequest) => void, shutdown = new AbortController().signal) {
+  return HttpRouter.middleware<{ provides: TaskRequest; handles: unknown }>()(
     (next) => Effect.gen(function*() {
       const incoming = yield* HttpServerRequest.HttpServerRequest;
       const request = yield* HttpServerRequest.toWeb(incoming);
       const url = new URL(request.url);
-      const encoded = routingPath(url.pathname);
       const path = requestPath(url.pathname);
-      const current = { request, path, headers: incoming.headers, query: url.searchParams, requestId: `req_${randomToken(9)}` };
+      const encoded = routingPath(url.pathname);
+      const cancellation = { shutdown, signal: AbortSignal.any([request.signal, shutdown]) };
+      const current = { request, path, cancellation, headers: incoming.headers, query: url.searchParams, requestId: `req_${randomToken(9)}` };
       const route = encoded === url.pathname ? next : Effect.provideService(
         next, HttpServerRequest.HttpServerRequest, incoming.modify({ url: encoded + url.search }),
       );
@@ -168,11 +227,8 @@ export function taskMiddleware(limitInternal: (request: TaskRequest) => void) {
         catch: apiError,
       }).pipe(
         Effect.andThen(Effect.provideService(route, CurrentRequest, current)),
-        // Catch every non-interrupt typed failure (not just ApiError/HttpServerError) so all error responses get security headers.
-        Effect.catchIf(
-          (_e): _e is ApiError | HttpServerError.HttpServerError => true,
-          (e) => Effect.succeed(errorResponse(e)),
-        ),
+        // HttpRouter requires its unhandled type marker even when handles is unknown.
+        Effect.catch((e): Effect.Effect<HttpServerResponse.HttpServerResponse, Types.unhandled> => Effect.succeed(errorResponse(e))),
         Effect.catchDefect((e) => Effect.succeed(errorResponse(e))),
       );
       return HttpServerResponse.setHeaders(response, responseHeaders(current));
@@ -184,14 +240,11 @@ export function taskMiddleware(limitInternal: (request: TaskRequest) => void) {
 type Params = Readonly<Record<string, string | undefined>>;
 
 /** Lift Web handlers without consuming a body or re-encoding MCP responses and Set-Cookie headers. */
-export function taskHandler(handle: (request: TaskRequest, params: Params) => Response | Promise<Response>) {
+export function taskHandler(handle: (request: TaskRequest, params: Params) => Response) {
   return Effect.gen(function*() {
     const request = yield* CurrentRequest;
     const params = yield* HttpRouter.params;
-    // A disconnect cannot cancel a started Web handler. Join it through its last SQLite write.
-    const response = yield* Effect.uninterruptible(
-      Effect.tryPromise({ try: async () => handle(request, params), catch: apiError }),
-    );
+    const response = yield* attemptSync(() => handle(request, params));
     return HttpServerResponse.raw(response, { status: response.status });
   });
 }

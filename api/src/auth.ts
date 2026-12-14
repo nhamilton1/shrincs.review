@@ -1,8 +1,10 @@
 // Sessions and project tokens (REQ-521, REQ-522; 01 §6.1; 03 §2.3 A).
 // Only SHA-256 hashes of tokens are stored. GitHub tokens are used once and discarded.
+import { once } from "node:events";
+import { Effect } from "effect";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
-import { all, get, getMeta, run, setMeta, tx } from "./db.ts";
+import { all, get, getMeta, run, setMeta, tx, type SyncTxResult } from "./db.ts";
 import { ApiError, DAY, HOUR, MIN, addMs, iso, randomToken, safeEqual, sha256, utcDay } from "./util.ts";
 import { standing } from "./onboarding.ts";
 import { entryBar, isMaintainer, refreshTier, requirePerson, upsertFromViewer, personRow } from "./people.ts";
@@ -135,21 +137,96 @@ function replaySet(key: string, now: number, body: unknown): void {
   }
 }
 
-export async function deviceStart(ctx: Ctx, requestId: string): Promise<Record<string, unknown>> {
-  const d = await ctx.github.startDeviceFlow();
+/** Disconnect is cooperative; shutdown also stops waiting for an unresponsive transport. */
+export interface AuthCancellation {
+  signal: AbortSignal;
+  shutdown: AbortSignal;
+}
+
+function authError(error: unknown): ApiError {
+  if (error instanceof ApiError) return error;
+  return new ApiError("unavailable", "internal-error");
+}
+
+function authTransaction<A>(ctx: Ctx, cancellation: AuthCancellation | undefined, write: () => SyncTxResult<A>) {
+  return Effect.try({
+    try: () => {
+      if (cancellation?.shutdown.aborted) throw new ApiError("unavailable", "request-aborted");
+      return tx(ctx.db, write);
+    },
+    catch: authError,
+  });
+}
+
+/** Race only the transport. A late result must never own a SQLite continuation. */
+export const githubRequestEffect = Effect.fnUntraced(function* <A>(
+  cancellation: AuthCancellation | undefined, request: (signal: AbortSignal) => Promise<A>,
+) {
+  const transport = Effect.tryPromise({
+    try: (signal) => request(cancellation ? AbortSignal.any([signal, cancellation.signal]) : signal),
+    catch: authError,
+  });
+  if (!cancellation) return yield* transport;
+  const { signal, shutdown } = cancellation;
+  const aborted = () => Effect.fail(new ApiError("unavailable", "request-aborted"));
+  if (signal.aborted || shutdown.aborted) return yield* aborted();
+  // Register first, even if the transport triggers shutdown synchronously. Interrupting
+  // this wait removes the listener; a client disconnect alone only signals the transport.
+  const stopped = Effect.promise((signal) => once(shutdown, "abort", { signal })).pipe(Effect.flatMap(aborted));
+  const result = yield* Effect.raceFirst(stopped, transport);
+  if (shutdown.aborted) return yield* aborted();
+  return result;
+});
+
+/** Promise adapter for callers outside the HTTP runtime. */
+export function awaitGitHub<A>(cancellation: AuthCancellation | undefined, request: (signal?: AbortSignal) => Promise<A>) {
+  return Effect.runPromise(githubRequestEffect(cancellation, request));
+}
+
+/** Store the device flow and its redacted audit entry together. */
+export const deviceStartEffect = Effect.fnUntraced(function* (ctx: Ctx, requestId: string, cancellation?: AuthCancellation) {
+  const d = yield* githubRequestEffect(cancellation, (signal) => ctx.github.startDeviceFlow(signal));
   const poll = `shr_pt_${randomToken()}`;
   const now = ctx.now();
   const pollHash = sha256(poll);
-  tx(ctx.db, () => {
+  yield* authTransaction(ctx, cancellation, () => {
     run(ctx.db, "INSERT INTO device_flows (poll_hash, device_code, interval, expires_at, created_at) VALUES (?,?,?,?,?)",
       pollHash, d.device_code, d.interval, iso(addMs(now, d.expires_in * 1000)), iso(now));
     appendAudit(ctx.db, { at: iso(now), actor: "public", op: "auth.device.start", object: `device:${pollHash.slice(0, 16)}`, new_state: "pending", request_id: requestId, reason: "device_code redacted" });
   });
   return { user_code: d.user_code, verification_uri: d.verification_uri, poll_token: poll, interval: d.interval, expires_in: d.expires_in };
+});
+
+/** Promise adapter for device clients. */
+export function deviceStart(...args: Parameters<typeof deviceStartEffect>): Promise<Record<string, unknown>> {
+  return Effect.runPromise(deviceStartEffect(...args));
 }
 
-export async function devicePoll(ctx: Ctx, pollToken: string, requestId: string): Promise<{ status: number; body: Record<string, unknown> }> {
+// Shared by the HTTP and Promise entry points. Only active poll hashes live here.
+const activeDevicePolls = new Set<string>();
+
+/** Perform one client-driven poll; GitHub's slow_down changes the next interval. */
+export const devicePollEffect = Effect.fnUntraced(function* (ctx: Ctx, pollToken: string, requestId: string, cancellation?: AuthCancellation) {
+  if (cancellation?.signal.aborted || cancellation?.shutdown.aborted) {
+    return yield* Effect.fail(new ApiError("unavailable", "request-aborted"));
+  }
   const pollHash = sha256(pollToken);
+  const owner = yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      if (activeDevicePolls.has(pollHash)) return false;
+      activeDevicePolls.add(pollHash);
+      return true;
+    }),
+    (acquired) => Effect.sync(() => {
+      if (acquired) activeDevicePolls.delete(pollHash);
+    }),
+  );
+  if (!owner) {
+    // The owner may already have consumed the code. Leave its one replay for a later retry.
+    const flow = get<{ interval: number }>(ctx.db, "SELECT interval FROM device_flows WHERE poll_hash = ?", pollHash);
+    if (!flow) return yield* Effect.fail(new ApiError("invalid-input", "unknown-poll-token"));
+    return { status: 200, body: { status: "pending", interval: flow.interval } };
+  }
   const replay = replayGet(`poll:${pollHash}`, ctx.now().getTime());
   if (replay) {
     // Replay at most once, and only while the tokens it hands back are still the session's current ones.
@@ -160,16 +237,19 @@ export async function devicePoll(ctx: Ctx, pollToken: string, requestId: string)
       return { status: 200, body: replay.body as Record<string, unknown> };
     }
     tokenReplay.delete(`poll:${pollHash}`);
-    throw new ApiError("invalid-input", "poll-token-already-exchanged");
+    return yield* Effect.fail(new ApiError("invalid-input", "poll-token-already-exchanged"));
   }
   const flow = get<{ device_code: string; interval: number; expires_at: string; done: number }>(ctx.db, "SELECT * FROM device_flows WHERE poll_hash = ?", pollHash);
-  if (!flow) throw new ApiError("invalid-input", "unknown-poll-token");
-  if (flow.done) throw new ApiError("invalid-input", "poll-token-already-exchanged");
+  if (!flow) return yield* Effect.fail(new ApiError("invalid-input", "unknown-poll-token"));
+  if (flow.done) return yield* Effect.fail(new ApiError("invalid-input", "poll-token-already-exchanged"));
   if (flow.expires_at <= iso(ctx.now())) {
     run(ctx.db, "UPDATE device_flows SET done = 1, device_code = '' WHERE poll_hash = ?", pollHash);
     return { status: 200, body: { status: "expired" } };
   }
-  const r = await ctx.github.pollDeviceFlow(flow.device_code);
+  // GitHub may consume the code as soon as we dispatch. Only forced shutdown
+  // may cancel the exchange or viewer lookup before we save the replay.
+  const shutdownOnly = cancellation && { signal: cancellation.shutdown, shutdown: cancellation.shutdown };
+  const r = yield* githubRequestEffect(shutdownOnly, (signal) => ctx.github.pollDeviceFlow(flow.device_code, signal));
   if (r.status === "pending") return { status: 200, body: { status: "pending", interval: flow.interval } };
   if (r.status === "slow_down") {
     run(ctx.db, "UPDATE device_flows SET interval = ? WHERE poll_hash = ?", r.interval, pollHash);
@@ -179,17 +259,23 @@ export async function devicePoll(ctx: Ctx, pollToken: string, requestId: string)
     run(ctx.db, "UPDATE device_flows SET done = 1, device_code = '' WHERE poll_hash = ?", pollHash);
     return { status: 200, body: { status: r.status } };
   }
-  const body = await signIn(ctx, r.token, "device", requestId, pollHash);
+  const body = yield* signInEffect(ctx, r.token, "device", requestId, pollHash, shutdownOnly);
   replaySet(`poll:${pollHash}`, ctx.now().getTime(), body);
   return { status: 200, body };
+}, Effect.scoped, Effect.uninterruptible);
+
+/** Promise adapter for device clients. */
+export function devicePoll(...args: Parameters<typeof devicePollEffect>): Promise<{ status: number; body: Record<string, unknown> }> {
+  return Effect.runPromise(devicePollEffect(...args));
 }
 
 /** Exchange a GitHub user token for a project session. The GitHub token goes out of scope here (discarded). */
-export async function signIn(ctx: Ctx, githubToken: string, channel: Channel, requestId: string, pollHash?: string): Promise<Record<string, unknown>> {
+export const signInEffect = Effect.fnUntraced(function* (ctx: Ctx, githubToken: string, channel: Channel, requestId: string, pollHash?: string, cancellation?: AuthCancellation) {
   const now = ctx.now();
-  const viewer = await ctx.github.fetchViewer(githubToken, new Date(now.getTime() - 365 * DAY), now);
+  const viewer = yield* githubRequestEffect(cancellation, (signal) =>
+    ctx.github.fetchViewer(githubToken, new Date(now.getTime() - 365 * DAY), now, signal));
   const bar = entryBar(ctx, viewer, now);
-  return tx(ctx.db, () => {
+  return yield* authTransaction(ctx, cancellation, () => {
     if (pollHash) run(ctx.db, "UPDATE device_flows SET done = 1, device_code = '' WHERE poll_hash = ?", pollHash);
     const { created } = upsertFromViewer(ctx, viewer);
     const existingPerson = get<{ suspended_reason: string | null }>(ctx.db, "SELECT suspended_reason FROM people WHERE id = ?", viewer.databaseId);
@@ -206,6 +292,11 @@ export async function signIn(ctx: Ctx, githubToken: string, channel: Channel, re
     const s = standing(ctx, requirePerson(ctx, viewer.databaseId));
     return { status: "ok", ...tokens, ...s, role, person: { id: viewer.databaseId, login: viewer.login } };
   });
+});
+
+/** Promise adapter for project session issuance. */
+export function signIn(...args: Parameters<typeof signInEffect>): Promise<Record<string, unknown>> {
+  return Effect.runPromise(signInEffect(...args));
 }
 
 export function refreshSession(ctx: Ctx, refreshToken: string, requestId: string): Record<string, unknown> {
@@ -290,19 +381,21 @@ export function revokeSession(ctx: Ctx, person: number, sessionId: string, reque
 }
 
 /** Recheck tier, at most once per identity per UTC day (REQ-211). Re-queries public GitHub data by login. */
-export async function recheckTier(ctx: Ctx, person: number, requestId: string): Promise<Record<string, unknown>> {
+export const recheckTierEffect = Effect.fnUntraced(function* (ctx: Ctx, person: number, requestId: string, cancellation?: AuthCancellation) {
   const p = personRow(ctx, person);
-  if (!p) throw new ApiError("unauthenticated");
-  const today = utcDay(ctx.now());
+  if (!p) return yield* Effect.fail(new ApiError("unauthenticated"));
+  const now = ctx.now();
+  const today = utcDay(now);
   const key = `recheck:${person}:${today}`;
   if (getMeta(ctx.db, key)) {
     const tomorrow = new Date(`${today}T00:00:00.000Z`).getTime() + DAY;
-    throw new ApiError("rate-limited", "recheck-tier-1-per-day", Math.ceil((tomorrow - ctx.now().getTime()) / 1000));
+    return yield* Effect.fail(new ApiError("rate-limited", "recheck-tier-1-per-day", Math.ceil((tomorrow - now.getTime()) / 1000)));
   }
-  const v = await ctx.github.fetchUser(p.login, new Date(ctx.now().getTime() - 365 * DAY), ctx.now());
-  if (v.databaseId !== person) throw new ApiError("invalid-input", "login-now-belongs-to-another-account");
+  const v = yield* githubRequestEffect(cancellation, (signal) =>
+    ctx.github.fetchUser(p.login, new Date(now.getTime() - 365 * DAY), now, signal));
+  if (v.databaseId !== person) return yield* Effect.fail(new ApiError("invalid-input", "login-now-belongs-to-another-account"));
   const entryInputs = entryBar(ctx, v, ctx.now()).inputs;
-  return tx(ctx.db, () => {
+  return yield* authTransaction(ctx, cancellation, () => {
     setMeta(ctx.db, key, iso(ctx.now()));
     const t = refreshTier(ctx, person, entryInputs, requestId);
     if (t.prior !== t.tier) {
@@ -310,4 +403,9 @@ export async function recheckTier(ctx: Ctx, person: number, requestId: string): 
     }
     return { prior: t.prior, changed: t.prior !== t.tier, inputs: t.inputs, ...standing(ctx, requirePerson(ctx, person)) };
   });
+});
+
+/** Promise adapter for tier rechecks. */
+export function recheckTier(...args: Parameters<typeof recheckTierEffect>): Promise<Record<string, unknown>> {
+  return Effect.runPromise(recheckTierEffect(...args));
 }
