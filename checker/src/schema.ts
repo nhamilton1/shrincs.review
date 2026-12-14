@@ -422,6 +422,12 @@ export function expectedId(kind: RecordKind, path: string): string {
   return basename(path).replace(/\.md$/, "");
 }
 
+const DERIVED_BY_KIND = new Map<RecordKind, { list: readonly string[]; set: ReadonlySet<string> }>();
+for (const kind of Object.keys(SCHEMAS) as RecordKind[]) {
+  const list = [...DERIVED_FIELDS.all, ...(DERIVED_FIELDS[kind] ?? [])];
+  DERIVED_BY_KIND.set(kind, { list, set: new Set(list) });
+}
+
 /**
  * Validate one record's front matter. Errors for missing/wrong-typed fields, derived fields,
  * control characters and ID/file mismatches; flags for unknown top-level fields.
@@ -430,13 +436,14 @@ export function validateRecord(kind: RecordKind, rec: RecordFile<unknown>): Issu
   const data = rec.data as Record<string, unknown>;
   const c: VCtx = { path: rec.path, out: [] };
   const spec = SCHEMAS[kind];
+  const derived = DERIVED_BY_KIND.get(kind)!;
   checkControlChars(data, c);
   checkFields(data, spec, c);
-  for (const f of [...DERIVED_FIELDS.all, ...(DERIVED_FIELDS[kind] ?? [])]) {
+  for (const f of derived.list) {
     if (f in data && !(f in spec)) c.out.push(err(rec.path, "schema.derived-field", `${f}: is derived and must not be written in front matter (REQ-311)`));
   }
   for (const k of Object.keys(data)) {
-    if (!(k in spec) && !DERIVED_FIELDS.all.includes(k) && !(DERIVED_FIELDS[kind] ?? []).includes(k)) {
+    if (!(k in spec) && !derived.set.has(k)) {
       c.out.push(flag(rec.path, "schema.unknown-field", `${k}: is not a known field for ${kind}`));
     }
   }

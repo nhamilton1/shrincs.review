@@ -15,7 +15,7 @@
     "test": "vitest run",
     "build": "bun run --cwd site build",
     "e2e": "playwright test",
-    "validate": "bun checker/src/cli.ts validate",
+    "validate": "bun --smol checker/src/cli.ts validate",
     "check": "bash scripts/check-all.sh",
     "package": "bun scripts/package/cli.ts",
     "smoke": "bun scripts/smoke/cli.ts",

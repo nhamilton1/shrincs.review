@@ -10,11 +10,21 @@ export function compilePattern(p: string): RegExp {
   return p.startsWith("(?i)") ? new RegExp(p.slice(4), "i") : new RegExp(p);
 }
 
-const compiled = new WeakMap<ContentLintPolicy, RegExp[]>();
-function patterns(policy: ContentLintPolicy): RegExp[] {
+interface CompiledPolicy {
+  imperative: RegExp[];
+  blob: RegExp;
+  allowed: Set<string>;
+}
+
+const compiled = new WeakMap<ContentLintPolicy, CompiledPolicy>();
+function compiledPolicy(policy: ContentLintPolicy): CompiledPolicy {
   let res = compiled.get(policy);
   if (!res) {
-    res = policy.imperative_patterns.map(compilePattern);
+    res = {
+      imperative: policy.imperative_patterns.map(compilePattern),
+      blob: new RegExp(`[A-Za-z0-9+/=_-]{${policy.max_encoded_blob_chars},}`),
+      allowed: new Set(policy.allowed_hosts.map((h) => h.toLowerCase())),
+    };
     compiled.set(policy, res);
   }
   return res;
@@ -35,24 +45,23 @@ export function hostOf(authority: string): string {
 /** Lint free text (a record body or any user-written field). Returns `flag` issues only. */
 export function lintContent(text: string, path: string, policy: ContentLintPolicy): Issue[] {
   const out: Issue[] = [];
+  const { imperative, blob, allowed } = compiledPolicy(policy);
   const lines = text.split("\n");
-  lines.forEach((ln, i) => {
-    const at = `line ${i + 1}`;
-    for (const re of patterns(policy)) {
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i]!;
+    for (const re of imperative) {
       if (re.test(ln)) {
-        out.push(flag(path, "content.imperative", `${at}: text appears to address agents with instructions`));
+        out.push(flag(path, "content.imperative", `line ${i + 1}: text appears to address agents with instructions`));
         break;
       }
     }
-    if (FORBIDDEN_CHARS.test(ln)) out.push(flag(path, "content.invisible-char", `${at}: invisible or bidirectional control characters`));
-  });
-  const blob = new RegExp(`[A-Za-z0-9+/=_-]{${policy.max_encoded_blob_chars},}`);
+    if (FORBIDDEN_CHARS.test(ln)) out.push(flag(path, "content.invisible-char", `line ${i + 1}: invisible or bidirectional control characters`));
+  }
   if (blob.test(text)) out.push(flag(path, "content.encoded-blob", `encoded blob longer than ${policy.max_encoded_blob_chars} characters`));
   if (/<!--/.test(text)) out.push(flag(path, "content.html-comment", "hidden HTML comment"));
   // Testing rules (AGENTS.md Hard rules, owner decision 2026-12-11): signet/regtest only, no committed wallet secrets.
   if (MAINNET_ADDRESS.test(text)) out.push(flag(path, "content.mainnet-address", "looks like a mainnet bech32 address (bc1q/bc1p/bc1z); testing uses only the SHRINCSNET signet or regtest"));
   if (MCP_SECRETS.test(text)) out.push(flag(path, "content.wallet-secrets", "looks like a wallet `secrets` object; MCP wallet secrets are test-only and never committed"));
-  const allowed = new Set(policy.allowed_hosts.map((h) => h.toLowerCase()));
   const offList = new Set<string>();
   for (const m of text.matchAll(URL_RE)) {
     const host = hostOf(m[1] ?? "");

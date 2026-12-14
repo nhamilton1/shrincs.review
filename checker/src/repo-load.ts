@@ -8,6 +8,7 @@ import * as Result from "effect/Result";
 import { parseFrontMatter } from "./frontmatter.ts";
 import { err, type Issue } from "./issues.ts";
 import { isAdapterRecord, loadGovernance, nameMatches, repoPath } from "./loader.ts";
+import { nodeKindOf, type RecordKind } from "./schema.ts";
 import type {
   CommonFrontMatter,
   DecisionFrontMatter,
@@ -56,13 +57,27 @@ export const checkoutLayer = Layer.succeed(CheckoutFiles, {
     }),
 });
 
+/** Baseline pin records: files under `baseline/` with this name. */
+export const PIN_FILE = /^PIN-R\d+-.+\.md$/;
+
+export interface LoadCheckoutOptions {
+  issues?: Issue[];
+  yieldEvery?: number;
+  order?: "import" | "cli";
+  /**
+   * Called with each record as soon as it is parsed, in load order, before it is stored. The CLI's validate uses it
+   * to run per-record checks, drop bodies and compact front matter (streamChecksWhileLoading). An exception fails the load.
+   */
+  onRecord?: (rec: RecordFile<unknown>, kind: RecordKind | undefined) => void;
+}
+
 /** Bound both pending I/O and retained text, even if the caller disables cooperative yields. */
 export const loadCheckout = Effect.fn("Checker.loadCheckout")(function* (
-  root: string, { issues, yieldEvery = 25, order = "import" }: { issues?: Issue[]; yieldEvery?: number; order?: "import" | "cli" } = {},
+  root: string, { issues, yieldEvery = 25, order = "import", onRecord }: LoadCheckoutOptions = {},
 ) {
   const files = yield* CheckoutFiles;
   const width = Number.isSafeInteger(yieldEvery) && yieldEvery > 0 ? Math.min(yieldEvery, 64) : 64;
-  function* batch<F>(paths: string[], strict = false) {
+  function* batch<F>(paths: string[], kindOf: RecordKind | ((path: string) => RecordKind | undefined), strict = false) {
     const out: RecordFile<F>[] = [];
     for (let i = 0; i < paths.length; i += width) {
       const chunk = paths.slice(i, i + width);
@@ -70,22 +85,30 @@ export const loadCheckout = Effect.fn("Checker.loadCheckout")(function* (
       const reads = yield* Effect.forEach(chunk, (path) => Effect.result(files.read(path)), { concurrency: 8 });
       for (const [index, read] of reads.entries()) {
         const path = repoPath(root, chunk[index]!);
+        let rec: RecordFile<F>;
         try {
           if (Result.isFailure(read)) throw read.failure;
           const { data, body } = parseFrontMatter(read.success, path);
-          out.push({ path, data: data as F, body });
+          rec = { path, data: data as F, body };
         } catch (cause) {
           const error = cause as Error;
           if (strict || !issues) return yield* Effect.fail(error);
           issues.push(err(path, "schema.front-matter", error.message.replace(`${path}: `, "")));
+          continue;
         }
+        // Outside the try above: a failing hook is a command failure, never a front-matter issue of this file.
+        if (onRecord) {
+          const kind = typeof kindOf === "function" ? kindOf(path) : kindOf;
+          yield* Effect.try({ try: () => onRecord(rec as RecordFile<unknown>, kind), catch: (cause) => cause as Error });
+        }
+        out.push(rec);
       }
       if (chunk.length === width) yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
     }
     return out;
   }
-  function* records<F>(dir: string, re: RegExp) {
-    return yield* batch<F>(walkFast(join(root, dir), nameMatches(re)));
+  function* records<F>(dir: string, re: RegExp, kindOf: RecordKind | ((path: string) => RecordKind | undefined)) {
+    return yield* batch<F>(walkFast(join(root, dir), nameMatches(re)), kindOf);
   }
   function* findings() {
     const base = join(root, "findings");
@@ -96,15 +119,15 @@ export const loadCheckout = Effect.fn("Checker.loadCheckout")(function* (
       const dir = join(base, name);
       const path = join(dir, "finding.md");
       if (!existsSync(path)) continue;
-      const [finding] = yield* batch<FindingFrontMatter>([path]);
+      const [finding] = yield* batch<FindingFrontMatter>([path], "finding");
       if (!finding) continue;
       const withdrawal = join(dir, "withdrawal.md");
       out.push({
         dir: repoPath(root, dir),
         finding,
-        reviews: yield* records<ReviewFrontMatter>(join("findings", name, "reviews"), /^REV-\d+\.md$/),
-        decisions: yield* records<DecisionFrontMatter>(join("findings", name, "decisions"), /^DEC-\d+\.md$/),
-        withdrawal: existsSync(withdrawal) ? (yield* batch<WithdrawalFrontMatter>([withdrawal]))[0] : undefined,
+        reviews: yield* records<ReviewFrontMatter>(join("findings", name, "reviews"), /^REV-\d+\.md$/, "review"),
+        decisions: yield* records<DecisionFrontMatter>(join("findings", name, "decisions"), /^DEC-\d+\.md$/, "decision"),
+        withdrawal: existsSync(withdrawal) ? (yield* batch<WithdrawalFrontMatter>([withdrawal], "withdrawal"))[0] : undefined,
         evidence: walkFast(join(dir, "evidence"), () => true).map((p) => repoPath(root, p)),
       });
     }
@@ -113,30 +136,49 @@ export const loadCheckout = Effect.fn("Checker.loadCheckout")(function* (
   const current = join(root, "baseline", "CURRENT");
   const baselineCurrent = existsSync(current) ? (yield* files.read(current)).trim() : "R0";
   // The importer historically checks strict adapters first. CLI errors follow loadRepo's graph-first order.
-  const readAdapters = () => batch<CommonFrontMatter>(walkFast(join(root, "crosstest/adapters"), isAdapterRecord), true);
+  const readAdapters = () => batch<CommonFrontMatter>(walkFast(join(root, "crosstest/adapters"), isAdapterRecord), nodeKindOf, true);
   const adapters = order === "import" ? yield* readAdapters() : undefined;
   const nodes = [
-    ...(yield* records<CommonFrontMatter>("graph", /^(CON|SPC|COD|IMP|QST)-.+\.md$/)),
-    ...(yield* records<CommonFrontMatter>("explainer/modules", /^EXP-.+\.md$/)),
-    ...(yield* records<CommonFrontMatter>("proofs/registry", /^PRF-.+\.md$/)),
-    ...(yield* records<CommonFrontMatter>("crosstest/vectors", /^TVS-.+\.md$/)),
+    ...(yield* records<CommonFrontMatter>("graph", /^(CON|SPC|COD|IMP|QST)-.+\.md$/, nodeKindOf)),
+    ...(yield* records<CommonFrontMatter>("explainer/modules", /^EXP-.+\.md$/, nodeKindOf)),
+    ...(yield* records<CommonFrontMatter>("proofs/registry", /^PRF-.+\.md$/, nodeKindOf)),
+    ...(yield* records<CommonFrontMatter>("crosstest/vectors", /^TVS-.+\.md$/, nodeKindOf)),
     ...(adapters ?? (yield* readAdapters())),
   ];
   return {
     root,
     baselineCurrent,
-    pins: yield* records<PinFrontMatter>("baseline", /^PIN-R\d+-.+\.md$/),
-    tasks: yield* records<TaskFrontMatter>("tasks", /^TASK-\d+\.md$/),
+    pins: yield* records<PinFrontMatter>("baseline", PIN_FILE, "baseline-pin"),
+    tasks: yield* records<TaskFrontMatter>("tasks", /^TASK-\d+\.md$/, "task"),
     findings: yield* findings(),
-    reviews: yield* records<ReviewFrontMatter>("reviews", /^REV-\d+\.md$/),
-    decisions: yield* records<DecisionFrontMatter>("decisions", /^DEC-\d+\.md$/),
-    leads: yield* records<LeadFrontMatter>("leads", /^LEAD-\d+\.md$/),
-    graveyard: yield* records<GraveyardFrontMatter>("graveyard", /^GRV-\d+\.md$/),
+    reviews: yield* records<ReviewFrontMatter>("reviews", /^REV-\d+\.md$/, "review"),
+    decisions: yield* records<DecisionFrontMatter>("decisions", /^DEC-\d+\.md$/, "decision"),
+    leads: yield* records<LeadFrontMatter>("leads", /^LEAD-\d+\.md$/, "lead"),
+    graveyard: yield* records<GraveyardFrontMatter>("graveyard", /^GRV-\d+\.md$/, "graveyard"),
     nodes,
-    coverage: yield* records<Record<string, unknown>>("findings/coverage", /^COV-.+\.md$/),
-    people: yield* records<PersonFile>("people", /^u\d+\.md$/),
+    coverage: yield* records<Record<string, unknown>>("findings/coverage", /^COV-.+\.md$/, "coverage"),
+    people: yield* records<PersonFile>("people", /^u\d+\.md$/, "person"),
     governance: yield* Effect.try({ try: () => loadGovernance(root, issues), catch: (cause) => cause as Error }),
   } satisfies RepoContent;
+});
+
+/**
+ * The front matter of the pin records alone, the same list `loadCheckout(...).pins` holds: same files, same order,
+ * malformed ones skipped (loadCheckout reports those). The quote lint needs the pins before the other records load.
+ */
+export const loadPinData = Effect.fn("Checker.loadPinData")(function* (root: string) {
+  const files = yield* CheckoutFiles;
+  const out: PinFrontMatter[] = [];
+  for (const abs of walkFast(join(root, "baseline"), nameMatches(PIN_FILE))) {
+    const read = yield* Effect.result(files.read(abs));
+    if (Result.isFailure(read)) continue;
+    try {
+      out.push(parseFrontMatter(read.success, repoPath(root, abs)).data as unknown as PinFrontMatter);
+    } catch {
+      // reported by loadCheckout
+    }
+  }
+  return out;
 });
 
 /** Promise boundary for loadRepoAsync; callers rely on the original FrontMatterError and filesystem errors. */

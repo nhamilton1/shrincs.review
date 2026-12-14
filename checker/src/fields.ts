@@ -28,7 +28,11 @@ export const str: V = (v, c, f) => {
 
 export const maxLen = (n: number): V => (v, c, f) => {
   str(v, c, f);
-  if (typeof v === "string" && [...v].length > n) bad(c, "schema.max-length", f, `must be at most ${n} characters (has ${[...v].length})`);
+  // UTF-16 length is always >= Unicode code-point count, so avoid allocating `[...v]` when v.length <= n.
+  if (typeof v === "string" && v.length > n) {
+    const len = [...v].length;
+    if (len > n) bad(c, "schema.max-length", f, `must be at most ${n} characters (has ${len})`);
+  }
 };
 
 /** One line of text (no newline). */

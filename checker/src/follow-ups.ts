@@ -332,11 +332,11 @@ const DAY_MS = 86_400_000;
  * allowed kinds, per-record cap, target resolution, dedupe, per-person rolling rate limit, content lint of the text,
  * and promotion rules (known IDs, promoted once, empty `asker_credit`).
  */
-export function validateFollowUps(repo: RepoContent, policy: Policy): Issue[] {
+export function validateFollowUps(repo: RepoContent, policy: Policy, repoIndex?: { nodes: ReadonlyMap<string, unknown> }): Issue[] {
   const p = followUpPolicy(policy);
   const out: Issue[] = [];
   const all = carriers(repo, true);
-  const index = indexRepo(repo).nodes;
+  const index = (repoIndex ?? indexRepo(repo)).nodes;
   for (const c of all) {
     if (!FOLLOW_UP_KINDS.includes(c.kind)) {
       out.push(err(c.rec.path, "follow-up.not-allowed", `follow_ups: not allowed on ${c.kind} records (only ${FOLLOW_UP_KINDS.join(", ")})`));
@@ -355,7 +355,16 @@ export function validateFollowUps(repo: RepoContent, policy: Policy): Issue[] {
 
   const derived = deriveFollowUps(repo);
   const promoting = new Map<string, string[]>(); // derived id -> lead IDs naming it
-  for (const l of repo.leads) for (const f of l.data.from_follow_ups ?? []) promoting.set(f, [...(promoting.get(f) ?? []), l.data.id]);
+  for (const l of repo.leads) {
+    for (const f of l.data.from_follow_ups ?? []) {
+      let list = promoting.get(f);
+      if (!list) {
+        list = [];
+        promoting.set(f, list);
+      }
+      list.push(l.data.id);
+    }
+  }
   const resultingTasks = new Map(repo.leads.map((l) => [l.data.id, new Set(l.data.resulting_tasks ?? [])]));
 
   // Dedupe: against open work created on or before the carrying record, and against earlier still-open follow-ups.
@@ -387,16 +396,37 @@ export function validateFollowUps(repo: RepoContent, policy: Policy): Issue[] {
   const byPerson = new Map<number, DerivedLead[]>();
   for (const d of derived) {
     const who = d.credited[0];
-    if (who !== undefined) byPerson.set(who, [...(byPerson.get(who) ?? []), d]);
+    if (who !== undefined) {
+      let list = byPerson.get(who);
+      if (!list) {
+        list = [];
+        byPerson.set(who, list);
+      }
+      list.push(d);
+    }
   }
   const flagged = new Set<string>();
+  const windowMs = p.window_days * DAY_MS;
   for (const [who, list] of byPerson) {
     const times = list.map((d) => Date.parse(d.created));
+    let monotonic = true;
+    for (let i = 1; i < times.length; i++) {
+      if (Number.isNaN(times[i]!) || Number.isNaN(times[i - 1]!) || times[i]! < times[i - 1]!) {
+        monotonic = false;
+        break;
+      }
+    }
+    let left = 0;
     list.forEach((d, i) => {
       const t = times[i] ?? Number.NaN;
       if (Number.isNaN(t)) return;
       let n = 0;
-      for (let j = 0; j <= i; j++) if (t - (times[j] ?? Number.NaN) < p.window_days * DAY_MS) n++;
+      if (monotonic) {
+        while (left <= i && t - times[left]! >= windowMs) left++;
+        n = i - left + 1;
+      } else {
+        for (let j = 0; j <= i; j++) if (t - (times[j] ?? Number.NaN) < windowMs) n++;
+      }
       if (n > p.per_person_window && !flagged.has(d.source_path)) {
         flagged.add(d.source_path);
         out.push(err(d.source_path, "follow-up.rate-limit", `u${who} has more than ${p.per_person_window} follow-ups in ${p.window_days} days (${d.id} is number ${n})`));

@@ -115,10 +115,21 @@ export function checkLinks(index: RepoIndex, policy: Policy): LinkCheckResult {
 /** Cycle detection for acyclic link types (REQ-1102). One issue per distinct cycle found. */
 export function checkCycles(links: SemanticLink[], policy: Policy, index: RepoIndex): Issue[] {
   const issues: Issue[] = [];
+  const adjByType = new Map<string, Map<string, string[]>>();
   for (const [type, rule] of Object.entries(policy.linkTypes.types)) {
-    if (!rule.acyclic) continue;
-    const adj = new Map<string, string[]>();
-    for (const l of links) if (l.type === type) adj.set(l.from, [...(adj.get(l.from) ?? []), l.to]);
+    if (rule.acyclic) adjByType.set(type, new Map());
+  }
+  for (const l of links) {
+    const adj = adjByType.get(l.type);
+    if (!adj) continue;
+    let list = adj.get(l.from);
+    if (!list) {
+      list = [];
+      adj.set(l.from, list);
+    }
+    list.push(l.to);
+  }
+  for (const [type, adj] of adjByType) {
     const color = new Map<string, 1 | 2>();
     const stack: string[] = [];
     const visit = (n: string): void => {
@@ -139,10 +150,6 @@ export function checkCycles(links: SemanticLink[], policy: Policy, index: RepoIn
   return issues;
 }
 
-function inc(links: SemanticLink[], id: string, types: string[]): SemanticLink[] {
-  return links.filter((l) => l.to === id && types.includes(l.type));
-}
-
 /** Required links per node type (01 §11.4). */
 export function checkRequiredLinks(index: RepoIndex, links: SemanticLink[]): Issue[] {
   const issues: Issue[] = [];
@@ -151,7 +158,18 @@ export function checkRequiredLinks(index: RepoIndex, links: SemanticLink[]): Iss
     if (!ok) issues.push(err(n.path, "link.required", `${n.type} ${n.id} must have ${what} (§11.4)`));
   };
   const bySrc = new Map<string, SemanticLink[]>();
-  for (const l of links) bySrc.set(l.from, [...(bySrc.get(l.from) ?? []), l]);
+  const hasProvedBy = new Set<string>();
+  const hasTestedBy = new Set<string>();
+  for (const l of links) {
+    let list = bySrc.get(l.from);
+    if (!list) {
+      list = [];
+      bySrc.set(l.from, list);
+    }
+    list.push(l);
+    if (l.type === "proved-by") hasProvedBy.add(l.to);
+    else if (l.type === "tested-by") hasTestedBy.add(l.to);
+  }
   for (const n of index.nodes.values()) {
     const o = bySrc.get(n.id) ?? [];
     const outTo = (types: string[], targetTypes?: NodeType[]) =>
@@ -177,10 +195,10 @@ export function checkRequiredLinks(index: RepoIndex, links: SemanticLink[]): Iss
         break;
       }
       case "proof":
-        need(n, inc(links, n.id, ["proved-by"]).length > 0, "a proved-by declaration from a spec-section or concept");
+        need(n, hasProvedBy.has(n.id), "a proved-by declaration from a spec-section or concept");
         break;
       case "test-vector-set":
-        need(n, inc(links, n.id, ["tested-by"]).length > 0, "a tested-by declaration from at least one target");
+        need(n, hasTestedBy.has(n.id), "a tested-by declaration from at least one target");
         break;
       case "adapter":
         need(n, outTo(["implements"], ["implementation"]).length > 0, "an implements link to an IMP- node");

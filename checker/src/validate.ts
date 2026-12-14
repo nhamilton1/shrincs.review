@@ -1,6 +1,6 @@
 // Repo-wide validation: schemas, IDs, pins, typed links, cycles, required links, content and quote lints.
 // Used by the CLI (REQ-565) and by the hygiene gate on a PR's merged tree.
-import { checkPlainWritingAll } from "./plain-writing.ts";
+import { checkPlainWriting, checkPlainWritingAll } from "./plain-writing.ts";
 import { checkImplementerContext, type ImplementerContextIndex } from "./implementer-context.ts";
 import { validateFollowUps } from "./follow-ups.ts";
 import { activeException, validateGovernance } from "./governance.ts";
@@ -12,7 +12,7 @@ import { lintQuotes, type QuotesPolicy } from "./lint-quotes.ts";
 import { checkCycles, checkLinks, checkRequiredLinks } from "./links.ts";
 import { loadRepo } from "./loader.ts";
 import type { RecordCache } from "./record-cache.ts";
-import type { RecordFile, RepoContent, Tier } from "./model.ts";
+import type { PinFrontMatter, RecordFile, RepoContent, Tier } from "./model.ts";
 import { checkBaselineCurrent, checkPinCitations } from "./pins.ts";
 import { GENERATED_TASK_ID_FLOOR } from "./ids.ts";
 import { loadPolicy, type Policy } from "./policy.ts";
@@ -42,12 +42,138 @@ export function recordsWithKinds(repo: RepoContent): [RecordKind, RecordFile<unk
   return out;
 }
 
+/** Per-record validation issues already computed while loading (streamChecksWhileLoading). */
+export interface PrecheckedRecord {
+  schema: Issue[];
+  content: Issue[];
+  quotes: Issue[];
+  subagents: Issue[];
+  plainWriting?: Issue[];
+}
+
+/**
+ * Strip front-matter fields that are only read by per-record checks (validateRecord, subagentFlags, plainWriting)
+ * so cross-record checks keep only what they actually inspect. Must only be called after per-record checks finish.
+ */
+function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unknown> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return raw as Record<string, unknown>;
+  if (kind === "person" || kind === "withdrawal") return {};
+  if (kind === "baseline-pin") return raw as Record<string, unknown>;
+  const d = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const copy = (k: string) => {
+    if (d[k] !== undefined) out[k] = d[k];
+  };
+  copy("id");
+  copy("type");
+  copy("baseline");
+  if (Array.isArray(d.links)) {
+    out.links = d.links.map((l) =>
+      l && typeof l === "object" && !Array.isArray(l)
+        ? { type: (l as Record<string, unknown>).type, target: (l as Record<string, unknown>).target }
+        : l,
+    );
+  } else copy("links");
+  if (Array.isArray(d.pins)) {
+    out.pins = d.pins.map((p) => {
+      if (!p || typeof p !== "object" || Array.isArray(p)) return p;
+      const o = p as Record<string, unknown>;
+      const slim: Record<string, unknown> = {};
+      if (o.pin !== undefined) slim.pin = o.pin;
+      if (o.path !== undefined) slim.path = o.path;
+      if (o.blob !== undefined) slim.blob = o.blob;
+      if (o.permalink !== undefined) slim.permalink = o.permalink;
+      return slim;
+    });
+  } else copy("pins");
+  // follow-ups.ts inspects follow_ups on every non-withdrawal/non-person record (including disallowed kinds).
+  if (d.follow_ups !== undefined) {
+    out.follow_ups = d.follow_ups;
+    copy("authors");
+    copy("created");
+  }
+  switch (kind) {
+    case "task":
+      copy("retired");
+      copy("created");
+      copy("title");
+      break;
+    case "finding":
+      copy("authors");
+      copy("claimed_severity");
+      copy("created");
+      copy("title");
+      copy("claim");
+      if (d.agent && typeof d.agent === "object" && !Array.isArray(d.agent)) {
+        out.agent = { operator_reviewed: (d.agent as Record<string, unknown>).operator_reviewed };
+      }
+      break;
+    case "review":
+      copy("subject");
+      copy("created");
+      copy("implementer_context");
+      break;
+    case "decision":
+      copy("subject");
+      copy("authors");
+      copy("kind");
+      copy("outcome");
+      break;
+    case "lead":
+      copy("state");
+      copy("created");
+      copy("title");
+      copy("hypothesis");
+      copy("from_follow_ups");
+      copy("resulting_tasks");
+      copy("asker_credit");
+      break;
+    case "graveyard":
+      copy("subject");
+      break;
+    default:
+      break;
+  }
+  return out;
+}
+
+/**
+ * A loadCheckout `onRecord` hook that keeps memory bounded on a full validation: it runs every per-record check
+ * (schema, content lint, quote lint, subagents, finding plain-writing) as soon as each record is parsed, drops its
+ * body, and compacts its front matter to only the fields cross-record checks read. Pass `results` to validateContent
+ * as `prechecked`; the issues and their order are identical to validating the full loaded tree.
+ */
+export function streamChecksWhileLoading(pins: PinFrontMatter[], policy: Policy) {
+  const results = new WeakMap<RecordFile<unknown>, PrecheckedRecord>();
+  const quotes = policy.quotes as unknown as QuotesPolicy;
+  const onRecord = (rec: RecordFile<unknown>, kind: RecordKind | undefined) => {
+    if (!kind) return;
+    const d = rec.data as { created?: unknown; title?: unknown } | undefined;
+    const pre: PrecheckedRecord = {
+      schema: validateRecord(kind, rec),
+      content: lintContent(rec.body, rec.path, policy.contentLint),
+      quotes: lintQuotes(rec.body, rec.path, pins, quotes),
+      subagents: subagentFlags(rec),
+      plainWriting:
+        kind === "finding"
+          ? checkPlainWriting(rec.path, String(d?.created ?? ""), typeof d?.title === "string" ? d.title : "", rec.body)
+          : undefined,
+    };
+    results.set(rec, pre);
+    rec.body = "";
+    rec.data = compactFrontMatter(kind, rec.data);
+  };
+  return { results, onRecord };
+}
+
 export interface ValidateOptions {
   implementerContext?: ImplementerContextIndex;
   /** Live effective tiers from the Task API (person id → Tier), overriding the governance-only fallback (issue 2890). */
   tiers?: ReadonlyMap<number, Tier>;
   /** Reuse parsed records and per-record check results between calls (a warm gate instance). Output is unchanged. */
   cache?: RecordCache;
+  /** Per-record checks already run while loading, for records whose body/front matter were compacted (streamChecksWhileLoading). */
+  prechecked?: WeakMap<RecordFile<unknown>, PrecheckedRecord>;
 }
 
 /** All checks over loaded content. Pure apart from `checkBaselineCurrent`'s directory probe. */
@@ -60,7 +186,13 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   // Policy sections key the cached checks by content, so a reloaded but unchanged policy still hits.
   const contentKey = cache ? JSON.stringify(policy.contentLint ?? null) : "";
   const quotesKey = cache ? JSON.stringify(quotes ?? null) : "";
-  for (const [kind, rec] of recordsWithKinds(repo)) {
+  const allRecords = recordsWithKinds(repo);
+  for (const [kind, rec] of allRecords) {
+    const done = opts.prechecked?.get(rec);
+    if (done) {
+      issues.push(...done.schema, ...done.content, ...done.quotes);
+      continue;
+    }
     if (cache) {
       // Per-record checks read only the record and these inputs (records from the cache are frozen and shared).
       issues.push(...cache.checksOf(`schema:${kind}`, rec, [], () => validateRecord(kind, rec)));
@@ -110,8 +242,19 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
       issues.push(err(b.finding.path, "finding.operator-review", "high/critical claims by a T1 finder need agent.operator_reviewed: true (OQ-15)"));
     }
   }
-  issues.push(...checkSubagentsDescribed(repo));
-  issues.push(...checkPlainWritingAll(repo));
+  for (const [, rec] of allRecords) issues.push(...(opts.prechecked?.get(rec)?.subagents ?? subagentFlags(rec)));
+  if (opts.prechecked) {
+    for (const b of repo.findings) {
+      const done = opts.prechecked.get(b.finding)?.plainWriting;
+      if (done) issues.push(...done);
+      else {
+        const f = b.finding.data as { created?: unknown; title?: unknown };
+        issues.push(...checkPlainWriting(b.finding.path, String(f.created ?? ""), typeof f.title === "string" ? f.title : "", b.finding.body));
+      }
+    }
+  } else {
+    issues.push(...checkPlainWritingAll(repo));
+  }
   issues.push(...validateGovernance(repo.governance));
   issues.push(...validateThroughput(policy, repo.governance));
   issues.push(...checkBaselineCurrent(repo));
@@ -122,7 +265,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   issues.push(...linkIssues);
   issues.push(...checkCycles(links, policy, index));
   issues.push(...checkRequiredLinks(index, links));
-  issues.push(...validateFollowUps(repo, policy));
+  issues.push(...validateFollowUps(repo, policy, index));
   issues.push(...checkImplementerContext(repo, opts.implementerContext));
   return issues;
 }
@@ -132,21 +275,26 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
  * checked and whether the declaring agent verified or overruled it. Matching free text is fuzzy, so a model name
  * missing from the body only raises a flag (a label), never a CI failure.
  */
-export function checkSubagentsDescribed(repo: RepoContent): Issue[] {
+export function checkSubagentsDescribed(repo: RepoContent, prechecked?: WeakMap<RecordFile<unknown>, PrecheckedRecord>): Issue[] {
   const out: Issue[] = [];
-  for (const [, rec] of recordsWithKinds(repo)) {
-    const subs = (rec.data as { agent?: { subagents?: unknown } } | undefined)?.agent?.subagents;
-    if (!Array.isArray(subs)) continue;
-    const body = rec.body.toLowerCase();
-    for (const s of subs) {
-      const model = (s as { model?: unknown } | null)?.model;
-      if (typeof model !== "string" || model.trim() === "") continue; // the schema reports it
-      // A routed ID (`openai/gpt-6.1-sol`) counts as mentioned when its last segment is.
-      const full = model.trim().toLowerCase();
-      const last = full.split("/").filter(Boolean).pop() ?? full;
-      if (!body.includes(full) && !body.includes(last)) {
-        out.push(flag(rec.path, "agent.subagent-undescribed", `subagent model "${model}" is not mentioned in the body: say what it checked and whether you verified or overruled it (protocol 6.5)`));
-      }
+  for (const [, rec] of recordsWithKinds(repo)) out.push(...(prechecked?.get(rec)?.subagents ?? subagentFlags(rec)));
+  return out;
+}
+
+/** checkSubagentsDescribed for one record. */
+function subagentFlags(rec: RecordFile<unknown>): Issue[] {
+  const subs = (rec.data as { agent?: { subagents?: unknown } } | undefined)?.agent?.subagents;
+  if (!Array.isArray(subs)) return [];
+  const out: Issue[] = [];
+  const body = rec.body.toLowerCase();
+  for (const s of subs) {
+    const model = (s as { model?: unknown } | null)?.model;
+    if (typeof model !== "string" || model.trim() === "") continue; // the schema reports it
+    // A routed ID (`openai/gpt-6.1-sol`) counts as mentioned when its last segment is.
+    const full = model.trim().toLowerCase();
+    const last = full.split("/").filter(Boolean).pop() ?? full;
+    if (!body.includes(full) && !body.includes(last)) {
+      out.push(flag(rec.path, "agent.subagent-undescribed", `subagent model "${model}" is not mentioned in the body: say what it checked and whether you verified or overruled it (protocol 6.5)`));
     }
   }
   return out;

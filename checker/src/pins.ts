@@ -10,7 +10,12 @@ import type { PinFrontMatter, RepoContent } from "./model.ts";
  */
 export function checkPinCitations(repo: RepoContent, index: RepoIndex): Issue[] {
   const issues: Issue[] = [];
-  const pins = new Map<string, PinFrontMatter>(repo.pins.map((p) => [p.data.id, p.data]));
+  const pins = new Map<string, { data: PinFrontMatter; paths: Record<string, string>; hasPaths: boolean; dirKeys: string[] }>();
+  for (const p of repo.pins) {
+    const paths = p.data.paths && typeof p.data.paths === "object" ? p.data.paths : {};
+    const keys = Object.keys(paths);
+    pins.set(p.data.id, { data: p.data, paths, hasPaths: keys.length > 0, dirKeys: keys.filter((k) => k.endsWith("/")) });
+  }
   for (const n of index.nodes.values()) {
     if (n.type === "baseline-pin") continue;
     const baseline = typeof n.data.baseline === "string" ? n.data.baseline : undefined;
@@ -18,20 +23,22 @@ export function checkPinCitations(repo: RepoContent, index: RepoIndex): Issue[] 
       const where = `pins[${i}] (${String(ref.pin)})`;
       if (typeof ref.pin !== "string") return; // schema reports it
       const m = PIN_ID.exec(ref.pin);
-      const pin = pins.get(ref.pin);
-      if (!pin) {
+      const entry = pins.get(ref.pin);
+      if (!entry) {
         issues.push(err(n.path, "pin.unknown", `${where}: no such pin file in baseline/`));
         return;
       }
+      const { data: pin, paths, hasPaths, dirKeys } = entry;
       if (m && baseline && m[1] !== baseline) {
         issues.push(err(n.path, "pin.baseline-mismatch", `${where}: pin belongs to ${m[1]}, but the node's baseline is ${baseline} (02 §7.4)`));
       }
-      const paths = pin.paths && typeof pin.paths === "object" ? pin.paths : {};
-      if (typeof ref.path === "string" && Object.keys(paths).length > 0) {
-        const exact = Object.hasOwn(paths, ref.path) ? paths[ref.path] : undefined;
+      if (typeof ref.path === "string" && hasPaths) {
+        let recorded = Object.hasOwn(paths, ref.path) ? paths[ref.path] : undefined;
         // Directory entries (`dir/`, value `unverified`) cover every path below them.
-        const dir = Object.keys(paths).find((k) => k.endsWith("/") && ref.path.startsWith(k));
-        const recorded = exact ?? (dir && Object.hasOwn(paths, dir) ? paths[dir] : undefined);
+        if (recorded === undefined && dirKeys.length > 0) {
+          const dir = dirKeys.find((k) => ref.path.startsWith(k));
+          if (dir !== undefined && Object.hasOwn(paths, dir)) recorded = paths[dir];
+        }
         if (recorded === undefined) {
           issues.push(err(n.path, "pin.path-unknown", `${where}: path ${ref.path} is not listed in ${ref.pin}`));
         } else if (recorded === "unverified") {
