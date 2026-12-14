@@ -11,7 +11,7 @@
   ],
   "scripts": {
     "lint": "oxlint -c oxlintrc.json checker/src api/src site/src scripts tests infra/lambdas",
-    "typecheck": "tsc -p checker && tsc -p api && tsc -p infra && tsc -p scripts && bun run --cwd site check",
+    "typecheck": "bun scripts/typecheck.ts",
     "test": "vitest run",
     "build": "bun run --cwd site build",
     "e2e": "playwright test",
@@ -28,7 +28,7 @@
     "@types/node": "22.20.7",
     "effect": "4.2.1",
     "oxlint": "1.97.0",
-    "typescript": "6.0.3",
+    "typescript": "7.1.1-rc",
     "vitest": "5.1.2",
     "yaml": "2.9.1"
   }
