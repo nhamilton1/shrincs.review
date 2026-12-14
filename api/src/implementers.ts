@@ -4,11 +4,14 @@
 // an older one and both stay public. Everything they write is public at once (same time, same data) and is served
 // inside the untrusted envelope (protocol Part 8), labelled "Implementer".
 import { activeImplementers, envelope, type FindingFrontMatter, newBoundary, pinInScope, type Envelope, IMPLEMENTER_SCOPE_RE } from "@shrincs/checker";
+import { Effect, Schema } from "effect";
+import { SqlClient } from "effect/sql";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { all, get, run, tx } from "./db.ts";
 import { lintText } from "./lint.ts";
 import { isMaintainer, personRow, publicImplementer, requirePerson } from "./people.ts";
+import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
 import { ensureSynthetic, liveState, nextId, type SynthSpec, type TaskRow } from "./tasks.ts";
 import { ApiError, iso, parseJson } from "./util.ts";
 
@@ -40,7 +43,7 @@ export interface EntryRow {
 }
 
 /** Implementer entries proper: every kind except questions from the swarm (ADR 0039). */
-export const IMPLEMENTER_ONLY = "kind != 'question'";
+export const IMPLEMENTER_ONLY = "kind != 'question'" as const;
 
 // ---- membership --------------------------------------------------------------------------------------
 
@@ -499,22 +502,154 @@ export interface EntryView {
   body: Envelope;
 }
 
-function entryView(ctx: Ctx, r: EntryRow, b = newBoundary()): EntryView {
-  const ctxDb = ctx.db;
-  const newer = get<{ id: string }>(ctxDb, "SELECT id FROM implementer_entries WHERE supersedes = ?", r.id)?.id ?? null;
-  return {
-    id: r.id, label: r.kind === "verified-fixed" ? "Maintainer" : IMPLEMENTER_LABEL, kind: r.kind, subject: r.subject, author: r.author,
-    author_login: get<{ login: string }>(ctxDb, "SELECT login FROM people WHERE id = ?", r.author)?.login ?? null,
-    version: r.version, supersedes: r.supersedes, superseded_by: newer, category: r.category, link: r.link, round_task: r.round_task, at: r.at,
-    body: envelope(r.body, r.id, r.author, b),
-  };
-}
-export function allEntries(ctx: Ctx, where = "1 = 1", ...params: (string | number)[]): EntryView[] {
-  return entriesWith(ctx, newBoundary(), where, ...params); // one boundary per response
+/** Closed filter union for reading `implementer_entries` via `effect/sql` without raw SQL interpolation. */
+export type ImplementerEntryFilter =
+  | { readonly kind: "all" }
+  | { readonly kind: "implementer-only" }
+  | { readonly kind: "entry-kind"; readonly entryKind: EntryKind }
+  | { readonly kind: "subject"; readonly subject: string }
+  | { readonly kind: "id"; readonly id: string };
+
+/**
+ * Closed compatibility filter literals for callers not yet migrated to `ImplementerEntryFilter`.
+ * Never interpolated into SQL; each literal maps exhaustively to a typed `ImplementerEntryFilter`.
+ */
+export type LegacyEntryFilterLiteral =
+  | "1 = 1"
+  | typeof IMPLEMENTER_ONLY
+  | "kind = 'focus'"
+  | "kind = 'context'";
+
+const ImplementerEntryRow = Schema.Struct({
+  id: Schema.String,
+  kind: Schema.Literals(ENTRY_KINDS),
+  subject: Schema.String,
+  author: Schema.Int,
+  author_login: Schema.NullOr(Schema.String),
+  version: Schema.Int,
+  supersedes: Schema.NullOr(Schema.String),
+  superseded_by: Schema.NullOr(Schema.String),
+  category: Schema.NullOr(Schema.String),
+  body: Schema.String,
+  link: Schema.NullOr(Schema.String),
+  round_task: Schema.NullOr(Schema.String),
+  at: Schema.String,
+});
+
+type ImplementerEntryRow = typeof ImplementerEntryRow.Type;
+
+const decodeImplementerEntryRows = decodeSqlRows(ImplementerEntryRow);
+
+function normalizeEntryFilter(filter: ImplementerEntryFilter | LegacyEntryFilterLiteral): ImplementerEntryFilter {
+  if (typeof filter === "string") {
+    switch (filter) {
+      case "1 = 1":
+        return { kind: "all" };
+      case IMPLEMENTER_ONLY:
+        return { kind: "implementer-only" };
+      case "kind = 'focus'":
+        return { kind: "entry-kind", entryKind: "focus" };
+      case "kind = 'context'":
+        return { kind: "entry-kind", entryKind: "context" };
+      default:
+        throw new TypeError("ImplementerEntryFilter: unsupported filter");
+    }
+  }
+  switch (filter.kind) {
+    case "all":
+    case "implementer-only":
+      return filter;
+    case "entry-kind":
+      if (!(ENTRY_KINDS as readonly string[]).includes(filter.entryKind)) {
+        throw new TypeError("ImplementerEntryFilter: unsupported entry kind");
+      }
+      return filter;
+    case "subject":
+    case "id":
+      return filter;
+    default:
+      throw new TypeError("ImplementerEntryFilter: unsupported filter");
+  }
 }
 
-export function entriesWith(ctx: Ctx, boundary: string, where = "1 = 1", ...params: (string | number)[]): EntryView[] {
-  return all<EntryRow>(ctx.db, `SELECT * FROM implementer_entries WHERE ${where} ORDER BY at, id`, ...params).map((r) => entryView(ctx, r, boundary));
+function entryWhereFragment(sql: SqlClient.SqlClient, filter: ImplementerEntryFilter) {
+  switch (filter.kind) {
+    case "all":
+      return sql.literal("");
+    case "implementer-only":
+      return sql`WHERE e.kind != 'question'`;
+    case "entry-kind":
+      return sql`WHERE e.kind = ${filter.entryKind}`;
+    case "subject":
+      return sql`WHERE e.subject = ${filter.subject}`;
+    case "id":
+      return sql`WHERE e.id = ${filter.id}`;
+  }
+}
+
+function toEntryView(r: ImplementerEntryRow, boundary: string): EntryView {
+  return {
+    id: r.id,
+    label: r.kind === "verified-fixed" ? "Maintainer" : IMPLEMENTER_LABEL,
+    kind: r.kind,
+    subject: r.subject,
+    author: r.author,
+    author_login: r.author_login,
+    version: r.version,
+    supersedes: r.supersedes,
+    superseded_by: r.superseded_by,
+    category: r.category,
+    link: r.link,
+    round_task: r.round_task,
+    at: r.at,
+    body: envelope(r.body, r.id, r.author, boundary),
+  };
+}
+
+/**
+ * Read public implementer entries with author login and superseding entry ID in a single SQL query.
+ * Rows are ordered deterministically by `(at, id)` and share the caller's untrusted envelope boundary.
+ */
+export const readImplementerEntries = Effect.fn("Implementers.readEntries")(function* (
+  filter: ImplementerEntryFilter = { kind: "all" },
+  boundary: string = newBoundary(),
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const where = entryWhereFragment(sql, normalizeEntryFilter(filter));
+  const rows = yield* decodeImplementerEntryRows(yield* sql`
+    SELECT e.id, e.kind, e.subject, e.author, p.login AS author_login, e.version,
+           e.supersedes, newer.id AS superseded_by, e.category, e.body, e.link, e.round_task, e.at
+    FROM implementer_entries e
+    LEFT JOIN implementer_entries newer ON newer.supersedes = e.id
+    LEFT JOIN people p ON p.id = e.author
+    ${where}
+    ORDER BY e.at, e.id
+  `);
+  return rows.map((row) => toEntryView(row, boundary));
+});
+
+function entryView(ctx: Ctx, r: EntryRow, b = newBoundary()): EntryView {
+  const rows = runSqlRead(ctx.db, readImplementerEntries({ kind: "id", id: r.id }, b));
+  const view = rows[0];
+  if (!view) throw new Error("Implementers.entryView: entry not found");
+  return view;
+}
+
+/** Read public implementer entries with one fresh untrusted envelope boundary per response. */
+export function allEntries(
+  ctx: Ctx,
+  filter: ImplementerEntryFilter | LegacyEntryFilterLiteral = { kind: "all" },
+): EntryView[] {
+  return entriesWith(ctx, newBoundary(), filter); // one boundary per response
+}
+
+/** Read public implementer entries sharing the caller's untrusted envelope boundary. */
+export function entriesWith(
+  ctx: Ctx,
+  boundary: string,
+  filter: ImplementerEntryFilter | LegacyEntryFilterLiteral = { kind: "all" },
+): EntryView[] {
+  return runSqlRead(ctx.db, readImplementerEntries(normalizeEntryFilter(filter), boundary));
 }
 
 /** Fix status beside the review outcome: reported → implementer context → addressed upstream → verified fixed. */
@@ -527,7 +662,7 @@ export function fixStatus(entries: EntryView[]): "reported" | "implementer-conte
 
 /** Everything implementer-related on one subject (finding or review): the labelled section of the finding page. */
 export function subjectView(ctx: Ctx, subject: string, boundary = newBoundary()) {
-  const entries = entriesWith(ctx, boundary, "subject = ?", subject);
+  const entries = entriesWith(ctx, boundary, { kind: "subject", subject });
   const rounds = secondLookTasks(ctx, subject).map((t) => ({ task: t.id, round: t.subject_round, state: liveState(ctx, t), opened_at: t.imported_at }));
   return {
     subject, label: IMPLEMENTER_LABEL, fix_status: fixStatus(entries), outcome_unchanged: true,
@@ -545,14 +680,14 @@ export function snapshotSection(ctx: Ctx) {
     ...all<{ person: number }>(ctx.db, "SELECT person FROM implementer_accepted").map((r) => r.person)]);
   return {
     roster: [...people].sort((a, b) => a - b).map((id) => ({ id, login: personRow(ctx, id)?.login ?? (ctx.governance.implementers ?? []).find((e) => e.id === id)?.login ?? null, ...publicMembership(ctx, id) })),
-    entries: allEntries(ctx, IMPLEMENTER_ONLY),
+    entries: allEntries(ctx, { kind: "implementer-only" }),
   };
 }
 
 /** Context IDs on a subject that a review must acknowledge (latest versions created before `before`). */
 export function contextIndex(ctx: Ctx): Record<string, { id: string; at: string; superseded_by: string | null }[]> {
   const out: Record<string, { id: string; at: string; superseded_by: string | null }[]> = {};
-  for (const e of allEntries(ctx, "kind = 'context'")) (out[e.subject] ??= []).push({ id: e.id, at: e.at, superseded_by: e.superseded_by });
+  for (const e of allEntries(ctx, { kind: "entry-kind", entryKind: "context" })) (out[e.subject] ??= []).push({ id: e.id, at: e.at, superseded_by: e.superseded_by });
   return out;
 }
 
@@ -572,7 +707,7 @@ export function watchItems(ctx: Ctx, scope: string[]): WatchItem[] {
     items.push({ id: f.id, kind: "finding", title: String(f.title ?? f.id), link: `/findings/${f.id}/`, at: String(f.updated ?? f.created ?? ""), subject: f.id });
     for (const r of b.reviews) items.push({ id: r.data.id, kind: "review", title: `Review ${r.data.id} of ${f.id}`, link: `/findings/${f.id}/#${r.data.id}`, at: String(r.data.created ?? ""), subject: f.id });
   }
-  for (const e of allEntries(ctx, IMPLEMENTER_ONLY)) {
+  for (const e of allEntries(ctx, { kind: "implementer-only" })) {
     if (subjects.has(e.subject) || (e.kind === "focus" && scope.includes(e.subject))) {
       items.push({ id: e.id, kind: `implementer-${e.kind}`, title: `${IMPLEMENTER_LABEL} ${e.kind} on ${e.subject}`, link: `/api/v1/implementer/subjects/${encodeURIComponent(e.subject)}`, at: e.at, subject: e.subject });
     }
