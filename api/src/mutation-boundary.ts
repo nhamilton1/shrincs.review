@@ -2,13 +2,16 @@ import { LEAD_AUTO_ID } from "@shrincs/checker";
 import { Context, Deferred, Effect, Layer, Schema } from "effect";
 import { HttpServerResponse } from "effect/http";
 import { HttpApiSchema } from "effect/http-api";
+import { SqlClient } from "effect/sql";
 import { checkMaintainerFresh, checkOriginAndCsrf, type Auth, type AuthCancellation } from "./auth.ts";
 import type { Ctx } from "./context.ts";
-import { get, run, tx } from "./db.ts";
+import { tx } from "./db.ts";
 import {
   CurrentRequest, PUBLIC_BODY_LIMIT, attemptSync, finishRequest, parseJsonObject, readBody, type TaskRequest,
 } from "./http-boundary.ts";
 import type { RateLimiter } from "./ratelimit.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { taskDisplayTitle, taskRow } from "./tasks.ts";
 import { isSchnitzel } from "./throughput.ts";
 import { ApiError, iso, sha256 } from "./util.ts";
@@ -62,9 +65,23 @@ function authorize(env: MutationEnv, c: TaskRequest, auth: Auth, access: Access)
   if (auth.viaCookie) checkOriginAndCsrf(ctx, auth, c.headers.origin, c.headers["x-csrf-token"]);
   if (orchestrator) {
     const key = `orch-calls:${auth.session.id}`;
-    const used = Number(get<{ value: string }>(ctx.db, "SELECT value FROM meta WHERE key = ?", key)?.value ?? 0);
+    const used = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ value: string }>`SELECT value FROM meta WHERE key = ${key}`;
+        return Number(rows[0]?.value ?? 0);
+      }),
+    );
     if (used >= (getRates().orchestrator_mutations_per_run ?? 100)) throw new ApiError("rate-limited", "orchestrator-run-cap", 3600);
-    run(ctx.db, "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", key, String(used + 1));
+    const nextUsed = String(used + 1);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT OR REPLACE INTO meta (key, value) VALUES (${key}, ${nextUsed})`;
+      }),
+    );
   } else if (!isSchnitzel(auth.person)) {
     const perMin = personLimit(auth.person, "contributor_mutations_per_minute", getRates().contributor_mutations_per_minute ?? 30);
     limiter.take(`mut:${auth.person}`, perMin, perMin / 60_000, nowMs(), "contributor-mutations");
@@ -105,9 +122,23 @@ function makeMutations(env: MutationEnv) {
     const pending = JSON.stringify({ error: "unavailable", reason: "mutation-outcome-unknown", request_id: c.requestId });
     // Fence other connections and restarts before the first provider call.
     const prev = tx(ctx.db, () => {
-      const row = get<{ input_hash: string; status: number; body: string; at: string }>(ctx.db, "SELECT * FROM idempotency WHERE identity = ? AND key = ?", identity, key);
+      const row = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ input_hash: string; status: number; body: string; at: string }>`SELECT * FROM idempotency WHERE identity = ${identity} AND key = ${key}`;
+          return rows[0];
+        }),
+      );
       if (row && row.at >= windowStart) return row;
-      run(ctx.db, "INSERT OR REPLACE INTO idempotency (identity, key, input_hash, status, body, at) VALUES (?,?,?,503,?,?)", identity, key, inputHash, pending, iso(ctx.now()));
+      const nowIso = iso(ctx.now());
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT OR REPLACE INTO idempotency (identity, key, input_hash, status, body, at) VALUES (${identity}, ${key}, ${inputHash}, 503, ${pending}, ${nowIso})`;
+        }),
+      );
       return null;
     });
     if (prev) {
@@ -127,7 +158,13 @@ function makeMutations(env: MutationEnv) {
       if (result._tag === "Failure") {
         const e = result.failure;
         if (e.category === "rate-limited" || e.category === "unauthenticated" || e.httpStatus >= 500) {
-          run(ctx.db, "DELETE FROM idempotency WHERE identity = ? AND key = ? AND status = 503 AND body = ?", identity, key, pending);
+          runSqlSync(
+            ctx.db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`DELETE FROM idempotency WHERE identity = ${identity} AND key = ${key} AND status = 503 AND body = ${pending}`;
+            }),
+          );
           return yield* Effect.fail(e);
         }
         status = e.httpStatus;
@@ -136,7 +173,14 @@ function makeMutations(env: MutationEnv) {
       } else {
         text = JSON.stringify(result.success);
       }
-      run(ctx.db, "UPDATE idempotency SET status = ?, body = ?, at = ? WHERE identity = ? AND key = ? AND status = 503 AND body = ?", status, text, iso(ctx.now()), identity, key, pending);
+      const completedAt = iso(ctx.now());
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE idempotency SET status = ${status}, body = ${text}, at = ${completedAt} WHERE identity = ${identity} AND key = ${key} AND status = 503 AND body = ${pending}`;
+        }),
+      );
       return { text, status, headers };
     }).pipe(
       Effect.onExit((exit) => Effect.sync(() => {

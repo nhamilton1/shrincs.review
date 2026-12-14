@@ -2,11 +2,14 @@
 // or a maintainer's short emergency grant (control `throughput:<id>`, at most 7 days). Expiry is enforced at read
 // time: an expired assignment falls back to the tier defaults. Each assignment's apply and expiry is audited once.
 // Throughput only: nothing here is read by quorum, independence, review assignment, points, eligibility or probation.
+import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
 import { resolveThroughput, throughputGrant, type ThroughputLimits } from "@shrincs/checker";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { getControl } from "./controls.ts";
-import { get, tx } from "./db.ts";
+import { tx } from "./db.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { iso } from "./util.ts";
 
 /** Longest emergency grant through the admin control; anything longer goes through governance/throughput.yaml. */
@@ -35,14 +38,26 @@ interface EmergencyGrant {
   by: string;
 }
 
+function hasThroughputAudit(ctx: Ctx, op: "throughput.apply" | "throughput.expire", object: string, label: string): boolean {
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = op === "throughput.apply"
+        ? yield* sql<{ x: number }>`SELECT 1 AS x FROM audit WHERE op = ${op} AND object = ${object} AND new_state = ${label}`
+        : yield* sql<{ x: number }>`SELECT 1 AS x FROM audit WHERE op = ${op} AND object = ${object} AND prior_state = ${label}`;
+      return rows.length > 0;
+    }),
+  );
+}
+
 /** Write `op` for this assignment once (keyed by op, person and "<profile> until <expires>"). */
 function auditOnce(ctx: Ctx, op: "throughput.apply" | "throughput.expire", id: number, p: ThroughputProfile, data: Record<string, unknown>): void {
   const label = `${p.name} until ${p.expires}`;
   const object = `u${id}`;
-  const col = op === "throughput.apply" ? "new_state" : "prior_state";
-  if (get(ctx.db, `SELECT 1 AS x FROM audit WHERE op = ? AND object = ? AND ${col} = ?`, op, object, label)) return;
+  if (hasThroughputAudit(ctx, op, object, label)) return;
   tx(ctx.db, () => {
-    if (get(ctx.db, `SELECT 1 AS x FROM audit WHERE op = ? AND object = ? AND ${col} = ?`, op, object, label)) return;
+    if (hasThroughputAudit(ctx, op, object, label)) return;
     appendAudit(ctx.db, {
       at: iso(ctx.now()), actor: p.source === "control" ? String(data.by ?? "maintainer") : "governance", op, object,
       prior_state: op === "throughput.apply" ? "default" : label,

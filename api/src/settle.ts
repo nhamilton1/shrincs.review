@@ -10,12 +10,14 @@ import {
   FOLLOW_UP_SUBJECT_PREFIX, OBJECT_POINT_EVENTS, deriveFinding, isReversalEvent, objectPoints, pointsForOutcomes, reconcileLedger, splitHalfEven,
   type FindingBundle, type FindingOutcome, type LedgerDraft, type PointsPolicy, type RepoContent,
 } from "@shrincs/checker";
+import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
 import { designationLookup } from "./autoreview.ts";
 import type { Ctx } from "./context.ts";
-import { all, get } from "./db.ts";
 import { misalignmentFindingOriginCredit } from "./graveyard-mission.ts";
 import { QUESTION_SUFFIX } from "./implementers.ts";
 import { postLedger } from "./ops.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { deriveCtx } from "./tasks.ts";
 import { parseJson } from "./util.ts";
 
@@ -32,7 +34,7 @@ interface LedgerRow {
 }
 
 /** Ledger rows in the shape `reconcileLedger` expects (take-backs carry `reversal-of:<event>`). */
-function postedDrafts(rows: LedgerRow[]): LedgerDraft[] {
+function postedDrafts(rows: readonly LedgerRow[]): LedgerDraft[] {
   const bySeq = new Map(rows.map((r) => [r.seq, r]));
   return rows.map((r) => {
     const d: LedgerDraft = { person: r.person, centipoints: r.centipoints, event: r.event, subject: r.subject, policy_version: r.policy_version };
@@ -63,10 +65,15 @@ function isSettled(d: LedgerDraft): boolean {
  */
 function pointsLocked(ctx: Ctx): (subject: string) => number | null {
   const byId = new Map<string, number>();
-  for (const row of all<{ id: string; points_locked: number }>(
+  const rows = runSqlRead(
     ctx.db,
-    "SELECT i.id, l.points_locked FROM lease_ids i JOIN leases l ON l.id = i.lease WHERE l.points_locked IS NOT NULL",
-  )) {
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ id: string; points_locked: number }>`
+        SELECT i.id, l.points_locked FROM lease_ids i JOIN leases l ON l.id = i.lease WHERE l.points_locked IS NOT NULL`;
+    }),
+  );
+  for (const row of rows) {
     byId.set(row.id, row.points_locked);
   }
   return (subject) => byId.get(subject) ?? null;
@@ -79,8 +86,14 @@ function pointsLocked(ctx: Ctx): (subject: string) => number | null {
  * the edit. A clear, or a designation that does not accept (needs-info, invalid, advisory), ends the run.
  */
 export function acceptedSince(ctx: Ctx): Map<string, string> {
-  const rows = all<{ object: string; op: string; at: string; data: string | null }>(ctx.db,
-    "SELECT object, op, at, data FROM audit WHERE op IN ('auto-review.designate', 'auto-review.prover-verified', 'auto-review.clear') ORDER BY seq");
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ object: string; op: string; at: string; data: string | null }>`
+        SELECT object, op, at, data FROM audit WHERE op IN ('auto-review.designate', 'auto-review.prover-verified', 'auto-review.clear') ORDER BY seq`;
+    }),
+  );
   const cur = new Map<string, { valid: boolean; advisory: boolean; since?: string }>();
   for (const r of rows) {
     if (r.op === "auto-review.clear") {
@@ -143,7 +156,7 @@ function desiredFor(ctx: Ctx, repo: RepoContent, pp: PointsPolicy): LedgerDraft[
 }
 
 /** Index of unreversed ledger rows by (person, event, subject), oldest to newest, for O(1) reversal targeting. */
-function buildReversalIndex(rows: LedgerRow[]): Map<string, number[]> {
+function buildReversalIndex(rows: readonly LedgerRow[]): Map<string, number[]> {
   const reversed = new Set<number>();
   for (const r of rows) if (r.reverses !== null) reversed.add(r.reverses);
   const byKey = new Map<string, number[]>();
@@ -215,7 +228,13 @@ function agentLookup(repo: RepoContent): (person: number, event: string, subject
 export function settleLedger(ctx: Ctx, repo: RepoContent, requestId: string): number {
   const pp = ctx.policy.points as unknown as PointsPolicy;
   const desired = desiredLedger(ctx, repo);
-  const rows = all<LedgerRow>(ctx.db, "SELECT seq, person, centipoints, event, subject, policy_version, reverses, agent FROM ledger ORDER BY seq");
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<LedgerRow>`SELECT seq, person, centipoints, event, subject, policy_version, reverses, agent FROM ledger ORDER BY seq`;
+    }),
+  );
   const posted = postedDrafts(rows).filter(isSettled);
   let standing: Set<string> | undefined;
   const stands = (d: LedgerDraft) => (standing ??= standingKeys(ctx, repo)).has(ledgerKey(d));
@@ -251,7 +270,15 @@ export function followUpCredit(ctx: Ctx, bundles: FindingBundle[], outcomes: Fin
     if (o.state !== "accepted") continue;
     const f = byId.get(o.id)?.finding.data;
     if (!f || typeof f.task !== "string") continue;
-    const t = get<{ subject: string | null; subject_authors: string }>(ctx.db, "SELECT subject, subject_authors FROM tasks WHERE id = ? AND synthetic = 1 AND kind = 'lead-research'", f.task);
+    const t = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ subject: string | null; subject_authors: string }>`
+          SELECT subject, subject_authors FROM tasks WHERE id = ${f.task} AND synthetic = 1 AND kind = 'lead-research'`;
+        return rows[0];
+      }),
+    );
     // ADR 0039: a question put to the swarm (`<ASK>#question`) pays its asker the same way. Implementer focus does not.
     if (!t?.subject?.startsWith(FOLLOW_UP_SUBJECT_PREFIX) && !t?.subject?.endsWith(QUESTION_SUFFIX)) continue;
     const authors = new Set(f.authors ?? []);

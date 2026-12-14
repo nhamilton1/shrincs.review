@@ -5,10 +5,11 @@
 // author can do clears it. This worker asks GitHub for the state of a few recorded-open pull requests on a timer and
 // applies the `pr.merged` or `pr.closed` event that was missed. Reads only: `GET /repos/<repo>/pulls/<n>`.
 import { Effect, Result } from "effect";
+import { SqlClient } from "effect/sql";
 import type { Ctx } from "./context.ts";
-import { all } from "./db.ts";
 import { GITHUB_TIMEOUT_MS, type ReadCredential } from "./github.ts";
 import { handleEvent } from "./ops.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { MIN, iso } from "./util.ts";
 
 export interface PullState {
@@ -56,12 +57,18 @@ export type CheckedAt = Map<number, number>;
  */
 export function reconcileCandidates(ctx: Ctx, checked: CheckedAt, limit: number = PR_RECONCILE.batch): number[] {
   const now = ctx.now().getTime();
-  const rows = all<{ pr: number }>(ctx.db,
-    `SELECT p.pr FROM prs p WHERE p.state = 'open' AND p.updated_at < ?
-     ORDER BY CASE
-       WHEN p.failing_since IS NOT NULL THEN 0
-       WHEN EXISTS (SELECT 1 FROM submissions s JOIN leases l ON l.id = s.lease WHERE s.pr = p.pr AND s.closing = 1 AND l.state = 'fulfilled') THEN 1
-       ELSE 2 END, p.updated_at, p.pr`, iso(new Date(now - PR_RECONCILE.settleMs)));
+  const cutoff = iso(new Date(now - PR_RECONCILE.settleMs));
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ pr: number }>`SELECT p.pr FROM prs p WHERE p.state = 'open' AND p.updated_at < ${cutoff}
+        ORDER BY CASE
+          WHEN p.failing_since IS NOT NULL THEN 0
+          WHEN EXISTS (SELECT 1 FROM submissions s JOIN leases l ON l.id = s.lease WHERE s.pr = p.pr AND s.closing = 1 AND l.state = 'fulfilled') THEN 1
+          ELSE 2 END, p.updated_at, p.pr`;
+    }),
+  );
   const out: number[] = [];
   for (const { pr } of rows) {
     const at = checked.get(pr);
@@ -87,7 +94,14 @@ function applyPullState(ctx: Ctx, checked: CheckedAt, pr: number, live: PullStat
     return;
   }
   checked.delete(pr);
-  const row = all<{ state: string }>(ctx.db, "SELECT state FROM prs WHERE pr = ?", pr)[0];
+  const row = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ state: string }>`SELECT state FROM prs WHERE pr = ${pr}`;
+      return rows[0];
+    }),
+  );
   if (row?.state !== "open") return;
   if (live.merged) {
     const mergedAt = live.merged_at && Number.isFinite(Date.parse(live.merged_at)) ? iso(new Date(live.merged_at)) : null;

@@ -3,8 +3,9 @@ import type { SnapshotAuditEntry } from "@shrincs/checker";
 import { Effect, Schema } from "effect";
 import { SchemaJITCompiler } from "effect/schema";
 import { SqlClient } from "effect/sql";
-import { all, get, run, type Db } from "./db.ts";
-import { sqliteReadLayer } from "./sqlite-reads.ts";
+import type { Db } from "./db.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead, sqliteReadLayer } from "./sqlite-reads.ts";
 import { canonical, sha256 } from "./util.ts";
 
 export const GENESIS = "0".repeat(64);
@@ -74,7 +75,14 @@ export const suppressed = new WeakSet<Db>();
 /** Append one entry. Call inside the mutation's transaction so state and log commit together. */
 export function appendAudit(db: Db, input: AuditInput): AuditEntry {
   if (suppressed.has(db)) return { ...input, seq: 0, prior_state: null, new_state: null, reason: null, data: null, prev_hash: GENESIS, hash: GENESIS };
-  const last = get<{ seq: number; hash: string }>(db, "SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1");
+  const last = runSqlRead(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ seq: number; hash: string }>`SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1`;
+      return rows[0];
+    }),
+  );
   const data = input.data ? (scrub(input.data) as Record<string, unknown>) : null;
   const base = {
     seq: (last?.seq ?? 0) + 1,
@@ -90,11 +98,15 @@ export function appendAudit(db: Db, input: AuditInput): AuditEntry {
     prev_hash: last?.hash ?? GENESIS,
   };
   const entry: AuditEntry = { ...base, hash: entryHash(base) };
-  run(
+  const encodedData = data ? JSON.stringify(data) : null;
+  runSqlSync(
     db,
-    "INSERT INTO audit (seq, at, actor, op, object, prior_state, new_state, reason, request_id, data, prev_hash, hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-    entry.seq, entry.at, entry.actor, entry.op, entry.object, entry.prior_state, entry.new_state, entry.reason,
-    entry.request_id, data ? JSON.stringify(data) : null, entry.prev_hash, entry.hash,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO audit (seq, at, actor, op, object, prior_state, new_state, reason, request_id, data, prev_hash, hash)
+        VALUES (${entry.seq}, ${entry.at}, ${entry.actor}, ${entry.op}, ${entry.object}, ${entry.prior_state}, ${entry.new_state}, ${entry.reason}, ${entry.request_id}, ${encodedData}, ${entry.prev_hash}, ${entry.hash})`
+        .pipe(Effect.mapError((error) => error.reason.cause));
+    }),
   );
   return entry;
 }
@@ -128,11 +140,25 @@ export function listAudit(db: Db, q: AuditQuery = {}): AuditEntry[] {
 }
 
 export function allAudit(db: Db): AuditEntry[] {
-  return all<Row>(db, "SELECT * FROM audit ORDER BY seq").map(fromRow);
+  const rows = runSqlRead(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<Row>`SELECT * FROM audit ORDER BY seq`;
+    }),
+  );
+  return rows.map(fromRow);
 }
 
 export function auditTail(db: Db, n: number): AuditEntry[] {
-  return all<Row>(db, "SELECT * FROM audit ORDER BY seq DESC LIMIT ?", n).map(fromRow).reverse();
+  const rows = runSqlRead(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<Row>`SELECT * FROM audit ORDER BY seq DESC LIMIT ${n}`;
+    }),
+  );
+  return rows.map(fromRow).reverse();
 }
 
 /** Verify sequence continuity and the hash chain. Returns the first bad seq, or null when intact. */
