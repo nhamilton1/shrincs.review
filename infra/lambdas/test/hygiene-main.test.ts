@@ -825,11 +825,30 @@ describe("hygiene main", () => {
   describe("validates the merge result, not the bare head", () => {
     const WORDS = ["counter", "fallback", "merkle", "tweak", "chain", "leaf", "root", "index", "nonce", "digest", "batch", "path"];
     const day = (back: number) => new Date(Date.now() - back * 86_400_000).toISOString().slice(0, 10);
-    const base = readFileSync(join(FIXTURE, "findings/FND-000005/finding.md"), "utf8");
+    // The rate window needs recent findings, so the legacy fixture needs a current opening (ADR 0038).
+    const base = readFileSync(join(FIXTURE, "findings/FND-000005/finding.md"), "utf8").replace("\n---\n", `
+---
+## What the text says
+The example gives the height of a tree with four leaves.
+
+## The issue
+It does not say whether to count edges or nodes from the root to a leaf.
+
+## Does it matter
+Readers can get two different heights for the same tree.
+
+## What would fix it
+Show the path and count the edges in the example.
+
+## Words I introduce
+None.
+
+## Details
+`);
     /** FND-000005's fixture text as record `id`, created `back` days ago, carrying follow-ups `ns` by the same author. */
     const finding = (id: string, back: number, ns: number[]) => base
       .replace("id: FND-000005", `id: ${id}`)
-      .replace(/^title: .*$/m, `title: Distinct fixture claim ${id} about ${WORDS[ns[0]! % 12]} handling`)
+      .replace(/^title: .*$/m, `title: Distinct fixture claim about ${WORDS[ns[0]! % 12]} handling`)
       .replace(/^created: .*$/m, `created: ${day(back)}`).replace(/^updated: .*$/m, `updated: ${day(back)}`)
       .replace(/^claimed_severity:/m, `follow_ups:\n${ns.map((n) => `  - title: "Follow-up ${n}: does ${WORDS[n % 12]} handling ${n} hold under restore?"\n    question: "Question number ${n} about a distinct property ${"abcdefghijklmnopqrstuvwxyz"[n % 26]}${n} of the scheme."\n    why: "It sits outside the scope of this lease."\n    targets: [CON-merkle-tree]`).join("\n")}\nclaimed_severity:`);
     // The PR's own record asks three follow-up questions; on its own branch that is within every limit.
