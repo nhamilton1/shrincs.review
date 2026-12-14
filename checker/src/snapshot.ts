@@ -204,6 +204,11 @@ export interface ApiSnapshot {
    * has a submitted review that is on `main`. Additive; absent in older snapshots (nothing closed).
    */
   escalations_closed?: SnapshotEscalationClosed[];
+  /**
+   * Whether two-stage automatic review is active on the API (reviews filed before a designation are input to
+   * automatic review and do not settle a finding on their own). Additive; absent in older snapshots.
+   */
+  require_final_auto_review?: boolean;
 }
 
 export interface SnapshotEscalationClosed {
@@ -219,6 +224,15 @@ export function escalationClosedFromSnapshot(snapshot: { escalations_closed?: un
   const list = Array.isArray(snapshot.escalations_closed) ? (snapshot.escalations_closed as Partial<SnapshotEscalationClosed>[]) : [];
   const closed = new Set(list.filter((e) => e && typeof e.finding === "string" && Number.isInteger(e.round)).map((e) => `${e.finding}#${e.round}`));
   return (findingId, round) => closed.has(`${findingId}#${round}`);
+}
+
+/**
+ * `DeriveContext.requireFinalAutoReview` from a snapshot, so the site derives the same finding states as the API.
+ * Uses the explicit flag when present; for older snapshots without it, treats any designation as two-stage mode.
+ */
+export function requireFinalAutoReviewFromSnapshot(snapshot: { require_final_auto_review?: unknown; designations?: unknown }): boolean {
+  if (typeof snapshot.require_final_auto_review === "boolean") return snapshot.require_final_auto_review;
+  return Array.isArray(snapshot.designations) && snapshot.designations.some((d) => d && typeof (d as { object?: unknown }).object === "string");
 }
 
 export interface SnapshotDesignation {

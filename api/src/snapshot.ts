@@ -14,7 +14,7 @@ import { PublicLeaseRow, leaseFields } from "./leases.ts";
 import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
 import { readLedgerEntries } from "./ledger-reads.ts";
 import { publicPerson, type PersonRow } from "./people.ts";
-import { ANSWERED_RETIRED, ANSWER_REVERTED, ESCALATION_SUFFIX, ROUND_SUPERSEDED, readTaskSummaries, bumpCounter, closedEscalations, importRepo, repairTaskCounters } from "./tasks.ts";
+import { ANSWERED_RETIRED, ANSWER_REVERTED, ESCALATION_SUFFIX, ROUND_SUPERSEDED, readTaskSummaries, bumpCounter, closedEscalations, importRepo, repairTaskCounters, requireFinalAutoReview } from "./tasks.ts";
 import { FOCUS_SUFFIX, QUESTION_OP, QUESTION_SUFFIX, restoreAskTask, restoreSecondLook, snapshotSection } from "./implementers.ts";
 import { QUEUE_OP, REVIEW_OP, questionViews } from "./questions.ts";
 import { SOURCING_CLOSE_REASONS, SOURCING_SUFFIX, restoreSourcingTask } from "./replenish.ts";
@@ -211,6 +211,7 @@ export const readSnapshot = Effect.fn("Snapshot.read")(function* (source: Ctx, a
       .map((r) => JSON.parse(r.data) as ApiSnapshot["orchestrator_runs"][number]),
     follow_ups: followUpItems(ctx),
     escalations_closed: closedEscalations(ctx),
+    require_final_auto_review: requireFinalAutoReview(ctx),
     implementer: snapshotSection(ctx) as unknown as ApiSnapshot["implementer"],
     designations: allDesignations(ctx) as unknown as ApiSnapshot["designations"],
     questions: questionViews(ctx),

@@ -4,12 +4,12 @@ import { describe, expect, it } from "@effect/vitest";
 import { Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
 import { buildAutoReviewPrompt } from "@shrincs/checker";
-import { autoReviewDeliveryKey, deriveFinding, deriveNodeStatus, isProofRelated, loadRepo, parseAutoReviewOutput, type AutoReviewJob, type RecordFile, type ReviewFrontMatter } from "@shrincs/checker";
+import { autoReviewDeliveryKey, deriveFinding, deriveNodeStatus, isProofRelated, loadRepo, parseAutoReviewOutput, requireFinalAutoReviewFromSnapshot, type AutoReviewJob, type RecordFile, type ReviewFrontMatter } from "@shrincs/checker";
 import { AUTO_REVIEW_LIMITS, applyResult, autoReviewStatus, backfill, confirmDesignation, dispatch, dispatchReviews, failedWithoutUsage, proverVerified, resettleForTest, retryFailed, spend, type AutoReviewRuntime } from "../src/autoreview.ts";
 import { allAudit } from "../src/audit.ts";
 import { all, get, openDb } from "../src/db.ts";
 import { makeCtx } from "../src/context.ts";
-import { rebuildFromAudit } from "../src/snapshot.ts";
+import { buildSnapshot, rebuildFromAudit } from "../src/snapshot.ts";
 import { deriveCtx, importRepo } from "../src/tasks.ts";
 import { handle } from "../../infra/lambdas/auto-reviewer/handler.ts";
 import type { ModelProvider } from "../../infra/lambdas/orchestrator/providers.ts";
@@ -522,15 +522,28 @@ describe("two-stage cumulative swarm + Claude review & scaling guards (2026-12-1
     // No runtime and no gate flag: swarm reviews alone decide (a host without automatic review).
     expect(env.ctx.autoReview).toBeUndefined();
     expect(deriveCtx(env.ctx).requireFinalAutoReview).toBe(false);
+    expect(buildSnapshot(env.ctx).require_final_auto_review).toBe(false);
     expect(deriveFinding(f1, deriveCtx(env.ctx)).state).not.toBe("in-review");
     // The operator CLI beside an API that runs automatic review: same gate as the API, so nothing is decided early.
     env.ctx.autoReviewGate = true;
     expect(deriveCtx(env.ctx).requireFinalAutoReview).toBe(true);
+    expect(buildSnapshot(env.ctx).require_final_auto_review).toBe(true);
     expect(deriveFinding(f1, deriveCtx(env.ctx)).state).toBe("in-review");
     // The gate still needs the policy threshold.
     env.ctx.policy = structuredClone(env.ctx.policy);
     env.ctx.policy.quorum.auto_review_min_swarm_reviews = 0;
     expect(deriveCtx(env.ctx).requireFinalAutoReview).toBe(false);
+    expect(buildSnapshot(env.ctx).require_final_auto_review).toBe(false);
+  });
+
+  it("requireFinalAutoReviewFromSnapshot honors the explicit flag and falls back to designations for older snapshots", () => {
+    const withDes = [{ object: "FND-000001" }];
+    expect(requireFinalAutoReviewFromSnapshot({ require_final_auto_review: false, designations: withDes })).toBe(false);
+    expect(requireFinalAutoReviewFromSnapshot({ require_final_auto_review: true, designations: [] })).toBe(true);
+    expect(requireFinalAutoReviewFromSnapshot({ designations: withDes })).toBe(true);
+    expect(requireFinalAutoReviewFromSnapshot({ designations: [] })).toBe(false);
+    expect(requireFinalAutoReviewFromSnapshot({})).toBe(false);
+    expect(requireFinalAutoReviewFromSnapshot({ require_final_auto_review: "yes", designations: [null, {}] })).toBe(false);
   });
 
   it("does not enqueue a finding until 2 independent swarm reviews merge, then passes both cumulative reviews to Claude for final classification", async () => {

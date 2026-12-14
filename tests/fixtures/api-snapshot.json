@@ -893,6 +893,7 @@
       }
     ]
   },
+  "require_final_auto_review": false,
   "designations": [
     {
       "object": "FND-000002",
