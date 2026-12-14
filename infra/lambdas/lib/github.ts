@@ -79,7 +79,7 @@ export class BaseBranchMissingError extends Error {
 
 export class RateLimitedError extends Error {
   readonly _tag = "Lambda.RateLimitedError";
-  constructor(readonly waitMs: number) {
+  constructor(readonly waitMs: number, readonly exhaustedResource?: string) {
     super(`github: rate limited for ${Math.ceil(waitMs / 1000)} s, longer than the allowed wait`);
     this.name = "RateLimitedError";
   }
@@ -434,7 +434,10 @@ export class GitHubClient {
         return yield* Effect.fail({ _tag: "Lambda.ReaderRefused" as const });
       }
       if (wait !== undefined) {
-        if (wait > this.maxWaitMs) return yield* Effect.fail(new RateLimitedError(wait));
+        if (wait > this.maxWaitMs) {
+          const resource = res.headers.get("x-ratelimit-remaining") === "0" ? res.headers.get("x-ratelimit-resource") : null;
+          return yield* Effect.fail(new RateLimitedError(wait, resource ?? undefined));
+        }
         delay = wait;
         return yield* Effect.fail(new GitHubError(res.status, method, path, "rate limited"));
       }

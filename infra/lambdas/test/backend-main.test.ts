@@ -182,6 +182,31 @@ function openPullsPage(pulls: { number: number; node_id: string; head: { sha: st
 }
 
 describe("merge-queue main", () => {
+  it.each(["core", "graphql", "unknown"])("defers webhook hints only for exhausted REST core quota (%s)", async (resource) => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(NOW.getTime());
+    try {
+      const f = fakeFetch(gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () =>
+        jsonResponse({ message: "rate limited" }, 403, {
+          "x-ratelimit-resource": resource, "x-ratelimit-remaining": "0", "retry-after": "60",
+        })));
+      const h = makeMergeQueueHandler({ ...base, BROKER_FUNCTION_NAME: "broker-merge" },
+        { invoker: new FakeInvoker({ "broker-merge": brokerToken }), fetch: f, logger: silentLogger });
+      const hint = { kind: "pull_request.labeled", pr: { number: 42 } };
+      await expect(h(hint)).rejects.toMatchObject({ name: "RateLimitedError" });
+      if (resource === "core") {
+        expect(await h(hint)).toMatchObject({ truncated: true, calls: 0, enqueued: [] });
+        expect(f.requests).toHaveLength(1);
+        await expect(h({ source: "aws.events" })).rejects.toMatchObject({ name: "RateLimitedError" });
+        expect(f.requests).toHaveLength(2);
+        clock.mockReturnValue(NOW.getTime() + 60_001);
+      }
+      await expect(h(hint)).rejects.toMatchObject({ name: "RateLimitedError" });
+      expect(f.requests).toHaveLength(resource === "core" ? 3 : 2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("ignores failed gates, foreign repositories and destroyed groups before any reads", async () => {
     const f = fakeFetch();
     const h = makeMergeQueueHandler({ ...base, BROKER_FUNCTION_NAME: "broker-merge", GITHUB_API_BASE: GH },

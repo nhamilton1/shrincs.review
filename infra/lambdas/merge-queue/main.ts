@@ -1,13 +1,13 @@
-// Lambda entrypoint for `merge-queue` (Node 22, ESM; reserved concurrency 1). GitHub calls use an installation
+// Lambda entrypoint for `merge-queue` (Node 22, ESM). GitHub calls use an installation
 // token from `broker-merge` (contents:write, pull_requests:write). The platform path list is read from
-// `policy/paths.yaml` at the base branch on every run, so a policy change needs no redeploy.
+// `policy/paths.yaml` at the base branch and cached for five minutes per warm worker.
 import { parse as parseYaml } from "yaml";
 import { isPlatformPath } from "../../../checker/src/pr.ts";
 import type { Policy } from "../../../checker/src/policy.ts";
 import { LambdaInvoker } from "../lib/aws/lambda.ts";
 import { BrokerTokenSource } from "../lib/broker-client.ts";
 import { DEFAULT_REPO, makeLogger, readEnv, type Logger } from "../lib/env.ts";
-import { GitHubClient, GitHubError } from "../lib/github.ts";
+import { GitHubClient, GitHubError, RateLimitedError } from "../lib/github.ts";
 import type { FetchLike, FunctionInvoker, TokenSource } from "../lib/ports.ts";
 import { MergeQueue, type MergeQueueEvent, type MergeQueueResult } from "./handler.ts";
 import type { CheckRun, MergeQueueConfig, MergeQueueGithubPort, OpenPull, PullDetail, PullSummary, QueueGroup } from "./ports.ts";
@@ -225,14 +225,7 @@ export function makeMergeQueueHandler(env: Record<string, string | undefined>, p
   const requestGroupGate = hygiene ? (g: QueueGroup) => ports.invoker.invokeAsync(hygiene, groupGateEvent(g, config.baseRef, e.CONTENT_REPO)) : undefined;
   let cachedPolicy: { at: number; globs: string[] } | undefined;
   const POLICY_CACHE_MS = 5 * 60_000;
-  return async (event: MergeQueueEvent) => {
-    const failedOrForeignGate = event?.kind === "check_run.completed" &&
-      (event.check?.conclusion !== "success" || event.check.app_slug !== config.gateAppSlug);
-    if ((event?.repo && event.repo !== e.CONTENT_REPO) || event?.kind === "merge_group.destroyed" || failedOrForeignGate) {
-      return { enqueued: [], skipped: {}, calls: 0, truncated: false };
-    }
-    // The policy read and slack for retries; the handler enforces maxApiCalls itself.
-    const gh = new GitHubClient({ tokens, repo: e.CONTENT_REPO, baseUrl: e.GITHUB_API_BASE, fetch: ports.fetch, sleep: ports.sleep, budget: config.maxApiCalls + 10 });
+  const run = async (event: MergeQueueEvent, gh: GitHubClient) => {
     let globs: string[];
     const now = Date.now();
     if (cachedPolicy && now - cachedPolicy.at < POLICY_CACHE_MS) {
@@ -250,7 +243,33 @@ export function makeMergeQueueHandler(env: Record<string, string | undefined>, p
       if (text !== undefined) cachedPolicy = { at: now, globs };
     }
     const policy = { paths: { platform: globs } } as unknown as Policy;
-    const r = await new MergeQueue({ config, github: githubPort(gh, e.CONTENT_REPO, (m, d) => log.warn(m, d)), isPlatformPath: (p) => isPlatformPath(p, policy), log: (m, d) => log.info(m, d), sleep: ports.sleep, requestGroupGate }).run(event ?? {});
+    return new MergeQueue({ config, github: githubPort(gh, e.CONTENT_REPO, (m, d) => log.warn(m, d)), isPlatformPath: (p) => isPlatformPath(p, policy), log: (m, d) => log.info(m, d), sleep: ports.sleep, requestGroupGate }).run(event ?? {});
+  };
+  // Every admission needs REST reads. Coalesce webhook hints into the existing scheduled
+  // scan only on confirmed core exhaustion. Never suppress the scan or its GraphQL gate backstop.
+  let coreResetAt = 0;
+  return async (event: MergeQueueEvent): Promise<MergeQueueResult> => {
+    const failedOrForeignGate = event?.kind === "check_run.completed" &&
+      (event.check?.conclusion !== "success" || event.check.app_slug !== config.gateAppSlug);
+    if ((event?.repo && event.repo !== e.CONTENT_REPO) || event?.kind === "merge_group.destroyed" || failedOrForeignGate) {
+      return { enqueued: [], skipped: {}, calls: 0, truncated: false };
+    }
+    if (event?.kind && Date.now() < coreResetAt) {
+      log.info("merge-queue.deferred", { kind: event.kind, reset_at_ms: coreResetAt, github_calls: 0 });
+      return { enqueued: [], skipped: {}, calls: 0, truncated: true };
+    }
+    // The policy read and slack for retries; the handler enforces maxApiCalls itself.
+    const gh = new GitHubClient({ tokens, repo: e.CONTENT_REPO, baseUrl: e.GITHUB_API_BASE, fetch: ports.fetch, sleep: ports.sleep, budget: config.maxApiCalls + 10 });
+    let r: MergeQueueResult;
+    try {
+      r = await run(event, gh);
+    } catch (error) {
+      if (error instanceof RateLimitedError && error.exhaustedResource === "core" && Number.isFinite(error.waitMs)) {
+        coreResetAt = Date.now() + Math.min(error.waitMs, 3_600_000);
+        log.warn("merge-queue.core-exhausted", { reset_at_ms: coreResetAt, github_calls: gh.used });
+      }
+      throw error;
+    }
     log.info("merge-queue.done", { enqueued: r.enqueued, skipped: r.skipped, calls: r.calls, truncated: r.truncated, github_calls: gh.used });
     return r;
   };
