@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
+import * as Effect from "effect/Effect";
 import { defaultConfig, makeCtx } from "../../../api/src/context.ts";
 import type { GitHubClient } from "../../../api/src/github.ts";
 import { openDb } from "../../../api/src/db.ts";
@@ -54,19 +55,33 @@ export async function fetchSecrets(env: Env, f: Fetch, out: string, sleep: Sleep
   // On first boot the egress proxy (or IMDS credentials) may not be ready yet: retry with backoff.
   const attempts = Number(env.SECRETS_FETCH_ATTEMPTS ?? 8);
   if (!Number.isInteger(attempts) || attempts < 1 || attempts > 20) throw new Error("SECRETS_FETCH_ATTEMPTS must be 1..20");
-  let values: [string, string][] = [];
-  for (let n = 1; ; n++) {
-    try {
+  const fetchBatch = Effect.tryPromise({
+    try: async () => {
       const a = await aws(env, f);
-      values = [];
+      const values: [string, string][] = [];
       for (const [name, arn] of pairs) values.push([name, (await getSecretValue(a, arn)).trim()]);
-      break;
-    } catch (e) {
-      if (n >= attempts) throw new Error(`fetch-secrets failed after ${n} attempts: ${(e as Error).message}`);
-      log(`hostctl: fetch-secrets attempt ${n}/${attempts} failed (${(e as Error).message}); retrying in ${secretsBackoffMs(n) / 1000}s`);
-      await sleep(secretsBackoffMs(n));
+      return values;
+    },
+    catch: (cause) => cause as Error,
+  });
+  // Even a zero-delay Schedule yields another turn. Only the injected sleep should delay retries.
+  const values = await Effect.runPromise(Effect.gen(function* () {
+    let batch = yield* Effect.result(fetchBatch);
+    for (let n = 1; n < attempts && batch._tag === "Failure"; n++) {
+      const ms = secretsBackoffMs(n);
+      const error = batch.failure;
+      yield* Effect.tryPromise({
+        try: () => {
+          log(`hostctl: fetch-secrets attempt ${n}/${attempts} failed (${error.message}); retrying in ${ms / 1000}s`);
+          return sleep(ms);
+        },
+        catch: (cause) => cause,
+      });
+      batch = yield* Effect.result(fetchBatch);
     }
-  }
+    if (batch._tag === "Failure") return yield* Effect.fail(new Error(`fetch-secrets failed after ${attempts} attempts: ${batch.failure.message}`));
+    return batch.success;
+  }));
   const text = renderSecretsEnv(values);
   mkdirSync(dirname(out), { recursive: true, mode: 0o700 });
   const tmp = `${out}.tmp`;
@@ -172,12 +187,23 @@ export async function exportAndUpload(env: Env, f: Fetch): Promise<{ uploaded: n
   const uploaded = new Set<string>(existsSync(statePath) ? (JSON.parse(readFileSync(statePath, "utf8")) as string[]) : []);
   const a = await aws(env, f);
   const todo = planUploads(files, uploaded);
-  for (const file of todo) {
-    await s3Put(a, bucket, `data/${file.path}`, readFileSync(join(dir, file.path)), { contentType: "application/json", cacheControl: "public, max-age=31536000, immutable" });
-    uploaded.add(file.path);
-    writeFileSync(statePath, JSON.stringify([...uploaded].sort()));
-  }
-  await s3Put(a, bucket, "data/api-manifest.json", readFileSync(join(dir, "api-manifest.json")), { contentType: "application/json", cacheControl: "public, max-age=60" });
+  const put = (path: string, cacheControl: string) => Effect.tryPromise({
+    try: () => s3Put(a, bucket, `data/${path}`, readFileSync(join(dir, path)), { contentType: "application/json", cacheControl }),
+    catch: (cause) => cause,
+  });
+  const checkpoint = (path: string) => Effect.try({
+    try: () => {
+      uploaded.add(path);
+      writeFileSync(statePath, JSON.stringify([...uploaded].sort()));
+    },
+    catch: (cause) => cause,
+  });
+  const segments = Effect.forEach(
+    todo,
+    ({ path }) => Effect.andThen(put(path, "public, max-age=31536000, immutable"), checkpoint(path)),
+    { concurrency: 1, discard: true },
+  );
+  await Effect.runPromise(Effect.andThen(segments, put("api-manifest.json", "public, max-age=60")));
   // Keep only what the current manifest references locally (old status/tasks segments accumulate otherwise).
   const keep = new Set(files.map((x) => x.path));
   for (const n of readdirSync(join(dir, "api"))) if (!keep.has(`api/${n}`)) rmSync(join(dir, "api", n), { force: true });

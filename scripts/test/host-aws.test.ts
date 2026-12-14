@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { writeFileSync } from "node:fs";
+import * as Cause from "effect/Cause";
 import { afterAll, describe, expect, it } from "vitest";
 import { bypassProxy, getCredentials, proxyFor, s3ObjectUrl, s3Put, type Fetch } from "../../infra/host/src/aws.ts";
 import { parseEnvFile, parseSecretArns, renderSecretsEnv } from "../../infra/host/src/envfile.ts";
@@ -111,23 +112,50 @@ describe("hostctl", () => {
     await expect(fetchSecrets({ ...env, SECRET_ARNS: `INTERNAL_HMAC_KEY=${arn("INTERNAL_HMAC_KEY")}` }, f, out)).rejects.toThrow(/lacks/);
   });
 
+  it("retries fetch-secrets before the next event-loop turn after sleep resolves", async () => {
+    const names = ["GITHUB_CLIENT_SECRET", "INTERNAL_HMAC_KEY", "ADDRESS_HASH_KEY", "BOT_REQUEST_KEY"];
+    const env = { AWS_REGION: "us-east-1", SECRET_ARNS: names.map((n) => `${n}=${arn(n)}`).join(","), SHRINCS_ALLOW_DISK_SECRETS: "1", SECRETS_FETCH_ATTEMPTS: "2" };
+    const events: string[] = [];
+    const dead: Fetch = async () => { events.push("fetch"); throw new Error("proxy down"); };
+    await expect(fetchSecrets(env, dead, join(tmp, "order.env"), async () => {
+      events.push("sleep");
+      setImmediate(() => events.push("next turn"));
+    }, () => events.push("log"))).rejects.toThrow("fetch-secrets failed after 2 attempts: proxy down");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(events).toEqual(["fetch", "log", "sleep", "fetch", "next turn"]);
+  });
+
   it("retries fetch-secrets with backoff while the proxy is not up, then gives up loudly", async () => {
     const names = ["GITHUB_CLIENT_SECRET", "INTERNAL_HMAC_KEY", "ADDRESS_HASH_KEY", "BOT_REQUEST_KEY"];
-    const { f } = fakeAws(Object.fromEntries(names.map((n) => [arn(n), "v"])));
+    const { f, calls } = fakeAws(Object.fromEntries(names.map((n) => [arn(n), "v"])));
     let down = 2;
     const flaky: Fetch = async (url, init) => {
-      if (url.startsWith("https://secretsmanager.") && down-- > 0) throw new Error("connect ECONNREFUSED proxy");
+      if (url.startsWith("https://secretsmanager.") && String(init.body).includes(arn(names[1]!)) && down-- > 0) throw new Error("connect ECONNREFUSED proxy");
       return f(url, init);
     };
     const waits: number[] = [];
     const env = { AWS_REGION: "us-east-1", SECRET_ARNS: names.map((n) => `${n}=${arn(n)}`).join(","), SHRINCS_ALLOW_DISK_SECRETS: "1" };
     await fetchSecrets(env, flaky, join(tmp, "retry", "s.env"), async (ms) => { waits.push(ms); }, () => {});
     expect(waits).toEqual([2000, 4000]);
+    expect(calls.filter((c) => c.url.endsWith("/latest/api/token"))).toHaveLength(3);
+    expect(calls.filter((c) => String(c.body).includes(arn(names[0]!)))).toHaveLength(3);
     expect(secretsBackoffMs(10)).toBe(30_000);
-    const dead: Fetch = async () => { throw new Error("proxy down"); };
+    let attempts = 0;
+    const dead: Fetch = async () => { throw new Error(`proxy down ${++attempts}`); };
     waits.length = 0;
-    await expect(fetchSecrets({ ...env, SECRETS_FETCH_ATTEMPTS: "3" }, dead, join(tmp, "retry", "s2.env"), async (ms) => { waits.push(ms); }, () => {})).rejects.toThrow(/after 3 attempts: proxy down/);
-    expect(waits).toHaveLength(2);
+    const logs: string[] = [];
+    const out = join(tmp, "retry", "s2.env");
+    await expect(fetchSecrets({ ...env, SECRETS_FETCH_ATTEMPTS: "7" }, dead, out, async (ms) => { waits.push(ms); }, (s) => logs.push(s)))
+      .rejects.toThrow("fetch-secrets failed after 7 attempts: proxy down 7");
+    expect(waits).toEqual([2000, 4000, 8000, 16000, 30000, 30000]);
+    expect(logs).toEqual(waits.map((ms, i) => `hostctl: fetch-secrets attempt ${i + 1}/7 failed (proxy down ${i + 1}); retrying in ${ms / 1000}s`));
+    const stopped = new Error("sleep stopped");
+    await expect(fetchSecrets(env, dead, out, async () => { throw stopped; }, () => {})).rejects.toBe(stopped);
+    expect(attempts).toBe(8);
+    const done = Cause.Done();
+    await expect(fetchSecrets(env, dead, out, async () => { throw done; }, () => {})).rejects.toBe(done);
+    await expect(fetchSecrets(env, dead, out, async () => { throw stopped; }, () => { throw done; })).rejects.toBe(done);
+    expect(attempts).toBe(10);
   });
 
   it("S3 puts carry Content-MD5, the signed payload hash and Object Lock headers", async () => {
@@ -165,6 +193,28 @@ describe("hostctl", () => {
     const r = new DatabaseSync(restored, { readOnly: true });
     expect(r.prepare("SELECT COUNT(*) AS n FROM t").get()).toEqual({ n: 2 });
     r.close();
+  });
+
+  it("checkpoints each successful segment before the next PUT and stops before publishing on failure", async () => {
+    const env = { AWS_REGION: "us-east-1", DB_PATH: join(tmp, "partial.sqlite"), SITE_BUCKET: "shrincs-review-site-123", CONTENT_ROOT: repoRoot, EXPORT_DIR: join(tmp, "partial") };
+    const { f } = fakeAws();
+    const failed = new Error("segment failed");
+    const puts: string[] = [];
+    const state = () => JSON.parse(readFileSync(join(env.EXPORT_DIR, ".uploaded.json"), "utf8")) as string[];
+    const failSecond: Fetch = async (url, init) => {
+      if (url.includes(".s3.")) {
+        puts.push(new URL(url).pathname.slice("/data/".length));
+        if (puts.length === 2) {
+          expect(state()).toEqual([puts[0]]);
+          throw failed;
+        }
+      }
+      return f(url, init);
+    };
+    await expect(exportAndUpload(env, failSecond)).rejects.toBe(failed);
+    const manifest = JSON.parse(readFileSync(join(env.EXPORT_DIR, "api-manifest.json"), "utf8")) as { files: { path: string }[] };
+    expect(puts).toEqual(manifest.files.slice(0, 2).map((file) => file.path));
+    expect(state()).toEqual([puts[0]]);
   });
 
   it("exports with the API's exportData and uploads segments before the manifest, once each", async () => {

@@ -23,9 +23,10 @@ const jobs = (...items: unknown[]) => ({ total_count: items.length, jobs: items 
 function verify(overrides: {
   initial?: unknown; workflow?: unknown; attemptJobs?: unknown; final?: unknown;
   expected?: Pick<typeof run, "id" | "run_number" | "run_attempt">;
-} = {}) {
+} = {}, requests: string[] = []) {
   let reads = 0;
   const fetch = fakeFetch(({ method, url }) => {
+    requests.push(`${method} ${url.pathname}${url.search}`);
     if (method !== "GET") return;
     const respond = (body: unknown) => body instanceof Response ? body : jsonResponse(body);
     switch (url.pathname + url.search) {
@@ -42,8 +43,37 @@ function verify(overrides: {
 }
 
 describe("verifyMergeGroupCi", () => {
+  const runLookup = `GET /repos/${repo}/actions/workflows/448495780/runs?event=merge_group&head_sha=${group.sha}&per_page=100`;
+  const lookups = [
+    runLookup,
+    `GET /repos/${repo}/contents/.github/workflows/ci.yml?ref=${group.sha}`,
+    `GET /repos/${repo}/actions/runs/123/attempts/2/jobs?per_page=100`,
+    runLookup,
+  ];
+
+  it.each([
+    { evidence: { initial: runs() }, count: 1, expected: { verdict: "pending", reason: "Waiting for merge group CI" } },
+    { evidence: { workflow: { ...file, sha: group.sha } }, count: 2,
+      expected: { verdict: "failure", reason: "Merge group CI workflow does not match reviewed file", runId: 123, attempt: 2 } },
+    { evidence: { attemptJobs: jobs() }, count: 3,
+      expected: { verdict: "pending", reason: "Waiting for ci-merge-group job completion", runId: 123, attempt: 2 } },
+    { evidence: { attemptJobs: jobs(null) }, count: 3,
+      expected: { verdict: "pending", reason: "Unable to verify merge group CI evidence" } },
+    { evidence: { final: runs() }, count: 4,
+      expected: { verdict: "pending", observed: undefined, reason: "Merge group CI changed during verification" } },
+  ])("stops reads at $expected.reason", async ({ evidence, count, expected }) => {
+    const requests: string[] = [];
+    const result = await verify(evidence, requests);
+    expect(requests).toEqual(lookups.slice(0, count));
+    expect(result).toStrictEqual(expected);
+  });
+
   it("pins the Git blob of the reviewed workflow on disk", async () => {
-    expect((await verify({ expected: run })).verdict).toBe("success");
+    const requests: string[] = [];
+    expect(await verify({ expected: run }, requests)).toEqual({
+      verdict: "success", reason: "Verified merge group CI", runId: 123, attempt: 2,
+    });
+    expect(requests).toEqual(lookups);
   });
 
   it.each([{ id: 124 }, { run_number: 9 }, { run_attempt: 1 }, { run_attempt: 3 }])(

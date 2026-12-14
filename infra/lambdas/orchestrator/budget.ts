@@ -9,6 +9,8 @@
 //
 // Money is integer micro-USD (µUSD) everywhere so no float rounding can leak spend.
 
+import * as Effect from "effect/Effect";
+
 export type Micros = number;
 
 export const usdToMicros = (usd: number): Micros => Math.round(usd * 1_000_000);
@@ -161,6 +163,30 @@ export const ledgerKeys = {
   call: (r: string, c: string): LedgerKey => ({ pk: `budget#run#${r}`, sk: `call#${c}` }),
 };
 
+// Retry immediately after readback: even a zero-delay Effect.retry yields to other writers.
+const LEDGER_ATTEMPTS = 4;
+
+// A rejected write may have committed. Only a positive acknowledgement skips readback.
+function writeAcknowledged(store: LedgerStore, ops: LedgerOp[]) {
+  return Effect.tryPromise(() => store.transact(ops)).pipe(Effect.orElseSucceed(() => false));
+}
+
+function readItem(store: LedgerStore, key: LedgerKey) {
+  return Effect.tryPromise({ try: () => store.get(key), catch: (cause) => cause });
+}
+
+const readUsage = Effect.fnUntraced(function* (store: LedgerStore, now: () => Date, runId: string, month?: string, day?: string) {
+  const iso = yield* Effect.try({ try: () => now().toISOString(), catch: (cause) => cause });
+  const committed = (key: LedgerKey) => readItem(store, key).pipe(
+    Effect.flatMap((item) => Effect.try({ try: () => Number(item?.committed ?? 0), catch: (cause) => cause })),
+  );
+  return {
+    run: yield* committed(ledgerKeys.run(runId)),
+    day: yield* committed(ledgerKeys.day(day ?? iso.slice(0, 10))),
+    month: yield* committed(ledgerKeys.month(month ?? iso.slice(0, 7))),
+  };
+});
+
 export class BudgetGuard {
   constructor(
     private readonly store: LedgerStore,
@@ -187,33 +213,29 @@ export class BudgetGuard {
       { op: "add", key: ledgerKeys.day(day), field: "committed", delta: amount, limit: this.limits.dailyAllowance },
       { op: "add", key: ledgerKeys.month(month), field: "committed", delta: amount, limit: this.limits.monthlyCap },
     ];
-    for (let attempt = 0; attempt < 4; attempt++) {
-      let ok: boolean;
-      try {
-        ok = await this.store.transact(ops);
-      } catch {
-        // The write may or may not have happened. Look before deciding; never assume it failed.
-        ok = false;
+    const unavailable = Effect.mapError(() => "ledger-unavailable" as const);
+    const reserve = Effect.gen({ self: this }, function* (): Effect.gen.Return<Reservation, RefusalReason> {
+      for (let attempt = 0; attempt < LEDGER_ATTEMPTS; attempt++) {
+        if (yield* writeAcknowledged(this.store, ops)) return reservation;
+        const existing = yield* readItem(this.store, ledgerKeys.call(runId, callId)).pipe(unavailable);
+        const counters = yield* readUsage(this.store, () => this.now(), runId, month, day).pipe(unavailable);
+        if (existing) {
+          if (existing.nonce === this.nonce && existing.state === "reserved" && existing.amount === amount) return reservation;
+          return yield* Effect.fail("duplicate-call" as const);
+        }
+        if (counters.run + amount > this.limits.runCeiling) return yield* Effect.fail("run-ceiling" as const);
+        if (counters.day + amount > this.limits.dailyAllowance) return yield* Effect.fail("daily-allowance" as const);
+        if (counters.month + amount > this.limits.monthlyCap) return yield* Effect.fail("monthly-cap" as const);
+        // Only retry if nothing visible explains the failed condition.
       }
-      if (ok) return { ok: true, reservation };
-      let existing: LedgerItem | undefined;
-      let counters: Usage;
-      try {
-        existing = await this.store.get(ledgerKeys.call(runId, callId));
-        counters = await this.read(runId, month, day);
-      } catch {
-        return { ok: false, reason: "ledger-unavailable" };
-      }
-      if (existing) {
-        if (existing.nonce === this.nonce && existing.state === "reserved" && existing.amount === amount) return { ok: true, reservation };
-        return { ok: false, reason: "duplicate-call" };
-      }
-      if (counters.run + amount > this.limits.runCeiling) return { ok: false, reason: "run-ceiling" };
-      if (counters.day + amount > this.limits.dailyAllowance) return { ok: false, reason: "daily-allowance" };
-      if (counters.month + amount > this.limits.monthlyCap) return { ok: false, reason: "monthly-cap" };
-      // A condition failed but nothing visible explains it (a concurrent writer moved between our two reads): retry.
-    }
-    return { ok: false, reason: "contention" };
+      return yield* Effect.fail("contention" as const);
+    });
+    return Effect.runPromise(reserve.pipe(
+      Effect.match({
+        onSuccess: (reservation): ReserveResult => ({ ok: true, reservation }),
+        onFailure: (reason): ReserveResult => ({ ok: false, reason }),
+      }),
+    ));
   }
 
   /**
@@ -230,28 +252,21 @@ export class BudgetGuard {
       { op: "add", key: ledgerKeys.month(r.month), field: "committed", delta },
     ];
     const overrun = Math.max(0, delta);
-    for (let attempt = 0; attempt < 4; attempt++) {
-      let ok = false;
-      try {
-        ok = await this.store.transact(ops);
-      } catch {
-        ok = false;
+    const settled = await Effect.runPromise(Effect.gen({ self: this }, function* () {
+      for (let attempt = 0; attempt < LEDGER_ATTEMPTS; attempt++) {
+        if (yield* writeAcknowledged(this.store, ops)) return true;
+        // Only a rejected read is retryable; a synchronous port exception still escapes.
+        const pending = this.store.get(ledgerKeys.call(r.runId, r.callId));
+        const read = yield* Effect.result(Effect.tryPromise(() => pending));
+        if (read._tag === "Success" && read.success?.state === "settled") return false;
       }
-      if (ok) return { settled: true, overrun };
-      const item = await this.store.get(ledgerKeys.call(r.runId, r.callId)).catch(() => undefined);
-      if (item?.state === "settled") return { settled: false, overrun }; // already settled (retry or lost response)
-    }
-    // Could not settle: the worst-case reservation stays booked, which over-counts and is safe.
-    return { settled: false, overrun };
+      // Could not settle: the worst-case reservation stays booked.
+      return false;
+    }));
+    return { settled, overrun };
   }
 
   async read(runId: string, month?: string, day?: string): Promise<Usage> {
-    const iso = this.now().toISOString();
-    const n = (i: LedgerItem | undefined) => Number(i?.committed ?? 0);
-    return {
-      run: n(await this.store.get(ledgerKeys.run(runId))),
-      day: n(await this.store.get(ledgerKeys.day(day ?? iso.slice(0, 10)))),
-      month: n(await this.store.get(ledgerKeys.month(month ?? iso.slice(0, 7)))),
-    };
+    return Effect.runPromise(readUsage(this.store, () => this.now(), runId, month, day));
   }
 }

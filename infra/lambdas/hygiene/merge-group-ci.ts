@@ -1,3 +1,5 @@
+import type * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
 import type { GitHubClient, GhResponse } from "../lib/github.ts";
 import type { QueueAttempt } from "./queue-attempt.ts";
 
@@ -68,16 +70,40 @@ function sameAttempt(run: CiRun, expected: Pick<CiRun, "id" | "run_number" | "ru
   return run.id === expected.id && run.run_number === expected.run_number && run.run_attempt === expected.run_attempt;
 }
 
-/** When expected is supplied, only that exact attempt may settle the caller's queue check. */
-export async function verifyMergeGroupCi(gh: GitHubClient, group: MergeGroup, expected?: Pick<CiRun, "id" | "run_number" | "run_attempt">): Promise<{
+type CiVerification = {
   verdict: "pending" | "success" | "failure"; reason: string; runId?: number; attempt?: number;
   observed?: QueueAttempt;
-}> {
+};
+
+function jobBlocker(response: GhResponse<{ total_count: number; jobs: CiJob[] }>, run: CiRun, group: MergeGroup):
+  { verdict: "pending" | "failure"; reason: string } | undefined {
+  const jobs = response.data.jobs;
+  // Jobs can lag the completion event. The caller bounds retries for pending evidence.
+  if (!completePage(response, jobs)) return { verdict: "pending", reason: "Waiting for merge group CI jobs" };
+  if (jobs.some(job =>
+    typeof job.name !== "string" || job.run_id !== run.id || job.run_attempt !== run.run_attempt
+    || job.head_branch !== group.branch || job.head_sha !== group.sha
+  )) return { verdict: "failure", reason: "Incomplete or inconsistent merge group CI jobs" };
+  const matches = jobs.filter(job => job.name === "ci-merge-group");
+  if (matches.length > 1) return { verdict: "failure", reason: "Duplicate ci-merge-group jobs" };
+  const job = matches[0];
+  if (!job || job.status !== "completed" || !job.conclusion) {
+    return { verdict: "pending", reason: "Waiting for ci-merge-group job completion" };
+  }
+  if (job.conclusion !== "success") {
+    return { verdict: "failure", reason: "Expected one successful ci-merge-group job" };
+  }
+}
+
+/** When expected is supplied, only that exact attempt may settle the caller's queue check. */
+export async function verifyMergeGroupCi(gh: GitHubClient, group: MergeGroup, expected?: Pick<CiRun, "id" | "run_number" | "run_attempt">): Promise<CiVerification> {
   if (!/^[0-9a-f]{40}$/.test(group.sha) || !/^gh-readonly-queue\/main\/pr-[1-9]\d*-[0-9a-f]{40}$/.test(group.branch)) {
     return { verdict: "failure", reason: "Invalid merge group identity" };
   }
-  try {
-    const run = await latestCiRun(gh, group);
+  // Yielding this lazy read twice must dispatch two independent requests.
+  const readLatest = Effect.tryPromise(() => latestCiRun(gh, group));
+  const verify = Effect.gen(function* (): Effect.gen.Return<CiVerification, Cause.UnknownError> {
+    const run = yield* readLatest;
     if (!run) return { verdict: "pending", reason: "Waiting for merge group CI" };
     if (expected && !sameAttempt(run, expected)) {
       return { verdict: "pending", observed: run, reason: "Waiting for the requested merge group CI attempt" };
@@ -86,42 +112,30 @@ export async function verifyMergeGroupCi(gh: GitHubClient, group: MergeGroup, ex
     if (run.status !== "completed") return { ...identity, verdict: "pending", reason: "Merge group CI not complete" };
     if (run.conclusion !== "success") return { ...identity, verdict: "failure", reason: "Merge group CI did not succeed" };
 
-    const file = await gh.request<{ type: string; path: string; sha: string }>(
+    const file = yield* Effect.tryPromise(() => gh.request<{ type: string; path: string; sha: string }>(
       "GET", `/repos/${gh.repo}/contents/${workflowPath}`, { query: { ref: group.sha }, manualRedirect: true, allow: [404] },
-    );
+    ));
     if (file.status !== 200 || file.data.type !== "file" || file.data.path !== workflowPath
       || file.data.sha !== workflowBlob || "target" in file.data || "submodule_git_url" in file.data) {
       return { ...identity, verdict: "failure", reason: "Merge group CI workflow does not match reviewed file" };
     }
 
-    const response = await gh.request<{ total_count: number; jobs: CiJob[] }>(
+    const response = yield* Effect.tryPromise(() => gh.request<{ total_count: number; jobs: CiJob[] }>(
       "GET", `/repos/${gh.repo}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`,
       { query: { per_page: 100 }, manualRedirect: true },
-    );
-    const jobs = response.data.jobs;
-    // Jobs can lag the completion event. The caller bounds retries for pending evidence.
-    if (!completePage(response, jobs)) return { ...identity, verdict: "pending", reason: "Waiting for merge group CI jobs" };
-    if (jobs.some(job =>
-      typeof job.name !== "string" || job.run_id !== run.id || job.run_attempt !== run.run_attempt
-      || job.head_branch !== group.branch || job.head_sha !== group.sha
-    )) return { ...identity, verdict: "failure", reason: "Incomplete or inconsistent merge group CI jobs" };
-    const matches = jobs.filter(job => job.name === "ci-merge-group");
-    if (matches.length > 1) return { ...identity, verdict: "failure", reason: "Duplicate ci-merge-group jobs" };
-    const job = matches[0];
-    if (!job || job.status !== "completed" || !job.conclusion) {
-      return { ...identity, verdict: "pending", reason: "Waiting for ci-merge-group job completion" };
-    }
-    if (job.conclusion !== "success") {
-      return { ...identity, verdict: "failure", reason: "Expected one successful ci-merge-group job" };
-    }
+    ));
+    const blocker = jobBlocker(response, run, group);
+    if (blocker) return { ...identity, ...blocker };
 
-    const current = await latestCiRun(gh, group);
+    const current = yield* readLatest;
     if (!current || !sameAttempt(current, run)
       || current.status !== "completed" || current.conclusion !== "success") {
       return { verdict: "pending", observed: current, reason: "Merge group CI changed during verification" };
     }
     return { ...identity, verdict: "success", reason: "Verified merge group CI" };
-  } catch {
-    return { verdict: "pending", reason: "Unable to verify merge group CI evidence" };
-  }
+  });
+  // Malformed nested evidence can throw during inspection. Fail closed just as for a rejected read.
+  return Effect.runPromise(Effect.catchCause(verify, () =>
+    Effect.succeed({ verdict: "pending" as const, reason: "Unable to verify merge group CI evidence" })
+  ));
 }

@@ -9,6 +9,10 @@
 //   (`GET /repos/{o}/{r}/issues?labels=hygiene:lease-unverified`) with an internal read-only installation token
 //   (RESYNC_SCOPE, label fixed here), and returns only the results (ADR 5035, 5061).
 // Delivery IDs travel as decimal strings: GitHub's are int64 and a JSON number above 2^53 loses digits (ADR 5061).
+import type * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import { GitHubClient, hookDeliveryId, type GhHookDelivery } from "../lib/github.ts";
 import type { FetchLike, Signer, Sleep } from "../lib/ports.ts";
 import { StaticTokenSource } from "../lib/broker-client.ts";
@@ -149,10 +153,13 @@ export class Broker {
       if (action !== "token") throw new BrokerRequestError(`unsupported action for an installation-token broker`);
       return this.installationToken();
     }
-    if (action === "list-deliveries") return this.listDeliveries(event);
-    if (action === "redeliver") return this.redeliver(event);
-    if (action === "list-lease-unverified") return this.listLeaseUnverified(event);
-    throw new BrokerRequestError("reconciler broker supports only list-deliveries, redeliver and list-lease-unverified");
+    let job: Effect.Effect<DeliveriesResult | RedeliverResult | UnverifiedResult, Cause.UnknownError>;
+    if (action === "list-deliveries") job = this.listDeliveries(event);
+    else if (action === "redeliver") job = this.redeliver(event);
+    else if (action === "list-lease-unverified") job = this.listLeaseUnverified(event);
+    else throw new BrokerRequestError("reconciler broker supports only list-deliveries, redeliver and list-lease-unverified");
+    // Restore the original Promise rejection, including its identity, at the caller boundary.
+    return Effect.runPromise(Effect.mapError(job, (error) => error.cause));
   }
 
   async installationToken(): Promise<TokenResult> {
@@ -176,40 +183,40 @@ export class Broker {
   }
 
   /** Open issues/PRs labelled RESYNC_LABEL, one page; the read-only token never leaves the broker. */
-  private async listLeaseUnverified(event: BrokerEvent): Promise<UnverifiedResult> {
+  private listLeaseUnverified(event: BrokerEvent) {
     const int = (v: unknown, d: number, max: number) => (typeof v === "number" && Number.isSafeInteger(v) && v >= 1 ? Math.min(v, max) : d);
-    const t = await this.mint(RESYNC_SCOPE);
-    const gh = new GitHubClient({ tokens: new StaticTokenSource(t.token), repo: this.config.contentRepo, baseUrl: this.config.apiBase, fetch: this.deps.fetch, sleep: this.deps.sleep, budget: 10, maxWaitMs: 10_000 });
-    const q = { state: "open", labels: RESYNC_LABEL, per_page: int(event?.per_page, 100, 100), page: int(event?.page, 1, MAX_ISSUE_PAGES) };
-    const r = await gh.request<{ number: number; pull_request?: unknown }[]>("GET", `/repos/${this.config.contentRepo}/issues`, { query: q });
-    return { issues: (Array.isArray(r.data) ? r.data : []).filter((i) => Number.isSafeInteger(i?.number)).map((i) => ({ number: i.number, pull_request: !!i.pull_request })) };
+    return Effect.gen({ self: this }, function* () {
+      const t = yield* Effect.tryPromise(() => this.mint(RESYNC_SCOPE));
+      const gh = new GitHubClient({ tokens: new StaticTokenSource(t.token), repo: this.config.contentRepo, baseUrl: this.config.apiBase, fetch: this.deps.fetch, sleep: this.deps.sleep, budget: 10, maxWaitMs: 10_000 });
+      const q = { state: "open", labels: RESYNC_LABEL, per_page: int(event?.per_page, 100, 100), page: int(event?.page, 1, MAX_ISSUE_PAGES) };
+      const r = yield* Effect.tryPromise(() => gh.request<{ number: number; pull_request?: unknown }[]>("GET", `/repos/${this.config.contentRepo}/issues`, { query: q }));
+      return { issues: (Array.isArray(r.data) ? r.data : []).filter((i) => Number.isSafeInteger(i?.number)).map((i) => ({ number: i.number, pull_request: !!i.pull_request })) };
+    });
   }
 
-  private async listDeliveries(event: BrokerEvent): Promise<DeliveriesResult> {
+  private listDeliveries(event: BrokerEvent) {
     const since = typeof event?.since === "string" ? Date.parse(event.since) : NaN;
     const maxPages = typeof event?.max_pages === "number" && event.max_pages >= 1 ? Math.min(5, Math.floor(event.max_pages)) : 2;
     const gh = this.appClient();
-    const out: DeliveriesResult["deliveries"] = [];
-    let cursor: string | undefined = typeof event?.cursor === "string" && event.cursor.length > 0 ? event.cursor : undefined;
-    let truncated = false;
-    for (let page = 0; page < maxPages; page++) {
-      const r = await gh.listHookDeliveries({ perPage: 100, cursor });
-      let reachedSince = false;
-      for (const d of r.deliveries) {
-        if (Number.isFinite(since) && Date.parse(d.delivered_at) < since) {
-          reachedSince = true;
-          break;
+    const initial = { page: 1, cursor: typeof event?.cursor === "string" && event.cursor.length > 0 ? event.cursor : undefined };
+    // Emit whole pages so even an empty final page can carry a continuation cursor.
+    const pages = Stream.paginate(initial, ({ page, cursor }) =>
+      Effect.map(Effect.tryPromise(() => gh.listHookDeliveries({ perPage: 100, cursor })), (r) => {
+        const deliveries: DeliveriesResult["deliveries"] = [];
+        for (const d of r.deliveries) {
+          if (Number.isFinite(since) && Date.parse(d.delivered_at) < since) break;
+          deliveries.push({ id: d.id, guid: d.guid, delivered_at: d.delivered_at, redelivery: d.redelivery, status_code: d.status_code, event: d.event, action: d.action });
         }
-        out.push({ id: d.id, guid: d.guid, delivered_at: d.delivered_at, redelivery: d.redelivery, status_code: d.status_code, event: d.event, action: d.action });
-      }
-      cursor = r.next;
-      if (reachedSince || !cursor) break;
-      if (page === maxPages - 1) truncated = true;
-    }
-    return { deliveries: out, truncated, ...(truncated && cursor ? { next_cursor: cursor } : {}) };
+        const next = deliveries.length === r.deliveries.length ? r.next : undefined;
+        const resume = next && page === maxPages ? { truncated: true, next_cursor: next } : { truncated: false };
+        return [[{ deliveries, ...resume }], next && page < maxPages ? Option.some({ page: page + 1, cursor: next }) : Option.none()] as const;
+      }),
+    );
+    return Stream.runFold(pages, (): DeliveriesResult => ({ deliveries: [], truncated: false }),
+      (acc, page) => ({ ...page, deliveries: acc.deliveries.concat(page.deliveries) }));
   }
 
-  private async redeliver(event: BrokerEvent): Promise<RedeliverResult> {
+  private redeliver(event: BrokerEvent) {
     const raw = Array.isArray(event?.ids) ? event.ids : [];
     if (raw.length > MAX_REDELIVER) throw new BrokerRequestError(`at most ${MAX_REDELIVER} ids per call`);
     let ids: string[];
@@ -220,15 +227,12 @@ export class Broker {
       throw new BrokerRequestError("ids must be positive int64 decimal strings (or safe integers)");
     }
     const gh = this.appClient();
-    const results: RedeliverResult["results"] = [];
-    for (const id of ids) {
-      try {
-        await gh.redeliverHookDelivery(id);
-        results.push({ id, ok: true });
-      } catch (e) {
-        results.push({ id, ok: false, status: (e as { status?: number }).status });
-      }
-    }
-    return { results };
+    return Effect.forEach(ids, (id) =>
+      Effect.match(Effect.tryPromise(() => gh.redeliverHookDelivery(id)), {
+        onSuccess: () => ({ id, ok: true }),
+        onFailure: ({ cause }) => ({ id, ok: false, status: (cause as { status?: number }).status }),
+      }),
+      { concurrency: 1 },
+    ).pipe(Effect.map((results) => ({ results })));
   }
 }

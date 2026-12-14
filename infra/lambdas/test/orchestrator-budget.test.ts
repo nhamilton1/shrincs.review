@@ -122,7 +122,82 @@ describe("BudgetGuard reserve/settle", () => {
     const g = new BudgetGuard(s, LIM, clock(T0), "n1");
     const r = await g.reserve("run-a", "c1", 50_000);
     expect(r.ok).toBe(true);
+    expect(s.transactCalls).toBe(1);
     expect(await committed(s, ledgerKeys.run("run-a"))).toBe(50_000);
+  });
+
+  it.each(["reserve", "settle"])("retries %s before the next event-loop turn", async (operation) => {
+    let writes = 0;
+    let nextTurn = false;
+    const g = new BudgetGuard({
+      async transact() {
+        writes++;
+        if (writes === 1) setImmediate(() => { nextTurn = true; });
+        return writes === 2 && !nextTurn;
+      },
+      async get() { return undefined; },
+    }, LIM, clock(T0), "n");
+    const r = { runId: "r", callId: "c", amount: 10, month: "2026-12", day: "2026-12-10" };
+    if (operation === "reserve") {
+      expect(await g.reserve("r", "c", 10)).toEqual({ ok: true, reservation: r });
+    } else {
+      expect(await g.settle(r, 15)).toEqual({ settled: true, overrun: 5 });
+    }
+    expect(writes).toBe(2);
+  });
+
+  it("reads the call and all original UTC counters in order on each of four unexplained writes", async () => {
+    const events: string[] = [];
+    let ticks = 0;
+    const g = new BudgetGuard({
+      async transact() {
+        events.push("write");
+        if (events.length === 1) throw new Error("transport");
+        return false;
+      },
+      async get(key) {
+        events.push(`${key.pk}/${key.sk}`);
+        return undefined;
+      },
+    }, LIM, () => ticks++ === 0 ? T0 : new Date("2027-01-01T00:00:00Z"), "n");
+    expect(await g.reserve("r", "c", 10)).toEqual({ ok: false, reason: "contention" });
+    const attempt = ["write", "budget#run#r/call#c", "budget#run#r/total", "budget#day#2026-12-10/total", "budget#month#2026-12/total"];
+    expect(events).toEqual([...attempt, ...attempt, ...attempt, ...attempt]);
+    expect(ticks).toBe(5);
+  });
+
+  it("fails closed on a counter outage even after a matching nonce; public reads reject with the original error", async () => {
+    const outage = new Error("counter unavailable");
+    let writes = 0;
+    const g = new BudgetGuard({
+      async transact() { writes++; return false; },
+      async get(key) {
+        if (key.sk === "call#c") return { state: "reserved", nonce: "n", amount: 10 };
+        throw outage;
+      },
+    }, LIM, clock(T0), "n");
+    expect(await g.reserve("r", "c", 10)).toEqual({ ok: false, reason: "ledger-unavailable" });
+    expect(writes).toBe(1);
+    await expect(g.read("r")).rejects.toBe(outage);
+  });
+
+  it("retries unconfirmed settlement through the fourth read, but propagates synchronous read errors", async () => {
+    const r = { runId: "r", callId: "c", amount: 10, month: "2026-12", day: "2026-12-10" };
+    const outage = new Error("unavailable");
+    let writes = 0;
+    let reads = 0;
+    const g = new BudgetGuard({
+      async transact() { writes++; throw outage; },
+      get() {
+        reads++;
+        if (reads > 4) throw outage;
+        return reads % 2 ? Promise.reject(outage) : Promise.resolve({ state: "reserved" });
+      },
+    }, LIM, clock(T0), "n");
+    expect(await g.settle(r, 15)).toEqual({ settled: false, overrun: 5 });
+    expect([writes, reads]).toEqual([4, 4]);
+    await expect(g.settle(r, 15)).rejects.toBe(outage);
+    expect([writes, reads]).toEqual([5, 5]);
   });
 
   it("a retried run (new invocation, same run and call ID) is refused as a duplicate", async () => {
@@ -139,6 +214,7 @@ describe("BudgetGuard reserve/settle", () => {
     if (!r.ok) throw new Error("reserve");
     s.loseResponses = 1;
     expect((await g.settle(r.reservation, 20_000)).settled).toBe(false); // applied, response lost, then seen as settled
+    expect(s.transactCalls).toBe(2);
     expect((await g.settle(r.reservation, 20_000)).settled).toBe(false);
     expect(await committed(s, ledgerKeys.month("2026-12"))).toBe(20_000);
   });

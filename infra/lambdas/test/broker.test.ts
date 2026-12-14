@@ -1,9 +1,9 @@
 import { createVerify } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { Broker, BrokerConfigError, JWT_BACKDATE_S, mintAppJwt, parseScope, withinScope, type BrokerConfig } from "../broker/core.ts";
+import { Broker, BrokerConfigError, BrokerRequestError, JWT_BACKDATE_S, mintAppJwt, parseScope, withinScope, type BrokerConfig } from "../broker/core.ts";
 import { brokerFromEnv } from "../broker/main.ts";
 import { BrokerTokenSource } from "../lib/broker-client.ts";
-import { FakeInvoker, FakeKmsSigner, fakeFetch, jsonResponse, type FakeRequest } from "../lib/fakes.ts";
+import { FakeInvoker, FakeKmsSigner, fakeFetch, jsonResponse, type FakeRequest, type FakeRoute } from "../lib/fakes.ts";
 
 const API = "https://api.github.test";
 const T0 = 1_800_000_000_000;
@@ -14,11 +14,11 @@ function verifyJwt(jwt: string, signer: FakeKmsSigner) {
   return { ok, header: JSON.parse(Buffer.from(h!, "base64url").toString()), claims: JSON.parse(Buffer.from(c!, "base64url").toString()) };
 }
 
-function setup(over: Partial<BrokerConfig> = {}, granted?: Record<string, string>) {
+function setup(over: Partial<BrokerConfig> = {}, granted?: Record<string, string>, route: FakeRoute = () => undefined) {
   const signer = new FakeKmsSigner();
   let now = T0;
   let n = 0;
-  const f = fakeFetch((r: FakeRequest) => {
+  const f = fakeFetch(route, (r: FakeRequest) => {
     if (r.method === "POST" && r.url.pathname === "/app/installations/42/access_tokens") {
       const body = JSON.parse(r.body) as { permissions: Record<string, string> };
       return jsonResponse({ token: `ghs_minted${++n}aaaaaaaaaaaaaaaaaaaa`, expires_at: new Date(now + 3600_000).toISOString(), permissions: granted ?? { ...body.permissions, metadata: "read" } }, 201);
@@ -139,6 +139,70 @@ describe("broker", () => {
     expect(second.deliveries.map((d) => d.guid)).toEqual(["g3"]);
     expect(second.truncated).toBe(false);
     expect(second.next_cursor).toBeUndefined();
+  });
+
+  it("caps empty linked pages at two by default and five at most", async () => {
+    const { broker, f } = setup({ mode: "reconciler" }, undefined, ({ url }) => {
+      const next = Number(url.searchParams.get("cursor") ?? 0) + 1;
+      return jsonResponse([], 200, { link: `<${API}/app/hook/deliveries?cursor=${next}>; rel="next"` });
+    });
+    await expect(broker.handle({ action: "list-deliveries" })).resolves.toEqual({ deliveries: [], truncated: true, next_cursor: "2" });
+    await expect(broker.handle({ action: "list-deliveries", cursor: "2", max_pages: 99 })).resolves.toEqual({ deliveries: [], truncated: true, next_cursor: "7" });
+    expect(f.requests.map((r) => r.url.searchParams.get("cursor"))).toEqual([null, "1", "2", "3", "4", "5", "6"]);
+  });
+
+  it("includes the since boundary and stops at the first older delivery even on a linked page", async () => {
+    const since = new Date(T0).toISOString();
+    const { broker, f } = setup({ mode: "reconciler" }, undefined, () =>
+      jsonResponse([0, -1, 1].map((ms, i) => ({ id: i + 1, delivered_at: new Date(T0 + ms).toISOString() })), 200,
+        { link: `<${API}/app/hook/deliveries?cursor=2>; rel="next"` }));
+    await expect(broker.handle({ action: "list-deliveries", since })).resolves.toEqual({
+      deliveries: [expect.objectContaining({ id: "1", delivered_at: since })], truncated: false,
+    });
+    expect(f.requests).toHaveLength(1);
+  });
+
+  it("rejects a failed later page with the original error after only the client's read retries", async () => {
+    const failure = new Error("page unavailable");
+    const { broker, f } = setup({ mode: "reconciler" }, undefined, ({ url }) => {
+      if (url.searchParams.has("cursor")) throw failure;
+      return jsonResponse([{ id: 1 }], 200, { link: `<${API}/app/hook/deliveries?cursor=2>; rel="next"` });
+    });
+    await expect(broker.handle({ action: "list-deliveries" })).rejects.toBe(failure);
+    expect(f.requests.map((r) => r.url.searchParams.get("cursor"))).toEqual([null, "2", "2", "2", "2", "2"]);
+  });
+
+  it("validates the entire batch before dispatch and continues in order without retrying failed writes", async () => {
+    const { broker, f } = setup({ mode: "reconciler" }, undefined, ({ url }) => {
+      if (url.pathname.includes("/2/")) return jsonResponse({}, 503);
+      if (url.pathname.includes("/3/")) throw new Error("transport");
+      return jsonResponse({}, 202);
+    });
+    await expect(broker.handle({ action: "redeliver", ids: Array(26).fill(1) })).rejects.toThrow(/at most 25/);
+    await expect(broker.handle({ action: "redeliver", ids: [1, "bad"] })).rejects.toBeInstanceOf(BrokerRequestError);
+    expect(f.requests).toHaveLength(0);
+    await expect(broker.handle({ action: "redeliver", ids: [2, 3, 1, 1] })).resolves.toStrictEqual({
+      results: [{ id: "2", ok: false, status: 503 }, { id: "3", ok: false, status: undefined }, { id: "1", ok: true }, { id: "1", ok: true }],
+    });
+    expect(f.requests.map((r) => r.url.pathname)).toEqual([2, 3, 1, 1].map((id) => `/app/hook/deliveries/${id}/attempts`));
+  });
+
+  it("resync mints only read permissions and projects one bounded page with the fixed label", async () => {
+    const { broker, f } = setup({ mode: "reconciler" }, undefined, ({ method }) => method === "GET"
+      ? jsonResponse([{ number: 3, pull_request: {}, body: "private" }, { number: "4" }, { number: 5 }], 200, { link: `<${API}/issues?page=11>; rel="next"` })
+      : undefined);
+    await expect(broker.handle({ action: "list-lease-unverified", page: 99, per_page: 101 })).resolves.toStrictEqual({
+      issues: [{ number: 3, pull_request: true }, { number: 5, pull_request: false }],
+    });
+    expect(f.requests).toHaveLength(2);
+    expect(JSON.parse(f.requests[0]!.body)).toEqual({ repositories: ["shrincs.review"], permissions: { issues: "read", pull_requests: "read" } });
+    expect(Object.fromEntries(f.requests[1]!.url.searchParams)).toEqual({ state: "open", labels: "hygiene:lease-unverified", page: "10", per_page: "100" });
+  });
+
+  it("refuses an over-scoped resync token before listing issues", async () => {
+    const { broker, f } = setup({ mode: "reconciler" }, { issues: "write" });
+    await expect(broker.handle({ action: "list-lease-unverified" })).rejects.toBeInstanceOf(BrokerRequestError);
+    expect(f.requests).toHaveLength(1);
   });
 
   it("reads configuration from env only and rejects bad config", () => {
