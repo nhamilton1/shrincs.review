@@ -56,52 +56,72 @@ function iso(d: Date): string {
   return d.toISOString();
 }
 
-function collectorIO<A>(run: () => Promise<A>) {
-  return Effect.tryPromise({ try: run, catch: (error) => error });
-}
+type CollectorStage =
+  | "lookup-job" | "reuse-check" | "open-check" | "store-check" | "reread-job" | "close-late-check"
+  | "claim-job" | "read-result" | "release-claim" | "publish-log" | "settle-job" | "complete-check" | "create-completed-check";
 
 export class Collector {
   constructor(private readonly d: CollectorDeps) {}
 
-  async handle(ev: CollectorEvent): Promise<string[]> {
+  private reportFailure(stage: CollectorStage) {
+    // A diagnostic must never replace the port failure that drives redelivery.
+    return Effect.try(() => this.d.log("result-collector: failed", { stage })).pipe(Effect.ignore);
+  }
+
+  private collectorIO<A>(stage: CollectorStage, run: () => Promise<A>) {
+    return Effect.tryPromise({ try: run, catch: (error) => error }).pipe(
+      Effect.tapError(() => this.reportFailure(stage)),
+    );
+  }
+
+  handle(ev: CollectorEvent): Promise<string[]> {
+    return Effect.runPromise(this.collectEvent(ev));
+  }
+
+  private readonly collectEvent = Effect.fnUntraced(function* (this: Collector, ev: CollectorEvent) {
     if ("Records" in ev && Array.isArray(ev.Records)) {
-      return Effect.runPromise(Effect.forEach(ev.Records, ({ s3 }) =>
-        this.collectResult(s3.bucket.name, s3.object.key, s3.object.size), { concurrency: 1 }));
+      return yield* Effect.forEach(ev.Records, ({ s3 }) =>
+        this.collectResult(s3.bucket.name, s3.object.key, s3.object.size), { concurrency: 1 });
     }
     const o = ev as Record<string, unknown>;
     if (typeof o.instance_id !== "string" || !INSTANCE_ID_RE.test(o.instance_id)) return ["ignored:bad-input"];
-    if (o.type === "job-started") return [await this.started(o.instance_id)];
+    if (o.type === "job-started") return [yield* this.startCheck(o.instance_id)];
     if (o.outcome === "timed_out" || o.outcome === "failure" || o.outcome === "cancelled") {
       const reason = REASONS.includes(o.reason as Reason) ? (o.reason as Reason) : undefined;
-      return [await this.closeWithout(o.instance_id, o.outcome, reason)];
+      return [yield* this.closeWithoutResult(o.instance_id, o.outcome, reason)];
     }
     return ["ignored:bad-input"];
-  }
+  });
 
   /** Open the `in_progress` check run (ADR 5030). A re-run reuses its parent's check run. */
-  async started(instanceId: string): Promise<string> {
-    const job = await jobByInstance(this.d.jobs, instanceId);
+  started(instanceId: string): Promise<string> {
+    return Effect.runPromise(this.startCheck(instanceId));
+  }
+
+  private readonly startCheck = Effect.fnUntraced(function* (this: Collector, instanceId: string) {
+    const job = yield* this.collectorIO("lookup-job", () => jobByInstance(this.d.jobs, instanceId));
     if (!job) return "unknown-instance";
     if (job.state !== "RUNNING" || job.collected_at) return "not-running";
     if (job.test) return "test-job"; // no check run for a test row
     const out = checkOutput(job, "in_progress");
-    if (job.check_run_id !== undefined) {
+    const checkId = job.check_run_id;
+    if (checkId !== undefined) {
       if (job.attempt === 1) return "check-exists";
-      await this.d.checks.updateCheckRun(job.check_run_id, { status: "in_progress", output: out });
-      return `check-reused:${job.check_run_id}`;
+      yield* this.collectorIO("reuse-check", () => this.d.checks.updateCheckRun(checkId, { status: "in_progress", output: out }));
+      return `check-reused:${checkId}`;
     }
-    const { id } = await this.d.checks.createCheckRun({
+    const { id } = yield* this.collectorIO("open-check", () => this.d.checks.createCheckRun({
       name: checkName(job.job_type), head_sha: job.head_sha, external_id: job.job_id, status: "in_progress",
       started_at: job.started_at ?? iso(this.d.now()), output: out,
-    });
-    await this.d.jobs.updateItem(job.job_id, { check_run_id: id }, { attribute_not_exists: ["check_run_id"] });
+    }));
+    yield* this.collectorIO("store-check", () => this.d.jobs.updateItem(job.job_id, { check_run_id: id }, { attribute_not_exists: ["check_run_id"] }));
     // A result collected meanwhile completed a different run; close this one the same way so nothing stays open.
-    const after = await this.d.jobs.getItem(job.job_id);
+    const after = yield* this.collectorIO("reread-job", () => this.d.jobs.getItem(job.job_id));
     if (after && after.kind === "job" && after.collected_at && after.conclusion) {
-      await this.d.checks.updateCheckRun(id, this.completion(after, after.conclusion as Conclusion));
+      yield* this.collectorIO("close-late-check", () => this.d.checks.updateCheckRun(id, this.completion(after, after.conclusion as Conclusion)));
     }
     return `check-created:${id}`;
-  }
+  });
 
   private completion(job: JobRecord, conclusion: Conclusion): UpdateCheckRunParams {
     return {
@@ -113,42 +133,66 @@ export class Collector {
   private readonly settle = Effect.fnUntraced(function* (
     this: Collector, job: JobRecord, conclusion: Conclusion, fields: Partial<JobRecord>,
   ) {
-    yield* collectorIO(() => this.d.jobs.updateItem(job.job_id, { ...fields, conclusion }));
+    yield* this.collectorIO("settle-job", () => this.d.jobs.updateItem(job.job_id, { ...fields, conclusion }));
     if (job.test) return; // test rows never touch GitHub
     const p = this.completion({ ...job, ...fields, conclusion }, conclusion);
     const id = job.check_run_id;
-    if (id !== undefined) yield* collectorIO(() => this.d.checks.updateCheckRun(id, p));
+    if (id !== undefined) yield* this.collectorIO("complete-check", () => this.d.checks.updateCheckRun(id, p));
     else {
-      const created = yield* collectorIO(() => this.d.checks.createCheckRun({ name: checkName(job.job_type), head_sha: job.head_sha, external_id: job.job_id, ...p }));
-      yield* collectorIO(() => this.d.jobs.updateItem(job.job_id, { check_run_id: created.id }, { attribute_not_exists: ["check_run_id"] }));
+      const created = yield* this.collectorIO("create-completed-check", () => this.d.checks.createCheckRun({ name: checkName(job.job_type), head_sha: job.head_sha, external_id: job.job_id, ...p }));
+      yield* this.collectorIO("store-check", () => this.d.jobs.updateItem(job.job_id, { check_run_id: created.id }, { attribute_not_exists: ["check_run_id"] }));
     }
   });
 
   /** Single-collection guard: the first of (result, reaper, dispatcher) to claim the row wins. */
   private readonly claim = Effect.fnUntraced(function* (this: Collector, instanceId: string, state: JobState) {
-    const job = yield* collectorIO(() => jobByInstance(this.d.jobs, instanceId));
+    const job = yield* this.collectorIO("lookup-job", () => jobByInstance(this.d.jobs, instanceId));
     if (!job) return "unknown-instance";
-    const claimed = yield* collectorIO(() => this.d.jobs.updateItem(job.job_id, { collected_at: iso(this.d.now()) },
+    const claimed = yield* this.collectorIO("claim-job", () => this.d.jobs.updateItem(job.job_id, { collected_at: iso(this.d.now()) },
       { state_in: [state], attribute_not_exists: ["collected_at"] }));
     return claimed ? job : "duplicate";
   });
 
   closeWithout(instanceId: string, outcome: "timed_out" | "failure" | "cancelled", reason: Reason | undefined): Promise<string> {
-    return Effect.runPromise(Effect.gen({ self: this }, function* () {
-      const job = yield* this.claim(instanceId, outcome === "cancelled" ? "CANCELLED" : "RUNNING");
-      if (typeof job === "string") return job;
-      yield* this.settle(job, outcome, {
-        state: outcome === "cancelled" ? "CANCELLED" : outcome === "timed_out" ? "TIMED_OUT" : "FAILED",
-        reason: reason ?? (outcome === "timed_out" ? "timeout" : job.reason),
-        finished_at: job.finished_at ?? iso(this.d.now()),
-      });
-      return `${outcome}:${job.job_id}`;
-    }));
+    return Effect.runPromise(this.closeWithoutResult(instanceId, outcome, reason));
   }
+
+  private readonly closeWithoutResult = Effect.fnUntraced(function* (
+    this: Collector, instanceId: string, outcome: "timed_out" | "failure" | "cancelled", reason: Reason | undefined,
+  ) {
+    const job = yield* this.claim(instanceId, outcome === "cancelled" ? "CANCELLED" : "RUNNING");
+    if (typeof job === "string") return job;
+    yield* this.settle(job, outcome, {
+      state: outcome === "cancelled" ? "CANCELLED" : outcome === "timed_out" ? "TIMED_OUT" : "FAILED",
+      reason: reason ?? (outcome === "timed_out" ? "timeout" : job.reason),
+      finished_at: job.finished_at ?? iso(this.d.now()),
+    });
+    return `${outcome}:${job.job_id}`;
+  });
 
   fromS3(bucket: string, rawKey: string, size: number | undefined): Promise<string> {
     return Effect.runPromise(this.collectResult(bucket, rawKey, size));
   }
+
+  private readonly readResult = Effect.fnUntraced(function* (
+    this: Collector, bucket: string, key: string, size: number | undefined, instanceId: string, job: JobRecord,
+  ) {
+    const maxBytes = this.d.config.resultMaxBytes;
+    if (size !== undefined && size > maxBytes) return yield* Effect.fail(new ResultError("too-large"));
+    const obj = yield* Effect.tryPromise({
+      try: () => this.d.s3.getObject({ Bucket: bucket, Key: key, maxBytes }),
+      catch: (error) => error,
+    });
+    return yield* Effect.try({
+      try: () => {
+        if (obj.byteLength > maxBytes) throw new ResultError("too-large");
+        const files = readTar(decompress(obj, this.d.config.unpackedMaxBytes));
+        const manifest = parseManifest(files.get("manifest.json"), { instance_id: instanceId, job_type: job.job_type });
+        return { manifest, logBytes: files.get("log.txt"), invalid: undefined };
+      },
+      catch: (error) => error,
+    });
+  });
 
   private readonly collectResult = Effect.fnUntraced(function* (this: Collector, bucket: string, rawKey: string, size: number | undefined) {
     const key = decodeURIComponent(rawKey.replace(/\+/g, " "));
@@ -157,25 +201,20 @@ export class Collector {
     const instanceId = m[2]!;
     const job = yield* this.claim(instanceId, "RUNNING");
     if (typeof job === "string") return job;
-    const { manifest, logBytes, invalid } = yield* collectorIO(async () => {
-      if (size !== undefined && size > this.d.config.resultMaxBytes) throw new ResultError("too-large");
-      const obj = await this.d.s3.getObject({ Bucket: bucket, Key: key, maxBytes: this.d.config.resultMaxBytes });
-      if (obj.byteLength > this.d.config.resultMaxBytes) throw new ResultError("too-large");
-      const files = readTar(decompress(obj, this.d.config.unpackedMaxBytes));
-      const manifest = parseManifest(files.get("manifest.json"), { instance_id: instanceId, job_type: job.job_type });
-      return { manifest, logBytes: files.get("log.txt"), invalid: undefined };
-    }).pipe(Effect.catch((error) => {
-      if (error instanceof ResultError) return Effect.succeed({ manifest: undefined, logBytes: undefined, invalid: `result-${error.code}` });
-      // Release only transient read failures, never failures after publication begins.
-      return collectorIO(() => this.d.jobs.updateItem(job.job_id, { collected_at: undefined }, { state_in: ["RUNNING"] }))
-        .pipe(Effect.andThen(Effect.fail(error)));
-    }));
+    const { manifest, logBytes, invalid } = yield* this.readResult(bucket, key, size, instanceId, job).pipe(
+      Effect.catchIf((error): error is ResultError => error instanceof ResultError, (error) =>
+        Effect.succeed({ manifest: undefined, logBytes: undefined, invalid: `result-${error.code}` })),
+      // Only transient reads release the claim. A failed release takes precedence over the read error.
+      Effect.tapError(() => this.collectorIO("release-claim", () =>
+        this.d.jobs.updateItem(job.job_id, { collected_at: undefined }, { state_in: ["RUNNING"] }))
+        .pipe(Effect.andThen(this.reportFailure("read-result")))),
+    );
     const now = iso(this.d.now());
     let log_url: string | undefined;
     if (manifest && !job.test) {
       const { text, truncated } = sanitizeLog(logBytes ?? new Uint8Array(), this.d.config.logMaxBytes);
       const logKey = `logs/${job.job_id}/${instanceId}.txt`;
-      yield* collectorIO(() => this.d.s3.putObject({
+      yield* this.collectorIO("publish-log", () => this.d.s3.putObject({
         Bucket: this.d.config.artifactsBucket, Key: logKey, Body: wrapLog(text, { job_id: job.job_id, job_type: job.job_type, pr: job.pr, head_sha: job.head_sha, repo: this.d.config.repo }, truncated),
         ContentType: "text/plain; charset=utf-8", CacheControl: "public, max-age=300", ContentDisposition: "inline",
       }));
@@ -193,11 +232,41 @@ export class Collector {
   });
 }
 
+// Keep IDs and result error codes in the response only, never in log fields or keys.
+function collectorOutcomeCounts(out: readonly string[]) {
+  const counts = {
+    collected: 0, invalid: 0, duplicate: 0, ignored: 0, unknown_instance: 0, not_running: 0, test_job: 0,
+    check_created: 0, check_reused: 0, check_exists: 0, timed_out: 0, failure: 0, cancelled: 0, other: 0,
+  };
+  for (const outcome of out) {
+    if (outcome.startsWith("result-")) {
+      counts.invalid++;
+      continue;
+    }
+    switch (outcome.split(":", 1)[0]) {
+      case "collected": counts.collected++; break;
+      case "duplicate": counts.duplicate++; break;
+      case "ignored": counts.ignored++; break;
+      case "unknown-instance": counts.unknown_instance++; break;
+      case "not-running": counts.not_running++; break;
+      case "test-job": counts.test_job++; break;
+      case "check-created": counts.check_created++; break;
+      case "check-reused": counts.check_reused++; break;
+      case "check-exists": counts.check_exists++; break;
+      case "timed_out": counts.timed_out++; break;
+      case "failure": counts.failure++; break;
+      case "cancelled": counts.cancelled++; break;
+      default: counts.other++;
+    }
+  }
+  return counts;
+}
+
 export function makeHandler(deps: CollectorDeps) {
   const c = new Collector(deps);
   return async (event: CollectorEvent) => {
     const out = await c.handle(event);
-    deps.log("result-collector: done", { out });
+    deps.log("result-collector: done", { outcomes: collectorOutcomeCounts(out) });
     return { out };
   };
 }
