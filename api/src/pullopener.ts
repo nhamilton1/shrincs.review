@@ -65,16 +65,43 @@ export interface UpdatedPull {
   headBranch: string;
 }
 
+/** Payload required to open a contributor fork pull request via GitHub REST. */
+export interface OpenPullRequestInput {
+  title: string;
+  body: string;
+  head: string;
+  base: string;
+  owner: string;
+  headBranch: string;
+}
+
+/** Allowed mutable fields when updating or closing a contributor pull request. */
+export interface UpdatePullRequestPatch {
+  title?: string;
+  body?: string;
+  state?: "closed";
+}
+
 export interface PullOpener {
   hasPullsWrite(signal?: AbortSignal): Promise<boolean>;
   getFork(owner: string, repoName: string, signal?: AbortSignal): Promise<ForkInfo | null>;
   compareBranch(baseBranch: string, owner: string, headBranch: string, signal?: AbortSignal): Promise<CompareInfo | null>;
-  openPull(
-    input: { title: string; body: string; head: string; base: string; owner: string; headBranch: string },
-    signal?: AbortSignal,
-  ): Promise<OpenedPull>;
+  openPull(input: OpenPullRequestInput, signal?: AbortSignal): Promise<OpenedPull>;
   getPull(pr: number, signal?: AbortSignal): Promise<LivePull | null>;
-  updatePull(pr: number, patch: { title?: string; body?: string; state?: "closed" }, signal?: AbortSignal): Promise<UpdatedPull>;
+  updatePull(pr: number, patch: UpdatePullRequestPatch, signal?: AbortSignal): Promise<UpdatedPull>;
+
+  /** Native Effect variant of `hasPullsWrite` that runs directly in the caller's Effect fiber. */
+  readonly hasPullsWriteEffect?: () => Effect.Effect<boolean, Error>;
+  /** Native Effect variant of `getFork` that runs directly in the caller's Effect fiber. */
+  readonly getForkEffect?: (owner: string, repoName: string) => Effect.Effect<ForkInfo | null, Error>;
+  /** Native Effect variant of `compareBranch` that runs directly in the caller's Effect fiber. */
+  readonly compareBranchEffect?: (baseBranch: string, owner: string, headBranch: string) => Effect.Effect<CompareInfo | null, Error>;
+  /** Native Effect variant of `openPull` that runs directly in the caller's Effect fiber. */
+  readonly openPullEffect?: (input: OpenPullRequestInput) => Effect.Effect<OpenedPull, Error>;
+  /** Native Effect variant of `getPull` that runs directly in the caller's Effect fiber. */
+  readonly getPullEffect?: (pr: number) => Effect.Effect<LivePull | null, Error>;
+  /** Native Effect variant of `updatePull` that runs directly in the caller's Effect fiber. */
+  readonly updatePullEffect?: (pr: number, patch: UpdatePullRequestPatch) => Effect.Effect<UpdatedPull, Error>;
 }
 
 /** Thrown by `PullOpener.openPull` or `updatePull` when GitHub rejects the payload with HTTP 422 and no existing PR matches. */
@@ -170,8 +197,19 @@ function brokerPullCredential(invoker: Invoker, functionName: string, now: () =>
   };
 }
 
+const FETCH_HTTP_CLIENT = Effect.runSync(
+  Effect.provide(HttpClient.HttpClient, FetchHttpClient.layer),
+);
+
+/** Runs an Effect-based pull opener operation behind a Promise + AbortSignal boundary. */
+function runPullOpenerEffect<A, E>(effect: Effect.Effect<A, E>, signal?: AbortSignal): Promise<A> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  return Effect.runPromise(effect, { signal });
+}
+
 export class BrokerPullOpener implements PullOpener {
   private readonly credential: ReturnType<typeof brokerPullCredential>;
+  private readonly proxiedFetch: typeof fetch;
 
   constructor(
     invoker: Invoker,
@@ -186,28 +224,25 @@ export class BrokerPullOpener implements PullOpener {
     } = {},
   ) {
     this.credential = brokerPullCredential(invoker, functionName, opts.now, opts.timeoutMs);
+    const customTransport = opts.fetch;
+    this.proxiedFetch = (input, init) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (customTransport) return customTransport(target, init);
+      const proxy = proxyFor(target, this.opts.env ?? process.env);
+      return fetch(target, proxy ? ({ ...init, proxy } as RequestInit) : init);
+    };
   }
 
-  private request<A>(
+  private requestEffect<A>(
     method: "GET" | "POST" | "PATCH",
     path: string,
     handle: (res: HttpClientResponse.HttpClientResponse) => Effect.Effect<A, Error>,
-    signal?: AbortSignal,
     body?: unknown,
-  ): Promise<A> {
-    if (signal?.aborted) return Promise.reject(signal.reason);
+  ): Effect.Effect<A, Error> {
     const url = `${this.opts.apiBase ?? "https://api.github.com"}${path}`;
-    const customTransport = this.opts.fetch;
-    const env = this.opts.env ?? process.env;
-    const proxiedFetch: typeof fetch = (input, init) => {
-      const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (customTransport) return customTransport(target, init);
-      const proxy = proxyFor(target, env);
-      return fetch(target, proxy ? ({ ...init, proxy } as RequestInit) : init);
-    };
     return Effect.gen({ self: this }, function* () {
       const credential = yield* this.credential.get;
-      const client = HttpClient.withScope(yield* HttpClient.HttpClient);
+      const client = HttpClient.withScope(FETCH_HTTP_CLIENT);
       const headers = {
         Authorization: `Bearer ${credential.token}`,
         Accept: "application/vnd.github+json",
@@ -225,22 +260,24 @@ export class BrokerPullOpener implements PullOpener {
     }).pipe(
       Effect.scoped,
       Effect.timeout(this.opts.timeoutMs ?? PULL_OPENER_TIMEOUT_MS),
-      Effect.provide(FetchHttpClient.layer),
-      Effect.provideService(FetchHttpClient.Fetch, (input, init) => proxiedFetch(String(input), init)),
+      Effect.provideService(FetchHttpClient.Fetch, (input, init) => this.proxiedFetch(String(input), init)),
       Effect.provideService(HttpClient.TracerPropagationEnabled, false),
-      (req) => Effect.runPromise(req, { signal }),
     );
   }
 
-  async hasPullsWrite(signal?: AbortSignal): Promise<boolean> {
-    signal?.throwIfAborted();
-    const perms = (await Effect.runPromise(this.credential.get, { signal })).permissions;
-    return perms.pull_requests === "write" || perms.pulls === "write";
+  hasPullsWriteEffect(): Effect.Effect<boolean, Error> {
+    return this.credential.get.pipe(
+      Effect.map((cred) => cred.permissions.pull_requests === "write" || cred.permissions.pulls === "write"),
+    );
   }
 
-  async getFork(owner: string, repoName: string, signal?: AbortSignal): Promise<ForkInfo | null> {
+  hasPullsWrite(signal?: AbortSignal): Promise<boolean> {
+    return runPullOpenerEffect(this.hasPullsWriteEffect(), signal);
+  }
+
+  getForkEffect(owner: string, repoName: string): Effect.Effect<ForkInfo | null, Error> {
     const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`;
-    return this.request("GET", path, (res) => {
+    return this.requestEffect("GET", path, (res) => {
       if (res.status === 404) return Effect.succeed(null);
       if (res.status < 200 || res.status >= 300) return Effect.fail(new Error(`github: GET ${path} -> ${res.status}`));
       return HttpClientResponse.schemaBodyJson(RepoSchema)(res).pipe(
@@ -252,12 +289,16 @@ export class BrokerPullOpener implements PullOpener {
         })),
         Effect.mapError(() => new Error("github: malformed fork metadata")),
       );
-    }, signal);
+    });
   }
 
-  async compareBranch(baseBranch: string, owner: string, headBranch: string, signal?: AbortSignal): Promise<CompareInfo | null> {
+  getFork(owner: string, repoName: string, signal?: AbortSignal): Promise<ForkInfo | null> {
+    return runPullOpenerEffect(this.getForkEffect(owner, repoName), signal);
+  }
+
+  compareBranchEffect(baseBranch: string, owner: string, headBranch: string): Effect.Effect<CompareInfo | null, Error> {
     const path = `/repos/${this.repo}/compare/${encodeURIComponent(baseBranch)}...${encodeURIComponent(owner)}:${encodeURIComponent(headBranch)}`;
-    return this.request("GET", path, (res) => {
+    return this.requestEffect("GET", path, (res) => {
       if (res.status === 404) return Effect.succeed(null);
       if (res.status < 200 || res.status >= 300) return Effect.fail(new Error(`github: GET ${path.split("...")[0]} -> ${res.status}`));
       return HttpClientResponse.schemaBodyJson(CompareSchema)(res).pipe(
@@ -273,47 +314,54 @@ export class BrokerPullOpener implements PullOpener {
         })),
         Effect.mapError(() => new Error("github: malformed compare response")),
       );
-    }, signal);
-  }
-
-  async openPull(
-    input: { title: string; body: string; head: string; base: string; owner: string; headBranch: string },
-    signal?: AbortSignal,
-  ): Promise<OpenedPull> {
-    const path = `/repos/${this.repo}/pulls`;
-    const created = await this.request<"422" | OpenedPull>("POST", path, (res) => {
-      if (res.status === 422) return Effect.succeed("422" as const);
-      if (res.status < 200 || res.status >= 300) return Effect.fail(new Error(`github: POST ${path} -> ${res.status}`));
-      return HttpClientResponse.schemaBodyJson(PullCreatedSchema)(res).pipe(
-        Effect.map((r) => ({ number: r.number, url: r.html_url, headSha: r.head.sha, state: r.state })),
-        Effect.mapError(() => new Error("github: malformed pull response")),
-      );
-    }, signal, {
-      title: input.title,
-      body: input.body,
-      head: input.head,
-      base: input.base,
-      maintainer_can_modify: false,
     });
-    if (created !== "422") return created;
-    // Idempotent retry: check whether an open PR already exists for `${owner}:${headBranch}`.
-    const listPath = `/repos/${this.repo}/pulls?state=open&head=${encodeURIComponent(input.owner)}:${encodeURIComponent(input.headBranch)}`;
-    const existing = await this.request("GET", listPath, (res) => {
-      if (res.status < 200 || res.status >= 300) return Effect.fail(new Error(`github: GET ${path} -> ${res.status}`));
-      return HttpClientResponse.schemaBodyJson(OpenPullListSchema)(res).pipe(
-        Effect.mapError(() => new Error("github: malformed open-pulls response")),
-      );
-    }, signal);
-    const match = existing[0];
-    if (match) {
-      return { number: match.number, url: match.html_url, headSha: match.head.sha, state: match.state, alreadyExisted: true };
-    }
-    throw new PullValidationError("github rejected pull request creation (422)");
   }
 
-  async getPull(pr: number, signal?: AbortSignal): Promise<LivePull | null> {
+  compareBranch(baseBranch: string, owner: string, headBranch: string, signal?: AbortSignal): Promise<CompareInfo | null> {
+    return runPullOpenerEffect(this.compareBranchEffect(baseBranch, owner, headBranch), signal);
+  }
+
+  openPullEffect(input: OpenPullRequestInput): Effect.Effect<OpenedPull, Error> {
+    const path = `/repos/${this.repo}/pulls`;
+    const listPath = `/repos/${this.repo}/pulls?state=open&head=${encodeURIComponent(input.owner)}:${encodeURIComponent(input.headBranch)}`;
+    return Effect.gen({ self: this }, function* () {
+      const created = yield* this.requestEffect<"422" | OpenedPull>("POST", path, (res) => {
+        if (res.status === 422) return Effect.succeed("422" as const);
+        if (res.status < 200 || res.status >= 300) return Effect.fail(new Error(`github: POST ${path} -> ${res.status}`));
+        return HttpClientResponse.schemaBodyJson(PullCreatedSchema)(res).pipe(
+          Effect.map((r) => ({ number: r.number, url: r.html_url, headSha: r.head.sha, state: r.state })),
+          Effect.mapError(() => new Error("github: malformed pull response")),
+        );
+      }, {
+        title: input.title,
+        body: input.body,
+        head: input.head,
+        base: input.base,
+        maintainer_can_modify: false,
+      });
+      if (created !== "422") return created;
+      // Idempotent retry: check whether an open PR already exists for `${owner}:${headBranch}`.
+      const existing = yield* this.requestEffect("GET", listPath, (res) => {
+        if (res.status < 200 || res.status >= 300) return Effect.fail(new Error(`github: GET ${path} -> ${res.status}`));
+        return HttpClientResponse.schemaBodyJson(OpenPullListSchema)(res).pipe(
+          Effect.mapError(() => new Error("github: malformed open-pulls response")),
+        );
+      });
+      const match = existing[0];
+      if (match) {
+        return { number: match.number, url: match.html_url, headSha: match.head.sha, state: match.state, alreadyExisted: true };
+      }
+      return yield* Effect.fail(new PullValidationError("github rejected pull request creation (422)"));
+    });
+  }
+
+  openPull(input: OpenPullRequestInput, signal?: AbortSignal): Promise<OpenedPull> {
+    return runPullOpenerEffect(this.openPullEffect(input), signal);
+  }
+
+  getPullEffect(pr: number): Effect.Effect<LivePull | null, Error> {
     const path = `/repos/${this.repo}/pulls/${pr}`;
-    return this.request("GET", path, (res) => {
+    return this.requestEffect("GET", path, (res) => {
       if (res.status === 404) return Effect.succeed(null);
       if (res.status < 200 || res.status >= 300) return Effect.fail(new Error(`github: GET ${path} -> ${res.status}`));
       return HttpClientResponse.schemaBodyJson(PullDetailSchema)(res).pipe(
@@ -332,12 +380,16 @@ export class BrokerPullOpener implements PullOpener {
         })),
         Effect.mapError(() => new Error("github: malformed pull detail")),
       );
-    }, signal);
+    });
   }
 
-  async updatePull(pr: number, patch: { title?: string; body?: string; state?: "closed" }, signal?: AbortSignal): Promise<UpdatedPull> {
+  getPull(pr: number, signal?: AbortSignal): Promise<LivePull | null> {
+    return runPullOpenerEffect(this.getPullEffect(pr), signal);
+  }
+
+  updatePullEffect(pr: number, patch: UpdatePullRequestPatch): Effect.Effect<UpdatedPull, Error> {
     const path = `/repos/${this.repo}/pulls/${pr}`;
-    return this.request("PATCH", path, (res) => {
+    return this.requestEffect("PATCH", path, (res) => {
       if (res.status === 422) return Effect.fail(new PullValidationError("github rejected pull request update (422)"));
       if (res.status < 200 || res.status >= 300) return Effect.fail(new Error(`github: PATCH ${path} -> ${res.status}`));
       return HttpClientResponse.schemaBodyJson(PullCreatedSchema)(res).pipe(
@@ -351,11 +403,15 @@ export class BrokerPullOpener implements PullOpener {
         })),
         Effect.mapError(() => new Error("github: malformed pull update response")),
       );
-    }, signal, {
+    }, {
       ...(patch.title !== undefined ? { title: patch.title } : {}),
       ...(patch.body !== undefined ? { body: patch.body } : {}),
       ...(patch.state !== undefined ? { state: patch.state } : {}),
     });
+  }
+
+  updatePull(pr: number, patch: UpdatePullRequestPatch, signal?: AbortSignal): Promise<UpdatedPull> {
+    return runPullOpenerEffect(this.updatePullEffect(pr, patch), signal);
   }
 }
 
@@ -591,6 +647,16 @@ function mapProviderError(err: unknown): ApiError {
   return new ApiError("unavailable", "pull-opener-unavailable");
 }
 
+/** Runs a PullOpener step directly in the current Effect fiber when a native Effect method exists, otherwise adapts the Promise method. */
+function runOpenerStep<A>(
+  effectStep: Effect.Effect<A, Error> | undefined,
+  promiseStep: (signal: AbortSignal) => Promise<A>,
+): Effect.Effect<A, ApiError> {
+  return effectStep !== undefined
+    ? effectStep.pipe(Effect.mapError(mapProviderError))
+    : Effect.tryPromise({ try: (signal) => promiseStep(signal), catch: mapProviderError });
+}
+
 function repoParts(contentRepo: string): { repoName: string; baseBranch: string } {
   const parts = contentRepo.split("/");
   return { repoName: parts[1] ?? "shrincs.review", baseBranch: "main" };
@@ -642,14 +708,12 @@ export const openContributorPullEffect = Effect.fn("PullOpener.open")(function* 
   });
 
   const { repoName, baseBranch } = repoParts(ctx.config.contentRepo);
-  const call = <A>(fn: (signal: AbortSignal) => Promise<A>) =>
-    Effect.tryPromise({ try: (signal) => fn(signal), catch: mapProviderError });
 
   const opened = yield* Effect.gen(function* () {
-    if (!(yield* call((s) => opener.hasPullsWrite(s)))) {
+    if (!(yield* runOpenerStep(opener.hasPullsWriteEffect?.(), (s) => opener.hasPullsWrite(s)))) {
       return yield* Effect.fail(new ApiError("unavailable", "github-app-lacks-pulls-write"));
     }
-    const fork = yield* call((s) => opener.getFork(p.login, repoName, s));
+    const fork = yield* runOpenerStep(opener.getForkEffect?.(p.login, repoName), (s) => opener.getFork(p.login, repoName, s));
     if (!fork) {
       return yield* Effect.fail(new ApiError("invalid-input", `fork-not-found: ${p.login}/${repoName}`, undefined, 404));
     }
@@ -663,7 +727,10 @@ export const openContributorPullEffect = Effect.fn("PullOpener.open")(function* 
       return yield* Effect.fail(new ApiError("not-eligible", "fork-parent-mismatch"));
     }
 
-    const cmp = yield* call((s) => opener.compareBranch(baseBranch, p.login, input.headBranch, s));
+    const cmp = yield* runOpenerStep(
+      opener.compareBranchEffect?.(baseBranch, p.login, input.headBranch),
+      (s) => opener.compareBranch(baseBranch, p.login, input.headBranch, s),
+    );
     if (!cmp) {
       return yield* Effect.fail(new ApiError("invalid-input", `branch-not-found: ${p.login}:${input.headBranch}`, undefined, 404));
     }
@@ -689,14 +756,15 @@ export const openContributorPullEffect = Effect.fn("PullOpener.open")(function* 
       }
     }
 
-    const pr = yield* call((s) => opener.openPull({
+    const pullInput: OpenPullRequestInput = {
       title: input.title,
       body: input.prBody,
       head: `${p.login}:${input.headBranch}`,
       base: baseBranch,
       owner: p.login,
       headBranch: input.headBranch,
-    }, s));
+    };
+    const pr = yield* runOpenerStep(opener.openPullEffect?.(pullInput), (s) => opener.openPull(pullInput, s));
     return { pr, commitSha };
   }).pipe(
     Effect.timeoutOrElse({
@@ -794,14 +862,11 @@ export const updateContributorPullEffect = Effect.fn("PullOpener.update")(functi
     catch: mapProviderError,
   });
 
-  const call = <A>(fn: (signal: AbortSignal) => Promise<A>) =>
-    Effect.tryPromise({ try: (signal) => fn(signal), catch: mapProviderError });
-
   const { live, updated } = yield* Effect.gen(function* () {
-    if (!(yield* call((s) => opener.hasPullsWrite(s)))) {
+    if (!(yield* runOpenerStep(opener.hasPullsWriteEffect?.(), (s) => opener.hasPullsWrite(s)))) {
       return yield* Effect.fail(new ApiError("unavailable", "github-app-lacks-pulls-write"));
     }
-    const live = yield* call((s) => opener.getPull(pr, s));
+    const live = yield* runOpenerStep(opener.getPullEffect?.(pr), (s) => opener.getPull(pr, s));
     if (!live) {
       return yield* Effect.fail(notFound(`PR#${pr}`));
     }
@@ -822,7 +887,7 @@ export const updateContributorPullEffect = Effect.fn("PullOpener.update")(functi
     if (live.state !== "open") {
       return yield* Effect.fail(new ApiError("invalid-input", `pull-${live.state}`, undefined, 409));
     }
-    const updated = yield* call((s) => opener.updatePull(pr, patch, s));
+    const updated = yield* runOpenerStep(opener.updatePullEffect?.(pr, patch), (s) => opener.updatePull(pr, patch, s));
     return { live, updated };
   }).pipe(
     Effect.timeoutOrElse({
