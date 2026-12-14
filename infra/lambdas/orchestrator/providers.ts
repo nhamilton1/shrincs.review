@@ -4,6 +4,8 @@
 //
 // Every model call goes through ModelGateway.call(), which reserves the worst-case cost with the BudgetGuard
 // BEFORE the provider is touched and settles the actual cost afterwards. There is no other path to a provider.
+import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import { BudgetGuard, type Micros, type RefusalReason, type Reservation } from "./budget.ts";
 import type { Price, SubPass } from "./policy.ts";
 
@@ -184,40 +186,37 @@ export class ModelGateway {
     return this.calls.reduce((a, c) => a + c.actual_micros, 0);
   }
 
-  async call(provider: ModelProvider, subPass: SubPass, role: "reader" | "planner", req: ModelRequest): Promise<CallOutcome> {
-    const callId = `${String(++this.seq).padStart(3, "0")}-${subPass}-${role}`;
-    const rec = (reserved: Micros, actual: Micros, outcome: string) =>
-      this.calls.push({ call_id: callId, sub_pass: subPass, role, provider: provider.name, model: provider.model, reserved_micros: reserved, actual_micros: actual, outcome });
-    const price = this.priceFor(provider);
-    if (!price) {
-      rec(0, 0, "refused:no-price");
-      return { ok: false, reason: "no-price", reserved: 0, actual: 0 };
-    }
-    const worst = worstCaseMicros(req, price, this.overheadTokens);
-    if (worst > this.remainingFor(subPass)) {
-      rec(0, 0, "refused:sub-pass-budget");
-      return { ok: false, reason: "sub-pass-budget", reserved: 0, actual: 0 };
-    }
-    const r = await this.guard.reserve(this.runId, callId, worst);
-    if (!r.ok) {
-      rec(0, 0, `refused:${r.reason}`);
-      return { ok: false, reason: r.reason, reserved: 0, actual: 0 };
-    }
-    this.subSpent.set(subPass, (this.subSpent.get(subPass) ?? 0) + worst);
-    let res: ModelResponse;
-    try {
-      res = await provider.complete(req);
-    } catch (e) {
-      // Rejected before inference (4xx): nothing billed, release the reservation. Otherwise unknown: book the worst case.
-      const booked = rejectedBeforeInference(e) ? 0 : worst;
-      await this.settle(r.reservation, booked, subPass);
-      rec(worst, booked, booked === 0 ? "provider-error:rejected" : "provider-error");
-      return { ok: false, reason: "provider-error", reserved: worst, actual: booked };
-    }
-    const actual = res.usage ? actualMicros(res.usage, price) : worst;
-    await this.settle(r.reservation, actual, subPass);
-    rec(worst, actual, actual > worst ? "ok:overrun" : "ok");
-    return { ok: true, text: res.text, reserved: worst, actual };
+  call(provider: ModelProvider, subPass: SubPass, role: "reader" | "planner", req: ModelRequest): Promise<CallOutcome> {
+    return Effect.runPromise(Effect.gen({ self: this }, function* (): Effect.gen.Return<CallOutcome, unknown> {
+      const callId = `${String(++this.seq).padStart(3, "0")}-${subPass}-${role}`;
+      const rec = (reserved: Micros, actual: Micros, outcome: string) =>
+        this.calls.push({ call_id: callId, sub_pass: subPass, role, provider: provider.name, model: provider.model, reserved_micros: reserved, actual_micros: actual, outcome });
+      const refuse = (reason: RefusalReason | "no-price" | "sub-pass-budget"): CallOutcome => {
+        rec(0, 0, `refused:${reason}`);
+        return { ok: false, reason, reserved: 0, actual: 0 };
+      };
+      const price = this.priceFor(provider);
+      if (!price) return refuse("no-price");
+      const worst = worstCaseMicros(req, price, this.overheadTokens);
+      if (worst > this.remainingFor(subPass)) return refuse("sub-pass-budget");
+
+      const r = yield* Effect.tryPromise({ try: () => this.guard.reserve(this.runId, callId, worst), catch: (e) => e });
+      if (!r.ok) return refuse(r.reason);
+      this.subSpent.set(subPass, (this.subSpent.get(subPass) ?? 0) + worst);
+
+      // Only provider failures determine billing. Ledger failures must escape without another settlement.
+      const response = yield* Effect.result(Effect.tryPromise({ try: () => provider.complete(req), catch: (e) => e }));
+      const actual = Result.isFailure(response)
+        ? (rejectedBeforeInference(response.failure) ? 0 : worst)
+        : (response.success.usage ? actualMicros(response.success.usage, price) : worst);
+      yield* Effect.tryPromise({ try: () => this.settle(r.reservation, actual, subPass), catch: (e) => e });
+      if (Result.isFailure(response)) {
+        rec(worst, actual, actual === 0 ? "provider-error:rejected" : "provider-error");
+        return { ok: false, reason: "provider-error", reserved: worst, actual };
+      }
+      rec(worst, actual, actual > worst ? "ok:overrun" : "ok");
+      return { ok: true, text: response.success.text, reserved: worst, actual };
+    }));
   }
 
   private async settle(r: Reservation, actual: Micros, subPass: SubPass): Promise<void> {

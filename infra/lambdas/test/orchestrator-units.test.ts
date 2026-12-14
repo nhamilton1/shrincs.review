@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { envelope } from "../../../checker/src/envelope.ts";
-import { MemoryLedgerStore } from "../orchestrator/budget.ts";
+import { MemoryLedgerStore, type LedgerStore } from "../orchestrator/budget.ts";
 import { loadConfig, REQUIRED_ENV } from "../orchestrator/config.ts";
 import { pathAllowed, PolicyExecutor, prBody, visible, type ExecutorContext } from "../orchestrator/executor.ts";
 import { REQUIRED_ENV as MAIN_REQUIRED_ENV } from "../orchestrator/main.ts";
@@ -96,6 +96,40 @@ describe("pass admission (REQ-801)", () => {
     const s = new MemoryLedgerStore();
     expect(await admitPass(s, P, { kind: "scheduled", at: at("2026-12-10T13:00:01Z") }, "a")).toEqual({ ok: true, runId: "sched-20261210T13" });
     expect(await admitPass(s, P, { kind: "scheduled", at: at("2026-12-10T13:00:40Z") }, "b")).toMatchObject({ ok: false, reason: "duplicate-pass" });
+  });
+  it("recovers a lost commit response by nonce without a second write or counter reads", async () => {
+    const store = new MemoryLedgerStore();
+    store.loseResponses = 1;
+    const reads = vi.spyOn(store, "get");
+    const trigger = { kind: "event", at: at("2026-12-10T13:05:00Z") } as const;
+    const runId = runIdFor(trigger);
+    expect(await admitPass(store, P, trigger, "a")).toEqual({ ok: true, runId });
+    expect(store.transactCalls).toBe(1);
+    expect(reads).toHaveBeenCalledExactlyOnceWith({ pk: `pass#${runId}`, sk: "run" });
+    expect(await admitPass(store, P, trigger, "b")).toEqual({ ok: false, runId, reason: "duplicate-pass" });
+    expect(store.transactCalls).toBe(2);
+    expect(reads).toHaveBeenCalledTimes(2);
+  });
+  it.each([
+    { failed: "run", expected: ["write", "run"] },
+    { failed: "total", expected: ["write", "run", "total"] },
+    { failed: "event", expected: ["write", "run", "total", "event"] },
+  ])("stops recovery at a failed $failed read", async ({ failed, expected }) => {
+    const calls: string[] = [];
+    const store: LedgerStore = {
+      transact() {
+        calls.push("write");
+        throw new Error("write failed");
+      },
+      async get({ sk }) {
+        calls.push(sk);
+        if (sk === failed) throw new Error("read failed");
+        return undefined;
+      },
+    };
+    const result = await admitPass(store, P, { kind: "event", at: at("2026-12-10T13:05:00Z") }, "a");
+    expect(result).toEqual({ ok: false, runId: "event-20261210T1305", reason: "ledger-unavailable" });
+    expect(calls).toEqual(expected);
   });
   it("event passes: at most 1 per 30 minutes and 24 per day; 48 passes per day in total", async () => {
     const s = new MemoryLedgerStore();
