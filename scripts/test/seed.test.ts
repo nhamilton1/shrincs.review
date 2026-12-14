@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, join, relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { loadRepo } from "../../checker/src/loader.ts";
+import { isAdapterRecord } from "../../checker/src/loader.ts";
+import { parseFrontMatter } from "../../checker/src/frontmatter.ts";
 import { minisignKeyId, minisignVerify, minisignVerifyKeyring, parseKeyring, protocolDate } from "../../checker/src/minisign.ts";
-import { TASK_KINDS } from "../../checker/src/model.ts";
+import { TASK_KINDS, type CommonFrontMatter, type PinFrontMatter, type RecordFile, type TaskFrontMatter } from "../../checker/src/model.ts";
 import { pinFile } from "../seed/generate-baseline.ts";
 import { allNodes } from "../seed/generate-graph.ts";
 import { taskFiles } from "../seed/generate-tasks.ts";
@@ -12,15 +13,68 @@ import { PINS } from "../seed/pins.ts";
 import { record } from "../seed/yaml.ts";
 
 const root = resolve(import.meta.dirname, "../..");
-const repo = loadRepo(root);
+
+function walkFiles(dir: string, pred: (p: string) => boolean, out: string[] = []): string[] {
+  if (!existsSync(dir)) return out;
+  for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    const p = join(dir, ent.name);
+    if (ent.isSymbolicLink() ? statSync(p).isDirectory() : ent.isDirectory()) walkFiles(p, pred, out);
+    else if (pred(p)) out.push(p);
+  }
+  return out;
+}
+
+function parseDir<F>(dir: string, pred: (p: string) => boolean, prefilter?: (text: string) => boolean): RecordFile<F>[] {
+  const out: RecordFile<F>[] = [];
+  for (const abs of walkFiles(join(root, dir), pred)) {
+    const text = readFileSync(abs, "utf8");
+    if (prefilter && !prefilter(text)) continue;
+    const rel = relative(root, abs).replaceAll("\\", "/");
+    const { data, body } = parseFrontMatter(text, rel);
+    out.push({ path: rel, data: data as F, body });
+  }
+  return out;
+}
+
+const byName = (re: RegExp) => (p: string) => re.test(basename(p));
+const pins = parseDir<PinFrontMatter>("baseline", byName(/^PIN-R\d+-.+\.md$/));
+const nodes = [
+  ...parseDir<CommonFrontMatter>("graph", byName(/^(CON|SPC|COD|IMP|QST)-.+\.md$/)),
+  ...parseDir<CommonFrontMatter>("explainer/modules", byName(/^EXP-.+\.md$/)),
+  ...parseDir<CommonFrontMatter>("proofs/registry", byName(/^PRF-.+\.md$/)),
+  ...parseDir<CommonFrontMatter>("crosstest/vectors", byName(/^TVS-.+\.md$/)),
+  ...parseDir<CommonFrontMatter>("crosstest/adapters", isAdapterRecord),
+];
+const seedPackTasks = parseDir<TaskFrontMatter>("tasks", byName(/^TASK-\d+\.md$/), (t) => t.includes("seed-pack"));
+
 // Every record ID in the live repo, not only graph nodes and pins: contributors link nodes to findings, leads and
-// tasks as work merges, so the set must come from the corpus rather than from the seed (session 16 step 0).
+// tasks as work merges. Collect non-parsed record IDs from their canonical filenames to avoid parsing 35k+ YAML files.
 const nodeIds = new Set<string>([
-  ...repo.nodes.map((n) => n.data.id), ...repo.pins.map((p) => p.data.id), ...repo.tasks.map((t) => t.data.id),
-  ...repo.findings.flatMap((f) => [f.finding.data.id, ...f.reviews.map((r) => r.data.id), ...f.decisions.map((d) => d.data.id)]),
-  ...repo.reviews.map((r) => r.data.id), ...repo.decisions.map((d) => d.data.id), ...repo.leads.map((l) => l.data.id),
-  ...repo.graveyard.map((g) => g.data.id), ...repo.coverage.map((c) => String(c.data.id)),
+  ...nodes.map((n) => n.data.id),
+  ...pins.map((p) => p.data.id),
 ]);
+for (const [dir, re] of [
+  ["tasks", /^TASK-\d+\.md$/],
+  ["reviews", /^REV-\d+\.md$/],
+  ["decisions", /^DEC-\d+\.md$/],
+  ["leads", /^LEAD-\d+\.md$/],
+  ["graveyard", /^GRV-\d+\.md$/],
+  ["findings/coverage", /^COV-.+\.md$/],
+] as const) {
+  for (const abs of walkFiles(join(root, dir), byName(re))) nodeIds.add(basename(abs, ".md"));
+}
+const findingsRoot = join(root, "findings");
+if (existsSync(findingsRoot)) {
+  for (const name of readdirSync(findingsRoot)) {
+    if (!/^FND-\d{6,}$/.test(name)) continue;
+    const dir = join(findingsRoot, name);
+    if (!existsSync(join(dir, "finding.md"))) continue;
+    nodeIds.add(name);
+    for (const abs of walkFiles(join(dir, "reviews"), byName(/^REV-\d+\.md$/))) nodeIds.add(basename(abs, ".md"));
+    for (const abs of walkFiles(join(dir, "decisions"), byName(/^DEC-\d+\.md$/))) nodeIds.add(basename(abs, ".md"));
+  }
+}
+const repo = { pins, nodes, tasks: seedPackTasks };
 const pinById = new Map(repo.pins.map((p) => [p.data.id, p.data]));
 // ADR 0014: the generators are bootstrap tools. Their output is compared with the frozen digests of the R0 seed
 // (scripts/seed/SEED-R0.sha256), not with the live files, which graph-curation, triage and baseline-update PRs edit.

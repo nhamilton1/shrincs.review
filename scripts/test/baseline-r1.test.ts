@@ -22,10 +22,55 @@ function loadRecords<F>(base: string, re: RegExp): RecordFile<F>[] {
   walk(base);
   return out;
 }
+const SEED_TASK_IDS = new Set(["TASK-000301", "TASK-000302", "TASK-000303", "TASK-000304", "TASK-000305"]);
+interface TaskSummary {
+  path: string;
+  raw: string;
+  data: { id: string; baseline?: string; pins?: { pin: string }[]; targets?: string[] };
+}
+
+function fastParseTask(rel: string, raw: string): TaskSummary | undefined {
+  const norm = raw.replace(/\r\n/g, "\n");
+  if (!norm.startsWith("---\n")) return undefined;
+  const end = norm.indexOf("\n---", 4);
+  if (end < 0) return undefined;
+  const fm = norm.slice(4, end);
+  const idMatch = /^id:\s*"?(TASK-\d+)"?\s*$/m.exec(fm);
+  if (!idMatch || SEED_TASK_IDS.has(idMatch[1]!)) return undefined;
+  const baseMatch = /^baseline:\s*"?([A-Za-z0-9_-]+)"?\s*$/m.exec(fm);
+  if (/^pins:\s*\[/m.test(fm) && !/^pins:\s*\[\s*\]\s*$/m.test(fm)) return undefined;
+  const pins: { pin: string }[] = [];
+  for (const m of fm.matchAll(/^\s*-\s*pin:\s*"?([^"\n]+?)"?\s*$/gm)) pins.push({ pin: m[1]! });
+  return { path: rel, raw, data: { id: idMatch[1]!, baseline: baseMatch?.[1], pins } };
+}
+
+function loadTasks(base: string): TaskSummary[] {
+  const out: TaskSummary[] = [];
+  const walk = (dir: string) => {
+    if (!existsSync(dir)) return;
+    for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const p = join(dir, ent.name);
+      if (ent.isSymbolicLink() ? statSync(p).isDirectory() : ent.isDirectory()) walk(p);
+      else if (/^TASK-\d+\.md$/.test(ent.name)) {
+        const rel = relative(root, p).split("\\").join("/");
+        const raw = readFileSync(p, "utf8");
+        const fast = fastParseTask(rel, raw);
+        if (fast) out.push(fast);
+        else {
+          const { data } = parseFrontMatter(raw, rel);
+          out.push({ path: rel, raw, data: data as unknown as TaskFrontMatter });
+        }
+      }
+    }
+  };
+  walk(base);
+  return out;
+}
+
 const repo = {
   baselineCurrent: readFileSync(join(root, "baseline", "CURRENT"), "utf8").trim(),
   pins: loadRecords<PinFrontMatter>(join(root, "baseline"), /^PIN-R\d+-.+\.md$/),
-  tasks: loadRecords<TaskFrontMatter>(join(root, "tasks"), /^TASK-\d+\.md$/),
+  tasks: loadTasks(join(root, "tasks")),
 };
 const r1 = new Map(repo.pins.filter((p) => p.data.baseline === "R1").map((p) => [p.data.key, p]));
 const r0Keys = repo.pins.filter((p) => p.data.baseline === "R0").map((p) => p.data.key);
@@ -126,7 +171,7 @@ describe("R1 board (session 10b, ADR 0026)", () => {
   });
   it("opens every new task with a one-line question and keeps contact out", () => {
     for (const t of repo.tasks.filter((x) => n(x.data.id) >= 306)) {
-      const body = readFileSync(join(root, t.path), "utf8");
+      const body = t.raw;
       expect(body, t.path).toMatch(/\n\*\*Question:\*\* [^\n]+\?\n/);
       expect(body, t.path).not.toMatch(/\b(contact|reach out|notify|email|mailing list|comment on)\b/i);
     }
