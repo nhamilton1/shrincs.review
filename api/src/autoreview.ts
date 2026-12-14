@@ -191,10 +191,17 @@ function candidates(ctx: Ctx, repo: RepoContent): Candidate[] {
     if (minSwarm > 0 && isOpen && swarm.length < minSwarm) continue;
     out.push({ kind: "finding", object: id, hash: hashFindingWithReviews(b, swarm), open: isOpen });
   }
+  const reviewsBySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
+  for (const review of repo.reviews) {
+    const subject = review.data.subject;
+    const list = reviewsBySubject.get(subject);
+    if (list) list.push(review);
+    else reviewsBySubject.set(subject, [review]);
+  }
   for (const n of repo.nodes as RecordFile<{ id?: string; type?: string }>[]) {
     const id = n.data.id;
     if (typeof id !== "string") continue;
-    const st = deriveNodeStatus(n as never, repo.reviews.filter((r) => r.data.subject === id), dctx);
+    const st = deriveNodeStatus(n as never, reviewsBySubject.get(id) ?? [], dctx);
     out.push({ kind: "object", object: id, hash: hashRecord(n as RecordFile<unknown>), open: st === "draft" });
   }
   return out;
