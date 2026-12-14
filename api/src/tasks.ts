@@ -303,6 +303,15 @@ export function requireFinalAutoReview(ctx: Ctx): boolean {
 }
 
 export function deriveCtx(ctx: Ctx): DeriveContext {
+  return buildDeriveCtx(ctx, designationLookup);
+}
+
+/** Automatic review evaluates peer evidence without reading prior designations. */
+export function deriveCtxWithoutDesignations(ctx: Ctx): DeriveContext {
+  return buildDeriveCtx(ctx);
+}
+
+function buildDeriveCtx(ctx: Ctx, lookup?: typeof designationLookup): DeriveContext {
   return {
     policy: ctx.policy,
     now: ctx.now(),
@@ -311,7 +320,7 @@ export function deriveCtx(ctx: Ctx): DeriveContext {
       const row = personRow(ctx, id);
       return { tier: (p?.tier ?? "T1") as Tier, badge: isBadge(ctx, id), conflicted: row ? isConflicted(ctx, row) : isImplementerId(ctx, id) };
     },
-    designation: designationLookup(ctx),
+    designation: lookup?.(ctx),
     requireFinalAutoReview: requireFinalAutoReview(ctx),
     activeReviewLeases: (fid: string) =>
       get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM leases l JOIN tasks t ON t.id = l.task WHERE t.subject = ? AND l.state = 'active'", fid)?.n ?? 0,

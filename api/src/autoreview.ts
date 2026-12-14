@@ -28,7 +28,7 @@ import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { all, get, run, tx } from "./db.ts";
 import { settleLedger } from "./settle.ts";
-import { deriveCtx, refreshAllTiers } from "./tasks.ts";
+import { deriveCtxWithoutDesignations, refreshAllTiers } from "./tasks.ts";
 import { ApiError, iso } from "./util.ts";
 
 // Owner decision 2026-12-13: $2,000 a day (raised from $500; $50 initially) and $30,000 a month so auto-review can
@@ -150,7 +150,7 @@ function hashRecord(r: RecordFile<unknown>): string {
 }
 
 function countedSwarmReviews(ctx: Ctx, b: FindingBundle): RecordFile<ReviewFrontMatter>[] {
-  const dctx = { ...deriveCtx(ctx), designation: undefined };
+  const dctx = deriveCtxWithoutDesignations(ctx);
   const round = currentRound(b);
   const classified = classifyReviews(String(b.finding.data.id), b.finding.data.authors ?? [], b.reviews, round, dctx);
   const countedIds = new Set(classified.filter((r) => r.counted).map((r) => r.id));
@@ -176,7 +176,7 @@ interface Candidate {
 
 function candidates(ctx: Ctx, repo: RepoContent): Candidate[] {
   const minSwarm = Number(ctx.policy.quorum.auto_review_min_swarm_reviews ?? 0);
-  const dctx = { ...deriveCtx(ctx), designation: undefined, requireFinalAutoReview: minSwarm > 0 };
+  const dctx = { ...deriveCtxWithoutDesignations(ctx), requireFinalAutoReview: minSwarm > 0 };
   const out: Candidate[] = [];
   for (const b of repo.findings) {
     const id = String(b.finding.data.id);
