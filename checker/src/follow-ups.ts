@@ -302,15 +302,23 @@ export class SimilarTexts {
       return;
     }
     const ids: number[] = [];
-    for (const w of norm.split(" ")) {
-      if (w.length < 3 || (w.length < 6 && [...w].length < 3)) continue;
-      let id = this.wordToId.get(w);
-      if (id === undefined) {
-        id = this.byToken.length;
-        this.wordToId.set(w, id);
-        this.byToken.push([]);
+    for (let pos = 0, nLen = norm.length; pos < nLen; ) {
+      let end = norm.indexOf(" ", pos);
+      if (end < 0) end = nLen;
+      const wLen = end - pos;
+      if (wLen >= 3) {
+        const w = norm.slice(pos, end);
+        if (wLen >= 6 || [...w].length >= 3) {
+          let id = this.wordToId.get(w);
+          if (id === undefined) {
+            id = this.byToken.length;
+            this.wordToId.set(w, id);
+            this.byToken.push([]);
+          }
+          ids.push(id);
+        }
       }
-      ids.push(id);
+      pos = end + 1;
     }
     ids.sort((a, b) => a - b);
     let prev = -1;
@@ -376,12 +384,28 @@ interface Comparable {
 
 /** Open work a follow-up must not duplicate: open leads, non-retired tasks, findings, and earlier open follow-ups. */
 function openWork(repo: RepoContent): Comparable[] {
-  const OPEN_LEAD = new Set(["proposed", "open", "investigating"]);
-  return [
-    ...repo.leads.filter((l) => OPEN_LEAD.has(l.data.state)).map((l) => ({ id: l.data.id, created: String(l.data.created ?? ""), texts: [l.data.title, l.data.hypothesis] })),
-    ...repo.tasks.filter((t) => !t.data.retired).map((t) => ({ id: t.data.id, created: String(t.data.created ?? ""), texts: [t.data.title] })),
-    ...repo.findings.map((b) => ({ id: b.finding.data.id, created: String(b.finding.data.created ?? ""), texts: [b.finding.data.title, b.finding.data.claim] })),
-  ].map((c) => ({ ...c, texts: c.texts.filter((t): t is string => typeof t === "string") }));
+  const out: Comparable[] = [];
+  for (const l of repo.leads) {
+    const s = l.data.state;
+    if (s !== "proposed" && s !== "open" && s !== "investigating") continue;
+    const texts: string[] = [];
+    if (typeof l.data.title === "string") texts.push(l.data.title);
+    if (typeof l.data.hypothesis === "string") texts.push(l.data.hypothesis);
+    out.push({ id: l.data.id, created: String(l.data.created ?? ""), texts });
+  }
+  for (const t of repo.tasks) {
+    if (t.data.retired) continue;
+    const texts = typeof t.data.title === "string" ? [t.data.title] : [];
+    out.push({ id: t.data.id, created: String(t.data.created ?? ""), texts });
+  }
+  for (const b of repo.findings) {
+    const f = b.finding.data;
+    const texts: string[] = [];
+    if (typeof f.title === "string") texts.push(f.title);
+    if (typeof f.claim === "string") texts.push(f.claim);
+    out.push({ id: f.id, created: String(f.created ?? ""), texts });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- validation

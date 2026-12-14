@@ -113,7 +113,7 @@ interface BunSqliteMod {
   Database: new (path: string, opts?: { create?: boolean }) => SqliteDatabase;
 }
 
-interface L1Row {
+interface WarmRow {
   rel_path: string;
   dev: number;
   ino: number;
@@ -121,7 +121,10 @@ interface L1Row {
   mtime_ns: string;
   ctime_ns: string;
   written_ns: string;
-  content_sha: Uint8Array;
+  kind: string;
+  parse_error: string | null;
+  issues_json: string | null;
+  compact_json: string | null;
 }
 
 interface L2Row {
@@ -400,10 +403,21 @@ export async function loadValidatedRepoAsync(
       const nowNs = BigInt(Date.now()) * 1_000_000n;
       const nowS = Math.floor(Date.now() / 1000);
 
-      // Load L1 entries for this worktree via streaming iterator (avoids allocating a 25k-row intermediate array).
-      const l1Map = new Map<string, L1Row>();
-      for (const r of db.query("SELECT rel_path, dev, ino, size, mtime_ns, ctime_ns, written_ns, content_sha FROM l1_stat WHERE worktree_id = ?").iterate(worktreeId) as IterableIterator<L1Row>) {
-        l1Map.set(r.rel_path, r);
+      // Load matching L1+L2 rows for this worktree and context_sha in ONE SQLite JOIN query (no 25k point queries or content_sha buffers).
+      const warmMap = new Map<string, WarmRow>();
+      for (const r of db
+        .query(
+          `SELECT l1.rel_path, l1.dev, l1.ino, l1.size, l1.mtime_ns, l1.ctime_ns, l1.written_ns,
+                  l2.kind, l2.parse_error, l2.issues_json, l2.compact_json
+             FROM l1_stat l1
+             JOIN l2_record l2
+               ON l2.content_sha = l1.content_sha
+              AND l2.rel_path = l1.rel_path
+              AND l2.context_sha = ?
+            WHERE l1.worktree_id = ?`,
+        )
+        .iterate(contextSha, worktreeId) as IterableIterator<WarmRow>) {
+        warmMap.set(r.rel_path, r);
       }
 
       const getL2 = db.query("SELECT parse_error, issues_json, compact_json FROM l2_record WHERE content_sha = ? AND rel_path = ? AND kind = ? AND context_sha = ?");
@@ -456,30 +470,28 @@ export async function loadValidatedRepoAsync(
         const it = items[i]!;
         const st = stats[i];
         if (!it.isSymlink && st) {
-          const l1 = l1Map.get(it.rel);
-          if (l1) l1Map.delete(it.rel);
+          const w = warmMap.get(it.rel);
+          if (w) warmMap.delete(it.rel);
           if (
-            l1 &&
-            l1.dev === st.dev &&
-            l1.ino === st.ino &&
-            l1.size === st.size &&
-            BigInt(l1.mtime_ns) === st.mtimeNs &&
-            BigInt(l1.ctime_ns) === st.ctimeNs &&
-            st.mtimeNs < BigInt(l1.written_ns) - RACY_NS
+            w &&
+            w.kind === (it.kind ?? "") &&
+            w.dev === st.dev &&
+            w.ino === st.ino &&
+            w.size === st.size &&
+            BigInt(w.mtime_ns) === st.mtimeNs &&
+            BigInt(w.ctime_ns) === st.ctimeNs &&
+            st.mtimeNs < BigInt(w.written_ns) - RACY_NS
           ) {
-            const l2 = getL2.get(l1.content_sha, it.rel, it.kind ?? "", contextSha) as L2Row | null;
-            if (l2) {
-              stats[i] = undefined;
-              if (it.parentFindingIdx !== undefined || l2.parse_error !== null) pendingRows.set(i, l2);
-              else applyRow(i, it, l2);
-              l1Hits++;
-              continue;
-            }
+            stats[i] = undefined;
+            if (it.parentFindingIdx !== undefined || w.parse_error !== null) pendingRows.set(i, w);
+            else applyRow(i, it, w);
+            l1Hits++;
+            continue;
           }
         }
         toRead.push(i);
       }
-      l1Map.clear();
+      warmMap.clear();
 
       // Queue DB writes to flush in one transaction.
       const l1Writes: [string, string, number, number, number, string, string, string, Buffer][] = [];
