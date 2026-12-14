@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   deriveFinding, deriveFollowUps, isReversalEvent, parseFrontMatter, deriveGraveyard, deriveNodeStatus, emptySnapshot, escalationClosedFromSnapshot, loadPolicy, loadRepo, requireFinalAutoReviewFromSnapshot,
-  type ApiSnapshot, type DerivedLead, type CommonFrontMatter, type DeriveContext, type DerivedGraveyardEntry, type FindingBundle,
+  type ApiSnapshot, type DecisionFrontMatter, type DerivedLead, type CommonFrontMatter, type DeriveContext, type DerivedGraveyardEntry, type FindingBundle,
   type FindingOutcome, type FindingState, type Link, type NodeStatus, type Policy, type RecordFile, type RepoContent,
   type ReviewFrontMatter, type ReviewerInfo, type Severity, type SnapshotDesignation, type SnapshotImplementerEntry, type SnapshotIntake, type SnapshotPerson, type SnapshotQuestion, type SnapshotTaskLive, type TaskFrontMatter,
   type TaskState, type Tier,
@@ -456,20 +456,48 @@ export function backlinks(id: string): Map<string, ShownLink[]> {
 }
 
 const allReviews: RecordFile<ReviewFrontMatter>[] = [...repo.reviews, ...repo.findings.flatMap((b) => b.reviews)];
+const reviewsBySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
+for (const r of allReviews) {
+  const s = r.data.subject;
+  let list = reviewsBySubject.get(s);
+  if (!list) {
+    list = [];
+    reviewsBySubject.set(s, list);
+  }
+  list.push(r);
+}
+const decisionsBySubject = new Map<string, RecordFile<DecisionFrontMatter>[]>();
+for (const d of repo.decisions) {
+  const s = d.data.subject;
+  let list = decisionsBySubject.get(s);
+  if (!list) {
+    list = [];
+    decisionsBySubject.set(s, list);
+  }
+  list.push(d);
+}
+const nodeStatusCache = new Map<string, NodeStatus | null>();
 export function nodeStatus(id: string): NodeStatus | null {
+  if (nodeStatusCache.has(id)) return nodeStatusCache.get(id)!;
   const n = nodeIndex.get(id);
-  if (!n || !/^(CON|SPC|COD|IMP|QST|EXP|TVS|ADP|PRF|GRV)-/.test(id)) return null;
+  if (!n || !/^(CON|SPC|COD|IMP|QST|EXP|TVS|ADP|PRF|GRV)-/.test(id)) {
+    nodeStatusCache.set(id, null);
+    return null;
+  }
+  let status: NodeStatus;
   try {
-    return deriveNodeStatus(
+    status = deriveNodeStatus(
       { path: n.path, data: n.data as unknown as CommonFrontMatter, body: n.body },
-      allReviews.filter((r) => r.data.subject === id),
+      reviewsBySubject.get(id) ?? [],
       deriveCtx,
       undefined,
-      repo.decisions,
+      decisionsBySubject.get(id) ?? [],
     );
   } catch {
-    return n.data.deprecated ? "deprecated" : "draft";
+    status = n.data.deprecated ? "deprecated" : "draft";
   }
+  nodeStatusCache.set(id, status);
+  return status;
 }
 
 // ---------------------------------------------------------------- tasks / board
@@ -635,8 +663,10 @@ export function leaderboard(track: TrackKey | "overall", window: WindowKey): Boa
   return [...rows.values()].sort((a, b) => b.centipoints - a.centipoints || a.id - b.id);
 }
 
+const pointsByPerson = new Map<number, number>();
+for (const e of snapshot.ledger) pointsByPerson.set(e.person, (pointsByPerson.get(e.person) ?? 0) + e.centipoints);
 export function pointsOf(id: number): number {
-  return snapshot.ledger.filter((e) => e.person === id).reduce((s, e) => s + e.centipoints, 0);
+  return pointsByPerson.get(id) ?? 0;
 }
 export function formatPoints(cp: number): string {
   const sign = cp < 0 ? "−" : "";
@@ -650,13 +680,14 @@ const SUPPORT = new Set(["valid", "valid-narrower"]);
 const REFUTE = new Set(["invalid", "not-reproducible", "out-of-scope"]);
 export type MatchResult = "matched" | "mismatched" | "pending" | "not-counted";
 
+const findingById = new Map(repo.findings.map((x) => [x.finding.data.id, x]));
 /** Whether a review matched its finding's final outcome (§3.7.1 matched_final), from the checker's counted flags. */
 export function reviewMatch(findingId: string, reviewId: string): MatchResult {
   const o = outcomes.get(findingId);
   if (!o) return "pending";
   const cr = o.reviews.find((r) => r.id === reviewId);
   if (cr && !cr.counted) return "not-counted";
-  const b = repo.findings.find((x) => x.finding.data.id === findingId);
+  const b = findingById.get(findingId);
   const rev = b?.reviews.find((r) => r.data.id === reviewId);
   if (!rev) return "pending";
   const v = rev.data.verdict;
