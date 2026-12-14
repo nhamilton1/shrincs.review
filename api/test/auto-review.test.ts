@@ -284,20 +284,42 @@ describe("auto-review provider rejection and retry (session 23)", () => {
     { $metadata: { httpStatusCode: 403, attempts: 1 } },
     { name: "TooManyRequestsException", $metadata: { httpStatusCode: 429, attempts: 2 } },
   ])("does not retry a possibly accepted Event: %j", async (details) => {
+    await expectUncertainInvoke(Object.assign(new Error("connection failed after 400 ms (413 bytes)"), details));
+  });
+
+  it("holds the reservation for a null-prototype invoke rejection without coercing it", async () => {
+    await expectUncertainInvoke(Object.create(null));
+    let coerced = false;
+    await expectUncertainInvoke({ toString() { coerced = true; return "service busy"; } });
+    expect(coerced).toBe(false);
+  });
+
+  it.each(["name", "message", "$metadata", "httpStatusCode"])("holds the reservation for an unreadable invoke rejection: %s", async (field) => {
+    const error = Object.assign(new Error("service busy"), { $metadata: {} });
+    Object.defineProperty(field === "httpStatusCode" ? error.$metadata : error, field, {
+      enumerable: false,
+      get() { throw new Error("private detail"); },
+    });
+    await expectUncertainInvoke(error);
+  });
+
+  async function expectUncertainInvoke(rejection: unknown) {
     const s = setup();
     const { ctx } = s.env;
     ctx.autoReview!.invoke = async (_, job) => {
       s.jobs.push(job);
-      throw Object.assign(new Error("connection failed after 400 ms (413 bytes)"), details);
+      throw rejection;
     };
     const [job] = await queueAndDispatch(s, "finding");
     await dispatch(ctx);
     expect(s.jobs).toHaveLength(1);
     expect(s.lines).toEqual([`ALERT auto-review-failed ${JSON.stringify({ job: job!.job_id, object: job!.object, stage: "invoke", kind: "uncertain" })}`]);
     expect(jobRow(s.env, job!.job_id)).toMatchObject({ state: "dispatched", reserved_micros: 2_000_000 });
-    applyResult(ctx, { job_id: job!.job_id, ok: false, cost_micros: 87 }, "late");
+    const result = { job_id: job!.job_id, ok: false, cost_micros: 87 };
+    applyResult(ctx, result, "late");
+    expect(applyResult(ctx, result, "duplicate")).toMatchObject({ ignored: true });
     expect(spend(ctx).day_micros).toBe(87);
-  });
+  }
 
   it.each([
     { name: "TooManyRequestsException" }, { $metadata: { httpStatusCode: 429 } }, { code: "ECONNREFUSED" },

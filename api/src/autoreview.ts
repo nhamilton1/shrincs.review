@@ -417,11 +417,24 @@ const ambiguousTransport = /^(?:EPIPE|ETIMEDOUT|ECONNRESET|AbortError|TimeoutErr
 // Event acceptance and receiving the response are separate. Only an explicit rejection or
 // pre-connect failure proves it is safe to release spend. Never infer HTTP status from prose.
 function invokeFailure(error: unknown): InvokeFailure {
-  const message = (error instanceof Error ? error.message : String(error)).slice(0, 300);
-  const info = Option.getOrUndefined(decodeInvokeError(error));
+  const unreadable: InvokeFailure = { kind: "uncertain", message: "unreadable invoke failure" };
+  let message: string;
+  let info: Option.Option.Value<ReturnType<typeof decodeInvokeError>> | undefined;
+  let code: string;
+  try {
+    const isError = error instanceof Error;
+    const detail = isError ? error.message : typeof error === "string" ? error : unreadable.message;
+    if (typeof detail !== "string") return unreadable;
+    message = detail.slice(0, 300);
+    info = Option.getOrUndefined(decodeInvokeError(error));
+    code = info?.code || info?.name || (isError ? error.name : "");
+    if (typeof code !== "string") return unreadable;
+  } catch {
+    // A throwing accessor or decoder must not turn the tryPromise catcher into a defect.
+    return unreadable;
+  }
   const status = info?.$metadata?.httpStatusCode;
   const attempts = info?.$metadata?.attempts;
-  const code = info?.code || info?.name || (error instanceof Error ? error.name : "");
   // A final rejection cannot rule out acceptance on an earlier SDK attempt.
   if ((attempts !== undefined && attempts !== 1) || ambiguousTransport.test(code) || ambiguousTransport.test(info?.name ?? "") ||
       (status !== undefined && (status >= 500 || status === 408))) return { kind: "uncertain", message };
