@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { loadGovernance } from "../../../checker/src/loader.ts";
+import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import { HeadTrees, TrustedConfigLoader } from "../hygiene/adapters.ts";
 import { configFromEnv, makeHygieneHandler } from "../hygiene/main.ts";
@@ -90,6 +90,8 @@ describe("native merge queue CI with verification disabled", () => {
       sha: "f".repeat(40), policy: loadPolicy(root), governance: loadGovernance(root),
     });
     const tree = vi.spyOn(HeadTrees.prototype, "root").mockResolvedValue(`${root}/tests/fixtures/content`);
+    const validation = vi.spyOn(HeadTrees.prototype, "loadValidationRepo").mockImplementation(async (_, issues, cache) =>
+      loadRepo(`${root}/tests/fixtures/content`, issues, cache));
     const prepare = vi.spyOn(HeadTrees.prototype, "prepareHead").mockResolvedValue(undefined);
     try {
       await expect(h(request)).resolves.toMatchObject({ evaluated: [5] });
@@ -103,6 +105,7 @@ describe("native merge queue CI with verification disabled", () => {
       });
     } finally {
       prepare.mockRestore();
+      validation.mockRestore();
       tree.mockRestore();
       trusted.mockRestore();
     }

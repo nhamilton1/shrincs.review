@@ -43,9 +43,21 @@ export function isAdapterRecord(p: string): boolean {
   return /\/ADP-[^/]+\/ADP-[^/]+\.md$/.test(toPosix(p));
 }
 
-export function readRecord<F>(root: string, abs: string, cache?: RecordCache): RecordFile<F> {
+/** Synchronous checkout operations. Walks must match the disk loader's sorted depth-first order. */
+export interface RecordCheckout {
+  walk(dir: string, pred: (path: string) => boolean): string[];
+  list(dir: string): string[];
+  exists(path: string): boolean;
+  read(path: string): string;
+}
+
+const diskCheckout: RecordCheckout = {
+  walk, list: (dir) => readdirSync(dir), exists: existsSync, read: (p) => readFileSync(p, "utf8"),
+};
+
+export function readRecord<F>(root: string, abs: string, cache?: RecordCache, files = diskCheckout): RecordFile<F> {
   const rel = repoPath(root, abs);
-  const text = readFileSync(abs, "utf8");
+  const text = files.read(abs);
   const parse = (): RecordFile<F> => {
     const { data, body } = parseFrontMatter(text, rel);
     return { path: rel, data: data as F, body };
@@ -82,13 +94,14 @@ function tryRead<F>(
   cache?: RecordCache,
   onRecord?: OnRecordHook,
   kindOf?: RecordKind | ((path: string) => RecordKind | undefined),
+  files = diskCheckout,
 ): RecordFile<F>[] {
   let rec: RecordFile<F>;
   if (!issues) {
-    rec = readRecord<F>(root, abs, cache);
+    rec = readRecord<F>(root, abs, cache, files);
   } else {
     try {
-      rec = readRecord<F>(root, abs, cache);
+      rec = readRecord<F>(root, abs, cache, files);
     } catch (e) {
       const rel = repoPath(root, abs);
       issues.push(err(rel, "schema.front-matter", (e as Error).message.replace(`${rel}: `, "")));
@@ -110,9 +123,9 @@ export async function loadRepoAsync(root: string, issues?: Issue[], yieldEvery =
   return runRepoLoad(root, issues, yieldEvery);
 }
 
-function recordReader(root: string, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook) {
+function recordReader(root: string, files: RecordCheckout, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook) {
   return <F>(dir: string, re: RegExp, kindOf?: RecordKind | ((path: string) => RecordKind | undefined)): RecordFile<F>[] =>
-    walk(join(root, dir), nameMatches(re)).flatMap((p) => tryRead<F>(root, p, issues, cache, onRecord, kindOf));
+    files.walk(join(root, dir), nameMatches(re)).flatMap((p) => tryRead<F>(root, p, issues, cache, onRecord, kindOf, files));
 }
 
 /** Governance files in diagnostic order, shared by synchronous and concurrent reads. */
@@ -151,30 +164,30 @@ export function parseGovernance(
 }
 
 /** Synchronous adapter for callers that do not load the Effect runtime. */
-export function loadGovernance(root: string, issues?: Issue[]): GovernanceRoster {
-  return parseGovernance(governancePaths(root), (path) => existsSync(path) ? readFileSync(path, "utf8") : undefined, issues);
+export function loadGovernance(root: string, issues?: Issue[], files = diskCheckout): GovernanceRoster {
+  return parseGovernance(governancePaths(root), (path) => files.exists(path) ? files.read(path) : undefined, issues);
 }
 
-export function loadFindings(root: string, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook): FindingBundle[] {
-  const records = recordReader(root, issues, cache, onRecord);
+export function loadFindings(root: string, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook, files = diskCheckout): FindingBundle[] {
+  const records = recordReader(root, files, issues, cache, onRecord);
   const base = join(root, "findings");
-  if (!existsSync(base)) return [];
+  if (!files.exists(base)) return [];
   const out: FindingBundle[] = [];
-  for (const name of readdirSync(base).sort()) {
+  for (const name of files.list(base).sort()) {
     if (!/^FND-\d{6,}$/.test(name)) continue;
     const dir = join(base, name);
     const findingPath = join(dir, "finding.md");
-    if (!existsSync(findingPath)) continue;
+    if (!files.exists(findingPath)) continue;
     const withdrawalPath = join(dir, "withdrawal.md");
-    const findingRec = tryRead<FindingFrontMatter>(root, findingPath, issues, cache, onRecord, "finding")[0];
+    const findingRec = tryRead<FindingFrontMatter>(root, findingPath, issues, cache, onRecord, "finding", files)[0];
     if (!findingRec) continue;
     out.push({
       dir: repoPath(root, dir),
       finding: findingRec,
       reviews: records<ReviewFrontMatter>(relative(root, join(dir, "reviews")), /^REV-\d+\.md$/, "review"),
       decisions: records<DecisionFrontMatter>(relative(root, join(dir, "decisions")), /^DEC-\d+\.md$/, "decision"),
-      withdrawal: existsSync(withdrawalPath) ? tryRead<WithdrawalFrontMatter>(root, withdrawalPath, issues, cache, onRecord, "withdrawal")[0] : undefined,
-      evidence: walk(join(dir, "evidence"), () => true).map((p) => repoPath(root, p)),
+      withdrawal: files.exists(withdrawalPath) ? tryRead<WithdrawalFrontMatter>(root, withdrawalPath, issues, cache, onRecord, "withdrawal", files)[0] : undefined,
+      evidence: files.walk(join(dir, "evidence"), () => true).map((p) => repoPath(root, p)),
     });
   }
   return out;
@@ -185,27 +198,27 @@ export function loadFindings(root: string, issues?: Issue[], cache?: RecordCache
  * unless `issues` is given, in which case malformed files are reported there and skipped. With a `cache`, files
  * whose text was parsed before (by this cache) are not parsed again, and the records returned are shared and frozen.
  */
-export function loadRepo(root: string, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook): RepoContent {
-  if (!cache) return loadRepoWith(root, issues, undefined, onRecord);
+export function loadRepo(root: string, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook, files = diskCheckout): RepoContent {
+  if (!cache) return loadRepoWith(root, files, issues, undefined, onRecord);
   cache.beginLoad();
   try {
-    return loadRepoWith(root, issues, cache, onRecord);
+    return loadRepoWith(root, files, issues, cache, onRecord);
   } finally {
     cache.endLoad();
   }
 }
 
-function loadRepoWith(root: string, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook): RepoContent {
-  const records = recordReader(root, issues, cache, onRecord);
+function loadRepoWith(root: string, files: RecordCheckout, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook): RepoContent {
+  const records = recordReader(root, files, issues, cache, onRecord);
   const currentPath = join(root, "baseline", "CURRENT");
-  const baselineCurrent = existsSync(currentPath) ? readFileSync(currentPath, "utf8").trim() : "R0";
+  const baselineCurrent = files.exists(currentPath) ? files.read(currentPath).trim() : "R0";
   const nodes = [
     ...records<CommonFrontMatter>("graph", /^(CON|SPC|COD|IMP|QST)-.+\.md$/, nodeKindOf),
     ...records<CommonFrontMatter>("explainer/modules", /^EXP-.+\.md$/, nodeKindOf),
     ...records<CommonFrontMatter>("proofs/registry", /^PRF-.+\.md$/, nodeKindOf),
     ...records<CommonFrontMatter>("crosstest/vectors", /^TVS-.+\.md$/, nodeKindOf),
-    ...walk(join(root, "crosstest/adapters"), isAdapterRecord).map((p) => {
-      const rec = readRecord<CommonFrontMatter>(root, p, cache);
+    ...files.walk(join(root, "crosstest/adapters"), isAdapterRecord).map((p) => {
+      const rec = readRecord<CommonFrontMatter>(root, p, cache, files);
       if (onRecord) onRecord(rec as RecordFile<unknown>, nodeKindOf(rec.path));
       return rec;
     }),
@@ -215,7 +228,7 @@ function loadRepoWith(root: string, issues?: Issue[], cache?: RecordCache, onRec
     baselineCurrent,
     pins: records<PinFrontMatter>("baseline", PIN_FILE, "baseline-pin"),
     tasks: records<TaskFrontMatter>("tasks", /^TASK-\d+\.md$/, "task"),
-    findings: loadFindings(root, issues, cache, onRecord),
+    findings: loadFindings(root, issues, cache, onRecord, files),
     reviews: records<ReviewFrontMatter>("reviews", /^REV-\d+\.md$/, "review"),
     decisions: records<DecisionFrontMatter>("decisions", /^DEC-\d+\.md$/, "decision"),
     leads: records<LeadFrontMatter>("leads", /^LEAD-\d+\.md$/, "lead"),
@@ -223,6 +236,6 @@ function loadRepoWith(root: string, issues?: Issue[], cache?: RecordCache, onRec
     nodes,
     coverage: records<Record<string, unknown>>("findings/coverage", /^COV-.+\.md$/, "coverage"),
     people: records<PersonFile>("people", /^u\d+\.md$/, "person"),
-    governance: loadGovernance(root, issues),
+    governance: loadGovernance(root, issues, files),
   };
 }

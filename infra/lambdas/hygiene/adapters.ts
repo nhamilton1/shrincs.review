@@ -6,7 +6,7 @@
 // - Labels are differential and never touch `triage:` or `gate:` (01 §7.4); no PR comments are ever posted.
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, normalize, sep } from "node:path";
+import { dirname, join, normalize, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
@@ -22,9 +22,10 @@ import type { GitHubClient, GhPull } from "../lib/github.ts";
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
 import { retryDelay, runHttpClient } from "../lib/http-attempt.ts";
 import type { Sleep } from "../lib/ports.ts";
-import { extractTarGz, type TarLimits } from "../lib/tar.ts";
+import { extractTarGz, safeRelative, type TarLimits } from "../lib/tar.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { GithubPort, PrDetails, TaskApiPort } from "./handler.ts";
+import { ArchiveCheckout } from "./archive-checkout.ts";
 
 /** Label namespaces the App may add or remove (01 §7.4). `triage:` is the orchestrator's, `gate:` maintainers'. */
 export const APP_LABEL_NAMESPACES = ["kind:", "state:", "sev:", "hygiene:"];
@@ -137,6 +138,24 @@ export class StepTimes {
 
 // ---------------------------------------------------------------- PR head tree (tarball → /tmp)
 
+/** Per handler, at most 128 × 64 KiB. Only complete, single regular-file selections from immutable PR heads. */
+export class HeadFileCache {
+  private readonly entries = new Map<string, { path: string; bytes: Buffer }>();
+
+  get(sha: string, path: string): Buffer | undefined {
+    const file = this.entries.get(sha);
+    return file?.path === path ? file.bytes : undefined;
+  }
+
+  remember(sha: string, path: string, abs: string): void {
+    if (!existsSync(abs)) return;
+    const st = statSync(abs);
+    if (!st.isFile() || st.size > 64 * 1024) return;
+    this.entries.set(sha, { path, bytes: readFileSync(abs) });
+    if (this.entries.size > 128) this.entries.delete(this.entries.keys().next().value!);
+  }
+}
+
 export class HeadTrees {
   private readonly roots = new Map<string, Promise<string>>();
   private readonly heads = new Map<string, { paths: ReadonlySet<string>; root: Promise<string> }>();
@@ -147,23 +166,56 @@ export class HeadTrees {
     private readonly scratch = tmpdir(),
     private readonly limits?: TarLimits,
     readonly times?: StepTimes,
+    private readonly headFiles?: HeadFileCache,
   ) {}
 
-  private async extract(sha: string, paths?: ReadonlySet<string>): Promise<string> {
-    const dir = join(this.scratch, `tree-${sha}-${randomUUID()}`);
+  private async extract(sha: string, paths?: ReadonlySet<string>, dir = join(this.scratch, `tree-${sha}-${randomUUID()}`), checkout?: ArchiveCheckout): Promise<string> {
     mkdirSync(dir, { recursive: true });
     try {
       const t = this.times;
+      const single = paths?.size === 1 ? paths.values().next().value : undefined;
+      const cacheable = this.headFiles && single && single.length <= 512 && /^[a-f0-9]{40}$/.test(sha)
+        && safeRelative(`repo/${single}`) === single;
+      if (cacheable) {
+        const bytes = this.headFiles.get(sha, single);
+        if (bytes) {
+          const abs = join(dir, single);
+          mkdirSync(dirname(abs), { recursive: true });
+          writeFileSync(abs, bytes);
+          t?.count("head_file_cached");
+          return dir;
+        }
+      }
       t?.count("archives");
       const a = t ? await t.time("archive", () => this.gh.downloadArchive(sha)) : await this.gh.downloadArchive(sha);
       // Includes streamed transfer and decompression even when we only write changed files.
-      const unpack = () => extractTarGz(a.body, dir, this.limits, paths);
+      const unpack = () => extractTarGz(a.body, dir, this.limits, paths, checkout?.add.bind(checkout));
       const r = t ? await t.time(paths ? "extract_head" : "extract", unpack) : await unpack();
       this.specials.set(sha, new Set(r.special));
+      if (cacheable && r.files === 1 && !r.special.includes(single)) {
+        this.headFiles.remember(sha, single, join(dir, single));
+      }
       return dir;
     } catch (error) {
       rmSync(dir, { recursive: true, force: true });
       throw error;
+    }
+  }
+
+  /** A complete head already on disk (e.g. a conflict) needs no second download. */
+  async loadValidationRepo(sha: string, issues: Issue[], cache?: RecordCache) {
+    const existing = this.roots.get(sha);
+    const dir = existing ? await existing : join(this.scratch, `validation-${randomUUID()}`);
+    const checkout = existing ? undefined : new ArchiveCheckout(dir);
+    try {
+      if (checkout) {
+        await this.extract(sha, undefined, dir, checkout);
+        this.times?.count(checkout.source ? "tree_memory" : "tree_spill");
+      }
+      const load = () => loadRepo(dir, issues, cache, undefined, checkout?.source);
+      return this.times ? this.times.timeSync("load", load) : load();
+    } finally {
+      if (checkout) rmSync(dir, { recursive: true, force: true });
     }
   }
 
@@ -193,7 +245,8 @@ export class HeadTrees {
 
   /** Whether the head tree holds a symlink or other non-regular entry at `path`. */
   async isSpecial(sha: string, path: string): Promise<boolean> {
-    await (this.heads.get(sha)?.root ?? this.root(sha));
+    const head = this.heads.get(sha);
+    await (head?.paths.has(path) ? head.root : this.root(sha));
     return this.specials.get(sha)?.has(path) ?? false;
   }
 
@@ -262,10 +315,9 @@ export async function validateHeadTree(
     t?.count("tree_cached");
     return keepTreeIssues([...known], paths);
   }
-  const root = await trees.root(sha);
   const issues: Issue[] = [];
   const cache = memo?.records;
-  const repo = t ? t.timeSync("load", () => loadRepo(root, issues, cache)) : loadRepo(root, issues, cache);
+  const repo = await trees.loadValidationRepo(sha, issues, cache);
   repo.governance = trusted.governance;
   const check = () => validateContent(repo, trusted.policy, { tiers: o.tiers, cache });
   issues.push(...(t ? t.timeSync("validate", check) : check()));

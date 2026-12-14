@@ -13,7 +13,7 @@ import { BaseBranchMissingError, GitHubClient } from "../lib/github.ts";
 import type { FetchLike, FunctionInvoker, SecretStore, TokenSource } from "../lib/ports.ts";
 import { TaskApiClient } from "../lib/task-api.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
-import { HeadTrees, PeopleCache, StepTimes, TreeValidation, TrustedConfigLoader, makeGithubPort, makeTaskApiPort, validateMergeTree, type SnapshotPerson } from "./adapters.ts";
+import { HeadFileCache, HeadTrees, PeopleCache, StepTimes, TreeValidation, TrustedConfigLoader, makeGithubPort, makeTaskApiPort, validateMergeTree, type SnapshotPerson } from "./adapters.ts";
 import { handleHygiene, PR_REEVALUATE, REVIEW_REEVALUATE, type HygieneDeps, type HygieneResult } from "./handler.ts";
 import type { QueueCheckpoint } from "./queue-attempt.ts";
 import { reconcileQueueEligibility, requireNativeQueueCi, reconcileQueueGate } from "./queue-gate.ts";
@@ -73,6 +73,7 @@ export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
   const people = new PeopleCache();
   // Kept across invocations of this instance: records parsed and checked before are not parsed or checked again.
   const treeValidation = new TreeValidation();
+  const headFiles = new HeadFileCache();
   // 01 REQ-762: hygiene owns 55% of 5,000/h; one invocation may use at most this many calls.
   const budget = intEnv(cfg.GITHUB_CALL_BUDGET, 120, 10, 2000);
 
@@ -100,7 +101,7 @@ export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
     }
     const steps = times = new StepTimes();
     const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
-    const trees = new HeadTrees(gh, ports.scratchDir, undefined, steps);
+    const trees = new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles);
     try {
       if (event.merge_group && event.kind !== "merge_group.checks_requested") return { evaluated: [], closed: [], intake: [] };
       if (event.workflow_run && !checkpoint) return { evaluated: [], closed: [], intake: [] };

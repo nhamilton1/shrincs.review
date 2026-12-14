@@ -76,14 +76,15 @@ export function safeRelative(name: string): string | undefined {
   return parts.join("/");
 }
 
-export async function extractTarGz(src: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array> | Iterable<Uint8Array>, dest: string, limits: TarLimits = DEFAULT_TAR_LIMITS, selected?: ReadonlySet<string>): Promise<TarResult> {
+/** Only contained regular files reach the optional sink, after the same archive and file limits. */
+export async function extractTarGz(src: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array> | Iterable<Uint8Array>, dest: string, limits: TarLimits = DEFAULT_TAR_LIMITS, selected?: ReadonlySet<string>, sink?: (abs: string, data: Buffer) => void): Promise<TarResult> {
   const input = (typeof (src as ReadableStream).getReader === "function" ? Readable.fromWeb(src as never) : Readable.from(src as AsyncIterable<Uint8Array> | Iterable<Uint8Array>));
   let compressed = 0;
   input.on("data", (c: Buffer) => {
     compressed += c.length;
     if (compressed > limits.maxCompressedBytes) input.destroy(new TarLimitError("archive larger than the compressed limit"));
   });
-  const gunzip = input.pipe(createGunzip());
+  const gunzip = input.pipe(createGunzip({ chunkSize: 128 * 1024 }));
   input.on("error", (e) => gunzip.destroy(e));
 
   const root = normalize(dest);
@@ -112,8 +113,11 @@ export async function extractTarGz(src: ReadableStream<Uint8Array> | AsyncIterab
     }
     const abs = join(root, s.path);
     if (!abs.startsWith(root + sep)) return;
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, data);
+    if (sink) sink(abs, data);
+    else {
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, data);
+    }
     res.files++;
     res.bytes += data.length;
   };

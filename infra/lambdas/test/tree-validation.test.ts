@@ -1,7 +1,7 @@
 // TreeValidation: a warm hygiene instance reuses parsed records between trees and skips a tree it already validated.
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { loadGovernance } from "../../../checker/src/loader.ts";
+import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import { HeadTrees, TreeValidation, validateHeadTree, type TrustedConfig } from "../hygiene/adapters.ts";
 import type { GitHubClient } from "../lib/github.ts";
@@ -16,8 +16,8 @@ function trusted(): TrustedConfig {
 
 function trees(): { trees: HeadTrees; root: ReturnType<typeof vi.fn> } {
   const t = new HeadTrees({} as GitHubClient);
-  const root = vi.fn(async () => FIXTURE);
-  (t as unknown as { root: typeof root }).root = root;
+  const root = vi.fn<HeadTrees["loadValidationRepo"]>(async (_, issues, cache) => loadRepo(FIXTURE, issues, cache));
+  t.loadValidationRepo = root;
   return { trees: t, root };
 }
 

@@ -202,11 +202,11 @@ export function evaluatePr(deps: HygieneDeps, event: "pull_request" | "merge_gro
 const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, event: "pull_request" | "merge_group", number: number, mergeGroupSha?: string) {
   const gh = deps.github;
   const pr = yield* port(() => gh.getPr(number));
-  const [commits, files, rawApprovals] = yield* Effect.all([
+  const [commits, files, rawApprovals, person] = yield* Effect.all([
     port(() => gh.listCommits(number)), port(() => gh.listFiles(number)), port(() => gh.listApprovals(number)),
+    Effect.result(port(() => deps.api.person(pr.author_id))),
   ], { concurrency: "unbounded" });
   const maintainer = yield* port(() => gh.isMaintainer(pr.author_id));
-  const person = yield* Effect.result(port(() => deps.api.person(pr.author_id)));
   // An absent account has not passed T1 sign-in. An outage must instead mark the author unverified.
   const missing = Result.isFailure(person) && person.failure instanceof Error && person.failure.name === "PersonNotFoundError";
   const authorUnverified = Result.isFailure(person) && !missing;
@@ -231,9 +231,14 @@ const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, event: 
     if (t !== undefined) contents[f.path] = t;
   }
   // After the contents: a review PR may name its lease only in the review record it adds.
-  const lease = yield* verify(deps, pr, contents);
   const tiers = authorUnverified ? undefined : new Map<number, Tier>([[pr.author_id, maintainer ? "T3" : author.tier]]);
-  const treeIssues = yield* port(() => deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers));
+  // Wait for the lease read even if tree resolution fails: no retry should outlive this evaluation.
+  const [lease, tree] = yield* Effect.all([
+    verify(deps, pr, contents),
+    Effect.result(port(() => deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers))),
+  ], { concurrency: 2 });
+  if (Result.isFailure(tree)) return yield* Effect.fail(tree.failure);
+  const treeIssues = tree.success;
   const body = pr.body ?? "";
   const decision = evaluateGate({
     event,

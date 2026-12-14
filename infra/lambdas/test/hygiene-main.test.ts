@@ -1,16 +1,19 @@
 // hygiene main with a fake GitHub (incl. a real tar.gz of the PR head) and a fake Task API verifying HMAC.
-import { mkdtempSync, readFileSync, readdirSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { verifyInternal } from "../../../checker/src/internal-hmac.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
+import { loadRepo } from "../../../checker/src/loader.ts";
+import type { Issue } from "../../../checker/src/issues.ts";
+import { ArchiveCheckout } from "../hygiene/archive-checkout.ts";
 import { StaticTokenSource } from "../lib/broker-client.ts";
 import { FakeInvoker, MemoryObjectStore, StaticSecrets, fakeFetch, jsonResponse, type FakeRequest } from "../lib/fakes.ts";
 import { extractTarGz, safeRelative, TarLimitError } from "../lib/tar.ts";
 import { configFromEnv, makeHygieneHandler, REQUIRED_ENV } from "../hygiene/main.ts";
-import { HeadTrees, POST_NETWORK_RETRIES, TrustedConfigLoader } from "../hygiene/adapters.ts";
+import { HeadFileCache, HeadTrees, POST_NETWORK_RETRIES, TrustedConfigLoader } from "../hygiene/adapters.ts";
 import type { GitHubClient } from "../lib/github.ts";
 import { normalize, type NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { HygieneResult } from "../hygiene/handler.ts";
@@ -58,6 +61,63 @@ function tgz(...entries: Buffer[]): Buffer {
 }
 
 describe("tar extractor", () => {
+  it("reuses only the same small regular file at the same PR head, never the merge tree", async () => {
+    const cache = new HeadFileCache();
+    const bytes = tgz(entry("repo/a/file", "content"), entry("repo/link", "", "2"), entry("repo/large", Buffer.alloc(65537)));
+    const downloadArchive = vi.fn(async () => ({ body: new Response(new Uint8Array(bytes)).body }));
+    const inspect = async (sha: string, path: string) => {
+      const trees = new HeadTrees({ downloadArchive } as unknown as GitHubClient, undefined, undefined, undefined, cache);
+      try {
+        await trees.prepareHead(sha, new Set([path]));
+        const file = await trees.file(sha, path);
+        if (path === "link") expect(await trees.isSpecial(sha, path)).toBe(true);
+        return file && readFileSync(file.abs, "utf8");
+      } finally {
+        trees.cleanup();
+      }
+    };
+    expect(await inspect(HEAD, "a/file")).toBe("content");
+    expect(await inspect(HEAD, "a/file")).toBe("content");
+    expect(downloadArchive).toHaveBeenCalledTimes(1);
+    await inspect(MAIN, "a/file");
+    for (const path of ["link", "link", "large", "large", "missing", "missing"]) await inspect(HEAD, path);
+    expect(downloadArchive).toHaveBeenCalledTimes(8);
+    const trees = new HeadTrees({ downloadArchive } as unknown as GitHubClient, undefined, undefined, undefined, cache);
+    await trees.loadValidationRepo(HEAD, []);
+    expect(downloadArchive).toHaveBeenCalledTimes(9);
+  });
+
+  it.each([Infinity, 24])("matches the disk checkout and ordered loader errors with a %s byte memory budget", async (limit) => {
+    const root = mkdtempSync(join(tmpdir(), "checkout-"));
+    const valid = "---\nid: example\n---\nπ";
+    const bytes = tgz(
+      entry("repo/tasks/TASK-000002.md", "bad"), entry("repo/tasks/a/TASK-000001.md", "also bad"),
+      entry("repo/baseline/CURRENT", "R7\n"), entry("repo/governance/maintainers.yaml", "["),
+      entry("repo/findings/FND-000001/finding.md", valid), entry("repo/findings/FND-000001/withdrawal.md", valid),
+      entry("repo/findings/FND-000001/evidence/z", ""), entry("repo/findings/FND-000001/evidence/a/file", "x"),
+      pax("repo/findings/FND-000001/reviews/REV-000002.md"), entry("placeholder", valid),
+      entry("repo/tasks/TASK-000003.md", "", "2"), entry("repo/../escape", "ignored"),
+    );
+    try {
+      const checkout = new ArchiveCheckout(root, limit);
+      await extractTarGz([bytes], root, undefined, undefined, checkout.add.bind(checkout));
+      expect(checkout.source !== undefined).toBe(limit === Infinity);
+      const issues: Issue[] = [];
+      const repo = loadRepo(root, issues, undefined, undefined, checkout.source);
+      expect(repo.findings[0]?.reviews).toHaveLength(1);
+      expect(repo.baselineCurrent).toBe("R7");
+      expect(issues).toHaveLength(3);
+      if (limit === Infinity) expect(readdirSync(root)).toEqual([]);
+      rmSync(root, { recursive: true });
+      await extractTarGz([bytes], root);
+      const diskIssues: Issue[] = [];
+      expect(repo).toEqual(loadRepo(root, diskIssues));
+      expect(issues).toEqual(diskIssues);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("writes only selected PR files but always validates a complete tree, even for the same SHA", async () => {
     const bytes = tgz(entry("top/unrelated.md", "unchanged"), pax("top/reviews/changed.md"),
       entry("placeholder", "changed"), entry("top/link", "", "2"));
@@ -787,7 +847,7 @@ describe("hygiene main", () => {
     expect(logged.find((l) => l.msg === "hygiene.done")).toMatchObject({ rate_limit: { limit: 15000, remaining: 14321 } });
     // Where the run's time went: one whole number of milliseconds per step, and nothing but numbers.
     const steps = logged.find((l) => l.msg === "hygiene.done")!.step_ms as Record<string, number>;
-    expect(Object.keys(steps)).toEqual(expect.arrayContaining(["archives", "archive", "extract_head", "extract", "load", "validate", "github_http", "api_http", "total"]));
+    expect(Object.keys(steps)).toEqual(expect.arrayContaining(["archives", "archive", "extract_head", "extract", "tree_memory", "load", "validate", "github_http", "api_http", "total"]));
     for (const v of Object.values(steps)) expect(Number.isInteger(v) && v >= 0).toBe(true);
     expect(steps.archives).toBeGreaterThanOrEqual(1);
     // Without the variable (or with it empty, as the module sets it when no queue App is configured) nothing changes.

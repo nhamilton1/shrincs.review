@@ -43,6 +43,26 @@ const ev = (kind = "pull_request.opened"): NormalizedEvent => ({
   pr: { number: 5, head_sha: "b".repeat(40), base_ref: "main", head_ref: "t/TASK-000001/7/FND-000010", head_repo: "alice/repo", title: "x", author_id: 42, author_login: "alice", state: "open", merged: false, merge_commit_sha: null },
 });
 
+it("overlaps lease verification with validation but waits for both before failing a tree", async () => {
+  let finishLease!: () => void;
+  const pending = new Promise<void>((resolve) => { finishLease = resolve; });
+  const events: string[] = [];
+  const { deps, calls } = fake({ api: { verifyLease: async () => {
+    events.push("lease");
+    await pending;
+    events.push("settled");
+    throw new Error("unreachable");
+  } } });
+  deps.validateTree = async () => {
+    events.push("tree");
+    finishLease();
+    throw new Error("tree failed");
+  };
+  await expect(handleHygiene(ev(), deps)).rejects.toThrow("tree failed");
+  expect(events).toEqual(["lease", "tree", "settled"]);
+  expect(calls.checks).toEqual([]);
+});
+
 describe("parsePrForm", () => {
   it("reads the template's fenced fields and drops `none`", () => {
     expect(parsePrForm(FORM)).toEqual({ task: "TASK-000001", lease: "7", finding: "FND-000010" });
