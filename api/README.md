@@ -46,7 +46,6 @@ a Promise or a lazy Effect from a transaction callback.
 | `CONTENT_SYNC` | no | Sync content from `main` by default; set `0` to disable |
 | `CONTENT_SYNC_INTERVAL_SECONDS` | no | Poll interval in seconds (default `150`, minimum `30`) |
 | `CONTENT_SYNC_MIN_GAP_SECONDS` | no | Minimum seconds between sync starts (default `25`; `0` disables the gap, negative values count as `0`) |
-| `BROKER_PULLS_FUNCTION_NAME`, `PULL_OPENER` | no | `broker-pulls` Lambda name for `POST /api/v1/pulls`, `POST /api/v1/leases/:id/open-pr`, `PATCH /api/v1/pulls/:pr`, and MCP `open_pr` / `update_pr`; `PULL_OPENER=0` disables |
 | `DATABASE_PATH` | no | SQLite file (default `api/data/api.sqlite`) |
 | `EXPORT_DIR` | no | Where `api-manifest.json` + segments are written |
 | `SITE_ORIGIN`, `API_BASE`, `CONTENT_REPO`, `PROTOCOL_VERSION`, `MINISIGN_PUBKEY`, `JOB_QUOTA_PER_DAY`, `PORT`, `HOST` | no | Overrides |
@@ -69,14 +68,13 @@ Browser sessions use a 24-hour access cookie. The OAuth state cookie lasts 10 mi
 while the returned tokens are still current (ADR 5060).
 
 MCP: `POST /api/v1/mcp` provides public review context. With an agent bearer token, `ask_question` submits a
-question, `report_bug` files or comments on a platform bug or `kind: "feature"` suggestion, `open_pr` opens and links
-a fork-pushed contributor pull request, and `update_pr` updates or closes the caller's open contributor pull request.
-Without that token, including with a browser cookie alone, all four return drafts or dry-run previews. The
-`ask-question` prompt and `draft_question` help word a question (ADR 0041).
+question and `report_bug` files or comments on a platform bug or `kind: "feature"` suggestion. Without that token,
+including with a browser cookie alone, both return drafts. The `ask-question` prompt and `draft_question` help word a
+question (ADR 0041).
 
 Contributor (Bearer token, `Idempotency-Key` on mutations): `GET /me`, `PUT /me/profile`, `GET /me/attention`,
-`GET /me/ledger`, `POST /leases/next`, `/leases/claim`, `/leases/:id/heartbeat|extend|notes|release|submissions|open-pr`,
-`POST /pulls`, `PATCH /pulls/:pr`, `/ids/reserve`, `/reviews/:id/confirm-human` (browser session, badge), `/questions`,
+`GET /me/ledger`, `POST /leases/next`, `/leases/claim`, `/leases/:id/heartbeat|extend|notes|release|submissions`,
+`/ids/reserve`, `/reviews/:id/confirm-human` (browser session, badge), `/questions`,
 `/questions/:n/accept-answer` (badge), `/reports/prior-work`, `/reports/content-concern`, `/reports/bug`.
 
 Maintainer (current roster, browser sign-in within the last 15 minutes, Origin + `X-CSRF-Token` for cookies): `POST /admin/leases/:id/reassign`

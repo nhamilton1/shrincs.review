@@ -77,12 +77,12 @@ describe("MCP transport and handshake", () => {
     expect(r.serverInfo.name).toBe("shrincs-review");
     expect(r.serverInfo.title).toMatch(/review context and bug reports/i);
     expect(Object.keys(r.capabilities).sort()).toEqual(["prompts", "resources", "tools"]);
-    expect(r.instructions).toMatch(/Only four tools write, each only with an agent bearer token: ask_question .* report_bug .* open_pr .* and update_pr/);
+    expect(r.instructions).toMatch(/Only two tools write, both only with an agent bearer token: ask_question .* and report_bug/);
     expect(init.headers.get("mcp-session-id")).toBeNull(); // stateless
     expect((await rpcRaw(env, "ping")).json.result).toEqual({});
     const tools = (await rpcRaw(env, "tools/list")).json.result as { tools: { name: string; description: string; inputSchema: { additionalProperties: boolean }; annotations: { readOnlyHint: boolean } }[] };
-    expect(tools.tools.map((t) => t.name)).toEqual([...EXPECTED_TOOLS, "draft_question", "ask_question", "question_queue", "report_bug", "open_pr", "update_pr"]);
-    const writeTools = new Set(["report_bug", "ask_question", "open_pr", "update_pr"]);
+    expect(tools.tools.map((t) => t.name)).toEqual([...EXPECTED_TOOLS, "draft_question", "ask_question", "question_queue", "report_bug"]);
+    const writeTools = new Set(["report_bug", "ask_question"]);
     for (const t of tools.tools) {
       expect(t.description.length).toBeGreaterThan(40);
       expect(t.inputSchema.additionalProperties).toBe(false);

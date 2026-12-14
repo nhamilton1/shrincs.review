@@ -6,13 +6,11 @@ import {
   LeaseRow, claimTask, extend, heartbeat, leaseRow, linkSubmission, nextTask, postNote, release, reserveIds, settleLease, sweepIfStale,
 } from "./leases.ts";
 import { Mutations, mutationErrors as error, type MutationEnv } from "./mutation-boundary.ts";
-import { openContributorPullEffect, updateContributorPullEffect } from "./pullopener.ts";
 import { sourcingDone } from "./replenish.ts";
 import { isSchnitzel } from "./throughput.ts";
-import { ApiError, notFound } from "./util.ts";
+import { notFound } from "./util.ts";
 
 const params = { id: LeaseRow.fields.id };
-const pullParams = { pr: Schema.String };
 const strings = Schema.Array(Schema.String);
 const optionalText = Schema.optionalKey(Schema.String);
 const optionalNumber = Schema.optionalKey(Schema.Number);
@@ -84,22 +82,6 @@ const submission = Schema.Struct({
   guardrail_encountered: Schema.optionalKey(Schema.Boolean), guardrail_note: optionalText,
 });
 const reservation = Schema.Struct({ ids: strings, lease: Schema.NullOr(Schema.String) });
-const openPullPayload = Schema.Struct({
-  branch: Schema.String, title: Schema.String, body: Schema.String, head_sha: optionalText,
-  lease: optionalText, claim: optionalText, evidence: optionalText, targets: Schema.optionalKey(strings),
-  finding_id: optionalText, closing: Schema.optionalKey(Schema.Boolean),
-  agent: partialGuardrailAgent, guardrail_encountered: optionalGuardrailFlag, guardrail_note: optionalGuardrailNote,
-});
-const openedPull = Schema.Struct({
-  pr: Schema.Number, url: Schema.String, head_sha: Schema.String, branch: Schema.String,
-  lease_linked: Schema.Boolean, submission: Schema.optionalKey(submission),
-});
-const updatePullPayload = Schema.Struct({
-  title: optionalText, body: optionalText, state: Schema.optionalKey(Schema.Literal("closed")),
-});
-const updatedPull = Schema.Struct({
-  pr: Schema.Number, url: Schema.String, state: Schema.String, head_sha: Schema.String, branch: Schema.String,
-});
 
 /** Protocol aliases are part of the contract; the transaction owns precedence and holder checks. */
 export const api = HttpApi.make("LeaseWrites").add(HttpApiGroup.make("leaseWrites").add(
@@ -132,15 +114,6 @@ export const api = HttpApi.make("LeaseWrites").add(HttpApiGroup.make("leaseWrite
       agent: partialGuardrailAgent, guardrail_encountered: optionalGuardrailFlag, guardrail_note: optionalGuardrailNote,
     }), success: submission, error,
   }),
-  Endpoint.post("openPull", "/api/v1/pulls", {
-    payload: openPullPayload, success: openedPull, error,
-  }),
-  Endpoint.post("openLeasePull", "/api/v1/leases/:id/open-pr", {
-    params, payload: openPullPayload, success: openedPull, error,
-  }),
-  Endpoint.patch("updatePull", "/api/v1/pulls/:pr", {
-    params: pullParams, payload: updatePullPayload, success: updatedPull, error,
-  }),
   Endpoint.post("reserve", "/api/v1/ids/reserve", {
     payload: Schema.Struct({ prefix: Schema.String, count: optionalNumber, lease: optionalText }), success: reservation, error,
   }),
@@ -155,12 +128,7 @@ function makeLeaseWrites({ ctx, limiter, nowMs, personLimit, getRates }: Mutatio
   const done = checkedOutput(sourced);
   const linked = checkedOutput(submission);
   const reserved = checkedOutput(reservation);
-  const checkOpenedPull = checkedOutput(openedPull);
-  const checkUpdatedPull = checkedOutput(updatedPull);
   type Body = Record<string, unknown>;
-  const requireContributor = (role: string) => {
-    if (role === "orchestrator") throw new ApiError("not-eligible", "contributor-session-required");
-  };
   return {
     next: (person: number, body: Body, rid: string) => attemptSync(() => {
       if (!isSchnitzel(person)) {
@@ -188,20 +156,6 @@ function makeLeaseWrites({ ctx, limiter, nowMs, personLimit, getRates }: Mutatio
       if (!row || row.holder !== person) throw notFound("lease");
       return linked(linkSubmission(ctx, `u${person}`, row, body, rid));
     }),
-    openPull: (person: number, role: string, body: Body, rid: string, leaseId?: string) =>
-      attemptSync(() => requireContributor(role)).pipe(
-        Effect.andThen(() => openContributorPullEffect(ctx, person, body, rid, leaseId)),
-        Effect.map(checkOpenedPull),
-      ),
-    updatePull: (person: number, role: string, rawPr: string, body: Body, rid: string) =>
-      attemptSync(() => {
-        requireContributor(role);
-        if (!/^[1-9]\d{0,9}$/.test(rawPr)) throw new ApiError("invalid-input", "pr");
-        return Number(rawPr);
-      }).pipe(
-        Effect.flatMap((pr) => updateContributorPullEffect(ctx, person, pr, body, rid)),
-        Effect.map(checkUpdatedPull),
-      ),
     reserve: (person: number, body: Body, rid: string) => attemptSync(() => reserved(reserveIds(ctx, person, body, rid))),
   };
 }
@@ -228,9 +182,6 @@ export const layer = (env: MutationEnv) => HttpApiBuilder.layer(api).pipe(
       .handleRaw("release", ({ params: { id } }) => run((a, b, rid) => service.release(a.person, id, b, rid)))
       .handleRaw("sourcingDone", ({ params: { id } }) => run((a, _, rid) => service.sourcingDone(a.person, id, rid)))
       .handleRaw("submit", ({ params: { id } }) => run((a, b, rid) => service.submit(a.person, id, b, rid)))
-      .handleRaw("openPull", () => run((a, b, rid) => service.openPull(a.person, a.session.role, b, rid)))
-      .handleRaw("openLeasePull", ({ params: { id } }) => run((a, b, rid) => service.openPull(a.person, a.session.role, b, rid, id)))
-      .handleRaw("updatePull", ({ params: { pr } }) => run((a, b, rid) => service.updatePull(a.person, a.session.role, pr, b, rid)))
       .handleRaw("reserve", () => run((a, b, rid) => service.reserve(a.person, b, rid)));
   }))),
   Layer.provide(Layer.succeed(LeaseWrites, makeLeaseWrites(env))),

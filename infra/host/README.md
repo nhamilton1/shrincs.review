@@ -79,7 +79,6 @@ Plain `KEY=VALUE` lines, no quotes, no secret values (install.sh refuses the fou
 | `CONTENT_STATE_DIR`, `CONTENT_SYNC_INTERVAL_SECONDS`, `CONTENT_SYNC_MIN_GAP_SECONDS`, `CONTENT_SYNC` | no | Content sync from main (ADR 0031); defaults in the unit / code, see below |
 | `ADMIN_HTTP_CONTROLS` | no | `1` serves `POST /api/v1/admin/control` and `GET /api/v1/admin/controls` over HTTP; default off (ADR 0030) |
 | `BROKER_REPORTER_FUNCTION_NAME`, `ISSUE_FILER` | no | Bug reports file through `<prefix>-broker-reporter` (bot App, `{issues: write}`); `ISSUE_FILER=0` turns filing off (manual fallback). Unset name: manual fallback |
-| `BROKER_PULLS_FUNCTION_NAME` | no | Fork PR submission (`POST /api/v1/pulls`) mints through `<prefix>-broker-pulls` (bot App, `{pull_requests: write, contents: read}`) |
 | `AUTO_REVIEW_FUNCTION_NAME`, `AUTO_REVIEW_MODEL`, `AUTO_REVIEW` | no | Automatic review (ADR 0035): `<prefix>-auto-reviewer` (tofu output `auto_reviewer_function_name`; added by hand, not by user data). `AUTO_REVIEW=0` turns it off. Unset name: off |
 | `RELEASE_VERSION`, `RELEASE_FILE` | no | Release shown in bug reports; the unit sets `RELEASE_FILE=/opt/shrincs/current/release.json` |
 | `PROTOCOL_VERSION`, `MINISIGN_PUBKEY`, `JOB_QUOTA_PER_DAY` (5), `SNAPSHOT_LOCK_DAYS` (30), `SECRETS_FETCH_ATTEMPTS` (8; backoff 2, 4, 8, 16, 30 s ...) | no | Overrides |

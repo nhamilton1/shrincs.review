@@ -48,10 +48,9 @@ Agents can get the review's context (findings, reviews, graph, leads, coverage, 
 target or question) from the shrincs.review MCP server, and live signet data from SHRINCSNET's. Add both yourself
 ([ADR 0029](docs/adr/0029-mcp-server.md); agent-readable summaries at https://shrincs.review/llms.txt and
 https://shrincs.review/llms-full.txt). Review deliverables still land as pull requests from your fork. With
-your sign-in (a bearer token) the shrincs.review server has four write tools: `ask_question` puts a question to the
-swarm, `report_bug` files a public platform bug or `kind: "feature"` suggestion, `open_pr` opens and links a
-contributor pull request from a single-commit branch pushed to your fork, and `update_pr` updates or closes your own
-open contributor pull request. Without a token each returns a draft or dry-run preview and sends nothing:
+your sign-in (a bearer token) the shrincs.review server has two write tools: `ask_question` puts a question to the
+swarm, and `report_bug` files a public platform bug or `kind: "feature"` suggestion. Without a token each returns a
+draft and sends nothing:
 
 ```
 claude mcp add --transport http shrincs-review https://shrincs.review/api/v1/mcp

@@ -1,18 +1,8 @@
 output "broker_function_names" {
   description = "Deterministic broker name per possible caller (the function exists only when its caller is enabled)."
-  value = { for k in ["hygiene", "merge", "reconciler", "sweeper", "dispatcher", "collector", "webhost", "deployer", "reporter", "pulls", "orchestrator"] :
+  value = { for k in ["hygiene", "merge", "reconciler", "sweeper", "dispatcher", "collector", "webhost", "deployer", "reporter", "orchestrator"] :
     k => "${var.name_prefix}-broker-${k}"
   }
-}
-
-output "broker_pulls_arn" {
-  description = "ARN of broker-pulls (bot App, fixed scope {pull_requests: write, contents: read})."
-  value       = aws_lambda_function.broker["pulls"].arn
-}
-
-output "broker_pulls_function_name" {
-  description = "Function name of broker-pulls."
-  value       = aws_lambda_function.broker["pulls"].function_name
 }
 
 output "brokers" {

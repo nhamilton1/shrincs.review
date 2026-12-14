@@ -141,7 +141,7 @@ describe("API host: private, no public ingress, reached only through a CloudFron
     expect(m).not.toBeNull();
     const keys = (m?.[1] ?? "").split("\n").filter((x) => x.includes("=")).map((l) => l.split("=")[0]?.trim() ?? "");
     const REQUIRED = ["API_PORT", "SITE_ORIGIN", "CONTENT_REPO", "PLATFORM_REPO", "AWS_REGION", "HTTPS_PROXY", "NO_PROXY", "BACKUP_BUCKET", "SITE_BUCKET", "SECRET_ARNS", "DB_PATH", "GITHUB_CLIENT_ID"];
-    const OPTIONAL = ["API_BASE", "CONTENT_ROOT", "PROTOCOL_VERSION", "MINISIGN_PUBKEY", "JOB_QUOTA_PER_DAY", "SNAPSHOT_LOCK_DAYS", "AWS_S3_US_EAST_1_REGIONAL_ENDPOINT", "CONTENT_STATE_DIR", "CONTENT_SYNC", "CONTENT_SYNC_INTERVAL_SECONDS", "CONTENT_SYNC_MIN_GAP_SECONDS", "BROKER_REPORTER_FUNCTION_NAME", "BROKER_PULLS_FUNCTION_NAME", "ISSUE_FILER"];
+    const OPTIONAL = ["API_BASE", "CONTENT_ROOT", "PROTOCOL_VERSION", "MINISIGN_PUBKEY", "JOB_QUOTA_PER_DAY", "SNAPSHOT_LOCK_DAYS", "AWS_S3_US_EAST_1_REGIONAL_ENDPOINT", "CONTENT_STATE_DIR", "CONTENT_SYNC", "CONTENT_SYNC_INTERVAL_SECONDS", "CONTENT_SYNC_MIN_GAP_SECONDS", "BROKER_REPORTER_FUNCTION_NAME", "ISSUE_FILER"];
     for (const k of REQUIRED) expect(keys, k).toContain(k);
     for (const k of keys) expect([...REQUIRED, ...OPTIONAL], k).toContain(k);
     // The secret names are never keys (install.sh refuses them); SECRET_ARNS names all four.
@@ -282,7 +282,8 @@ describe("Lambdas (shared contract)", () => {
   });
   it("brokers: one per caller, single-caller resource policy, the shared env names", () => {
     const b = code("modules/github-app-broker/main.tf");
-    for (const c of ["hygiene", "dispatcher", "collector", "merge", "reconciler", "sweeper", "webhost", "deployer", "reporter", "pulls", "orchestrator"]) expect(b).toMatch(new RegExp(`\\n\\s+${c}\\s+= \\{ enabled`));
+    for (const c of ["hygiene", "dispatcher", "collector", "merge", "reconciler", "sweeper", "webhost", "deployer", "reporter", "orchestrator"]) expect(b).toMatch(new RegExp(`\\n\\s+${c}\\s+= \\{ enabled`));
+    expect(b).not.toMatch(/\n\s+pulls\s+= \{/);
     expect(b).not.toMatch(/\n\s+backup\s+= \{/);
     for (const e of ["BROKER_SCOPE", "BROKER_APP", "KMS_KEY_ID", "GITHUB_APP_ID", "GITHUB_INSTALLATION_ID", "CONTENT_REPO"]) expect(b).toContain(e);
     expect(b).toMatch(/dispatcher\s+= \{[^\n]*permissions = \{ contents = "read" \}/);
@@ -299,9 +300,9 @@ describe("Lambdas (shared contract)", () => {
     expect(code("envs/prod/main.tf")).toMatch(/api_extra_domains = \["lambda\.\$\{var\.region\}\.amazonaws\.com"\]/);
     const w = code("modules/web-host/main.tf");
     expect(w).toMatch(/sid\s+= "BrokerReporter"\s+actions\s+= \["lambda:InvokeFunction"\]\s+resources = \[local\.broker_reporter_arn\]/);
-    expect(w).toMatch(/sid\s+= "BrokerPulls"\s+actions\s+= \["lambda:InvokeFunction"\]\s+resources = \[local\.broker_pulls_arn\]/);
+    expect(w).not.toMatch(/BrokerPulls|BROKER_PULLS_FUNCTION_NAME/);
+    expect(b).not.toMatch(/\bpulls\s*=/);
     expect(w).toMatch(/BROKER_REPORTER_FUNCTION_NAME\s+= var\.broker_reporter_function_name/);
-    expect(w).toMatch(/BROKER_PULLS_FUNCTION_NAME\s+= var\.broker_pulls_function_name/);
   });
   it("sweeper is in the base deploy (github-app-broker), hourly, with its own broker", () => {
     const b = code("modules/github-app-broker/main.tf");

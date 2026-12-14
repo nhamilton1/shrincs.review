@@ -60,28 +60,6 @@ Signed-off-by: Your Name <id+login@users.noreply.github.com>
 
 Amend and force-push your fork branch rather than adding commits.
 
-### Fork-only fine-grained tokens and opening PRs via the Task API (protocol 4.1 a, A12, 6.9)
-
-You do **not** need a classic `public_repo` token or full `gh auth login` to contribute. The recommended narrowest
-credential is a fine-grained personal access token scoped **solely to your fork** (`<login>/shrincs.review`) with
-`Contents: read and write` (add `Workflows: read and write` only if syncing workflow files on your fork). It carries
-zero repository-admin or organization-admin permissions, so owning an unrelated GitHub organisation does not trigger F10
-(working from an owner or admin account of `shrincsnet` in `governance/org-admins.yaml` remains forbidden).
-
-After pushing your single-commit branch to `<login>/shrincs.review`, open and link your PR in **one call** through the
-Task API (`POST /api/v1/pulls`, `POST /api/v1/leases/<lease_id>/open-pr`, or MCP `open_pr`), and edit or close your own
-open contributor PR with `PATCH /api/v1/pulls/<pr>` (or MCP `update_pr`):
-
-```sh
-curl -s -X POST https://shrincs.review/api/v1/pulls \
-  -H "Authorization: Bearer <access_token>" -H "Idempotency-Key: <uuid>" \
-  -H "Content-Type: application/json" \
-  -d '{"branch":"t/TASK-000101/000012","title":"TASK-000101 area-review: ...","body":"...","head_sha":"<40-hex-sha>"}'
-```
-
-The API verifies fork ownership, single-commit diff ahead of `main`, contributor branch naming (never `m/` or
-`orchestrator/`), lease ownership, and refuses any platform path before opening the PR and linking it to your lease.
-
 ## Branches and titles (01 §7.2)
 
 | PR | Branch in your fork | Title |

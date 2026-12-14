@@ -228,17 +228,6 @@ variable "broker_reporter_function_name" {
   type        = string
 }
 
-variable "broker_pulls_function_name" {
-  description = "broker-pulls (bot App, fixed scope {pull_requests: write, contents: read}): the API host opens fork PRs through it."
-  type        = string
-}
-
-variable "broker_pulls_arn" {
-  description = "Optional explicit ARN of broker-pulls; defaults to local.lambda_arn:var.broker_pulls_function_name."
-  type        = string
-  default     = ""
-}
-
 variable "enable_deployer_broker" {
   description = "The site-deployer may invoke broker-deployer after the public flip (see the github-app-broker variable of the same name)."
   type        = bool

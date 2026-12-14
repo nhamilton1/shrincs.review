@@ -26,7 +26,6 @@ locals {
   broker_webhost_arn  = var.enable_prelaunch_brokers ? "${local.lambda_arn}:${var.broker_webhost_function_name}" : null
   broker_deployer_arn = var.enable_prelaunch_brokers || var.enable_deployer_broker ? "${local.lambda_arn}:${var.broker_deployer_function_name}" : null
   broker_reporter_arn = "${local.lambda_arn}:${var.broker_reporter_function_name}"
-  broker_pulls_arn    = var.broker_pulls_arn != "" ? var.broker_pulls_arn : "${local.lambda_arn}:${var.broker_pulls_function_name}"
 
   # NO_PROXY must contain IMDS and the S3 gateway endpoint names (infra/host/install.sh checks it).
   # The global S3 names too: Litestream 0.3 (SDK Go v1) may address s3.amazonaws.com; with
@@ -66,7 +65,6 @@ locals {
     JOB_QUOTA_PER_DAY = tostring(var.job_quota_per_day)
     # Bug reports file through broker-reporter (issues: write); ISSUE_FILER set to 0 turns it off.
     BROKER_REPORTER_FUNCTION_NAME = var.broker_reporter_function_name
-    BROKER_PULLS_FUNCTION_NAME    = var.broker_pulls_function_name
     CONTENT_SYNC_MIN_GAP_SECONDS  = "25"
     SNAPSHOT_LOCK_DAYS            = tostring(var.snapshot_lock_days)
     # Read by the AWS SDK for Go v1 (Litestream 0.3): use s3.us-east-1.amazonaws.com, not the global endpoint.
@@ -1052,11 +1050,6 @@ data "aws_iam_policy_document" "api" {
     sid       = "BrokerReporter"
     actions   = ["lambda:InvokeFunction"]
     resources = [local.broker_reporter_arn]
-  }
-  statement {
-    sid       = "BrokerPulls"
-    actions   = ["lambda:InvokeFunction"]
-    resources = [local.broker_pulls_arn]
   }
 }
 

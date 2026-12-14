@@ -35,7 +35,6 @@ it.effect("uses checkout defaults, preserves credential bytes and redacts every 
       repoRoot: root, dbPath: join(root, "api", "data", "api.sqlite"),
       hostname: "0.0.0.0", port: 8080, autoReview: null, contentSync: undefined,
       broker: { functionName: null, issueFilerAbsence: "unconfigured" },
-      pullBroker: { functionName: null, pullOpenerAbsence: "unconfigured" },
       config: { jobQuotaPerDay: 5, adminHttpControls: false },
     });
     expect(settings.config.minisignKeys.length).toBeGreaterThan(0);
@@ -187,12 +186,10 @@ it.effect("preserves alias precedence, exact switches and broker reads when fili
       CONTENT_SYNC: "false", CONTENT_SYNC_MIN_GAP_SECONDS: "-3", CONTENT_SYNC_INTERVAL_SECONDS: "42.5",
       ADMIN_HTTP_CONTROLS: "1", JOB_QUOTA_PER_DAY: "0", MINISIGN_PUBKEY: "", SITE_ORIGIN: "https://example.test",
       AUTO_REVIEW: "0", AUTO_REVIEW_FUNCTION_NAME: "disabled", ISSUE_FILER: "0", BROKER_REPORTER_FUNCTION_NAME: "reader",
-      PULL_OPENER: "0", BROKER_PULLS_FUNCTION_NAME: "pulls-broker",
     }));
     expect(settings).toMatchObject({
       port: 0, dbPath: ":memory:", autoReview: null,
       broker: { functionName: "reader", issueFilerAbsence: "disabled" },
-      pullBroker: { functionName: null, pullOpenerAbsence: "disabled" },
       contentSync: { intervalSeconds: 42.5, minGapMs: 0 },
       config: { adminHttpControls: true, jobQuotaPerDay: 0, minisignPubkey: "", siteOrigin: "https://example.test" },
     });

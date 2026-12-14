@@ -6,7 +6,6 @@ import { autoReviewEnabled } from "./autoreview.ts";
 import { bootContentRoot, releaseInfo } from "./contentsync.ts";
 import { defaultConfig } from "./context.ts";
 import { issueFilerEnabled } from "./issuefiler.ts";
-import { pullOpenerEnabled } from "./pullopener.ts";
 
 const optional = (name: string) => Config.String(name).pipe(Config.withDefault(undefined));
 const optionalNumber = (name: string, valid: (value: number) => boolean) => Effect.gen(function* () {
@@ -98,17 +97,6 @@ const brokerConfig = Config.all({
   issueFilerAbsence: issueFilerEnabled(env) ? undefined : env.ISSUE_FILER === "0" ? "disabled" : "unconfigured",
 } as const)));
 
-const pullBrokerConfig = Config.all({
-  BROKER_PULLS_FUNCTION_NAME: optional("BROKER_PULLS_FUNCTION_NAME"),
-  PULL_OPENER: optional("PULL_OPENER"),
-}).pipe(Config.map((env) => {
-  const fn = pullOpenerEnabled(env);
-  return {
-    functionName: fn,
-    pullOpenerAbsence: fn ? undefined : env.PULL_OPENER === "0" ? "disabled" : "unconfigured",
-  } as const;
-}));
-
 /** Load API startup configuration from the chosen content checkout and the host's ConfigProvider. */
 export const loadApiConfig = Effect.gen(function* () {
   const releaseRoot = resolve((yield* optional("CONTENT_ROOT")) ?? join(import.meta.dirname, "..", ".."));
@@ -150,7 +138,6 @@ export const loadApiConfig = Effect.gen(function* () {
     } : undefined,
     autoReview: yield* reviewConfig,
     broker: yield* brokerConfig,
-    pullBroker: yield* pullBrokerConfig,
     githubClientId: yield* requiredSecret("GITHUB_CLIENT_ID"),
     githubClientSecret: yield* requiredSecret("GITHUB_CLIENT_SECRET"),
     githubReadToken: yield* Config.Redacted("GITHUB_APP_READ_TOKEN").pipe(Config.withDefault(undefined)),

@@ -43,9 +43,7 @@ locals {
     webhost        = { enabled = var.enable_prelaunch_brokers, app = "bot", caller = var.callers.webhost, mode = "installation-token", permissions = { contents = "read" } }
     deployer       = { enabled = var.enable_prelaunch_brokers || var.enable_deployer_broker, app = "bot", caller = var.callers.deployer, mode = "installation-token", permissions = { contents = "read" } }
     # API host bug reports (POST /api/v1/reports/bug, MCP report_bug): issues only, never pre-launch-gated.
-    reporter = { enabled = true, app = "bot", caller = var.callers.reporter, mode = "installation-token", permissions = { issues = "write" } }
-    # API host fork PR creation (POST /api/v1/pulls): bot App, fixed scope {pull_requests: write, contents: read} on content_repo.
-    pulls        = { enabled = true, app = "bot", caller = coalesce(var.callers.pulls, var.callers.reporter), mode = "installation-token", permissions = { pull_requests = "write", contents = "read" } }
+    reporter     = { enabled = true, app = "bot", caller = var.callers.reporter, mode = "installation-token", permissions = { issues = "write" } }
     orchestrator = { enabled = var.enable_orchestrator, app = "orchestrator", caller = var.callers.orchestrator, mode = "installation-token", permissions = { contents = "write", pull_requests = "write", issues = "write", discussions = "write" } }
     # broker-backup is disabled (owner decision): no caller exists.
   }
