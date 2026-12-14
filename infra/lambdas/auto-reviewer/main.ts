@@ -74,7 +74,12 @@ function getClients(region: string, base: string, secretArn: string) {
   if (!cachedClients || cachedClients.region !== region || cachedClients.base !== base) {
     const bedrock = new BedrockRuntimeClient({ region, maxAttempts: 4 });
     const secrets = new CachedSecretStore(new SecretsManagerClient({ region }));
-    const api = new TaskApiClient({ base, secret: () => secrets.getString(secretArn) });
+    const api = new TaskApiClient({
+      base, secret: () => secrets.getString(secretArn),
+      onPostEventTimeout: ({ phase, retryCount, timeoutMs, elapsedMs }) => {
+        console.warn(JSON.stringify({ msg: "auto_review.report_timeout", phase, retryCount, timeoutMs, elapsedMs }));
+      },
+    });
     cachedClients = { region, base, bedrock, secrets, api };
   }
   return cachedClients;

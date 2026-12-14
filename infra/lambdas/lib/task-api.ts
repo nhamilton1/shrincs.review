@@ -5,6 +5,7 @@
 // retry re-sends the SAME signed request (same timestamp + delivery); a 409 `duplicate-delivery` on a retry means the
 // earlier attempt was applied.
 import { randomUUID } from "node:crypto";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type {
   ApproverInvolvementRequest,
@@ -17,7 +18,7 @@ import type {
   ReassignablePage,
 } from "../../../checker/src/internal-dto.ts";
 import { signInternalNow } from "../../../checker/src/internal-hmac.ts";
-import { httpAttempt, HttpPortFailure, retryDelay, runHttpClient } from "./http-attempt.ts";
+import { httpAttempt, HttpAttemptTimeout, HttpPortFailure, retryDelay, runHttpClient } from "./http-attempt.ts";
 import type { FetchLike, Sleep } from "./ports.ts";
 
 export class TaskApiError extends Error {
@@ -43,6 +44,13 @@ export interface TaskApiClientOptions {
   timeoutMs?: number;
   retries?: number;
   now?: () => Date;
+  /** Synchronous, terminal signed event timeout only. Elapsed time includes retries but excludes signing. */
+  onPostEventTimeout?: (event: {
+    phase: "waiting_headers" | "reading_body";
+    retryCount: number;
+    timeoutMs: number;
+    elapsedMs: number;
+  }) => void;
 }
 
 // Empty and non-JSON responses both leave data absent, including on HTTP errors.
@@ -102,14 +110,18 @@ export class TaskApiClient {
         Object.assign(headers, signInternalNow(secret, body, { now: this.now(), delivery: o.delivery ?? randomUUID() }));
       }
 
+      const onTimeout = signed && method === "POST" && path === "/internal/events" ? this.o.onPostEventTimeout : undefined;
+      const started = onTimeout ? yield* Clock.monotonicTimeNanos : 0n;
+      let headersSeen = false;
       const send = httpAttempt(this.fetchFn, url.toString(), {
         method, headers, body: method === "GET" ? undefined : body, redirect: "manual",
-      }, this.timeoutMs);
+      }, this.timeoutMs, onTimeout ? { onHeaders: () => { headersSeen = true; } } : undefined);
       const sleep = this.o.sleep;
       let attempts = 0;
       const attempt = Effect.gen(function* () {
         const i = attempts++;
         if (i > 0) yield* retryDelay(250 * 2 ** (i - 1), sleep);
+        headersSeen = false;
         const { res, text } = yield* send;
         const data = parseTaskBody(text);
         if (res.ok) return { status: res.status, data: data as T, duplicate: false };
@@ -123,12 +135,27 @@ export class TaskApiClient {
 
       const replayable = method === "GET" || (signed &&
         ["/internal/events", "/internal/quotas/consume", "/internal/approvals/involvement"].includes(path));
-      if (!o.idempotent || !replayable || this.retries === 0) return yield* attempt;
-      return yield* Effect.retry(attempt, {
+      const request = !o.idempotent || !replayable || this.retries === 0 ? attempt : Effect.retry(attempt, {
         times: this.retries,
         while: (e) => e instanceof HttpPortFailure
           ? e.phase === "fetch" || e.phase === "body"
           : e.status >= 500 || e.status === 429,
+      });
+      if (!onTimeout) return yield* request;
+      return yield* Effect.tapError(request, (error) => {
+        if (!(error instanceof HttpAttemptTimeout)) return Effect.void;
+        return Effect.map(Clock.monotonicTimeNanos, (end) => {
+          try {
+            onTimeout({
+              phase: headersSeen ? "reading_body" : "waiting_headers",
+              retryCount: attempts - 1,
+              timeoutMs: this.timeoutMs,
+              elapsedMs: Number((end - started) / 1_000_000n),
+            });
+          } catch {
+            // A broken diagnostic sink must not replace the original rejection.
+          }
+        });
       });
     });
   }

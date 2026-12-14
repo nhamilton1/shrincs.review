@@ -7,6 +7,13 @@ export class HttpPortFailure {
   constructor(readonly phase: "fetch" | "body" | "token" | "sleep" | "decode", readonly cause: unknown) {}
 }
 
+/** Only the local HTTP attempt deadline, never a timeout reported by a port. */
+export class HttpAttemptTimeout extends HttpPortFailure {
+  constructor() {
+    super("fetch", new DOMException("HTTP request timed out", "TimeoutError"));
+  }
+}
+
 /** Preserve original exceptions (including identity) for existing Promise consumers. */
 export function runHttpClient<A, E>(program: Effect.Effect<A, E>) {
   return Effect.runPromise(Effect.mapError(program, (e) => e instanceof HttpPortFailure ? e.cause : e));
@@ -76,7 +83,7 @@ export function httpAttempt(fetchFn: FetchLike, url: string, init: RequestInit, 
     Effect.scoped,
     Effect.timeoutOrElse({
       duration: timeoutMs,
-      orElse: () => Effect.fail(new HttpPortFailure("fetch", new DOMException("HTTP request timed out", "TimeoutError"))),
+      orElse: () => Effect.fail(new HttpAttemptTimeout()),
     }),
   );
 }
