@@ -86,13 +86,19 @@ export class Sweeper {
     return s;
   }
 
-  async run(): Promise<SweepResult> {
+  run(): Promise<SweepResult> {
+    // Unwrap port failures only after budget handling, even if a port rejects with the same tag.
+    return Effect.runPromise(Effect.gen({ self: this }, this.sweep).pipe(Effect.mapError((e) => e.cause)));
+  }
+
+  private *sweep() {
     const now = this.d.now();
     const day = now.toISOString().slice(0, 10);
-    const st = this.loadState(await this.d.state.getObject(), day);
+    const raw = yield* Effect.tryPromise(() => this.d.state.getObject());
+    const st = this.loadState(raw, day);
     const res: SweepResult = { phase: st.phase, done: st.phase === "done", relabelled: 0, warned: [], closed: [], calls: 0 };
     if (res.done) return res;
-    const save = () => this.d.state.putObject(JSON.stringify(st));
+    const save = Effect.tryPromise(() => this.d.state.putObject(JSON.stringify(st)));
     // Keep pages and writes serial: each dispatch consumes budget and a close shifts pagination.
     const scan = Effect.gen({ self: this }, function* () {
       if (st.phase === "discussions") {
@@ -105,11 +111,11 @@ export class Sweeper {
           for (const disc of page.nodes) res.relabelled += yield* this.discussion(disc, byId);
           if (!page.hasNextPage || !page.endCursor) break;
           st.cursor = page.endCursor;
-          yield* Effect.tryPromise(save);
+          yield* save;
         }
         st.phase = "prs";
         st.cursor = "1";
-        yield* Effect.tryPromise(save);
+        yield* save;
       }
       if (st.phase === "prs") {
         for (;;) {
@@ -120,20 +126,19 @@ export class Sweeper {
           const closedHere = pulls.filter((p) => res.closed.some((c) => c.pr === p.number)).length;
           if (pulls.length < this.d.config.pageSize) break;
           st.cursor = String(closedHere > 0 ? pageNo : pageNo + 1);
-          yield* Effect.tryPromise(save);
+          yield* save;
         }
         st.phase = "done";
         st.cursor = undefined;
       }
     });
-    try {
-      await Effect.runPromise(scan.pipe(
-        Effect.catchTag("Sweeper.OutOfBudget", () => Effect.void),
-        Effect.mapError((e) => e.cause),
-      ));
-    } finally {
-      await save();
-    }
+    yield* scan.pipe(
+      Effect.catchTag("Sweeper.OutOfBudget", () => Effect.void),
+      // Save even on a scan defect. As in JS finally, a failed checkpoint wins.
+      Effect.exit,
+      Effect.tap(() => save),
+      Effect.flatten,
+    );
     res.phase = st.phase;
     res.done = st.phase === "done";
     res.calls = this.calls;
