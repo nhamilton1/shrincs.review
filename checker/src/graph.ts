@@ -32,8 +32,11 @@ export function nodeRecords(repo: RepoContent): RecordFile<unknown>[] {
   ] as RecordFile<unknown>[];
 }
 
+const EMPTY_ARR: never[] = [];
+
 function asArray<T>(v: unknown): T[] {
-  return Array.isArray(v) ? (v.filter((x) => x && typeof x === "object") as T[]) : [];
+  if (!Array.isArray(v) || v.length === 0) return EMPTY_ARR;
+  return v.filter((x) => x && typeof x === "object") as T[];
 }
 
 /** Index nodes by ID. Reports `id.duplicate` when two files claim one ID (REQ-1101 uniqueness). */

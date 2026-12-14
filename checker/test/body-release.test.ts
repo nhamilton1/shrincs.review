@@ -8,6 +8,7 @@ import { join } from "node:path";
 import * as Effect from "effect/Effect";
 import { stringify } from "yaml";
 import { afterEach, expect, it } from "vitest";
+import { FrontMatterError, parseFrontMatter } from "../src/frontmatter.ts";
 import type { Issue } from "../src/issues.ts";
 import { loadRepo } from "../src/loader.ts";
 import { loadPolicy } from "../src/policy.ts";
@@ -68,7 +69,7 @@ it("reports the same issues in the same order as validating the full loaded tree
   const released: Issue[] = [];
   const streamed = streamChecksWhileLoading(await Effect.runPromise(loadPinData(root).pipe(Effect.provide(checkoutLayer))), policy);
   const repo = await Effect.runPromise(loadCheckout(root, { issues: released, order: "cli", onRecord: streamed.onRecord }).pipe(Effect.provide(checkoutLayer)));
-  released.push(...validateContent(repo, policy, { prechecked: streamed.results }));
+  released.push(...validateContent(repo, policy, { prechecked: streamed.results, pinIssuesByPath: streamed.pinIssuesByPath }));
 
   expect(released).toEqual(kept);
   const rules = kept.map((i) => i.rule);
@@ -99,7 +100,7 @@ it("a pin list that differs from the load's would change the quote result (the t
   const policy = loadPolicy(root);
   const streamed = streamChecksWhileLoading([], policy);
   const repo = await Effect.runPromise(loadCheckout(root, { issues: [], order: "cli", onRecord: streamed.onRecord }).pipe(Effect.provide(checkoutLayer)));
-  expect(validateContent(repo, policy, { prechecked: streamed.results }).filter((i) => i.rule === "quote.too-long")).toHaveLength(2);
+  expect(validateContent(repo, policy, { prechecked: streamed.results, pinIssuesByPath: streamed.pinIssuesByPath }).filter((i) => i.rule === "quote.too-long")).toHaveLength(2);
 });
 
 it("an exception thrown by onRecord fails the load instead of becoming a schema.front-matter issue", async () => {
@@ -117,4 +118,11 @@ it("an exception thrown by onRecord fails the load instead of becoming a schema.
     ),
   ).rejects.toThrow("hook boom");
   expect(issues.map((i) => i.message)).not.toContain("hook boom");
+});
+
+it("parseFrontMatter still rejects duplicate keys, aliases and non-mapping roots under the fast YAML path", () => {
+  expect(() => parseFrontMatter("---\na: 1\na: 2\n---\nbody\n", "dup.md")).toThrow(FrontMatterError);
+  expect(() => parseFrontMatter("---\nnested:\n  x: 1\n  x: 2\n---\nbody\n", "dup-nested.md")).toThrow(FrontMatterError);
+  expect(() => parseFrontMatter("---\na: &ref [1]\nb: *ref\n---\nbody\n", "alias.md")).toThrow(FrontMatterError);
+  expect(() => parseFrontMatter("---\n- a\n- b\n---\nbody\n", "seq.md")).toThrow(FrontMatterError);
 });

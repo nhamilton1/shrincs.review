@@ -12,8 +12,8 @@ import { lintQuotes, type QuotesPolicy } from "./lint-quotes.ts";
 import { checkCycles, checkLinks, checkRequiredLinks } from "./links.ts";
 import { loadRepo } from "./loader.ts";
 import type { RecordCache } from "./record-cache.ts";
-import type { PinFrontMatter, RecordFile, RepoContent, Tier } from "./model.ts";
-import { checkBaselineCurrent, checkPinCitations } from "./pins.ts";
+import type { PinFrontMatter, PinRef, RecordFile, RepoContent, Tier } from "./model.ts";
+import { buildPinMap, checkBaselineCurrent, checkNodePinCitations, checkPinCitations } from "./pins.ts";
 import { GENERATED_TASK_ID_FLOOR } from "./ids.ts";
 import { loadPolicy, type Policy } from "./policy.ts";
 import { nodeKindOf, validateRecord, type RecordKind } from "./schema.ts";
@@ -49,11 +49,23 @@ export interface PrecheckedRecord {
   quotes: Issue[];
   subagents: Issue[];
   plainWriting?: Issue[];
+  pinCitations?: Issue[];
 }
 
+const EMPTY_ISSUES: Issue[] = [];
+const EMPTY_PRECHECKED: PrecheckedRecord = {
+  schema: EMPTY_ISSUES,
+  content: EMPTY_ISSUES,
+  quotes: EMPTY_ISSUES,
+  subagents: EMPTY_ISSUES,
+  plainWriting: EMPTY_ISSUES,
+  pinCitations: EMPTY_ISSUES,
+};
+
 /**
- * Strip front-matter fields that are only read by per-record checks (validateRecord, subagentFlags, plainWriting)
- * so cross-record checks keep only what they actually inspect. Must only be called after per-record checks finish.
+ * Strip front-matter fields that are only read by per-record checks (validateRecord, subagentFlags, plainWriting,
+ * checkNodePinCitations) so cross-record checks keep only what they actually inspect. Must only be called after
+ * per-record checks finish.
  */
 function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unknown> {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return raw as Record<string, unknown>;
@@ -68,24 +80,18 @@ function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unkn
   copy("type");
   copy("baseline");
   if (Array.isArray(d.links)) {
-    out.links = d.links.map((l) =>
-      l && typeof l === "object" && !Array.isArray(l)
-        ? { type: (l as Record<string, unknown>).type, target: (l as Record<string, unknown>).target }
-        : l,
-    );
+    if (d.links.length > 0) {
+      out.links = d.links.map((l) =>
+        l && typeof l === "object" && !Array.isArray(l)
+          ? { type: (l as Record<string, unknown>).type, target: (l as Record<string, unknown>).target }
+          : l,
+      );
+    }
   } else copy("links");
-  if (Array.isArray(d.pins)) {
-    out.pins = d.pins.map((p) => {
-      if (!p || typeof p !== "object" || Array.isArray(p)) return p;
-      const o = p as Record<string, unknown>;
-      const slim: Record<string, unknown> = {};
-      if (o.pin !== undefined) slim.pin = o.pin;
-      if (o.path !== undefined) slim.path = o.path;
-      if (o.blob !== undefined) slim.blob = o.blob;
-      if (o.permalink !== undefined) slim.permalink = o.permalink;
-      return slim;
-    });
-  } else copy("pins");
+  // checkNodePinCitations already ran during load; only `implementation` still needs `pins.length > 0` in checkRequiredLinks.
+  if (kind === "implementation" && Array.isArray(d.pins) && d.pins.some((p) => p && typeof p === "object")) {
+    out.pins = [{}];
+  }
   // follow-ups.ts inspects follow_ups on every non-withdrawal/non-person record (including disallowed kinds).
   if (d.follow_ups !== undefined) {
     out.follow_ups = d.follow_ups;
@@ -138,32 +144,49 @@ function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unkn
 }
 
 /**
- * A loadCheckout `onRecord` hook that keeps memory bounded on a full validation: it runs every per-record check
- * (schema, content lint, quote lint, subagents, finding plain-writing) as soon as each record is parsed, drops its
- * body, and compacts its front matter to only the fields cross-record checks read. Pass `results` to validateContent
- * as `prechecked`; the issues and their order are identical to validating the full loaded tree.
+ * A loader `onRecord` hook that keeps memory bounded on a full validation: it runs every per-record check
+ * (schema, content lint, quote lint, subagents, finding plain-writing, pin citations) as soon as each record is
+ * parsed, drops its body, and compacts its front matter to only the fields cross-record checks read. Pass `results`
+ * to validateContent as `prechecked`; the issues and their order are identical to validating the full loaded tree.
  */
 export function streamChecksWhileLoading(pins: PinFrontMatter[], policy: Policy) {
   const results = new WeakMap<RecordFile<unknown>, PrecheckedRecord>();
+  const pinIssuesByPath = new Map<string, Issue[]>();
+  const pinMap = buildPinMap(pins);
   const quotes = policy.quotes as unknown as QuotesPolicy;
   const onRecord = (rec: RecordFile<unknown>, kind: RecordKind | undefined) => {
     if (!kind) return;
-    const d = rec.data as { created?: unknown; title?: unknown } | undefined;
-    const pre: PrecheckedRecord = {
-      schema: validateRecord(kind, rec),
-      content: lintContent(rec.body, rec.path, policy.contentLint),
-      quotes: lintQuotes(rec.body, rec.path, pins, quotes),
-      subagents: subagentFlags(rec),
-      plainWriting:
-        kind === "finding"
-          ? checkPlainWriting(rec.path, String(d?.created ?? ""), typeof d?.title === "string" ? d.title : "", rec.body)
-          : undefined,
-    };
-    results.set(rec, pre);
+    const d = rec.data as { created?: unknown; title?: unknown; baseline?: unknown; pins?: unknown } | undefined;
+    const schema = validateRecord(kind, rec);
+    const content = lintContent(rec.body, rec.path, policy.contentLint);
+    const quoteIss = lintQuotes(rec.body, rec.path, pins, quotes);
+    const subagents = subagentFlags(rec);
+    const plainWriting =
+      kind === "finding"
+        ? checkPlainWriting(rec.path, String(d?.created ?? ""), typeof d?.title === "string" ? d.title : "", rec.body)
+        : undefined;
+    let pinCitations: Issue[] | undefined;
+    if (kind !== "baseline-pin" && kind !== "person" && kind !== "withdrawal" && Array.isArray(d?.pins) && d.pins.length > 0) {
+      const refs = d.pins.filter((x) => x && typeof x === "object") as PinRef[];
+      pinCitations = checkNodePinCitations(rec.path, typeof d.baseline === "string" ? d.baseline : undefined, refs, pinMap);
+      if (pinCitations.length > 0) pinIssuesByPath.set(rec.path, pinCitations);
+    }
+    if (schema.length || content.length || quoteIss.length || subagents.length || (plainWriting && plainWriting.length) || (pinCitations && pinCitations.length)) {
+      results.set(rec, {
+        schema: schema.length ? schema : EMPTY_ISSUES,
+        content: content.length ? content : EMPTY_ISSUES,
+        quotes: quoteIss.length ? quoteIss : EMPTY_ISSUES,
+        subagents: subagents.length ? subagents : EMPTY_ISSUES,
+        plainWriting: plainWriting ? (plainWriting.length ? plainWriting : EMPTY_ISSUES) : undefined,
+        pinCitations: pinCitations ? (pinCitations.length ? pinCitations : EMPTY_ISSUES) : EMPTY_ISSUES,
+      });
+    } else {
+      results.set(rec, EMPTY_PRECHECKED);
+    }
     rec.body = "";
     rec.data = compactFrontMatter(kind, rec.data);
   };
-  return { results, onRecord };
+  return { results, pinIssuesByPath, onRecord };
 }
 
 export interface ValidateOptions {
@@ -174,6 +197,8 @@ export interface ValidateOptions {
   cache?: RecordCache;
   /** Per-record checks already run while loading, for records whose body/front matter were compacted (streamChecksWhileLoading). */
   prechecked?: WeakMap<RecordFile<unknown>, PrecheckedRecord>;
+  /** Pin-citation issues already computed during streaming load (keyed by repo-relative path). */
+  pinIssuesByPath?: ReadonlyMap<string, Issue[]>;
 }
 
 /** All checks over loaded content. Pure apart from `checkBaselineCurrent`'s directory probe. */
@@ -260,11 +285,21 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   issues.push(...checkBaselineCurrent(repo));
   const index = indexRepo(repo);
   issues.push(...index.issues);
-  issues.push(...checkPinCitations(repo, index));
-  const { issues: linkIssues, links } = checkLinks(index, policy);
-  issues.push(...linkIssues);
-  issues.push(...checkCycles(links, policy, index));
-  issues.push(...checkRequiredLinks(index, links));
+  if (opts.pinIssuesByPath) {
+    for (const n of index.nodes.values()) {
+      if (n.type === "baseline-pin") continue;
+      const pinIss = opts.pinIssuesByPath.get(n.path);
+      if (pinIss) issues.push(...pinIss);
+    }
+  } else {
+    issues.push(...checkPinCitations(repo, index));
+  }
+  {
+    const { issues: linkIssues, links } = checkLinks(index, policy);
+    issues.push(...linkIssues);
+    issues.push(...checkCycles(links, policy, index));
+    issues.push(...checkRequiredLinks(index, links));
+  }
   issues.push(...validateFollowUps(repo, policy, index));
   issues.push(...checkImplementerContext(repo, opts.implementerContext));
   return issues;

@@ -4,6 +4,7 @@ import { parse as parseYaml } from "yaml";
 import { parseFrontMatter } from "./frontmatter.ts";
 import { err, type Issue } from "./issues.ts";
 import type { RecordCache } from "./record-cache.ts";
+import { nodeKindOf, type RecordKind } from "./schema.ts";
 import type {
   CommonFrontMatter, DecisionFrontMatter, FindingBundle, FindingFrontMatter, GovernanceRoster, GraveyardFrontMatter,
   LeadFrontMatter, PersonFile, PinFrontMatter, RecordFile, RepoContent, ReviewFrontMatter, TaskFrontMatter,
@@ -52,19 +53,51 @@ export function readRecord<F>(root: string, abs: string, cache?: RecordCache): R
   return cache ? cache.record(rel, text, parse) : parse();
 }
 
+export type OnRecordHook = (rec: RecordFile<unknown>, kind: RecordKind | undefined) => void;
+
+const PIN_FILE = /^PIN-R\d+-.+\.md$/;
+
+/** Read only the front matter of baseline pin files, skipping malformed ones (reported by loadRepo). */
+export function loadPinDataSync(root: string): PinFrontMatter[] {
+  const out: PinFrontMatter[] = [];
+  for (const abs of walk(join(root, "baseline"), nameMatches(PIN_FILE))) {
+    try {
+      const rel = repoPath(root, abs);
+      out.push(parseFrontMatter(readFileSync(abs, "utf8"), rel).data as unknown as PinFrontMatter);
+    } catch {
+      // reported by loadRepo
+    }
+  }
+  return out;
+}
+
 /**
  * Optional sink: when the caller passes an issue list, malformed files are reported there (rule `schema.front-matter`)
  * and skipped instead of aborting the whole load. Without a sink the loader throws, as before.
  */
-function tryRead<F>(root: string, abs: string, issues?: Issue[], cache?: RecordCache): RecordFile<F>[] {
-  if (!issues) return [readRecord<F>(root, abs, cache)];
-  try {
-    return [readRecord<F>(root, abs, cache)];
-  } catch (e) {
-    const rel = repoPath(root, abs);
-    issues.push(err(rel, "schema.front-matter", (e as Error).message.replace(`${rel}: `, "")));
-    return [];
+function tryRead<F>(
+  root: string,
+  abs: string,
+  issues?: Issue[],
+  cache?: RecordCache,
+  onRecord?: OnRecordHook,
+  kindOf?: RecordKind | ((path: string) => RecordKind | undefined),
+): RecordFile<F>[] {
+  let rec: RecordFile<F>;
+  if (!issues) {
+    rec = readRecord<F>(root, abs, cache);
+  } else {
+    try {
+      rec = readRecord<F>(root, abs, cache);
+    } catch (e) {
+      const rel = repoPath(root, abs);
+      issues.push(err(rel, "schema.front-matter", (e as Error).message.replace(`${rel}: `, "")));
+      return [];
+    }
   }
+  // Outside the parse try: a failing hook is a command failure, never a front-matter issue of this file.
+  if (onRecord) onRecord(rec as RecordFile<unknown>, typeof kindOf === "function" ? kindOf(rec.path) : kindOf);
+  return [rec];
 }
 
 /**
@@ -77,9 +110,9 @@ export async function loadRepoAsync(root: string, issues?: Issue[], yieldEvery =
   return runRepoLoad(root, issues, yieldEvery);
 }
 
-function recordReader(root: string, issues?: Issue[], cache?: RecordCache) {
-  return <F>(dir: string, re: RegExp): RecordFile<F>[] =>
-    walk(join(root, dir), nameMatches(re)).flatMap((p) => tryRead<F>(root, p, issues, cache));
+function recordReader(root: string, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook) {
+  return <F>(dir: string, re: RegExp, kindOf?: RecordKind | ((path: string) => RecordKind | undefined)): RecordFile<F>[] =>
+    walk(join(root, dir), nameMatches(re)).flatMap((p) => tryRead<F>(root, p, issues, cache, onRecord, kindOf));
 }
 
 /** Governance files in diagnostic order, shared by synchronous and concurrent reads. */
@@ -122,8 +155,8 @@ export function loadGovernance(root: string, issues?: Issue[]): GovernanceRoster
   return parseGovernance(governancePaths(root), (path) => existsSync(path) ? readFileSync(path, "utf8") : undefined, issues);
 }
 
-export function loadFindings(root: string, issues?: Issue[], cache?: RecordCache): FindingBundle[] {
-  const records = recordReader(root, issues, cache);
+export function loadFindings(root: string, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook): FindingBundle[] {
+  const records = recordReader(root, issues, cache, onRecord);
   const base = join(root, "findings");
   if (!existsSync(base)) return [];
   const out: FindingBundle[] = [];
@@ -133,14 +166,14 @@ export function loadFindings(root: string, issues?: Issue[], cache?: RecordCache
     const findingPath = join(dir, "finding.md");
     if (!existsSync(findingPath)) continue;
     const withdrawalPath = join(dir, "withdrawal.md");
-    const findingRec = tryRead<FindingFrontMatter>(root, findingPath, issues, cache)[0];
+    const findingRec = tryRead<FindingFrontMatter>(root, findingPath, issues, cache, onRecord, "finding")[0];
     if (!findingRec) continue;
     out.push({
       dir: repoPath(root, dir),
       finding: findingRec,
-      reviews: records<ReviewFrontMatter>(relative(root, join(dir, "reviews")), /^REV-\d+\.md$/),
-      decisions: records<DecisionFrontMatter>(relative(root, join(dir, "decisions")), /^DEC-\d+\.md$/),
-      withdrawal: existsSync(withdrawalPath) ? tryRead<WithdrawalFrontMatter>(root, withdrawalPath, issues, cache)[0] : undefined,
+      reviews: records<ReviewFrontMatter>(relative(root, join(dir, "reviews")), /^REV-\d+\.md$/, "review"),
+      decisions: records<DecisionFrontMatter>(relative(root, join(dir, "decisions")), /^DEC-\d+\.md$/, "decision"),
+      withdrawal: existsSync(withdrawalPath) ? tryRead<WithdrawalFrontMatter>(root, withdrawalPath, issues, cache, onRecord, "withdrawal")[0] : undefined,
       evidence: walk(join(dir, "evidence"), () => true).map((p) => repoPath(root, p)),
     });
   }
@@ -152,40 +185,44 @@ export function loadFindings(root: string, issues?: Issue[], cache?: RecordCache
  * unless `issues` is given, in which case malformed files are reported there and skipped. With a `cache`, files
  * whose text was parsed before (by this cache) are not parsed again, and the records returned are shared and frozen.
  */
-export function loadRepo(root: string, issues?: Issue[], cache?: RecordCache): RepoContent {
-  if (!cache) return loadRepoWith(root, issues);
+export function loadRepo(root: string, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook): RepoContent {
+  if (!cache) return loadRepoWith(root, issues, undefined, onRecord);
   cache.beginLoad();
   try {
-    return loadRepoWith(root, issues, cache);
+    return loadRepoWith(root, issues, cache, onRecord);
   } finally {
     cache.endLoad();
   }
 }
 
-function loadRepoWith(root: string, issues?: Issue[], cache?: RecordCache): RepoContent {
-  const records = recordReader(root, issues, cache);
+function loadRepoWith(root: string, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook): RepoContent {
+  const records = recordReader(root, issues, cache, onRecord);
   const currentPath = join(root, "baseline", "CURRENT");
   const baselineCurrent = existsSync(currentPath) ? readFileSync(currentPath, "utf8").trim() : "R0";
   const nodes = [
-    ...records<CommonFrontMatter>("graph", /^(CON|SPC|COD|IMP|QST)-.+\.md$/),
-    ...records<CommonFrontMatter>("explainer/modules", /^EXP-.+\.md$/),
-    ...records<CommonFrontMatter>("proofs/registry", /^PRF-.+\.md$/),
-    ...records<CommonFrontMatter>("crosstest/vectors", /^TVS-.+\.md$/),
-    ...walk(join(root, "crosstest/adapters"), isAdapterRecord).map((p) => readRecord<CommonFrontMatter>(root, p, cache)),
+    ...records<CommonFrontMatter>("graph", /^(CON|SPC|COD|IMP|QST)-.+\.md$/, nodeKindOf),
+    ...records<CommonFrontMatter>("explainer/modules", /^EXP-.+\.md$/, nodeKindOf),
+    ...records<CommonFrontMatter>("proofs/registry", /^PRF-.+\.md$/, nodeKindOf),
+    ...records<CommonFrontMatter>("crosstest/vectors", /^TVS-.+\.md$/, nodeKindOf),
+    ...walk(join(root, "crosstest/adapters"), isAdapterRecord).map((p) => {
+      const rec = readRecord<CommonFrontMatter>(root, p, cache);
+      if (onRecord) onRecord(rec as RecordFile<unknown>, nodeKindOf(rec.path));
+      return rec;
+    }),
   ];
   return {
     root,
     baselineCurrent,
-    pins: records<PinFrontMatter>("baseline", /^PIN-R\d+-.+\.md$/),
-    tasks: records<TaskFrontMatter>("tasks", /^TASK-\d+\.md$/),
-    findings: loadFindings(root, issues, cache),
-    reviews: records<ReviewFrontMatter>("reviews", /^REV-\d+\.md$/),
-    decisions: records<DecisionFrontMatter>("decisions", /^DEC-\d+\.md$/),
-    leads: records<LeadFrontMatter>("leads", /^LEAD-\d+\.md$/),
-    graveyard: records<GraveyardFrontMatter>("graveyard", /^GRV-\d+\.md$/),
+    pins: records<PinFrontMatter>("baseline", PIN_FILE, "baseline-pin"),
+    tasks: records<TaskFrontMatter>("tasks", /^TASK-\d+\.md$/, "task"),
+    findings: loadFindings(root, issues, cache, onRecord),
+    reviews: records<ReviewFrontMatter>("reviews", /^REV-\d+\.md$/, "review"),
+    decisions: records<DecisionFrontMatter>("decisions", /^DEC-\d+\.md$/, "decision"),
+    leads: records<LeadFrontMatter>("leads", /^LEAD-\d+\.md$/, "lead"),
+    graveyard: records<GraveyardFrontMatter>("graveyard", /^GRV-\d+\.md$/, "graveyard"),
     nodes,
-    coverage: records<Record<string, unknown>>("findings/coverage", /^COV-.+\.md$/),
-    people: records<PersonFile>("people", /^u\d+\.md$/),
+    coverage: records<Record<string, unknown>>("findings/coverage", /^COV-.+\.md$/, "coverage"),
+    people: records<PersonFile>("people", /^u\d+\.md$/, "person"),
     governance: loadGovernance(root, issues),
   };
 }

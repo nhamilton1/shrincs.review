@@ -182,7 +182,17 @@ export function normaliseText(s: string): string {
 
 /** Distinct words of three or more characters (drops "a", "of", "to", "in", ...). */
 export function tokens(s: string): Set<string> {
-  return new Set(normaliseText(s).split(" ").filter((w) => [...w].length >= 3));
+  return tokensFromNorm(normaliseText(s));
+}
+
+function tokensFromNorm(norm: string): Set<string> {
+  const out = new Set<string>();
+  if (!norm) return out;
+  for (const w of norm.split(" ")) {
+    // A UTF-16 string shorter than 3 code units has < 3 code points; >= 6 code units always has >= 3 code points.
+    if (w.length >= 6 || (w.length >= 3 && [...w].length >= 3)) out.add(w);
+  }
+  return out;
 }
 
 export function jaccard(a: Set<string>, b: Set<string>): number {
@@ -193,16 +203,13 @@ export function jaccard(a: Set<string>, b: Set<string>): number {
 }
 
 /**
- * A text's normal form and, once asked for, its token set. The dedupe pass compares every follow-up with every piece
- * of open work, so each text takes part in thousands of comparisons: with 407 follow-ups and 1,320 tasks that was
- * about 1.4 million calls of `similar`, each normalising both texts twice, and 89% of `bun run validate`.
+ * A text's normal form and, once asked for, its token set. Used by standalone `similar()` calls.
  */
 interface Prepared {
   norm: string;
   toks?: Set<string>;
 }
 const PREPARED = new Map<string, Prepared>();
-/** A long-lived process (the API, a warm Lambda) starts again from empty at this size. */
 const PREPARED_MAX = 20_000;
 
 function prepared(s: string): Prepared {
@@ -217,7 +224,7 @@ function prepared(s: string): Prepared {
 
 /** The same set `tokens(s)` returns. Shared between calls: callers only read it. */
 function tokensOf(p: Prepared): Set<string> {
-  return (p.toks ??= new Set(p.norm.split(" ").filter((w) => [...w].length >= 3)));
+  return (p.toks ??= tokensFromNorm(p.norm));
 }
 
 /** Two texts are duplicates when equal after normalisation, or (both long enough) token-Jaccard ≥ the threshold. */
@@ -229,78 +236,132 @@ export function similar(a: string, b: string, p: FollowUpPolicy = DEFAULT_FOLLOW
   const ta = tokensOf(pa);
   const tb = tokensOf(pb);
   if (ta.size < p.min_tokens || tb.size < p.min_tokens) return false;
-  // The shared words are at most the smaller set and the union is at least the larger, so the score cannot exceed
-  // smaller / larger. Most pairs of unrelated texts stop here, without a pass over either set. With 13,319 tasks
-  // (2026-12-13) the pass over every pair was 7 of the 14 s `validateContent` took.
   const small = Math.min(ta.size, tb.size);
   const large = Math.max(ta.size, tb.size);
   if (small / large < p.similarity) return false;
   return jaccard(ta, tb) >= p.similarity;
 }
 
+/** Jaccard similarity of two sorted distinct integer token-ID slices (no allocations). */
+function jaccardSortedSlice(a: readonly number[], a0: number, a1: number, b: readonly number[], b0: number, b1: number): number {
+  const la = a1 - a0;
+  const lb = b1 - b0;
+  if (la === 0 && lb === 0) return 1;
+  let i = a0, j = b0, inter = 0;
+  while (i < a1 && j < b1) {
+    const x = a[i]!, y = b[j]!;
+    if (x === y) { inter++; i++; j++; }
+    else if (x < y) i++;
+    else j++;
+  }
+  return inter / (la + lb - inter);
+}
+
 /**
  * Finds, among the texts added so far, the ones `similar` to a given text, without comparing it to each of them.
- * `validateFollowUps` compared every follow-up with every piece of open work: 1,177 follow-ups against 13,319 tasks
- * on 2026-12-13, tens of millions of calls and 10 of the 14 s `validateContent` took, growing with both numbers.
- *
- * It gives exactly the answers a loop over `similar` gives. A text that is similar has the same normal form, or
- * shares at least `ceil(similarity * n)` of the query's `n` words (the shared words are at least `similarity` times
- * the union, and the union holds all `n`). So it holds at least one of any `n - ceil(similarity * n) + 1` of them: only
- * texts listed under that many of the query's words, the rarest ones, are candidates, and `similar` itself decides
- * each candidate.
+ * Stores all texts' distinct token IDs in one flat array of interned word IDs instead of retaining tens of thousands
+ * of `Set<string>` or typed-array objects.
  */
 export class SimilarTexts {
-  private readonly texts: string[] = [];
+  private readonly norms: string[] = [];
+  private readonly tokenBuf: number[] = [];
+  private readonly tokenOff: number[] = [0];
   private readonly owners: number[] = [];
+  private readonly wordToId = new Map<string, number>();
   private readonly byNorm = new Map<string, number[]>();
-  private readonly byToken = new Map<string, number[]>();
+  private readonly byToken: number[][] = [];
   /** With no usable threshold or word minimum the shortcut above does not hold: compare with everything. */
   private readonly exhaustive: boolean;
   constructor(private readonly p: FollowUpPolicy = DEFAULT_FOLLOW_UP_POLICY) {
     this.exhaustive = !(p.similarity > 0 && p.similarity <= 1 && p.min_tokens >= 1);
   }
 
+  private matches(idx: number, qNorm: string, qIds: number[]): boolean {
+    const tNorm = this.norms[idx]!;
+    if (!tNorm || !qNorm) return false;
+    if (tNorm === qNorm) return true;
+    const t0 = this.tokenOff[idx]!;
+    const t1 = this.tokenOff[idx + 1]!;
+    const tLen = t1 - t0;
+    const qLen = qIds.length;
+    if (tLen < this.p.min_tokens || qLen < this.p.min_tokens) return false;
+    const small = Math.min(tLen, qLen);
+    const large = Math.max(tLen, qLen);
+    if (small / large < this.p.similarity) return false;
+    return jaccardSortedSlice(this.tokenBuf, t0, t1, qIds, 0, qLen) >= this.p.similarity;
+  }
+
   /** Remember `text` for `owner` (a number the caller chooses, such as an array index). */
   add(owner: number, text: string): void {
-    const i = this.texts.length;
-    this.texts.push(text);
+    const i = this.norms.length;
+    const norm = normaliseText(text);
+    this.norms.push(norm);
     this.owners.push(owner);
-    const pr = prepared(text);
-    if (!pr.norm) return;
-    const same = this.byNorm.get(pr.norm);
-    if (same) same.push(i);
-    else this.byNorm.set(pr.norm, [i]);
-    for (const w of tokensOf(pr)) {
-      const list = this.byToken.get(w);
-      if (list) list.push(i);
-      else this.byToken.set(w, [i]);
+    if (!norm) {
+      this.tokenOff.push(this.tokenBuf.length);
+      return;
     }
+    const ids: number[] = [];
+    for (const w of norm.split(" ")) {
+      if (w.length < 3 || (w.length < 6 && [...w].length < 3)) continue;
+      let id = this.wordToId.get(w);
+      if (id === undefined) {
+        id = this.byToken.length;
+        this.wordToId.set(w, id);
+        this.byToken.push([]);
+      }
+      ids.push(id);
+    }
+    ids.sort((a, b) => a - b);
+    let prev = -1;
+    for (let k = 0; k < ids.length; k++) {
+      const id = ids[k]!;
+      if (id !== prev) {
+        this.tokenBuf.push(id);
+        this.byToken[id]!.push(i);
+        prev = id;
+      }
+    }
+    this.tokenOff.push(this.tokenBuf.length);
+    const same = this.byNorm.get(norm);
+    if (same) same.push(i);
+    else this.byNorm.set(norm, [i]);
   }
 
   /** Owners of every added text that is `similar` to `text`, each once, in no particular order. */
   ownersOfSimilar(text: string): Set<number> {
     const out = new Set<number>();
-    const pr = prepared(text);
-    if (!pr.norm) return out;
+    const norm = normaliseText(text);
+    if (!norm) return out;
+    const words = tokensFromNorm(norm);
+    const qIds: number[] = [];
+    let unseen = -1;
+    for (const w of words) {
+      const id = this.wordToId.get(w);
+      qIds.push(id !== undefined ? id : unseen--);
+    }
+    qIds.sort((a, b) => a - b);
     if (this.exhaustive) {
-      this.texts.forEach((t, i) => {
-        if (similar(t, text, this.p)) out.add(this.owners[i] as number);
-      });
+      for (let i = 0; i < this.norms.length; i++) {
+        if (this.matches(i, norm, qIds)) out.add(this.owners[i]!);
+      }
       return out;
     }
-    for (const i of this.byNorm.get(pr.norm) ?? []) out.add(this.owners[i] as number);
-    const toks = tokensOf(pr);
-    if (toks.size < this.p.min_tokens) return out;
-    const need = Math.ceil(this.p.similarity * toks.size - 1e-9);
-    const probes = Math.min(toks.size, Math.max(1, toks.size - need + 1));
-    const lists = [...toks].map((w) => this.byToken.get(w)).sort((a, b) => (a?.length ?? 0) - (b?.length ?? 0)).slice(0, probes);
+    for (const i of this.byNorm.get(norm) ?? []) out.add(this.owners[i]!);
+    if (qIds.length < this.p.min_tokens) return out;
+    const need = Math.ceil(this.p.similarity * qIds.length - 1e-9);
+    const probes = Math.min(qIds.length, Math.max(1, qIds.length - need + 1));
+    const lists = qIds
+      .map((id) => (id >= 0 ? this.byToken[id] : undefined))
+      .sort((a, b) => (a?.length ?? 0) - (b?.length ?? 0))
+      .slice(0, probes);
     const seen = new Set<number>();
     for (const list of lists) {
       for (const i of list ?? []) {
         if (seen.has(i)) continue;
         seen.add(i);
-        const owner = this.owners[i] as number;
-        if (!out.has(owner) && similar(this.texts[i] as string, text, this.p)) out.add(owner);
+        const owner = this.owners[i]!;
+        if (!out.has(owner) && this.matches(i, norm, qIds)) out.add(owner);
       }
     }
     return out;

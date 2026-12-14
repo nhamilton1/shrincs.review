@@ -92,7 +92,8 @@ function blocks(lines: string[]): Block[] {
 
 /** Find attributed quotes in a Markdown body. */
 export function findQuotes(body: string, pins: PinFrontMatter[], policy: QuotesPolicy): { quotes: Quote[]; unattributed: { line: number; words: number }[] } {
-  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  if (!body.includes(">") && !body.includes("```") && !body.includes("~~~")) return { quotes: [], unattributed: [] };
+  const lines = (body.includes("\r") ? body.replace(/\r\n/g, "\n") : body).split("\n");
   const quotes: Quote[] = [];
   const unattributed: { line: number; words: number }[] = [];
   for (const b of blocks(lines)) {
@@ -147,9 +148,11 @@ export function lintQuotes(body: string, path: string, pins: PinFrontMatter[], p
     const c = policy.classes[name];
     if (c && total > c.per_node) out.push(err(path, "quote.node-limit", `${total} quoted words of ${name} material exceed ${c.per_node} per node (REQ-314, REQ-1106)`));
   }
-  const strict = Math.min(...Object.values(policy.classes).map((c) => c.per_quote));
-  for (const u of unattributed) {
-    if (u.words > strict) out.push(flag(path, "quote.unattributed", `line ${u.line}: blockquote of ${u.words} words has no Template A/B attribution`));
+  if (unattributed.length > 0) {
+    const strict = Math.min(...Object.values(policy.classes).map((c) => c.per_quote));
+    for (const u of unattributed) {
+      if (u.words > strict) out.push(flag(path, "quote.unattributed", `line ${u.line}: blockquote of ${u.words} words has no Template A/B attribution`));
+    }
   }
   return out;
 }
