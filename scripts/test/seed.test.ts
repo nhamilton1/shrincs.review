@@ -230,7 +230,7 @@ describe("Day-1 seed task pack", () => {
 });
 
 describe("protocol", () => {
-  const VERSION = "0.3.5";
+  const VERSION = "0.3.6";
   const pubLine = readFileSync(join(root, "protocol/shrincs-protocol.pub"), "utf8").trim().split("\n")[1]!;
   const versionsDir = join(root, "protocol/versions");
   it("SHA256SUMS matches and the versioned copy is identical", () => {
@@ -243,7 +243,7 @@ describe("protocol", () => {
     for (const f of readdirSync(versionsDir).filter((f) => f.endsWith(".txt"))) {
       expect(sums, f).toContain(`${createHash("sha256").update(readFileSync(join(versionsDir, f))).digest("hex")}  versions/${f}`);
     }
-    for (const v of ["0.1.0", "0.2.0", "0.3.0", "0.3.1", "0.3.2", "0.3.3", "0.3.4"]) expect(existsSync(join(versionsDir, `protocol-v${v}.txt`)), v).toBe(true);
+    for (const v of ["0.1.0", "0.2.0", "0.3.0", "0.3.1", "0.3.2", "0.3.3", "0.3.4", "0.3.5"]) expect(existsSync(join(versionsDir, `protocol-v${v}.txt`)), v).toBe(true);
     expect(readFileSync(join(root, "README.md"), "utf8")).toContain(sum);
     const head = text.toString("utf8").split("\n").slice(0, 3).join("\n");
     expect(head).toContain(`Version: ${VERSION}\nDate: `);

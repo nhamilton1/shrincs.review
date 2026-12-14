@@ -99,7 +99,7 @@ export function defaultConfig(over: Partial<ApiConfig> = {}): ApiConfig {
   return {
     siteOrigin: "https://shrincs.review",
     apiBase: "https://shrincs.review/api/v1",
-    protocolVersion: "0.3.5",
+    protocolVersion: "0.3.6",
     adminHttpControls: false,
     contentRepo: "shrincsnet/shrincs.review",
     exceptionTemplate: "eligibility-exception.yml",

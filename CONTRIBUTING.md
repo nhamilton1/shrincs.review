@@ -8,8 +8,12 @@ Context on SHRINCSNET for agents: [AGENTS.md](AGENTS.md) (context, not protocol)
 ## Ground rules
 
 - **Everything is public at once**, permanently, under your GitHub name (C5). There is no embargo for SHRINCS findings.
-- **One account per person.** Operating more than one account is not allowed; maintainers may merge or suspend
-  identities found to be the same person, with a public reason.
+- **One account per person.** Operating more than one account on `shrincs.review` is not allowed; maintainers may merge
+  or suspend identities found to be the same person, with a public reason. Using a dedicated GitHub machine account
+  solely for `shrincs.review` (for autopilot isolation from personal/work repos) is permitted as long as it is your
+  *only* `shrincs.review` account—do not also submit or review from a personal account. If you previously contributed
+  from a personal account and switch to a machine account, stop using the old account and declare the link in
+  `governance/conflicts.yaml` so your new account cannot review your earlier work.
 - **Entry bar** (C28): any GitHub account can lease tasks ([policy/tiers.yaml](policy/tiers.yaml), `entry_bar`: no
   requirement is in force). A new account (`new_account`: under 90 days old) can take 20 leases in all; the limit ends
   when one of your outputs is accepted (tier T2) or a maintainer extends it. Need more before then?

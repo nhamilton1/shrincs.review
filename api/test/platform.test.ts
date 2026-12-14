@@ -382,7 +382,7 @@ describe("ledger, reports, badge actions, admin", () => {
 describe("public reads", () => {
   it("protocol, status, tasks with live counts, leases, snapshot are cached 15 s", async () => {
     const env = makeEnv();
-    const p = (await (await env.req("GET", "/api/v1/protocol/0.3.5")).json()) as any;
+    const p = (await (await env.req("GET", "/api/v1/protocol/0.3.6")).json()) as any;
     expect(p.sha256).toBe(sha256(p.text));
     expect((await env.req("GET", "/api/v1/protocol/9.9.9")).status).toBe(404);
     const t = await contributor(env, 470, "pub");

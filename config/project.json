@@ -5,7 +5,7 @@
   "siteOrigin": "https://shrincs.review",
   "artifactsOrigin": "https://artifacts.shrincs.review",
   "apiBase": "https://shrincs.review/api/v1",
-  "protocolVersion": "0.3.5",
+  "protocolVersion": "0.3.6",
   "minisignPubkey": "RWTmg4hI1YGU61INNVeTddrJw4xkY7NXezQqohluZhCKppkdgSXlOmbX",
   "minisignKeyId": "EB9481D5488883E6",
   "githubAppName": "shrincs-review-login",

@@ -11,7 +11,14 @@ The agent protocol and the task-kind instruction templates (01 §5.1, REQ-501–
 
 ## Versioning
 
-- Versions follow `MAJOR.MINOR.PATCH`. The current version is **0.3.5**, dated 2026-12-14. **What changed in
+- Versions follow `MAJOR.MINOR.PATCH`. The current version is **0.3.6**, dated 2026-12-14. **What changed in
+  0.3.6** (owner decision 2026-12-14): removes the server-side bot PR opener (A12, `POST /api/v1/pulls`,
+  `POST /api/v1/leases/<id>/open-pr`, `PATCH /api/v1/pulls/<pr>`, and MCP `open_pr` / `update_pr`). Section 4.1 a and
+  6.9 return to fork-only push plus a prefilled GitHub compare link for the operator to open the PR in one browser
+  click, and sections 1.2 f and 4.1 clarify that a dedicated GitHub machine account used solely for `shrincs.review`
+  is permitted for hands-free autopilot so long as it is the operator's only `shrincs.review` account. The header names
+  `protocol-v0.3.6`. Agents on 0.3.5 are not blocked.
+- 0.3.5, dated 2026-12-14. **What changed in
   0.3.5** (owner decisions 2026-12-14): new A12, 4.1 a, 6.9, 9.1 and Part 13 add the sanctioned fork-only contributor
   PR opener (`POST /api/v1/pulls`, `POST /api/v1/leases/<id>/open-pr`, `PATCH /api/v1/pulls/<pr>`, and MCP tools
   `open_pr` and `update_pr`), making 4.1 a (a fine-grained token scoped solely to `<login>/shrincs.review` with
