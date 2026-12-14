@@ -3,19 +3,19 @@
 // while remaining strictly public (never reads sessions, operator_audit, implementer_reservations, report notes, or raw errors).
 import { deriveAll, deriveFollowUps, deriveGraveyard, type RepoContent } from "@shrincs/checker";
 import { Effect, Schema } from "effect";
-import { SqlClient } from "effect/sql";
+import { SqlClient, SqlError } from "effect/sql";
 import { AUTO_REVIEW_LIMITS, DEFAULT_MAX_IN_FLIGHT } from "./autoreview.ts";
 import { BUG_LIMITS } from "./bugreport.ts";
 import type { Ctx } from "./context.ts";
 import { mode, pauses } from "./controls.ts";
-import { all, get, type Db } from "./db.ts";
+import type { Db } from "./db.ts";
 import { readQueue } from "./internal.ts";
 import { stuckState, type LeaseRow } from "./leases.ts";
 import { queuePolicy } from "./questions.ts";
 import { releaseVersion } from "./release.ts";
 import { protocolInfo } from "./snapshot.ts";
 import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
-import { allMergedSlots, allSlotCounts, deriveCtx, liveState, type TaskRow } from "./tasks.ts";
+import { allMergedSlots, deriveCtx, liveState, readSlotCounts, type TaskRow } from "./tasks.ts";
 import { DAY, HOUR, MIN, iso } from "./util.ts";
 import { taskWindow, windowStatus } from "./window.ts";
 
@@ -317,19 +317,17 @@ function collectAuthors(set: Set<number>, ids: unknown): void {
   }
 }
 
-function computeRepoSitrep(ctx: Ctx): Omit<RepoSitrepCache, "key"> {
+const computeRepoSitrep = Effect.fnUntraced(function* (ctx: Ctx) {
   const repo = ctx.repo;
   const emptySev = { critical: 0, high: 0, medium: 0, low: 0, informational: 0, unrated: 0 };
   if (!repo) {
     return {
       accepted_findings: 0, findings_under_review: 0, findings_filed: 0, findings_duplicate: 0, findings_refuted: 0,
-      nothing_found: 0, reviews_written: 0, accepted_severities: emptySev, authorIds: [], repoTaskIds: null,
+      nothing_found: 0, reviews_written: 0, accepted_severities: emptySev, authorIds: [] as number[], repoTaskIds: null as Set<string> | null,
     };
   }
-  const drow = get<{ n: number; latest: string | null }>(
-    ctx.db,
-    "SELECT COUNT(*) AS n, MAX(COALESCE(confirmed_at, at)) AS latest FROM designations",
-  );
+  const sql = yield* SqlClient.SqlClient;
+  const [drow] = yield* sql<{ n: number; latest: string | null }>`SELECT COUNT(*) AS n, MAX(COALESCE(confirmed_at, at)) AS latest FROM designations`;
   const key = `${drow?.n ?? 0}:${drow?.latest ?? ""}`;
   const hit = repoSitrepCache.get(repo);
   if (hit && hit.key === key) return hit;
@@ -391,20 +389,21 @@ function computeRepoSitrep(ctx: Ctx): Omit<RepoSitrepCache, "key"> {
   };
   repoSitrepCache.set(repo, built);
   return built;
-}
+});
 
-function buildLiveSitrep(ctx: Ctx, openSlots: number, activeLeases: number): LiveSitrep {
-  const r = computeRepoSitrep(ctx);
+const buildLiveSitrep = Effect.fnUntraced(function* (ctx: Ctx, openSlots: number, activeLeases: number) {
+  const sql = yield* SqlClient.SqlClient;
+  const r = yield* computeRepoSitrep(ctx);
   const people = new Set<number>(r.authorIds);
-  for (const row of all<{ id: number }>(ctx.db,
-    `SELECT id FROM people
-     UNION SELECT DISTINCT holder AS id FROM leases
-     UNION SELECT DISTINCT author AS id FROM intake
-     UNION SELECT DISTINCT author AS id FROM implementer_entries`)) {
+  const peopleRows = yield* sql<{ id: number }>`SELECT id FROM people
+    UNION SELECT DISTINCT holder AS id FROM leases
+    UNION SELECT DISTINCT author AS id FROM intake
+    UNION SELECT DISTINCT author AS id FROM implementer_entries`;
+  for (const row of peopleRows) {
     if (typeof row.id === "number" && Number.isInteger(row.id)) people.add(row.id);
   }
 
-  const slotMap = allSlotCounts(ctx);
+  const slotMap = yield* readSlotCounts();
   const mergedMap = allMergedSlots(ctx);
   const winEnabled = taskWindow(ctx).enabled;
   let questions_asked = 0;
@@ -412,7 +411,8 @@ function buildLiveSitrep(ctx: Ctx, openSlots: number, activeLeases: number): Liv
   let questions_awaiting = 0;
   let questions_open = 0;
   let questions_set_aside = 0;
-  for (const t of all<TaskRow>(ctx.db, "SELECT * FROM tasks")) {
+  const taskRows = yield* sql<TaskRow>`SELECT * FROM tasks`;
+  for (const t of taskRows) {
     if (!t.kind || CHECK_TASK_KINDS.has(t.kind)) continue;
     if (t.synthetic === 0) {
       // Non-synthetic tasks whose file was removed from main (retired with reason removed-from-main) are not part of
@@ -436,7 +436,7 @@ function buildLiveSitrep(ctx: Ctx, openSlots: number, activeLeases: number): Liv
     else questions_set_aside++;
   }
 
-  return {
+  const sitrep: LiveSitrep = {
     accepted_findings: r.accepted_findings,
     findings_under_review: r.findings_under_review,
     free_task_slots: openSlots,
@@ -454,7 +454,8 @@ function buildLiveSitrep(ctx: Ctx, openSlots: number, activeLeases: number): Liv
     reviews_written: r.reviews_written,
     accepted_severities: r.accepted_severities,
   };
-}
+  return sitrep;
+});
 
 const emptyWindow = (): ThroughputWindow => ({
   leases_claimed: 0,
@@ -499,22 +500,43 @@ function classifyAutoReviewError(state: string, error: string | null): string {
  * Find a safe lower-bound `seq` for append-only tables (`audit`, `ledger`) whose timestamps grow with `seq`,
  * keeping 24-hour window aggregations O(log N + recent_rows) even on multi-million-row databases.
  */
-function lowerBoundSeqSince(db: Db, table: "audit" | "ledger", cutoffIso: string): number {
+const lowerBoundSeqSince = Effect.fnUntraced(function* (table: "audit" | "ledger", cutoffIso: string) {
+  const sql = yield* SqlClient.SqlClient;
   // SQLite can seek each primary-key endpoint separately; combining MIN and MAX scans the table.
-  const bounds = get<{ min_seq: number | null; max_seq: number | null }>(db,
-    `SELECT (SELECT MIN(seq) FROM ${table}) AS min_seq, (SELECT MAX(seq) FROM ${table}) AS max_seq`);
+  const [bounds] = yield* (table === "audit"
+    ? sql<{ min_seq: number | null; max_seq: number | null }>`SELECT (SELECT MIN(seq) FROM audit) AS min_seq, (SELECT MAX(seq) FROM audit) AS max_seq`
+    : sql<{ min_seq: number | null; max_seq: number | null }>`SELECT (SELECT MIN(seq) FROM ledger) AS min_seq, (SELECT MAX(seq) FROM ledger) AS max_seq`);
   if (!bounds || bounds.min_seq === null || bounds.max_seq === null) return 1;
   if (bounds.max_seq - bounds.min_seq <= 4_000) return bounds.min_seq;
   let lo = bounds.min_seq;
   let hi = bounds.max_seq + 1;
   while (lo < hi) {
     const mid = lo + Math.floor((hi - lo) / 2);
-    const row = get<{ seq: number; at: string }>(db, `SELECT seq, at FROM ${table} WHERE seq >= ? ORDER BY seq ASC LIMIT 1`, mid);
+    const [row] = yield* (table === "audit"
+      ? sql<{ seq: number; at: string }>`SELECT seq, at FROM audit WHERE seq >= ${mid} ORDER BY seq ASC LIMIT 1`
+      : sql<{ seq: number; at: string }>`SELECT seq, at FROM ledger WHERE seq >= ${mid} ORDER BY seq ASC LIMIT 1`);
     if (!row || row.at >= cutoffIso) hi = mid;
     else lo = row.seq + 1;
   }
   return Math.max(bounds.min_seq, lo - 200);
-}
+});
+
+const readAutoReviewSpendMicros = Effect.fnUntraced(function* (period: "day" | "month", value: string) {
+  const sql = yield* SqlClient.SqlClient;
+  const [row] = yield* (period === "day"
+    ? sql<{ s: number | null }>`SELECT SUM(CASE WHEN state = 'dispatched' THEN reserved_micros + actual_micros ELSE actual_micros END) AS s FROM auto_review_jobs WHERE day = ${value}`
+    : sql<{ s: number | null }>`SELECT SUM(CASE WHEN state = 'dispatched' THEN reserved_micros + actual_micros ELSE actual_micros END) AS s FROM auto_review_jobs WHERE month = ${value}`);
+  return row?.s ?? 0;
+});
+
+const readPeopleLogins = Effect.fnUntraced(function* (personIds: readonly number[]) {
+  const loginById = new Map<number, string>();
+  if (personIds.length === 0) return loginById;
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ id: number; login: string }>`SELECT id, login FROM people WHERE ${sql.in("id", personIds)}`;
+  for (const p of rows) loginById.set(p.id, p.login);
+  return loginById;
+});
 
 const decodeAuditWindows = decodeSqlRows(Schema.Struct({
   events_5m: Schema.Int, events_15m: Schema.Int, events_1h: Schema.Int, events_24h: Schema.Int,
@@ -533,7 +555,8 @@ function singleLineTitle(raw: string, maxLen = 140): string {
   return first.length > maxLen ? `${first.slice(0, maxLen - 1)}…` : first;
 }
 
-export function liveStatusObject(ctx: Ctx): LiveStatus {
+const readLiveStatus = Effect.fnUntraced(function* (ctx: Ctx) {
+  const sql = yield* SqlClient.SqlClient;
   const now = ctx.now();
   const nowMs = now.getTime();
   const nowIso = iso(now);
@@ -555,11 +578,8 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
   const round2 = (n: number) => Math.round(n * 100) / 100;
 
   // ---- Service, audit head & content sync ------------------------------------------------------------------
-  const lastAudit = get<{ seq: number; at: string }>(ctx.db, "SELECT seq, at FROM audit ORDER BY seq DESC LIMIT 1");
-  const lastSync = get<{ object: string; at: string; new_state: string | null }>(
-    ctx.db,
-    "SELECT object, at, new_state FROM audit INDEXED BY audit_op_seq WHERE op = 'content.sync' ORDER BY seq DESC LIMIT 1",
-  );
+  const [lastAudit] = yield* sql<{ seq: number; at: string }>`SELECT seq, at FROM audit ORDER BY seq DESC LIMIT 1`;
+  const [lastSync] = yield* sql<{ object: string; at: string; new_state: string | null }>`SELECT object, at, new_state FROM audit INDEXED BY audit_op_seq WHERE op = 'content.sync' ORDER BY seq DESC LIMIT 1`;
   const syncFailed = lastSync?.new_state === "failed";
   const arLimits = ctx.autoReview?.limits ?? AUTO_REVIEW_LIMITS;
   const arEnabled = !!ctx.autoReview;
@@ -601,17 +621,13 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
     if (tsIso >= cut5m) fn(windows["5m"]);
   };
 
-  for (const r of all<{ issued_at: string }>(ctx.db, "SELECT issued_at FROM leases WHERE issued_at >= ?", cut24h)) {
+  for (const r of yield* sql<{ issued_at: string }>`SELECT issued_at FROM leases WHERE issued_at >= ${cut24h}`) {
     bumpWindows(r.issued_at, (w) => { w.leases_claimed++; });
     const b = bucketFor(r.issued_at);
     if (b) b.claims++;
   }
 
-  for (const r of all<{ state: string; ended_at: string }>(
-    ctx.db,
-    "SELECT state, ended_at FROM leases INDEXED BY leases_ended_at WHERE ended_at IS NOT NULL AND ended_at >= ?",
-    cut24h,
-  )) {
+  for (const r of yield* sql<{ state: string; ended_at: string }>`SELECT state, ended_at FROM leases INDEXED BY leases_ended_at WHERE ended_at IS NOT NULL AND ended_at >= ${cut24h}`) {
     if (r.state === "fulfilled") {
       bumpWindows(r.ended_at, (w) => { w.leases_fulfilled++; });
       const b = bucketFor(r.ended_at);
@@ -623,25 +639,21 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
     }
   }
 
-  for (const r of all<{ merged_at: string }>(ctx.db, "SELECT merged_at FROM merges WHERE merged_at >= ?", cut24h)) {
+  for (const r of yield* sql<{ merged_at: string }>`SELECT merged_at FROM merges WHERE merged_at >= ${cut24h}`) {
     bumpWindows(r.merged_at, (w) => { w.prs_merged++; });
     const b = bucketFor(r.merged_at);
     if (b) b.merges++;
   }
 
-  for (const r of all<{ at: string }>(ctx.db, "SELECT at FROM submissions WHERE at >= ?", cut24h)) {
+  for (const r of yield* sql<{ at: string }>`SELECT at FROM submissions WHERE at >= ${cut24h}`) {
     bumpWindows(r.at, (w) => { w.submissions++; });
     const b = bucketFor(r.at);
     if (b) b.submissions++;
   }
 
-  const ledgerSeq24h = lowerBoundSeqSince(ctx.db, "ledger", cut24h);
+  const ledgerSeq24h = yield* lowerBoundSeqSince("ledger", cut24h);
   const pointsCenti = { "5m": 0, "15m": 0, "1h": 0, "24h": 0 };
-  for (const r of all<{ at: string; centipoints: number }>(
-    ctx.db,
-    "SELECT at, centipoints FROM ledger WHERE seq >= ? AND at >= ?",
-    ledgerSeq24h, cut24h,
-  )) {
+  for (const r of yield* sql<{ at: string; centipoints: number }>`SELECT at, centipoints FROM ledger WHERE seq >= ${ledgerSeq24h} AND at >= ${cut24h}`) {
     const pos = Math.max(0, r.centipoints);
     if (r.at >= cut24h) { windows["24h"].ledger_entries++; pointsCenti["24h"] += pos; }
     if (r.at >= cut1h) { windows["1h"].ledger_entries++; pointsCenti["1h"] += pos; }
@@ -655,68 +667,52 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
   windows["1h"].points_awarded = Math.round(pointsCenti["1h"] / 100);
   windows["24h"].points_awarded = Math.round(pointsCenti["24h"] / 100);
 
-  for (const r of all<{ at: string }>(ctx.db, "SELECT at FROM deliveries INDEXED BY deliveries_at WHERE at >= ?", cut24h)) {
+  for (const r of yield* sql<{ at: string }>`SELECT at FROM deliveries INDEXED BY deliveries_at WHERE at >= ${cut24h}`) {
     bumpWindows(r.at, (w) => { w.webhook_deliveries++; });
     const b = bucketFor(r.at);
     if (b) b.deliveries++;
   }
 
-  for (const r of all<{ updated_at: string }>(
-    ctx.db,
-    "SELECT updated_at FROM auto_review_jobs INDEXED BY auto_review_jobs_state WHERE state = 'done' AND updated_at >= ?",
-    cut24h,
-  )) {
+  for (const r of yield* sql<{ updated_at: string }>`SELECT updated_at FROM auto_review_jobs INDEXED BY auto_review_jobs_state WHERE state = 'done' AND updated_at >= ${cut24h}`) {
     bumpWindows(r.updated_at, (w) => { w.auto_reviews_done++; });
     const b = bucketFor(r.updated_at);
     if (b) b.auto_reviews++;
   }
 
-  // ---- Budgets (auto-review & bug reports) -----------------------------------------------------------------
-  const spendSum = (col: "day" | "month", val: string) =>
-    get<{ s: number | null }>(
-      ctx.db,
-      `SELECT SUM(CASE WHEN state = 'dispatched' THEN reserved_micros + actual_micros ELSE actual_micros END) AS s FROM auto_review_jobs WHERE ${col} = ?`,
-      val,
-    )?.s ?? 0;
-
-  // Share the queue's synchronous SQL scope. Like bumpWindows, counts have no upper time bound.
-  const auditSeq24h = lowerBoundSeqSince(ctx.db, "audit", cut24h);
-  const { audit, bugOutcomes, taskQ } = runSqlRead(ctx.db, Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const rows = yield* sql`SELECT
-      COUNT(*) FILTER (WHERE at >= ${cut5m}) AS events_5m,
-      COUNT(*) FILTER (WHERE at >= ${cut15m}) AS events_15m,
-      COUNT(*) FILTER (WHERE at >= ${cut1h}) AS events_1h,
-      COUNT(*) AS events_24h
-      FROM audit WHERE seq >= ${auditSeq24h} AND at >= ${cut24h}`
-      .pipe(Effect.mapError((error) => error.reason.cause));
-    const [audit] = yield* decodeAuditWindows(rows);
-    if (!audit) throw new Error("Live audit window aggregate returned no row");
-    const bugOutcomes = new Map(
-      all<{ outcome: string; n: number }>(
-        ctx.db,
-        "SELECT outcome, COUNT(*) AS n FROM bug_reports INDEXED BY bug_reports_day WHERE day = ? GROUP BY outcome",
-        day,
-      ).map((r) => [r.outcome, r.n]),
-    );
-    return { audit, bugOutcomes, taskQ: yield* readQueue(ctx) };
-  }));
+  // ---- Budgets (auto-review & bug reports) & audit window counts -------------------------------------------
+  // Like bumpWindows, counts have no upper time bound.
+  const auditSeq24h = yield* lowerBoundSeqSince("audit", cut24h);
+  const auditRows = yield* sql`SELECT
+    COUNT(*) FILTER (WHERE at >= ${cut5m}) AS events_5m,
+    COUNT(*) FILTER (WHERE at >= ${cut15m}) AS events_15m,
+    COUNT(*) FILTER (WHERE at >= ${cut1h}) AS events_1h,
+    COUNT(*) AS events_24h
+    FROM audit WHERE seq >= ${auditSeq24h} AND at >= ${cut24h}`;
+  const [audit] = yield* decodeAuditWindows(auditRows);
+  if (!audit) throw new Error("Live audit window aggregate returned no row");
   windows["5m"].audit_events = audit.events_5m;
   windows["15m"].audit_events = audit.events_15m;
   windows["1h"].audit_events = audit.events_1h;
   windows["24h"].audit_events = audit.events_24h;
 
+  const daySpendMicros = yield* readAutoReviewSpendMicros("day", day);
+  const monthSpendMicros = yield* readAutoReviewSpendMicros("month", month);
+  const bugOutcomes = new Map(
+    (yield* sql<{ outcome: string; n: number }>`SELECT outcome, COUNT(*) AS n FROM bug_reports INDEXED BY bug_reports_day WHERE day = ${day} GROUP BY outcome`)
+      .map((r) => [r.outcome, r.n]),
+  );
+  const taskQ = yield* readQueue(ctx);
+
   // ---- Queues & capacity -----------------------------------------------------------------------------------
   const win = windowStatus(ctx) ?? null;
   const activeByKind = new Map(
-    all<{ kind: string; n: number }>(ctx.db, "SELECT kind, COUNT(*) AS n FROM leases WHERE state = 'active' GROUP BY kind").map((r) => [r.kind, r.n]),
+    (yield* sql<{ kind: string; n: number }>`SELECT kind, COUNT(*) AS n FROM leases WHERE state = 'active' GROUP BY kind`)
+      .map((r) => [r.kind, r.n]),
   );
   const backlogByKind = new Map(
     win
-      ? all<{ kind: string; n: number }>(
-          ctx.db,
-          "SELECT kind, COUNT(*) AS n FROM tasks INDEXED BY tasks_backlog_kind WHERE base_state = 'open' AND backlog = 1 GROUP BY kind",
-        ).map((r) => [r.kind, r.n])
+      ? (yield* sql<{ kind: string; n: number }>`SELECT kind, COUNT(*) AS n FROM tasks INDEXED BY tasks_backlog_kind WHERE base_state = 'open' AND backlog = 1 GROUP BY kind`)
+        .map((r) => [r.kind, r.n])
       : [],
   );
   const allKinds = new Set<string>([...taskQ.kinds.map((k) => k.kind), ...activeByKind.keys(), ...backlogByKind.keys()]);
@@ -735,15 +731,15 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
   let totalBacklog = 0;
   for (const n of backlogByKind.values()) totalBacklog += n;
 
-  const openPrsCount = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM prs WHERE state = 'open'")?.n ?? 0;
+  const [openPrsRow] = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM prs WHERE state = 'open'`;
+  const openPrsCount = openPrsRow?.n ?? 0;
   const intakeCounts = new Map(
-    all<{ state: string; n: number }>(ctx.db, "SELECT state, COUNT(*) AS n FROM intake GROUP BY state").map((r) => [r.state, r.n]),
+    (yield* sql<{ state: string; n: number }>`SELECT state, COUNT(*) AS n FROM intake GROUP BY state`)
+      .map((r) => [r.state, r.n]),
   );
   const arStateCounts = new Map(
-    all<{ state: string; n: number }>(
-      ctx.db,
-      "SELECT state, COUNT(*) AS n FROM auto_review_jobs INDEXED BY auto_review_jobs_state GROUP BY state",
-    ).map((r) => [r.state, r.n]),
+    (yield* sql<{ state: string; n: number }>`SELECT state, COUNT(*) AS n FROM auto_review_jobs INDEXED BY auto_review_jobs_state GROUP BY state`)
+      .map((r) => [r.state, r.n]),
   );
   const qPol = queuePolicy(ctx);
 
@@ -751,22 +747,19 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
   const blockAfterMs = ctx.policy.leases.attention_block_hours * HOUR;
 
   // 1) Failing open PRs
-  const failingPrRows = all<{
+  const failingPrRows = yield* sql<{
     pr: number;
     author: number;
     login: string | null;
     lease: string | null;
     task: string | null;
     failing_since: string;
-  }>(
-    ctx.db,
-    `SELECT pr.pr, pr.author, p.login, pr.lease, l.task, pr.failing_since
+  }>`SELECT pr.pr, pr.author, p.login, pr.lease, l.task, pr.failing_since
      FROM prs pr
      LEFT JOIN people p ON p.id = pr.author
      LEFT JOIN leases l ON l.id = pr.lease
      WHERE pr.state = 'open' AND pr.failing_since IS NOT NULL
-     ORDER BY pr.failing_since ASC, pr.pr ASC`,
-  );
+     ORDER BY pr.failing_since ASC, pr.pr ASC`;
   let failingBlockingCount = 0;
   const failingPrItems = failingPrRows.slice(0, 25).map((r) => {
     const blocks = nowMs - Date.parse(r.failing_since) > blockAfterMs;
@@ -786,14 +779,11 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
   }
 
   // 2) Stale, stuck, overdue, or soon-expiring active leases
-  const activeLeaseRows = all<LeaseRow & { holder_login: string | null; has_sub: number }>(
-    ctx.db,
-    `SELECT l.*, p.login AS holder_login,
+  const activeLeaseRows = yield* sql<LeaseRow & { holder_login: string | null; has_sub: number }>`SELECT l.*, p.login AS holder_login,
        EXISTS(SELECT 1 FROM submissions s WHERE s.lease = l.id) AS has_sub
      FROM leases l
      LEFT JOIN people p ON p.id = l.holder
-     WHERE l.state = 'active'`,
-  );
+     WHERE l.state = 'active'`;
   const hbStaleMs = 2 * ctx.policy.leases.heartbeat_interval_minutes * MIN;
   let overdueLeasesCount = 0;
   const flaggedLeases: LiveStatus["stuck"]["stale_leases"]["items"] = [];
@@ -841,27 +831,20 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
 
   // 3) Auto-review failures, stalled dispatched jobs, unconfirmed provisional high/critical, and unverified proof-related
   const failedArCount = arStateCounts.get("auto-review-failed") ?? 0;
-  const stalledDispatchedCount = get<{ n: number }>(
-    ctx.db,
-    "SELECT COUNT(*) AS n FROM auto_review_jobs INDEXED BY auto_review_jobs_state WHERE state = 'dispatched' AND updated_at <= ?",
-    cutStalledDispatch,
-  )?.n ?? 0;
-  const failedOrStalledJobs = all<{
+  const [stalledDispatchedRow] = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM auto_review_jobs INDEXED BY auto_review_jobs_state WHERE state = 'dispatched' AND updated_at <= ${cutStalledDispatch}`;
+  const stalledDispatchedCount = stalledDispatchedRow?.n ?? 0;
+  const failedOrStalledJobs = (yield* sql<{
     id: string;
     object: string;
     kind: string;
     state: string;
     updated_at: string;
     error: string | null;
-  }>(
-    ctx.db,
-    `SELECT id, object, kind, state, updated_at, error
+  }>`SELECT id, object, kind, state, updated_at, error
      FROM auto_review_jobs
-     WHERE state = 'auto-review-failed' OR (state = 'dispatched' AND updated_at <= ?)
+     WHERE state = 'auto-review-failed' OR (state = 'dispatched' AND updated_at <= ${cutStalledDispatch})
      ORDER BY CASE WHEN state = 'dispatched' THEN 0 ELSE 1 END, updated_at DESC, id ASC
-     LIMIT 20`,
-    cutStalledDispatch,
-  ).map((j) => ({
+     LIMIT 20`).map((j) => ({
     id: j.id,
     object: j.object,
     kind: j.kind,
@@ -871,11 +854,9 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
     error_kind: classifyAutoReviewError(j.state, j.error),
   }));
 
-  const provisionalCount = get<{ n: number }>(
-    ctx.db,
-    "SELECT COUNT(*) AS n FROM designations WHERE effect = 'provisional' AND confirmed_by IS NULL",
-  )?.n ?? 0;
-  const awaitingConfirmation = all<{
+  const [provisionalRow] = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM designations WHERE effect = 'provisional' AND confirmed_by IS NULL`;
+  const provisionalCount = provisionalRow?.n ?? 0;
+  const awaitingConfirmation = (yield* sql<{
     object: string;
     kind: string;
     verdict: string;
@@ -883,55 +864,42 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
     confidence: number;
     model: string;
     at: string;
-  }>(
-    ctx.db,
-    `SELECT object, kind, verdict, severity, confidence, model, at
+  }>`SELECT object, kind, verdict, severity, confidence, model, at
      FROM designations
      WHERE effect = 'provisional' AND confirmed_by IS NULL
      ORDER BY at ASC, object ASC
-     LIMIT 20`,
-  ).map((d) => ({ ...d, confidence: round2(d.confidence), age_minutes: ageMinutes(nowMs, d.at) }));
+     LIMIT 20`).map((d) => ({ ...d, confidence: round2(d.confidence), age_minutes: ageMinutes(nowMs, d.at) }));
 
-  const proverUnverifiedCount = get<{ n: number }>(
-    ctx.db,
-    "SELECT COUNT(*) AS n FROM designations WHERE proof_related = 1 AND prover_verified_by IS NULL",
-  )?.n ?? 0;
-  const awaitingProver = all<{
+  const [proverUnverifiedRow] = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM designations WHERE proof_related = 1 AND prover_verified_by IS NULL`;
+  const proverUnverifiedCount = proverUnverifiedRow?.n ?? 0;
+  const awaitingProver = (yield* sql<{
     object: string;
     kind: string;
     verdict: string;
     severity: string | null;
     at: string;
-  }>(
-    ctx.db,
-    `SELECT object, kind, verdict, severity, at
+  }>`SELECT object, kind, verdict, severity, at
      FROM designations
      WHERE proof_related = 1 AND prover_verified_by IS NULL
      ORDER BY at ASC, object ASC
-     LIMIT 20`,
-  ).map((d) => ({ ...d, age_minutes: ageMinutes(nowMs, d.at) }));
+     LIMIT 20`).map((d) => ({ ...d, age_minutes: ageMinutes(nowMs, d.at) }));
 
   // 4) Pending question review queue
-  const pendingQuestionsCount = get<{ n: number }>(
-    ctx.db,
-    "SELECT COUNT(*) AS n FROM question_reviews INDEXED BY question_reviews_decision WHERE decision = 'pending'",
-  )?.n ?? 0;
-  const pendingQuestionRows = all<{
+  const [pendingQuestionsRow] = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM question_reviews INDEXED BY question_reviews_decision WHERE decision = 'pending'`;
+  const pendingQuestionsCount = pendingQuestionsRow?.n ?? 0;
+  const pendingQuestionRows = yield* sql<{
     id: string;
     body: string;
     author: number;
     login: string | null;
     queued_at: string;
-  }>(
-    ctx.db,
-    `SELECT r.question AS id, e.body, e.author, p.login, r.queued_at
+  }>`SELECT r.question AS id, e.body, e.author, p.login, r.queued_at
      FROM question_reviews r
      JOIN implementer_entries e ON e.id = r.question
      LEFT JOIN people p ON p.id = e.author
      WHERE r.decision = 'pending'
      ORDER BY r.queued_at ASC, r.question ASC
-     LIMIT 20`,
-  );
+     LIMIT 20`;
   const pendingQuestionItems = pendingQuestionRows.map((q) => ({
     id: q.id,
     title: singleLineTitle(q.body),
@@ -942,12 +910,9 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
 
   // 5) Unmerged / aging finding intake PRs
   const totalInIntake = intakeCounts.get("intake") ?? 0;
-  const agingIntakeCount = get<{ n: number }>(
-    ctx.db,
-    "SELECT COUNT(*) AS n FROM intake WHERE state = 'intake' AND received_at <= ?",
-    cutAgingIntake,
-  )?.n ?? 0;
-  const intakeItems = all<{
+  const [agingIntakeRow] = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM intake WHERE state = 'intake' AND received_at <= ${cutAgingIntake}`;
+  const agingIntakeCount = agingIntakeRow?.n ?? 0;
+  const intakeItems = (yield* sql<{
     id: string;
     pr: number;
     pr_url: string;
@@ -956,15 +921,12 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
     author_login: string;
     received_at: string;
     failing_since: string | null;
-  }>(
-    ctx.db,
-    `SELECT i.id, i.pr, i.pr_url, i.title, i.claimed_severity, i.author_login, i.received_at, p.failing_since
+  }>`SELECT i.id, i.pr, i.pr_url, i.title, i.claimed_severity, i.author_login, i.received_at, p.failing_since
      FROM intake i
      LEFT JOIN prs p ON p.pr = i.pr
      WHERE i.state = 'intake'
      ORDER BY i.received_at ASC, i.id ASC
-     LIMIT 20`,
-  ).map((i) => ({
+     LIMIT 20`).map((i) => ({
     id: i.id,
     pr: i.pr,
     pr_url: i.pr_url,
@@ -977,11 +939,10 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
   }));
 
   // 6) Open prior-work / content-concern reports (strictly public fields: never project `note` or `reporter`)
-  const openReportsCount = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM reports WHERE state = 'open'")?.n ?? 0;
-  const openReportItems = all<{ id: string; kind: string; object: string; at: string }>(
-    ctx.db,
-    "SELECT id, kind, object, at FROM reports WHERE state = 'open' ORDER BY at ASC, id ASC LIMIT 20",
-  ).map((r) => ({ ...r, age_minutes: ageMinutes(nowMs, r.at) }));
+  const [openReportsRow] = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM reports WHERE state = 'open'`;
+  const openReportsCount = openReportsRow?.n ?? 0;
+  const openReportItems = (yield* sql<{ id: string; kind: string; object: string; at: string }>`SELECT id, kind, object, at FROM reports WHERE state = 'open' ORDER BY at ASC, id ASC LIMIT 20`)
+    .map((r) => ({ ...r, age_minutes: ageMinutes(nowMs, r.at) }));
 
   const autoReviewAttentionTotal = failedArCount + stalledDispatchedCount + provisionalCount + proverUnverifiedCount;
   const totalAttention =
@@ -1001,29 +962,27 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
   ].filter(Boolean).length;
 
   // ---- Recent live audit feed ------------------------------------------------------------------------------
-  const rawEvents = all<{ seq: number; at: string; actor: string; op: string; object: string; new_state: string | null }>(
-    ctx.db,
-    "SELECT seq, at, actor, op, object, new_state FROM audit ORDER BY seq DESC LIMIT 20",
-  );
+  const rawEvents = yield* sql<{ seq: number; at: string; actor: string; op: string; object: string; new_state: string | null }>`SELECT seq, at, actor, op, object, new_state FROM audit ORDER BY seq DESC LIMIT 20`;
   const personIds = [...new Set(
     rawEvents
-      .map((e) => (/^u(\d+)$/.exec(e.actor)?.[1] ? Number(/^u(\d+)$/.exec(e.actor)![1]) : null))
+      .map((e) => {
+        const match = /^u(\d+)$/.exec(e.actor);
+        if (!match) return null;
+        const id = Number(match[1]);
+        return Number.isSafeInteger(id) ? id : null;
+      })
       .filter((n): n is number => n !== null),
   )];
-  const loginById = new Map<number, string>();
-  if (personIds.length > 0) {
-    const placeholders = personIds.map(() => "?").join(",");
-    for (const p of all<{ id: number; login: string }>(ctx.db, `SELECT id, login FROM people WHERE id IN (${placeholders})`, ...personIds)) {
-      loginById.set(p.id, p.login);
-    }
-  }
+  const loginById = yield* readPeopleLogins(personIds);
   const recentEvents = rawEvents.map((e) => {
     const mActor = /^u(\d+)$/.exec(e.actor);
     const resolved = mActor ? (loginById.get(Number(mActor[1])) ?? e.actor) : e.actor;
     return { seq: e.seq, at: e.at, actor: resolved, op: e.op, object: e.object, new_state: e.new_state };
   });
 
-  return {
+  const sitrep = yield* buildLiveSitrep(ctx, taskQ.open_slots, taskQ.active_leases);
+
+  const status: LiveStatus = {
     schema: LIVE_STATUS_SCHEMA,
     generated_at: nowIso,
     service: {
@@ -1058,9 +1017,9 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
       budgets: {
         auto_review: {
           enabled: arEnabled,
-          day_usd: round2(spendSum("day", day) / MICRO_USD),
+          day_usd: round2(daySpendMicros / MICRO_USD),
           day_cap_usd: arLimits.perDayUsd,
-          month_usd: round2(spendSum("month", month) / MICRO_USD),
+          month_usd: round2(monthSpendMicros / MICRO_USD),
           month_cap_usd: arLimits.perMonthUsd,
         },
         bug_reports_today: {
@@ -1146,8 +1105,18 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
       },
     },
     recent_events: recentEvents,
-    sitrep: buildLiveSitrep(ctx, taskQ.open_slots, taskQ.active_leases),
+    sitrep,
   };
+  return status;
+});
+
+export function liveStatusObject(ctx: Ctx): LiveStatus {
+  return runSqlRead(
+    ctx.db,
+    readLiveStatus(ctx).pipe(
+      Effect.mapError((error) => (SqlError.isSqlError(error) ? error.reason.cause : error)),
+    ),
+  );
 }
 
 const memoized = new WeakMap<Db, { at: number; auditSeq: number; body: Uint8Array }>();
