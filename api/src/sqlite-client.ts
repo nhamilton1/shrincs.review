@@ -1,5 +1,5 @@
-import type { SQLInputValue, StatementSync } from "node:sqlite";
-import { Effect, Layer, Semaphore, Stream } from "effect";
+import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+import { Cause, Context, Effect, Exit, Fiber, Layer, Semaphore, Stream } from "effect";
 import { Reactivity } from "effect/reactivity";
 import { SqlClient, type SqlConnection, SqlError, Statement } from "effect/sql";
 import type { Db } from "./db.ts";
@@ -17,12 +17,23 @@ export interface SqliteClientOptions {
   readonly diagnosticCooldownMs?: number;
 }
 
+/** Counters for the per-database read-write prepared-statement LRU cache. */
+export interface SqliteClientCacheStats {
+  readonly size: number;
+  readonly maxSize: number;
+  readonly hits: number;
+  readonly misses: number;
+  readonly evictions: number;
+}
+
 const DEFAULT_STATEMENT_CACHE_SIZE = 256;
 const DEFAULT_SLOW_QUERY_MS = 100;
 const DEFAULT_DIAGNOSTIC_COOLDOWN_MS = 60_000;
 const MAX_PENDING_DIAGNOSTICS = 16;
 
 const EMPTY_PARAMS: ReadonlyArray<SQLInputValue> = [];
+const NATIVE_PREPARE = DatabaseSync.prototype.prepare;
+const SYNC_TX_BODY_THREW = Symbol("SqliteClient.SyncTxBodyThrew");
 
 /** Known schema tables from api/src/db.ts; any other table name is reported as `"other"`. */
 const ALLOWLISTED_TABLES: ReadonlySet<string> = new Set([
@@ -96,11 +107,27 @@ interface CachedStatement {
   readonly returnsRows: boolean;
 }
 
+interface CachedClientEntry {
+  readonly client: SqlClient.SqlClient;
+  readonly getStats: () => SqliteClientCacheStats;
+}
+
+interface ActiveTransactionFrame {
+  readonly client: SqlClient.SqlClient;
+  readonly fiber: Fiber.Fiber<any, any>;
+}
+
 const pendingDiagnostics: Array<PendingDiagnostic> = [];
 // Share diagnostic cooldowns per borrowed DatabaseSync without retaining closed connections.
 const diagnosticCooldowns = new WeakMap<Db, Map<string, number>>();
-// Cache one default-configured SqlClient per borrowed DatabaseSync without retaining closed connections.
-const cachedClients = new WeakMap<Db, SqlClient.SqlClient>();
+// Cache one default-configured SqlClient and statement cache per borrowed DatabaseSync without retaining closed connections.
+const cachedClients = new WeakMap<Db, CachedClientEntry>();
+// Track active transaction frames per borrowed DatabaseSync so synchronous reentrant calls reuse the active connection.
+const activeTransactions = new WeakMap<Db, Array<ActiveTransactionFrame>>();
+// Track synchronous runSqlTransactionSync call-stack frames so nested Effect.runSync calls reuse the active tx context.
+const syncTransactions = new WeakMap<Db, Array<{ readonly client: SqlClient.SqlClient; readonly context: Context.Context<never> }>>();
+// Map any SqlClient created by this module to its cache stats reader.
+const clientStats = new WeakMap<SqlClient.SqlClient, () => SqliteClientCacheStats>();
 
 function readClockMs(): number {
   try {
@@ -283,44 +310,65 @@ function classifySqliteCause(cause: unknown, operation: string): SqlError.SqlErr
   return SqlError.classifySqliteError(cause, opts);
 }
 
-function makeSqliteConnection(db: Db, options: Required<SqliteClientOptions>): SqlConnection.Connection {
+function makeSqliteConnection(
+  db: Db,
+  options: Required<SqliteClientOptions>,
+): {
+  readonly connection: SqlConnection.Connection;
+  readonly getStats: () => SqliteClientCacheStats;
+} {
   const statementCache = new Map<string, CachedStatement>();
+  let hits = 0;
+  let misses = 0;
+  let evictions = 0;
 
-  const getPrepared = (sql: string): CachedStatement => {
-    if (options.statementCacheSize > 0) {
+  const getPrepared = (
+    sql: string,
+  ): { readonly entry: CachedStatement; readonly usedCache: boolean } => {
+    // Bypass statement cache when db.prepare is spied on or monkey-patched.
+    const canCache = options.statementCacheSize > 0 && db.prepare === NATIVE_PREPARE;
+    if (canCache) {
       const hit = statementCache.get(sql);
       if (hit !== undefined) {
+        hits++;
         // Refresh LRU recency.
         statementCache.delete(sql);
         statementCache.set(sql, hit);
-        return hit;
+        return { entry: hit, usedCache: true };
       }
-    }
-    const stmt = db.prepare(sql);
-    const entry: CachedStatement = { stmt, returnsRows: stmt.columns().length > 0 };
-    if (options.statementCacheSize > 0) {
+      misses++;
+      const stmt = db.prepare(sql);
+      const entry: CachedStatement = { stmt, returnsRows: stmt.columns().length > 0 };
       if (statementCache.size >= options.statementCacheSize) {
         const oldestKey = statementCache.keys().next().value;
-        if (oldestKey !== undefined) statementCache.delete(oldestKey);
+        if (oldestKey !== undefined) {
+          statementCache.delete(oldestKey);
+          evictions++;
+        }
       }
       statementCache.set(sql, entry);
+      return { entry, usedCache: true };
     }
-    return entry;
+    const stmt = db.prepare(sql);
+    return { entry: { stmt, returnsRows: stmt.columns().length > 0 }, usedCache: false };
   };
 
   const runWithDiagnostics = <A>(
     sql: string,
     params: ReadonlyArray<unknown>,
     operation: string,
-    cached: boolean,
-    invoke: (bound: ReadonlyArray<SQLInputValue>) => A,
+    invoke: (bound: ReadonlyArray<SQLInputValue>, onCacheUsed: () => void) => A,
   ): Effect.Effect<A, SqlError.SqlError> => {
     let started: number;
+    let usedCache = false;
+    const markCacheUsed = () => {
+      usedCache = true;
+    };
     return Effect.try({
       try: () => {
         started = readClockMs();
         const bound = normalizeBindParams(params, operation);
-        const result = invoke(bound);
+        const result = invoke(bound, markCacheUsed);
         const end = readClockMs();
         if (end - started >= options.slowQueryMs) {
           queueSqliteDiagnostic(db, sql, started, end, undefined, options.diagnosticCooldownMs);
@@ -328,7 +376,7 @@ function makeSqliteConnection(db: Db, options: Required<SqliteClientOptions>): S
         return result;
       },
       catch: (cause) => {
-        if (cached) statementCache.delete(sql);
+        if (usedCache) statementCache.delete(sql);
         const end = readClockMs();
         if (SqlError.isSqlError(cause)) {
           queueSqliteDiagnostic(db, sql, started, end, cause.reason._tag, options.diagnosticCooldownMs);
@@ -347,50 +395,54 @@ function makeSqliteConnection(db: Db, options: Required<SqliteClientOptions>): S
     });
   };
 
-function hasMultipleStatements(sql: string): boolean {
-  let sawSemicolon = false;
-  for (let i = 0; i < sql.length; i++) {
-    const ch = sql[i]!;
-    if (ch === "'" || ch === '"' || ch === "`") {
-      if (sawSemicolon) return true;
-      for (i++; i < sql.length; i++) {
-        if (sql[i] === ch) {
-          if (sql[i + 1] === ch) i++;
-          else break;
+  function hasMultipleStatements(sql: string): boolean {
+    let sawSemicolon = false;
+    for (let i = 0; i < sql.length; i++) {
+      const ch = sql[i]!;
+      if (ch === "'" || ch === '"' || ch === "`") {
+        if (sawSemicolon) return true;
+        for (i++; i < sql.length; i++) {
+          if (sql[i] === ch) {
+            if (sql[i + 1] === ch) i++;
+            else break;
+          }
         }
+        continue;
       }
-      continue;
+      if (ch === "[") {
+        if (sawSemicolon) return true;
+        for (i++; i < sql.length && sql[i] !== "]"; i++) {}
+        continue;
+      }
+      if (ch === "-" && sql[i + 1] === "-") {
+        for (i += 2; i < sql.length && sql[i] !== "\n"; i++) {}
+        continue;
+      }
+      if (ch === "/" && sql[i + 1] === "*") {
+        for (i += 2; i < sql.length - 1 && !(sql[i] === "*" && sql[i + 1] === "/"); i++) {}
+        i++;
+        continue;
+      }
+      if (ch === ";") {
+        sawSemicolon = true;
+        continue;
+      }
+      if (sawSemicolon && !/\s/.test(ch)) return true;
     }
-    if (ch === "[") {
-      if (sawSemicolon) return true;
-      for (i++; i < sql.length && sql[i] !== "]"; i++) {}
-      continue;
-    }
-    if (ch === "-" && sql[i + 1] === "-") {
-      for (i += 2; i < sql.length && sql[i] !== "\n"; i++) {}
-      continue;
-    }
-    if (ch === "/" && sql[i + 1] === "*") {
-      for (i += 2; i < sql.length - 1 && !(sql[i] === "*" && sql[i + 1] === "/"); i++) {}
-      i++;
-      continue;
-    }
-    if (ch === ";") {
-      sawSemicolon = true;
-      continue;
-    }
-    if (sawSemicolon && !/\s/.test(ch)) return true;
+    return false;
   }
-  return false;
-}
 
   const executeUnpreparedRows = (
     sql: string,
     params: ReadonlyArray<unknown>,
     transformRows: (<A extends object>(row: ReadonlyArray<A>) => ReadonlyArray<A>) | undefined,
   ): Effect.Effect<ReadonlyArray<any>, SqlError.SqlError> =>
-    runWithDiagnostics(sql, params, "executeUnprepared", false, (bound) => {
-      if (bound.length === 0 && hasMultipleStatements(sql)) {
+    runWithDiagnostics(sql, params, "executeUnprepared", (bound) => {
+      if (
+        bound.length === 0 &&
+        (hasMultipleStatements(sql) ||
+          /^(?:BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE\s+SAVEPOINT)\b/i.test(stripLeadingSqlNoise(sql)))
+      ) {
         db.exec(sql);
         return [];
       }
@@ -404,8 +456,9 @@ function hasMultipleStatements(sql: string): boolean {
     });
 
   const execute: SqlConnection.Connection["execute"] = (sql, params, transformRows) =>
-    runWithDiagnostics(sql, params, "execute", true, (bound) => {
-      const entry = getPrepared(sql);
+    runWithDiagnostics(sql, params, "execute", (bound, onCacheUsed) => {
+      const { entry, usedCache } = getPrepared(sql);
+      if (usedCache) onCacheUsed();
       if (entry.returnsRows) {
         const rows = entry.stmt.all(...bound);
         return transformRows !== undefined ? transformRows(rows) : rows;
@@ -414,18 +467,20 @@ function hasMultipleStatements(sql: string): boolean {
       return [];
     });
 
-  return {
+  const connection: SqlConnection.Connection = {
     execute,
     executeRaw: (sql, params) =>
-      runWithDiagnostics(sql, params, "executeRaw", true, (bound) => {
-        const entry = getPrepared(sql);
+      runWithDiagnostics(sql, params, "executeRaw", (bound, onCacheUsed) => {
+        const { entry, usedCache } = getPrepared(sql);
+        if (usedCache) onCacheUsed();
         return entry.returnsRows ? entry.stmt.all(...bound) : entry.stmt.run(...bound);
       }),
     executeStream: (sql, params, transformRows) =>
       Stream.fromIterableEffect(execute(sql, params, transformRows)),
     executeValues: (sql, params) =>
-      runWithDiagnostics(sql, params, "executeValues", true, (bound) => {
-        const entry = getPrepared(sql);
+      runWithDiagnostics(sql, params, "executeValues", (bound, onCacheUsed) => {
+        const { entry, usedCache } = getPrepared(sql);
+        if (usedCache) onCacheUsed();
         if (!entry.returnsRows) {
           entry.stmt.run(...bound);
           return [];
@@ -438,7 +493,7 @@ function hasMultipleStatements(sql: string): boolean {
         }
       }),
     executeValuesUnprepared: (sql, params) =>
-      runWithDiagnostics(sql, params, "executeValuesUnprepared", false, (bound) => {
+      runWithDiagnostics(sql, params, "executeValuesUnprepared", (bound) => {
         const stmt = db.prepare(sql);
         if (stmt.columns().length === 0) {
           stmt.run(...bound);
@@ -448,6 +503,17 @@ function hasMultipleStatements(sql: string): boolean {
         return stmt.all(...bound) as unknown as ReadonlyArray<ReadonlyArray<unknown>>;
       }),
     executeUnprepared: executeUnpreparedRows,
+  };
+
+  return {
+    connection,
+    getStats: () => ({
+      size: statementCache.size,
+      maxSize: options.statementCacheSize,
+      hits,
+      misses,
+      evictions,
+    }),
   };
 }
 
@@ -466,6 +532,62 @@ function resolveOptions(options?: SqliteClientOptions): Required<SqliteClientOpt
   };
 }
 
+function attachTransactionTracking(db: Db, client: SqlClient.SqlClient): SqlClient.SqlClient {
+  const originalWithTransaction = client.withTransaction;
+  const trackedWithTransaction: SqlClient.SqlClient["withTransaction"] = <R, E, A>(
+    effect: Effect.Effect<A, E, R>,
+  ) =>
+    originalWithTransaction(
+      Effect.withFiber((fiber) => {
+        const frame: ActiveTransactionFrame = { client, fiber };
+        let stack = activeTransactions.get(db);
+        if (stack === undefined) {
+          stack = [];
+          activeTransactions.set(db, stack);
+        }
+        stack.push(frame);
+        return Effect.ensuring(
+          effect,
+          Effect.sync(() => {
+            const currentStack = activeTransactions.get(db);
+            if (currentStack === undefined) return;
+            const idx = currentStack.lastIndexOf(frame);
+            if (idx !== -1) currentStack.splice(idx, 1);
+            if (currentStack.length === 0) activeTransactions.delete(db);
+          }),
+        );
+      }),
+    );
+  (client as { withTransaction: SqlClient.SqlClient["withTransaction"] }).withTransaction = trackedWithTransaction;
+  return client;
+}
+
+function makeTrackedSqliteClient(
+  db: Db,
+  options?: SqliteClientOptions,
+): {
+  readonly clientEffect: Effect.Effect<SqlClient.SqlClient, never, Reactivity.Reactivity>;
+  readonly getStats: () => SqliteClientCacheStats;
+} {
+  const resolved = resolveOptions(options);
+  const { connection, getStats } = makeSqliteConnection(db, resolved);
+  const semaphore = Semaphore.makeUnsafe(1);
+  const acquirers = SqlClient.makeSqliteAcquirers({
+    connection: Effect.succeed(connection),
+    semaphore,
+    isTransaction: () => db.isTransaction,
+  });
+  const clientEffect = SqlClient.make({
+    ...acquirers,
+    driver: "node:sqlite",
+    compiler: Statement.makeCompilerSqlite(),
+    beginTransaction: "BEGIN IMMEDIATE",
+    releaseSavepoint: (name) => `RELEASE SAVEPOINT ${name}`,
+    spanAttributes: [["db.system.name", "sqlite"]],
+  }).pipe(Effect.map((client) => attachTransactionTracking(db, client)));
+  return { clientEffect, getStats };
+}
+
 /**
  * Builds a full read-write Effect SQLite client borrowing an existing `node:sqlite` `DatabaseSync`.
  * The caller retains ownership of closing `db`; transactions use `BEGIN IMMEDIATE` and nested savepoints.
@@ -474,22 +596,20 @@ export function makeSqliteClient(
   db: Db,
   options?: SqliteClientOptions,
 ): Effect.Effect<SqlClient.SqlClient, never, Reactivity.Reactivity> {
-  const resolved = resolveOptions(options);
-  const connection = makeSqliteConnection(db, resolved);
-  const semaphore = Semaphore.makeUnsafe(1);
-  const acquirers = SqlClient.makeSqliteAcquirers({
-    connection: Effect.succeed(connection),
-    semaphore,
-    isTransaction: () => db.isTransaction,
-  });
-  return SqlClient.make({
-    ...acquirers,
-    driver: "node:sqlite",
-    compiler: Statement.makeCompilerSqlite(),
-    beginTransaction: "BEGIN IMMEDIATE",
-    releaseSavepoint: (name) => `RELEASE SAVEPOINT ${name}`,
-    spanAttributes: [["db.system.name", "sqlite"]],
-  });
+  const { clientEffect, getStats } = makeTrackedSqliteClient(db, options);
+  return Effect.tap(clientEffect, (client) => Effect.sync(() => { clientStats.set(client, getStats); }));
+}
+
+function getOrCreateClientEntry(db: Db): CachedClientEntry {
+  let entry = cachedClients.get(db);
+  if (entry === undefined) {
+    const { clientEffect, getStats } = makeTrackedSqliteClient(db);
+    const client = Effect.runSync(clientEffect.pipe(Effect.provide(Reactivity.layer)));
+    clientStats.set(client, getStats);
+    entry = { client, getStats };
+    cachedClients.set(db, entry);
+  }
+  return entry;
 }
 
 /**
@@ -497,12 +617,12 @@ export function makeSqliteClient(
  * Shares one semaphore, prepared statement cache, and transaction service without retaining closed databases.
  */
 export function getSqliteClient(db: Db): SqlClient.SqlClient {
-  let client = cachedClients.get(db);
-  if (client === undefined) {
-    client = Effect.runSync(makeSqliteClient(db).pipe(Effect.provide(Reactivity.layer)));
-    cachedClients.set(db, client);
-  }
-  return client;
+  return getOrCreateClientEntry(db).client;
+}
+
+/** Inspect prepared-statement cache counters for a database's default client or a custom SqlClient from `makeSqliteClient`. */
+export function getSqliteClientCacheStats(target: Db | SqlClient.SqlClient): SqliteClientCacheStats | undefined {
+  return clientStats.get(target as SqlClient.SqlClient)?.() ?? cachedClients.get(target as Db)?.getStats();
 }
 
 /**
@@ -516,10 +636,120 @@ export function sqliteClientLayer(db: Db, options?: SqliteClientOptions): Layer.
   return Layer.effect(SqlClient.SqlClient, makeSqliteClient(db, options)).pipe(Layer.provide(Reactivity.layer));
 }
 
+function resolveActiveTransaction(db: Db): {
+  readonly client: SqlClient.SqlClient;
+  readonly context: Context.Context<never>;
+} | undefined {
+  const currentFiber = Fiber.getCurrent();
+  if (currentFiber !== undefined) {
+    const stack = activeTransactions.get(db);
+    if (stack !== undefined) {
+      for (let i = stack.length - 1; i >= 0; i--) {
+        const frame = stack[i]!;
+        if (
+          frame.fiber === currentFiber &&
+          Context.getOrUndefined(currentFiber.context, frame.client.transactionService) !== undefined
+        ) {
+          return { client: frame.client, context: currentFiber.context };
+        }
+      }
+    }
+    const defaultClient = cachedClients.get(db)?.client;
+    if (
+      defaultClient !== undefined &&
+      Context.getOrUndefined(currentFiber.context, defaultClient.transactionService) !== undefined
+    ) {
+      return { client: defaultClient, context: currentFiber.context };
+    }
+  }
+  const syncStack = syncTransactions.get(db);
+  if (syncStack !== undefined && syncStack.length > 0) {
+    return syncStack[syncStack.length - 1];
+  }
+  return undefined;
+}
+
+function unwrapSyncError(error: unknown): unknown {
+  if (SqlError.isSqlError(error) && error.reason.cause instanceof Error) {
+    return error.reason.cause;
+  }
+  return error;
+}
+
+function runSqlSyncExit<A, E>(db: Db, effect: Effect.Effect<A, E, SqlClient.SqlClient>): Exit.Exit<A, E> {
+  const active = resolveActiveTransaction(db);
+  if (active !== undefined) {
+    return Effect.runSyncExit(
+      Effect.provideContext(effect, Context.add(active.context, SqlClient.SqlClient, active.client)),
+    );
+  }
+  return Effect.runSyncExit(Effect.provideService(effect, SqlClient.SqlClient, getSqliteClient(db)));
+}
+
 /**
- * Runs a read or write Effect SQL operation synchronously against the `WeakMap`-cached SQLite client
- * when the connection semaphore is uncontended.
+ * Runs a read or write Effect SQL operation synchronously against the `WeakMap`-cached SQLite client.
+ * When called synchronously inside an active `tx(db, ...)` or `sql.withTransaction(...)` on `db`, reuses the
+ * active transaction connection and savepoint context instead of re-acquiring the semaphore.
  */
 export function runSqlSync<A, E>(db: Db, effect: Effect.Effect<A, E, SqlClient.SqlClient>): A {
-  return Effect.runSync(Effect.provideService(effect, SqlClient.SqlClient, getSqliteClient(db)));
+  const exit = runSqlSyncExit(db, effect);
+  if (Exit.isSuccess(exit)) {
+    return exit.value;
+  }
+  throw unwrapSyncError(Cause.squash(exit.cause));
+}
+
+/**
+ * Runs an Effect inside the current `SqlClient`'s `BEGIN IMMEDIATE` transaction (or nested savepoint).
+ */
+export function txEffect<A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | SqlError.SqlError, R | SqlClient.SqlClient> {
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    return yield* sql.withTransaction(effect);
+  });
+}
+
+/**
+ * Runs a synchronous callback inside the unified `effect/sql` `BEGIN IMMEDIATE` / `SAVEPOINT` transaction engine.
+ * Preserves errors thrown by `fn` verbatim (without wrapping them in `SqlError`), and unwraps driver `SqlError`
+ * causes when a native `Error` is present.
+ */
+export function runSqlTransactionSync<T>(db: Db, fn: () => T): T {
+  let hasThrown = false;
+  let thrownError: unknown;
+  const exit = runSqlSyncExit(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql.withTransaction(
+        Effect.withFiber((fiber) => {
+          let stack = syncTransactions.get(db);
+          if (stack === undefined) {
+            stack = [];
+            syncTransactions.set(db, stack);
+          }
+          stack.push({ client: sql, context: fiber.context });
+          try {
+            return Effect.succeed(fn());
+          } catch (error) {
+            hasThrown = true;
+            thrownError = error;
+            return Effect.fail(SYNC_TX_BODY_THREW);
+          } finally {
+            stack.pop();
+            if (stack.length === 0) syncTransactions.delete(db);
+          }
+        }),
+      );
+    }),
+  );
+  if (Exit.isSuccess(exit)) {
+    return exit.value;
+  }
+  if (hasThrown) {
+    throw unwrapSyncError(thrownError);
+  }
+  throw unwrapSyncError(Cause.squash(exit.cause));
 }

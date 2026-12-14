@@ -305,9 +305,10 @@ describe("window.ts effect/sql migration", () => {
       }),
     ).toThrow("abort-outer-tx");
 
-    // No Effect SqlClient transaction control statements were ever issued.
+    // Unified Effect SQL transaction control issued BEGIN IMMEDIATE and rolled back the outer tx.
     const execCalls = execSpy.mock.calls.map((c) => String(c[0]));
-    expect(execCalls.some((s) => s.includes("effect_sql_"))).toBe(false);
+    expect(execCalls.some((s) => s.includes("BEGIN IMMEDIATE"))).toBe(true);
+    expect(execCalls.some((s) => s.includes("ROLLBACK"))).toBe(true);
 
     // Every demotion and audit entry rolled back cleanly.
     expect(backlogCount(env.ctx)).toBe(0);

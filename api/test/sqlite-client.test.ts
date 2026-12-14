@@ -7,7 +7,7 @@ import { SqlClient, SqlError } from "effect/sql";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { appendAudit, verifyDbChain } from "../src/audit.ts";
 import { getMeta, openDb, tx, type Db } from "../src/db.ts";
-import { getSqliteClient, makeSqliteClient, runSqlSync, sqliteClientLayer } from "../src/sqlite-client.ts";
+import { getSqliteClient, getSqliteClientCacheStats, makeSqliteClient, runSqlSync, sqliteClientLayer } from "../src/sqlite-client.ts";
 
 const tempDirs: string[] = [];
 const openDbs: Db[] = [];
@@ -394,14 +394,14 @@ describe("transactions: BEGIN IMMEDIATE, nested savepoints, WAL locking, isTrans
       );
     `);
 
-    const originalPrepare = db.prepare.bind(db);
+    const originalExec = db.exec.bind(db);
     let failNextRollback = true;
-    vi.spyOn(db, "prepare").mockImplementation((sqlText: string) => {
+    vi.spyOn(db, "exec").mockImplementation((sqlText: string) => {
       if (sqlText === "ROLLBACK" && failNextRollback) {
         failNextRollback = false;
         throw Object.assign(new Error("simulated rollback failure"), { errcode: 5 });
       }
-      return originalPrepare(sqlText);
+      return originalExec(sqlText);
     });
 
     // COMMIT fails (deferred FK), then ROLLBACK fails -> promoted to defect and connection is poisoned.
@@ -522,7 +522,6 @@ describe("SQLite error classification and cause preservation", () => {
 describe("prepared-statement cache", () => {
   it("reuses prepared statements, evicts LRU entries at capacity, and evicts on failure", async () => {
     const db = trackDb(openDb());
-    const prepareSpy = vi.spyOn(db, "prepare");
 
     const client = await Effect.runPromise(
       makeSqliteClient(db, { statementCacheSize: 2 }).pipe(Effect.provide(Reactivity.layer)),
@@ -537,7 +536,7 @@ describe("prepared-statement cache", () => {
       yield* sql`SELECT ${1} AS a`;
       yield* sql`SELECT ${2} AS a`;
     }));
-    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    expect(getSqliteClientCacheStats(client)).toMatchObject({ size: 1, misses: 1, hits: 1, evictions: 0 });
 
     // Fill cache to 2 entries (a, b), refresh a, add c -> b is evicted, a stays cached.
     await runQuery(Effect.gen(function* () {
@@ -547,13 +546,13 @@ describe("prepared-statement cache", () => {
       yield* sql`SELECT ${1} AS c`; // evicts b
       yield* sql`SELECT ${4} AS a`; // cache hit!
     }));
-    expect(prepareSpy).toHaveBeenCalledTimes(3); // a, b, c
+    expect(getSqliteClientCacheStats(client)).toMatchObject({ size: 2, misses: 3, hits: 3, evictions: 1 });
 
     await runQuery(Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* sql`SELECT ${2} AS b`; // b was evicted -> re-prepared
     }));
-    expect(prepareSpy).toHaveBeenCalledTimes(4);
+    expect(getSqliteClientCacheStats(client)).toMatchObject({ size: 2, misses: 4, hits: 3, evictions: 2 });
 
     // Execution failure evicts the cached entry.
     db.exec("CREATE TABLE ephemeral (id INTEGER PRIMARY KEY)");
@@ -572,6 +571,7 @@ describe("prepared-statement cache", () => {
 describe("deferred slow/failed read+write diagnostics", () => {
   it("reports bounded allowlisted read+write slow and failure diagnostics without SQL or params", async () => {
     const db = trackDb(openDb());
+    await Promise.resolve();
     let now = 0;
     vi.spyOn(performance, "now").mockImplementation(() => now);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -683,6 +683,7 @@ describe("deferred slow/failed read+write diagnostics", () => {
 
   it("enforces cooldown, bounded queue overflow without suppressing the next batch, and guarded clock", async () => {
     const db = trackDb(openDb());
+    await Promise.resolve();
     let now = 0;
     const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

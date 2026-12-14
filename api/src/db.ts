@@ -2,6 +2,9 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { isPromise } from "node:util/types";
 import * as Effect from "effect/Effect";
+import { SqlClient } from "effect/sql";
+import { runSqlSync, runSqlTransactionSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 
 export type Db = DatabaseSync;
 export type Param = SQLInputValue;
@@ -288,22 +291,36 @@ export function openDb(path = ":memory:"): Db {
 }
 
 export function migrate(db: Db): void {
-  db.exec("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)");
-  const row = db.prepare("SELECT version FROM schema_version").get() as { version: number } | undefined;
-  let v = row?.version ?? 0;
-  if (!row) db.prepare("INSERT INTO schema_version (version) VALUES (0)").run();
+  const version = runSqlSync(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql.unsafe("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)").unprepared;
+      const rows = yield* sql<{ version: number }>`SELECT version FROM schema_version`;
+      if (rows.length === 0) {
+        yield* sql`INSERT INTO schema_version (version) VALUES (${0})`;
+        return 0;
+      }
+      return rows[0]!.version;
+    }),
+  );
+  let v = version;
   while (v < MIGRATIONS.length) {
-    const sql = MIGRATIONS[v] as string;
+    const ddl = MIGRATIONS[v] as string;
     const next = v + 1;
     tx(db, () => {
-      db.exec(sql);
-      db.prepare("UPDATE schema_version SET version = ?").run(next);
+      runSqlSync(
+        db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql.unsafe(ddl).unprepared;
+          yield* sql`UPDATE schema_version SET version = ${next}`;
+        }),
+      );
     });
     v = next;
   }
 }
-
-const depth = new WeakMap<Db, number>();
 
 /** A tx body must finish synchronously: work after an `await` would run after COMMIT, outside the transaction. */
 export type SyncTxResult<T> = T extends PromiseLike<unknown> | Effect.Effect<unknown, unknown, unknown> ? never : T;
@@ -317,11 +334,7 @@ export function tx<T>(db: Db, fn: () => SyncTxResult<T>): T {
   if (Object.prototype.toString.call(fn) === "[object AsyncFunction]") {
     throw new TypeError("tx body is async; transaction bodies must be synchronous");
   }
-  const d = depth.get(db) ?? 0;
-  const sp = d > 0 ? `sp_${d}` : undefined;
-  db.exec(sp ? `SAVEPOINT ${sp}` : "BEGIN IMMEDIATE");
-  depth.set(db, d + 1);
-  try {
+  return runSqlTransactionSync(db, () => {
     const out = fn();
     if (Effect.isEffect(out)) {
       throw new TypeError("tx body returned a lazy Effect; transaction bodies must be synchronous");
@@ -331,16 +344,8 @@ export function tx<T>(db: Db, fn: () => SyncTxResult<T>): T {
       if (isPromise(out)) void out.catch(() => undefined);
       throw new TypeError("tx body returned a promise; transaction bodies must be synchronous");
     }
-    db.exec(sp ? `RELEASE SAVEPOINT ${sp}` : "COMMIT");
     return out;
-  } catch (e) {
-    try {
-      db.exec(sp ? `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}` : "ROLLBACK");
-    } catch { /* preserve original commit/handler error */ }
-    throw e;
-  } finally {
-    depth.set(db, d);
-  }
+  });
 }
 
 export function all<T>(db: Db, sql: string, ...params: Param[]): T[] {
@@ -354,8 +359,21 @@ export function run(db: Db, sql: string, ...params: Param[]): { changes: number 
 }
 
 export function getMeta(db: Db, key: string): string | undefined {
-  return get<{ value: string }>(db, "SELECT value FROM meta WHERE key = ?", key)?.value;
+  const rows = runSqlRead(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ value: string }>`SELECT value FROM meta WHERE key = ${key}`;
+    }),
+  );
+  return rows[0]?.value;
 }
 export function setMeta(db: Db, key: string, value: string): void {
-  run(db, "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);
+  runSqlSync(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO meta (key, value) VALUES (${key}, ${value}) ON CONFLICT(key) DO UPDATE SET value = excluded.value`;
+    }),
+  );
 }
