@@ -6,6 +6,7 @@
 //   bounded by `maxWaitMs` per wait.
 // - A per-invocation call budget: every HTTP attempt (including retries) counts; at the limit the client throws
 //   BudgetExhaustedError instead of calling GitHub. Create one client per Lambda invocation.
+import { createHash } from "node:crypto";
 import * as Effect from "effect/Effect";
 import { httpAttempt, HttpPortFailure, retryDelay, runHttpClient } from "./http-attempt.ts";
 import type { FetchLike, Sleep, TokenSource } from "./ports.ts";
@@ -534,6 +535,24 @@ export class GitHubClient {
     // `application/vnd.github.raw+json` (observed on GitHub 2026-12-10) or, in older fakes, text/plain.
     if (isJsonBody(r.headers.get("content-type") ?? "")) return undefined;
     return r.data;
+  }
+  /**
+   * Small regular file bytes at a ref via the Contents API, verified against its Git blob SHA-1.
+   * Returns undefined for symlinks, submodules, directories, files over `maxBytes`, 404s, or mismatched hashes so
+   * callers can fall back to the full tarball.
+   */
+  async getHeadFile(ref: string, path: string, maxBytes = 64 * 1024): Promise<Buffer | undefined> {
+    const enc = path.split("/").map(encodeURIComponent).join("/");
+    const r = await this.request<unknown>("GET", this.r(`/contents/${enc}`), { query: { ref }, allow: [404] });
+    if (r.status === 404 || !r.data || typeof r.data !== "object" || Array.isArray(r.data)) return undefined;
+    const d = r.data as Record<string, unknown>;
+    if (d.type !== "file" || d.encoding !== "base64" || d.path !== path) return undefined;
+    if (typeof d.size !== "number" || !Number.isInteger(d.size) || d.size < 0 || d.size > maxBytes) return undefined;
+    if (typeof d.sha !== "string" || !/^[0-9a-f]{40}$/.test(d.sha) || typeof d.content !== "string") return undefined;
+    const bytes = Buffer.from(d.content, "base64");
+    if (bytes.length !== d.size) return undefined;
+    const blobSha = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+    return blobSha === d.sha ? bytes : undefined;
   }
   /** Directory listing at a ref, including blob IDs when supplied by GitHub. */
   async listDir(ref: string, path: string): Promise<{ name: string; path: string; type: string; size: number; sha?: string }[]> {

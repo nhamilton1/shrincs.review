@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { AnonymousTokenSource, StaticTokenSource } from "../lib/broker-client.ts";
 import type { TokenSource } from "../lib/ports.ts";
@@ -347,6 +348,37 @@ describe("GitHubClient", () => {
     // Without a label: every open PR of the author (the open-PR count after one of them closed).
     expect(await gh.listOpenPrNumbers("alice")).toEqual([7, 9]);
     expect(f.requests[1]!.url.searchParams.has("labels")).toBe(false);
+  });
+
+  it("getHeadFile verifies small regular files by Git blob SHA-1 and rejects special, oversized or tampered replies", async () => {
+    const shaOf = (b: Buffer) => createHash("sha1").update(`blob ${b.length}\0`).update(b).digest("hex");
+    const bin = Buffer.from([0x61, 0x00, 0xff, 0x0a]);
+    const txt = Buffer.from("hello π\n", "utf8");
+    const cases: Record<string, () => Response> = {
+      "ok.md": () => jsonResponse({ type: "file", encoding: "base64", path: "ok.md", size: txt.length, sha: shaOf(txt), content: txt.toString("base64") + "\n" }),
+      "bin.dat": () => jsonResponse({ type: "file", encoding: "base64", path: "bin.dat", size: bin.length, sha: shaOf(bin), content: bin.toString("base64") }),
+      "link": () => jsonResponse({ type: "symlink", path: "link", size: 3, sha: shaOf(Buffer.from("foo")), target: "foo" }),
+      "sub": () => jsonResponse({ type: "submodule", path: "sub", size: 0, sha: "a".repeat(40) }),
+      "dir": () => jsonResponse([{ name: "a.md", type: "file" }]),
+      "big.md": () => jsonResponse({ type: "file", encoding: "base64", path: "big.md", size: 65537, sha: "b".repeat(40), content: "" }),
+      "none.md": () => jsonResponse({ type: "file", encoding: "none", path: "none.md", size: 4, sha: shaOf(bin), content: "" }),
+      "bad-sha.md": () => jsonResponse({ type: "file", encoding: "base64", path: "bad-sha.md", size: txt.length, sha: "0".repeat(40), content: txt.toString("base64") }),
+      "bad-size.md": () => jsonResponse({ type: "file", encoding: "base64", path: "bad-size.md", size: txt.length + 1, sha: shaOf(txt), content: txt.toString("base64") }),
+      "bad-path.md": () => jsonResponse({ type: "file", encoding: "base64", path: "other.md", size: txt.length, sha: shaOf(txt), content: txt.toString("base64") }),
+      "missing.md": () => jsonResponse({ message: "Not Found" }, 404),
+    };
+    const { gh, f } = client([(r) => {
+      const m = new RegExp(`^/repos/${REPO}/contents/(.+)$`).exec(r.url.pathname);
+      if (!m) return undefined;
+      return cases[decodeURIComponent(m[1]!)]?.();
+    }], { readTokens: [new StaticTokenSource("ghs_reader")] });
+    const ref = "a".repeat(40);
+    expect(await gh.getHeadFile(ref, "ok.md")).toEqual(txt);
+    expect(await gh.getHeadFile(ref, "bin.dat")).toEqual(bin);
+    for (const p of ["link", "sub", "dir", "big.md", "none.md", "bad-sha.md", "bad-size.md", "bad-path.md", "missing.md"]) {
+      expect(await gh.getHeadFile(ref, p)).toBeUndefined();
+    }
+    expect(f.requests.every((r) => r.headers.authorization === "Bearer ghs_reader")).toBe(true);
   });
 
   it("enqueues through GraphQL and surfaces GraphQL errors", async () => {

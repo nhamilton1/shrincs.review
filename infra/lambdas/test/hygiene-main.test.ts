@@ -1,4 +1,5 @@
 // hygiene main with a fake GitHub (incl. a real tar.gz of the PR head) and a fake Task API verifying HMAC.
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, readdirSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
@@ -13,8 +14,8 @@ import { StaticTokenSource } from "../lib/broker-client.ts";
 import { FakeInvoker, MemoryObjectStore, StaticSecrets, fakeFetch, jsonResponse, type FakeRequest } from "../lib/fakes.ts";
 import { extractTarGz, safeRelative, TarLimitError } from "../lib/tar.ts";
 import { configFromEnv, makeHygieneHandler, REQUIRED_ENV } from "../hygiene/main.ts";
-import { HeadFileCache, HeadTrees, POST_NETWORK_RETRIES, TrustedConfigLoader } from "../hygiene/adapters.ts";
-import type { GitHubClient } from "../lib/github.ts";
+import { HeadFileCache, HeadTrees, POST_NETWORK_RETRIES, StepTimes, TrustedConfigLoader } from "../hygiene/adapters.ts";
+import { BudgetExhaustedError, RateLimitedError, type GitHubClient } from "../lib/github.ts";
 import { normalize, type NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { HygieneResult } from "../hygiene/handler.ts";
 
@@ -61,6 +62,49 @@ function tgz(...entries: Buffer[]): Buffer {
 }
 
 describe("tar extractor", () => {
+  it("skips the PR-head tarball via getHeadFile, falls back on undefined, and propagates rate/budget errors", async () => {
+    const cache = new HeadFileCache();
+    const bytes = tgz(entry("repo/a/file", "from-tar"), entry("repo/link", "", "2"));
+    const downloadArchive = vi.fn(async () => ({ body: new Response(new Uint8Array(bytes)).body }));
+    const getHeadFile = vi.fn(async (_sha: string, path: string) => (path === "a/file" ? Buffer.from("from-api") : undefined));
+    const gh = { downloadArchive, getHeadFile } as unknown as GitHubClient;
+    const steps1 = new StepTimes();
+    const t1 = new HeadTrees(gh, undefined, undefined, steps1, cache);
+    try {
+      await t1.prepareHead(HEAD, new Set(["a/file"]));
+      expect(readFileSync((await t1.file(HEAD, "a/file"))!.abs, "utf8")).toBe("from-api");
+      expect(downloadArchive).not.toHaveBeenCalled();
+      expect(getHeadFile).toHaveBeenCalledTimes(1);
+      expect(steps1.report().head_file_api).toBe(1);
+    } finally {
+      t1.cleanup();
+    }
+    const steps2 = new StepTimes();
+    const t2 = new HeadTrees(gh, undefined, undefined, steps2, cache);
+    try {
+      await t2.prepareHead(HEAD, new Set(["a/file"]));
+      expect(readFileSync((await t2.file(HEAD, "a/file"))!.abs, "utf8")).toBe("from-api");
+      expect(getHeadFile).toHaveBeenCalledTimes(1);
+      expect(downloadArchive).not.toHaveBeenCalled();
+      expect(steps2.report().head_file_cached).toBe(1);
+    } finally {
+      t2.cleanup();
+    }
+    const t3 = new HeadTrees(gh, undefined, undefined, undefined, cache);
+    try {
+      await t3.prepareHead(HEAD, new Set(["link"]));
+      expect(await t3.isSpecial(HEAD, "link")).toBe(true);
+      expect(downloadArchive).toHaveBeenCalledTimes(1);
+    } finally {
+      t3.cleanup();
+    }
+    for (const err of [new RateLimitedError(60_000, "core"), new BudgetExhaustedError(120)]) {
+      const failing = new HeadTrees({ downloadArchive, getHeadFile: vi.fn(async () => { throw err; }) } as unknown as GitHubClient);
+      await expect(failing.prepareHead(HEAD, new Set(["a/file"]))).rejects.toBe(err);
+      expect(downloadArchive).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it("reuses only the same small regular file at the same PR head, never the merge tree", async () => {
     const cache = new HeadFileCache();
     const bytes = tgz(entry("repo/a/file", "content"), entry("repo/link", "", "2"), entry("repo/large", Buffer.alloc(65537)));
@@ -954,6 +998,18 @@ None.
       expect(check(s)?.output.summary).toContain("reasons: ok\nerrors: 0");
       expect(tarballs(s).sort()).toEqual([HEAD, MERGE]);
       expect(s.f.requests.some((q) => q.url.pathname.endsWith(`/git/commits/${MERGE}`))).toBe(true);
+    });
+    it("skips the PR-head tarball end to end when Contents API serves the singleton file", async () => {
+      const s = setup(true, { extra: [own] });
+      const raw = Buffer.from(own.data, "utf8");
+      const sha = createHash("sha1").update(`blob ${raw.length}\0`).update(raw).digest("hex");
+      const headApi = (r: FakeRequest) => (r.url.pathname === `/repos/${REPO}/contents/${own.name}` && r.url.searchParams.get("ref") === HEAD
+        ? jsonResponse({ type: "file", encoding: "base64", path: own.name, size: raw.length, sha, content: raw.toString("base64") }) : undefined);
+      const f = fakeFetch(headApi, s.gh.route, s.api.route);
+      const h = makeHygieneHandler(configFromEnv(env), { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: new FakeInvoker(), tokens: new StaticTokenSource("ghs_hygiene"), fetch: f, sleep: async () => {}, scratchDir: s.scratchDir, logger: quiet });
+      await h(prEvent());
+      expect(check(s)?.output.summary).toContain("reasons: ok\nerrors: 0");
+      expect(f.requests.filter((q) => q.url.pathname.includes("/tarball/")).map((q) => q.url.pathname.split("/").pop())).toEqual([MERGE]);
     });
     it("fails a stale branch that is only over the follow-up rate limit once merged (the case of PRs 557, 569, 573, 585, 591, 600)", async () => {
       const s = setup(true, { extra: [own], mergeExtra: onMain, rates });

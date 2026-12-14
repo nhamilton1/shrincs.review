@@ -97,7 +97,7 @@ export async function extractTarGz(src: ReadableStream<Uint8Array> | AsyncIterab
   let done = false;
 
   const finish = (s: Extract<typeof state, { kind: "data" }>) => {
-    const data = s.chunks ? Buffer.concat(s.chunks) : undefined;
+    const data = s.chunks ? (s.chunks.length === 1 ? s.chunks[0]! : Buffer.concat(s.chunks)) : undefined;
     if (s.type === "x") {
       nextPath = data ? paxPath(data) : undefined;
       return;

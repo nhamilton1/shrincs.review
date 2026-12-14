@@ -18,7 +18,7 @@ import { RecordCache } from "../../../checker/src/record-cache.ts";
 import { err, type Issue } from "../../../checker/src/issues.ts";
 import type { GovernanceRoster, Tier } from "../../../checker/src/model.ts";
 import type { CommitInput, PrFile } from "../../../checker/src/pr.ts";
-import type { GitHubClient, GhPull } from "../lib/github.ts";
+import { BudgetExhaustedError, RateLimitedError, type GitHubClient, type GhPull } from "../lib/github.ts";
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
 import { retryDelay, runHttpClient } from "../lib/http-attempt.ts";
 import type { Sleep } from "../lib/ports.ts";
@@ -151,7 +151,12 @@ export class HeadFileCache {
     if (!existsSync(abs)) return;
     const st = statSync(abs);
     if (!st.isFile() || st.size > 64 * 1024) return;
-    this.entries.set(sha, { path, bytes: readFileSync(abs) });
+    this.rememberBytes(sha, path, readFileSync(abs));
+  }
+
+  rememberBytes(sha: string, path: string, bytes: Buffer): void {
+    if (bytes.length > 64 * 1024) return;
+    this.entries.set(sha, { path, bytes });
     if (this.entries.size > 128) this.entries.delete(this.entries.keys().next().value!);
   }
 }
@@ -174,9 +179,9 @@ export class HeadTrees {
     try {
       const t = this.times;
       const single = paths?.size === 1 ? paths.values().next().value : undefined;
-      const cacheable = this.headFiles && single && single.length <= 512 && /^[a-f0-9]{40}$/.test(sha)
+      const eligibleSingle = single && single.length <= 512 && /^[a-f0-9]{40}$/.test(sha)
         && safeRelative(`repo/${single}`) === single;
-      if (cacheable) {
+      if (eligibleSingle && this.headFiles) {
         const bytes = this.headFiles.get(sha, single);
         if (bytes) {
           const abs = join(dir, single);
@@ -186,13 +191,30 @@ export class HeadTrees {
           return dir;
         }
       }
+      if (eligibleSingle && typeof this.gh.getHeadFile === "function") {
+        let bytes: Buffer | undefined;
+        try {
+          bytes = t ? await t.time("head_file", () => this.gh.getHeadFile(sha, single)) : await this.gh.getHeadFile(sha, single);
+        } catch (error) {
+          if (error instanceof RateLimitedError || error instanceof BudgetExhaustedError) throw error;
+        }
+        if (bytes) {
+          const abs = join(dir, single);
+          mkdirSync(dirname(abs), { recursive: true });
+          writeFileSync(abs, bytes);
+          this.specials.set(sha, new Set());
+          this.headFiles?.rememberBytes(sha, single, bytes);
+          t?.count("head_file_api");
+          return dir;
+        }
+      }
       t?.count("archives");
       const a = t ? await t.time("archive", () => this.gh.downloadArchive(sha)) : await this.gh.downloadArchive(sha);
       // Includes streamed transfer and decompression even when we only write changed files.
       const unpack = () => extractTarGz(a.body, dir, this.limits, paths, checkout?.add.bind(checkout));
       const r = t ? await t.time(paths ? "extract_head" : "extract", unpack) : await unpack();
       this.specials.set(sha, new Set(r.special));
-      if (cacheable && r.files === 1 && !r.special.includes(single)) {
+      if (eligibleSingle && this.headFiles && r.files === 1 && !r.special.includes(single)) {
         this.headFiles.remember(sha, single, join(dir, single));
       }
       return dir;
