@@ -317,9 +317,8 @@ function buildDeriveCtx(ctx: Ctx, lookup?: typeof designationLookup): DeriveCont
     policy: ctx.policy,
     now: ctx.now(),
     people: (id: number) => {
-      const p = get<{ tier: string }>(ctx.db, "SELECT tier FROM people WHERE id = ?", id);
       const row = personRow(ctx, id);
-      return { tier: (p?.tier ?? "T1") as Tier, badge: isBadge(ctx, id), conflicted: row ? isConflicted(ctx, row) : isImplementerId(ctx, id) };
+      return { tier: (row?.tier ?? "T1") as Tier, badge: isBadge(ctx, id), conflicted: row ? isConflicted(ctx, row) : isImplementerId(ctx, id) };
     },
     designation: lookup?.(ctx),
     requireFinalAutoReview: requireFinalAutoReview(ctx),
