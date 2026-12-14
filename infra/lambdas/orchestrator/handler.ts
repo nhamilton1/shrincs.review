@@ -256,7 +256,10 @@ const passWorkflow = Effect.fnUntraced(function* (deps: OrchestratorDeps, event:
   }
 
   // ---- health reporter (REQ-815)
-  const usage = yield* portCall(() => guard.read(runId)).pipe(Effect.orElseSucceed(() => ({ run: 0, day: 0, month: 0 })));
+  // Only the wire report needs numeric zeros. Keep a failed read distinct from an empty ledger.
+  const usage = yield* portCall(() => guard.read(runId)).pipe(
+    Effect.match({ onFailure: () => null, onSuccess: (totals) => totals }),
+  );
   const report: RunReport = {
     id: runId,
     at: now().toISOString(),
@@ -271,12 +274,15 @@ const passWorkflow = Effect.fnUntraced(function* (deps: OrchestratorDeps, event:
     calls: gw.calls,
     budget: {
       run_ceiling_usd: microsToUsd(config.limits.runCeiling), daily_allowance_usd: microsToUsd(config.limits.dailyAllowance),
-      monthly_cap_usd: microsToUsd(config.limits.monthlyCap), month_committed_usd: microsToUsd(usage.month), day_committed_usd: microsToUsd(usage.day),
+      monthly_cap_usd: microsToUsd(config.limits.monthlyCap), month_committed_usd: microsToUsd(usage?.month ?? 0), day_committed_usd: microsToUsd(usage?.day ?? 0),
     },
   };
   const published = yield* Effect.isSuccess(mutation(() => taskApi.publishRunReport(report)));
   if (!published) log({ msg: "run report not published", run: runId });
-  log({ msg: "orchestrator pass", run: runId, dry_run: config.dryRun, actions: actions.length, dropped: report.dropped.length, spend_usd: report.spend_usd });
+  log({
+    msg: "orchestrator pass", run: runId, dry_run: config.dryRun, actions: actions.length, dropped: report.dropped.length, spend_usd: report.spend_usd,
+    ...(usage === null ? { budget_usage: "read_failed_reported_zero" } : {}),
+  });
   return { status: "completed", report };
 });
 
