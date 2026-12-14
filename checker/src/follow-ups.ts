@@ -302,15 +302,23 @@ export class SimilarTexts {
       return;
     }
     const ids: number[] = [];
-    for (const w of norm.split(" ")) {
-      if (w.length < 3 || (w.length < 6 && [...w].length < 3)) continue;
-      let id = this.wordToId.get(w);
-      if (id === undefined) {
-        id = this.byToken.length;
-        this.wordToId.set(w, id);
-        this.byToken.push([]);
+    for (let pos = 0, nLen = norm.length; pos < nLen; ) {
+      let end = norm.indexOf(" ", pos);
+      if (end < 0) end = nLen;
+      const wLen = end - pos;
+      if (wLen >= 3) {
+        const w = norm.slice(pos, end);
+        if (wLen >= 6 || [...w].length >= 3) {
+          let id = this.wordToId.get(w);
+          if (id === undefined) {
+            id = this.byToken.length;
+            this.wordToId.set(w, id);
+            this.byToken.push([]);
+          }
+          ids.push(id);
+        }
       }
-      ids.push(id);
+      pos = end + 1;
     }
     ids.sort((a, b) => a - b);
     let prev = -1;
@@ -376,12 +384,28 @@ interface Comparable {
 
 /** Open work a follow-up must not duplicate: open leads, non-retired tasks, findings, and earlier open follow-ups. */
 function openWork(repo: RepoContent): Comparable[] {
-  const OPEN_LEAD = new Set(["proposed", "open", "investigating"]);
-  return [
-    ...repo.leads.filter((l) => OPEN_LEAD.has(l.data.state)).map((l) => ({ id: l.data.id, created: String(l.data.created ?? ""), texts: [l.data.title, l.data.hypothesis] })),
-    ...repo.tasks.filter((t) => !t.data.retired).map((t) => ({ id: t.data.id, created: String(t.data.created ?? ""), texts: [t.data.title] })),
-    ...repo.findings.map((b) => ({ id: b.finding.data.id, created: String(b.finding.data.created ?? ""), texts: [b.finding.data.title, b.finding.data.claim] })),
-  ].map((c) => ({ ...c, texts: c.texts.filter((t): t is string => typeof t === "string") }));
+  const out: Comparable[] = [];
+  for (const l of repo.leads) {
+    const s = l.data.state;
+    if (s !== "proposed" && s !== "open" && s !== "investigating") continue;
+    const texts: string[] = [];
+    if (typeof l.data.title === "string") texts.push(l.data.title);
+    if (typeof l.data.hypothesis === "string") texts.push(l.data.hypothesis);
+    out.push({ id: l.data.id, created: String(l.data.created ?? ""), texts });
+  }
+  for (const t of repo.tasks) {
+    if (t.data.retired) continue;
+    const texts = typeof t.data.title === "string" ? [t.data.title] : [];
+    out.push({ id: t.data.id, created: String(t.data.created ?? ""), texts });
+  }
+  for (const b of repo.findings) {
+    const f = b.finding.data;
+    const texts: string[] = [];
+    if (typeof f.title === "string") texts.push(f.title);
+    if (typeof f.claim === "string") texts.push(f.claim);
+    out.push({ id: f.id, created: String(f.created ?? ""), texts });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- validation
@@ -430,27 +454,29 @@ export function validateFollowUps(repo: RepoContent, policy: Policy, repoIndex?:
 
   // Dedupe: against open work created on or before the carrying record, and against earlier still-open follow-ups.
   // The first match in each list's order is reported, as a loop over the lists would find it.
-  const work = openWork(repo);
-  const workTexts = new SimilarTexts(p);
-  work.forEach((w, i) => w.texts.forEach((t) => workTexts.add(i, t)));
-  const earlier: DerivedLead[] = [];
-  const earlierTitles = new SimilarTexts(p);
-  const earlierQuestions = new SimilarTexts(p);
-  const first = <T>(list: T[], candidates: Iterable<number>, ok: (x: T) => boolean): T | undefined => {
-    let best = -1;
-    for (const i of candidates) if ((best < 0 || i < best) && ok(list[i] as T)) best = i;
-    return best < 0 ? undefined : list[best];
-  };
-  for (const d of derived) {
-    const excluded = new Set<string>([d.source, ...(promoting.get(d.id) ?? [])]);
-    for (const l of promoting.get(d.id) ?? []) for (const t of resultingTasks.get(l) ?? []) excluded.add(t);
-    const hit =
-      first(work, new Set([...workTexts.ownersOfSimilar(d.title), ...workTexts.ownersOfSimilar(d.question)]), (w) => !excluded.has(w.id) && w.created <= d.created) ??
-      first(earlier, new Set([...earlierTitles.ownersOfSimilar(d.title), ...earlierQuestions.ownersOfSimilar(d.question)]), (e) => e.state === "proposed" && e.source !== d.source);
-    if (hit) out.push(err(d.source_path, "follow-up.duplicate", `follow_ups[${d.index - 1}] (${d.id}) duplicates ${hit.id}; link to it in your notes instead`));
-    earlierTitles.add(earlier.length, d.title);
-    earlierQuestions.add(earlier.length, d.question);
-    earlier.push(d);
+  if (derived.length > 0) {
+    const work = openWork(repo);
+    const workTexts = new SimilarTexts(p);
+    work.forEach((w, i) => w.texts.forEach((t) => workTexts.add(i, t)));
+    const earlier: DerivedLead[] = [];
+    const earlierTitles = new SimilarTexts(p);
+    const earlierQuestions = new SimilarTexts(p);
+    const first = <T>(list: T[], candidates: Iterable<number>, ok: (x: T) => boolean): T | undefined => {
+      let best = -1;
+      for (const i of candidates) if ((best < 0 || i < best) && ok(list[i] as T)) best = i;
+      return best < 0 ? undefined : list[best];
+    };
+    for (const d of derived) {
+      const excluded = new Set<string>([d.source, ...(promoting.get(d.id) ?? [])]);
+      for (const l of promoting.get(d.id) ?? []) for (const t of resultingTasks.get(l) ?? []) excluded.add(t);
+      const hit =
+        first(work, new Set([...workTexts.ownersOfSimilar(d.title), ...workTexts.ownersOfSimilar(d.question)]), (w) => !excluded.has(w.id) && w.created <= d.created) ??
+        first(earlier, new Set([...earlierTitles.ownersOfSimilar(d.title), ...earlierQuestions.ownersOfSimilar(d.question)]), (e) => e.state === "proposed" && e.source !== d.source);
+      if (hit) out.push(err(d.source_path, "follow-up.duplicate", `follow_ups[${d.index - 1}] (${d.id}) duplicates ${hit.id}; link to it in your notes instead`));
+      earlierTitles.add(earlier.length, d.title);
+      earlierQuestions.add(earlier.length, d.question);
+      earlier.push(d);
+    }
   }
 
   // Rate limit: per first author, at most `per_person_window` follow-ups in any rolling `window_days`.

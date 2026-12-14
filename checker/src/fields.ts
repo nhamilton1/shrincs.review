@@ -116,7 +116,9 @@ export const record = (key: RegExp, val: V, what: string): V => (v, c, f) => {
  * top-level unknown fields are left to the caller.
  */
 export function checkFields(data: Record<string, unknown>, spec: Record<string, FieldSpec>, c: VCtx, prefix = "", closed = false): void {
-  for (const [name, fs] of Object.entries(spec)) {
+  for (const name in spec) {
+    if (!Object.hasOwn(spec, name)) continue;
+    const fs = spec[name]!;
     const v = Object.hasOwn(data, name) ? data[name] : undefined;
     if (v === undefined || v === null) {
       if (fs.required) bad(c, "schema.required", prefix + name, "is required");
@@ -125,20 +127,38 @@ export function checkFields(data: Record<string, unknown>, spec: Record<string, 
     fs.v(v, c, prefix + name);
   }
   if (closed) {
-    for (const k of Object.keys(data)) if (!Object.hasOwn(spec, k)) bad(c, "schema.unknown-field", prefix + k, "is not a known field");
+    for (const k in data) if (Object.hasOwn(data, k) && !Object.hasOwn(spec, k)) bad(c, "schema.unknown-field", prefix + k, "is not a known field");
   }
+}
+
+/** Zero-allocation pre-scan for control/zero-width/bidi characters; avoids building field path strings on clean records. */
+function hasControlChar(v: unknown): boolean {
+  if (typeof v === "string") return FORBIDDEN_CHARS.test(v);
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) if (hasControlChar(v[i])) return true;
+    return false;
+  }
+  if (v && typeof v === "object") {
+    for (const k in v as Record<string, unknown>) {
+      if (!Object.hasOwn(v, k)) continue;
+      if (FORBIDDEN_CHARS.test(k) || hasControlChar((v as Record<string, unknown>)[k])) return true;
+    }
+  }
+  return false;
 }
 
 /** Reject control, zero-width and bidi characters anywhere in decoded front-matter strings (REQ-576). */
 export function checkControlChars(v: unknown, c: VCtx, f = ""): void {
+  if (!f && !hasControlChar(v)) return;
   if (typeof v === "string") {
     if (FORBIDDEN_CHARS.test(v)) c.out.push(err(c.path, "schema.control-char", `${f || "front matter"}: contains control, invisible or bidirectional characters`));
   } else if (Array.isArray(v)) {
-    v.forEach((x, i) => checkControlChars(x, c, `${f}[${i}]`));
+    for (let i = 0; i < v.length; i++) checkControlChars(v[i], c, `${f}[${i}]`);
   } else if (v && typeof v === "object") {
-    for (const [k, x] of Object.entries(v)) {
+    for (const k in v as Record<string, unknown>) {
+      if (!Object.hasOwn(v, k)) continue;
       checkControlChars(k, c, f ? `${f}.<key>` : "<key>");
-      checkControlChars(x, c, f ? `${f}.${k}` : k);
+      checkControlChars((v as Record<string, unknown>)[k], c, f ? `${f}.${k}` : k);
     }
   }
 }

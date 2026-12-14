@@ -10,10 +10,45 @@ export function compilePattern(p: string): RegExp {
   return p.startsWith("(?i)") ? new RegExp(p.slice(4), "i") : new RegExp(p);
 }
 
+// 128-byte lookup table for `[A-Za-z0-9+/=_-]` used by the stride-N encoded-blob probe.
+const BLOB_CHAR = new Uint8Array(128);
+for (let c = 48; c <= 57; c++) BLOB_CHAR[c] = 1; // 0-9
+for (let c = 65; c <= 90; c++) BLOB_CHAR[c] = 1; // A-Z
+for (let c = 97; c <= 122; c++) BLOB_CHAR[c] = 1; // a-z
+for (const c of [43, 45, 47, 61, 95]) BLOB_CHAR[c] = 1; // + - / = _
+
+/** Exact stride-N check for `/[A-Za-z0-9+/=_-]{minLen,}/`: by pigeonhole, any run of length >= N hits a stride probe. */
+function hasEncodedBlob(text: string, minLen: number): boolean {
+  const len = text.length;
+  if (minLen <= 0) return true;
+  if (len < minLen) return false;
+  for (let i = minLen - 1; i < len; ) {
+    const ch = text.charCodeAt(i);
+    if (ch >= 128 || BLOB_CHAR[ch] === 0) {
+      i += minLen;
+      continue;
+    }
+    let left = i - 1;
+    while (left >= 0) {
+      const lc = text.charCodeAt(left);
+      if (lc >= 128 || BLOB_CHAR[lc] === 0) break;
+      left--;
+    }
+    let right = i + 1;
+    while (right < len) {
+      const rc = text.charCodeAt(right);
+      if (rc >= 128 || BLOB_CHAR[rc] === 0) break;
+      right++;
+    }
+    if (right - left - 1 >= minLen) return true;
+    i = right + minLen;
+  }
+  return false;
+}
+
 interface CompiledPolicy {
   imperative: RegExp[];
   anyImperative: RegExp | null;
-  blob: RegExp;
   allowed: Set<string>;
 }
 
@@ -22,13 +57,17 @@ function compiledPolicy(policy: ContentLintPolicy): CompiledPolicy {
   let res = compiled.get(policy);
   if (!res) {
     const imperative = policy.imperative_patterns.map(compilePattern);
-    // Sound superset pre-filter: if no pattern matches anywhere in the whole text (multiline), no line can match.
+    // Sound superset pre-filter: strip capturing groups so the regex engine skips capture-register tracking.
     const anyImperative =
-      imperative.length > 0 ? new RegExp(imperative.map((r) => `(?:${r.source})`).join("|"), "im") : null;
+      imperative.length > 0
+        ? new RegExp(
+            imperative.map((r) => `(?:${r.source.replace(/\((?!\?)/g, "(?:")})`).join("|"),
+            "im",
+          )
+        : null;
     res = {
       imperative,
       anyImperative,
-      blob: new RegExp(`[A-Za-z0-9+/=_-]{${policy.max_encoded_blob_chars},}`),
       allowed: new Set(policy.allowed_hosts.map((h) => h.toLowerCase())),
     };
     compiled.set(policy, res);
@@ -51,7 +90,7 @@ export function hostOf(authority: string): string {
 /** Lint free text (a record body or any user-written field). Returns `flag` issues only. */
 export function lintContent(text: string, path: string, policy: ContentLintPolicy): Issue[] {
   const out: Issue[] = [];
-  const { imperative, anyImperative, blob, allowed } = compiledPolicy(policy);
+  const { imperative, anyImperative, allowed } = compiledPolicy(policy);
   const checkImp = anyImperative !== null && anyImperative.test(text);
   const checkCtrl = FORBIDDEN_CHARS.test(text);
   if (checkImp || checkCtrl) {
@@ -69,11 +108,11 @@ export function lintContent(text: string, path: string, policy: ContentLintPolic
       if (checkCtrl && FORBIDDEN_CHARS.test(ln)) out.push(flag(path, "content.invisible-char", `line ${i + 1}: invisible or bidirectional control characters`));
     }
   }
-  if (blob.test(text)) out.push(flag(path, "content.encoded-blob", `encoded blob longer than ${policy.max_encoded_blob_chars} characters`));
+  if (hasEncodedBlob(text, policy.max_encoded_blob_chars)) out.push(flag(path, "content.encoded-blob", `encoded blob longer than ${policy.max_encoded_blob_chars} characters`));
   if (text.includes("<!--")) out.push(flag(path, "content.html-comment", "hidden HTML comment"));
   // Testing rules (AGENTS.md Hard rules, owner decision 2026-12-11): signet/regtest only, no committed wallet secrets.
   if (MAINNET_ADDRESS.test(text)) out.push(flag(path, "content.mainnet-address", "looks like a mainnet bech32 address (bc1q/bc1p/bc1z); testing uses only the SHRINCSNET signet or regtest"));
-  if (MCP_SECRETS.test(text)) out.push(flag(path, "content.wallet-secrets", "looks like a wallet `secrets` object; MCP wallet secrets are test-only and never committed"));
+  if (text.includes("secrets") && MCP_SECRETS.test(text)) out.push(flag(path, "content.wallet-secrets", "looks like a wallet `secrets` object; MCP wallet secrets are test-only and never committed"));
   if (text.includes("://")) {
     const offList = new Set<string>();
     for (const m of text.matchAll(URL_RE)) {

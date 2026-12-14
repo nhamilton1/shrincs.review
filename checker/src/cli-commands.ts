@@ -6,9 +6,10 @@ import type { ImplementerContextIndex } from "./implementer-context.ts";
 import type { Issue } from "./issues.ts";
 import { deriveAll, defaultContext } from "./derive.ts";
 import { lintNotifications } from "./lint-notify.ts";
-import { loadPinDataSync, loadRepo } from "./loader.ts";
+import { loadRepo } from "./loader.ts";
 import { loadPolicy } from "./policy.ts";
-import { streamChecksWhileLoading, validateContent } from "./validate.ts";
+import { loadValidatedRepoAsync } from "./validate-cache.ts";
+import { validateContent } from "./validate.ts";
 
 class CommandError extends Error {
   constructor(message: string, readonly code: 1 | 2) {
@@ -35,10 +36,9 @@ export async function runCli(args: string[]): Promise<number> {
       }
       const policy = loadPolicy(root);
       const issues: Issue[] = [];
-      // Per-record checks (including pin citations) run as each record loads; bodies & pins are dropped and front matter compacted.
-      const streamed = streamChecksWhileLoading(loadPinDataSync(root), policy);
-      const repo = loadRepo(root, issues, undefined, streamed.onRecord);
-      issues.push(...validateContent(repo, policy, { implementerContext, prechecked: streamed.results, pinIssuesByPath: streamed.pinIssuesByPath }));
+      // Bounded async I/O + cross-worktree SQLite cache (when enabled) + streamed per-record checks & compaction.
+      const { repo, prechecked, pinIssuesByPath } = await loadValidatedRepoAsync(root, policy, issues);
+      issues.push(...validateContent(repo, policy, { implementerContext, prechecked, pinIssuesByPath }));
       const errors = issues.filter((i) => i.level === "error");
       const warnings = issues.filter((i) => i.level === "flag");
       if (flags.has("--json")) {

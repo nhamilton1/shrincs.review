@@ -36,22 +36,26 @@ const EMPTY_ARR: never[] = [];
 
 function asArray<T>(v: unknown): T[] {
   if (!Array.isArray(v) || v.length === 0) return EMPTY_ARR;
-  return v.filter((x) => x && typeof x === "object") as T[];
+  for (let i = 0; i < v.length; i++) {
+    const x = v[i];
+    if (!x || typeof x !== "object") return v.filter((el) => el && typeof el === "object") as T[];
+  }
+  return v as T[];
 }
 
 /** Index nodes by ID. Reports `id.duplicate` when two files claim one ID (REQ-1101 uniqueness). */
 export function indexRepo(repo: RepoContent): RepoIndex {
   const nodes = new Map<string, IndexedNode>();
   const issues: Issue[] = [];
-  for (const rec of nodeRecords(repo)) {
+  const visit = (rec: RecordFile<unknown>): void => {
     const data = rec.data as Record<string, unknown>;
     const id = typeof data.id === "string" ? data.id : undefined;
-    if (!id) continue;
+    if (!id) return;
     const type = typeOfId(id) ?? (data.type as NodeType);
     const prior = nodes.get(id);
     if (prior) {
       issues.push(err(rec.path, "id.duplicate", `ID ${id} is already used by ${prior.path}`));
-      continue;
+      return;
     }
     nodes.set(id, {
       id,
@@ -61,6 +65,19 @@ export function indexRepo(repo: RepoContent): RepoIndex {
       pins: asArray<PinRef>(data.pins),
       data,
     });
+  };
+  for (const r of repo.pins) visit(r);
+  for (const r of repo.tasks) visit(r);
+  for (const b of repo.findings) {
+    visit(b.finding);
+    for (const r of b.reviews) visit(r);
+    for (const r of b.decisions) visit(r);
   }
+  for (const r of repo.reviews) visit(r);
+  for (const r of repo.decisions) visit(r);
+  for (const r of repo.leads) visit(r);
+  for (const r of repo.graveyard) visit(r);
+  for (const r of repo.nodes) visit(r);
+  for (const r of repo.coverage) visit(r);
   return { nodes, issues };
 }

@@ -1,0 +1,164 @@
+// Cross-worktree SQLite cache + bounded async loader (validate-cache.ts):
+// verifies L1 stat hits, cross-worktree L2 hits, invalidation on file/policy/pin/symlink changes,
+// strict adapter errors, malformed finding child skipping, corrupt DB fail-open, and CI/env toggles.
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { stringify } from "yaml";
+import { afterEach, describe, expect, it } from "vitest";
+import type { Issue } from "../src/issues.ts";
+import { loadRepo } from "../src/loader.ts";
+import { loadPolicy } from "../src/policy.ts";
+import { loadValidatedRepoAsync, resolveCacheDir } from "../src/validate-cache.ts";
+import { validateContent } from "../src/validate.ts";
+import { ROOT, conRec, findingData, pinRec, reviewRec, spcRec } from "./fixtures.ts";
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+function makeCheckout(baseDir?: string) {
+  const root = realpathSync(baseDir ?? mkdtempSync(join(tmpdir(), "vcache-")));
+  if (!baseDir) dirs.push(root);
+  cpSync(join(ROOT, "policy"), join(root, "policy"), { recursive: true });
+  mkdirSync(join(root, "baseline"), { recursive: true });
+  writeFileSync(join(root, "baseline", "CURRENT"), "R0\n");
+  const write = (rel: string, data: unknown, body = "Body.\n") => {
+    const abs = join(root, rel);
+    mkdirSync(join(abs, ".."), { recursive: true });
+    writeFileSync(abs, `---\n${stringify(data)}---\n${body}`);
+    // Backdate mtime by 10 s so the 2 s racy-mtime guard allows L1 hits in fast tests.
+    const old = new Date(Date.now() - 10_000);
+    utimesSync(abs, old, old);
+  };
+  const pin = pinRec();
+  write(pin.path, pin.data, "Pin.\n");
+  write("graph/spec/SPC-root.md", spcRec("root").data, "Spec.\n");
+  write("graph/concepts/CON-a.md", conRec("a").data, "<!-- hidden -->\n");
+  write("findings/FND-000001/finding.md", findingData("FND-000001"), "Finding body.\n");
+  const rev = reviewRec("FND-000001", 2, "valid");
+  write(rev.path, rev.data, "Review.\n");
+  return { root, write };
+}
+
+async function runCached(root: string, cacheDir: string) {
+  const policy = loadPolicy(root);
+  const issues: Issue[] = [];
+  const res = await loadValidatedRepoAsync(root, policy, issues, {
+    env: { SHRINCS_VALIDATE_CACHE_DIR: cacheDir },
+  });
+  issues.push(...validateContent(res.repo, policy, { prechecked: res.prechecked, pinIssuesByPath: res.pinIssuesByPath }));
+  return { issues, stats: res.cacheStats };
+}
+
+function runReference(root: string): Issue[] {
+  const policy = loadPolicy(root);
+  const issues: Issue[] = [];
+  const repo = loadRepo(root, issues);
+  issues.push(...validateContent(repo, policy));
+  return issues;
+}
+
+describe("validate-cache", () => {
+  it("resolves cache dir and respects CI / SHRINCS_VALIDATE_CACHE=off", () => {
+    const { root } = makeCheckout();
+    expect(resolveCacheDir(root, { CI: "true" })).toBeUndefined();
+    expect(resolveCacheDir(root, { SHRINCS_VALIDATE_CACHE: "off" })).toBeUndefined();
+    expect(resolveCacheDir(root, { SHRINCS_VALIDATE_CACHE: "0" })).toBeUndefined();
+    expect(resolveCacheDir(root, { SHRINCS_VALIDATE_CACHE_DIR: "/tmp/custom-cache" })).toBe("/tmp/custom-cache");
+  });
+
+  it("matches uncached validation identically across cold, warm L1, and cross-worktree L2 runs", async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "vcache-db-"));
+    dirs.push(cacheDir);
+    const { root: wt1, write } = makeCheckout();
+    const expected = runReference(wt1);
+
+    // 1. Cold run populates L1 + L2
+    const cold = await runCached(wt1, cacheDir);
+    expect(cold.issues).toEqual(expected);
+    if (cold.stats) expect(cold.stats.misses).toBeGreaterThan(0);
+
+    // 2. Warm run on same worktree hits L1 (0 misses)
+    const warm = await runCached(wt1, cacheDir);
+    expect(warm.issues).toEqual(expected);
+    if (warm.stats) expect(warm.stats).toEqual({ l1Hits: 5, l2Hits: 0, misses: 0 });
+
+    // 3. Brand-new worktree with identical file contents hits L2 (0 misses)
+    const wt2 = realpathSync(mkdtempSync(join(tmpdir(), "vcache-wt2-")));
+    dirs.push(wt2);
+    cpSync(wt1, wt2, { recursive: true });
+    const cross = await runCached(wt2, cacheDir);
+    expect(cross.issues).toEqual(expected);
+    if (cross.stats) expect(cross.stats).toEqual({ l1Hits: 0, l2Hits: 5, misses: 0 });
+
+    // 4. Editing a file invalidates and reflects the new error immediately
+    write("graph/concepts/CON-a.md", { ...conRec("a").data, status: "accepted" }, "Clean.\n");
+    const edited = await runCached(wt1, cacheDir);
+    expect(edited.issues).toEqual(runReference(wt1));
+    expect(edited.issues.map((i) => i.rule)).toContain("schema.derived-field");
+  });
+
+  it("invalidates L2 when policy or baseline pins change", async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "vcache-inv-"));
+    dirs.push(cacheDir);
+    const { root, write } = makeCheckout();
+
+    await runCached(root, cacheDir);
+    const warm = await runCached(root, cacheDir);
+    if (warm.stats) expect(warm.stats.l1Hits).toBe(5);
+
+    // Modify policy/content-lint.yaml -> context_sha changes -> L2 miss
+    const polPath = join(root, "policy", "content-lint.yaml");
+    writeFileSync(polPath, `${stringify({ ...loadPolicy(root).contentLint, max_encoded_blob_chars: 199 })}`);
+    const afterPol = await runCached(root, cacheDir);
+    if (afterPol.stats) expect(afterPol.stats.misses).toBe(5);
+    expect(afterPol.issues).toEqual(runReference(root));
+
+    // Modify baseline pin -> context_sha changes -> L2 miss
+    write(pinRec().path, pinRec("bip", { summary: "Updated pin summary." }).data, "Pin.\n");
+    const afterPin = await runCached(root, cacheDir);
+    if (afterPin.stats) expect(afterPin.stats.misses).toBe(5);
+    expect(afterPin.issues).toEqual(runReference(root));
+  });
+
+  it("bypasses L1 for symlinks so target edits are never stale", async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "vcache-sym-"));
+    dirs.push(cacheDir);
+    const { root } = makeCheckout();
+    const target = join(cacheDir, "external-con.md");
+    writeFileSync(target, `---\n${stringify(conRec("sym").data)}---\nClean.\n`);
+    symlinkSync(target, join(root, "graph/concepts/CON-sym.md"));
+
+    const first = await runCached(root, cacheDir);
+    expect(first.issues).toEqual(runReference(root));
+    expect(first.issues.filter((i) => i.path === "graph/concepts/CON-sym.md")).toEqual([]);
+
+    // Mutate symlink target without touching the symlink itself
+    writeFileSync(target, `---\n${stringify(conRec("sym").data)}---\n<!-- sneaked -->\n`);
+    const second = await runCached(root, cacheDir);
+    expect(second.issues).toEqual(runReference(root));
+    expect(second.issues.filter((i) => i.path === "graph/concepts/CON-sym.md").map((i) => i.rule)).toContain("content.html-comment");
+  });
+
+  it("matches loadRepo on malformed findings (skipping child reviews) and fails open on corrupt SQLite DB", async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "vcache-err-"));
+    dirs.push(cacheDir);
+    const { root } = makeCheckout();
+    // Break finding.md and its child review: loadRepo reports only finding.md, not the child review.
+    writeFileSync(join(root, "findings/FND-000001/finding.md"), "not front matter\n");
+    writeFileSync(join(root, "findings/FND-000001/reviews/REV-000001.md"), "also broken\n");
+
+    const ref = runReference(root);
+    const cached1 = await runCached(root, cacheDir);
+    const cached2 = await runCached(root, cacheDir);
+    expect(cached1.issues).toEqual(ref);
+    expect(cached2.issues).toEqual(ref);
+
+    // Corrupt cache.sqlite -> must fail open to uncached validation with identical results
+    writeFileSync(join(cacheDir, "cache.sqlite"), "not a sqlite database");
+    const fallback = await runCached(root, cacheDir);
+    expect(fallback.issues).toEqual(ref);
+  });
+});

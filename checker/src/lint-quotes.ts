@@ -90,9 +90,11 @@ function blocks(lines: string[]): Block[] {
   return out;
 }
 
+const HAS_QUOTE_OR_FENCE = /^ {0,3}(?:>|`{3,}|~{3,})/m;
+
 /** Find attributed quotes in a Markdown body. */
 export function findQuotes(body: string, pins: PinFrontMatter[], policy: QuotesPolicy): { quotes: Quote[]; unattributed: { line: number; words: number }[] } {
-  if (!body.includes(">") && !body.includes("```") && !body.includes("~~~")) return { quotes: [], unattributed: [] };
+  if (!HAS_QUOTE_OR_FENCE.test(body)) return { quotes: [], unattributed: [] };
   const lines = (body.includes("\r") ? body.replace(/\r\n/g, "\n") : body).split("\n");
   const quotes: Quote[] = [];
   const unattributed: { line: number; words: number }[] = [];
@@ -118,11 +120,11 @@ export function findQuotes(body: string, pins: PinFrontMatter[], policy: QuotesP
       const next = (lines[n] ?? "").replace(/^ {0,3}> ?/, "");
       if (attributionTemplate(next)) attr = next;
     }
-    const words = countWords(content.join("\n"));
     if (!attr) {
-      if (b.kind === "quote") unattributed.push({ line: b.start + 1, words });
+      if (b.kind === "quote") unattributed.push({ line: b.start + 1, words: countWords(content.join("\n")) });
       continue;
     }
+    const words = countWords(content.join("\n"));
     const template = attributionTemplate(attr) ?? "A";
     const { license, pin } = resolveLicense(attr, template, pins);
     quotes.push({ line: b.start + 1, words, template, license, pin, className: classFor(license, policy) });

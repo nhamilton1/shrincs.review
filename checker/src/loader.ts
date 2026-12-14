@@ -25,7 +25,7 @@ function walk(dir: string, pred: (p: string) => boolean, out: string[] = []): st
 
 /** Repo paths in records and issues always use "/", whatever the platform's separator is (Windows: "\\"). */
 export function toPosix(p: string): string {
-  return p.split("\\").join("/");
+  return p.includes("\\") ? p.split("\\").join("/") : p;
 }
 
 /** Path of `abs` below `root` with "/" separators. `rel` is injectable so tests can pass `path.win32.relative`. */

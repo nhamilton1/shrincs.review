@@ -20,63 +20,127 @@ const bunYamlParse: ((s: string) => unknown) | undefined =
     ? (globalThis as unknown as { Bun: { YAML: { parse: (s: string) => unknown } } }).Bun.YAML.parse
     : undefined;
 
+// Reusable flat buffer for zero-allocation duplicate-key checking: triples of (indent, keyStart, keyEnd).
+let keySlots = new Int32Array(3 * 512);
+function ensureKeySlots(need: number): void {
+  if (need <= keySlots.length) return;
+  const next = new Int32Array(Math.max(need, keySlots.length * 2));
+  next.set(keySlots);
+  keySlots = next;
+}
+
+function keysEqual(s: string, a0: number, a1: number, b0: number, b1: number): boolean {
+  const len = a1 - a0;
+  if (len !== b1 - b0) return false;
+  for (let i = 0; i < len; i++) if (s.charCodeAt(a0 + i) !== s.charCodeAt(b0 + i)) return false;
+  return true;
+}
+
+function isBlockScalarIndicator(s: string, start: number, end: number): boolean {
+  const len = end - start;
+  if (len !== 1 && len !== 2) return false;
+  const c0 = s.charCodeAt(start);
+  if (c0 !== 124 && c0 !== 62) return false; // | or >
+  if (len === 1) return true;
+  const c1 = s.charCodeAt(start + 1);
+  return c1 === 45 || c1 === 43; // - or +
+}
+
 /**
  * Guard for Bun's native YAML 1.2 parser: Bun.YAML.parse is ~8x faster and builds flat strings with zero JS AST
  * garbage, but unlike `yaml` with `{ uniqueKeys: true, maxAliasCount: 0 }` it silently overwrites duplicate keys
- * and resolves aliases. Return true only for straightforward block YAML with verified-unique keys and no anchors,
- * aliases, tags, or flow mappings; everything else falls back to `yaml`.
+ * and resolves aliases. Zero-allocation single-pass scanner: returns true only for straightforward block YAML with
+ * verified-unique keys and no anchors, aliases, tags, or flow mappings; everything else falls back to `yaml`.
  */
 function isSafeForBunYaml(yamlText: string): boolean {
-  const lines = yamlText.split("\n");
-  const stack: { indent: number; keys: Set<string> }[] = [];
+  const len = yamlText.length;
+  let slotCount = 0; // number of (indent, k0, k1) triples currently on the active mapping stack
   let blockScalarIndent = -1;
-  for (let i = 0; i < lines.length; i++) {
-    const ln = lines[i]!;
-    if (ln.trim() === "" || ln.trimStart().startsWith("#")) continue;
-    let indent = 0;
-    while (indent < ln.length && ln.charCodeAt(indent) === 32) indent++;
-    if (ln.charCodeAt(indent) === 9) return false;
+  let lineStart = 0;
+
+  while (lineStart < len) {
+    let lineEnd = yamlText.indexOf("\n", lineStart);
+    if (lineEnd < 0) lineEnd = len;
+
+    let p = lineStart;
+    while (p < lineEnd && yamlText.charCodeAt(p) === 32) p++;
+    const indent = p - lineStart;
+    lineStart = lineEnd + 1;
+
+    if (p === lineEnd) continue; // blank line
+    const first = yamlText.charCodeAt(p);
+    if (first === 35) continue; // '#' comment
+    if (first === 9) return false; // tab indent
+
     if (blockScalarIndent >= 0) {
       if (indent > blockScalarIndent) continue;
       blockScalarIndent = -1;
     }
-    const rest = ln.slice(indent);
-    if (rest.startsWith("- ") || rest === "-") {
-      while (stack.length > 0 && stack[stack.length - 1]!.indent >= indent) stack.pop();
-      const afterDash = rest.slice(2).trimStart();
-      if (afterDash.length > 0) {
-        const c0 = afterDash.charCodeAt(0);
+
+    // Sequence item: `-` or `- ...`
+    if (first === 45 && (p + 1 === lineEnd || yamlText.charCodeAt(p + 1) === 32)) {
+      // Pop all mappings at indent >= current indent
+      while (slotCount > 0 && keySlots[(slotCount - 1) * 3]! >= indent) slotCount--;
+      let q = p + 2;
+      while (q < lineEnd && (yamlText.charCodeAt(q) === 32 || yamlText.charCodeAt(q) === 9)) q++;
+      if (q < lineEnd) {
+        const c0 = yamlText.charCodeAt(q);
         if (c0 === 123 || c0 === 38 || c0 === 42 || c0 === 33) return false; // { & * !
-        const colon = afterDash.indexOf(":");
-        if (colon > 0 && (colon + 1 === afterDash.length || afterDash[colon + 1] === " ")) {
-          const key = afterDash.slice(0, colon);
-          if (key.includes('"') || key.includes("'")) return false;
-          const val = afterDash.slice(colon + 1).trim();
-          const v0 = val.charCodeAt(0);
-          if (v0 === 38 || v0 === 42 || v0 === 33 || v0 === 123) return false;
-          if (val === "|" || val === ">" || val === "|-" || val === ">-" || val === "|+" || val === ">+") blockScalarIndent = indent + 2;
-          stack.push({ indent: indent + 2, keys: new Set([key]) });
+        const colon = yamlText.indexOf(":", q);
+        if (colon > q && colon < lineEnd && (colon + 1 === lineEnd || yamlText.charCodeAt(colon + 1) === 32)) {
+          for (let k = q; k < colon; k++) {
+            const ch = yamlText.charCodeAt(k);
+            if (ch === 34 || ch === 39) return false; // quoted key
+          }
+          let v0 = colon + 1;
+          while (v0 < lineEnd && (yamlText.charCodeAt(v0) === 32 || yamlText.charCodeAt(v0) === 9)) v0++;
+          let v1 = lineEnd;
+          while (v1 > v0 && (yamlText.charCodeAt(v1 - 1) === 32 || yamlText.charCodeAt(v1 - 1) === 9)) v1--;
+          if (v0 < v1) {
+            const vc = yamlText.charCodeAt(v0);
+            if (vc === 38 || vc === 42 || vc === 33 || vc === 123) return false;
+            if (isBlockScalarIndicator(yamlText, v0, v1)) blockScalarIndent = indent + 2;
+          }
+          ensureKeySlots((slotCount + 1) * 3);
+          keySlots[slotCount * 3] = indent + 2;
+          keySlots[slotCount * 3 + 1] = q;
+          keySlots[slotCount * 3 + 2] = colon;
+          slotCount++;
         }
       }
       continue;
     }
-    const colon = rest.indexOf(":");
-    if (colon <= 0) return false;
-    if (colon + 1 < rest.length && rest[colon + 1] !== " ") return false;
-    const key = rest.slice(0, colon);
-    if (key.includes('"') || key.includes("'") || key.includes(" ")) return false;
-    while (stack.length > 0 && stack[stack.length - 1]!.indent > indent) stack.pop();
-    if (stack.length === 0 || stack[stack.length - 1]!.indent < indent) {
-      stack.push({ indent, keys: new Set([key]) });
-    } else {
-      const top = stack[stack.length - 1]!;
-      if (top.keys.has(key)) return false;
-      top.keys.add(key);
+
+    // Mapping key: `key: val`
+    const colon = yamlText.indexOf(":", p);
+    if (colon <= p || colon >= lineEnd) return false;
+    if (colon + 1 < lineEnd && yamlText.charCodeAt(colon + 1) !== 32) return false;
+    for (let k = p; k < colon; k++) {
+      const ch = yamlText.charCodeAt(k);
+      if (ch === 34 || ch === 39 || ch === 32) return false;
     }
-    const val = rest.slice(colon + 1).trim();
-    const v0 = val.charCodeAt(0);
-    if (v0 === 38 || v0 === 42 || v0 === 33 || v0 === 123) return false;
-    if (val === "|" || val === ">" || val === "|-" || val === ">-" || val === "|+" || val === ">+") blockScalarIndent = indent;
+
+    // Pop any deeper mappings
+    while (slotCount > 0 && keySlots[(slotCount - 1) * 3]! > indent) slotCount--;
+    // Check for duplicate key at this exact indent level (walk backwards while indent matches)
+    for (let s = slotCount - 1; s >= 0 && keySlots[s * 3]! === indent; s--) {
+      if (keysEqual(yamlText, keySlots[s * 3 + 1]!, keySlots[s * 3 + 2]!, p, colon)) return false;
+    }
+    ensureKeySlots((slotCount + 1) * 3);
+    keySlots[slotCount * 3] = indent;
+    keySlots[slotCount * 3 + 1] = p;
+    keySlots[slotCount * 3 + 2] = colon;
+    slotCount++;
+
+    let v0 = colon + 1;
+    while (v0 < lineEnd && (yamlText.charCodeAt(v0) === 32 || yamlText.charCodeAt(v0) === 9)) v0++;
+    let v1 = lineEnd;
+    while (v1 > v0 && (yamlText.charCodeAt(v1 - 1) === 32 || yamlText.charCodeAt(v1 - 1) === 9)) v1--;
+    if (v0 < v1) {
+      const vc = yamlText.charCodeAt(v0);
+      if (vc === 38 || vc === 42 || vc === 33 || vc === 123) return false;
+      if (isBlockScalarIndicator(yamlText, v0, v1)) blockScalarIndent = indent;
+    }
   }
   return true;
 }
