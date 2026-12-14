@@ -240,6 +240,15 @@ export function makeMergeQueueHandler(env: Record<string, string | undefined>, p
   const hygiene = env.HYGIENE_FUNCTION_NAME;
   const requestGroupGate = hygiene ? (g: QueueGroup) => ports.invoker.invokeAsync(hygiene, groupGateEvent(g, config.baseRef, e.CONTENT_REPO)) : undefined;
   const requestPrGate = hygiene ? (p: OpenPull) => ports.invoker.invokeAsync(hygiene, prGateEvent(p, e.CONTENT_REPO)) : undefined;
+  let nextScanCursor: string | undefined;
+  const scanCursor = {
+    cycle: 0,
+    get: () => nextScanCursor,
+    set: (cursor: string | undefined) => {
+      if (nextScanCursor !== undefined && cursor === undefined) scanCursor.cycle++;
+      nextScanCursor = cursor;
+    },
+  };
   let cachedPolicy: { at: number; globs: string[] } | undefined;
   const POLICY_CACHE_MS = 5 * 60_000;
   const run = async (event: MergeQueueEvent, gh: GitHubClient) => {
@@ -260,7 +269,7 @@ export function makeMergeQueueHandler(env: Record<string, string | undefined>, p
       if (text !== undefined) cachedPolicy = { at: now, globs };
     }
     const policy = { paths: { platform: globs } } as unknown as Policy;
-    return new MergeQueue({ config, github: githubPort(gh, e.CONTENT_REPO, (m, d) => log.warn(m, d)), isPlatformPath: (p) => isPlatformPath(p, policy), log: (m, d) => log.info(m, d), sleep: ports.sleep, requestGroupGate, requestPrGate }).run(event ?? {});
+    return new MergeQueue({ config, github: githubPort(gh, e.CONTENT_REPO, (m, d) => log.warn(m, d)), isPlatformPath: (p) => isPlatformPath(p, policy), log: (m, d) => log.info(m, d), sleep: ports.sleep, requestGroupGate, requestPrGate, scanCursor }).run(event ?? {});
   };
   // Every admission needs REST reads. Coalesce webhook hints into the existing scheduled
   // scan only on confirmed core exhaustion. Never suppress the scan or its GraphQL gate backstop.

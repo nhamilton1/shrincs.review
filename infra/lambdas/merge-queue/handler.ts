@@ -8,17 +8,19 @@
 // merge. Idempotent: PRs already in the queue are skipped, and the enqueue is pinned to the head SHA that was
 // checked (`expectedHeadOid`).
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
-import { BudgetExhaustedError } from "../lib/github.ts";
+import { BudgetExhaustedError, RateLimitedError } from "../lib/github.ts";
 import type { CheckRun, MergeQueueDeps, OpenPull, PullSummary, QueueRemoval } from "./ports.ts";
 
 // Matches merge_queue_schedule in infra/modules/github-app-broker/variables.tf (a test compares the two). It only
 // paces the scan rotation: one turn per scheduled scan.
 export const SCAN_INTERVAL_MS = 5 * 60_000;
+/** Max GraphQL open-PR pages per scheduled scan (10 × 50 = 500 PRs) to stay under GitHub's secondary rate limit. */
+export const MAX_SCAN_PAGES = 10;
+/** Max orphaned open `gate-missing` PRs sent to hygiene per scheduled scan. */
+export const PR_GATE_BACKSTOP_MAX = 30;
 // Port calls consider() makes for one PR: gate, queue history and the PR when it stops at an uncomputed
 // `mergeable`; those three plus files and the enqueue when it goes all the way.
 export const CALLS_TO_UNKNOWN = 3;
@@ -163,6 +165,8 @@ export class MergeQueue {
   private attempts = 0;
   private isScan = false;
   private prGatesRequested = 0;
+  private pendingNextCursor: string | undefined;
+  private hasPendingCursor = false;
   /** PRs whose mergeability GitHub had not computed on the first look. */
   private unknown: QueueCandidate[] = [];
   constructor(private readonly d: MergeQueueDeps) {}
@@ -219,12 +223,36 @@ export class MergeQueue {
    */
   private readonly scan = Effect.fnUntraced({ self: this }, function* (time: string | undefined, res: MergeQueueResult) {
     const { config: c, github } = this.d;
-    // Rotation needs the whole listing and the budget left after its last page.
-    const open = yield* Stream.paginate(undefined, (after: string | undefined) =>
-      this.call(() => github.listOpenPulls({ base: c.baseRef, gateCheckName: c.gateCheckName, first: c.pageSize, after })).pipe(
-        Effect.map(({ pulls, next }) => [pulls, next ? Option.some(next) : Option.none()] as const),
-      ),
-    ).pipe(Stream.runCollect);
+    const open: OpenPull[] = [];
+    let after = this.d.scanCursor?.get();
+    let retriedCursor = false;
+    for (let page = 0; page < MAX_SCAN_PAGES; page++) {
+      const step = yield* Effect.result(
+        this.call(() => github.listOpenPulls({ base: c.baseRef, gateCheckName: c.gateCheckName, first: c.pageSize, after })),
+      );
+      if (Result.isFailure(step)) {
+        const err = step.failure;
+        if (page === 0 && after !== undefined && !retriedCursor && !(err instanceof BudgetExhaustedError) && !(err instanceof RateLimitedError)) {
+          retriedCursor = true;
+          after = undefined;
+          this.d.scanCursor?.set(undefined);
+          page--;
+          continue;
+        }
+        if (err instanceof RateLimitedError && open.length > 0) {
+          this.d.log("merge-queue.scan-rate-limited", { pages: page, collected: open.length, wait_ms: err.waitMs });
+          res.truncated = true;
+          break;
+        }
+        return yield* Effect.fail(err);
+      }
+      open.push(...step.success.pulls);
+      after = step.success.next;
+      if (!after) break;
+    }
+    this.pendingNextCursor = after;
+    this.hasPendingCursor = true;
+    if (after !== undefined) res.truncated = true;
     const missingGate: OpenPull[] = [];
     const now = Date.now();
     const candidates = open.filter((p) => {
@@ -238,15 +266,15 @@ export class MergeQueue {
       return !why;
     });
     const turn = time ? Math.floor(Date.parse(time) / SCAN_INTERVAL_MS) || 0 : 0;
+    const stride = this.d.scanCursor?.cycle !== undefined ? this.d.scanCursor.cycle : turn;
     if (this.d.requestPrGate && missingGate.length > 0) {
-      const cap = 15;
-      const offset = (turn * cap) % missingGate.length;
-      const batch = missingGate.slice(offset).concat(missingGate.slice(0, offset)).slice(0, cap);
-      for (const p of batch) yield* this.requestMissingPrGate(p, res);
+      const offset = (stride * PR_GATE_BACKSTOP_MAX) % missingGate.length;
+      const batch = missingGate.slice(offset).concat(missingGate.slice(0, offset)).slice(0, PR_GATE_BACKSTOP_MAX);
+      yield* Effect.forEach(batch, (p) => this.requestMissingPrGate(p, res), { concurrency: 5 });
     }
     if (!candidates.length) return [];
     const window = Math.max(1, Math.floor((c.maxApiCalls - this.calls) / (CALLS_TO_UNKNOWN + CALLS_TO_ENQUEUE)));
-    const start = (turn * (candidates.length > window ? window : 1)) % candidates.length;
+    const start = (stride * (candidates.length > window ? window : 1)) % candidates.length;
     return candidates.slice(start).concat(candidates.slice(0, start));
   });
 
@@ -308,6 +336,8 @@ export class MergeQueue {
     this.calls = 0;
     this.attempts = 0;
     this.prGatesRequested = 0;
+    this.pendingNextCursor = undefined;
+    this.hasPendingCursor = false;
     this.isScan = !ev.kind && !ev.check && !ev.pr && !ev.review;
     this.unknown = [];
     const res: MergeQueueResult = { enqueued: [], skipped: {}, calls: 0, truncated: false };
@@ -338,6 +368,7 @@ export class MergeQueue {
       (e) => e instanceof BudgetExhaustedError,
       () => Effect.sync(() => { res.truncated = true; }),
     )));
+    if (this.hasPendingCursor) this.d.scanCursor?.set(this.pendingNextCursor);
     res.calls = this.calls;
     return res;
   }
@@ -405,7 +436,7 @@ export class MergeQueue {
   }
 
   private readonly requestMissingPrGate = Effect.fnUntraced({ self: this }, function* (p: PullSummary & { updated_at?: string }, res: MergeQueueResult) {
-    if (!this.d.requestPrGate || this.prGatesRequested >= 15) return;
+    if (!this.d.requestPrGate || this.prGatesRequested >= PR_GATE_BACKSTOP_MAX) return;
     if (p.updated_at && Date.now() - Date.parse(p.updated_at) < 5 * 60_000) return;
     this.prGatesRequested++;
     const requested = yield* Effect.result(Effect.tryPromise({ try: () => this.d.requestPrGate!(p as OpenPull), catch: (e) => e }));

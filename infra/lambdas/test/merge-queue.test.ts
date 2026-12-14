@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { BudgetExhaustedError } from "../lib/github.ts";
+import { BudgetExhaustedError, RateLimitedError } from "../lib/github.ts";
 import { isPlatformPath } from "../../../checker/src/pr.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import { CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, MERGEABLE_WAITS_MS, MergeQueue, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, latestGreenAt, makeHandler, pendingChecks, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
@@ -646,11 +646,11 @@ describe("merge-queue", () => {
     try {
       const r1 = await mq.run({ time: "2026-12-12T18:00:00Z" });
       // PR 18 is within the 5-minute grace period; PR 2 failed transiently without aborting the scan.
-      expect(r1.pr_gate_requested).toHaveLength(14);
+      expect(r1.pr_gate_requested).toHaveLength(16);
       expect(r1.pr_gate_requested).not.toContain(18);
       expect(r1.pr_gate_requested).not.toContain(2);
       expect(requested).toEqual(r1.pr_gate_requested);
-      // Fallback path: even when GraphQL listing lacks gateRuns, consider() still recovers up to 15 per scan.
+      // Fallback path: even when GraphQL listing lacks gateRuns, consider() still recovers up to 30 per scan.
       requested.length = 0;
       const origWithoutGate = deps.github.listOpenPulls.bind(deps.github);
       deps.github.listOpenPulls = async (q) => {
@@ -659,11 +659,44 @@ describe("merge-queue", () => {
       };
       const r2 = await mq.run({ time: "2026-12-12T18:05:00Z" });
       expect(r2.pr_gate_requested?.length).toBeGreaterThan(0);
-      expect(r2.pr_gate_requested?.length).toBeLessThanOrEqual(15);
+      expect(r2.pr_gate_requested?.length).toBeLessThanOrEqual(30);
       expect(r2.pr_gate_requested).not.toContain(18);
     } finally {
       clock.mockRestore();
     }
+  });
+
+  it("caps scan pagination at MAX_SCAN_PAGES, resumes from cursor, and degrades cleanly on secondary rate limit", async () => {
+    const prs = Array.from({ length: 12 }, (_, i) => pr(i + 1));
+    let cursor: string | undefined;
+    const { mq, deps } = setup(prs, { pageSize: 1 });
+    deps.scanCursor = { get: () => cursor, set: (c) => { cursor = c; } };
+    const r1 = await mq.run({ time: "2026-12-12T18:00:00Z" });
+    expect(r1.truncated).toBe(true);
+    expect(r1.enqueued).toHaveLength(10);
+    expect(cursor).toBe("10");
+
+    // Second scan resumes from cursor "10", finishes remaining 2 PRs, and wraps cursor back to undefined.
+    const r2 = await mq.run({ time: "2026-12-12T18:05:00Z" });
+    expect(r2.truncated).toBe(false);
+    expect(r2.enqueued).toEqual([11, 12]);
+    expect(cursor).toBeUndefined();
+
+    // Secondary rate limit on page 2 processes page 1 instead of aborting the scan.
+    let calls = 0;
+    const prs2 = [pr(21), pr(22)];
+    let cursor2: string | undefined;
+    const s2 = setup(prs2, { pageSize: 1 });
+    s2.deps.scanCursor = { get: () => cursor2, set: (c) => { cursor2 = c; } };
+    const orig = s2.deps.github.listOpenPulls.bind(s2.deps.github);
+    s2.deps.github.listOpenPulls = async (q) => {
+      if (++calls === 2) throw new RateLimitedError(60_000);
+      return orig(q);
+    };
+    const r3 = await s2.mq.run({ time: "2026-12-12T18:10:00Z" });
+    expect(r3.truncated).toBe(true);
+    expect(r3.enqueued).toEqual([21]);
+    expect(cursor2).toBe("1");
   });
 
   it("does not retry after a manual removal until a fresh gate result, even if another CI check finishes green", async () => {

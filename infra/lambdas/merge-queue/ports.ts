@@ -117,4 +117,6 @@ export interface MergeQueueDeps {
   requestGroupGate?(group: QueueGroup): Promise<void>;
   /** Ask `hygiene` to evaluate an open PR whose initial gate run is missing. */
   requestPrGate?(pr: OpenPull): Promise<void>;
+  /** Warm-worker pagination cursor so bounded scheduled scans walk all open PRs across runs. */
+  scanCursor?: { get(): string | undefined; set(cursor: string | undefined): void; cycle?: number };
 }
