@@ -89,21 +89,23 @@ function resyncEvent(pr: number, now: Date): NormalizedEvent {
 }
 
 /** One run; throws ReconcilerRunError (after saving the checkpoint and doing the re-sync) when anything failed. */
-export async function reconcile(d: ReconcilerDeps): Promise<ReconcilerResult> {
-  const res = await reconcileOnce(d);
-  if (res.errors.length) throw new ReconcilerRunError(res);
-  return res;
+export function reconcile(d: ReconcilerDeps): Promise<ReconcilerResult> {
+  return Effect.runPromise(Effect.flatMap(reconcileRun(d), (res) =>
+    res.errors.length ? Effect.fail(new ReconcilerRunError(res)) : Effect.succeed(res)));
 }
 
+// Preserve the broker's refusal class and checkpoint error identity across the Promise boundary.
+const port = <A>(call: () => Promise<A>) => Effect.tryPromise({ try: call, catch: (e) => e });
+
 // Check new arrivals with a minute of overlap, then spend spare pages on the older backlog.
-async function scanDeliveries(d: ReconcilerDeps, cp: ReconcilerCheckpoint, now: Date, since: number) {
+const scanDeliveries = Effect.fnUntraced(function* (d: ReconcilerDeps, cp: ReconcilerCheckpoint, now: Date, since: number) {
   const boundary = cp.scanned_at ? Math.max(since, Date.parse(cp.scanned_at) - 60_000) : since;
   const all: HookDelivery[] = [];
   let remainingPages = d.config.maxPages;
   let cursor: string | undefined;
   let backfilling = false;
   while (remainingPages > 0) {
-    const r = await d.broker.listHookDeliveries({ remainingPages, ...(cursor ? { cursor } : {}) });
+    const r = yield* port(() => d.broker.listHookDeliveries({ remainingPages, ...(cursor ? { cursor } : {}) }));
     remainingPages -= r.pages ?? 1;
     all.push(...r.deliveries);
     const oldest = r.deliveries.at(-1);
@@ -117,7 +119,7 @@ async function scanDeliveries(d: ReconcilerDeps, cp: ReconcilerCheckpoint, now: 
       cursor = undefined;
       break;
     }
-    if (cursor === r.next_cursor) throw new Error("reconciler: delivery cursor did not advance");
+    if (cursor === r.next_cursor) return yield* Effect.fail(new Error("reconciler: delivery cursor did not advance"));
     cursor = r.next_cursor;
     if (!backfilling && oldest && Date.parse(oldest.delivered_at) < boundary) {
       cursor = cp.backfill_cursor;
@@ -131,10 +133,7 @@ async function scanDeliveries(d: ReconcilerDeps, cp: ReconcilerCheckpoint, now: 
   else delete cp.backfill_cursor;
   cp.scanned_at = now.toISOString();
   return { all, truncated: !!cursor };
-}
-
-// Preserve the broker's refusal class and checkpoint error identity across the Promise boundary.
-const port = <A>(call: () => Promise<A>) => Effect.tryPromise({ try: call, catch: (e) => e });
+});
 
 const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
   const now = d.now();
@@ -149,8 +148,9 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
   const resyncedMap = (cp.resynced ??= {});
   const since = now.getTime() - c.lookbackHours * 3_600_000;
   const redeliver = Effect.gen(function* () {
-    const listing = yield* Effect.result(port(async () => {
-      const { all, truncated } = await scanDeliveries(d, cp, now, since);
+    // A synchronous failure processing a page invalidates the scan just like a rejected broker call.
+    const listing = yield* Effect.exit(Effect.gen(function* () {
+      const { all, truncated } = yield* scanDeliveries(d, cp, now, since);
       res.deliveries_scanned = all.length;
       res.delivery_scan_truncated = res.truncated = truncated;
       if (res.truncated) warn("reconciler.deliveries-truncated", { fetched: all.length, max_pages: c.maxPages });
@@ -164,8 +164,9 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
         .filter(({ guid }) => !cp.redelivered[guid] && !recovered[guid])
         .map(({ id }) => byId.get(id)!);
     }));
-    if (Result.isFailure(listing)) {
-      const e = listing.failure;
+    if (Exit.isFailure(listing)) {
+      if (Cause.hasInterrupts(listing.cause)) return yield* listing;
+      const e = Cause.squash(listing.cause);
       // Restart the window rather than repeatedly requesting a stale cursor.
       delete cp.backfill_cursor;
       delete cp.scanned_at;
@@ -262,7 +263,7 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
     }
   });
 
-  const saveCheckpoint = port(() => {
+  const saveCheckpoint = Effect.gen(function* () {
     cp.pending = (cp.pending ?? []).filter((row) => !cp.redelivered[row.guid] && Date.parse(row.delivered_at) >= since);
     res.pending_redeliveries = cp.pending.length;
     if (cp.recovered) {
@@ -273,7 +274,7 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
     for (const [g, at] of Object.entries(cp.redelivered)) if (Date.parse(at) < keep) delete cp.redelivered[g];
     for (const [prNum, at] of Object.entries(resyncedMap)) if (Date.parse(at) < keep) delete resyncedMap[prNum];
     cp.last_run = now.toISOString();
-    return d.checkpoint.putObject(JSON.stringify(cp));
+    yield* port(() => d.checkpoint.putObject(JSON.stringify(cp)));
   });
 
   // Settle every dispatched mutation before saving once. As with finally, a save failure takes precedence.
