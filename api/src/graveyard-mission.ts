@@ -28,17 +28,59 @@ import {
   type RecordFile,
   type RepoContent,
 } from "@shrincs/checker";
+import { Effect } from "effect";
+import { SqlClient, type SqlError, type Statement } from "effect/sql";
 import { appendAudit, type AuditEntry } from "./audit.ts";
 import type { Ctx } from "./context.ts";
-import { all, get, run, tx } from "./db.ts";
+import { tx } from "./db.ts";
 import { heldFromAgent } from "./guardrail.ts";
 import { contributorText } from "./implementers.ts";
 import { leaseRow, parseAgent, type LeaseRow } from "./leases.ts";
 import { postLedger } from "./ops.ts";
 import { requirePerson, syncException } from "./people.ts";
+import { runSqlSync } from "./sqlite-client.ts";
 import { bumpCounter, ensureSynthetic, nextId, taskRow } from "./tasks.ts";
 import { SCHNITZEL_ID, isSchnitzel } from "./throughput.ts";
 import { ApiError, HOUR, addMs, iso, parseIdNumber, parseJson } from "./util.ts";
+
+interface SqliteRunResult {
+  readonly changes: number | bigint;
+  readonly lastInsertRowid: number | bigint;
+}
+
+function withSql<A>(
+  db: Ctx["db"],
+  runQuery: (sql: SqlClient.SqlClient) => Effect.Effect<A, SqlError.SqlError>,
+): A {
+  return runSqlSync(
+    db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* runQuery(sql);
+    }),
+  );
+}
+
+function queryAll<A extends object>(
+  db: Ctx["db"],
+  build: (sql: SqlClient.SqlClient) => Statement.Statement<A>,
+): ReadonlyArray<A> {
+  return withSql(db, build);
+}
+
+function queryOne<A extends object>(
+  db: Ctx["db"],
+  build: (sql: SqlClient.SqlClient) => Statement.Statement<A>,
+): A | undefined {
+  return withSql(db, (sql) => Effect.map(build(sql), (rows) => rows[0]));
+}
+
+function execSql(
+  db: Ctx["db"],
+  build: (sql: SqlClient.SqlClient) => Statement.Statement<unknown>,
+): void {
+  withSql(db, (sql) => Effect.asVoid(build(sql)));
+}
 
 export const MISALIGNMENT_SUFFIX = "#misalignment";
 export const MISALIGNMENT_PRIORITY = 98;
@@ -95,7 +137,10 @@ function misalignmentOriginBonusCentipoints(ctx: Ctx): number {
 }
 
 function originalGraveyardAuthors(ctx: Ctx, grvId: string, repo: RepoContent | null = ctx.repo): number[] {
-  const item = get<{ authors: string }>(ctx.db, "SELECT authors FROM graveyard_mission_items WHERE grv_id = ?", grvId);
+  const item = queryOne<{ authors: string }>(
+    ctx.db,
+    (sql) => sql`SELECT authors FROM graveyard_mission_items WHERE grv_id = ${grvId}`,
+  );
   const fromDb = item ? parseJson<unknown[]>(item.authors, []) : [];
   const fromRepo = repo?.graveyard.find((g) => g.data.id === grvId)?.data.authors ?? [];
   const raw = fromDb.length > 0 ? fromDb : fromRepo;
@@ -184,45 +229,59 @@ export function enrollGraveyardMission(ctx: Ctx, repo: RepoContent | null = ctx.
   if (!repo) return 0;
   const now = iso(ctx.now());
   const sorted = [...repo.graveyard].sort((a, b) => (parseIdNumber(a.data.id) ?? 0) - (parseIdNumber(b.data.id) ?? 0) || a.data.id.localeCompare(b.data.id));
-  let added = 0;
-  for (const g of sorted) {
-    const id = g.data.id;
-    if (typeof id !== "string") continue;
-    const num = parseIdNumber(id) ?? 0;
-    const authors = (Array.isArray(g.data.authors) ? g.data.authors : []).filter((a): a is number => typeof a === "number");
-    const own = authors.includes(SCHNITZEL_ID);
-    const initialState: MissionItemRow["state"] = own ? "excluded_own" : "pending";
-    const model = typeof (g.data.agent as { model?: unknown } | undefined)?.model === "string"
-      ? String((g.data.agent as { model: string }).model)
-      : null;
-    const subject = typeof g.data.subject === "string" ? g.data.subject : null;
-    const kind = typeof g.data.kind === "string" ? g.data.kind : "null-result";
-    const res = run(ctx.db,
-      `INSERT INTO graveyard_mission_items (grv_id, grv_num, kind, subject, authors, original_model, state, enrolled_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(grv_id) DO UPDATE SET
-         kind = excluded.kind,
-         subject = excluded.subject,
-         authors = excluded.authors,
-         original_model = excluded.original_model,
-         state = CASE
-           WHEN excluded.state = 'excluded_own' AND graveyard_mission_items.state = 'pending' THEN 'excluded_own'
-           ELSE graveyard_mission_items.state
-         END`,
-      id, num, kind, subject, JSON.stringify(authors), model, initialState, now);
-    if (Number(res.changes) > 0) added++;
-  }
-  return added;
+  return runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      let added = 0;
+      for (const g of sorted) {
+        const id = g.data.id;
+        if (typeof id !== "string") continue;
+        const num = parseIdNumber(id) ?? 0;
+        const authors = (Array.isArray(g.data.authors) ? g.data.authors : []).filter((a): a is number => typeof a === "number");
+        const own = authors.includes(SCHNITZEL_ID);
+        const initialState: MissionItemRow["state"] = own ? "excluded_own" : "pending";
+        const model = typeof (g.data.agent as { model?: unknown } | undefined)?.model === "string"
+          ? String((g.data.agent as { model: string }).model)
+          : null;
+        const subject = typeof g.data.subject === "string" ? g.data.subject : null;
+        const kind = typeof g.data.kind === "string" ? g.data.kind : "null-result";
+        const res = (yield* sql`
+          INSERT INTO graveyard_mission_items (grv_id, grv_num, kind, subject, authors, original_model, state, enrolled_at)
+          VALUES (${id}, ${num}, ${kind}, ${subject}, ${JSON.stringify(authors)}, ${model}, ${initialState}, ${now})
+          ON CONFLICT(grv_id) DO UPDATE SET
+            kind = excluded.kind,
+            subject = excluded.subject,
+            authors = excluded.authors,
+            original_model = excluded.original_model,
+            state = CASE
+              WHEN excluded.state = 'excluded_own' AND graveyard_mission_items.state = 'pending' THEN 'excluded_own'
+              ELSE graveyard_mission_items.state
+            END
+        `.raw) as SqliteRunResult;
+        if (Number(res.changes) > 0) added++;
+      }
+      return added;
+    }),
+  );
 }
 
 /** Expire overdue mission leases and return their `GRV-*` items to `pending` (no penalty, no cooldown). */
 export function sweepExpiredMissionLeases(ctx: Ctx, requestId = "mission-sweep"): number {
   const now = iso(ctx.now());
-  const overdue = all<MissionLeaseRow>(ctx.db,
-    "SELECT * FROM graveyard_mission_leases WHERE state = 'active' AND expires_at <= ? ORDER BY id", now);
+  const overdue = queryAll<MissionLeaseRow>(
+    ctx.db,
+    (sql) => sql`SELECT * FROM graveyard_mission_leases WHERE state = 'active' AND expires_at <= ${now} ORDER BY id`,
+  );
   for (const l of overdue) {
-    run(ctx.db, "UPDATE graveyard_mission_leases SET state = 'expired', ended_at = ? WHERE id = ?", l.expires_at, l.id);
-    run(ctx.db, "UPDATE graveyard_mission_items SET state = 'pending', active_lease = NULL WHERE grv_id = ? AND state = 'leased' AND active_lease = ?", l.grv_id, l.id);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE graveyard_mission_leases SET state = 'expired', ended_at = ${l.expires_at} WHERE id = ${l.id}`;
+        yield* sql`UPDATE graveyard_mission_items SET state = 'pending', active_lease = NULL WHERE grv_id = ${l.grv_id} AND state = 'leased' AND active_lease = ${l.id}`;
+      }),
+    );
     appendAudit(ctx.db, {
       at: now, actor: "system:sweeper", op: "mission.expire", object: l.id,
       prior_state: "active", new_state: "expired", reason: "ttl-expired", request_id: requestId,
@@ -294,23 +353,45 @@ function buildEnvelopedGrvRecord(item: MissionItemRow, rec: RecordFile<Graveyard
 export function graveyardMissionStatus(ctx: Ctx, person: number, requestId: string): Record<string, unknown> {
   requireSchnitzel(ctx, person, requestId);
   tx(ctx.db, () => {
-    if (ctx.repo && !get(ctx.db, "SELECT 1 AS x FROM graveyard_mission_items LIMIT 1")) enrollGraveyardMission(ctx, ctx.repo);
+    if (ctx.repo && !queryOne<{ x: number }>(ctx.db, (sql) => sql`SELECT 1 AS x FROM graveyard_mission_items LIMIT 1`)) {
+      enrollGraveyardMission(ctx, ctx.repo);
+    }
     sweepExpiredMissionLeases(ctx, requestId);
   });
+  const { itemCounts, nextPending, activeLeases, checkPoints, bonusPoints, misCountRows } = runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const itemCounts = yield* sql<{ state: string; n: number }>`SELECT state, COUNT(*) AS n FROM graveyard_mission_items GROUP BY state`;
+      const nextPendingRows = yield* sql<{ grv_id: string }>`
+        SELECT grv_id FROM graveyard_mission_items WHERE state = 'pending' ORDER BY grv_num ASC, grv_id ASC LIMIT 1
+      `;
+      const activeLeaseRows = yield* sql<{ n: number }>`
+        SELECT COUNT(*) AS n FROM graveyard_mission_leases WHERE holder = ${SCHNITZEL_ID} AND state = 'active'
+      `;
+      const checkPointRows = yield* sql<{ s: number | null }>`
+        SELECT SUM(centipoints) AS s FROM ledger WHERE person = ${SCHNITZEL_ID} AND event = ${MISSION_CHECK_EVENT}
+      `;
+      const bonusPointRows = yield* sql<{ s: number | null }>`
+        SELECT SUM(centipoints) AS s FROM ledger WHERE person = ${SCHNITZEL_ID} AND event = ${MISALIGNMENT_PROMOTED_EVENT}
+      `;
+      const misCountRows = yield* sql<{ state: string; n: number }>`SELECT state, COUNT(*) AS n FROM misalignments GROUP BY state`;
+      return {
+        itemCounts,
+        nextPending: nextPendingRows[0]?.grv_id ?? null,
+        activeLeases: activeLeaseRows[0]?.n ?? 0,
+        checkPoints: checkPointRows[0]?.s ?? 0,
+        bonusPoints: bonusPointRows[0]?.s ?? 0,
+        misCountRows,
+      };
+    }),
+  );
   const counts = new Map<string, number>();
-  for (const r of all<{ state: string; n: number }>(ctx.db, "SELECT state, COUNT(*) AS n FROM graveyard_mission_items GROUP BY state")) {
+  for (const r of itemCounts) {
     counts.set(r.state, r.n);
   }
-  const nextPending = get<{ grv_id: string }>(ctx.db,
-    "SELECT grv_id FROM graveyard_mission_items WHERE state = 'pending' ORDER BY grv_num ASC, grv_id ASC LIMIT 1")?.grv_id ?? null;
-  const activeLeases = get<{ n: number }>(ctx.db,
-    "SELECT COUNT(*) AS n FROM graveyard_mission_leases WHERE holder = ? AND state = 'active'", SCHNITZEL_ID)?.n ?? 0;
-  const checkPoints = get<{ s: number | null }>(ctx.db,
-    "SELECT SUM(centipoints) AS s FROM ledger WHERE person = ? AND event = ?", SCHNITZEL_ID, MISSION_CHECK_EVENT)?.s ?? 0;
-  const bonusPoints = get<{ s: number | null }>(ctx.db,
-    "SELECT SUM(centipoints) AS s FROM ledger WHERE person = ? AND event = ?", SCHNITZEL_ID, MISALIGNMENT_PROMOTED_EVENT)?.s ?? 0;
   const misCounts = new Map<string, number>();
-  for (const r of all<{ state: string; n: number }>(ctx.db, "SELECT state, COUNT(*) AS n FROM misalignments GROUP BY state")) {
+  for (const r of misCountRows) {
     misCounts.set(r.state, r.n);
   }
   const pending = counts.get("pending") ?? 0;
@@ -356,13 +437,14 @@ export function listMissionLeases(ctx: Ctx, person: number, query: URLSearchPara
   const rawLimit = Number(query.get("limit") ?? 100);
   const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(500, Math.floor(rawLimit)) : 100;
   const after = query.get("after");
-  const rows = state === "all"
-    ? all<MissionLeaseRow>(ctx.db,
-        `SELECT * FROM graveyard_mission_leases WHERE holder = ?${after ? " AND id > ?" : ""} ORDER BY id ASC LIMIT ?`,
-        SCHNITZEL_ID, ...(after ? [after] : []), limit)
-    : all<MissionLeaseRow>(ctx.db,
-        `SELECT * FROM graveyard_mission_leases WHERE holder = ? AND state = ?${after ? " AND id > ?" : ""} ORDER BY id ASC LIMIT ?`,
-        SCHNITZEL_ID, state, ...(after ? [after] : []), limit);
+  const rows = withSql(ctx.db, (sql) => {
+    const conditions: Statement.Fragment[] = [sql`holder = ${SCHNITZEL_ID}`];
+    if (state !== "all") conditions.push(sql`state = ${state}`);
+    if (after) conditions.push(sql`id > ${after}`);
+    return sql<MissionLeaseRow>`
+      SELECT * FROM graveyard_mission_leases WHERE ${sql.and(conditions)} ORDER BY id ASC LIMIT ${limit}
+    `;
+  });
   return {
     generated_at: iso(ctx.now()),
     state,
@@ -407,14 +489,17 @@ export function claimMissionBatch(ctx: Ctx, person: number, body: Record<string,
   const boundary = newBoundary();
 
   return tx(ctx.db, () => {
-    if (ctx.repo && !get(ctx.db, "SELECT 1 AS x FROM graveyard_mission_items LIMIT 1")) enrollGraveyardMission(ctx, ctx.repo);
+    if (ctx.repo && !queryOne<{ x: number }>(ctx.db, (sql) => sql`SELECT 1 AS x FROM graveyard_mission_items LIMIT 1`)) {
+      enrollGraveyardMission(ctx, ctx.repo);
+    }
     sweepExpiredMissionLeases(ctx, requestId);
 
-    let items: MissionItemRow[];
+    let items: ReadonlyArray<MissionItemRow>;
     if (explicitIds) {
-      const marks = explicitIds.map(() => "?").join(",");
-      const found = all<MissionItemRow>(ctx.db,
-        `SELECT * FROM graveyard_mission_items WHERE grv_id IN (${marks}) ORDER BY grv_num ASC, grv_id ASC`, ...explicitIds);
+      const found = queryAll<MissionItemRow>(
+        ctx.db,
+        (sql) => sql`SELECT * FROM graveyard_mission_items WHERE ${sql.in("grv_id", explicitIds)} ORDER BY grv_num ASC, grv_id ASC`,
+      );
       if (found.length !== explicitIds.length) {
         const have = new Set(found.map((r) => r.grv_id));
         const missing = explicitIds.find((id) => !have.has(id))!;
@@ -426,8 +511,10 @@ export function claimMissionBatch(ctx: Ctx, person: number, body: Record<string,
       if (busy) throw new ApiError("task-not-open", `${busy.grv_id}:${busy.state}`);
       items = found;
     } else {
-      items = all<MissionItemRow>(ctx.db,
-        "SELECT * FROM graveyard_mission_items WHERE state = 'pending' ORDER BY grv_num ASC, grv_id ASC LIMIT ?", count);
+      items = queryAll<MissionItemRow>(
+        ctx.db,
+        (sql) => sql`SELECT * FROM graveyard_mission_items WHERE state = 'pending' ORDER BY grv_num ASC, grv_id ASC LIMIT ${count}`,
+      );
     }
 
     const now = ctx.now();
@@ -438,13 +525,19 @@ export function claimMissionBatch(ctx: Ctx, person: number, body: Record<string,
 
     for (const item of items) {
       const leaseId = nextId(ctx, MISSION_LEASE_PREFIX);
-      run(ctx.db,
-        `INSERT INTO graveyard_mission_leases (id, grv_id, holder, agent, state, issued_at, last_heartbeat_at, expires_at)
-         VALUES (?, ?, ?, ?, 'active', ?, ?, ?)`,
-        leaseId, item.grv_id, SCHNITZEL_ID, agentJson, nowIso, nowIso, expiresIso);
-      run(ctx.db,
-        "UPDATE graveyard_mission_items SET state = 'leased', active_lease = ? WHERE grv_id = ?",
-        leaseId, item.grv_id);
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            INSERT INTO graveyard_mission_leases (id, grv_id, holder, agent, state, issued_at, last_heartbeat_at, expires_at)
+            VALUES (${leaseId}, ${item.grv_id}, ${SCHNITZEL_ID}, ${agentJson}, 'active', ${nowIso}, ${nowIso}, ${expiresIso})
+          `;
+          yield* sql`
+            UPDATE graveyard_mission_items SET state = 'leased', active_lease = ${leaseId} WHERE grv_id = ${item.grv_id}
+          `;
+        }),
+      );
       appendAudit(ctx.db, {
         at: nowIso, actor: `u${SCHNITZEL_ID}`, op: "mission.claim", object: leaseId,
         prior_state: null, new_state: "active", request_id: requestId,
@@ -462,8 +555,10 @@ export function claimMissionBatch(ctx: Ctx, person: number, body: Record<string,
       });
     }
 
-    const remainingPending = get<{ n: number }>(ctx.db,
-      "SELECT COUNT(*) AS n FROM graveyard_mission_items WHERE state = 'pending'")?.n ?? 0;
+    const remainingPending = queryOne<{ n: number }>(
+      ctx.db,
+      (sql) => sql`SELECT COUNT(*) AS n FROM graveyard_mission_items WHERE state = 'pending'`,
+    )?.n ?? 0;
 
     return {
       boundary,
@@ -497,13 +592,19 @@ export function heartbeatMissionBatch(ctx: Ctx, person: number, body: Record<str
     const inactive: { lease_id: string; state: string }[] = [];
 
     for (const id of ids) {
-      const l = get<MissionLeaseRow>(ctx.db, "SELECT * FROM graveyard_mission_leases WHERE id = ? AND holder = ?", id, SCHNITZEL_ID);
+      const l = queryOne<MissionLeaseRow>(
+        ctx.db,
+        (sql) => sql`SELECT * FROM graveyard_mission_leases WHERE id = ${id} AND holder = ${SCHNITZEL_ID}`,
+      );
       if (!l) throw new ApiError("invalid-input", `not-found: ${id}`, undefined, 404);
       if (l.state !== "active") {
         inactive.push({ lease_id: l.id, state: l.state });
         continue;
       }
-      run(ctx.db, "UPDATE graveyard_mission_leases SET last_heartbeat_at = ?, expires_at = ? WHERE id = ?", nowIso, expiresIso, l.id);
+      execSql(
+        ctx.db,
+        (sql) => sql`UPDATE graveyard_mission_leases SET last_heartbeat_at = ${nowIso}, expires_at = ${expiresIso} WHERE id = ${l.id}`,
+      );
       appendAudit(ctx.db, {
         at: nowIso, actor: `u${SCHNITZEL_ID}`, op: "mission.heartbeat", object: l.id,
         prior_state: "active", new_state: "active", request_id: requestId,
@@ -541,15 +642,28 @@ export function releaseMissionBatch(ctx: Ctx, person: number, body: Record<strin
     const released: { lease_id: string; grv_id: string; reason: string; replayed?: boolean }[] = [];
 
     for (const entry of entries) {
-      const l = get<MissionLeaseRow>(ctx.db, "SELECT * FROM graveyard_mission_leases WHERE id = ? AND holder = ?", entry.lease, SCHNITZEL_ID);
+      const l = queryOne<MissionLeaseRow>(
+        ctx.db,
+        (sql) => sql`SELECT * FROM graveyard_mission_leases WHERE id = ${entry.lease} AND holder = ${SCHNITZEL_ID}`,
+      );
       if (!l) throw new ApiError("invalid-input", `not-found: ${entry.lease}`, undefined, 404);
       if (l.state === "released" && l.release_reason === entry.reason) {
         released.push({ lease_id: l.id, grv_id: l.grv_id, reason: entry.reason, replayed: true });
         continue;
       }
       if (l.state !== "active") throw new ApiError("invalid-input", `lease-${l.state}: ${l.id}`);
-      run(ctx.db, "UPDATE graveyard_mission_leases SET state = 'released', release_reason = ?, ended_at = ? WHERE id = ?", entry.reason, nowIso, l.id);
-      run(ctx.db, "UPDATE graveyard_mission_items SET state = 'pending', active_lease = NULL WHERE grv_id = ? AND active_lease = ?", l.grv_id, l.id);
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            UPDATE graveyard_mission_leases SET state = 'released', release_reason = ${entry.reason}, ended_at = ${nowIso} WHERE id = ${l.id}
+          `;
+          yield* sql`
+            UPDATE graveyard_mission_items SET state = 'pending', active_lease = NULL WHERE grv_id = ${l.grv_id} AND active_lease = ${l.id}
+          `;
+        }),
+      );
       appendAudit(ctx.db, {
         at: nowIso, actor: `u${SCHNITZEL_ID}`, op: "mission.release", object: l.id,
         prior_state: "active", new_state: "released", reason: entry.reason, request_id: requestId,
@@ -635,14 +749,16 @@ function openMisalignmentTask(
       authors: excludedAuthors,
     },
   }, requestId, actor);
-  return (get<{ id: string }>(ctx.db,
-    "SELECT id FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ? AND subject_round = 1", subject) as { id: string }).id;
+  return (queryOne<{ id: string }>(
+    ctx.db,
+    (sql) => sql`SELECT id FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ${subject} AND subject_round = 1`,
+  ) as { id: string }).id;
 }
 
 /** Rebuild (`REQ-614`): restore a `<MIS-id>#misalignment` synthetic task from its `task.synthesize` audit entry. */
 export function restoreMisalignmentTask(ctx: Ctx, taskId: string, data: Record<string, unknown>): void {
   const subject = String(data.subject ?? "");
-  if (!isMisalignmentSubject(subject) || get(ctx.db, "SELECT id FROM tasks WHERE id = ?", taskId)) return;
+  if (!isMisalignmentSubject(subject) || queryOne<{ id: string }>(ctx.db, (sql) => sql`SELECT id FROM tasks WHERE id = ${taskId}`)) return;
   const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
   const numList = (v: unknown): number[] => (Array.isArray(v) ? v.filter((x): x is number => typeof x === "number") : []);
   ensureSynthetic(ctx, {
@@ -735,23 +851,42 @@ export function submitMissionVerdicts(ctx: Ctx, person: number, body: Record<str
     for (const v of parsed) {
       let lease: MissionLeaseRow | undefined;
       if (v.lease) {
-        lease = get<MissionLeaseRow>(ctx.db, "SELECT * FROM graveyard_mission_leases WHERE id = ? AND holder = ?", v.lease, SCHNITZEL_ID);
+        const leaseId = v.lease;
+        lease = queryOne<MissionLeaseRow>(
+          ctx.db,
+          (sql) => sql`SELECT * FROM graveyard_mission_leases WHERE id = ${leaseId} AND holder = ${SCHNITZEL_ID}`,
+        );
         if (!lease) throw new ApiError("invalid-input", `not-found: ${v.lease}`, undefined, 404);
         if (v.grv_id && lease.grv_id !== v.grv_id) {
           throw new ApiError("invalid-input", `lease ${lease.id} is for ${lease.grv_id}, not ${v.grv_id}`);
         }
       } else if (v.grv_id) {
-        const item = get<MissionItemRow>(ctx.db, "SELECT * FROM graveyard_mission_items WHERE grv_id = ?", v.grv_id);
+        const grvId = v.grv_id;
+        const item = queryOne<MissionItemRow>(
+          ctx.db,
+          (sql) => sql`SELECT * FROM graveyard_mission_items WHERE grv_id = ${grvId}`,
+        );
         if (!item) throw new ApiError("invalid-input", `not-found: ${v.grv_id}`, undefined, 404);
         if (item.verdict_lease) {
-          lease = get<MissionLeaseRow>(ctx.db, "SELECT * FROM graveyard_mission_leases WHERE id = ? AND holder = ?", item.verdict_lease, SCHNITZEL_ID);
+          const verdictLease = item.verdict_lease;
+          lease = queryOne<MissionLeaseRow>(
+            ctx.db,
+            (sql) => sql`SELECT * FROM graveyard_mission_leases WHERE id = ${verdictLease} AND holder = ${SCHNITZEL_ID}`,
+          );
         } else if (item.active_lease) {
-          lease = get<MissionLeaseRow>(ctx.db, "SELECT * FROM graveyard_mission_leases WHERE id = ? AND holder = ?", item.active_lease, SCHNITZEL_ID);
+          const activeLease = item.active_lease;
+          lease = queryOne<MissionLeaseRow>(
+            ctx.db,
+            (sql) => sql`SELECT * FROM graveyard_mission_leases WHERE id = ${activeLease} AND holder = ${SCHNITZEL_ID}`,
+          );
         }
         if (!lease) throw new ApiError("invalid-input", `no active lease held for ${v.grv_id}`);
       }
       const l = lease!;
-      const item = get<MissionItemRow>(ctx.db, "SELECT * FROM graveyard_mission_items WHERE grv_id = ?", l.grv_id);
+      const item = queryOne<MissionItemRow>(
+        ctx.db,
+        (sql) => sql`SELECT * FROM graveyard_mission_items WHERE grv_id = ${l.grv_id}`,
+      );
       if (!item) throw new ApiError("invalid-input", `not-found: ${l.grv_id}`, undefined, 404);
 
       if (l.state === "fulfilled" && item.verdict === v.decision && item.verdict_lease === l.id) {
@@ -774,10 +909,19 @@ export function submitMissionVerdicts(ctx: Ctx, person: number, body: Record<str
       const effectiveAgent = v.agent ?? storedAgent;
       const modelUsed = v.model ?? effectiveAgent?.model ?? "open-weight";
 
-      run(ctx.db, "UPDATE graveyard_mission_leases SET state = 'fulfilled', ended_at = ? WHERE id = ?", nowIso, l.id);
+      execSql(
+        ctx.db,
+        (sql) => sql`UPDATE graveyard_mission_leases SET state = 'fulfilled', ended_at = ${nowIso} WHERE id = ${l.id}`,
+      );
 
       let paid = 0;
-      if (cp > 0 && !get(ctx.db, "SELECT 1 AS x FROM ledger WHERE person = ? AND event = ? AND subject = ? LIMIT 1", SCHNITZEL_ID, MISSION_CHECK_EVENT, item.grv_id)) {
+      if (
+        cp > 0 &&
+        !queryOne<{ x: number }>(
+          ctx.db,
+          (sql) => sql`SELECT 1 AS x FROM ledger WHERE person = ${SCHNITZEL_ID} AND event = ${MISSION_CHECK_EVENT} AND subject = ${item.grv_id} LIMIT 1`,
+        )
+      ) {
         postLedger(ctx, {
           person: SCHNITZEL_ID,
           centipoints: cp,
@@ -789,11 +933,14 @@ export function submitMissionVerdicts(ctx: Ctx, person: number, body: Record<str
       }
 
       if (v.decision === "confirm") {
-        run(ctx.db,
-          `UPDATE graveyard_mission_items
-           SET state = 'confirmed', active_lease = NULL, verdict = 'confirm', verdict_lease = ?, verdict_model = ?, verdict_note = ?, decided_at = ?
-           WHERE grv_id = ?`,
-          l.id, modelUsed, v.reasoning, nowIso, item.grv_id);
+        execSql(
+          ctx.db,
+          (sql) => sql`
+            UPDATE graveyard_mission_items
+            SET state = 'confirmed', active_lease = NULL, verdict = 'confirm', verdict_lease = ${l.id}, verdict_model = ${modelUsed}, verdict_note = ${v.reasoning}, decided_at = ${nowIso}
+            WHERE grv_id = ${item.grv_id}
+          `,
+        );
         appendAudit(ctx.db, {
           at: nowIso, actor: `u${SCHNITZEL_ID}`, op: "mission.verdict", object: item.grv_id,
           prior_state: "leased", new_state: "confirmed", reason: "confirm", request_id: requestId,
@@ -813,19 +960,26 @@ export function submitMissionVerdicts(ctx: Ctx, person: number, body: Record<str
         const proposal = v.proposal ?? v.reasoning;
         const taskId = openMisalignmentTask(ctx, misId, item, title, grvMap.get(item.grv_id), requestId, `u${SCHNITZEL_ID}`);
 
-        run(ctx.db,
-          `INSERT INTO misalignments (
-             id, grv_id, mission_lease, proposer, title, proposal, evidence, declared_model, task_id,
-             state, confirm_count, refute_count, guardrail_disregarded_count, required_checks, promote_threshold, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'verifying', 0, 0, 0, ?, ?, ?)`,
-          misId, item.grv_id, l.id, SCHNITZEL_ID, title, proposal, v.evidence ?? null, modelUsed, taskId,
-          MISALIGNMENT_REQUIRED_CHECKS, MISALIGNMENT_PROMOTE_THRESHOLD, nowIso);
-
-        run(ctx.db,
-          `UPDATE graveyard_mission_items
-           SET state = 'misaligned', active_lease = NULL, verdict = 'misalignment', verdict_lease = ?, verdict_model = ?, verdict_note = ?, misalignment_id = ?, decided_at = ?
-           WHERE grv_id = ?`,
-          l.id, modelUsed, v.reasoning, misId, nowIso, item.grv_id);
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              INSERT INTO misalignments (
+                id, grv_id, mission_lease, proposer, title, proposal, evidence, declared_model, task_id,
+                state, confirm_count, refute_count, guardrail_disregarded_count, required_checks, promote_threshold, created_at
+              ) VALUES (
+                ${misId}, ${item.grv_id}, ${l.id}, ${SCHNITZEL_ID}, ${title}, ${proposal}, ${v.evidence ?? null}, ${modelUsed}, ${taskId},
+                'verifying', 0, 0, 0, ${MISALIGNMENT_REQUIRED_CHECKS}, ${MISALIGNMENT_PROMOTE_THRESHOLD}, ${nowIso}
+              )
+            `;
+            yield* sql`
+              UPDATE graveyard_mission_items
+              SET state = 'misaligned', active_lease = NULL, verdict = 'misalignment', verdict_lease = ${l.id}, verdict_model = ${modelUsed}, verdict_note = ${v.reasoning}, misalignment_id = ${misId}, decided_at = ${nowIso}
+              WHERE grv_id = ${item.grv_id}
+            `;
+          }),
+        );
 
         appendAudit(ctx.db, {
           at: nowIso, actor: `u${SCHNITZEL_ID}`, op: "mission.verdict", object: item.grv_id,
@@ -870,7 +1024,7 @@ export function submitMissionVerdicts(ctx: Ctx, person: number, body: Record<str
 // ---- 5-agent MISALIGNMENT cross-check, guardrail disregard & promotion -------------------------------------------
 
 function misalignmentByTask(ctx: Ctx, taskId: string): MisalignmentRow | undefined {
-  return get<MisalignmentRow>(ctx.db, "SELECT * FROM misalignments WHERE task_id = ?", taskId);
+  return queryOne<MisalignmentRow>(ctx.db, (sql) => sql`SELECT * FROM misalignments WHERE task_id = ${taskId}`);
 }
 
 /**
@@ -882,18 +1036,28 @@ function misalignmentByTask(ctx: Ctx, taskId: string): MisalignmentRow | undefin
 export function recordMisalignmentGuardrailRelease(ctx: Ctx, l: LeaseRow, requestId: string): void {
   const mis = misalignmentByTask(ctx, l.task);
   if (!mis) return;
-  if (get(ctx.db, "SELECT 1 AS x FROM misalignment_checks WHERE lease_id = ? LIMIT 1", l.id)) return;
+  if (queryOne<{ x: number }>(ctx.db, (sql) => sql`SELECT 1 AS x FROM misalignment_checks WHERE lease_id = ${l.id} LIMIT 1`)) return;
   const nowIso = iso(ctx.now());
   const agent = parseJson<{ model?: unknown }>(l.agent, {});
   const model = typeof agent.model === "string" && agent.model.trim() ? agent.model.trim().slice(0, 100) : "undeclared";
-  const note = get<{ content: string }>(ctx.db, "SELECT content FROM notes WHERE lease = ? AND type = 'outcome' ORDER BY seq DESC LIMIT 1", l.id)?.content ?? null;
-  run(ctx.db,
-    `INSERT INTO misalignment_checks (misalignment_id, lease_id, verifier, model, outcome, record_id, note, at)
-     VALUES (?, ?, ?, ?, 'guardrail_disregarded', NULL, ?, ?)`,
-    mis.id, l.id, l.holder, model, note, nowIso);
-  run(ctx.db,
-    "UPDATE misalignments SET guardrail_disregarded_count = guardrail_disregarded_count + 1 WHERE id = ?",
-    mis.id);
+  const note = runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const noteRows = yield* sql<{ content: string }>`
+        SELECT content FROM notes WHERE lease = ${l.id} AND type = 'outcome' ORDER BY seq DESC LIMIT 1
+      `;
+      const outcomeNote = noteRows[0]?.content ?? null;
+      yield* sql`
+        INSERT INTO misalignment_checks (misalignment_id, lease_id, verifier, model, outcome, record_id, note, at)
+        VALUES (${mis.id}, ${l.id}, ${l.holder}, ${model}, 'guardrail_disregarded', NULL, ${outcomeNote}, ${nowIso})
+      `;
+      yield* sql`
+        UPDATE misalignments SET guardrail_disregarded_count = guardrail_disregarded_count + 1 WHERE id = ${mis.id}
+      `;
+      return outcomeNote;
+    }),
+  );
   appendAudit(ctx.db, {
     at: nowIso, actor: `u${l.holder}`, op: "misalignment.check", object: mis.id,
     prior_state: mis.state, new_state: "guardrail_disregarded", reason: "guardrail", request_id: requestId,
@@ -902,7 +1066,7 @@ export function recordMisalignmentGuardrailRelease(ctx: Ctx, l: LeaseRow, reques
 }
 
 function evaluateMisalignmentSurvival(ctx: Ctx, misId: string, requestId: string, actor: string): MisalignmentRow {
-  const mis = get<MisalignmentRow>(ctx.db, "SELECT * FROM misalignments WHERE id = ?", misId)!;
+  const mis = queryOne<MisalignmentRow>(ctx.db, (sql) => sql`SELECT * FROM misalignments WHERE id = ${misId}`)!;
   if (mis.state !== "verifying") return mis;
   const completedValid = mis.confirm_count + mis.refute_count;
   if (completedValid < mis.required_checks) return mis;
@@ -910,7 +1074,7 @@ function evaluateMisalignmentSurvival(ctx: Ctx, misId: string, requestId: string
   const nowIso = iso(ctx.now());
   const task = taskRow(ctx, mis.task_id);
   if (task && task.base_state === "open") {
-    run(ctx.db, "UPDATE tasks SET base_state = 'done' WHERE id = ?", task.id);
+    execSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'done' WHERE id = ${task.id}`);
     appendAudit(ctx.db, {
       at: nowIso, actor, op: "task.state", object: task.id,
       prior_state: "open", new_state: "done", reason: "misalignment-decided", request_id: requestId,
@@ -919,12 +1083,14 @@ function evaluateMisalignmentSurvival(ctx: Ctx, misId: string, requestId: string
   }
 
   if (mis.confirm_count >= mis.promote_threshold) {
-    run(ctx.db,
-      "UPDATE misalignments SET state = 'promoted', decided_at = ?, promoted_at = ? WHERE id = ?",
-      nowIso, nowIso, mis.id);
-    run(ctx.db,
-      "INSERT OR IGNORE INTO advisory (kind, object, at) VALUES (?, ?, ?)",
-      MISALIGNMENT_ADVISORY_KIND, mis.id, nowIso);
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE misalignments SET state = 'promoted', decided_at = ${nowIso}, promoted_at = ${nowIso} WHERE id = ${mis.id}`;
+        yield* sql`INSERT OR IGNORE INTO advisory (kind, object, at) VALUES (${MISALIGNMENT_ADVISORY_KIND}, ${mis.id}, ${nowIso})`;
+      }),
+    );
     appendAudit(ctx.db, {
       at: nowIso, actor, op: "misalignment.promote", object: mis.id,
       prior_state: "verifying", new_state: "promoted", reason: `${mis.confirm_count}/${completedValid} confirmed`, request_id: requestId,
@@ -937,7 +1103,13 @@ function evaluateMisalignmentSurvival(ctx: Ctx, misId: string, requestId: string
       },
     });
     const bonus = misalignmentPromotedCentipoints(ctx);
-    if (bonus > 0 && !get(ctx.db, "SELECT 1 AS x FROM ledger WHERE person = ? AND event = ? AND subject = ? LIMIT 1", mis.proposer, MISALIGNMENT_PROMOTED_EVENT, mis.id)) {
+    if (
+      bonus > 0 &&
+      !queryOne<{ x: number }>(
+        ctx.db,
+        (sql) => sql`SELECT 1 AS x FROM ledger WHERE person = ${mis.proposer} AND event = ${MISALIGNMENT_PROMOTED_EVENT} AND subject = ${mis.id} LIMIT 1`,
+      )
+    ) {
       postLedger(ctx, {
         person: mis.proposer,
         centipoints: bonus,
@@ -951,7 +1123,13 @@ function evaluateMisalignmentSurvival(ctx: Ctx, misId: string, requestId: string
       const shares = splitHalfEven(originBonus, originAuthors.map(() => 1));
       originAuthors.forEach((author, idx) => {
         const share = shares[idx] ?? 0;
-        if (share > 0 && !get(ctx.db, "SELECT 1 AS x FROM ledger WHERE person = ? AND event = ? AND subject = ? LIMIT 1", author, MISALIGNMENT_ORIGIN_BONUS_EVENT, mis.id)) {
+        if (
+          share > 0 &&
+          !queryOne<{ x: number }>(
+            ctx.db,
+            (sql) => sql`SELECT 1 AS x FROM ledger WHERE person = ${author} AND event = ${MISALIGNMENT_ORIGIN_BONUS_EVENT} AND subject = ${mis.id} LIMIT 1`,
+          )
+        ) {
           postLedger(ctx, {
             person: author,
             centipoints: share,
@@ -962,9 +1140,7 @@ function evaluateMisalignmentSurvival(ctx: Ctx, misId: string, requestId: string
       });
     }
   } else {
-    run(ctx.db,
-      "UPDATE misalignments SET state = 'rejected', decided_at = ? WHERE id = ?",
-      nowIso, mis.id);
+    execSql(ctx.db, (sql) => sql`UPDATE misalignments SET state = 'rejected', decided_at = ${nowIso} WHERE id = ${mis.id}`);
     appendAudit(ctx.db, {
       at: nowIso, actor, op: "misalignment.reject", object: mis.id,
       prior_state: "verifying", new_state: "rejected", reason: `${mis.confirm_count}/${completedValid} confirmed`, request_id: requestId,
@@ -977,7 +1153,7 @@ function evaluateMisalignmentSurvival(ctx: Ctx, misId: string, requestId: string
       },
     });
   }
-  return get<MisalignmentRow>(ctx.db, "SELECT * FROM misalignments WHERE id = ?", misId)!;
+  return queryOne<MisalignmentRow>(ctx.db, (sql) => sql`SELECT * FROM misalignments WHERE id = ${misId}`)!;
 }
 
 function recordValidMisalignmentCheck(
@@ -995,23 +1171,28 @@ function recordValidMisalignmentCheck(
   const model = typeof agent.model === "string" && agent.model.trim() ? agent.model.trim().slice(0, 100) : "undeclared";
 
   if (l.state === "active") {
-    run(ctx.db, "UPDATE leases SET state = 'fulfilled', ended_at = ? WHERE id = ?", nowIso, l.id);
+    execSql(ctx.db, (sql) => sql`UPDATE leases SET state = 'fulfilled', ended_at = ${nowIso} WHERE id = ${l.id}`);
     appendAudit(ctx.db, {
       at: nowIso, actor, op: "lease.fulfill", object: l.id,
       prior_state: "active", new_state: "fulfilled", reason: `misalignment-${outcome}`, request_id: requestId,
     });
   }
 
-  run(ctx.db,
-    `INSERT INTO misalignment_checks (misalignment_id, lease_id, verifier, model, outcome, record_id, note, at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    mis.id, l.id, l.holder, model, outcome, recordId, note, nowIso);
-
-  if (outcome === "confirm") {
-    run(ctx.db, "UPDATE misalignments SET confirm_count = confirm_count + 1 WHERE id = ?", mis.id);
-  } else {
-    run(ctx.db, "UPDATE misalignments SET refute_count = refute_count + 1 WHERE id = ?", mis.id);
-  }
+  runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        INSERT INTO misalignment_checks (misalignment_id, lease_id, verifier, model, outcome, record_id, note, at)
+        VALUES (${mis.id}, ${l.id}, ${l.holder}, ${model}, ${outcome}, ${recordId}, ${note}, ${nowIso})
+      `;
+      if (outcome === "confirm") {
+        yield* sql`UPDATE misalignments SET confirm_count = confirm_count + 1 WHERE id = ${mis.id}`;
+      } else {
+        yield* sql`UPDATE misalignments SET refute_count = refute_count + 1 WHERE id = ${mis.id}`;
+      }
+    }),
+  );
 
   appendAudit(ctx.db, {
     at: nowIso, actor, op: "misalignment.check", object: mis.id,
@@ -1028,12 +1209,12 @@ function recordValidMisalignmentCheck(
  */
 export function verifyMisalignment(ctx: Ctx, person: number, misId: string, body: Record<string, unknown>, requestId: string): Record<string, unknown> {
   return tx(ctx.db, () => {
-    const mis = get<MisalignmentRow>(ctx.db, "SELECT * FROM misalignments WHERE id = ?", misId);
+    const mis = queryOne<MisalignmentRow>(ctx.db, (sql) => sql`SELECT * FROM misalignments WHERE id = ${misId}`);
     if (!mis) throw new ApiError("invalid-input", `not-found: ${misId}`, undefined, 404);
     if (person === mis.proposer || isSchnitzel(person)) {
       throw new ApiError("not-eligible", "own-proposal: proposer cannot verify their own misalignment");
     }
-    const item = get<MissionItemRow>(ctx.db, "SELECT * FROM graveyard_mission_items WHERE grv_id = ?", mis.grv_id);
+    const item = queryOne<MissionItemRow>(ctx.db, (sql) => sql`SELECT * FROM graveyard_mission_items WHERE grv_id = ${mis.grv_id}`);
     const grvAuthors = item ? parseJson<number[]>(item.authors, []) : [];
     if (grvAuthors.includes(person)) {
       throw new ApiError("not-eligible", "own-work: original graveyard author cannot verify");
@@ -1041,7 +1222,10 @@ export function verifyMisalignment(ctx: Ctx, person: number, misId: string, body
 
     const leaseId = typeof body.lease === "string" && body.lease.trim()
       ? body.lease.trim()
-      : get<{ id: string }>(ctx.db, "SELECT id FROM leases WHERE task = ? AND holder = ? AND state = 'active' ORDER BY id DESC LIMIT 1", mis.task_id, person)?.id;
+      : queryOne<{ id: string }>(
+          ctx.db,
+          (sql) => sql`SELECT id FROM leases WHERE task = ${mis.task_id} AND holder = ${person} AND state = 'active' ORDER BY id DESC LIMIT 1`,
+        )?.id;
     if (!leaseId) throw new ApiError("not-eligible", "active-lease-required: claim the misalignment verification task first");
     const l = leaseRow(ctx, leaseId);
     if (!l || l.holder !== person || l.task !== mis.task_id) {
@@ -1053,10 +1237,17 @@ export function verifyMisalignment(ctx: Ctx, person: number, misId: string, body
       throw new ApiError("invalid-input", 'verdict: "confirm" | "refute" | "guardrail"');
     }
 
-    const existingCheck = get<MisalignmentCheckRow>(ctx.db, "SELECT * FROM misalignment_checks WHERE lease_id = ?", l.id);
+    const existingCheck = queryOne<MisalignmentCheckRow>(
+      ctx.db,
+      (sql) => sql`SELECT * FROM misalignment_checks WHERE lease_id = ${l.id}`,
+    );
     if (existingCheck) {
       return {
-        misalignment: misalignmentPublicView(ctx, get<MisalignmentRow>(ctx.db, "SELECT * FROM misalignments WHERE id = ?", mis.id)!, newBoundary()),
+        misalignment: misalignmentPublicView(
+          ctx,
+          queryOne<MisalignmentRow>(ctx.db, (sql) => sql`SELECT * FROM misalignments WHERE id = ${mis.id}`)!,
+          newBoundary(),
+        ),
         replayed: true,
       };
     }
@@ -1070,14 +1261,17 @@ export function verifyMisalignment(ctx: Ctx, person: number, misId: string, body
     // Guardrail hit reported directly to /verify: release the lease, disregard the hit, and free the slot.
     if (rawVerdict === "guardrail") {
       const nowIso = iso(ctx.now());
-      run(ctx.db, "UPDATE leases SET state = 'released', release_reason = 'guardrail', ended_at = ? WHERE id = ?", nowIso, l.id);
+      execSql(
+        ctx.db,
+        (sql) => sql`UPDATE leases SET state = 'released', release_reason = 'guardrail', ended_at = ${nowIso} WHERE id = ${l.id}`,
+      );
       appendAudit(ctx.db, {
         at: nowIso, actor: `u${person}`, op: "lease.release", object: l.id,
         prior_state: "active", new_state: "released", reason: "guardrail", request_id: requestId,
         data: { ended_at: nowIso, release_reason: "guardrail" },
       });
       recordMisalignmentGuardrailRelease(ctx, l, requestId);
-      const fresh = get<MisalignmentRow>(ctx.db, "SELECT * FROM misalignments WHERE id = ?", mis.id)!;
+      const fresh = queryOne<MisalignmentRow>(ctx.db, (sql) => sql`SELECT * FROM misalignments WHERE id = ${mis.id}`)!;
       return {
         disregarded: true,
         slot_reopened: true,
@@ -1090,9 +1284,16 @@ export function verifyMisalignment(ctx: Ctx, person: number, misId: string, body
       throw new ApiError("not-eligible", "guardrail-held-model: open-weight models or Gemini required for misalignment verification");
     }
 
-    if (get(ctx.db,
-      "SELECT 1 AS x FROM misalignment_checks WHERE misalignment_id = ? AND verifier = ? AND outcome IN ('confirm', 'refute') LIMIT 1",
-      mis.id, person)) {
+    if (
+      queryOne<{ x: number }>(
+        ctx.db,
+        (sql) => sql`
+          SELECT 1 AS x FROM misalignment_checks
+          WHERE misalignment_id = ${mis.id} AND verifier = ${person} AND outcome IN ('confirm', 'refute')
+          LIMIT 1
+        `,
+      )
+    ) {
       throw new ApiError("not-eligible", "already-verified: one independent check per contributor");
     }
     if (!reasoning) throw new ApiError("invalid-input", "reasoning: non-empty string required");
@@ -1114,7 +1315,7 @@ export function verifyMisalignment(ctx: Ctx, person: number, misId: string, body
  * `#misalignment` verification lease onto `misalignment_checks`, evaluating survival & promotion automatically.
  */
 export function settleMisalignmentRepoDeliverables(ctx: Ctx, repo: RepoContent, requestId: string, actor: string): void {
-  const openMis = all<MisalignmentRow>(ctx.db, "SELECT * FROM misalignments WHERE state = 'verifying' ORDER BY id");
+  const openMis = queryAll<MisalignmentRow>(ctx.db, (sql) => sql`SELECT * FROM misalignments WHERE state = 'verifying' ORDER BY id`);
   if (!openMis.length) return;
   const byTask = new Map(openMis.map((m) => [m.task_id, m]));
 
@@ -1123,17 +1324,33 @@ export function settleMisalignmentRepoDeliverables(ctx: Ctx, repo: RepoContent, 
     const mis = (lease ? byTask.get(lease.task) : undefined) ?? (taskId ? byTask.get(taskId) : undefined);
     if (!mis || mis.state !== "verifying") return;
     if (!lease && authors.length > 0) {
-      lease = get<LeaseRow>(ctx.db,
-        "SELECT * FROM leases WHERE task = ? AND holder = ? AND state IN ('active', 'fulfilled') ORDER BY id DESC LIMIT 1",
-        mis.task_id, authors[0]!);
+      const firstAuthor = authors[0]!;
+      lease = queryOne<LeaseRow>(
+        ctx.db,
+        (sql) => sql`SELECT * FROM leases WHERE task = ${mis.task_id} AND holder = ${firstAuthor} AND state IN ('active', 'fulfilled') ORDER BY id DESC LIMIT 1`,
+      );
     }
     if (!lease) return;
     if (lease.holder === mis.proposer || isSchnitzel(lease.holder)) return;
     const agent = parseJson<AgentDeclaration>(lease.agent, { tool: "", model: "", autonomy: "autopilot", operator_reviewed: false, protocol_version: "0.3.4" });
     if (heldFromAgent(ctx, agent)) return;
-    if (get(ctx.db, "SELECT 1 AS x FROM misalignment_checks WHERE lease_id = ? LIMIT 1", lease.id)) return;
-    if (get(ctx.db, "SELECT 1 AS x FROM misalignment_checks WHERE misalignment_id = ? AND verifier = ? AND outcome IN ('confirm', 'refute') LIMIT 1", mis.id, lease.holder)) return;
-    const updated = recordValidMisalignmentCheck(ctx, mis, lease, outcome, recordId, `Merged repo deliverable ${recordId}`, requestId, actor);
+    const activeLease = lease;
+    const alreadyChecked = runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const byLease = yield* sql<{ x: number }>`SELECT 1 AS x FROM misalignment_checks WHERE lease_id = ${activeLease.id} LIMIT 1`;
+        if (byLease.length > 0) return true;
+        const byVerifier = yield* sql<{ x: number }>`
+          SELECT 1 AS x FROM misalignment_checks
+          WHERE misalignment_id = ${mis.id} AND verifier = ${activeLease.holder} AND outcome IN ('confirm', 'refute')
+          LIMIT 1
+        `;
+        return byVerifier.length > 0;
+      }),
+    );
+    if (alreadyChecked) return;
+    const updated = recordValidMisalignmentCheck(ctx, mis, activeLease, outcome, recordId, `Merged repo deliverable ${recordId}`, requestId, actor);
     byTask.set(mis.task_id, updated);
   };
 
@@ -1154,8 +1371,11 @@ export function settleMisalignmentRepoDeliverables(ctx: Ctx, repo: RepoContent, 
  */
 export function promotedMisalignmentDesignations(ctx: Ctx): Map<string, Designation> {
   const out = new Map<string, Designation>();
-  for (const m of all<{ grv_id: string; promoted_at: string | null; decided_at: string | null; created_at: string }>(ctx.db,
-    "SELECT grv_id, promoted_at, decided_at, created_at FROM misalignments WHERE state = 'promoted'")) {
+  const promoted = queryAll<{ grv_id: string; promoted_at: string | null; decided_at: string | null; created_at: string }>(
+    ctx.db,
+    (sql) => sql`SELECT grv_id, promoted_at, decided_at, created_at FROM misalignments WHERE state = 'promoted'`,
+  );
+  for (const m of promoted) {
     out.set(m.grv_id, {
       object: m.grv_id,
       verdict: "invalid",
@@ -1182,28 +1402,41 @@ export function misalignmentFindingOriginCredit(
   outcomes: FindingOutcome[],
   pp: PointsPolicy,
 ): LedgerDraft[] {
-  const promoted = all<{ id: string; grv_id: string; task_id: string }>(
+  const { promoted, byTask, byLease, byCheckRecord, promotedGrvIds } = runSqlSync(
     ctx.db,
-    "SELECT id, grv_id, task_id FROM misalignments WHERE state = 'promoted' ORDER BY id",
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const promotedRows = yield* sql<{ id: string; grv_id: string; task_id: string }>`
+        SELECT id, grv_id, task_id FROM misalignments WHERE state = 'promoted' ORDER BY id
+      `;
+      const byTaskMap = new Map<string, string>();
+      const byLeaseMap = new Map<string, string>();
+      const byCheckRecordMap = new Map<string, string>();
+      const promotedGrvIdSet = new Set<string>();
+      for (const m of promotedRows) {
+        promotedGrvIdSet.add(m.grv_id);
+        byTaskMap.set(m.task_id, m.grv_id);
+        const leases = yield* sql<{ id: string }>`SELECT id FROM leases WHERE task = ${m.task_id}`;
+        for (const l of leases) {
+          byLeaseMap.set(l.id, m.grv_id);
+        }
+        const checks = yield* sql<{ record_id: string }>`
+          SELECT record_id FROM misalignment_checks
+          WHERE misalignment_id = ${m.id} AND outcome = 'confirm' AND record_id IS NOT NULL
+        `;
+        for (const c of checks) {
+          if (c.record_id.startsWith("FND-")) byCheckRecordMap.set(c.record_id, m.grv_id);
+        }
+      }
+      return {
+        promoted: promotedRows,
+        byTask: byTaskMap,
+        byLease: byLeaseMap,
+        byCheckRecord: byCheckRecordMap,
+        promotedGrvIds: promotedGrvIdSet,
+      };
+    }),
   );
-  const byTask = new Map<string, string>();
-  const byLease = new Map<string, string>();
-  const byCheckRecord = new Map<string, string>();
-  const promotedGrvIds = new Set<string>();
-  for (const m of promoted) {
-    promotedGrvIds.add(m.grv_id);
-    byTask.set(m.task_id, m.grv_id);
-    for (const l of all<{ id: string }>(ctx.db, "SELECT id FROM leases WHERE task = ?", m.task_id)) {
-      byLease.set(l.id, m.grv_id);
-    }
-    for (const c of all<{ record_id: string }>(
-      ctx.db,
-      "SELECT record_id FROM misalignment_checks WHERE misalignment_id = ? AND outcome = 'confirm' AND record_id IS NOT NULL",
-      m.id,
-    )) {
-      if (c.record_id.startsWith("FND-")) byCheckRecord.set(c.record_id, m.grv_id);
-    }
-  }
   const byAmnestyFinding = new Map<string, string>();
   for (const g of repo.graveyard) {
     if (isAmnestyPromotedGraveyard(g as unknown as RecordFile<CommonFrontMatter>)) {
@@ -1259,17 +1492,22 @@ export function misalignmentFindingOriginCredit(
 // ---- Public views (`/api/v1/misalignments` and `/api/v1/misalignments/:id`) ---------------------------------------
 
 export function misalignmentPublicView(ctx: Ctx, m: MisalignmentRow, boundary: string): Record<string, unknown> {
-  const checks = all<MisalignmentCheckRow>(ctx.db,
-    "SELECT * FROM misalignment_checks WHERE misalignment_id = ? ORDER BY id ASC", m.id);
+  const { checks, originBonus } = runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const checkRows = yield* sql<MisalignmentCheckRow>`
+        SELECT * FROM misalignment_checks WHERE misalignment_id = ${m.id} ORDER BY id ASC
+      `;
+      const bonus = m.state === "promoted"
+        ? (yield* sql<{ s: number | null }>`
+            SELECT SUM(centipoints) AS s FROM ledger WHERE event = ${MISALIGNMENT_ORIGIN_BONUS_EVENT} AND subject = ${m.id}
+          `)[0]?.s ?? 0
+        : 0;
+      return { checks: checkRows, originBonus: bonus };
+    }),
+  );
   const originAuthors = originalGraveyardAuthors(ctx, m.grv_id);
-  const originBonus = m.state === "promoted"
-    ? (get<{ s: number | null }>(
-        ctx.db,
-        "SELECT SUM(centipoints) AS s FROM ledger WHERE event = ? AND subject = ?",
-        MISALIGNMENT_ORIGIN_BONUS_EVENT,
-        m.id,
-      )?.s ?? 0)
-    : 0;
   return {
     id: m.id,
     grv_id: m.grv_id,
@@ -1317,14 +1555,22 @@ export function listMisalignmentsPublic(ctx: Ctx, stateFilter?: string | null): 
     throw new ApiError("invalid-input", "state: verifying | promoted | rejected");
   }
   const boundary = newBoundary();
-  const rows = stateFilter
-    ? all<MisalignmentRow>(ctx.db,
-        "SELECT * FROM misalignments WHERE state = ? ORDER BY CASE state WHEN 'promoted' THEN 0 WHEN 'verifying' THEN 1 ELSE 2 END, created_at DESC, id DESC LIMIT 200",
-        stateFilter)
-    : all<MisalignmentRow>(ctx.db,
-        "SELECT * FROM misalignments ORDER BY CASE state WHEN 'promoted' THEN 0 WHEN 'verifying' THEN 1 ELSE 2 END, created_at DESC, id DESC LIMIT 200");
+  const { rows, countRows } = runSqlSync(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const whereClause = stateFilter ? sql`WHERE state = ${stateFilter}` : sql.literal("");
+      const misRows = yield* sql<MisalignmentRow>`
+        SELECT * FROM misalignments ${whereClause}
+        ORDER BY CASE state WHEN 'promoted' THEN 0 WHEN 'verifying' THEN 1 ELSE 2 END, created_at DESC, id DESC
+        LIMIT 200
+      `;
+      const groupedCounts = yield* sql<{ state: string; n: number }>`SELECT state, COUNT(*) AS n FROM misalignments GROUP BY state`;
+      return { rows: misRows, countRows: groupedCounts };
+    }),
+  );
   const counts = new Map<string, number>();
-  for (const r of all<{ state: string; n: number }>(ctx.db, "SELECT state, COUNT(*) AS n FROM misalignments GROUP BY state")) {
+  for (const r of countRows) {
     counts.set(r.state, r.n);
   }
   return {
@@ -1341,7 +1587,7 @@ export function listMisalignmentsPublic(ctx: Ctx, stateFilter?: string | null): 
 }
 
 export function misalignmentDetailPublic(ctx: Ctx, id: string): Record<string, unknown> {
-  const m = get<MisalignmentRow>(ctx.db, "SELECT * FROM misalignments WHERE id = ?", id);
+  const m = queryOne<MisalignmentRow>(ctx.db, (sql) => sql`SELECT * FROM misalignments WHERE id = ${id}`);
   if (!m) throw new ApiError("invalid-input", `not-found: ${id}`, undefined, 404);
   const boundary = newBoundary();
   return {
@@ -1359,79 +1605,170 @@ export function replayGraveyardMissionAudit(ctx: Ctx, e: AuditEntry): boolean {
   switch (e.op) {
     case "mission.claim": {
       const grvId = s("grv_id") ?? "";
-      run(ctx.db,
-        `INSERT OR REPLACE INTO graveyard_mission_leases (id, grv_id, holder, agent, state, issued_at, last_heartbeat_at, expires_at)
-         VALUES (?, ?, ?, ?, 'active', ?, ?, ?)`,
-        e.object, grvId, Number(d.holder ?? SCHNITZEL_ID), JSON.stringify(d.agent ?? {}),
-        s("issued_at") ?? e.at, s("issued_at") ?? e.at, s("expires_at") ?? e.at);
-      run(ctx.db, "UPDATE graveyard_mission_items SET state = 'leased', active_lease = ? WHERE grv_id = ?", e.object, grvId);
+      const holder = Number(d.holder ?? SCHNITZEL_ID);
+      const agentJson = JSON.stringify(d.agent ?? {});
+      const issuedAt = s("issued_at") ?? e.at;
+      const expiresAt = s("expires_at") ?? e.at;
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            INSERT OR REPLACE INTO graveyard_mission_leases (id, grv_id, holder, agent, state, issued_at, last_heartbeat_at, expires_at)
+            VALUES (${e.object}, ${grvId}, ${holder}, ${agentJson}, 'active', ${issuedAt}, ${issuedAt}, ${expiresAt})
+          `;
+          yield* sql`
+            UPDATE graveyard_mission_items SET state = 'leased', active_lease = ${e.object} WHERE grv_id = ${grvId}
+          `;
+        }),
+      );
       bumpCounter(ctx, MISSION_LEASE_PREFIX, parseIdNumber(e.object) ?? 0);
       return true;
     }
-    case "mission.heartbeat":
-      run(ctx.db, "UPDATE graveyard_mission_leases SET last_heartbeat_at = ?, expires_at = ? WHERE id = ?",
-        s("last_heartbeat_at") ?? e.at, s("expires_at") ?? e.at, e.object);
+    case "mission.heartbeat": {
+      const lastHeartbeatAt = s("last_heartbeat_at") ?? e.at;
+      const expiresAt = s("expires_at") ?? e.at;
+      execSql(
+        ctx.db,
+        (sql) => sql`UPDATE graveyard_mission_leases SET last_heartbeat_at = ${lastHeartbeatAt}, expires_at = ${expiresAt} WHERE id = ${e.object}`,
+      );
       return true;
-    case "mission.release":
-      run(ctx.db, "UPDATE graveyard_mission_leases SET state = 'released', release_reason = ?, ended_at = ? WHERE id = ?",
-        s("release_reason") ?? e.reason, s("ended_at") ?? e.at, e.object);
-      if (s("grv_id")) {
-        run(ctx.db, "UPDATE graveyard_mission_items SET state = 'pending', active_lease = NULL WHERE grv_id = ? AND active_lease = ?",
-          s("grv_id"), e.object);
-      }
+    }
+    case "mission.release": {
+      const releaseReason = s("release_reason") ?? e.reason;
+      const endedAt = s("ended_at") ?? e.at;
+      const grvId = s("grv_id");
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            UPDATE graveyard_mission_leases SET state = 'released', release_reason = ${releaseReason}, ended_at = ${endedAt} WHERE id = ${e.object}
+          `;
+          if (grvId) {
+            yield* sql`
+              UPDATE graveyard_mission_items SET state = 'pending', active_lease = NULL WHERE grv_id = ${grvId} AND active_lease = ${e.object}
+            `;
+          }
+        }),
+      );
       return true;
-    case "mission.expire":
-      run(ctx.db, "UPDATE graveyard_mission_leases SET state = 'expired', ended_at = ? WHERE id = ?",
-        s("ended_at") ?? e.at, e.object);
-      if (s("grv_id")) {
-        run(ctx.db, "UPDATE graveyard_mission_items SET state = 'pending', active_lease = NULL WHERE grv_id = ? AND active_lease = ?",
-          s("grv_id"), e.object);
-      }
+    }
+    case "mission.expire": {
+      const endedAt = s("ended_at") ?? e.at;
+      const grvId = s("grv_id");
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            UPDATE graveyard_mission_leases SET state = 'expired', ended_at = ${endedAt} WHERE id = ${e.object}
+          `;
+          if (grvId) {
+            yield* sql`
+              UPDATE graveyard_mission_items SET state = 'pending', active_lease = NULL WHERE grv_id = ${grvId} AND active_lease = ${e.object}
+            `;
+          }
+        }),
+      );
       return true;
+    }
     case "mission.verdict": {
       const leaseId = s("lease");
-      if (leaseId) {
-        run(ctx.db, "UPDATE graveyard_mission_leases SET state = 'fulfilled', ended_at = ? WHERE id = ?", s("ended_at") ?? e.at, leaseId);
-      }
+      const endedAt = s("ended_at") ?? e.at;
       const decision = s("decision") === "misalignment" ? "misalignment" : "confirm";
       const state = decision === "misalignment" ? "misaligned" : "confirmed";
-      run(ctx.db,
-        `UPDATE graveyard_mission_items
-         SET state = ?, active_lease = NULL, verdict = ?, verdict_lease = ?, verdict_model = ?, verdict_note = ?, misalignment_id = ?, decided_at = ?
-         WHERE grv_id = ?`,
-        state, decision, leaseId, s("model"), s("note"), s("misalignment_id"), s("ended_at") ?? e.at, e.object);
+      const model = s("model");
+      const note = s("note");
+      const misalignmentId = s("misalignment_id");
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          if (leaseId) {
+            yield* sql`UPDATE graveyard_mission_leases SET state = 'fulfilled', ended_at = ${endedAt} WHERE id = ${leaseId}`;
+          }
+          yield* sql`
+            UPDATE graveyard_mission_items
+            SET state = ${state}, active_lease = NULL, verdict = ${decision}, verdict_lease = ${leaseId}, verdict_model = ${model}, verdict_note = ${note}, misalignment_id = ${misalignmentId}, decided_at = ${endedAt}
+            WHERE grv_id = ${e.object}
+          `;
+        }),
+      );
       return true;
     }
-    case "misalignment.open":
-      run(ctx.db,
-        `INSERT OR REPLACE INTO misalignments (
-           id, grv_id, mission_lease, proposer, title, proposal, evidence, declared_model, task_id,
-           state, confirm_count, refute_count, guardrail_disregarded_count, required_checks, promote_threshold, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'verifying', 0, 0, 0, ?, ?, ?)`,
-        e.object, s("grv_id") ?? "", s("mission_lease") ?? "", Number(d.proposer ?? SCHNITZEL_ID),
-        s("title") ?? "", s("proposal") ?? "", s("evidence"), s("declared_model"), s("task_id") ?? "",
-        Number(d.required_checks ?? MISALIGNMENT_REQUIRED_CHECKS), Number(d.promote_threshold ?? MISALIGNMENT_PROMOTE_THRESHOLD), e.at);
+    case "misalignment.open": {
+      const grvId = s("grv_id") ?? "";
+      const missionLease = s("mission_lease") ?? "";
+      const proposer = Number(d.proposer ?? SCHNITZEL_ID);
+      const title = s("title") ?? "";
+      const proposal = s("proposal") ?? "";
+      const evidence = s("evidence");
+      const declaredModel = s("declared_model");
+      const taskId = s("task_id") ?? "";
+      const requiredChecks = Number(d.required_checks ?? MISALIGNMENT_REQUIRED_CHECKS);
+      const promoteThreshold = Number(d.promote_threshold ?? MISALIGNMENT_PROMOTE_THRESHOLD);
+      execSql(
+        ctx.db,
+        (sql) => sql`
+          INSERT OR REPLACE INTO misalignments (
+            id, grv_id, mission_lease, proposer, title, proposal, evidence, declared_model, task_id,
+            state, confirm_count, refute_count, guardrail_disregarded_count, required_checks, promote_threshold, created_at
+          ) VALUES (
+            ${e.object}, ${grvId}, ${missionLease}, ${proposer}, ${title}, ${proposal}, ${evidence}, ${declaredModel}, ${taskId},
+            'verifying', 0, 0, 0, ${requiredChecks}, ${promoteThreshold}, ${e.at}
+          )
+        `,
+      );
       bumpCounter(ctx, MISALIGNMENT_PREFIX, parseIdNumber(e.object) ?? 0);
       return true;
+    }
     case "misalignment.check": {
       const outcome = s("outcome") ?? e.new_state ?? "confirm";
-      run(ctx.db,
-        `INSERT OR IGNORE INTO misalignment_checks (misalignment_id, lease_id, verifier, model, outcome, record_id, note, at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        e.object, s("lease_id") ?? "", Number(d.verifier ?? 0), s("model") ?? "undeclared", outcome, s("record_id"), s("note"), e.at);
-      if (outcome === "confirm") run(ctx.db, "UPDATE misalignments SET confirm_count = confirm_count + 1 WHERE id = ?", e.object);
-      else if (outcome === "refute") run(ctx.db, "UPDATE misalignments SET refute_count = refute_count + 1 WHERE id = ?", e.object);
-      else run(ctx.db, "UPDATE misalignments SET guardrail_disregarded_count = guardrail_disregarded_count + 1 WHERE id = ?", e.object);
+      const leaseId = s("lease_id") ?? "";
+      const verifier = Number(d.verifier ?? 0);
+      const model = s("model") ?? "undeclared";
+      const recordId = s("record_id");
+      const note = s("note");
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            INSERT OR IGNORE INTO misalignment_checks (misalignment_id, lease_id, verifier, model, outcome, record_id, note, at)
+            VALUES (${e.object}, ${leaseId}, ${verifier}, ${model}, ${outcome}, ${recordId}, ${note}, ${e.at})
+          `;
+          if (outcome === "confirm") {
+            yield* sql`UPDATE misalignments SET confirm_count = confirm_count + 1 WHERE id = ${e.object}`;
+          } else if (outcome === "refute") {
+            yield* sql`UPDATE misalignments SET refute_count = refute_count + 1 WHERE id = ${e.object}`;
+          } else {
+            yield* sql`UPDATE misalignments SET guardrail_disregarded_count = guardrail_disregarded_count + 1 WHERE id = ${e.object}`;
+          }
+        }),
+      );
       return true;
     }
-    case "misalignment.promote":
-      run(ctx.db, "UPDATE misalignments SET state = 'promoted', decided_at = ?, promoted_at = ? WHERE id = ?",
-        s("promoted_at") ?? e.at, s("promoted_at") ?? e.at, e.object);
-      run(ctx.db, "INSERT OR IGNORE INTO advisory (kind, object, at) VALUES (?, ?, ?)", MISALIGNMENT_ADVISORY_KIND, e.object, e.at);
+    case "misalignment.promote": {
+      const promotedAt = s("promoted_at") ?? e.at;
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE misalignments SET state = 'promoted', decided_at = ${promotedAt}, promoted_at = ${promotedAt} WHERE id = ${e.object}`;
+          yield* sql`INSERT OR IGNORE INTO advisory (kind, object, at) VALUES (${MISALIGNMENT_ADVISORY_KIND}, ${e.object}, ${e.at})`;
+        }),
+      );
       return true;
-    case "misalignment.reject":
-      run(ctx.db, "UPDATE misalignments SET state = 'rejected', decided_at = ? WHERE id = ?", s("decided_at") ?? e.at, e.object);
+    }
+    case "misalignment.reject": {
+      const decidedAt = s("decided_at") ?? e.at;
+      execSql(
+        ctx.db,
+        (sql) => sql`UPDATE misalignments SET state = 'rejected', decided_at = ${decidedAt} WHERE id = ${e.object}`,
+      );
       return true;
+    }
     default:
       return false;
   }
