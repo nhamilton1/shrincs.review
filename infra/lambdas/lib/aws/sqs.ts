@@ -1,9 +1,25 @@
 // SQS adapter for Queue.
 import { DeleteMessageBatchCommand, DeleteMessageCommand, ReceiveMessageCommand, SendMessageBatchCommand, SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
+import * as Effect from "effect/Effect";
 import type { Queue, QueueMessage } from "../ports.ts";
 import type { SdkClient } from "./sdk.ts";
 
 const MAX_BATCH = 10;
+
+function runSqsBatches(client: SdkClient, url: string, items: string[], operation: "send" | "delete") {
+  return Effect.runPromise(Effect.gen(function* () {
+    const failed: number[] = [];
+    for (let i = 0; i < items.length; i += MAX_BATCH) {
+      const chunk = items.slice(i, i + MAX_BATCH);
+      const command = operation === "send"
+        ? new SendMessageBatchCommand({ QueueUrl: url, Entries: chunk.map((MessageBody, j) => ({ Id: String(i + j), MessageBody })) })
+        : new DeleteMessageBatchCommand({ QueueUrl: url, Entries: chunk.map((ReceiptHandle, j) => ({ Id: String(i + j), ReceiptHandle })) });
+      const r = yield* Effect.tryPromise({ try: () => client.send(command), catch: (error) => error });
+      for (const f of (r.Failed ?? []) as { Id?: string }[]) failed.push(Number(f.Id));
+    }
+    return { failed };
+  }));
+}
 
 export class SqsQueue implements Queue {
   constructor(private readonly client: SdkClient = new SQSClient({})) {}
@@ -15,14 +31,8 @@ export class SqsQueue implements Queue {
     return String(r.MessageId ?? "");
   }
 
-  async sendBatch(url: string, bodies: string[]): Promise<{ failed: number[] }> {
-    const failed: number[] = [];
-    for (let i = 0; i < bodies.length; i += MAX_BATCH) {
-      const chunk = bodies.slice(i, i + MAX_BATCH);
-      const r = await this.client.send(new SendMessageBatchCommand({ QueueUrl: url, Entries: chunk.map((b, j) => ({ Id: String(i + j), MessageBody: b })) }));
-      for (const f of (r.Failed ?? []) as { Id?: string }[]) failed.push(Number(f.Id));
-    }
-    return { failed };
+  sendBatch(url: string, bodies: string[]): Promise<{ failed: number[] }> {
+    return runSqsBatches(this.client, url, bodies, "send");
   }
 
   async receive(url: string, opts: { max?: number; waitSeconds?: number; visibilitySeconds?: number } = {}): Promise<QueueMessage[]> {
@@ -39,13 +49,7 @@ export class SqsQueue implements Queue {
     await this.client.send(new DeleteMessageCommand({ QueueUrl: url, ReceiptHandle: receiptHandle }));
   }
 
-  async deleteBatch(url: string, receiptHandles: string[]): Promise<{ failed: number[] }> {
-    const failed: number[] = [];
-    for (let i = 0; i < receiptHandles.length; i += MAX_BATCH) {
-      const chunk = receiptHandles.slice(i, i + MAX_BATCH);
-      const r = await this.client.send(new DeleteMessageBatchCommand({ QueueUrl: url, Entries: chunk.map((h, j) => ({ Id: String(i + j), ReceiptHandle: h })) }));
-      for (const f of (r.Failed ?? []) as { Id?: string }[]) failed.push(Number(f.Id));
-    }
-    return { failed };
+  deleteBatch(url: string, receiptHandles: string[]): Promise<{ failed: number[] }> {
+    return runSqsBatches(this.client, url, receiptHandles, "delete");
   }
 }

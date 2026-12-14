@@ -1,6 +1,7 @@
 // DynamoDB adapter for Table. Structured conditions (ports.ts `Condition`) are compiled to expressions with
 // placeholder names/values only, so attribute names never need escaping by callers.
-import { DynamoDBClient, GetItemCommand, PutItemCommand, ScanCommand, UpdateItemCommand } from "@aws-sdk/client-dynamodb";
+import { DynamoDBClient, GetItemCommand, PutItemCommand, ScanCommand, type ScanCommandOutput, UpdateItemCommand } from "@aws-sdk/client-dynamodb";
+import * as Effect from "effect/Effect";
 import type { Condition, Item, ScannableTable } from "../ports.ts";
 import type { SdkClient } from "./sdk.ts";
 
@@ -121,14 +122,20 @@ export class DynamoTable implements ScannableTable {
   /** Full Scan, following LastEvaluatedKey (additive, ADR 5037). */
   async scan(table: string, opts: { limit?: number } = {}): Promise<Item[]> {
     const limit = opts.limit ?? 10_000;
-    const out: Item[] = [];
-    let start: Record<string, unknown> | undefined;
-    do {
-      const r = await this.client.send(new ScanCommand({ TableName: table, ExclusiveStartKey: start as never }));
-      for (const it of (r.Items ?? []) as Record<string, Record<string, unknown>>[]) if (out.length < limit) out.push(unmarshalItem(it));
-      start = r.LastEvaluatedKey as Record<string, unknown> | undefined;
-    } while (start && out.length < limit);
-    return out;
+    type Page = Pick<ScanCommandOutput, "LastEvaluatedKey"> & { Items?: Parameters<typeof unmarshalItem>[0][] };
+    return Effect.runPromise(Effect.gen({ self: this }, function* () {
+      const out: Item[] = [];
+      let start: Page["LastEvaluatedKey"];
+      do {
+        const r = yield* Effect.tryPromise({
+          try: (): Promise<Page> => this.client.send(new ScanCommand({ TableName: table, ExclusiveStartKey: start })),
+          catch: (cause) => cause,
+        });
+        for (const it of r.Items ?? []) if (out.length < limit) out.push(unmarshalItem(it));
+        start = r.LastEvaluatedKey;
+      } while (start && out.length < limit);
+      return out;
+    }));
   }
 }
 
