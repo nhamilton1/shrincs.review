@@ -2,11 +2,13 @@ import { TIERS } from "@shrincs/checker";
 import { Context, Effect, Layer, Schema } from "effect";
 import { HttpServerResponse } from "effect/http";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint as Endpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
+import { SqlClient } from "effect/sql";
 import {
   devicePollEffect, deviceStartEffect, githubRequestEffect, recheckTierEffect, refreshSession, revokeSession,
   signInEffect, type Auth, type AuthCancellation,
 } from "./auth.ts";
-import { get, run } from "./db.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import {
   CurrentRequest, PUBLIC_BODY_LIMIT, attemptSync, checkedOutput, finishRequest, jsonReply, parseJsonObject, readBody,
 } from "./http-boundary.ts";
@@ -78,7 +80,14 @@ function makeSessions({ ctx, limiter, getRates, nowMs }: MutationEnv) {
       const result = yield* devicePollEffect(ctx, input.poll_token, rid, cancellation);
       const body = checkPoll(result.body);
       if (body.status === "ok") {
-        run(ctx.db, "INSERT INTO signin_addresses (addr_hash, person, at) VALUES (?,?,?)", address, body.person.id, iso(ctx.now()));
+        const at = iso(ctx.now());
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`INSERT INTO signin_addresses (addr_hash, person, at) VALUES (${address}, ${body.person.id}, ${at})`;
+          }),
+        );
       }
       return { body, status: result.status };
     }),
@@ -92,18 +101,40 @@ function makeSessions({ ctx, limiter, getRates, nowMs }: MutationEnv) {
       attemptSync(() => checkRevoked(revokeSession(ctx, a.person, id === "current" ? a.session.id : id, rid))),
     login: attemptSync(() => {
       const state = randomToken(18);
-      run(ctx.db, "DELETE FROM meta WHERE key LIKE 'oauth-state:%' AND value < ?", iso(new Date(nowMs() - 10 * MIN)));
-      run(ctx.db, "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", `oauth-state:${sha256(state)}`, iso(ctx.now()));
+      const cutoff = iso(new Date(nowMs() - 10 * MIN));
+      const key = `oauth-state:${sha256(state)}`;
+      const at = iso(ctx.now());
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`DELETE FROM meta WHERE key LIKE 'oauth-state:%' AND value < ${cutoff}`;
+          yield* sql`INSERT OR REPLACE INTO meta (key, value) VALUES (${key}, ${at})`;
+        }),
+      );
       return { state, location: ctx.github.webAuthorizeUrl(state) };
     }),
     callback: Effect.fnUntraced(function* (state: string, cookie: string | undefined, code: string, rid: string, cancellation?: AuthCancellation) {
       const cookieState = /(?:^|;\s*)__Host-shrincs_oauth=([^;]+)/.exec(cookie ?? "")?.[1];
       const key = `oauth-state:${sha256(state)}`;
-      const stored = get<{ value: string }>(ctx.db, "SELECT value FROM meta WHERE key = ?", key);
+      const stored = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const [row] = yield* sql<{ value: string }>`SELECT value FROM meta WHERE key = ${key}`;
+          return row;
+        }),
+      );
       if (!state || cookieState !== state || !stored || nowMs() - new Date(stored.value).getTime() > 10 * MIN) {
         return yield* Effect.fail(new ApiError("unauthenticated", "oauth-state-invalid"));
       }
-      run(ctx.db, "DELETE FROM meta WHERE key = ?", key);
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`DELETE FROM meta WHERE key = ${key}`;
+        }),
+      );
       const tok = yield* githubRequestEffect(cancellation, (signal) => ctx.github.exchangeWebCode(code, signal));
       if (!tok) return yield* Effect.fail(new ApiError("unauthenticated", "oauth-code-invalid"));
       return checkBrowser(yield* signInEffect(ctx, tok.token, "browser", rid, undefined, cancellation));

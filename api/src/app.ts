@@ -16,12 +16,12 @@ import { misalignmentPublicReads, missionLayer } from "./http-graveyard-mission.
 import * as SessionWrites from "./http-session-writes.ts";
 import { mutationLayer } from "./mutation-boundary.ts";
 import { readPublicBoard } from "./board.ts";
-import { sqliteReadLayer } from "./sqlite-reads.ts";
+import { runSqlRead, sqliteReadLayer } from "./sqlite-reads.ts";
 import { BoardApi } from "./http-board.ts";
 import { CurrentRequest, attemptSync, readBody, requestPath, requiredPathParams, taskHandler, taskMiddleware, type TaskRequest } from "./http-boundary.ts";
 import { authenticate, type Auth } from "./auth.ts";
 import { makeCtx, type Ctx, type Deps } from "./context.ts";
-import { get, type Db } from "./db.ts";
+import type { Db } from "./db.ts";
 import { sweep, type LeaseRow } from "./leases.ts";
 import { liveStatusBytes } from "./live-status.ts";
 import { guardrailStats } from "./guardrail.ts";
@@ -165,17 +165,20 @@ export interface App {
  */
 function isSupersededBootSha(db: Db, bootSha: string | null | undefined): boolean {
   if (!bootSha) return false;
-  const latest = get<{ object: string }>(
+  return runSqlRead(
     db,
-    "SELECT object FROM audit WHERE op = 'content.sync' AND new_state = 'imported' ORDER BY seq DESC LIMIT 1",
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const [latest] = yield* sql<{ object: string }>`
+        SELECT object FROM audit WHERE op = 'content.sync' AND new_state = 'imported' ORDER BY seq DESC LIMIT 1
+      `;
+      if (!latest || latest.object === bootSha) return false;
+      const [seen] = yield* sql<{ x: number }>`
+        SELECT 1 AS x FROM audit WHERE op = 'content.sync' AND new_state = 'imported' AND (object = ${bootSha} OR prior_state = ${bootSha}) LIMIT 1
+      `;
+      return Boolean(seen);
+    }),
   );
-  if (!latest || latest.object === bootSha) return false;
-  const seen = get<{ x: number }>(
-    db,
-    "SELECT 1 AS x FROM audit WHERE op = 'content.sync' AND new_state = 'imported' AND (object = ? OR prior_state = ?) LIMIT 1",
-    bootSha, bootSha,
-  );
-  return Boolean(seen);
 }
 
 export function createApp(deps: Deps): App {

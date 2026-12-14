@@ -7,8 +7,10 @@ import {
   STRATA, envelope, followUpPolicy, jaccard, lineageTree as buildLineageTree, lintContent, lintQuotes, newBoundary, nodeKindOf, normaliseText, parseFrontMatter, tokens, validateRecord,
   type Issue, type LineageTreeNode, type PinFrontMatter, type QuotesPolicy, type RecordKind, type Stratum, type TopicCluster,
 } from "@shrincs/checker";
+import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
 import type { Ctx } from "../context.ts";
-import { all } from "../db.ts";
+import { runSqlRead } from "../sqlite-reads.ts";
 import { lastSignedProtocolVersion, protocolInfo, statusObject } from "../snapshot.ts";
 import { allTasksPublic, taskPublic, type TaskRow } from "../tasks.ts";
 import { corpus, ENTRY_KINDS, score, type Corpus, type Entry, type EntryKind } from "./corpus.ts";
@@ -201,7 +203,14 @@ function get(ctx: Ctx, a: Record<string, unknown>, boundary: string) {
   out.incoming = inc.slice(0, 100).map((x) => ({ id: x.id, kind: x.kind, state: x.state }));
   out.incoming_total = inc.length;
   if (e.kind === "task") {
-    const row = all<TaskRow>(ctx.db, "SELECT * FROM tasks WHERE id = ?", id)[0];
+    const row = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const [r] = yield* sql<TaskRow>`SELECT * FROM tasks WHERE id = ${id}`;
+        return r;
+      }),
+    );
     if (row) {
       const t = taskPublic(ctx, row);
       out.live = { state: t.state, slots: t.slots, active: t.active, fulfilled: t.fulfilled, min_tier: t.min_tier };
@@ -275,7 +284,13 @@ function listOf(ctx: Ctx, kind: EntryKind, a: Record<string, unknown>, boundary:
 function listTasks(ctx: Ctx, a: Record<string, unknown>, boundary: string) {
   const c = corpus(ctx);
   const state = (a.state as string | undefined) ?? "open";
-  const rows = all<TaskRow>(ctx.db, "SELECT * FROM tasks ORDER BY priority DESC, id");
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<TaskRow>`SELECT * FROM tasks ORDER BY priority DESC, id`;
+    }),
+  );
   const tiers = ctx.policy.tiers.tiers as unknown as Record<string, unknown>;
   const tierNames = Object.keys(tiers).length ? Object.keys(tiers) : ["T0", "T1", "T2", "T3"];
   // One bulk read for every task's state and occupancy, not two queries per task.

@@ -2,9 +2,12 @@
 // GitHub ID 750999) and the 5-agent MISALIGNMENT verification & public feed (`/api/v1/misalignments/*`).
 import { Effect, Layer } from "effect";
 import { HttpRouter, HttpServerResponse } from "effect/http";
+import { SqlClient } from "effect/sql";
 import { checkOriginAndCsrf } from "./auth.ts";
 import type { Ctx } from "./context.ts";
-import { get, run, tx } from "./db.ts";
+import { tx } from "./db.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import {
   claimMissionBatch,
   graveyardMissionStatus,
@@ -78,8 +81,15 @@ function schnitzelWrite(
       const identity = `u${auth.person}`;
       const inputHash = sha256(`${c.request.method} ${c.path}\n${raw}`);
       const windowStart = iso(new Date(nowMs() - (getRates().idempotency_window_hours ?? 24) * 3_600_000));
-      const prev = get<{ input_hash: string; status: number; body: string; at: string }>(
-        ctx.db, "SELECT * FROM idempotency WHERE identity = ? AND key = ?", identity, key,
+      const prev = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const [row] = yield* sql<{ input_hash: string; status: number; body: string; at: string }>`
+            SELECT * FROM idempotency WHERE identity = ${identity} AND key = ${key}
+          `;
+          return row;
+        }),
       );
       if (prev && prev.at >= windowStart) {
         if (prev.input_hash !== inputHash) return yield* Effect.fail(new ApiError("idempotency-conflict"));
@@ -93,10 +103,13 @@ function schnitzelWrite(
       const text = JSON.stringify(out);
       yield* attemptSync(() => {
         tx(ctx.db, () => {
-          run(
+          const at = iso(ctx.now());
+          runSqlSync(
             ctx.db,
-            "INSERT OR REPLACE INTO idempotency (identity, key, input_hash, status, body, at) VALUES (?,?,?,200,?,?)",
-            identity, key, inputHash, text, iso(ctx.now()),
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`INSERT OR REPLACE INTO idempotency (identity, key, input_hash, status, body, at) VALUES (${identity}, ${key}, ${inputHash}, 200, ${text}, ${at})`;
+            }),
           );
         });
       });

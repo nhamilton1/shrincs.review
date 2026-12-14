@@ -2,9 +2,11 @@ import type { OrchestratorCredentialResponse } from "@shrincs/checker/internal-d
 import { HEADER_DELIVERY, HEADER_SIGNATURE, HEADER_TIMESTAMP } from "@shrincs/checker/internal-hmac";
 import { Context, Effect, Layer, Schema } from "effect";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint as Endpoint, HttpApiGroup } from "effect/http-api";
+import { SqlClient } from "effect/sql";
 import { createSession } from "./auth.ts";
 import type { Ctx } from "./context.ts";
-import { get, run } from "./db.ts";
+import { runSqlSync } from "./sqlite-client.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import {
   CurrentRequest, INTERNAL_BODY_LIMIT, PUBLIC_BODY_LIMIT, attemptSync, checkedOutput,
   finishRequest, jsonReply, parseJsonObject, readBody, type TaskRequest,
@@ -110,7 +112,13 @@ function makeInternal(ctx: Ctx) {
         try {
           return jsonReply(checkReceipt({ delivery, result: handleEvent(ctx, body, `delivery:${delivery}`) }));
         } catch (e) {
-          run(ctx.db, "DELETE FROM deliveries WHERE id = ?", delivery);
+          runSqlSync(
+            ctx.db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`DELETE FROM deliveries WHERE id = ${delivery}`;
+            }),
+          );
           throw e;
         }
       });
@@ -149,9 +157,23 @@ function makeInternal(ctx: Ctx) {
       const { run_id } = yield* decodeRun(body).pipe(Effect.mapError(() => new ApiError("invalid-input", "run_id")));
       return yield* attemptSync(() => {
         const since = iso(new Date(ctx.now().getTime() - DAY));
-        const recent = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM orchestrator_credentials WHERE at > ?", since)?.n ?? 0;
+        const recent = runSqlRead(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const [row] = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM orchestrator_credentials WHERE at > ${since}`;
+            return row?.n ?? 0;
+          }),
+        );
         if (recent >= 60) throw new ApiError("rate-limited", "orchestrator-credentials-per-day", 3600);
-        const ins = run(ctx.db, "INSERT OR IGNORE INTO orchestrator_credentials (run_id, at) VALUES (?, ?)", run_id, iso(ctx.now()));
+        const at = iso(ctx.now());
+        const ins = runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            return (yield* sql`INSERT OR IGNORE INTO orchestrator_credentials (run_id, at) VALUES (${run_id}, ${at})`.raw) as { changes: number | bigint };
+          }),
+        );
         if (Number(ins.changes) === 0) throw new ApiError("idempotency-conflict", "credential-already-issued-for-run", undefined, 409);
         const t = createSession(ctx, 0, "orchestrator", "run", { runId: run_id, ttlMs: ctx.config.orchestratorRunMinutes * MIN });
         return checkCredential({

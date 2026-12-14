@@ -7,8 +7,10 @@ import { join } from "node:path";
 import {
   buildKnowledgeAtlas, deriveAll, deriveFollowUps, defaultContext, type DerivedLead, type FindingOutcome, type KnowledgeAtlas, type Link, type PinRef, type RepoContent,
 } from "@shrincs/checker";
+import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
 import type { Ctx } from "../context.ts";
-import { all, get } from "../db.ts";
+import { runSqlRead } from "../sqlite-reads.ts";
 import { escalationClosedLookup } from "../tasks.ts";
 
 /** Kinds the MCP tools filter on. `node` covers the curated graph (SPC, CON, COD, IMP, QST, EXP, PRF, TVS, ADP). */
@@ -72,7 +74,16 @@ interface StaticCorpus {
 const staticCache = new WeakMap<RepoContent, StaticCorpus>();
 const cache = new WeakMap<RepoContent, { c: Corpus; dver: string }>();
 function designationVersion(ctx: Ctx): string {
-  const r = get<{ n: number; m: string | null; c: string | null }>(ctx.db, "SELECT COUNT(*) AS n, MAX(at) AS m, MAX(confirmed_at) AS c FROM designations");
+  const r = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const [row] = yield* sql<{ n: number; m: string | null; c: string | null }>`
+        SELECT COUNT(*) AS n, MAX(at) AS m, MAX(confirmed_at) AS c FROM designations
+      `;
+      return row;
+    }),
+  );
   return `${r?.n ?? 0}:${r?.m ?? ""}:${r?.c ?? ""}`;
 }
 
@@ -279,7 +290,16 @@ function build(ctx: Ctx, repo: RepoContent): Corpus {
   // Bulk-fetch synthetic follow-up tasks and designations in two SQLite queries instead of N+1 per-record queries.
   const fuTaskBySubject = new Map<string, { id: string; state: string }>();
   try {
-    for (const row of all<{ id: string; base_state: string; subject: string }>(ctx.db, "SELECT id, base_state, subject FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject IS NOT NULL")) {
+    const rows = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<{ id: string; base_state: string; subject: string }>`
+          SELECT id, base_state, subject FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject IS NOT NULL
+        `;
+      }),
+    );
+    for (const row of rows) {
       fuTaskBySubject.set(row.subject, { id: row.id, state: row.base_state });
     }
   } catch {
@@ -288,7 +308,14 @@ function build(ctx: Ctx, repo: RepoContent): Corpus {
 
   const designationByObject = new Map<string, DesignationRow>();
   try {
-    for (const row of all<DesignationRow>(ctx.db, "SELECT * FROM designations")) {
+    const rows = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<DesignationRow>`SELECT * FROM designations`;
+      }),
+    );
+    for (const row of rows) {
       designationByObject.set(row.object, row);
     }
   } catch {
