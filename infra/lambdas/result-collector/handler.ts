@@ -7,9 +7,10 @@
 // the DynamoDB job row. Check-run text is built only from collector-generated structured fields plus a log link.
 // Phase 4 test rows (`job.test`, quarantine only, ADR 5094) are claimed and recorded exactly like real jobs, but never
 // reach the checks port (GitHub) and never write to the public artifacts bucket.
+import * as Effect from "effect/Effect";
 import { checkName, jobByInstance, INSTANCE_ID_RE, type JobRecord, type JobState } from "../dispatcher/jobs.ts";
 import type { CollectorDeps, UpdateCheckRunParams } from "./ports.ts";
-import { decompress, parseManifest, readTar, ResultError, type ResultManifest } from "./result.ts";
+import { decompress, parseManifest, readTar, ResultError } from "./result.ts";
 import { sanitizeLog, wrapLog } from "./sanitize.ts";
 
 export const REASONS = [
@@ -55,14 +56,17 @@ function iso(d: Date): string {
   return d.toISOString();
 }
 
+function collectorIO<A>(run: () => Promise<A>) {
+  return Effect.tryPromise({ try: run, catch: (error) => error });
+}
+
 export class Collector {
   constructor(private readonly d: CollectorDeps) {}
 
   async handle(ev: CollectorEvent): Promise<string[]> {
     if ("Records" in ev && Array.isArray(ev.Records)) {
-      const out: string[] = [];
-      for (const r of ev.Records) out.push(await this.fromS3(r.s3.bucket.name, r.s3.object.key, r.s3.object.size));
-      return out;
+      return Effect.runPromise(Effect.forEach(ev.Records, ({ s3 }) =>
+        this.collectResult(s3.bucket.name, s3.object.key, s3.object.size), { concurrency: 1 }));
     }
     const o = ev as Record<string, unknown>;
     if (typeof o.instance_id !== "string" || !INSTANCE_ID_RE.test(o.instance_id)) return ["ignored:bad-input"];
@@ -106,84 +110,87 @@ export class Collector {
     };
   }
 
-  private async complete(job: JobRecord, conclusion: Conclusion): Promise<void> {
+  private readonly settle = Effect.fnUntraced(function* (
+    this: Collector, job: JobRecord, conclusion: Conclusion, fields: Partial<JobRecord>,
+  ) {
+    yield* collectorIO(() => this.d.jobs.updateItem(job.job_id, { ...fields, conclusion }));
     if (job.test) return; // test rows never touch GitHub
-    const p = this.completion(job, conclusion);
-    if (job.check_run_id !== undefined) await this.d.checks.updateCheckRun(job.check_run_id, p);
+    const p = this.completion({ ...job, ...fields, conclusion }, conclusion);
+    const id = job.check_run_id;
+    if (id !== undefined) yield* collectorIO(() => this.d.checks.updateCheckRun(id, p));
     else {
-      const { id } = await this.d.checks.createCheckRun({ name: checkName(job.job_type), head_sha: job.head_sha, external_id: job.job_id, ...p });
-      await this.d.jobs.updateItem(job.job_id, { check_run_id: id }, { attribute_not_exists: ["check_run_id"] });
+      const created = yield* collectorIO(() => this.d.checks.createCheckRun({ name: checkName(job.job_type), head_sha: job.head_sha, external_id: job.job_id, ...p }));
+      yield* collectorIO(() => this.d.jobs.updateItem(job.job_id, { check_run_id: created.id }, { attribute_not_exists: ["check_run_id"] }));
     }
-  }
+  });
 
   /** Single-collection guard: the first of (result, reaper, dispatcher) to claim the row wins. */
-  private claim(job: JobRecord, states: JobState[]): Promise<boolean> {
-    return this.d.jobs.updateItem(job.job_id, { collected_at: iso(this.d.now()) }, { state_in: states, attribute_not_exists: ["collected_at"] });
-  }
-
-  async closeWithout(instanceId: string, outcome: "timed_out" | "failure" | "cancelled", reason: Reason | undefined): Promise<string> {
-    const job = await jobByInstance(this.d.jobs, instanceId);
+  private readonly claim = Effect.fnUntraced(function* (this: Collector, instanceId: string, state: JobState) {
+    const job = yield* collectorIO(() => jobByInstance(this.d.jobs, instanceId));
     if (!job) return "unknown-instance";
-    const from: JobState[] = outcome === "cancelled" ? ["CANCELLED"] : ["RUNNING"];
-    if (!(await this.claim(job, from))) return "duplicate";
-    const state: JobState = outcome === "cancelled" ? "CANCELLED" : outcome === "timed_out" ? "TIMED_OUT" : "FAILED";
-    const fin = { ...job, state, conclusion: outcome, reason: reason ?? (outcome === "timed_out" ? "timeout" : job.reason), finished_at: job.finished_at ?? iso(this.d.now()) };
-    await this.d.jobs.updateItem(job.job_id, { state, conclusion: outcome, reason: fin.reason, finished_at: fin.finished_at });
-    await this.complete(fin, outcome);
-    return `${outcome}:${job.job_id}`;
+    const claimed = yield* collectorIO(() => this.d.jobs.updateItem(job.job_id, { collected_at: iso(this.d.now()) },
+      { state_in: [state], attribute_not_exists: ["collected_at"] }));
+    return claimed ? job : "duplicate";
+  });
+
+  closeWithout(instanceId: string, outcome: "timed_out" | "failure" | "cancelled", reason: Reason | undefined): Promise<string> {
+    return Effect.runPromise(Effect.gen({ self: this }, function* () {
+      const job = yield* this.claim(instanceId, outcome === "cancelled" ? "CANCELLED" : "RUNNING");
+      if (typeof job === "string") return job;
+      yield* this.settle(job, outcome, {
+        state: outcome === "cancelled" ? "CANCELLED" : outcome === "timed_out" ? "TIMED_OUT" : "FAILED",
+        reason: reason ?? (outcome === "timed_out" ? "timeout" : job.reason),
+        finished_at: job.finished_at ?? iso(this.d.now()),
+      });
+      return `${outcome}:${job.job_id}`;
+    }));
   }
 
-  async fromS3(bucket: string, rawKey: string, size: number | undefined): Promise<string> {
+  fromS3(bucket: string, rawKey: string, size: number | undefined): Promise<string> {
+    return Effect.runPromise(this.collectResult(bucket, rawKey, size));
+  }
+
+  private readonly collectResult = Effect.fnUntraced(function* (this: Collector, bucket: string, rawKey: string, size: number | undefined) {
     const key = decodeURIComponent(rawKey.replace(/\+/g, " "));
     const m = KEY_RE.exec(key);
     if (bucket !== this.d.config.resultsBucket || !m || m[1] !== this.d.config.runnerRoleId) return "ignored:key";
     const instanceId = m[2]!;
-    const job = await jobByInstance(this.d.jobs, instanceId);
-    if (!job) return "unknown-instance";
-    if (!(await this.claim(job, ["RUNNING"]))) return "duplicate";
-    let manifest: ResultManifest | undefined;
-    let logBytes: Buffer | undefined;
-    let invalid: string | undefined;
-    try {
+    const job = yield* this.claim(instanceId, "RUNNING");
+    if (typeof job === "string") return job;
+    const { manifest, logBytes, invalid } = yield* collectorIO(async () => {
       if (size !== undefined && size > this.d.config.resultMaxBytes) throw new ResultError("too-large");
       const obj = await this.d.s3.getObject({ Bucket: bucket, Key: key, maxBytes: this.d.config.resultMaxBytes });
       if (obj.byteLength > this.d.config.resultMaxBytes) throw new ResultError("too-large");
       const files = readTar(decompress(obj, this.d.config.unpackedMaxBytes));
-      manifest = parseManifest(files.get("manifest.json"), { instance_id: instanceId, job_type: job.job_type });
-      logBytes = files.get("log.txt");
-    } catch (e) {
-      if (!(e instanceof ResultError)) {
-        // Transient (S3/network): release the claim and let the Lambda async retry collect it again.
-        await this.d.jobs.updateItem(job.job_id, { collected_at: undefined }, { state_in: ["RUNNING"] });
-        throw e;
-      }
-      invalid = `result-${e.code}`;
-    }
+      const manifest = parseManifest(files.get("manifest.json"), { instance_id: instanceId, job_type: job.job_type });
+      return { manifest, logBytes: files.get("log.txt"), invalid: undefined };
+    }).pipe(Effect.catch((error) => {
+      if (error instanceof ResultError) return Effect.succeed({ manifest: undefined, logBytes: undefined, invalid: `result-${error.code}` });
+      // Release only transient read failures, never failures after publication begins.
+      return collectorIO(() => this.d.jobs.updateItem(job.job_id, { collected_at: undefined }, { state_in: ["RUNNING"] }))
+        .pipe(Effect.andThen(Effect.fail(error)));
+    }));
     const now = iso(this.d.now());
     let log_url: string | undefined;
     if (manifest && !job.test) {
       const { text, truncated } = sanitizeLog(logBytes ?? new Uint8Array(), this.d.config.logMaxBytes);
       const logKey = `logs/${job.job_id}/${instanceId}.txt`;
-      await this.d.s3.putObject({
+      yield* collectorIO(() => this.d.s3.putObject({
         Bucket: this.d.config.artifactsBucket, Key: logKey, Body: wrapLog(text, { job_id: job.job_id, job_type: job.job_type, pr: job.pr, head_sha: job.head_sha, repo: this.d.config.repo }, truncated),
         ContentType: "text/plain; charset=utf-8", CacheControl: "public, max-age=300", ContentDisposition: "inline",
-      });
+      }));
       log_url = `${this.d.config.artifactsBaseUrl}/${logKey}`;
     }
     const conclusion: Conclusion = manifest?.status === "passed" ? "success" : "failure";
     const state: JobState = manifest && manifest.status !== "error" ? "DONE" : "FAILED";
-    const fin: JobRecord = {
-      ...job, state, conclusion, finished_at: now,
-      ...(manifest ? { result: { status: manifest.status, exit_code: manifest.exit_code, duration_s: manifest.duration_s, ...(manifest.tests ? { tests: manifest.tests } : {}) } } : {}),
+    const result = manifest ? { status: manifest.status, exit_code: manifest.exit_code, duration_s: manifest.duration_s, ...(manifest.tests ? { tests: manifest.tests } : {}) } : job.result;
+    yield* this.settle(job, conclusion, {
+      state, finished_at: now, ...(result ? { result } : {}),
       ...(invalid ? { reason: invalid } : {}),
       ...(log_url ? { log_url } : {}),
-    };
-    await this.d.jobs.updateItem(job.job_id, {
-      state, conclusion, finished_at: now, ...(fin.result ? { result: fin.result } : {}), ...(invalid ? { reason: invalid } : {}), ...(log_url ? { log_url } : {}),
     });
-    await this.complete(fin, conclusion);
     return `${invalid ?? "collected"}:${job.job_id}`;
-  }
+  });
 }
 
 export function makeHandler(deps: CollectorDeps) {

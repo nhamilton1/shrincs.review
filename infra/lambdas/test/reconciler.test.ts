@@ -109,6 +109,41 @@ describe("reconciler", () => {
     expect(calls.redelivered).toEqual(["1", "2"]);
   });
 
+  it("stops dispatching as the budget falls and checkpoints only settled work", async () => {
+    const { deps, calls, stored } = setup([
+      d(1, "first", 500, "2026-12-10T10:00:00Z"), d(2, "later", 500, "2026-12-10T11:00:00Z"),
+    ], { reachable: true, issues: [7, 8].map((number) => ({ number, pull_request: {} })) });
+    let remaining = 50_000;
+    deps.remainingMs = () => remaining;
+    deps.broker.redeliverHookDelivery = async (id) => {
+      calls.redelivered.push(id);
+      await Promise.resolve();
+      remaining = 45_000;
+    };
+    deps.invokeHygiene = async (ev) => {
+      calls.hygiene.push(ev);
+      await Promise.resolve();
+      remaining = 9_999;
+    };
+    expect(await reconcile(deps)).toMatchObject({ truncated: true, pending_redeliveries: 1, resynced: [7] });
+    expect(calls.redelivered).toEqual(["1"]);
+    expect(calls.hygiene).toHaveLength(1);
+    expect(parseCheckpoint(stored()).pending?.map((row) => row.guid)).toEqual(["later"]);
+    expect(Object.keys(parseCheckpoint(stored()).resynced!)).toEqual(["7"]);
+  });
+
+  it("propagates the original checkpoint error without replaying mutations or saving after a failed read", async () => {
+    const { deps, calls } = setup([d(1, "first", 500, "2026-12-10T10:00:00Z")]);
+    const failure = new Error("checkpoint unavailable");
+    let writes = 0;
+    deps.checkpoint.putObject = async () => { writes++; throw failure; };
+    await expect(reconcile(deps)).rejects.toBe(failure);
+    deps.checkpoint.getObject = () => { throw failure; };
+    await expect(reconcile(deps)).rejects.toBe(failure);
+    expect(writes).toBe(1);
+    expect(calls.redelivered).toEqual(["1"]);
+  });
+
   it("saves the checkpoint even when a redelivery call fails", async () => {
     const { deps, stored } = setup([d(3, "a", 500, "2026-12-10T10:00:00Z"), d(2, "b", 500, "2026-12-10T11:00:00Z")]);
     let n = 0;
@@ -212,6 +247,22 @@ describe("reconciler", () => {
     expect(r.resynced).toEqual([]);
     expect(r.truncated).toBe(true);
     expect(warns).toContain("reconciler.resync-pages-capped");
+  });
+
+  it("isolates failed hygiene calls and keeps successful cooldowns through a later page failure", async () => {
+    const { deps, calls, stored } = setup([], { reachable: true, pageSize: 3 });
+    deps.broker.listIssues = async ({ page }) => {
+      if (page === 2) throw new Error("page unavailable");
+      return [1, 1, 2].map((number) => ({ number, pull_request: {} }));
+    };
+    deps.invokeHygiene = async (ev) => {
+      calls.hygiene.push(ev);
+      if (ev.pr?.number === 1) throw new Error("invoke failed");
+    };
+    expect((await reconcileOnce(deps)).errors).toEqual(["resync pr 1: Error: invoke failed", "resync: Error: page unavailable"]);
+    expect(Object.keys(parseCheckpoint(stored()).resynced!)).toEqual(["2"]);
+    await reconcileOnce(deps);
+    expect(calls.hygiene.map((ev) => ev.pr?.number)).toEqual([1, 2, 1]);
   });
 
   it("caps lease-unverified resyncs per run and avoids starving later PRs across runs via cooldown", async () => {

@@ -66,6 +66,29 @@ describe("reaper", () => {
     expect(calls.sent).toHaveLength(1);
   });
 
+  const interrupted = { spot_interrupted_at: "2026-12-10T11:54:00Z", terminated_at: "2026-12-10T11:55:00Z" };
+
+  it("skips a lost Spot claim and processes the next job at the exact grace boundary", async () => {
+    const { r, jobs, deps, calls } = await setup([interrupted, interrupted], []);
+    deps.ec2.describeJobInstances = async () => {
+      await jobs.updateItem("job-0", { collected_at: deps.now().toISOString() });
+      return [];
+    };
+    expect(await r.sweep()).toEqual(["no-change", "requeued:job-1"]);
+    expect(calls.sent).toEqual([{ type: "requeue", job_id: "job-1", market: "on-demand" }]);
+  });
+
+  it("propagates a failed send before claiming another job or enforcing the cap", async () => {
+    const { r, jobs, deps, calls } = await setup([interrupted, interrupted], [inst(9, "running", "2026-12-10T11:00:00Z")]);
+    const failure = { code: "queue-unavailable" };
+    deps.sqs.sendMessage = async () => { throw failure; };
+    await expect(r.handle(sched)).rejects.toBe(failure);
+    expect(jobs.job("job-0")).toMatchObject({ state: "FAILED", requeued: true });
+    expect(jobs.job("job-1").state).toBe("RUNNING");
+    expect(calls.terminated).toEqual([]);
+    expect(calls.metrics).toEqual([]);
+  });
+
   it("marks failure for an on-demand re-run that is interrupted or a VM that died without a result", async () => {
     const { r, calls, clock } = await setup([{ market: "on-demand", attempt: 2, spot_interrupted_at: "2026-12-10T11:55:00Z" }, {}], [inst(1, "terminated")]);
     await r.handle(sched); // notices both instances are gone (2 is missing from EC2 entirely)

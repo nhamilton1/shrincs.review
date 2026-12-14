@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
 import { ingest, signGithub, signInternal, verifyGithubSignature, type NormalizedEvent, type Route } from "../webhook-ingest/core.ts";
 import { makeHandler } from "../webhook-ingest/handler.ts";
@@ -81,6 +82,43 @@ describe("webhook-ingest", () => {
     const h = signInternal("k", "1700000000", "d-9", "{}");
     const expected = createHmac("sha256", "k").update("1700000000.d-9.{}").digest("hex");
     expect(h["x-shrincs-signature-256"]).toBe(`sha256=${expected}`);
+  });
+
+  it("authenticates malformed JSON before parsing or writing and returns only the rejection outcome", async () => {
+    const { d, store, sent } = deps();
+    const h = makeHandler(d);
+    const { headers } = req("pull_request", pr);
+    const body = "{";
+    expect(await h({ headers, body })).toEqual({ statusCode: 401, body: '{"outcome":"bad-signature"}' });
+    headers["x-hub-signature-256"] = signGithub(secret, body);
+    expect(await h({ headers, body })).toEqual({ statusCode: 400, body: '{"outcome":"bad-request"}' });
+    expect(store.size).toBe(0);
+    expect(sent).toEqual([]);
+  });
+
+  it("joins each send and lock release before propagating the original route failure", async () => {
+    const { d } = deps();
+    const failure = new Error("api unavailable");
+    const steps: string[] = [];
+    const h = makeHandler({
+      ...d,
+      dedup: {
+        isDone: async () => false,
+        acquire: async () => true,
+        routeDone: async () => false,
+        markRoute: async (_, route) => { steps.push(`marked ${route}`); },
+        finish: async () => { steps.push("finished"); },
+        release: async () => { await setImmediate(); steps.push("released"); },
+      },
+      send: async (route) => {
+        steps.push(route);
+        await setImmediate();
+        if (route === "api") throw failure;
+        steps.push(`sent ${route}`);
+      },
+    });
+    await expect(h(req("pull_request", pr))).rejects.toBe(failure);
+    expect(steps).toEqual(["hygiene", "sent hygiene", "marked hygiene", "api", "released"]);
   });
 
   it("lambda handler lower-cases headers, decodes base64 and never echoes the body", async () => {

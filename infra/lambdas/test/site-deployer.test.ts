@@ -8,7 +8,7 @@ import * as d from "../site-deployer/der.ts";
 import { FULCIO, GITHUB_ACTIONS_ISSUER, IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_V1, SLSA_PROVENANCE_V1, certExtensions, loadTrustedRoots, pae, verifyAttestation, verifyInclusionProof, type InclusionProof, type TrustedRoot } from "../site-deployer/attestation.ts";
 import { BUNDLE_ASSET, POINTER_ASSET, PUT_CONCURRENCY, SITE_ASSET, cacheControl, contentType, deploy, htmlPaths, parsePointer, validatePrefix, type DeployConfig, type GithubPort, type ReleaseAsset, type StorePort } from "../site-deployer/handler.ts";
 import { DEFAULT_LIMITS, makeTar, safePath, untarGz } from "../site-deployer/untar.ts";
-import { DEFAULTS, OPTIONAL_ENV, REQUIRED_ENV, handler, loadBundledRoots, loadConfig, makeSiteDeployer, readCapped, storePort } from "../site-deployer/main.ts";
+import { DEFAULTS, OPTIONAL_ENV, REQUIRED_ENV, handler, loadBundledRoots, loadConfig, makeSiteDeployer, readCapped, storePort, uploadPhase } from "../site-deployer/main.ts";
 import { makeLogger } from "../lib/env.ts";
 import { FakeCdn, FakeInvoker, MemoryObjectStore, fakeFetch, jsonResponse } from "../lib/fakes.ts";
 
@@ -451,7 +451,7 @@ function setup() {
   const cdn = { invalidate: async (paths: string[], ref: string) => void invalidations.push({ paths, ref }) };
   store.objects.set("data/api-manifest.json", { body: Buffer.from("{}"), etag: "d1" });
   store.objects.set("data/content/abc", { body: Buffer.from("x"), etag: "d2" });
-  return { github, store, cdn, invalidations, deps: { github, store, cdn, roots: ROOTS } };
+  return { github, store, cdn, invalidations, deps: { github, store, uploadPhase, cdn, roots: ROOTS } };
 }
 
 const SITE_V1 = { "index.html": "<h1>v1</h1>", "about/index.html": "<p>about</p>", "_astro/app.Ab12Cd34.css": "a{}", "favicon.svg": "<svg/>", "old.html": "old" };
@@ -610,6 +610,22 @@ describe("deploy", () => {
     expect(s.github.compares).toEqual([]);
   });
 
+  it("returns and logs the typed pointer rejection before downloading the archive", async () => {
+    const s = setup();
+    s.github.assets.set(POINTER_ASSET, Buffer.from("{"));
+    const logs: unknown[] = [];
+    const result = await deploy(CFG, { ...s.deps, log: (event, fields) => logs.push([event, fields]) }, now);
+    const reason = "pointer: site-current.json is not JSON";
+    expect(result).toEqual({ outcome: "rejected", code: "pointer", reason });
+    expect(logs).toEqual([["rejected", { code: "pointer", reason }]]);
+  });
+
+  it("propagates unexpected state parser defects instead of reporting a release rejection", async () => {
+    const s = setup();
+    s.store.objects.set("site/_deploy/state.json", { body: Buffer.from("{"), etag: "broken" });
+    await expect(deploy(CFG, s.deps, now)).rejects.toBeInstanceOf(SyntaxError);
+  });
+
   it("rejects when site.tgz does not match the pointer digest", async () => {
     const s = setup();
     s.github.publish({ sha: SHA1, runId: 4242, files: SITE_V1, pointerDigest: "00".repeat(32) });
@@ -698,21 +714,83 @@ describe("deploy", () => {
     expect(PUT_CONCURRENCY).toBe(24);
   });
 
+  it("drains started puts on asset failure and skips queued assets, HTML, cleanup and publication", async () => {
+    const s = setup();
+    const assets = Object.fromEntries(Array.from({ length: PUT_CONCURRENCY + 1 }, (_, i) => [`${i}.js`, "js"]));
+    s.github.publish({ sha: SHA1, runId: 4242, files: { ...assets, "index.html": "html" } });
+    s.store.objects.set("site/stale.html", { body: Buffer.from("old"), etag: "old1" });
+    const failure = new Error("put failed");
+    const started: string[] = [];
+    let finished = 0;
+    s.store.put = async ({ key }) => {
+      started.push(key);
+      if (key === "site/0.js") throw failure;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      finished++;
+    };
+    await expect(deploy(CFG, s.deps, now)).rejects.toBe(failure);
+    expect(started).toEqual(Object.keys(assets).slice(0, PUT_CONCURRENCY).map((name) => `site/${name}`));
+    expect(finished).toBe(PUT_CONCURRENCY - 1);
+    expect(s.store.deletes).toEqual([]);
+    expect(s.invalidations).toEqual([]);
+    expect(s.store.objects.has("site/_deploy/state.json")).toBe(false);
+  });
+
+  it("joins active writes when a later upload fails after slots have refilled", async () => {
+    const files = Array.from({ length: PUT_CONCURRENCY * 3 }, (_, i) => ({ path: `${i}.js`, body: new Uint8Array() }));
+    const failure = new Error("later put failed");
+    let started = 0;
+    let settled = 0;
+    let active = 0;
+    let peak = 0;
+    const upload = uploadPhase(files, async () => {
+      const index = started++;
+      peak = Math.max(peak, ++active);
+      try {
+        if (index === PUT_CONCURRENCY) throw failure;
+        if (index !== 0) await new Promise<void>((resolve) => setImmediate(resolve));
+      } finally {
+        active--;
+        settled++;
+      }
+    });
+    await expect(upload).rejects.toBe(failure);
+    expect(peak).toBeLessThanOrEqual(PUT_CONCURRENCY);
+    expect(started).toBeGreaterThan(PUT_CONCURRENCY);
+    expect(started).toBeLessThan(files.length);
+    expect(settled).toBe(started);
+  });
+
+  it("leaves the previous state intact when invalidation fails and propagates the original error", async () => {
+    const s = setup();
+    s.github.publish({ sha: SHA1, runId: 4242, files: SITE_V1 });
+    await deploy(CFG, s.deps, now);
+    const previous = await s.store.get("site/_deploy/state.json");
+    expect(previous).toBeDefined();
+    s.github.status[`${SHA1}...${SHA2}`] = "ahead";
+    s.github.publish({ sha: SHA2, runId: 4243, files: SITE_V2 });
+    const failure = new Error("invalidation failed");
+    s.cdn.invalidate = async () => { throw failure; };
+    await expect(deploy(CFG, s.deps, now)).rejects.toBe(failure);
+    expect(await s.store.get("site/_deploy/state.json")).toEqual(previous);
+  });
+
   it("hashes invalidated paths into CloudFront CallerReference so a retry after partial delete never collides", async () => {
     const s = setup();
     s.store.objects.set("site/stale.html", { body: Buffer.from("old"), etag: "old1" });
     s.github.publish({ sha: SHA1, runId: 4242, files: { "index.html": "<h1>v1</h1>" } });
     // First attempt fails when persisting state.json, AFTER deleting stale.html and invalidating.
     const origPutState = s.store.putState.bind(s.store);
+    const failure = new Error("transient S3 503");
     let failOnce = true;
     s.store.putState = async (k, b, m) => {
       if (failOnce) {
         failOnce = false;
-        throw new Error("transient S3 503");
+        throw failure;
       }
       return origPutState(k, b, m);
     };
-    await expect(deploy(CFG, s.deps, now)).rejects.toThrow(/transient S3 503/);
+    await expect(deploy(CFG, s.deps, now)).rejects.toBe(failure);
     // Retry with the same sha + runId: stale.html is already gone, so the invalidated paths differ.
     expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", sha: SHA1 });
     expect(s.invalidations).toHaveLength(2);

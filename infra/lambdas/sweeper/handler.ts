@@ -6,6 +6,7 @@
 //            for 3 days → `hygiene:stale-warning`, 7 days → close `stale`) and merge conflicts (`hygiene:conflict`,
 //            close `conflict-unresolved` after 3 days).
 // Never adds or removes `triage:*` or `gate:*` labels (§7.4: orchestrator / maintainers own them).
+import * as Effect from "effect/Effect";
 import { defaultContext, deriveAll, type FindingOutcome } from "../../../checker/src/derive.ts";
 import { parseBranch, type BranchKind } from "../../../checker/src/pr.ts";
 import { waitsOnOthers } from "../hygiene/gate.ts";
@@ -61,16 +62,16 @@ export interface SweepResult {
   skipped?: "base-missing";
 }
 
-class OutOfBudget extends Error {}
+const outOfBudget = { _tag: "Sweeper.OutOfBudget" } as const;
 
 export class Sweeper {
   private calls = 0;
   constructor(private readonly d: SweeperDeps) {}
 
-  private async gh<T>(f: () => Promise<T>): Promise<T> {
-    if (this.calls >= this.d.config.maxApiCalls || this.d.timeLeftMs() < SAFETY_MS) throw new OutOfBudget();
+  private *gh<T>(f: () => Promise<T>) {
+    if (this.calls >= this.d.config.maxApiCalls || this.d.timeLeftMs() < SAFETY_MS) return yield* Effect.fail(outOfBudget);
     this.calls++;
-    return f();
+    return yield* Effect.tryPromise(f);
   }
 
   private loadState(raw: string | undefined, day: string): SweeperState {
@@ -90,63 +91,66 @@ export class Sweeper {
     const day = now.toISOString().slice(0, 10);
     const st = this.loadState(await this.d.state.getObject(), day);
     const res: SweepResult = { phase: st.phase, done: st.phase === "done", relabelled: 0, warned: [], closed: [], calls: 0 };
-    if (st.phase === "done") return res;
+    if (res.done) return res;
     const save = () => this.d.state.putObject(JSON.stringify(st));
-    try {
+    // Keep pages and writes serial: each dispatch consumes budget and a close shifts pagination.
+    const scan = Effect.gen({ self: this }, function* () {
       if (st.phase === "discussions") {
-        const main = await this.d.loadMain();
+        const main = yield* Effect.tryPromise(() => this.d.loadMain());
         st.main_sha = main.sha;
         const derived = deriveAll(main.repo, defaultContext(main.policy, main.repo, now));
         const byId = new Map(derived.findings.map((f) => [f.id, f]));
         for (;;) {
-          const page = await this.gh(() => this.d.github.listDiscussions({ category: this.d.config.findingsCategory, first: this.d.config.pageSize, ...(st.cursor ? { after: st.cursor } : {}) }));
-          for (const disc of page.nodes) res.relabelled += await this.discussion(disc, byId);
+          const page = yield* this.gh(() => this.d.github.listDiscussions({ category: this.d.config.findingsCategory, first: this.d.config.pageSize, ...(st.cursor ? { after: st.cursor } : {}) }));
+          for (const disc of page.nodes) res.relabelled += yield* this.discussion(disc, byId);
           if (!page.hasNextPage || !page.endCursor) break;
           st.cursor = page.endCursor;
-          await save();
+          yield* Effect.tryPromise(save);
         }
         st.phase = "prs";
         st.cursor = "1";
-        await save();
+        yield* Effect.tryPromise(save);
       }
       if (st.phase === "prs") {
         for (;;) {
           const pageNo = Number(st.cursor ?? "1");
-          const pulls = await this.gh(() => this.d.github.listPulls({ state: "open", per_page: this.d.config.pageSize, page: pageNo }));
-          for (const p of pulls) await this.pull(p, st, res);
+          const pulls = yield* this.gh(() => this.d.github.listPulls({ state: "open", per_page: this.d.config.pageSize, page: pageNo }));
+          for (const p of pulls) yield* this.pull(p, st, res);
           // Closing PRs shifts later ones onto earlier pages; re-read the same page in that case.
           const closedHere = pulls.filter((p) => res.closed.some((c) => c.pr === p.number)).length;
           if (pulls.length < this.d.config.pageSize) break;
           st.cursor = String(closedHere > 0 ? pageNo : pageNo + 1);
-          await save();
+          yield* Effect.tryPromise(save);
         }
         st.phase = "done";
         st.cursor = undefined;
       }
-    } catch (e) {
-      if (!(e instanceof OutOfBudget)) {
-        await save();
-        throw e;
-      }
+    });
+    try {
+      await Effect.runPromise(scan.pipe(
+        Effect.catchTag("Sweeper.OutOfBudget", () => Effect.void),
+        Effect.mapError((e) => e.cause),
+      ));
+    } finally {
+      await save();
     }
-    await save();
     res.phase = st.phase;
     res.done = st.phase === "done";
     res.calls = this.calls;
     return res;
   }
 
-  private async discussion(disc: SweepDiscussion, byId: Map<string, FindingOutcome>): Promise<number> {
+  private *discussion(disc: SweepDiscussion, byId: Map<string, FindingOutcome>) {
     const id = FND_TITLE.exec(disc.title)?.[1];
     const o = id ? byId.get(id) : undefined;
     if (!o) return 0;
     const diff = diffLabels(disc.labels, findingLabels(o), (l) => l.startsWith("state:") || l.startsWith("sev:"));
-    if (diff.add.length) await this.gh(() => this.d.github.addLabelsToLabelable(disc.id, diff.add));
-    if (diff.remove.length) await this.gh(() => this.d.github.removeLabelsFromLabelable(disc.id, diff.remove));
+    if (diff.add.length) yield* this.gh(() => this.d.github.addLabelsToLabelable(disc.id, diff.add));
+    if (diff.remove.length) yield* this.gh(() => this.d.github.removeLabelsFromLabelable(disc.id, diff.remove));
     return diff.add.length || diff.remove.length ? 1 : 0;
   }
 
-  private async pull(p: SweepPull, st: SweeperState, res: SweepResult): Promise<void> {
+  private *pull(p: SweepPull, st: SweeperState, res: SweepResult) {
     const c = this.d.config;
     const now = this.d.now().getTime();
     const current = p.labels.map((l) => l.name);
@@ -156,7 +160,7 @@ export class Sweeper {
     if (kind) desired.push(kind);
 
     // Staleness (§7.5): failing binding check and no push since the first gate run on this head.
-    const runs = (await this.gh(() => this.d.github.listCheckRunsForRef(p.head.sha, { check_name: c.gateCheckName })))
+    const runs = (yield* this.gh(() => this.d.github.listCheckRunsForRef(p.head.sha, { check_name: c.gateCheckName })))
       .filter((r) => r.head_sha === p.head.sha && r.app?.slug === c.gateAppSlug);
     const newest = [...runs].sort((a, b) => b.id - a.id)[0];
     // A gate that fails only while it waits on approvals is not the author's to fix: never stale (issue 1131).
@@ -169,7 +173,7 @@ export class Sweeper {
     else if (failing && age >= c.staleWarnDays * DAY_MS) desired.push(STALE);
 
     // Merge conflicts (§7.5): attention, then close after N days.
-    const m = await this.gh(() => this.d.github.getPull(p.number));
+    const m = yield* this.gh(() => this.d.github.getPull(p.number));
     const key = String(p.number);
     if (m.mergeable === false || m.mergeable_state === "dirty") {
       st.conflict_since[key] ??= new Date(now).toISOString();
@@ -180,19 +184,20 @@ export class Sweeper {
 
     const isOwned = (l: string) => owned.has(l) || (kind !== undefined && l.startsWith("kind:"));
     const diff = diffLabels(current, desired, isOwned);
-    if (diff.add.length) await this.gh(() => this.d.github.addLabels(p.number, diff.add));
-    for (const l of diff.remove) await this.gh(() => this.d.github.removeLabel(p.number, l));
+    if (diff.add.length) yield* this.gh(() => this.d.github.addLabels(p.number, diff.add));
+    for (const l of diff.remove) yield* this.gh(() => this.d.github.removeLabel(p.number, l));
     if (diff.add.length || diff.remove.length) res.relabelled++;
     if (diff.add.includes(STALE)) res.warned.push(p.number);
 
     if (close) {
-      await this.gh(() => this.d.github.closePull(p.number, close!));
+      yield* this.gh(() => this.d.github.closePull(p.number, close!));
       delete st.conflict_since[key];
       res.closed.push({ pr: p.number, reason: close });
       const lease = parseBranch(p.head.ref)?.lease ?? null;
       // The Task API records the close reason; for `stale` the lease is released as `time-exhausted` (§7.5).
-      await this.d.postEvent({ type: "pr.closed", pr: p.number, reason: close, lease, ...(close === "stale" ? { lease_release: "time-exhausted" } : {}) })
-        .catch(() => this.d.log("sweeper: pr.closed event failed", { pr: p.number }));
+      const event = { type: "pr.closed", pr: p.number, reason: close, lease, ...(close === "stale" ? { lease_release: "time-exhausted" } : {}) };
+      yield* Effect.tryPromise(() => this.d.postEvent(event)
+        .catch(() => this.d.log("sweeper: pr.closed event failed", { pr: p.number })));
     }
   }
 }

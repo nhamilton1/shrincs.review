@@ -157,6 +157,37 @@ describe("sweeper", () => {
     expect(again).toMatchObject({ done: true, calls: 0 });
   });
 
+  it("checkpoints a failed label removal before rejecting with the original error and stops before close", async () => {
+    const now = Date.parse("2026-12-10T12:00:00Z");
+    const { deps, w, state, calls } = setup({ discussions: [], pulls: [
+      pull(1, "p/first", ["kind:review"], { mergeable: false, checks: [gate(1, "failure", 8, now)] }),
+      pull(2, "p/second"),
+    ] });
+    const failure = new Error("remove failed");
+    deps.github.removeLabel = async () => { throw failure; };
+    await expect(new Sweeper(deps).run()).rejects.toBe(failure);
+    expect(state()).toMatchObject({ phase: "prs", cursor: "1", conflict_since: { "1": new Date(now).toISOString() } });
+    expect(w.pulls[0]!.labels.map((l) => l.name)).toEqual(["kind:review", "kind:proposal", "hygiene:conflict"]);
+    expect(w.pulls[0]!.closed).toBeUndefined();
+    expect(calls.events).toEqual([]);
+    expect(w.pulls[1]!.labels).toEqual([]);
+  });
+
+  it("rechecks the deadline before closing and resumes from the same page", async () => {
+    const now = Date.parse("2026-12-10T12:00:00Z");
+    const { deps, w, state, calls } = setup({ discussions: [], pulls: [
+      pull(1, "p/first", [], { checks: [gate(1, "failure", 8, now)] }),
+    ] });
+    deps.timeLeftMs = () => w.pulls[0]!.labels.length ? 19_999 : 20_000;
+    expect(await new Sweeper(deps).run()).toMatchObject({ done: false, calls: 5, relabelled: 1, closed: [] });
+    expect(state()).toMatchObject({ phase: "prs", cursor: "1" });
+    expect(w.pulls[0]!.closed).toBeUndefined();
+    expect(calls.events).toEqual([]);
+    deps.timeLeftMs = () => 600_000;
+    expect(await new Sweeper(deps).run()).toMatchObject({ done: true, relabelled: 0, closed: [{ pr: 1, reason: "stale" }] });
+    expect(calls.events).toHaveLength(1);
+  });
+
   it("stops before the Lambda deadline", async () => {
     const { deps } = setup({ discussions: [], pulls: [pull(1, "r/REV-000001")] });
     deps.timeLeftMs = () => 5_000;

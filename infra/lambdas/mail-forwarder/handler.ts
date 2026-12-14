@@ -1,6 +1,8 @@
 // mail-forwarder core (ADR 5082). Triggered by the operator-created SNS topic that the SES receipt rule notifies
 // (`shrincs-review-mail-inbound`); reads the raw message the rule's S3 action stored, and re-sends it through SES as
 // a normal email from the forwarder address to one configured recipient, with Reply-To = the original sender.
+import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import type { Logger } from "../lib/env.ts";
 import type { HeadableObjectStore, MailSender } from "../lib/ports.ts";
 import { firstAddress, noticeMessage, rewriteForForward } from "./mime.ts";
@@ -72,7 +74,12 @@ const lower = (s: string) => s.trim().toLowerCase();
 export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
   const self = lower(cfg.forwardFrom);
 
-  async function notice(n: SesNotification, loc: { bucket: string; key: string }, reason: string, size?: number): Promise<void> {
+  const sendRaw = (raw: Buffer) => Effect.tryPromise({
+    try: () => ports.mail.sendRaw({ source: cfg.forwardFrom, destinations: [cfg.forwardTo], raw }),
+    catch: (error) => error,
+  });
+
+  function notice(n: SesNotification, loc: { bucket: string; key: string }, reason: string, size?: number) {
     const h = n.mail?.commonHeaders ?? {};
     const replyTo = firstAddress(h.from?.[0] ?? "") ?? firstAddress(n.mail?.source ?? "");
     const verdict = (v?: { status?: string }) => v?.status ?? "n/a";
@@ -100,10 +107,10 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
       text,
       date: ports.now(),
     });
-    await ports.mail.sendRaw({ source: cfg.forwardFrom, destinations: [cfg.forwardTo], raw });
+    return sendRaw(raw);
   }
 
-  async function one(n: SesNotification): Promise<Outcome> {
+  const forwardNotification = Effect.fnUntraced(function* (n: SesNotification): Effect.fn.Return<Outcome, unknown> {
     if (n.notificationType !== "Received") return "skipped-not-received";
     const loc = locate(n, cfg);
     if (loc.bucket !== cfg.bucket || !loc.key.startsWith(cfg.prefix)) {
@@ -116,18 +123,18 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
     if (fromAddrs.includes(self) || lower(n.mail?.source ?? "") === self) return "skipped-loop";
 
     if (n.receipt?.virusVerdict?.status === "FAIL") {
-      await notice(n, loc, "virus scan failed");
+      yield* notice(n, loc, "virus scan failed");
       return "notice-virus";
     }
-    const head = await ports.store.head(loc.bucket, loc.key);
-    if (!head) throw new Error(`mail-forwarder: s3://${loc.bucket}/${loc.key} not found`);
+    const head = yield* Effect.tryPromise({ try: () => ports.store.head(loc.bucket, loc.key), catch: (error) => error });
+    if (!head) return yield* Effect.fail(new Error(`mail-forwarder: s3://${loc.bucket}/${loc.key} not found`));
     // The rewrite changes the header size by well under 4 KiB; skip the download when it cannot fit anyway.
     if (head.size > cfg.maxRawBytes + 4096) {
-      await notice(n, loc, "too large for SES", head.size);
+      yield* notice(n, loc, "too large for SES", head.size);
       return "notice-too-large";
     }
-    const raw = await ports.store.get(loc.bucket, loc.key);
-    if (!raw) throw new Error(`mail-forwarder: s3://${loc.bucket}/${loc.key} vanished`);
+    const raw = yield* Effect.tryPromise({ try: () => ports.store.get(loc.bucket, loc.key), catch: (error) => error });
+    if (!raw) return yield* Effect.fail(new Error(`mail-forwarder: s3://${loc.bucket}/${loc.key} vanished`));
     const spam = n.receipt?.spamVerdict?.status === "FAIL";
     const out = rewriteForForward(raw, {
       forwardFrom: cfg.forwardFrom,
@@ -137,36 +144,32 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
       extra: { "X-Shrincs-Forwarded-From-Key": `s3://${loc.bucket}/${loc.key}` },
     });
     if (out.raw.length > cfg.maxRawBytes) {
-      await notice(n, loc, "too large for SES", raw.length);
+      yield* notice(n, loc, "too large for SES", raw.length);
       return "notice-too-large";
     }
-    try {
-      await ports.mail.sendRaw({ source: cfg.forwardFrom, destinations: [cfg.forwardTo], raw: out.raw });
-      return "forwarded";
-    } catch (e) {
-      const code = (e as Error).name;
-      if (!PERMANENT.has(code)) throw e; // throttling, network: the async invoke retries
-      ports.log.warn("mail-forwarder.rejected", { code, key: loc.key });
-      await notice(n, loc, `rejected by SES (${code})`, raw.length);
-      return "notice-rejected";
-    }
-  }
+    // Only a rejection of the original can trigger a notice; never retry a send here.
+    const sent = yield* Effect.result(sendRaw(out.raw));
+    if (Result.isSuccess(sent)) return "forwarded";
+    const code = (sent.failure as Error).name;
+    if (!PERMANENT.has(code)) return yield* Effect.fail(sent.failure);
+    ports.log.warn("mail-forwarder.rejected", { code, key: loc.key });
+    yield* notice(n, loc, `rejected by SES (${code})`, raw.length);
+    return "notice-rejected";
+  });
 
   return async (event: SnsEvent): Promise<{ outcomes: Outcome[] }> => {
-    const outcomes: Outcome[] = [];
-    for (const r of event.Records ?? []) {
-      if (r.EventSource !== "aws:sns" || typeof r.Sns?.Message !== "string") throw new Error("mail-forwarder: expected an SNS record");
-      let n: SesNotification;
-      try {
-        n = JSON.parse(r.Sns.Message) as SesNotification;
-      } catch {
-        throw new Error("mail-forwarder: SNS message is not JSON");
-      }
-      const o = await one(n);
+    const records = Effect.forEach(event.Records ?? [], (r) => Effect.gen(function* () {
+      if (r.EventSource !== "aws:sns" || typeof r.Sns?.Message !== "string") return yield* Effect.fail(new Error("mail-forwarder: expected an SNS record"));
+      const message = r.Sns.Message;
+      const n = yield* Effect.try({
+        try: () => JSON.parse(message) as SesNotification,
+        catch: () => new Error("mail-forwarder: SNS message is not JSON"),
+      });
+      const o = yield* forwardNotification(n);
       // No addresses in logs: the recipient is personal data, and senders are in the S3 object anyway.
       ports.log.info("mail-forwarder.done", { outcome: o, messageId: n.mail?.messageId, sns: r.Sns.MessageId });
-      outcomes.push(o);
-    }
-    return { outcomes };
+      return o;
+    }), { concurrency: 1 });
+    return { outcomes: await Effect.runPromise(records) };
   };
 }

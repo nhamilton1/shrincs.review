@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { describeCommand } from "../lib/aws/sdk.ts";
 import { SesMailSender } from "../lib/aws/ses.ts";
 import { silentLogger } from "../lib/env.ts";
@@ -91,6 +91,20 @@ const header = (raw: Buffer, name: string) => parseMessage(raw).headers.find((h)
 const bodyOf = (raw: Buffer) => parseMessage(raw).body;
 
 describe("mail-forwarder: forwarding", () => {
+  it("finishes each record in order and stops on the original send error without replaying earlier sends", async () => {
+    const { store, mail, fwd } = setup();
+    const error = Object.assign(new Error("slow down"), { name: "Throttling" });
+    const send = vi.spyOn(mail, "sendRaw").mockResolvedValueOnce("first").mockRejectedValueOnce(error);
+    const head = vi.spyOn(store, "head");
+    const mixed = notification({ recipients: [FROM, "ops@shrincs.review"] });
+    await expect(fwd(sns(mixed, notification({ spamVerdict: { status: "FAIL" } }), notification()))).rejects.toBe(error);
+    expect(head).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.invocationCallOrder[0]!).toBeLessThan(head.mock.invocationCallOrder[1]!);
+    expect(send.mock.calls[0]![0].destinations).toEqual([TO]);
+    expect(header(send.mock.calls[1]![0].raw, "subject")).toMatch(/^\[SPAM\]/);
+  });
+
   it("re-sends the original as the forwarder with Reply-To = the original sender, body and attachments unchanged", async () => {
     const { mail, fwd } = setup();
     expect(await fwd(sns(notification()))).toEqual({ outcomes: ["forwarded"] });
@@ -184,6 +198,15 @@ describe("mail-forwarder: notices instead of the original", () => {
     const b = setup();
     b.mail.reject = ["Throttling"];
     await expect(b.fwd(sns(notification()))).rejects.toThrow(/Throttling/);
+  });
+
+  it("propagates a rejected notice without generating another notice", async () => {
+    const { mail, fwd } = setup();
+    const error = Object.assign(new Error("notice failed"), { name: "MessageRejected" });
+    const send = vi.spyOn(mail, "sendRaw").mockRejectedValueOnce({ name: "MessageRejected" }).mockRejectedValueOnce(error);
+    await expect(fwd(sns(notification()))).rejects.toBe(error);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]![0].raw.toString("latin1")).not.toContain(ATTACHMENT);
   });
 
   it("virus FAIL: a notice only, the original is never read", async () => {

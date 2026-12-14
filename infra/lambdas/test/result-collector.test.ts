@@ -150,6 +150,26 @@ describe("result-collector", () => {
     expect(calls.created[0]).toMatchObject({ status: "completed", conclusion: "success" });
   });
 
+  it("settles an invalid record before a duplicate and preserves batch order", async () => {
+    const { c, j, calls } = await setup();
+    const Records = [s3Event(KEY, 2 ** 21), s3Event(), s3Event("other")].flatMap((event) => event.Records);
+    expect(await c.handle({ Records })).toEqual([`result-too-large:${j.job_id}`, "duplicate", "ignored:key"]);
+    expect(calls.put).toEqual([]);
+    expect(calls.created).toHaveLength(1);
+  });
+
+  it("retains the claim and settled row if check publication fails", async () => {
+    const { c, deps, jobs, j, calls } = await setup();
+    const error = new Error("check unavailable");
+    deps.checks.createCheckRun = async () => {
+      expect(jobs.job(j.job_id)).toMatchObject({ state: "DONE", conclusion: "success" });
+      throw error;
+    };
+    await expect(c.handle(s3Event())).rejects.toBe(error);
+    expect(await c.handle(s3Event())).toEqual(["duplicate"]);
+    expect(calls.put).toHaveLength(1);
+  });
+
   it("marks an oversized or malformed result as failure without publishing a log", async () => {
     const big = await setup();
     expect(await big.c.handle(s3Event(KEY, 2 * 1024 * 1024))).toEqual([`result-too-large:${big.j.job_id}`]);
@@ -249,8 +269,15 @@ describe("result-collector", () => {
   it("releases its claim on a transient S3 error so a retry can collect", async () => {
     const { c, deps, jobs, j } = await setup();
     const orig = deps.s3.getObject;
-    deps.s3.getObject = async () => { throw new Error("SlowDown"); };
-    await expect(c.handle(s3Event())).rejects.toThrow("SlowDown");
+    const error = new Error("SlowDown");
+    deps.s3.getObject = async () => { throw error; };
+    const nextId = "i-ffffffffffffffff0";
+    const next = job({ job_id: "next", instance_id: nextId });
+    await jobs.putItem(next);
+    await jobs.putItem({ kind: "instance", job_id: instanceKey(nextId), target: next.job_id, expires_at: 0 });
+    const Records = [...s3Event().Records, ...s3Event(KEY.replace(IID, nextId), 2 ** 21).Records];
+    await expect(c.handle({ Records })).rejects.toBe(error);
+    expect(jobs.job(next.job_id).collected_at).toBeUndefined();
     expect(jobs.job(j.job_id).collected_at).toBeUndefined();
     deps.s3.getObject = orig;
     expect(await c.handle(s3Event())).toEqual([`collected:${j.job_id}`]);

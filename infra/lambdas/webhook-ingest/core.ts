@@ -1,6 +1,7 @@
 // webhook-ingest core (03 §2.3 D "Webhook flow"; 01 §6.1 internal HMAC credential; REQ-741, REQ-762).
-// Pure, dependency-free logic. The Lambda handler (handler.ts) injects storage, queues and the HTTP forwarder.
+// Routing is pure. The Effect workflow owns the dedup claim while it sends and records each route.
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import * as Effect from "effect/Effect";
 import { DELIVERY_ID_RE } from "../../../checker/src/internal-hmac.ts";
 
 export const MAX_BODY_BYTES = 1024 * 1024; // reject bodies over 1 MiB before any other work
@@ -262,12 +263,7 @@ export async function ingest(req: IngestRequest, deps: IngestDeps): Promise<Inge
   }
   const routes: Route[] = routesFor(eventName, action, payload);
   if (deps.sideRoutes) routes.push(...sideRoutesFor(eventName, action, payload, deps.sideRoutes));
-  if (deps.dedup) return ingestDeduped(req.body, delivery, eventName, payload, routes, deps, deps.dedup);
-  if (!(await deps.putIfAbsent(`audit/${delivery}`, req.body))) return { status: 200, outcome: "duplicate" };
-  if (routes.length === 0) return { status: 202, outcome: "ignored-event" };
-  const ev = normalize(eventName, delivery, payload);
-  for (const r of routes) await deps.send(r, ev);
-  return { status: 202, outcome: "accepted", routes };
+  return Effect.runPromise(deliverWebhook(req.body, delivery, eventName, payload, routes, deps));
 }
 
 export function bodyHash(body: string): string {
@@ -283,22 +279,34 @@ export function isBotSender(p: Json, ids: ReadonlySet<number> | undefined): bool
   return BOT_SENDERS.has(str(p.sender?.login) ?? "");
 }
 
-async function ingestDeduped(body: string, delivery: string, eventName: string, payload: Json, routes: Route[], deps: IngestDeps, dd: DedupStore): Promise<IngestResult> {
-  const h = bodyHash(body);
-  if (await dd.isDone(h)) return { status: 200, outcome: "duplicate" };
-  // Non-2xx so GitHub records a failed delivery and the reconciler redelivers once the holder finished or expired.
-  if (!(await dd.acquire(h))) return { status: 409, outcome: "in-progress" };
-  try {
-    await deps.putIfAbsent(`audit/${delivery}`, body); // write-once; false = this body/GUID is already archived
+function deliveryIO<A>(work: () => Promise<A>) {
+  return Effect.tryPromise({ try: work, catch: (cause) => cause });
+}
+
+const deliverWebhook = Effect.fnUntraced(function* (
+  body: string, delivery: string, eventName: string, payload: Json, routes: Route[], deps: IngestDeps,
+): Effect.gen.Return<IngestResult, unknown, import("effect/Scope").Scope> {
+  const dd = deps.dedup;
+  const h = dd ? bodyHash(body) : "";
+  if (dd) {
+    if (yield* deliveryIO(() => dd.isDone(h))) return { status: 200, outcome: "duplicate" };
+    const acquired = yield* Effect.acquireRelease(
+      deliveryIO(() => dd.acquire(h)),
+      (owned) => owned ? Effect.ignore(deliveryIO(() => dd.release(h))) : Effect.void,
+    );
+    // The reconciler retries once the current holder finishes or expires.
+    if (!acquired) return { status: 409, outcome: "in-progress" };
+  }
+  const archived = yield* deliveryIO(() => deps.putIfAbsent(`audit/${delivery}`, body));
+  if (!dd && !archived) return { status: 200, outcome: "duplicate" };
+  if (dd || routes.length) {
     const ev = normalize(eventName, delivery, payload);
-    for (const r of routes) {
-      if (await dd.routeDone(h, r)) continue;
-      await deps.send(r, ev);
-      await dd.markRoute(h, r);
+    for (const route of routes) {
+      if (dd && (yield* deliveryIO(() => dd.routeDone(h, route)))) continue;
+      yield* deliveryIO(() => deps.send(route, ev));
+      if (dd) yield* deliveryIO(() => dd.markRoute(h, route));
     }
-    await dd.finish(h);
-  } finally {
-    await dd.release(h).catch(() => {});
+    if (dd) yield* deliveryIO(() => dd.finish(h));
   }
   return routes.length === 0 ? { status: 202, outcome: "ignored-event" } : { status: 202, outcome: "accepted", routes };
-}
+}, Effect.scoped, Effect.uninterruptible);

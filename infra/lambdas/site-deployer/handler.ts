@@ -7,8 +7,9 @@
 // All I/O goes through the ports below; main.ts wires them. Nothing here touches keys outside the site prefix,
 // so the `data/` exports are never written or deleted.
 import { createHash } from "node:crypto";
+import type { gen } from "effect/Effect";
 import { AttestationError, verifyAttestation, type LoadedRoots } from "./attestation.ts";
-import { DEFAULT_LIMITS, RESERVED_TOP, UnpackError, untarGz, type UntarLimits } from "./untar.ts";
+import { DEFAULT_LIMITS, RESERVED_TOP, UnpackError, untarGz, type SiteFile, type UntarLimits } from "./untar.ts";
 
 export const POINTER_ASSET = "site-current.json";
 export const SITE_ASSET = "site.tgz";
@@ -79,6 +80,8 @@ export interface DeployConfig {
 export interface DeployDeps {
   github: GithubPort;
   store: StorePort;
+  /** Drain started writes before rejecting a failed upload phase. */
+  uploadPhase(files: readonly SiteFile[], put: (file: SiteFile) => Promise<void>): Promise<void>;
   cdn: CdnPort;
   roots: LoadedRoots;
   log?: (msg: string, fields?: Record<string, unknown>) => void;
@@ -198,49 +201,53 @@ function parseState(bytes: Uint8Array): DeployState {
 
 const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 
-async function runBounded<T>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
-  if (items.length === 0) return;
-  let nextIndex = 0;
-  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    for (;;) {
-      const i = nextIndex++;
-      if (i >= items.length) return;
-      await fn(items[i]!);
-    }
-  });
-  await Promise.all(workers);
-}
-
 // ---------------------------------------------------------------- the deploy
 
-export async function deploy(cfg: DeployConfig, deps: DeployDeps, now: () => Date = () => new Date()): Promise<DeployResult> {
-  const log = deps.log ?? (() => {});
-  try {
-    return await run(cfg, deps, now, log);
-  } catch (e) {
-    if (e instanceof DeployError || e instanceof AttestationError) {
-      log("rejected", { code: e.code, reason: e.message });
-      return { outcome: "rejected", code: e.code, reason: e.message };
-    }
-    if (e instanceof UnpackError) {
-      log("rejected", { code: "unpack", reason: e.message });
-      return { outcome: "rejected", code: "unpack", reason: e.message };
-    }
-    throw e; // infrastructure failure: let Lambda retry / alarm
-  }
+type DeployRejection = DeployError | AttestationError | UnpackError;
+type DeployPortFailure = { readonly kind: "port"; readonly cause: unknown };
+
+function isDeployRejection(error: unknown): error is DeployRejection {
+  return error instanceof DeployError || error instanceof AttestationError || error instanceof UnpackError;
 }
 
-async function run(cfg: DeployConfig, deps: DeployDeps, now: () => Date, log: NonNullable<DeployDeps["log"]>): Promise<DeployResult> {
-  const prefix = validatePrefix(cfg.sitePrefix);
+export async function deploy(cfg: DeployConfig, deps: DeployDeps, now: () => Date = () => new Date()): Promise<DeployResult> {
+  // site-snapshot-source imports parsePointer before packages are installed.
+  const Effect = await import("effect/Effect");
+  const log = deps.log ?? (() => {});
+  const result = await Effect.runPromise(Effect.result(Effect.gen(() => run(cfg, deps, now, log, Effect))));
+  if (result._tag === "Success") return result.success;
+  const error = result.failure;
+  if (!isDeployRejection(error)) throw error.cause; // infrastructure failure: let Lambda retry / alarm
+  const code = error instanceof UnpackError ? "unpack" : error.code;
+  log("rejected", { code, reason: error.message });
+  return { outcome: "rejected", code, reason: error.message };
+}
+
+function* run(
+  cfg: DeployConfig, deps: DeployDeps, now: () => Date, log: NonNullable<DeployDeps["log"]>,
+  Effect: typeof import("effect/Effect"),
+): gen.Return<DeployResult, DeployRejection | DeployPortFailure> {
+  const port = <A>(call: () => Promise<A>) => Effect.tryPromise({
+    try: call,
+    catch: (cause): DeployRejection | DeployPortFailure => isDeployRejection(cause) ? cause : { kind: "port", cause },
+  });
+  const validate = <A>(check: () => A) => Effect.try({
+    try: check,
+    catch: (error) => {
+      if (isDeployRejection(error)) return error;
+      throw error;
+    },
+  });
+  const prefix = yield* validate(() => validatePrefix(cfg.sitePrefix));
   const stateKey = `${prefix}${RESERVED_TOP}/state.json`;
   const limits = cfg.limits ?? DEFAULT_LIMITS;
 
   // State first (S3, no GitHub call). When the public pointer equals the deployed one there is nothing to do,
   // and the run spends no GitHub API call: the scheduled runs are most runs, and an anonymous caller gets 60 an hour.
-  const prev = await deps.store.get(stateKey);
-  const state = prev ? parseState(prev.body) : undefined;
+  const prev = yield* port(() => deps.store.get(stateKey));
+  const state = prev ? yield* validate(() => parseState(prev.body)) : undefined;
   if (state && deps.github.peekPointer) {
-    const peeked = await deps.github.peekPointer().catch(() => undefined);
+    const peeked = yield* port(() => deps.github.peekPointer!().catch(() => undefined));
     let p: Pointer | undefined;
     try {
       p = peeked ? parsePointer(peeked) : undefined;
@@ -250,7 +257,7 @@ async function run(cfg: DeployConfig, deps: DeployDeps, now: () => Date, log: No
     if (p && p.sha === state.sha && p.digest === state.digest) return { outcome: "up-to-date", sha: p.sha };
   }
 
-  const release = await deps.github.getRelease(cfg.releaseTag);
+  const release = yield* port(() => deps.github.getRelease(cfg.releaseTag));
   if (!release) return { outcome: "no-release" };
   const uploader = cfg.uploader ?? PUBLISH_UPLOADER;
   const asset = (name: string) => {
@@ -261,26 +268,29 @@ async function run(cfg: DeployConfig, deps: DeployDeps, now: () => Date, log: No
     if (matches[0]!.uploader !== uploader) throw new DeployError("uploader", `${name} was uploaded by ${String(matches[0]!.uploader)}, not ${uploader}`);
     return matches[0]!;
   };
-  const pointer = parsePointer(await deps.github.downloadAsset(asset(POINTER_ASSET), MAX_POINTER_BYTES));
+  const download = (name: string, limit: number) => port(() => deps.github.downloadAsset(asset(name), limit));
+  const pointerBytes = yield* download(POINTER_ASSET, MAX_POINTER_BYTES);
+  const pointer = yield* validate(() => parsePointer(pointerBytes));
 
   if (state && state.sha === pointer.sha && state.digest === pointer.digest) return { outcome: "up-to-date", sha: pointer.sha };
 
   // Digest first (cheap), then the attestation that binds digest, commit, run, workflow and ref together.
-  let tgz: Uint8Array | undefined = await deps.github.downloadAsset(asset(SITE_ASSET), limits.maxCompressedBytes);
+  let tgz: Uint8Array | undefined = yield* download(SITE_ASSET, limits.maxCompressedBytes);
   const digest = sha256(tgz);
-  if (digest !== pointer.digest) throw new DeployError("digest", `${SITE_ASSET} sha256 ${digest} does not match ${POINTER_ASSET} ${pointer.digest}`);
-  const bundle = new TextDecoder().decode(await deps.github.downloadAsset(asset(BUNDLE_ASSET), MAX_BUNDLE_BYTES));
-  const verified = verifyAttestation(
+  if (digest !== pointer.digest) return yield* Effect.fail(new DeployError("digest", `${SITE_ASSET} sha256 ${digest} does not match ${POINTER_ASSET} ${pointer.digest}`));
+  const bundle = new TextDecoder().decode(yield* download(BUNDLE_ASSET, MAX_BUNDLE_BYTES));
+  const verified = yield* validate(() => verifyAttestation(
     bundle,
     { repo: cfg.repo, workflowPath: cfg.workflowPath, ref: cfg.ref ?? MAIN_REF, digest, sha: pointer.sha, runId: pointer.run_id, subjectName: SITE_ASSET },
     deps.roots,
-  );
+  ));
   log("attestation verified", { sha: verified.sha, run_id: verified.runId, signed_at: verified.signedAt.toISOString(), timestamps: verified.timestamps });
 
   // Rollback floor (MIN_SITE_SHA): holds even when state.json is missing.
   if (cfg.minSha && cfg.minSha !== pointer.sha) {
-    const status = await deps.github.compare(cfg.minSha, pointer.sha);
-    if (status !== "ahead") throw new DeployError("below-floor", `${pointer.sha} is ${status} relative to MIN_SITE_SHA ${cfg.minSha}`);
+    const floor = cfg.minSha;
+    const status = yield* port(() => deps.github.compare(floor, pointer.sha));
+    if (status !== "ahead") return yield* Effect.fail(new DeployError("below-floor", `${pointer.sha} is ${status} relative to MIN_SITE_SHA ${floor}`));
   }
 
   // Only move forward along main. The same commit with a new digest (a rebuild, e.g. after SITE_ORIGIN changed)
@@ -288,15 +298,15 @@ async function run(cfg: DeployConfig, deps: DeployDeps, now: () => Date, log: No
   // edited pointer can't swap in an older attested build (run IDs only grow; re-runs keep their ID).
   if (state) {
     if (state.sha !== pointer.sha) {
-      const status = await deps.github.compare(state.sha, pointer.sha);
-      if (status !== "ahead") throw new DeployError("not-ancestor", `${pointer.sha} is ${status} relative to deployed ${state.sha}`);
+      const status = yield* port(() => deps.github.compare(state.sha, pointer.sha));
+      if (status !== "ahead") return yield* Effect.fail(new DeployError("not-ancestor", `${pointer.sha} is ${status} relative to deployed ${state.sha}`));
     }
-    if (!(pointer.run_id > state.run_id)) throw new DeployError("stale-run", `run ${pointer.run_id} is not newer than deployed run ${state.run_id}`);
-    if (state.signed_at && verified.signedAt.getTime() < Date.parse(state.signed_at)) throw new DeployError("stale-run", `attestation signed ${verified.signedAt.toISOString()} predates the deployed one (${state.signed_at})`);
+    if (!(pointer.run_id > state.run_id)) return yield* Effect.fail(new DeployError("stale-run", `run ${pointer.run_id} is not newer than deployed run ${state.run_id}`));
+    if (state.signed_at && verified.signedAt.getTime() < Date.parse(state.signed_at)) return yield* Effect.fail(new DeployError("stale-run", `attestation signed ${verified.signedAt.toISOString()} predates the deployed one (${state.signed_at})`));
   }
 
   // Unpacked files are views into the decompressed tar; drop the compressed bytes as soon as possible.
-  const files = untarGz(tgz, limits);
+  const files = yield* validate(() => untarGz(tgz!, limits));
   tgz = undefined;
   const next: Record<string, string> = Object.create(null) as Record<string, string>;
   for (const f of files) next[f.path] = sha256(f.body);
@@ -306,17 +316,17 @@ async function run(cfg: DeployConfig, deps: DeployDeps, now: () => Date, log: No
   // Assets before HTML so a fresh page never points at an object that isn't there yet; upload each phase in parallel.
   const assets = changed.filter((f) => !isHtml(f.path));
   const htmlFiles = changed.filter((f) => isHtml(f.path));
-  const putFile = (f: (typeof changed)[number]) =>
+  const putFile = (f: SiteFile) =>
     deps.store.put({ key: prefix + f.path, body: f.body, contentType: contentType(f.path), cacheControl: cacheControl(f.path), sha256: next[f.path]! });
-  await runBounded(assets, PUT_CONCURRENCY, putFile);
-  await runBounded(htmlFiles, PUT_CONCURRENCY, putFile);
+  yield* port(() => deps.uploadPhase(assets, putFile));
+  yield* port(() => deps.uploadPhase(htmlFiles, putFile));
   const uploaded = assets.length + htmlFiles.length;
 
   // Stale objects last. Never the deployer's own namespace, never outside the prefix.
   const reserved = `${prefix}${RESERVED_TOP}/`;
-  const existing = await deps.store.list(prefix);
+  const existing = yield* port(() => deps.store.list(prefix));
   const stale = existing.filter((k) => k.startsWith(prefix) && !k.startsWith(reserved) && !Object.hasOwn(next, k.slice(prefix.length)));
-  if (stale.length) await deps.store.delete(stale);
+  if (stale.length) yield* port(() => deps.store.delete(stale));
 
   // Snapshot-only refreshes can wait for the 60 s HTML TTL. Avoid purging the whole CDN every ten minutes.
   const scheduledRefresh = verified.trigger === "schedule" && state?.sha === pointer.sha;
@@ -326,11 +336,11 @@ async function run(cfg: DeployConfig, deps: DeployDeps, now: () => Date, log: No
   if (paths.length) {
     // Hash invalidated paths into CallerReference so a retry after partial deletion never hits BatchAlreadyExists.
     const pathsHash = sha256(new TextEncoder().encode(paths.join("\0"))).slice(0, 12);
-    await deps.cdn.invalidate(paths, `site-${pointer.sha}-${pointer.run_id}-${pathsHash}`);
+    yield* port(() => deps.cdn.invalidate(paths, `site-${pointer.sha}-${pointer.run_id}-${pathsHash}`));
   }
 
   const newState: DeployState = { sha: pointer.sha, run_id: pointer.run_id, digest, deployed_at: now().toISOString(), signed_at: verified.signedAt.toISOString(), files: next };
-  await deps.store.putState(stateKey, `${JSON.stringify(newState, null, 2)}\n`, prev?.etag);
+  yield* port(() => deps.store.putState(stateKey, `${JSON.stringify(newState, null, 2)}\n`, prev?.etag));
   log("deployed", { sha: pointer.sha, uploaded, deleted: stale.length, invalidated: paths.length });
   return { outcome: "deployed", sha: pointer.sha, uploaded, deleted: stale.length, invalidated: paths.length };
 }

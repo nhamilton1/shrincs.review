@@ -3,6 +3,7 @@
 // used only for logging), by a schedule, or by hand; every invocation simply deploys `site-current` if it is new.
 // GitHub: an installation token from `broker-deployer` (BROKER_FUNCTION_NAME, contents:read). S3: the site prefix
 // only. CloudFront: invalidations only. Reserved concurrency 1; state.json is also written with If-Match.
+import * as Effect from "effect/Effect";
 import { CloudFrontCdn } from "../lib/aws/cloudfront.ts";
 import { LambdaInvoker } from "../lib/aws/lambda.ts";
 import { S3ObjectStore } from "../lib/aws/s3.ts";
@@ -11,7 +12,7 @@ import { intEnv, makeLogger, readEnv, type Logger } from "../lib/env.ts";
 import { GitHubClient, RateLimitedError } from "../lib/github.ts";
 import type { Cdn, FetchLike, FunctionInvoker, Sleep, TokenSource, VersionedObjectStore } from "../lib/ports.ts";
 import { loadTrustedRoots, type LoadedRoots, type TrustedRoot } from "./attestation.ts";
-import { MAX_POINTER_BYTES, POINTER_ASSET, deploy, validatePrefix, type CdnPort, type DeployConfig, type DeployResult, type GithubPort, type StorePort } from "./handler.ts";
+import { MAX_POINTER_BYTES, POINTER_ASSET, PUT_CONCURRENCY, deploy, validatePrefix, type CdnPort, type DeployConfig, type DeployDeps, type DeployResult, type GithubPort, type StorePort } from "./handler.ts";
 // Imported (not read from disk) so `bun build` inlines it into index.mjs.
 import trustedRootsFile from "./trusted-roots.json" with { type: "json" };
 
@@ -169,6 +170,14 @@ export function cdnPort(cdn: Cdn, distributionId: string): CdnPort {
   return { invalidate: async (paths, ref) => void (await cdn.invalidate(distributionId, paths, ref)) };
 }
 
+/** Slots may refill until the failure is observed. Drain started writes before a retry can overlap them. */
+export const uploadPhase: DeployDeps["uploadPhase"] = (files, put) =>
+  Effect.runPromise(Effect.forEach(
+    files,
+    (file) => Effect.uninterruptible(Effect.tryPromise({ try: () => put(file), catch: (error) => error })),
+    { concurrency: PUT_CONCURRENCY, discard: true },
+  ));
+
 // ---------------------------------------------------------------- handler
 
 export interface SiteDeployerPorts {
@@ -206,6 +215,7 @@ export function makeSiteDeployer(cfg: SiteDeployerConfig, ports: SiteDeployerPor
     const deps = {
       github: githubPort(gh, peek),
       store,
+      uploadPhase,
       cdn,
       roots,
       log: (msg: string, fields?: Record<string, unknown>) => (msg === "rejected" ? log.warn("site-deployer.rejected", { delivery, ...fields }) : log.info(`site-deployer.${msg.replace(/\s+/g, "-")}`, { delivery, ...fields })),
