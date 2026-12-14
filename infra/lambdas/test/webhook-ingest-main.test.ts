@@ -105,6 +105,57 @@ describe("webhook-ingest main", () => {
     const bad = await w.h(event("pull_request", pr("opened"), "d-bad", "wrong-secret"));
     expect(bad.statusCode).toBe(401);
     expect(w.store.objects.has("audit-bucket/audit/d-bad")).toBe(false);
+    expect(w.logs).toStrictEqual([
+      { level: "info", msg: "webhook", fields: { outcome: "accepted", routes: ["hygiene", "api", "jobs"] } },
+      { level: "info", msg: "webhook", fields: { outcome: "duplicate", routes: undefined } },
+      { level: "info", msg: "webhook", fields: { outcome: "bad-signature", routes: undefined } },
+    ]);
+  });
+
+  it("logs only fixed classifications when both queue send and lock release fail", async () => {
+    const w = world();
+    const send = vi.spyOn(w.queue, "send").mockRejectedValue(new Error("private queue details"));
+    const remove = vi.spyOn(w.store, "deleteIfMatch").mockRejectedValue(new Error("private storage details"));
+    const e = event("pull_request", pr("opened", { title: "private title" }), "private-delivery");
+    expect(await w.h(e)).toMatchObject({ statusCode: 502, body: '{"outcome":"fanout-failed"}' });
+    expect(await w.h(e)).toMatchObject({ statusCode: 409, body: '{"outcome":"in-progress"}' });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(w.logs).toStrictEqual([
+      { level: "warn", msg: "webhook.lock-release-failed", fields: { fanout: "failed", fallback: "lock-expiry" } },
+      { level: "error", msg: "webhook.fanout-failed", fields: { operation: "send", route: "jobs" } },
+      { level: "info", msg: "webhook", fields: { outcome: "in-progress", routes: undefined } },
+    ]);
+  });
+
+  it("identifies a failed jobs marker after send; only the unmarked route repeats on redelivery", async () => {
+    const w = world();
+    const e = event("push", { ref: "refs/heads/main", after: "private-sha", repository }, "private-delivery");
+    const put = w.store.putIfAbsent.bind(w.store);
+    const writes = vi.spyOn(w.store, "putIfAbsent").mockImplementation(async (...args) => {
+      if (args[1].endsWith("/route/jobs")) throw new Error("private marker details");
+      return put(...args);
+    });
+    expect(await w.h(e)).toMatchObject({ statusCode: 502, body: '{"outcome":"fanout-failed"}' });
+    expect(w.logs).toStrictEqual([
+      { level: "error", msg: "webhook.fanout-failed", fields: { operation: "mark-route", route: "jobs" } },
+    ]);
+    expect(w.queue.json(env.JOB_QUEUE_URL)).toHaveLength(1);
+    writes.mockRestore();
+    expect((await w.h(e)).statusCode).toBe(202);
+    expect(w.queue.json(env.JOB_QUEUE_URL)).toHaveLength(2);
+    expect(w.received).toHaveLength(1);
+  });
+
+  it("reports an audit failure without a route or unsigned headers", async () => {
+    const w = world();
+    const put = w.store.putIfAbsent.bind(w.store);
+    vi.spyOn(w.store, "putIfAbsent").mockImplementation(async (...args) => {
+      if (args[1].startsWith("audit/")) throw new Error("private audit details");
+      return put(...args);
+    });
+    expect((await w.h(event("private-event", {}, "private-delivery"))).statusCode).toBe(502);
+    expect(w.logs).toStrictEqual([{ level: "error", msg: "webhook.fanout-failed", fields: { operation: "audit" } }]);
   });
 
   it("413 before reading secrets for oversized bodies", async () => {
@@ -210,6 +261,11 @@ describe("webhook-ingest main", () => {
     await w.h(event("pull_request", { ...pr("opened"), repository: { full_name: "evil/repo", default_branch: "main" } }, "d-foreign"));
     expect(w.invoker.calls).toEqual([]);
     expect(w.queue.json(env.JOB_QUEUE_URL)).toEqual([]);
+    const routes = ["hygiene", "api", "jobs", "orchestrator"];
+    expect(w.logs).toStrictEqual([
+      ...routes.map((route) => ({ level: "warn", msg: "webhook.foreign-repo", fields: { route } })),
+      { level: "info", msg: "webhook", fields: { outcome: "accepted", routes } },
+    ]);
   });
 
   it("side routes and API mapping are pure", () => {
@@ -492,8 +548,7 @@ describe("webhook-ingest with disabled queues (no 502, every route still runs; A
         expect(w.queue.json(env.ORCHESTRATOR_QUEUE_URL)).toHaveLength(c.orchestrator && orchOn ? 1 : 0);
         const disabled = w.logs.filter((l) => l.msg === "webhook.route-disabled");
         const want = [...(jobsOn ? [] : ["jobs"]), ...(c.orchestrator && !orchOn ? ["orchestrator"] : [])];
-        expect(disabled.map((l) => [l.level, l.fields?.route])).toEqual(want.map((x) => ["info", x]));
-        if (want.length) expect(disabled[0]!.fields).toMatchObject({ kind: expect.any(String), delivery: expect.any(String) });
+        expect(disabled).toStrictEqual(want.map((route) => ({ level: "info", msg: "webhook.route-disabled", fields: { route } })));
       });
     }
   }

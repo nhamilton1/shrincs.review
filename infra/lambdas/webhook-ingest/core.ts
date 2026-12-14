@@ -3,6 +3,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import * as Effect from "effect/Effect";
 import { DELIVERY_ID_RE } from "../../../checker/src/internal-hmac.ts";
+import type { Logger } from "../lib/env.ts";
 
 export const MAX_BODY_BYTES = 1024 * 1024; // reject bodies over 1 MiB before any other work
 export const BOT_SENDERS = new Set(["shrincs-review-bot[bot]", "shrincs-review-orchestrator[bot]"]);
@@ -65,6 +66,11 @@ export interface DedupStore {
   finish(bodyHash: string): Promise<void>;
 }
 
+/** Internal labels only: neither GitHub header is signed. */
+export type FanoutFailure =
+  | { operation: "is-done" | "acquire" | "audit" | "finish" }
+  | { operation: "route-done" | "send" | "mark-route"; route: Route };
+
 export interface IngestDeps {
   webhookSecret: string;
   /**
@@ -75,6 +81,9 @@ export interface IngestDeps {
   send(route: Route, event: NormalizedEvent): Promise<void>;
   /** Body-hash dedup with per-route completion (used by main.ts). */
   dedup?: DedupStore;
+  /** Best-effort warning when an owned delivery lock may have to expire. */
+  logger?: Pick<Logger, "warn">;
+  onFanoutFailure?: (failure: FanoutFailure) => void;
   /**
    * Numeric `sender.id`s of the bot and orchestrator App bot users (BOT_SENDER_IDS, 03 §2.3 D step 2). When set, the
    * label-loop filter matches on these IDs only; when unset it falls back to the bot logins.
@@ -288,25 +297,40 @@ const deliverWebhook = Effect.fnUntraced(function* (
 ): Effect.gen.Return<IngestResult, unknown, import("effect/Scope").Scope> {
   const dd = deps.dedup;
   const h = dd ? bodyHash(body) : "";
+  function fanoutIO<A>(failure: FanoutFailure, work: () => Promise<A>) {
+    return deliveryIO(work).pipe(
+      Effect.tapError(() => Effect.try(() => deps.onFanoutFailure?.(failure)).pipe(Effect.ignore)),
+    );
+  }
   if (dd) {
-    if (yield* deliveryIO(() => dd.isDone(h))) return { status: 200, outcome: "duplicate" };
+    if (yield* fanoutIO({ operation: "is-done" }, () => dd.isDone(h))) return { status: 200, outcome: "duplicate" };
     const acquired = yield* Effect.acquireRelease(
-      deliveryIO(() => dd.acquire(h)),
-      (owned) => owned ? Effect.ignore(deliveryIO(() => dd.release(h))) : Effect.void,
+      fanoutIO({ operation: "acquire" }, () => dd.acquire(h)),
+      (owned, exit) => {
+        if (!owned) return Effect.void;
+        // Neither cleanup nor its diagnostic may replace the delivery result.
+        return deliveryIO(() => dd.release(h)).pipe(
+          Effect.catch(() => Effect.try(() => deps.logger?.warn("webhook.lock-release-failed", {
+            fanout: exit._tag === "Success" ? "completed" : "failed",
+            fallback: "lock-expiry",
+          }))),
+          Effect.ignore,
+        );
+      },
     );
     // The reconciler retries once the current holder finishes or expires.
     if (!acquired) return { status: 409, outcome: "in-progress" };
   }
-  const archived = yield* deliveryIO(() => deps.putIfAbsent(`audit/${delivery}`, body));
+  const archived = yield* fanoutIO({ operation: "audit" }, () => deps.putIfAbsent(`audit/${delivery}`, body));
   if (!dd && !archived) return { status: 200, outcome: "duplicate" };
   if (dd || routes.length) {
     const ev = normalize(eventName, delivery, payload);
     for (const route of routes) {
-      if (dd && (yield* deliveryIO(() => dd.routeDone(h, route)))) continue;
-      yield* deliveryIO(() => deps.send(route, ev));
-      if (dd) yield* deliveryIO(() => dd.markRoute(h, route));
+      if (dd && (yield* fanoutIO({ operation: "route-done", route }, () => dd.routeDone(h, route)))) continue;
+      yield* fanoutIO({ operation: "send", route }, () => deps.send(route, ev));
+      if (dd) yield* fanoutIO({ operation: "mark-route", route }, () => dd.markRoute(h, route));
     }
-    if (dd) yield* deliveryIO(() => dd.finish(h));
+    if (dd) yield* fanoutIO({ operation: "finish" }, () => dd.finish(h));
   }
   return routes.length === 0 ? { status: 202, outcome: "ignored-event" } : { status: 202, outcome: "accepted", routes };
 }, Effect.scoped, Effect.uninterruptible);

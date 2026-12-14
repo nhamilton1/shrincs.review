@@ -13,7 +13,7 @@ import { SqsQueue } from "../lib/aws/sqs.ts";
 import { DEFAULT_REPO, intEnv, makeLogger, readEnv, type Logger } from "../lib/env.ts";
 import type { FetchLike, FunctionInvoker, ObjectStore, Queue, SecretStore } from "../lib/ports.ts";
 import { TaskApiClient } from "../lib/task-api.ts";
-import { ingest, MAX_BODY_BYTES, toApiEvent, type NormalizedEvent, type Route } from "./core.ts";
+import { ingest, MAX_BODY_BYTES, toApiEvent, type FanoutFailure, type NormalizedEvent, type Route } from "./core.ts";
 import { S3Dedup } from "./dedup.ts";
 import type { FunctionUrlEvent } from "./handler.ts";
 
@@ -82,7 +82,7 @@ export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
       case "jobs":
       case "orchestrator": {
         const url = route === "jobs" ? cfg.JOB_QUEUE_URL : cfg.ORCHESTRATOR_QUEUE_URL;
-        if (isDisabledQueue(url)) return void log.info("webhook.route-disabled", { route, kind: ev.kind, delivery: ev.delivery });
+        if (isDisabledQueue(url)) return void log.info("webhook.route-disabled", { route });
         await ports.queue.send(url, msg);
         return;
       }
@@ -116,25 +116,29 @@ export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
 
     const webhookSecret = await ports.secrets.getString(cfg.WEBHOOK_SECRET_ARN);
     const dedup = new S3Dedup(ports.store, cfg.AUDIT_BUCKET, lockTtlMs, nowMs);
+    let failure: FanoutFailure | undefined;
     try {
       const r = await ingest({ headers, body }, {
         webhookSecret,
         sideRoutes: { siteWorkflowPath: cfg.SITE_WORKFLOW_PATH ?? DEFAULT_SITE_WORKFLOW, platformRepo: cfg.PLATFORM_REPO },
         dedup,
+        logger: log,
+        onFanoutFailure: (detail) => { failure = detail; },
         botSenderIds,
         putIfAbsent: (key, b) => ports.store.putIfAbsent(cfg.AUDIT_BUCKET, key, b, { contentType: "application/json" }),
         send: async (route, ev) => {
           if (ev.repo !== null && !repos.has(ev.repo)) {
-            log.warn("webhook.foreign-repo", { delivery: ev.delivery, kind: ev.kind });
+            log.warn("webhook.foreign-repo", { route });
             return;
           }
           await send(route, ev);
         },
       });
-      log.info("webhook", { delivery: headers["x-github-delivery"], event: headers["x-github-event"], outcome: r.outcome, routes: r.routes });
+      // The signature covers neither header. Only log internal classifications, including the bad-signature alarm marker.
+      log.info("webhook", { outcome: r.outcome, routes: r.routes });
       return reply(r.status, r.outcome);
-    } catch (e) {
-      log.error("webhook.fanout-failed", { delivery: headers["x-github-delivery"], error: e });
+    } catch {
+      log.error("webhook.fanout-failed", failure ?? { operation: "ingest" });
       return reply(502, "fanout-failed");
     }
   };
