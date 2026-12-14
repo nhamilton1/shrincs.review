@@ -30,6 +30,23 @@ type Get = (path: string, init?: RequestInit & { origin?: string }) => Promise<{
 
 type Probe = (...args: Parameters<Get>) => Effect.Effect<Awaited<ReturnType<Get>>>;
 
+// A throwing accessor in tryPromise's error mapper would turn a probe failure into a defect.
+function transportField(value: unknown, key: "message" | "cause" | "code"): unknown {
+  try {
+    return typeof value === "object" && value !== null ? Reflect.get(value, key) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function smokeTransportFailure(reason: unknown): { error: string } {
+  const message = transportField(reason, "message");
+  const error = typeof message === "string" ? message : "smoke transport failed";
+  const cause = transportField(reason, "cause");
+  const detail = transportField(cause, "code") ?? transportField(cause, "message");
+  return { error: typeof detail === "string" || typeof detail === "number" ? `${error} (${detail})` : error };
+}
+
 function getter(o: SmokeOptions, get?: Get): Probe {
   if (get) return (...args) => Effect.promise(() => get(...args));
   const f = o.fetch ?? fetch;
@@ -41,10 +58,7 @@ function getter(o: SmokeOptions, get?: Get): Probe {
         const res = await f(url, { redirect: "follow", signal: AbortSignal.timeout(o.timeoutMs ?? 15_000), headers: { "user-agent": "shrincs-smoke/1" }, ...init });
         return { res, body: await res.text() };
       },
-      catch: (e) => {
-        const cause = (e as { cause?: { code?: string; message?: string } }).cause;
-        return { error: `${(e as Error).message}${cause ? ` (${cause.code ?? cause.message})` : ""}` };
-      },
+      catch: smokeTransportFailure,
     }).pipe(Effect.catch((failure) => Effect.succeed(failure)));
   });
 }
