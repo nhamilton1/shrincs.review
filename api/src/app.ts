@@ -1,5 +1,5 @@
 // Task API (01 §6). createApp(deps) wires routes to the service modules.
-import { Effect, Layer, Result } from "effect";
+import { Deferred, Effect, Layer, Result } from "effect";
 import { FindMyWay, HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { SqlClient } from "effect/sql";
 import { HttpApiBuilder } from "effect/http-api";
@@ -211,6 +211,7 @@ export function createApp(deps: Deps): App {
   }
 
   /** Public reads are served from a 15 s snapshot cache (REQ-604): bounded LRU, stale entries dropped on access. */
+  const inFlightSnapshots = new Map<string, Deferred.Deferred<HttpServerResponse.HttpServerResponse, unknown>>();
   const snapshotCache = HttpRouter.middleware((next) => Effect.gen(function*() {
     const c = yield* HttpServerRequest.HttpServerRequest;
     const { pathname, searchParams: query } = new URL(c.originalUrl);
@@ -220,12 +221,22 @@ export function createApp(deps: Deps): App {
     const key = cacheKey(path, query);
     const hit = cache.get(key, nowMs());
     if (hit) return HttpServerResponse.setHeader(hit.response, "Cache-Control", `public, max-age=${Math.floor(hit.remaining / 1000)}`);
-    // Cache only the encoded JSON, never a one-shot stream or the per-request headers.
-    const result = yield* next;
-    if (result.body._tag !== "Uint8Array") return result;
-    const response = HttpServerResponse.raw(result.body.body, { status: result.status, contentType: "application/json" });
-    storeSnapshot(cache, key, { at: nowMs(), response });
-    return HttpServerResponse.setHeader(response, "Cache-Control", "public, max-age=15");
+    const pending = inFlightSnapshots.get(key);
+    if (pending) return yield* Deferred.await(pending);
+    const deferred = yield* Deferred.make<HttpServerResponse.HttpServerResponse, unknown>();
+    inFlightSnapshots.set(key, deferred);
+    return yield* next.pipe(
+      Effect.map((result) => {
+        // Cache only the encoded JSON, never a one-shot stream or the per-request headers.
+        if (result.body._tag !== "Uint8Array") return result;
+        const response = HttpServerResponse.raw(result.body.body, { status: result.status, contentType: "application/json" });
+        storeSnapshot(cache, key, { at: nowMs(), response });
+        return HttpServerResponse.setHeader(response, "Cache-Control", "public, max-age=15");
+      }),
+      Effect.onExit((exit) => Effect.sync(() => { inFlightSnapshots.delete(key); }).pipe(
+        Effect.andThen(Deferred.done(deferred, exit)),
+      )),
+    );
   })).layer;
 
   const shutdown = new AbortController();

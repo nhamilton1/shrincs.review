@@ -101,20 +101,40 @@ export function approverInvolvement(ctx: Ctx, body: Record<string, unknown>): Ap
   const since = iso(new Date(ctx.now().getTime() - 30 * DAY));
   const flagged = clusters(ctx);
   const cap30 = Number((ctx.policy.quorum as { independence?: { reviewed_author_per_30d?: number } }).independence?.reviewed_author_per_30d ?? 0);
+  const authorSet = new Set(authors);
+  const uniqueApprovers = [...new Set(approvers)];
+  const peopleById = new Map<number, PersonRow>();
+  if (uniqueApprovers.length > 0) {
+    const ph = uniqueApprovers.map(() => "?").join(", ");
+    for (const row of all<PersonRow>(ctx.db, `SELECT * FROM people WHERE id IN (${ph})`, ...uniqueApprovers)) {
+      peopleById.set(row.id, row);
+    }
+  }
+  const ringByReviewer = new Map<number, number>();
+  if (uniqueApprovers.length > 0 && authors.length > 0) {
+    const revPh = uniqueApprovers.map(() => "?").join(", ");
+    const authPh = authors.map(() => "?").join(", ");
+    const rows = all<{ reviewer: number; author: number; n: number }>(
+      ctx.db,
+      `SELECT reviewer, author, COUNT(DISTINCT subject) AS n FROM review_history
+       WHERE reviewer IN (${revPh}) AND author IN (${authPh}) AND reviewer <> author AND at >= ?
+       GROUP BY reviewer, author`,
+      ...uniqueApprovers, ...authors, since,
+    );
+    for (const r of rows) {
+      if (r.n >= 2) ringByReviewer.set(r.reviewer, Math.max(ringByReviewer.get(r.reviewer) ?? 0, r.n));
+    }
+  }
   const out = approvers.map((id): ApproverInvolvement => {
-    const p = get<PersonRow>(ctx.db, "SELECT * FROM people WHERE id = ?", id);
+    const p = peopleById.get(id);
     const reasons: string[] = [];
     let ring = 0; // most distinct subjects by one of the PR's authors this approver reviewed in 30 days (2 or more)
-    if (authors.includes(id)) reasons.push("author");
+    if (authorSet.has(id)) reasons.push("author");
     if (holders.has(id)) reasons.push("lease-holder");
     if (p) {
       if (isConflicted(ctx, p)) reasons.push("conflicts-register");
       if (p.suspended_reason) reasons.push("suspended");
-      for (const a of authors) {
-        if (a === id) continue;
-        const n = get<{ n: number }>(ctx.db, "SELECT COUNT(DISTINCT subject) AS n FROM review_history WHERE reviewer = ? AND author = ? AND at >= ?", id, a, since)?.n ?? 0;
-        if (n >= 2) ring = Math.max(ring, n);
-      }
+      ring = ringByReviewer.get(id) ?? 0;
       if (ring > 0) reasons.push(RING_REASON);
       if (flagged.some((m) => m.includes(id) && authors.some((a) => a !== id && m.includes(a)))) reasons.push("flagged-cluster");
     }

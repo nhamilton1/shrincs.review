@@ -205,6 +205,8 @@ const MIGRATIONS: string[] = [
    CREATE INDEX tasks_active_available ON tasks(available_at, id) WHERE base_state = 'open' AND backlog = 0;
    CREATE INDEX tasks_backlog_order ON tasks(priority DESC, available_at, id) WHERE base_state = 'open' AND backlog = 1;
    CREATE INDEX tasks_backlog_kind ON tasks(kind) WHERE base_state = 'open' AND backlog = 1;`,
+  // v16: covering index for batched 30-day approver/author involvement checks in internal.ts.
+  `CREATE INDEX review_history_pair_at ON review_history(reviewer, author, at, subject);`,
 ];
 
 export function openDb(path = ":memory:"): Db {
