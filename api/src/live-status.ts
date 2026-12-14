@@ -2,16 +2,19 @@
 // Memoized for 2 seconds per database handle so rapid browser polling (every 3–5 s across tabs) stays sub-millisecond
 // while remaining strictly public (never reads sessions, operator_audit, implementer_reservations, report notes, or raw errors).
 import { deriveAll, deriveFollowUps, deriveGraveyard, type RepoContent } from "@shrincs/checker";
+import { Effect, Schema } from "effect";
+import { SqlClient } from "effect/sql";
 import { AUTO_REVIEW_LIMITS, DEFAULT_MAX_IN_FLIGHT } from "./autoreview.ts";
 import { BUG_LIMITS } from "./bugreport.ts";
 import type { Ctx } from "./context.ts";
 import { mode, pauses } from "./controls.ts";
 import { all, get, type Db } from "./db.ts";
-import { queueSnapshot } from "./internal.ts";
+import { readQueue } from "./internal.ts";
 import { stuckState, type LeaseRow } from "./leases.ts";
 import { queuePolicy } from "./questions.ts";
 import { releaseVersion } from "./release.ts";
 import { protocolInfo } from "./snapshot.ts";
+import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
 import { allMergedSlots, allSlotCounts, deriveCtx, liveState, type TaskRow } from "./tasks.ts";
 import { DAY, HOUR, MIN, iso } from "./util.ts";
 import { taskWindow, windowStatus } from "./window.ts";
@@ -497,7 +500,9 @@ function classifyAutoReviewError(state: string, error: string | null): string {
  * keeping 24-hour window aggregations O(log N + recent_rows) even on multi-million-row databases.
  */
 function lowerBoundSeqSince(db: Db, table: "audit" | "ledger", cutoffIso: string): number {
-  const bounds = get<{ min_seq: number | null; max_seq: number | null }>(db, `SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq FROM ${table}`);
+  // SQLite can seek each primary-key endpoint separately; combining MIN and MAX scans the table.
+  const bounds = get<{ min_seq: number | null; max_seq: number | null }>(db,
+    `SELECT (SELECT MIN(seq) FROM ${table}) AS min_seq, (SELECT MAX(seq) FROM ${table}) AS max_seq`);
   if (!bounds || bounds.min_seq === null || bounds.max_seq === null) return 1;
   if (bounds.max_seq - bounds.min_seq <= 4_000) return bounds.min_seq;
   let lo = bounds.min_seq;
@@ -510,6 +515,10 @@ function lowerBoundSeqSince(db: Db, table: "audit" | "ledger", cutoffIso: string
   }
   return Math.max(bounds.min_seq, lo - 200);
 }
+
+const decodeAuditWindows = decodeSqlRows(Schema.Struct({
+  events_5m: Schema.Int, events_15m: Schema.Int, events_1h: Schema.Int, events_24h: Schema.Int,
+}));
 
 const REASON_ORDER: Record<StaleLeaseReason, number> = {
   overdue: 0,
@@ -662,11 +671,6 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
     if (b) b.auto_reviews++;
   }
 
-  const auditSeq24h = lowerBoundSeqSince(ctx.db, "audit", cut24h);
-  for (const r of all<{ at: string }>(ctx.db, "SELECT at FROM audit WHERE seq >= ? AND at >= ?", auditSeq24h, cut24h)) {
-    bumpWindows(r.at, (w) => { w.audit_events++; });
-  }
-
   // ---- Budgets (auto-review & bug reports) -----------------------------------------------------------------
   const spendSum = (col: "day" | "month", val: string) =>
     get<{ s: number | null }>(
@@ -675,16 +679,34 @@ export function liveStatusObject(ctx: Ctx): LiveStatus {
       val,
     )?.s ?? 0;
 
-  const bugOutcomes = new Map(
-    all<{ outcome: string; n: number }>(
-      ctx.db,
-      "SELECT outcome, COUNT(*) AS n FROM bug_reports INDEXED BY bug_reports_day WHERE day = ? GROUP BY outcome",
-      day,
-    ).map((r) => [r.outcome, r.n]),
-  );
+  // Share the queue's synchronous SQL scope. Like bumpWindows, counts have no upper time bound.
+  const auditSeq24h = lowerBoundSeqSince(ctx.db, "audit", cut24h);
+  const { audit, bugOutcomes, taskQ } = runSqlRead(ctx.db, Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql`SELECT
+      COUNT(*) FILTER (WHERE at >= ${cut5m}) AS events_5m,
+      COUNT(*) FILTER (WHERE at >= ${cut15m}) AS events_15m,
+      COUNT(*) FILTER (WHERE at >= ${cut1h}) AS events_1h,
+      COUNT(*) AS events_24h
+      FROM audit WHERE seq >= ${auditSeq24h} AND at >= ${cut24h}`
+      .pipe(Effect.mapError((error) => error.reason.cause));
+    const [audit] = yield* decodeAuditWindows(rows);
+    if (!audit) throw new Error("Live audit window aggregate returned no row");
+    const bugOutcomes = new Map(
+      all<{ outcome: string; n: number }>(
+        ctx.db,
+        "SELECT outcome, COUNT(*) AS n FROM bug_reports INDEXED BY bug_reports_day WHERE day = ? GROUP BY outcome",
+        day,
+      ).map((r) => [r.outcome, r.n]),
+    );
+    return { audit, bugOutcomes, taskQ: yield* readQueue(ctx) };
+  }));
+  windows["5m"].audit_events = audit.events_5m;
+  windows["15m"].audit_events = audit.events_15m;
+  windows["1h"].audit_events = audit.events_1h;
+  windows["24h"].audit_events = audit.events_24h;
 
   // ---- Queues & capacity -----------------------------------------------------------------------------------
-  const taskQ = queueSnapshot(ctx);
   const win = windowStatus(ctx) ?? null;
   const activeByKind = new Map(
     all<{ kind: string; n: number }>(ctx.db, "SELECT kind, COUNT(*) AS n FROM leases WHERE state = 'active' GROUP BY kind").map((r) => [r.kind, r.n]),
