@@ -24,30 +24,51 @@ export const PRICES: Record<string, { input: number; output: number; cache_read:
 
 const MAX_FETCH_BYTES = 2 * 1024 * 1024; // 2 MiB cap to prevent 512 MiB Lambda OOM DoS
 
-async function fetchCappedTextOnce(url: string): Promise<string | null> {
-  const r = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(15_000) });
-  if (r.status === 404) return null;
-  if (!r.ok) {
-    const err = new Error(`HTTP ${r.status}`) as Error & { status?: number };
-    err.status = r.status;
-    throw err;
-  }
-  const cl = Number(r.headers.get("content-length") ?? "0");
-  if (Number.isFinite(cl) && cl > MAX_FETCH_BYTES) throw new Error(`response exceeds ${MAX_FETCH_BYTES} bytes`);
-  if (!r.body) return "";
-  const reader = r.body.getReader();
+const fetchCappedTextOnce = Effect.fnUntraced(function* (url: string) {
+  // Scope closes in reverse order: unlock the reader, then cancel even an unread
+  // response. Start cancellation before backoff without waiting for the peer.
+  const r = yield* Effect.acquireRelease(
+    Effect.tryPromise({
+      try: () => fetch(url, { redirect: "error", signal: AbortSignal.timeout(15_000) }),
+      catch: (error) => error,
+    }),
+    (response) => Effect.ignore(Effect.try(() => {
+      void response.body?.cancel().catch(() => {});
+    })),
+  );
+  const citation = yield* Effect.try({
+    try: () => {
+      if (r.status === 404) return null;
+      if (!r.ok) {
+        const err = new Error(`HTTP ${r.status}`) as Error & { status?: number };
+        err.status = r.status;
+        throw err;
+      }
+      const cl = Number(r.headers.get("content-length") ?? "0");
+      if (Number.isFinite(cl) && cl > MAX_FETCH_BYTES) throw new Error(`response exceeds ${MAX_FETCH_BYTES} bytes`);
+      return { body: r.body };
+    },
+    catch: (error) => error,
+  });
+  if (citation === null) return null;
+  const { body } = citation;
+  if (!body) return "";
+  const reader = yield* Effect.acquireRelease(
+    Effect.try({ try: () => body.getReader(), catch: (error) => error }),
+    (reader) => Effect.ignore(Effect.try(() => reader.releaseLock())),
+  );
+  return yield* Effect.tryPromise({ try: () => readCitationText(reader), catch: (error) => error });
+}, Effect.scoped);
+
+async function readCitationText(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string> {
   const chunks: Uint8Array[] = [];
   let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > MAX_FETCH_BYTES) throw new Error(`response exceeds ${MAX_FETCH_BYTES} bytes`);
-      chunks.push(value);
-    }
-  } finally {
-    reader.cancel().catch(() => {});
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_FETCH_BYTES) throw new Error(`response exceeds ${MAX_FETCH_BYTES} bytes`);
+    chunks.push(value);
   }
   return Buffer.concat(chunks, total).toString("utf8");
 }
@@ -55,14 +76,20 @@ async function fetchCappedTextOnce(url: string): Promise<string | null> {
 const citationFetchRetry = Schedule.exponential(250).pipe(
   Schedule.upTo({ times: 2 }),
   Schedule.while(({ input }) => {
-    const status = (input as { status?: number }).status;
-    return status === undefined || status === 429 || status >= 500;
+    if (input === null || input === undefined) return false;
+    try {
+      const status = (input as { status?: number }).status;
+      return status === undefined || status === 429 || status >= 500;
+    } catch {
+      // An unreadable status cannot justify a retry or replace the original failure.
+      return false;
+    }
   }),
   Schedule.addDelay(() => Effect.sync(() => Math.floor(Math.random() * 150))),
 );
 
 function fetchCappedText(url: string): Promise<string | null> {
-  return Effect.tryPromise({ try: () => fetchCappedTextOnce(url), catch: (error) => error }).pipe(
+  return fetchCappedTextOnce(url).pipe(
     Effect.retry(citationFetchRetry),
     Effect.runPromise,
   );

@@ -52,21 +52,31 @@ export function excerpt(c: CitationRef, text: string | null): CitationExcerpt {
 const SAFE = /^(?!\.\.?\/)[A-Za-z0-9._-]+\/(?!\.\.?$)[A-Za-z0-9._-]+$/;
 
 const fetchExcerpts = Effect.fnUntraced(function* (citations: CitationRef[], deps: AutoReviewerDeps) {
+  function citationFailureNote(error: unknown): string {
+    try {
+      const message = (error as { message?: unknown } | null | undefined)?.message;
+      if (typeof message === "string") return `fetch failed: ${message.slice(0, 100)}`;
+    } catch {
+      // A throwing message getter must not abort the review.
+    }
+    return "fetch failed: unknown error";
+  }
+
   // Share pending requests and settled failures for this job only.
   const files = yield* Cache.make({
     capacity: citations.length,
     timeToLive: Duration.infinity,
-    lookup: (url: string) => Effect.tryPromise({ try: () => deps.fetchText(url), catch: (e) => e }),
+    lookup: (url: string) => Effect.tryPromise({ try: () => deps.fetchText(url), catch: citationFailureNote }),
   });
   return yield* Effect.forEach(citations, (c) => {
     if (!SAFE.test(c.repo) || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(c.commit) || c.path.includes("..")) {
       return Effect.succeed({ ...c, found: false, text: "", note: "unsafe citation reference" });
     }
-    return Effect.try({ try: () => rawUrl(c), catch: (e) => e }).pipe(
+    return Effect.try({ try: () => rawUrl(c), catch: citationFailureNote }).pipe(
       Effect.flatMap((url) => Cache.get(files, url)),
       Effect.match({
         onSuccess: (text) => excerpt(c, text),
-        onFailure: (e) => ({ ...c, found: false, text: "", note: `fetch failed: ${String((e as Error).message).slice(0, 100)}` }),
+        onFailure: (note) => ({ ...c, found: false, text: "", note }),
       }),
     );
   }, { concurrency: 6 });

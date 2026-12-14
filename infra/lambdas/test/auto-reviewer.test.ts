@@ -52,6 +52,31 @@ it("fetches six at a time, preserves prompt order and shares URL failures only w
   expect(prompt.match(/fetch failed: offline/g)).toHaveLength(2);
 });
 
+it("reports shared citation failures as not-found even with unreadable rejection messages", async () => {
+  const deps = setup();
+  const coerce = vi.fn(() => "unexpected");
+  const failures = [null, undefined, { get message() { throw false; } }, { message: { toString: coerce } }, new Error("x".repeat(101))];
+  const citations = failures.flatMap((_, i) => ["a", "b"].map((suffix) => ({
+    pin: `pin-${i}-${suffix}`, path: `${i}.ts`, repo: "org/repo", commit: "a".repeat(40),
+  })));
+  for (const failure of failures) deps.fetchText.mockRejectedValueOnce(failure);
+  deps.provider.complete.mockResolvedValue(answer(JSON.stringify({
+    ...valid, citations: citations.map((c) => ({ ...c, check: "supports" })),
+  })));
+  const event = await handle({ ...job, citations }, deps);
+  expect(deps.fetchText).toHaveBeenCalledTimes(failures.length);
+  expect(coerce).not.toHaveBeenCalled();
+  expect(deps.provider.complete).toHaveBeenCalledOnce();
+  const prompt = deps.provider.complete.mock.calls[0]![0].user;
+  expect(prompt.match(/fetch failed: unknown error/g)).toHaveLength(8);
+  expect(prompt.match(/fetch failed: x{100}(?!x)/g)).toHaveLength(2);
+  expect(event).toMatchObject({
+    ok: true, cost_micros: 3, result: { citations: citations.map(({ pin }) => ({ pin, check: "not-found" })) },
+  });
+  expect(deps.report).toHaveBeenCalledOnce();
+  expect(deps.report).toHaveBeenCalledWith(event);
+});
+
 it("stops after two invalid answers and reports both charges once", async () => {
   const deps = setup();
   deps.provider.complete.mockResolvedValue(answer("bad"));
