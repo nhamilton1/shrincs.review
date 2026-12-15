@@ -84,7 +84,7 @@ it("stops after two invalid answers and reports both charges once", async () => 
   await handle(job, deps);
   expect(deps.provider.complete).toHaveBeenCalledTimes(2);
   expect(deps.report).toHaveBeenCalledTimes(1);
-  expect(deps.report).toHaveBeenCalledWith(expect.objectContaining({ error: "model output failed validation twice", cost_micros: 6 }));
+  expect(deps.report).toHaveBeenCalledWith(expect.objectContaining({ error: "model output failed validation twice: not JSON", cost_micros: 6 }));
 });
 
 it("charges the invalid answer before checking whether a retry fits", async () => {
@@ -224,5 +224,71 @@ describe("cheapest-first review panel", () => {
     expect(shortModelName("global.xai.grok-4.7")).toBe("grok-4.7");
     expect(shortModelName("global.amazon.ergo-1.0")).toBe("ergo-1.0");
     expect(shortModelName("global.zai.glm-5.4")).toBe("glm-5.4");
+  });
+
+  it("supports multi-range same-file citations (FND-009408) in panel handle", async () => {
+    const multiCits = [
+      { pin: "PIN-1", path: "a.ts", lines: "10-20", repo: "org/repo", commit: "a".repeat(40) },
+      { pin: "PIN-1", path: "a.ts", lines: "50-60", repo: "org/repo", commit: "a".repeat(40) },
+      { pin: "PIN-1", path: "b.ts", lines: "5-15", repo: "org/repo", commit: "a".repeat(40) },
+    ];
+    const m1 = member("global.amazon.ergo-1.0", {
+      ...baseOut,
+      citations: [
+        { pin: "PIN-1", path: "a.ts", lines: "10-20", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "50-60", check: "contradicts" },
+        { pin: "PIN-1", path: "b.ts", lines: "5-15", check: "supports" },
+      ],
+    });
+    const m2 = member("global.xai.grok-4.7", {
+      ...baseOut,
+      citations: [
+        { pin: "PIN-1", path: "a.ts", lines: "10-20", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "50-60", check: "supports" },
+        { pin: "PIN-1", path: "b.ts", lines: "5-15", check: "supports" },
+      ],
+    });
+    const ev = await handle(
+      { ...findingJob, citations: multiCits },
+      { panel: [m1, m2], fetchText: async () => "line\n".repeat(100), report: async () => {}, log: () => {} },
+    );
+    expect(ev.ok).toBe(true);
+    expect(parseAutoReviewOutput(JSON.stringify(ev.result), "finding", multiCits).ok).toBe(true);
+    // Range 50-60 had 1 contradicts vs 1 supports -> tie breaks conservatively to contradicts.
+    expect((ev.result as { citations: { path: string; lines?: string; check: string }[] }).citations).toEqual([
+      { pin: "PIN-1", path: "a.ts", lines: "10-20", check: "supports" },
+      { pin: "PIN-1", path: "a.ts", lines: "50-60", check: "contradicts" },
+      { pin: "PIN-1", path: "b.ts", lines: "5-15", check: "supports" },
+    ]);
+  });
+
+  it("scales default maxTokens with citation count when not explicitly overridden and propagates validation error", async () => {
+    const mkCits = (n: number) => Array.from({ length: n }, (_, i) => ({
+      pin: `PIN-${i}`, path: `f${i}.ts`, repo: "org/repo", commit: "a".repeat(40),
+    }));
+    const runWithCount = async (n: number) => {
+      const citations = mkCits(n);
+      const complete = vi.fn<ModelProvider["complete"]>().mockResolvedValue(answer(JSON.stringify({
+        ...baseOut, citations: citations.map((c) => ({ pin: c.pin, path: c.path, check: "supports" })),
+      })));
+      await handle(
+        { ...findingJob, budget_micros: 100_000, citations },
+        { provider: { name: "bedrock", model: "test", complete }, price, fetchText: async () => "code", report: async () => {}, log: () => {} },
+      );
+      return complete.mock.calls[0]![0].maxTokens;
+    };
+    expect(await runWithCount(0)).toBe(4000);
+    expect(await runWithCount(20)).toBe(8000);
+    expect(await runWithCount(60)).toBe(16000);
+
+    // Validation error string includes parser detail on twice-failed validation.
+    const complete = vi.fn<ModelProvider["complete"]>().mockResolvedValue(answer(JSON.stringify({
+      ...baseOut, citations: [],
+    })));
+    const ev = await handle(
+      findingJob,
+      { provider: { name: "bedrock", model: "test", complete }, price, maxOutputTokens: 10, fetchText: async () => "code", report: async () => {}, log: () => {} },
+    );
+    expect(ev).toMatchObject({ ok: false, error: "model output failed validation twice: citation PIN-1 a.ts not judged" });
   });
 });

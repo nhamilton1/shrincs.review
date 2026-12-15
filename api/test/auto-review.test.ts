@@ -780,4 +780,62 @@ describe("two-stage cumulative swarm + Claude review & scaling guards (2026-12-1
     expect(afterApply.filter((r) => r.person === newReviewer && r.event === "review-mismatched")).toEqual([]);
     expect(afterApply.some((r) => r.person === newReviewer && r.centipoints > 0)).toBe(true);
   });
+
+  it("deduplicates exact (pin, path, lines) in citationsFor and applies multi-range same-file panel results (issue #37182)", async () => {
+    const s = setup();
+    const finding = s.env.ctx.repo!.findings.find((b) => b.finding.data.id === "FND-000004")!.finding;
+    const basePin = finding.data.pins![0]!;
+    // Add duplicate exact entries plus multiple distinct line ranges in the same file (like FND-009408).
+    finding.data = {
+      ...finding.data,
+      pins: [
+        { pin: basePin.pin, path: basePin.path, lines: "10-20" },
+        { pin: basePin.pin, path: basePin.path, lines: "10-20" }, // exact duplicate -> deduplicated
+        { pin: basePin.pin, path: basePin.path, lines: "50-60" }, // second distinct range in same file
+        { pin: basePin.pin, path: "other.md", lines: "1-5" },
+      ],
+    };
+    const [job] = await queueAndDispatch(s, "finding");
+    expect(job!.citations).toHaveLength(3);
+    expect(job!.citations.map((c) => `${c.path}:${c.lines ?? ""}`)).toEqual([
+      `${basePin.path}:10-20`,
+      `${basePin.path}:50-60`,
+      "other.md:1-5",
+    ]);
+
+    // Panel: both voters judge each distinct range in the same file plus other.md.
+    const m1 = stub([JSON.stringify({
+      verdict: "valid", severity: "medium", confidence: 0.85, duplicate_of: null,
+      reasoning: "Verified all ranges.",
+      citations: [
+        { pin: basePin.pin, path: basePin.path, lines: "10-20", check: "supports" },
+        { pin: basePin.pin, path: basePin.path, lines: "50-60", check: "supports" },
+        { pin: basePin.pin, path: "other.md", lines: "1-5", check: "supports" },
+      ],
+    })]);
+    const m2 = stub([JSON.stringify({
+      verdict: "valid", severity: "medium", confidence: 0.8, duplicate_of: null,
+      reasoning: "Verified all ranges independently.",
+      citations: [
+        { pin: basePin.pin, path: basePin.path, lines: "10-20", check: "supports" },
+        { pin: basePin.pin, path: basePin.path, lines: "50-60", check: "supports" },
+        { pin: basePin.pin, path: "other.md", lines: "1-5", check: "supports" },
+      ],
+    })]);
+    const events: Record<string, unknown>[] = [];
+    await handle(job!, {
+      panel: [
+        { provider: { ...m1, model: "global.amazon.ergo-1.0" }, price: PRICE },
+        { provider: { ...m2, model: "global.xai.grok-4.7" }, price: PRICE },
+      ],
+      fetchText: async () => "line\n".repeat(100),
+      report: async (ev) => void events.push(ev),
+      log: () => {},
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0]!.ok).toBe(true);
+    const applied = applyResult(s.env.ctx, events[0]!, "multi-range-test");
+    expect(applied).toMatchObject({ state: "done", object: "FND-000004", verdict: "valid" });
+    expect(outcome(s.env).state).toBe("accepted");
+  });
 });

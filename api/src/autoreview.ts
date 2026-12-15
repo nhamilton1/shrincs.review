@@ -432,11 +432,17 @@ export function budgetCheck(ctx: Ctx, perItem: number, now = ctx.now()): BudgetR
 
 function citationsFor(repo: RepoContent, data: Record<string, unknown>): CitationRef[] {
   const pins = new Map(repo.pins.map((p) => [p.data.id, p.data]));
+  const seen = new Set<string>();
   const out: CitationRef[] = [];
   for (const c of (Array.isArray(data.pins) ? data.pins : []) as { pin?: string; path?: string; lines?: string }[]) {
     const p = c.pin ? pins.get(c.pin) : undefined;
     if (!p || typeof c.path !== "string") continue;
-    out.push({ pin: String(c.pin), repo: p.repo, commit: p.commit, path: c.path, ...(typeof c.lines === "string" ? { lines: c.lines } : {}) });
+    const pin = String(c.pin);
+    const lines = typeof c.lines === "string" ? c.lines : undefined;
+    const key = `${pin}\u0000${c.path}\u0000${lines ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ pin, repo: p.repo, commit: p.commit, path: c.path, ...(lines !== undefined ? { lines } : {}) });
   }
   return out.slice(0, 20);
 }

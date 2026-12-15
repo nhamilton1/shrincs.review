@@ -114,10 +114,11 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
   const voted: string[] = [];
 
   /** One model: up to two attempts. Fails with the error string the single-model path has always reported. */
+  const defaultMaxTokens = Math.min(16_000, Math.max(4_000, 3_000 + job.citations.length * 250));
   const reviewOne = (m: PanelMember, user: string) => Effect.gen(function* () {
     const { price, provider } = m;
     if (!price) return yield* Effect.fail(`no price for ${provider.name}:${provider.model}`);
-    const maxTokens = m.maxOutputTokens ?? deps.maxOutputTokens ?? 4000;
+    const maxTokens = m.maxOutputTokens ?? deps.maxOutputTokens ?? defaultMaxTokens;
     const infer = Effect.fnUntraced(function* (attempt: 1 | 2) {
       const req: ModelRequest = { system: AUTO_REVIEW_SYSTEM, user: attempt === 1 ? user : user + RETRY_NOTE, maxTokens };
       const worst = worstCaseMicros(req, price, deps.overheadTokens ?? 2000);
@@ -144,7 +145,7 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
     });
     const first = yield* infer(1);
     const parsed = first.ok ? first : yield* infer(2);
-    if (!parsed.ok) return yield* Effect.fail("model output failed validation twice");
+    if (!parsed.ok) return yield* Effect.fail(`model output failed validation twice: ${parsed.error}`);
     return parsed.value;
   });
 
