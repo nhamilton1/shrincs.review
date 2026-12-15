@@ -29,10 +29,27 @@ export function exceptionIssueUrl(ctx: Ctx): string {
   return `https://github.com/${ctx.config.contentRepo}/issues/new?template=${encodeURIComponent(ctx.config.exceptionTemplate)}`;
 }
 
-/** When POST /auth/recheck-tier may next be called: next UTC midnight once today's recheck is used, else null. */
+/** Maximum POST /auth/recheck-tier calls per identity per UTC day (policy/tiers.yaml `recheck_per_day`). */
+export function maxRechecksPerDay(ctx: Ctx): number {
+  const n = Number(ctx.policy.tiers.recheck_per_day ?? 1);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1;
+}
+
+/**
+ * Parse a `recheck:<person>:<day>` meta value into the count used today.
+ * Legacy rows stored an ISO timestamp string instead of a numeric counter; treat any non-numeric value as 1.
+ */
+export function parseRecheckCount(raw: string | undefined): number {
+  if (!raw) return 0;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  return 1;
+}
+
+/** When POST /auth/recheck-tier may next be called: next UTC midnight once today's recheck allowance is exhausted, else null. */
 export function recheckAfter(ctx: Ctx, person: number): string | null {
   const today = utcDay(ctx.now());
-  if (!getMeta(ctx.db, `recheck:${person}:${today}`)) return null;
+  const count = parseRecheckCount(getMeta(ctx.db, `recheck:${person}:${today}`));
+  if (count < maxRechecksPerDay(ctx)) return null;
   return new Date(new Date(`${today}T00:00:00.000Z`).getTime() + DAY).toISOString();
 }
 

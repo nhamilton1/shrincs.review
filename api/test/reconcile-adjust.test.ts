@@ -7,7 +7,7 @@ import { clearDesignation } from "../src/autoreview.ts";
 import { makeCtx, type Ctx } from "../src/context.ts";
 import { all, run } from "../src/db.ts";
 import { postLedger } from "../src/ops.ts";
-import { projectInputs } from "../src/people.ts";
+import { projectInputs, refreshTier } from "../src/people.ts";
 import { settleLedger } from "../src/settle.ts";
 import { importRepo } from "../src/tasks.ts";
 import { AGENT, POLICY, REAL_ROOT, makeEnv, type TestEnv } from "./helpers.ts";
@@ -139,5 +139,26 @@ describe("reconcile adjustments are not reversals (ADR 4004 amendment, 2026-12-1
     // Later genuine reversal of the adjusted credit must still count.
     postLedger(env.ctx, { person: A, centipoints: -40, event: "reversal", subject: "CON-z" }, "system:settle", "t", paid3);
     expect(reversalFlag(env)).toBe(true);
+  });
+
+  it("a positive reversal refunding an overturned penalty does not set reversal_last_30d or demote T2 -> T1 (#37226)", async () => {
+    const env = makeEnv({ root: CONTENT, policy: withCap(1000) });
+    await env.signIn(A, "alice", { ageDays: 400 });
+    // Earn T2 via two accepted outputs so reversing one still leaves accepted_outputs >= 1.
+    postLedger(env.ctx, { person: A, centipoints: 150, event: "graph-accepted", subject: "CON-keep" }, "system:settle", "t");
+    const credit = postLedger(env.ctx, { person: A, centipoints: 150, event: "graph-accepted", subject: "CON-ok" }, "system:settle", "t");
+    expect(refreshTier(env.ctx, A).tier).toBe("T2");
+    expect(reversalFlag(env)).toBe(false);
+
+    // Penalty posted (e.g. review-mismatched -75) and later overturned via a positive reversal (+75).
+    const penalty = postLedger(env.ctx, { person: A, centipoints: -75, event: "review-mismatched", subject: "REV-1" }, "system:settle", "t");
+    postLedger(env.ctx, { person: A, centipoints: 75, event: "reversal", subject: "REV-1" }, "system:settle", "t", penalty);
+    expect(reversalFlag(env)).toBe(false);
+    expect(refreshTier(env.ctx, A).tier).toBe("T2");
+
+    // Reversing a positive accepted credit still sets reversal_last_30d and demotes T2 -> T1 even with CON-keep intact.
+    postLedger(env.ctx, { person: A, centipoints: -150, event: "reversal", subject: "CON-ok" }, "system:settle", "t", credit);
+    expect(reversalFlag(env)).toBe(true);
+    expect(refreshTier(env.ctx, A).tier).toBe("T1");
   });
 });

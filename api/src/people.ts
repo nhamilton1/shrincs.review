@@ -173,17 +173,18 @@ function computeProjectInputs(entries: readonly LedgerInputRow[], reviews: reado
   const reversed = new Set(entries.filter((e) => e.reverses !== null).map((e) => e.reverses));
   const accepted = entries.filter((e) => ACCEPTED_EVENTS.has(e.event) && e.centipoints > 0 && !reversed.has(e.seq));
   const acceptedDays = new Set(accepted.map((e) => utcDay(e.at))).size;
-  // Only a `reversal` counts: a decided outcome changed and the credit no longer stands. A `reconcile-adjust` (an
-  // amount the reconcile changed, including to 0 under a daily cap) never counts, and neither does a `reversal` whose
-  // credit was posted again later and was not revoked by a subsequent `reversal` (rows written before
-  // `reconcile-adjust` existed or from stale-boot settlements, issue #36323). ADR 4004 amendment of 2026-12-12.
+  // Only a `reversal` of a positive credit counts: a decided outcome changed and the credit no longer stands. A
+  // `reconcile-adjust` (an amount the reconcile changed, including to 0 under a daily cap) never counts, a positive
+  // `reversal` refunding an overturned penalty (e.g. reversing `review-mismatched`, issue #37226) never counts, and
+  // neither does a `reversal` whose credit was posted again later and was not revoked by a subsequent `reversal` (rows
+  // written before `reconcile-adjust` existed or from stale-boot settlements, issue #36323). ADR 4004 amendment of 2026-12-12.
   const bySeq = new Map(entries.map((e) => [e.seq, e]));
   const latestCreditSeq = new Map<string, number>();
   const latestReversalSeq = new Map<string, number>();
   for (const e of entries) {
     if (e.event === REVERSAL_EVENT) {
       const orig = e.reverses !== null ? bySeq.get(e.reverses) : undefined;
-      if (orig) {
+      if (orig && orig.centipoints > 0) {
         const k = `${orig.event}\0${orig.subject}`;
         latestReversalSeq.set(k, Math.max(latestReversalSeq.get(k) ?? -1, e.seq));
       }
@@ -199,7 +200,11 @@ function computeProjectInputs(entries: readonly LedgerInputRow[], reviews: reado
     const credit = latestCreditSeq.get(k) ?? -1;
     return credit > r.seq && credit > (latestReversalSeq.get(k) ?? -1);
   };
-  const recentReversal = entries.some((e) => e.event === REVERSAL_EVENT && e.at >= since30 && !restored(e));
+  const isCreditReversal = (e: LedgerInputRow) => {
+    const orig = e.reverses !== null ? bySeq.get(e.reverses) : undefined;
+    return orig ? orig.centipoints > 0 : e.centipoints < 0;
+  };
+  const recentReversal = entries.some((e) => e.event === REVERSAL_EVENT && e.at >= since30 && isCreditReversal(e) && !restored(e));
   const decided = reviews.filter((r) => r.matched !== null);
   const matched = decided.filter((r) => r.matched === 1);
   const points = entries.reduce((s, e) => s + e.centipoints, 0);

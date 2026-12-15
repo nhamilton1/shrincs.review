@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { checkMaintainerFresh, checkOriginAndCsrf, type Auth } from "../src/auth.ts";
 import { allAudit } from "../src/audit.ts";
-import { DAY, sha256 } from "../src/util.ts";
-import { makeEnv, MIN, type TestEnv } from "./helpers.ts";
+import { getMeta, setMeta } from "../src/db.ts";
+import { ApiError, DAY, sha256, utcDay } from "../src/util.ts";
+import { makeEnv, MIN, POLICY, type TestEnv } from "./helpers.ts";
 
 type DeviceTokens = { access_token: string; refresh_token: string; access_expires_at: string; refresh_expires_at: string; session_id: string };
 
@@ -158,16 +159,58 @@ describe("device flow sign-in", () => {
     });
   });
 
-  it("recheck-tier is limited to once per UTC day and promotes when eligible", async () => {
+  it("recheck-tier honors policy recheck_per_day, promotes when eligible, and rate-limits once exhausted (#37442)", async () => {
     const env = makeEnv();
+    const limit = Number(POLICY.tiers.recheck_per_day);
+    expect(limit).toBe(10);
     const t = await env.signIn(103, "late", { ageDays: 89 });
     expect(((await (await env.req("GET", "/api/v1/me", { token: t })).json()) as { tier: string }).tier).toBe("T0");
     env.clock.advance(13 * 3_600_000);
-    const r = await env.req("POST", "/api/v1/auth/recheck-tier", { token: t });
-    expect(await r.json()).toMatchObject({ tier: "T1", changed: true });
-    const r2 = await env.req("POST", "/api/v1/auth/recheck-tier", { token: t });
-    expect(r2.status).toBe(429);
-    expect(((await r2.json()) as { retry_after: number }).retry_after).toBeGreaterThan(0);
+    const first = await env.req("POST", "/api/v1/auth/recheck-tier", { token: t });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ tier: "T1", changed: true, recheck_after: null });
+    // Subsequent rechecks within the same UTC day succeed up to recheck_per_day.
+    for (let i = 2; i <= limit; i++) {
+      const res = await env.req("POST", "/api/v1/auth/recheck-tier", { token: t });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { tier: string; changed: boolean; recheck_after: string | null };
+      expect(body.tier).toBe("T1");
+      expect(body.changed).toBe(false);
+      expect(body.recheck_after).toBe(i < limit ? null : "2026-12-12T00:00:00.000Z");
+    }
+    const exhausted = await env.req("POST", "/api/v1/auth/recheck-tier", { token: t });
+    expect(exhausted.status).toBe(429);
+    const exhaustedBody = (await exhausted.json()) as { reason: string; retry_after: number };
+    expect(exhaustedBody.reason).toBe(`recheck-tier-${limit}-per-day`);
+    expect(exhaustedBody.retry_after).toBeGreaterThan(0);
+  });
+
+  it("recheck-tier releases its reserved slot on GitHub fetch failure and handles legacy ISO meta values (#37442)", async () => {
+    const policy = structuredClone(POLICY);
+    (policy.tiers as Record<string, unknown>).recheck_per_day = 2;
+    const env = makeEnv({ policy });
+    const t = await env.signIn(104, "flaky", { ageDays: 400 });
+    const key = `recheck:104:${utcDay(env.clock.now())}`;
+
+    // Failed first fetch deletes the meta row (count 1 -> 0).
+    vi.spyOn(env.gh, "fetchUser").mockRejectedValueOnce(new ApiError("unavailable", "gh-down"));
+    expect((await env.req("POST", "/api/v1/auth/recheck-tier", { token: t })).status).toBe(503);
+    expect(getMeta(env.ctx.db, key)).toBeUndefined();
+
+    // Legacy non-numeric ISO timestamp value counts as 1 used slot (upgrade safety).
+    setMeta(env.ctx.db, key, env.clock.now().toISOString());
+    // Failed second fetch decrements back to 1 rather than deleting the existing slot.
+    vi.spyOn(env.gh, "fetchUser").mockRejectedValueOnce(new ApiError("unavailable", "gh-down"));
+    expect((await env.req("POST", "/api/v1/auth/recheck-tier", { token: t })).status).toBe(503);
+    expect(getMeta(env.ctx.db, key)).toBe("1");
+
+    // Second slot still succeeds and exhausts the 2/day allowance; third is rejected.
+    const ok = await env.req("POST", "/api/v1/auth/recheck-tier", { token: t });
+    expect(ok.status).toBe(200);
+    expect(getMeta(env.ctx.db, key)).toBe("2");
+    const over = await env.req("POST", "/api/v1/auth/recheck-tier", { token: t });
+    expect(over.status).toBe(429);
+    expect((await over.json()) as { reason: string }).toMatchObject({ reason: "recheck-tier-2-per-day" });
   });
 
   it("maintainer checks: role + roster + 15 min freshness + Origin/CSRF for cookies", async () => {
