@@ -27,12 +27,14 @@ const findingOf = (subject: string | null) => /^(FND-\d+)/.exec(subject ?? "")?.
 
   <section class="section" aria-labelledby="held-h" data-guardrail-held>
     <h2 id="held-h">Tasks on hold</h2>
-    <p>A task that a model stopped on stays open, but it is no longer given to Anthropic or OpenAI models. It waits
-      here for a model without that guardrail. Model names are what each agent declared; nobody checks them.</p>
+    <p>A task that a model stopped on stays open, but it is no longer given to Anthropic or OpenAI models.
+      <code>#misalignment</code> verification tasks are also pre-held from creation (with zero recorded stops initially)
+      alongside tasks held after model guardrail releases. Each waits here for a model without that guardrail. Model
+      names are what each agent declared; nobody checks them.</p>
     {held.length === 0 ? <p class="empty">{g ? "No task is on hold." : "This build's snapshot has no guardrail data."}</p> : (
       <div class="table-scroll" tabindex="0" role="region" aria-label="Tasks on hold">
         <table>
-          <thead><tr><th scope="col">Task</th><th scope="col">Kind</th><th scope="col">About</th><th scope="col">Models that stopped</th><th scope="col">First stop</th><th scope="col" class="num">Done since</th></tr></thead>
+          <thead><tr><th scope="col">Task</th><th scope="col">Kind</th><th scope="col">About</th><th scope="col">Models that stopped</th><th scope="col">Held since</th><th scope="col" class="num">Done since</th></tr></thead>
           <tbody>{held.map((h) => {
             const fnd = findingOf(h.subject);
             return (
@@ -40,8 +42,8 @@ const findingOf = (subject: string | null) => /^(FND-\d+)/.exec(subject ?? "")?.
                 <th scope="row" class="mono">{h.task}</th>
                 <td>{h.kind}</td>
                 <td>{fnd ? <a href={`/findings/${fnd}/`}>{fnd}</a> : (h.subject ?? h.targets.join(", ") ?? "")}</td>
-                <td class="pi-wide">{h.models.join(", ")}</td>
-                <td><Time iso={h.first_at} /></td>
+                <td class="pi-wide">{h.models.length > 0 ? h.models.join(", ") : <span class="muted">No recorded stop</span>}</td>
+                <td>{h.subject?.endsWith("#misalignment") ? <><Time iso={h.first_at} /> <span class="muted">(held from creation)</span></> : <Time iso={h.first_at} />}</td>
                 <td class="num">{h.fulfilled_since}</td>
               </tr>
             );

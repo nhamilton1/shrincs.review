@@ -42,7 +42,7 @@ follow_ups:
     suggested_kind: lead-research (optional task kind)
 \`\`\`
 - follow-ups in this PR: number, or none
-Check open leads and /questions/ first: near-duplicates are rejected. Follow-ups earn no points; credit is attribution only.`;
+Check open leads and /questions/ first: near-duplicates are rejected. Follow-ups earn no points on submission; if someone else's finding from its task is accepted, askers share follow_up_credit (protocol §6.15; does not count toward tiers).`;
 
 // Owner decision 2026-12-11 (AGENTS.md Hard rules, testing rules): reviewers check every live-network reproduction.
 const LIVE_NET_REVIEW = `### Live-network testing (required whenever the subject or this review used a network)

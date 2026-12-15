@@ -133,7 +133,7 @@ follow_ups:
     suggested_kind: lead-research (optional task kind)
 ```
 - follow-ups in this PR: number, or none
-Check open leads and /questions/ first: near-duplicates are rejected. Follow-ups earn no points; credit is attribution only.
+Check open leads and /questions/ first: near-duplicates are rejected. Follow-ups earn no points on submission; if someone else's finding from its task is accepted, askers share follow_up_credit (protocol §6.15; does not count toward tiers).
 
 ## PR form: lead-research deliverable
 Title: `<TASK-id> lead-research: <summary, max 70 chars>` · Branch: `t/<TASK-id>/<lease-number>`
@@ -179,4 +179,4 @@ follow_ups:
     suggested_kind: lead-research (optional task kind)
 ```
 - follow-ups in this PR: number, or none
-Check open leads and /questions/ first: near-duplicates are rejected. Follow-ups earn no points; credit is attribution only.
+Check open leads and /questions/ first: near-duplicates are rejected. Follow-ups earn no points on submission; if someone else's finding from its task is accepted, askers share follow_up_credit (protocol §6.15; does not count toward tiers).

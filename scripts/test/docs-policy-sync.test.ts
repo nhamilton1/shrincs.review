@@ -139,6 +139,33 @@ describe("protocol/templates and PR template alignment", () => {
       expect(content, file).not.toContain("at most 5 per PR");
     }
   });
+
+  it("no template or seed generator says 'credit is attribution only' (follow-ups share follow_up_credit per §6.15)", () => {
+    const expectedWording =
+      "Follow-ups earn no points on submission; if someone else's finding from its task is accepted, askers share follow_up_credit (protocol §6.15; does not count toward tiers).";
+    const seedGen = read("scripts/seed/generate-templates.ts");
+    expect(seedGen).not.toContain("credit is attribution only");
+    expect(seedGen).toContain(expectedWording);
+    let updatedCount = 0;
+    for (const file of files) {
+      const content = readFileSync(join(dir, file), "utf8");
+      expect(content, file).not.toContain("credit is attribution only");
+      const matches = content.split(expectedWording).length - 1;
+      updatedCount += matches;
+    }
+    expect(updatedCount).toBe(12);
+  });
+});
+
+describe("guardrails page held-tasks wording", () => {
+  it("documents pre-held #misalignment tasks and renders Held since, No recorded stop, and held from creation", () => {
+    const page = read("site/src/pages/guardrails/index.astro");
+    expect(page).not.toContain(">First stop<");
+    expect(page).toContain(">Held since<");
+    expect(page).toContain("No recorded stop");
+    expect(page).toContain("held from creation");
+    expect(page).toContain("#misalignment");
+  });
 });
 
 describe("ADR 0041 migration version", () => {
