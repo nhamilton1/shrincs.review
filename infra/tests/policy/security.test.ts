@@ -163,7 +163,7 @@ describe("runner isolation in IaC (03 §2.3 B, §3.1)", () => {
   });
 });
 
-describe("sensitive-changes EventBridge rule (03 §2.3 G; narrowed by the operator 2026-12-10)", () => {
+describe("sensitive-changes EventBridge rule (03 §2.3 G; narrowed by the operator 2026-12-10, changes only since 2026-12-15)", () => {
   const obs = read(`${INFRA}modules/observability/main.tf`);
   const rule = resources(obs, "aws_cloudwatch_event_rule").find((b) => b.name === "sensitive_changes");
   const KMS_CONTROL = [
@@ -175,25 +175,27 @@ describe("sensitive-changes EventBridge rule (03 §2.3 G; narrowed by the operat
   type Branch = Record<string, unknown[]>;
   const pattern = jsonencodeLiteral(rule?.body ?? "") as { "detail-type": unknown[]; detail: Branch & { $or?: Branch[] } };
 
-  // The subset of EventBridge matching this pattern uses: exact strings, `anything-but: {prefix}`, and `$or` in `detail`.
-  const fieldMatches = (allowed: unknown[], v: string) =>
-    allowed.some((a) => {
-      if (typeof a === "string") return a === v;
+  // The subset of EventBridge matching this pattern uses: exact strings and booleans, `anything-but: {prefix}`, and `$or`
+  // in `detail`. A field the event lacks never matches.
+  const fieldMatches = (allowed: unknown[], v: string | boolean | undefined) =>
+    v !== undefined && allowed.some((a) => {
+      if (typeof a === "string" || typeof a === "boolean") return a === v;
+      if (typeof v !== "string") return false;
       const prefix = (a as { "anything-but"?: { prefix?: unknown } })["anything-but"]?.prefix;
       return typeof prefix === "string" && !v.startsWith(prefix);
     });
-  const matches = (eventSource: string, eventName: string) => {
-    const d: Record<string, string> = { eventSource, eventName };
+  const matches = (eventSource: string, eventName: string, readOnly = false) => {
+    const d: Record<string, string | boolean> = { eventSource, eventName, readOnly };
     const branches = pattern.detail.$or ?? [pattern.detail];
-    return fieldMatches(pattern["detail-type"], "AWS API Call via CloudTrail") && branches.some((b) => Object.entries(b).every(([k, allowed]) => fieldMatches(allowed, d[k] ?? "")));
+    return fieldMatches(pattern["detail-type"], "AWS API Call via CloudTrail") && branches.some((b) => Object.entries(b).every(([k, allowed]) => fieldMatches(allowed, d[k])));
   };
 
-  it("is exactly the operator's pattern: detail-type plus detail.$or (non-KMS non-Get*, KMS control plane only)", () => {
+  it("is exactly the operator's pattern: detail-type plus detail.$or (non-KMS mutating non-Get*, KMS control plane only)", () => {
     expect(pattern).toEqual({
       "detail-type": ["AWS API Call via CloudTrail"],
       detail: {
         $or: [
-          { eventSource: OTHER, eventName: [{ "anything-but": { prefix: "Get" } }] },
+          { eventSource: OTHER, eventName: [{ "anything-but": { prefix: "Get" } }], readOnly: [false] },
           { eventSource: ["kms.amazonaws.com"], eventName: KMS_CONTROL },
         ],
       },
@@ -211,5 +213,15 @@ describe("sensitive-changes EventBridge rule (03 §2.3 G; narrowed by the operat
       expect(matches(s, "PutRolePolicy"), s).toBe(true);
     }
     expect(matches("s3.amazonaws.com", "PutBucketPolicy")).toBe(false);
+  });
+
+  it("read-only calls never alert: CloudTrail searches and IAM listings were 856 of 1,481 alert emails (2026-12-13..15)", () => {
+    expect(matches("cloudtrail.amazonaws.com", "LookupEvents", true)).toBe(false);
+    for (const n of ["ListAttachedRolePolicies", "ListRolePolicies", "ListRoles", "ListPolicies"]) expect(matches("iam.amazonaws.com", n, true), n).toBe(false);
+    for (const n of ["ListHostedZones", "ListResourceRecordSets"]) expect(matches("route53.amazonaws.com", n, true), n).toBe(false);
+    // Changes still alert, including turning off the trail or the detector.
+    for (const [s, n] of [["cloudtrail.amazonaws.com", "StopLogging"], ["cloudtrail.amazonaws.com", "DeleteTrail"], ["guardduty.amazonaws.com", "DeleteDetector"], ["route53.amazonaws.com", "ChangeResourceRecordSets"], ["iam.amazonaws.com", "CreateAccessKey"]] as const) {
+      expect(matches(s, n), `${s} ${n}`).toBe(true);
+    }
   });
 });

@@ -30,8 +30,10 @@ locals {
 
   # ALERT markers (api/src/autoreview.ts, infra/lambdas/auto-reviewer/handler.ts) -> metric -> alarm.
   alerts = {
-    "auto-review-failed"           = { metric = "AutoReviewFailed", lambda = true }
-    "auto-review-budget-exhausted" = { metric = "AutoReviewBudgetExhausted", lambda = false }
+    # sustained: one failed job is logged and stays queued for backfill, so alarm only when failures persist (6 of
+    # the last 12 five-minute periods). It flapped 42 times in 48 hours at 1 of 1. Budget exhaustion alarms at once.
+    "auto-review-failed"           = { metric = "AutoReviewFailed", lambda = true, sustained = true }
+    "auto-review-budget-exhausted" = { metric = "AutoReviewBudgetExhausted", lambda = false, sustained = false }
   }
 }
 
@@ -171,13 +173,15 @@ resource "aws_cloudwatch_metric_alarm" "alert" {
   metric_name         = each.value.metric
   statistic           = "Sum"
   period              = 300
-  evaluation_periods  = 1
+  evaluation_periods  = each.value.sustained ? 12 : 1
+  datapoints_to_alarm = each.value.sustained ? 6 : 1
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
   alarm_actions       = [var.alerts_topic_arn]
 }
 
+# Same sustained window as the other Lambda error alarms (modules/observability): 6 of the last 12 five-minute periods.
 resource "aws_cloudwatch_metric_alarm" "errors" {
   alarm_name          = "${local.fn_name}-errors"
   alarm_description   = "auto-reviewer invocation errors (ADR 0035)."
@@ -186,7 +190,8 @@ resource "aws_cloudwatch_metric_alarm" "errors" {
   dimensions          = { FunctionName = aws_lambda_function.auto_reviewer.function_name }
   statistic           = "Sum"
   period              = 300
-  evaluation_periods  = 1
+  evaluation_periods  = 12
+  datapoints_to_alarm = 6
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"

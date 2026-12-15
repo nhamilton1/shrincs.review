@@ -262,6 +262,8 @@ resource "aws_sns_topic_subscription" "forwarder" {
   depends_on = [aws_lambda_permission.sns]
 }
 
+# Sustained errors only (6 of the last 12 five-minute periods). Its email goes through this forwarder, so at 1 of 1
+# every burst of SES throttling flapped it and queued more mail behind the same quota (15 alarms, 2026-12-13..15).
 resource "aws_cloudwatch_metric_alarm" "forwarder_errors" {
   count               = var.alarm_topic_arn == "" ? 0 : 1
   alarm_name          = "${local.fn}-errors"
@@ -270,7 +272,8 @@ resource "aws_cloudwatch_metric_alarm" "forwarder_errors" {
   dimensions          = { FunctionName = aws_lambda_function.forwarder.function_name }
   statistic           = "Sum"
   period              = 300
-  evaluation_periods  = 1
+  evaluation_periods  = 12
+  datapoints_to_alarm = 6
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"

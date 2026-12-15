@@ -14,6 +14,13 @@ locals {
     "api-worker-failed"   = { metric = "ApiWorkerFailed" }
     "api-shutdown-failed" = { metric = "ApiShutdownFailed" }
   }
+
+  # Per-invocation Lambda errors and throttles alarm only when they persist: at least 6 of the last 12 five-minute
+  # periods (half an hour). With 1 of 1, single failed items and retried throttles flapped these alarms ALARM/OK up
+  # to 100 times in 48 hours, and every flap was an email (2026-12-13..15). A function that keeps failing still alarms
+  # within 30 minutes, and stays in ALARM (one email) through short gaps.
+  sustained_periods    = 12
+  sustained_datapoints = 6
 }
 
 resource "aws_sns_topic" "alerts" {
@@ -79,7 +86,8 @@ resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
   dimensions          = { FunctionName = each.value }
   statistic           = "Sum"
   period              = 300
-  evaluation_periods  = 1
+  evaluation_periods  = local.sustained_periods
+  datapoints_to_alarm = local.sustained_datapoints
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
@@ -94,7 +102,8 @@ resource "aws_cloudwatch_metric_alarm" "lambda_throttles" {
   dimensions          = { FunctionName = each.value }
   statistic           = "Sum"
   period              = 300
-  evaluation_periods  = 1
+  evaluation_periods  = local.sustained_periods
+  datapoints_to_alarm = local.sustained_datapoints
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
@@ -108,7 +117,8 @@ resource "aws_cloudwatch_metric_alarm" "webhook_throttles" {
   dimensions          = { FunctionName = var.webhook_function_name }
   statistic           = "Sum"
   period              = 300
-  evaluation_periods  = 1
+  evaluation_periods  = local.sustained_periods
+  datapoints_to_alarm = local.sustained_datapoints
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
@@ -254,16 +264,17 @@ resource "aws_cloudwatch_metric_alarm" "health" {
   dimensions          = { HealthCheckId = each.value }
   statistic           = "Minimum"
   period              = 60
-  evaluation_periods  = 3
+  evaluation_periods  = 5
   threshold           = 1
   comparison_operator = "LessThanThreshold"
-  alarm_actions       = [aws_sns_topic.alerts.arn]
-  ok_actions          = [aws_sns_topic.alerts.arn]
+  # ALARM only: an outage of 5 minutes or more. Short failed checks (deploys, restarts) flapped this alarm 31 times in
+  # 48 hours, and the OK action doubled the mail. Recovery shows on the alarm itself.
+  alarm_actions = [aws_sns_topic.alerts.arn]
 }
 
 # ---------------------------------------------------------------- sensitive control-plane changes (CloudTrail)
 
-# Two branches (`$or`): every non-`Get*` call to IAM, Route 53, Route 53 Domains, CloudTrail and GuardDuty, and only the
+# Two branches (`$or`): every mutating (`readOnly: false`) non-`Get*` call to IAM, Route 53, Route 53 Domains, CloudTrail and GuardDuty, and only the
 # KMS control-plane calls below. KMS data-plane calls (Decrypt, Sign, GenerateDataKey, Encrypt, ...) are not alerts:
 # they run on every API request and emailed ops on each one, which used up the SES sandbox quota (200/day) and so
 # also stopped real alarms. This matches the rule the operator narrowed by hand on 2026-12-10 (README).
@@ -285,6 +296,9 @@ resource "aws_cloudwatch_event_rule" "sensitive_changes" {
           eventName = [
             { "anything-but" = { prefix = "Get" } },
           ]
+          # Changes only. Read-only calls such as cloudtrail:LookupEvents and iam:List* also reach EventBridge; every
+          # CloudTrail search an operator ran was an email per page (856 of 1,481 alert mails, 2026-12-13..15).
+          readOnly = [false]
         },
         {
           eventSource = ["kms.amazonaws.com"]
