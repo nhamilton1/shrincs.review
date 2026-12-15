@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import * as Result from "effect/Result";
 import { describe, expect, it } from "vitest";
 import { ADDED_REGULAR, classify, EVIDENCE_PATH, GRAPH_PATH, parseRawZ, RECORD_PATH } from "../src/scope.ts";
 
@@ -33,7 +34,15 @@ describe("record scope matches ci.yml's merge-group classification (ADR 5098)", 
 
   it("parses NUL-separated raw output", () => {
     const out = `${add("reviews/REV-000001.md").meta}\0reviews/REV-000001.md\0${add("a b/c").meta}\0a b/c\0`;
-    expect(parseRawZ(out).map((c) => c.path)).toEqual(["reviews/REV-000001.md", "a b/c"]);
-    expect(() => parseRawZ("x\0")).toThrow();
+    const parsed = parseRawZ(out);
+    expect(Result.isSuccess(parsed)).toBe(true);
+    if (Result.isSuccess(parsed)) {
+      expect(parsed.success.map((c) => c.path)).toEqual(["reviews/REV-000001.md", "a b/c"]);
+    }
+    const bad = parseRawZ("x\0");
+    expect(Result.isFailure(bad)).toBe(true);
+    if (Result.isFailure(bad)) {
+      expect(bad.failure._tag).toBe("TrainScope.ParseError");
+    }
   });
 });

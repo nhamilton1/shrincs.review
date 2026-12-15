@@ -3,10 +3,28 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
+import { TestClock } from "effect/testing";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import type { Batch } from "../src/batch.ts";
 import type { GqlPull } from "../src/candidates.ts";
-import type { GitHub } from "../src/github.ts";
-import { Train, type CheckRunner, type CycleReport, type StateSink, type VerdictFn } from "../src/train.ts";
+import type { CheckOutcome } from "../src/checks.ts";
+import { TrainGit } from "../src/git.ts";
+import { TrainGitHub, type RateLimit } from "../src/github.ts";
+import {
+  CheckRunner,
+  StateSink,
+  Train,
+  TrainConfigService,
+  VerdictProvider,
+  type TrainConfig,
+  type VerdictDecision,
+} from "../src/train.ts";
 
 const root = mkdtempSync(join(tmpdir(), "train-cycle-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -61,40 +79,117 @@ function pull(p: number, over: Partial<GqlPull> = {}): GqlPull {
 }
 
 /** GraphQL by query shape: the open-PR scan, the per-number refresh and the hold query. */
-function fakeGitHub(pulls: () => GqlPull[], queueEntries = () => 0, enqueuedAt = () => new Date().toISOString()): GitHub {
-  return {
-    spent: 0,
-    lastRate: undefined,
-    async graphql(query: string) {
-      if (query.includes("mergeQueue")) return { repository: { mergeQueue: { entries: { totalCount: queueEntries(), nodes: queueEntries() ? [{ enqueuedAt: enqueuedAt() }] : [] } } } };
-      if (query.includes("pullRequests(states: OPEN")) return { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: "" }, nodes: pulls() } } };
-      const repo: Record<string, GqlPull> = {};
-      for (const p of pulls()) if (query.includes(`p${p.number}: pullRequest`)) repo[`p${p.number}`] = { ...p, state: "OPEN" };
-      return { repository: repo };
-    },
-    async gitEnv() {
-      return {};
-    },
-  } as unknown as GitHub;
+function fakeGitHubLayer(
+  pulls: () => GqlPull[],
+  opts: {
+    queueEntries?: () => number;
+    enqueuedAt?: () => string;
+    lastRate?: RateLimit;
+    rest?: (path: string) => unknown;
+    graphql?: (query: string) => unknown;
+  } = {},
+) {
+  return Layer.succeed(
+    TrainGitHub.Service,
+    TrainGitHub.Service.of({
+      graphql: <T>(query: string) =>
+        Effect.sync(() => {
+          if (opts.graphql) return opts.graphql(query) as T;
+          if (query.includes("mergeQueue")) {
+            const count = opts.queueEntries?.() ?? 0;
+            return {
+              repository: {
+                mergeQueue: {
+                  entries: {
+                    totalCount: count,
+                    nodes: count ? [{ enqueuedAt: opts.enqueuedAt?.() ?? new Date().toISOString() }] : [],
+                  },
+                },
+              },
+            } as T;
+          }
+          if (query.includes("pullRequests(states: OPEN")) {
+            return { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: "" }, nodes: pulls() } } } as T;
+          }
+          const repo: Record<string, GqlPull> = {};
+          for (const p of pulls()) if (query.includes(`p${p.number}: pullRequest`)) repo[`p${p.number}`] = { ...p, state: "OPEN" };
+          return { repository: repo } as T;
+        }),
+      rest: <T>(path: string) =>
+        Effect.sync(() => {
+          if (!opts.rest) throw new Error(`unexpected rest call: ${path}`);
+          return opts.rest(path) as T;
+        }),
+      gitEnv: () => Effect.succeed({}),
+      stats: () => Effect.succeed({ spent: 0, lastRate: opts.lastRate, rateLimitWaits: 0, restCalls: 0 }),
+    }),
+  );
 }
 
 const states: [number, string][] = [];
-const sink: StateSink = { report: async (_r: CycleReport) => {}, prState: async (pr, st) => void states.push([pr, st]) };
-const pass: CheckRunner = async () => ({ ok: true, steps: [{ name: "validate", ok: true, code: 0, ms: 1, tail: "" }] });
-const allGreen: VerdictFn = async (prs) => new Map(prs.map((p) => [p.number, { conclusion: "success" as const, reasons: ["ok"] }]));
-const cfg = (mode: "dry-run" | "live") => ({
-  mode, owner: "o", name: "r", base: "main", mirrorDir: join(work, "mirror.git"), workDir: work, maxBatch: 100, remoteUrl: remote,
+const sinkLayer = Layer.succeed(
+  StateSink,
+  StateSink.of({
+    report: () => Effect.void,
+    prState: (pr, st) => Effect.sync(() => void states.push([pr, st])),
+  }),
+);
+const passOutcome: CheckOutcome = { ok: true, steps: [{ name: "validate", ok: true, code: 0, ms: 1, tail: "" }] };
+const passLayer = Layer.succeed(CheckRunner, CheckRunner.of({ run: () => Effect.succeed(passOutcome) }));
+const allGreenLayer = Layer.succeed(
+  VerdictProvider,
+  VerdictProvider.of({
+    evaluate: (prs) => Effect.succeed(new Map(prs.map((p) => [p.number, { conclusion: "success" as const, reasons: ["ok"] }]))),
+  }),
+);
+
+const cfg = (mode: "dry-run" | "live", over: Partial<TrainConfig> = {}): TrainConfig => ({
+  mode,
+  owner: "o",
+  name: "r",
+  base: "main",
+  mirrorDir: join(work, "mirror.git"),
+  workDir: work,
+  maxBatch: 100,
+  remoteUrl: remote,
   identity: { name: "train[bot]", email: "train@e" },
+  ...over,
 });
+
+function makeTrainLayer(
+  config: TrainConfig,
+  ghLayer: Layer.Layer<TrainGitHub.Service>,
+  opts: {
+    checks?: Layer.Layer<CheckRunner>;
+    verdict?: Layer.Layer<VerdictProvider> | null;
+  } = {},
+) {
+  const baseDeps = Layer.mergeAll(
+    Layer.succeed(TrainConfigService, config),
+    TrainGit.layer(config.mirrorDir),
+    ghLayer,
+    opts.checks ?? passLayer,
+    sinkLayer,
+  );
+  const fullDeps = opts.verdict === null
+    ? baseDeps
+    : Layer.mergeAll(baseDeps, opts.verdict ?? allGreenLayer);
+  return Train.layer.pipe(Layer.provide(fullDeps));
+}
 
 beforeEach(() => void (states.length = 0));
 
 describe("Train.cycle (ADR 5098)", () => {
   it("with holdForQueue it holds while GitHub's queue has entries", async () => {
     const base = setup([1, 2]);
-    const t = new Train({ ...cfg("live"), holdForQueue: true }, fakeGitHub(() => [pull(1), pull(2)], () => 3), pass, sink, allGreen);
-    await t.ensureMirror();
-    const r = await t.cycle();
+    const layer = makeTrainLayer(cfg("live", { holdForQueue: true }), fakeGitHubLayer(() => [pull(1), pull(2)], { queueEntries: () => 3 }));
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
     expect(r.held).toBe("github-queue-has-3-entries");
     expect(r.batch).toBeUndefined();
     expect(g(remote, "rev-parse", "main")).toBe(base);
@@ -102,40 +197,65 @@ describe("Train.cycle (ADR 5098)", () => {
 
   it("by default it pushes while GitHub's queue has entries, and yields once the head of that queue has waited too long", async () => {
     const base = setup([1, 2]);
-    let enqueued = new Date(Date.now() - 5 * 60_000).toISOString();
+    const startMs = Date.parse("2026-12-15T12:00:00Z");
+    let enqueued = new Date(startMs - 5 * 60_000).toISOString();
     let open = [pull(1)];
-    const t = new Train({ ...cfg("live"), queueStarveMs: 20 * 60_000 }, fakeGitHub(() => open, () => 1, () => enqueued), pass, sink, allGreen);
-    await t.ensureMirror();
-    const r = await t.cycle();
-    expect(r.held).toBeUndefined();
-    expect(r.pushed).toMatchObject({ prs: [1], dryRun: false });
-    const after = g(remote, "rev-parse", "main");
+    const layer = makeTrainLayer(
+      cfg("live", { queueStarveMs: 20 * 60_000 }),
+      fakeGitHubLayer(() => open, { queueEntries: () => 1, enqueuedAt: () => enqueued }),
+    ).pipe(Layer.merge(TestClock.layer()));
+
+    const { first, after, held } = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(startMs);
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const first = yield* t.cycle();
+        const after = g(remote, "rev-parse", "main");
+        // The same entry has now waited 25 minutes: the train yields to it.
+        enqueued = new Date(startMs - 25 * 60_000).toISOString();
+        open = [pull(2)];
+        const held = yield* t.cycle();
+        return { first, after, held };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(first.held).toBeUndefined();
+    expect(first.pushed).toMatchObject({ prs: [1], dryRun: false });
     expect(after).not.toBe(base);
-    // The same entry has now waited 25 minutes: the train yields to it.
-    enqueued = new Date(Date.now() - 25 * 60_000).toISOString();
-    open = [pull(2)];
-    const held = await t.cycle();
     expect(held.held).toBe("github-queue-entry-waiting-25-min");
     expect(g(remote, "rev-parse", "main")).toBe(after);
   });
 
   it("dry-run builds and checks a batch but never pushes", async () => {
     const base = setup([1, 2]);
-    const t = new Train(cfg("dry-run"), fakeGitHub(() => [pull(1), pull(2)]), pass, sink, allGreen);
-    await t.ensureMirror();
-    const r = await t.cycle();
-    expect(r.pushed).toMatchObject({ prs: [1, 2], dryRun: true });
+    const layer = makeTrainLayer(cfg("dry-run"), fakeGitHubLayer(() => [pull(1), pull(2)]));
+    const { r1, r2 } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const r1 = yield* t.cycle();
+        const r2 = yield* t.cycle();
+        return { r1, r2 };
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r1.pushed).toMatchObject({ prs: [1, 2], dryRun: true });
     expect(g(remote, "rev-parse", "main")).toBe(base);
     expect(states).toEqual([[1, "would-merge"], [2, "would-merge"]]);
     // Already reported: not batched again while it stays open.
-    expect((await t.cycle()).candidates).toBe(0);
+    expect(r2.candidates).toBe(0);
   });
 
   it("live pushes one merge commit per PR, a fast-forward of main, with each PR head as a parent", async () => {
     const base = setup([1, 2, 3]);
-    const t = new Train(cfg("live"), fakeGitHub(() => [pull(1), pull(2), pull(3)]), pass, sink, allGreen);
-    await t.ensureMirror();
-    const r = await t.cycle();
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2), pull(3)]));
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
     expect(r.pushed).toMatchObject({ prs: [1, 2, 3], dryRun: false });
     const tip = g(remote, "rev-parse", "main");
     expect(tip).toBe(r.pushed!.tip);
@@ -147,16 +267,45 @@ describe("Train.cycle (ADR 5098)", () => {
   it("a PR the merge-group gate refuses is left out and the rest is rebuilt, re-checked and pushed in the same cycle", async () => {
     const base = setup([1, 2, 3]);
     const asked: number[][] = [];
-    const verdict: VerdictFn = async (prs) => {
-      asked.push(prs.map((p) => p.number));
-      return new Map(prs.map((p) => [p.number, p.number === 2 ? { conclusion: "failure" as const, reasons: ["lease-invalid"] } : { conclusion: "success" as const, reasons: ["ok"] }]));
-    };
+    const verdictLayer = Layer.succeed(
+      VerdictProvider,
+      VerdictProvider.of({
+        evaluate: (prs) =>
+          Effect.sync(() => {
+            asked.push(prs.map((p) => p.number));
+            return new Map<number, VerdictDecision>(
+              prs.map((p) => [
+                p.number,
+                p.number === 2
+                  ? { conclusion: "failure", reasons: ["lease-invalid"] }
+                  : { conclusion: "success", reasons: ["ok"] },
+              ]),
+            );
+          }),
+      }),
+    );
     let checked = 0;
-    const checks: CheckRunner = async (b) => { checked++; return pass(b); };
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: () => Effect.sync(() => {
+          checked++;
+          return passOutcome;
+        }),
+      }),
+    );
     const parkFile = join(work, "parked.json");
-    const t = new Train({ ...cfg("live"), parkFile }, fakeGitHub(() => [pull(1), pull(2), pull(3)]), checks, sink, verdict);
-    await t.ensureMirror();
-    const first = await t.cycle();
+    const firstLayer = makeTrainLayer(cfg("live", { parkFile }), fakeGitHubLayer(() => [pull(1), pull(2), pull(3)]), {
+      checks: checksLayer,
+      verdict: verdictLayer,
+    });
+    const first = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(firstLayer)),
+    );
     expect(first.pushed).toMatchObject({ prs: [1, 3], dryRun: false });
     expect(first.batch?.verdict).toEqual({ failed: [2], unavailable: [] });
     expect(first.batch?.dropped).toContainEqual({ number: 2, reason: "gate-failed", detail: "merge-group gate: lease-invalid" });
@@ -165,31 +314,64 @@ describe("Train.cycle (ADR 5098)", () => {
     // What reached main is the rebuilt tree: PR 2's head is not in it.
     expect(g(remote, "rev-list", "--first-parent", "--count", `${base}..main`)).toBe("2");
     expect(() => g(remote, "merge-base", "--is-ancestor", heads.get(2)!, "main")).toThrow();
+
     // A restart keeps PR 2 parked (same head and gate): it is not offered again.
-    const again = new Train({ ...cfg("live"), parkFile }, fakeGitHub(() => [pull(2)]), checks, sink, verdict);
-    expect((await again.cycle()).candidates).toBe(0);
+    const secondLayer = makeTrainLayer(cfg("live", { parkFile }), fakeGitHubLayer(() => [pull(2)]), {
+      checks: checksLayer,
+      verdict: verdictLayer,
+    });
+    const second = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        return yield* t.cycle();
+      }).pipe(Effect.provide(secondLayer)),
+    );
+    expect(second.candidates).toBe(0);
     expect(asked).toHaveLength(1);
   });
 
   it("when the gate refuses every PR nothing is pushed", async () => {
     const base = setup([1]);
-    const verdict: VerdictFn = async (prs) => new Map(prs.map((p) => [p.number, { conclusion: "failure" as const, reasons: ["no-lease"] }]));
-    const t = new Train(cfg("live"), fakeGitHub(() => [pull(1)]), pass, sink, verdict);
-    await t.ensureMirror();
-    expect((await t.cycle()).pushed).toBeUndefined();
+    const verdictLayer = Layer.succeed(
+      VerdictProvider,
+      VerdictProvider.of({
+        evaluate: (prs) => Effect.succeed(new Map(prs.map((p) => [p.number, { conclusion: "failure" as const, reasons: ["no-lease"] }]))),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1)]), { verdict: verdictLayer });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r.pushed).toBeUndefined();
     expect(g(remote, "rev-parse", "main")).toBe(base);
   });
 
   it("a check failure that names a record drops that PR only, and the rest is checked again and pushed", async () => {
     setup([1, 2, 3]);
     let calls = 0;
-    const checks: CheckRunner = async () => {
-      calls++;
-      return calls === 1 ? { ok: false, steps: [{ name: "validate", ok: false, code: 1, ms: 1, tail: "error reviews/REV-000002.md: bad front matter" }] } : await pass({} as never);
-    };
-    const t = new Train(cfg("live"), fakeGitHub(() => [pull(1), pull(2), pull(3)]), checks, sink, allGreen);
-    await t.ensureMirror();
-    const r = await t.cycle();
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: () => Effect.sync(() => {
+          calls++;
+          return calls === 1
+            ? { ok: false, steps: [{ name: "validate" as const, ok: false, code: 1, ms: 1, tail: "error reviews/REV-000002.md: bad front matter" }] }
+            : passOutcome;
+        }),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2), pull(3)]), { checks: checksLayer });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
     expect(calls).toBe(2);
     expect(r.batch?.dropped).toEqual([{ number: 2, reason: "checks-failed", detail: "failed the record-group checks" }]);
     expect(r.pushed).toMatchObject({ prs: [1, 3] });
@@ -198,14 +380,27 @@ describe("Train.cycle (ADR 5098)", () => {
   it("never pushes a head that moved after the batch was built", async () => {
     const base = setup([1]);
     let moved = false;
-    const gh = fakeGitHub(() => [moved ? pull(1, { headRefOid: "f".repeat(40) }) : pull(1)]);
-    const checks: CheckRunner = async () => {
-      moved = true;
-      return pass({} as never);
-    };
-    const t = new Train(cfg("live"), gh, checks, sink, allGreen);
-    await t.ensureMirror();
-    const r = await t.cycle();
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: () => Effect.sync(() => {
+          moved = true;
+          return passOutcome;
+        }),
+      }),
+    );
+    const layer = makeTrainLayer(
+      cfg("live"),
+      fakeGitHubLayer(() => [moved ? pull(1, { headRefOid: "f".repeat(40) }) : pull(1)]),
+      { checks: checksLayer },
+    );
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
     expect(r.pushed).toBeUndefined();
     expect(r.batch?.dropped).toContainEqual({ number: 1, reason: "head-moved", detail: "changed before the push" });
     expect(g(remote, "rev-parse", "main")).toBe(base);
@@ -215,15 +410,28 @@ describe("Train.cycle (ADR 5098)", () => {
     const base = setup([1, 2, 3]);
     let moved = false;
     let checked = 0;
-    const gh = fakeGitHub(() => [pull(1), moved ? pull(2, { headRefOid: "f".repeat(40) }) : pull(2), pull(3)]);
-    const checks: CheckRunner = async () => {
-      checked++;
-      moved = true;
-      return pass({} as never);
-    };
-    const t = new Train(cfg("live"), gh, checks, sink, allGreen);
-    await t.ensureMirror();
-    const r = await t.cycle();
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: () => Effect.sync(() => {
+          checked++;
+          moved = true;
+          return passOutcome;
+        }),
+      }),
+    );
+    const layer = makeTrainLayer(
+      cfg("live"),
+      fakeGitHubLayer(() => [pull(1), moved ? pull(2, { headRefOid: "f".repeat(40) }) : pull(2), pull(3)]),
+      { checks: checksLayer },
+    );
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
     expect(r.pushed).toMatchObject({ prs: [1, 3], dryRun: false });
     expect(r.batch?.dropped).toContainEqual({ number: 2, reason: "head-moved", detail: "changed before the push" });
     expect(r.batch?.rebuilds).toBe(1);
@@ -235,51 +443,81 @@ describe("Train.cycle (ADR 5098)", () => {
   it("two live cycles in a row: pushed PRs are not rebuilt while GitHub still shows them open, new ones are", async () => {
     setup([1, 2, 3]);
     let open = [1, 2];
-    let clock = Date.parse("2026-12-14T12:00:00Z");
-    const gh = fakeGitHub(() => open.map((p) => pull(p)));
-    const t = new Train(cfg("live"), gh, pass, sink, allGreen, () => new Date(clock));
-    await t.ensureMirror();
-    expect((await t.cycle()).pushed?.prs).toEqual([1, 2]);
-    clock += 30_000;
-    open = [1, 2, 3]; // 1 and 2 not yet closed by GitHub's push processing; 3 is new
-    const second = await t.cycle();
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => open.map((p) => pull(p)))).pipe(
+      Layer.merge(TestClock.layer()),
+    );
+
+    const { first, second, third } = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-14T12:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const first = yield* t.cycle();
+        yield* TestClock.adjust(Duration.seconds(30));
+        open = [1, 2, 3]; // 1 and 2 not yet closed by GitHub's push processing; 3 is new
+        const second = yield* t.cycle();
+        yield* TestClock.adjust(Duration.minutes(11));
+        open = [1, 2, 3]; // still open ten minutes later: reported
+        const third = yield* t.cycle();
+        return { first, second, third };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(first.pushed?.prs).toEqual([1, 2]);
     expect(second.pushed?.prs).toEqual([3]);
     expect(second.batch?.dropped ?? []).toEqual([]);
-    clock += 11 * 60_000;
-    open = [1, 2, 3]; // still open ten minutes later: reported
-    const third = await t.cycle();
     expect(third.unconfirmed?.sort()).toEqual([1, 2, 3]);
     expect(third.candidates).toBe(0);
   });
 
   it("a poison PR the checks fail without naming it is bisected down and parked; the others still merge", async () => {
     setup([1, 2, 3, 4]);
-    const checks: CheckRunner = async (batch) => {
-      const bad = batch.entries.some((e) => e.number === 3);
-      return { ok: !bad, steps: [{ name: "validate", ok: !bad, code: bad ? 1 : 0, ms: 1, tail: bad ? "TypeError: something broke" : "" }] };
-    };
-    const t = new Train(cfg("live"), fakeGitHub(() => [pull(1), pull(2), pull(3), pull(4)]), checks, sink, allGreen);
-    await t.ensureMirror();
-    const merged: number[] = [];
-    for (let i = 0; i < 4; i++) merged.push(...((await t.cycle()).pushed?.prs ?? []));
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) => Effect.sync(() => {
+          const bad = batch.entries.some((e) => e.number === 3);
+          return { ok: !bad, steps: [{ name: "validate" as const, ok: !bad, code: bad ? 1 : 0, ms: 1, tail: bad ? "TypeError: something broke" : "" }] };
+        }),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2), pull(3), pull(4)]), { checks: checksLayer });
+    const { merged, final } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const merged: number[] = [];
+        for (let i = 0; i < 4; i++) merged.push(...((yield* t.cycle()).pushed?.prs ?? []));
+        const final = yield* t.cycle();
+        return { merged, final };
+      }).pipe(Effect.provide(layer)),
+    );
     expect(merged.sort()).toEqual([1, 2, 4]);
-    expect((await t.cycle()).candidates).toBe(0); // 3 stays parked until its head or gate changes
+    expect(final.candidates).toBe(0); // 3 stays parked until its head or gate changes
   });
 
   it("re-reads PRs that wait on a check: a PR that turns green without a new updatedAt is picked up", async () => {
     setup([1]);
     let green = false;
-    let clock = Date.parse("2026-12-14T12:00:00Z");
     const withoutRecordPr = (): GqlPull => {
       const p = pull(1);
-      p.commits.nodes[0]!.commit.checkSuites.nodes = p.commits.nodes[0]!.commit.checkSuites.nodes.filter((s) => s.app?.slug !== "github-actions");
-      return p;
+      return {
+        ...p,
+        commits: {
+          nodes: [{
+            commit: {
+              ...p.commits.nodes[0]!.commit,
+              checkSuites: {
+                nodes: p.commits.nodes[0]!.commit.checkSuites.nodes.filter((s) => s.app?.slug !== "github-actions"),
+              },
+            },
+          }],
+        },
+      };
     };
-    // The scan sees the PR once (same updatedAt every time); only a re-read by number sees the finished check.
     let scans = 0;
-    const gh = {
-      spent: 0, lastRate: undefined, async gitEnv() { return {}; },
-      async graphql(query: string) {
+    const ghLayer = fakeGitHubLayer(() => [], {
+      graphql: (query: string) => {
         if (query.includes("mergeQueue")) return { repository: { mergeQueue: { entries: { totalCount: 0 } } } };
         if (query.includes("pullRequests(states: OPEN")) {
           scans++;
@@ -287,72 +525,142 @@ describe("Train.cycle (ADR 5098)", () => {
         }
         return { repository: { p1: { ...(green ? pull(1) : withoutRecordPr()), state: "OPEN" } } };
       },
-    } as unknown as GitHub;
-    const t = new Train(cfg("live"), gh, pass, sink, allGreen, () => new Date(clock));
-    await t.ensureMirror();
-    expect((await t.cycle()).candidates).toBe(0);
-    green = true;
-    clock += 60_000;
-    expect((await t.cycle()).candidates).toBe(0); // within 5 minutes: not re-read yet
-    clock += 5 * 60_000;
-    expect((await t.cycle()).pushed?.prs).toEqual([1]);
+    });
+    const layer = makeTrainLayer(cfg("live"), ghLayer).pipe(Layer.merge(TestClock.layer()));
+
+    const { r1, r2, r3 } = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-14T12:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const r1 = yield* t.cycle();
+        green = true;
+        yield* TestClock.adjust(Duration.seconds(60));
+        const r2 = yield* t.cycle();
+        yield* TestClock.adjust(Duration.minutes(5));
+        const r3 = yield* t.cycle();
+        return { r1, r2, r3 };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(r1.candidates).toBe(0);
+    expect(r2.candidates).toBe(0); // within 5 minutes: not re-read yet
+    expect(r3.pushed?.prs).toEqual([1]);
   });
 
   it("caps PRs per hour", async () => {
     setup([1, 2, 3]);
-    let clock = Date.parse("2026-12-14T12:00:00Z");
-    const t = new Train({ ...cfg("dry-run"), maxPerHour: 2 }, fakeGitHub(() => [pull(1), pull(2), pull(3)]), pass, sink, allGreen, () => new Date(clock));
-    await t.ensureMirror();
-    expect((await t.cycle()).pushed?.prs).toEqual([1, 2]);
-    clock += 10 * 60_000;
-    expect((await t.cycle()).candidates).toBe(0);
-    clock += 51 * 60_000;
-    expect((await t.cycle()).pushed?.prs).toEqual([3]);
+    const layer = makeTrainLayer(cfg("dry-run", { maxPerHour: 2 }), fakeGitHubLayer(() => [pull(1), pull(2), pull(3)])).pipe(
+      Layer.merge(TestClock.layer()),
+    );
+
+    const { r1, r2, r3 } = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-14T12:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const r1 = yield* t.cycle();
+        yield* TestClock.adjust(Duration.minutes(10));
+        const r2 = yield* t.cycle();
+        yield* TestClock.adjust(Duration.minutes(51));
+        const r3 = yield* t.cycle();
+        return { r1, r2, r3 };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(r1.pushed?.prs).toEqual([1, 2]);
+    expect(r2.candidates).toBe(0);
+    expect(r3.pushed?.prs).toEqual([3]);
   });
 
   it("with a token that cannot see the gate's App (the queue App), confirms the gate over REST before batching", async () => {
     setup([1, 2]);
     const hidden = (p: number): GqlPull => {
       const x = pull(p);
-      x.commits.nodes[0]!.commit.checkSuites.nodes[0]!.app = null;
-      return x;
+      return {
+        ...x,
+        commits: {
+          nodes: [{
+            commit: {
+              ...x.commits.nodes[0]!.commit,
+              checkSuites: {
+                nodes: x.commits.nodes[0]!.commit.checkSuites.nodes.map((s, idx) => (idx === 0 ? { ...s, app: null } : s)),
+              },
+            },
+          }],
+        },
+      };
     };
-    const gh = fakeGitHub(() => [hidden(1), hidden(2)]);
     const asked: string[] = [];
-    (gh as unknown as { rest: unknown }).rest = async (path: string) => {
-      asked.push(path);
-      const sha = /commits\/([0-9a-f]{40})\//.exec(path)![1]!;
-      const n = sha === heads.get(1) ? 1 : 2;
-      // PR 2's newest gate run is someone else's.
-      return { check_runs: n === 1
-        ? [{ id: 10, status: "completed", conclusion: "success", external_id: "pr:1", app: { slug: "shrincs-review-bot" } }]
-        : [{ id: 20, status: "completed", conclusion: "success", external_id: "pr:2", app: { slug: "shrincs-review-bot" } }, { id: 21, status: "completed", conclusion: "success", external_id: "pr:2", app: { slug: "impostor" } }] };
-    };
-    const t = new Train(cfg("live"), gh, pass, sink, allGreen);
-    await t.ensureMirror();
-    const r = await t.cycle();
-    expect(r.pushed?.prs).toEqual([1]);
-    expect(r.gateRejected).toEqual([2]);
-    expect(asked.every((p) => p.includes("check_name=shrincs-gate"))).toBe(true);
+    const ghLayer = fakeGitHubLayer(() => [hidden(1), hidden(2)], {
+      rest: (path: string) => {
+        asked.push(path);
+        const sha = /commits\/([0-9a-f]{40})\//.exec(path)![1]!;
+        const num = sha === heads.get(1) ? 1 : 2;
+        return {
+          check_runs: num === 1
+            ? [{ id: 10, status: "completed", conclusion: "success", external_id: "pr:1", app: { slug: "shrincs-review-bot" } }]
+            : [
+              { id: 20, status: "completed", conclusion: "success", external_id: "pr:2", app: { slug: "shrincs-review-bot" } },
+              { id: 21, status: "completed", conclusion: "success", external_id: "pr:2", app: { slug: "impostor" } },
+            ],
+        };
+      },
+    });
+    const layer = makeTrainLayer(cfg("live"), ghLayer);
+
+    const { r1, r2, askedAfterFirst } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const r1 = yield* t.cycle();
+        const askedAfterFirst = [...asked];
+        asked.length = 0;
+        const r2 = yield* t.cycle();
+        return { r1, r2, askedAfterFirst };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(r1.pushed?.prs).toEqual([1]);
+    expect(r1.gateRejected).toEqual([2]);
+    expect(askedAfterFirst.every((p) => p.includes("check_name=shrincs-gate"))).toBe(true);
     // Confirmed once per head and gate; PR 2 stays parked.
-    asked.length = 0;
-    expect((await t.cycle()).candidates).toBe(0);
+    expect(r2.candidates).toBe(0);
     expect(asked).toEqual([]);
   });
 
   it("holds without scanning while the GraphQL budget is below the floor", async () => {
     setup([1]);
-    const gh = fakeGitHub(() => [pull(1)]);
-    gh.lastRate = { cost: 1, remaining: 2000, resetAt: "2999-01-01T00:00:00Z" };
-    const t = new Train({ ...cfg("live"), minGraphqlRemaining: 3000 }, gh, pass, sink, allGreen);
-    await t.ensureMirror();
-    const r = await t.cycle();
+    const ghLayer = fakeGitHubLayer(() => [pull(1)], {
+      lastRate: { cost: 1, remaining: 2000, resetAt: "2999-01-01T00:00:00Z" },
+    });
+    const layer = makeTrainLayer(cfg("live", { minGraphqlRemaining: 3000 }), ghLayer);
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
     expect(r.held).toBe("graphql-budget-low-2000");
     expect(r.candidates).toBe(0);
   });
 
-  it("refuses live mode without the hygiene verdict", () => {
+  it("refuses live mode without the hygiene verdict", async () => {
     setup([]);
-    expect(() => new Train(cfg("live"), fakeGitHub(() => []), pass, sink)).toThrow(/verdict/);
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => []), { verdict: null });
+    const exit = await Effect.runPromiseExit(
+      Effect.gen(function* () {
+        yield* Train.Service;
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      const err = Cause.findError(exit.cause);
+      expect(Result.isSuccess(err)).toBe(true);
+      if (Result.isSuccess(err)) {
+        expect(err.success).toMatchObject({ _tag: "Train.ConfigError" });
+      }
+    }
   });
 });

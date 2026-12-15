@@ -2,6 +2,7 @@
 // copied): the gate from its pinned App on the exact head and bound to this PR, no failed check on the head, no hold
 // label, no `m/` branch, no draft. The train adds: the PR's own `record-pr` job passed, the PR is not already in
 // GitHub's queue, and (checked again on the mirror) every file is a record addition. One GraphQL query reads 50 PRs.
+import * as Schema from "effect/Schema";
 import { failedChecks, HOLD_LABELS, RECORD_ONLY_PATH_RE } from "../../lambdas/merge-queue/handler.ts";
 import type { CheckRun } from "../../lambdas/merge-queue/ports.ts";
 
@@ -34,25 +35,47 @@ export function pullsByNumberQuery(numbers: readonly number[]): string {
   return `query($owner: String!, $name: String!) { rateLimit { cost remaining resetAt } repository(owner: $owner, name: $name) { ${fields} } }`;
 }
 
-export interface GqlRun { databaseId: number; name: string; status: string; conclusion: string | null; externalId: string | null; completedAt: string | null }
-export interface GqlPull {
-  number: number;
-  id: string;
-  state?: string;
-  isDraft: boolean;
-  headRefName: string;
-  headRefOid: string;
-  baseRefName: string;
-  isCrossRepository: boolean;
-  mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
-  changedFiles: number;
-  isInMergeQueue: boolean;
-  title: string;
-  updatedAt: string;
-  labels: { nodes: { name: string }[] };
-  files: { nodes: { path: string; changeType: string }[] } | null;
-  commits: { nodes: { commit: { oid: string; checkSuites: { nodes: { app: { slug: string } | null; checkRuns: { nodes: GqlRun[] } }[] } } }[] };
-}
+export const GqlRun = Schema.Struct({
+  databaseId: Schema.Number,
+  name: Schema.String,
+  status: Schema.String,
+  conclusion: Schema.NullOr(Schema.String),
+  externalId: Schema.NullOr(Schema.String),
+  completedAt: Schema.NullOr(Schema.String),
+});
+export interface GqlRun extends Schema.Schema.Type<typeof GqlRun> {}
+
+export const GqlPull = Schema.Struct({
+  number: Schema.Number,
+  id: Schema.String,
+  state: Schema.optionalKey(Schema.String),
+  isDraft: Schema.Boolean,
+  headRefName: Schema.String,
+  headRefOid: Schema.String,
+  baseRefName: Schema.String,
+  isCrossRepository: Schema.Boolean,
+  mergeable: Schema.Literals(["MERGEABLE", "CONFLICTING", "UNKNOWN"]),
+  changedFiles: Schema.Number,
+  isInMergeQueue: Schema.Boolean,
+  title: Schema.String,
+  updatedAt: Schema.String,
+  labels: Schema.Struct({ nodes: Schema.Array(Schema.Struct({ name: Schema.String })) }),
+  files: Schema.NullOr(Schema.Struct({ nodes: Schema.Array(Schema.Struct({ path: Schema.String, changeType: Schema.String })) })),
+  commits: Schema.Struct({
+    nodes: Schema.Array(Schema.Struct({
+      commit: Schema.Struct({
+        oid: Schema.String,
+        checkSuites: Schema.Struct({
+          nodes: Schema.Array(Schema.Struct({
+            app: Schema.NullOr(Schema.Struct({ slug: Schema.String })),
+            checkRuns: Schema.Struct({ nodes: Schema.Array(GqlRun) }),
+          })),
+        }),
+      }),
+    })),
+  }),
+});
+export interface GqlPull extends Schema.Schema.Type<typeof GqlPull> {}
 
 export type Skip =
   | "closed" | "draft" | "base" | "held" | "platform-branch" | "in-github-queue" | "gate-missing" | "gate-pending"
@@ -62,7 +85,9 @@ export type Skip =
  * `gateUnverified`: the gate run's App was not visible (an installation without the checks permission reads it as null
  * over GraphQL). The train confirms its source over REST before the PR goes into a batch (Train.confirmGates).
  */
-export type Verdict = { ok: true; number: number; headOid: string; title: string; gateAt: string; gateUnverified?: boolean } | { ok: false; number: number; skip: Skip; detail?: string };
+export type Verdict =
+  | { readonly ok: true; readonly number: number; readonly headOid: string; readonly title: string; readonly gateAt: string; readonly gateUnverified?: boolean }
+  | { readonly ok: false; readonly number: number; readonly skip: Skip; readonly detail?: string };
 
 /** GraphQL check runs in the merge-queue Lambda's REST shape, so its predicates apply unchanged. */
 export function checkRuns(p: GqlPull): CheckRun[] {
@@ -102,3 +127,5 @@ export function evaluate(p: GqlPull, base = "main"): Verdict {
   if (!rec || rec.status !== "completed" || rec.conclusion !== "success") return no("record-pr-missing");
   return { ok: true, number: p.number, headOid: head, title: p.title, gateAt: gate.completed_at ?? "", ...(gate.app === null ? { gateUnverified: true } : {}) };
 }
+
+export * as TrainCandidates from "./candidates.ts";

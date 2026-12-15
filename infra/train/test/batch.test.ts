@@ -2,9 +2,10 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as Effect from "effect/Effect";
 import { afterAll, describe, expect, it } from "vitest";
 import { buildBatch, mergeMessage } from "../src/batch.ts";
-import { gitIn } from "../src/git.ts";
+import { TrainGit } from "../src/git.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "train-batch-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -47,10 +48,14 @@ const h5 = pr(5, old, { "reviews/REV-000001.md": "one\n" }); // byte-identical d
 const h6 = pr(6, old, { "graph/code/COD-x.md": "g\n" });
 const who = { name: "shrincs-review-train[bot]", email: "1+shrincs-review-train[bot]@users.noreply.github.com", when: 1_800_000_000 };
 const c = (number: number, headOid: string) => ({ number, headOid, title: `PR ${number}` });
+const gitLayer = TrainGit.layer(dir);
 
 describe("buildBatch (ADR 5098)", async () => {
-  const git = gitIn(dir);
-  const batch = await buildBatch(git, base, [c(1, h1), c(2, h2), c(3, h3), c(4, h4), c(5, h5), c(6, h6), c(7, h1), c(8, "f".repeat(40))], who);
+  const batch = await Effect.runPromise(
+    buildBatch(base, [c(1, h1), c(2, h2), c(3, h3), c(4, h4), c(5, h5), c(6, h6), c(7, h1), c(8, "f".repeat(40))], who).pipe(
+      Effect.provide(gitLayer),
+    ),
+  );
 
   it("merges the record PRs and drops the others, each alone", () => {
     expect(batch.entries.map((e) => e.number)).toEqual([1, 2, 6]);
@@ -80,12 +85,18 @@ describe("buildBatch (ADR 5098)", async () => {
   });
 
   it("is deterministic: the same inputs give the same commits", async () => {
-    const again = await buildBatch(git, base, [c(1, h1), c(2, h2), c(3, h3), c(4, h4), c(5, h5), c(6, h6)], who);
+    const again = await Effect.runPromise(
+      buildBatch(base, [c(1, h1), c(2, h2), c(3, h3), c(4, h4), c(5, h5), c(6, h6)], who).pipe(
+        Effect.provide(gitLayer),
+      ),
+    );
     expect(again.tip).toBe(batch.tip);
   });
 
   it("drops a PR whose fetched head moved past the gated head", async () => {
-    const moved = await buildBatch(git, base, [c(1, h2)], who);
+    const moved = await Effect.runPromise(
+      buildBatch(base, [c(1, h2)], who).pipe(Effect.provide(gitLayer)),
+    );
     expect(moved.dropped).toEqual([{ number: 1, reason: "head-moved", detail: h1 }]);
     expect(moved.tip).toBe(base);
   });

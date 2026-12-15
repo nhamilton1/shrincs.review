@@ -44,8 +44,20 @@ describe("evaluate: the merge-queue Lambda's rules plus the train's (ADR 5098)",
   });
 
   it("a gate whose App the token cannot see is eligible but marked for REST confirmation", () => {
-    const p = pull();
-    p.commits.nodes[0]!.commit.checkSuites.nodes[0]!.app = null;
+    const base = pull();
+    const p: GqlPull = {
+      ...base,
+      commits: {
+        nodes: [{
+          commit: {
+            ...base.commits.nodes[0]!.commit,
+            checkSuites: {
+              nodes: base.commits.nodes[0]!.commit.checkSuites.nodes.map((s, i) => (i === 0 ? { ...s, app: null } : s)),
+            },
+          },
+        }],
+      },
+    };
     expect(evaluate(p)).toMatchObject({ ok: true, gateUnverified: true });
     expect(evaluate(pull())).not.toHaveProperty("gateUnverified");
   });

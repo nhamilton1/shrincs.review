@@ -2,6 +2,8 @@
 // `git diff --raw -z --no-renames <base> <head>`. A diff qualifies only if it is nonempty and every change ADDS a
 // regular, non-executable file at a record path; in a merge group, evidence files beside a finding count too.
 // `infra/train/test/scope.test.ts` checks these patterns against the ones in ci.yml, so the two cannot drift.
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 
 /** `:000000 100644 0000… <blob> A`: a brand-new regular, non-executable file. */
 export const ADDED_REGULAR = /^:000000 100644 0+ [0-9a-f]+ A$/;
@@ -9,28 +11,39 @@ export const GRAPH_PATH = /^graph\/code\/COD-[a-z0-9-]+\.md$/;
 export const EVIDENCE_PATH = /^findings\/FND-[0-9]{6,}\/evidence\/[A-Za-z0-9._/-]+$/;
 export const RECORD_PATH = /^(graveyard\/GRV-[0-9]{6,}|reviews\/REV-[0-9]{6,}|findings\/coverage\/COV-(LSE-)?[0-9]{6,}|findings\/FND-[0-9]{6,}\/finding|findings\/FND-[0-9]{6,}\/reviews\/REV-[0-9]{6,})\.md$/;
 
+export class ScopeParseError extends Schema.TaggedError<ScopeParseError>()(
+  "TrainScope.ParseError",
+  {
+    message: Schema.String,
+  },
+) {}
+
 export interface RawChange {
-  meta: string;
-  path: string;
+  readonly meta: string;
+  readonly path: string;
 }
 
 export interface Scope {
   /** Every change is a record addition: the group runs `validate` + `seed`/`baseline-r1` only. */
-  records: boolean;
+  readonly records: boolean;
   /** At least one graph code node was added (ci.yml runs the graph seed test on PRs for these). */
-  graph: boolean;
+  readonly graph: boolean;
   /** The first change that disqualified the diff, for logs. */
-  reason?: string;
+  readonly reason?: string;
 }
 
 /** Parses `git diff --raw -z --no-renames` output: NUL-separated `meta`, `path` pairs. */
-export function parseRawZ(out: string): RawChange[] {
+export function parseRawZ(out: string): Result.Result<ReadonlyArray<RawChange>, ScopeParseError> {
   const parts = out.split("\0");
   if (parts.at(-1) === "") parts.pop();
-  if (parts.length % 2 !== 0) throw new Error("git diff --raw -z: odd field count");
+  if (parts.length % 2 !== 0) {
+    return Result.fail(new ScopeParseError({ message: "git diff --raw -z: odd field count" }));
+  }
   const changes: RawChange[] = [];
-  for (let i = 0; i < parts.length; i += 2) changes.push({ meta: parts[i]!, path: parts[i + 1]! });
-  return changes;
+  for (let i = 0; i < parts.length; i += 2) {
+    changes.push({ meta: parts[i]!, path: parts[i + 1]! });
+  }
+  return Result.succeed(changes);
 }
 
 /** The merge-group classification of ci.yml (`GITHUB_EVENT_NAME == merge_group`). */
@@ -45,3 +58,5 @@ export function classify(changes: readonly RawChange[]): Scope {
   }
   return { records: true, graph };
 }
+
+export * as TrainScope from "./scope.ts";

@@ -176,7 +176,7 @@ export function evaluatePr(deps: HygieneDeps, event: "pull_request" | "merge_gro
   return Effect.runPromise(evaluatePrEffect(deps, event, number, mergeGroupSha));
 }
 
-const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, event: "pull_request" | "merge_group", number: number, mergeGroupSha?: string) {
+export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, event: "pull_request" | "merge_group", number: number, mergeGroupSha?: string) {
   const gh = deps.github;
   const pr = yield* port(() => gh.getPr(number));
   const [commits, files, rawApprovals, person] = yield* Effect.all([

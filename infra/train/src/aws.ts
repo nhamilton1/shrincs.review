@@ -1,76 +1,314 @@
 // The AWS calls the train host makes (ADR 5098), signed with the API host's SigV4 code (no AWS SDK on hosts,
 // ADR 5012): Lambda Invoke (broker-train, through the proxy), SQS receive/delete (proxy) and DynamoDB (gateway
 // endpoint, NO_PROXY). Credentials come from the instance role (IMDSv2) and are refreshed before they expire.
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import { getCredentials, proxyFor, type Fetch } from "../../host/src/aws.ts";
+import { sign, type Credentials } from "../../host/src/sigv4.ts";
+
+export type TrainFetch = (
+  url: string,
+  init: { method: string; headers: Record<string, string>; body?: string | Uint8Array; signal?: AbortSignal },
+) => Promise<{ status: number; text: () => Promise<string> }>;
 
 /** Bun's fetch with the proxy rules of the host and a per-request timeout (the API host's realFetch fixes 20 s). */
-export function trainFetch(env: Record<string, string | undefined>, timeoutMs: (url: string) => number): Fetch {
+export function trainFetch(env: Record<string, string | undefined>, timeoutMs: (url: string) => number): TrainFetch {
   return async (url, init) => {
     const proxy = proxyFor(url, env);
-    const res = await fetch(url, { method: init.method, headers: init.headers, body: init.body as never, signal: AbortSignal.timeout(timeoutMs(url)), ...(proxy ? { proxy } : {}) } as RequestInit);
+    const timeout = AbortSignal.timeout(timeoutMs(url));
+    const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+    const res = await fetch(url, {
+      method: init.method,
+      headers: init.headers,
+      body: init.body as never,
+      signal,
+      ...(proxy ? { proxy } : {}),
+    } as RequestInit);
     return { status: res.status, text: () => res.text() };
   };
 }
 
 /** Lambda invokes wait for hygiene (up to its 300 s timeout); SQS long polls 20 s; everything else 30 s. */
-export const timeoutFor = (url: string): number => (/\/functions\/[^/]+\/invocations$/.test(url) ? 330_000 : /^https:\/\/sqs\./.test(url) ? 40_000 : 30_000);
-import { sign, type Credentials } from "../../host/src/sigv4.ts";
+export const timeoutFor = (url: string): number =>
+  (/\/functions\/[^/]+\/invocations$/.test(url) ? 330_000 : /^https:\/\/sqs\./.test(url) ? 40_000 : 30_000);
 
-export class Aws {
-  private creds: (Credentials & { expiration?: string }) | undefined;
-  readonly fetch: Fetch;
+export class AwsTransportError extends Schema.TaggedError<AwsTransportError>()(
+  "TrainAws.TransportError",
+  {
+    service: Schema.String,
+    url: Schema.String,
+    cause: Schema.Defect(),
+  },
+) {}
 
-  constructor(readonly region: string, private readonly env: Record<string, string | undefined>, fetch?: Fetch, private readonly now: () => Date = () => new Date()) {
-    this.fetch = fetch ?? trainFetch(env, timeoutFor);
-  }
+export class AwsRequestError extends Schema.TaggedError<AwsRequestError>()(
+  "TrainAws.RequestError",
+  {
+    service: Schema.String,
+    target: Schema.String,
+    status: Schema.Number,
+    body: Schema.String,
+  },
+) {}
 
-  private async credentials(): Promise<Credentials> {
-    const c = this.creds;
-    if (c && (!c.expiration || Date.parse(c.expiration) - 5 * 60_000 > this.now().getTime())) return c;
-    this.creds = await getCredentials(this.fetch, this.env);
-    return this.creds;
-  }
+export class AwsConditionalCheckFailed extends Schema.TaggedError<AwsConditionalCheckFailed>()(
+  "TrainAws.ConditionalCheckFailed",
+  {
+    target: Schema.String,
+    body: Schema.String,
+  },
+) {}
 
-  async request(service: string, url: string, method: string, headers: Record<string, string>, body: string): Promise<{ status: number; text: string }> {
-    const signed = sign({ method, url, headers, body, region: this.region, service, credentials: await this.credentials(), date: this.now() });
-    const res = await this.fetch(url, { method, headers: signed, body });
-    return { status: res.status, text: await res.text() };
-  }
+export class AwsFunctionError extends Schema.TaggedError<AwsFunctionError>()(
+  "TrainAws.FunctionError",
+  {
+    functionName: Schema.String,
+    errorType: Schema.String,
+  },
+) {}
 
-  /** AWS JSON protocol call (`x-amz-target`). */
-  async json<T>(service: string, host: string, target: string, version: "1.0" | "1.1", payload: unknown): Promise<T> {
-    const url = `https://${host}/`;
-    const r = await this.request(service, url, "POST", { "content-type": `application/x-amz-json-${version}`, "x-amz-target": target }, JSON.stringify(payload));
-    if (r.status !== 200) throw new Error(`${target}: HTTP ${r.status} ${r.text.slice(0, 300)}`);
-    return (r.text ? JSON.parse(r.text) : {}) as T;
-  }
+export class AwsInvalidInputError extends Schema.TaggedError<AwsInvalidInputError>()(
+  "TrainAws.InvalidInputError",
+  {
+    message: Schema.String,
+  },
+) {}
 
-  /** Synchronous Lambda invoke. A function error (unhandled exception) is an error here too. */
-  async invoke<T>(functionName: string, payload: unknown): Promise<T> {
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(functionName)) throw new Error("bad function name");
-    const url = `https://lambda.${this.region}.amazonaws.com/2015-03-31/functions/${functionName}/invocations`;
-    const r = await this.request("lambda", url, "POST", { "content-type": "application/json" }, JSON.stringify(payload));
-    if (r.status !== 200) throw new Error(`invoke ${functionName}: HTTP ${r.status} ${r.text.slice(0, 300)}`);
-    const body = JSON.parse(r.text) as T & { errorMessage?: string; errorType?: string };
-    if (body && typeof body === "object" && "errorType" in body) throw new Error(`invoke ${functionName}: ${body.errorType}`);
-    return body;
-  }
+export class AwsDecodeError extends Schema.TaggedError<AwsDecodeError>()(
+  "TrainAws.DecodeError",
+  {
+    target: Schema.String,
+    cause: Schema.Defect(),
+  },
+) {}
 
-  sqsReceive(queueUrl: string, waitSeconds = 20, max = 10): Promise<{ Messages?: { MessageId: string; ReceiptHandle: string; Body: string }[] }> {
-    return this.json("sqs", `sqs.${this.region}.amazonaws.com`, "AmazonSQS.ReceiveMessage", "1.0", { QueueUrl: queueUrl, WaitTimeSeconds: waitSeconds, MaxNumberOfMessages: max });
-  }
+export type AwsError =
+  | AwsTransportError
+  | AwsRequestError
+  | AwsConditionalCheckFailed
+  | AwsFunctionError
+  | AwsInvalidInputError
+  | AwsDecodeError;
 
-  async sqsDelete(queueUrl: string, receipts: readonly string[]): Promise<void> {
-    if (!receipts.length) return;
-    await this.json("sqs", `sqs.${this.region}.amazonaws.com`, "AmazonSQS.DeleteMessageBatch", "1.0", {
-      QueueUrl: queueUrl, Entries: receipts.map((r, i) => ({ Id: String(i), ReceiptHandle: r })),
-    });
-  }
+export const SqsMessage = Schema.Struct({
+  MessageId: Schema.String,
+  ReceiptHandle: Schema.String,
+  Body: Schema.String,
+});
+export interface SqsMessage extends Schema.Schema.Type<typeof SqsMessage> {}
 
-  ddb<T>(op: "GetItem" | "PutItem" | "UpdateItem" | "DeleteItem" | "Query" | "BatchWriteItem", payload: unknown): Promise<T> {
-    return this.json("dynamodb", `dynamodb.${this.region}.amazonaws.com`, `DynamoDB_20120810.${op}`, "1.0", payload);
-  }
+export const SqsReceiveResponse = Schema.Struct({
+  Messages: Schema.optionalKey(Schema.Array(SqsMessage)),
+});
+export interface SqsReceiveResponse extends Schema.Schema.Type<typeof SqsReceiveResponse> {}
+
+export type DdbOp = "GetItem" | "PutItem" | "UpdateItem" | "DeleteItem" | "Query" | "BatchWriteItem";
+
+export interface Interface {
+  readonly region: string;
+  readonly request: (
+    service: string,
+    url: string,
+    method: string,
+    headers: Record<string, string>,
+    body: string,
+  ) => Effect.Effect<{ readonly status: number; readonly text: string }, AwsTransportError>;
+  readonly json: <T>(
+    service: string,
+    host: string,
+    target: string,
+    version: "1.0" | "1.1",
+    payload: unknown,
+  ) => Effect.Effect<T, AwsTransportError | AwsRequestError | AwsConditionalCheckFailed | AwsDecodeError>;
+  readonly invoke: <T>(
+    functionName: string,
+    payload: unknown,
+  ) => Effect.Effect<T, AwsTransportError | AwsRequestError | AwsFunctionError | AwsInvalidInputError | AwsDecodeError>;
+  readonly sqsReceive: (
+    queueUrl: string,
+    waitSeconds?: number,
+    max?: number,
+  ) => Effect.Effect<SqsReceiveResponse, AwsTransportError | AwsRequestError | AwsConditionalCheckFailed | AwsDecodeError>;
+  readonly sqsDelete: (
+    queueUrl: string,
+    receipts: readonly string[],
+  ) => Effect.Effect<void, AwsTransportError | AwsRequestError | AwsConditionalCheckFailed | AwsDecodeError>;
+  readonly ddb: <T>(
+    op: DdbOp,
+    payload: unknown,
+  ) => Effect.Effect<T, AwsTransportError | AwsRequestError | AwsConditionalCheckFailed | AwsDecodeError>;
 }
 
-/** A DynamoDB conditional-check failure (someone else holds the lock). */
-export const isConditionalFailure = (e: unknown): boolean => e instanceof Error && /ConditionalCheckFailedException/.test(e.message);
+export class Service extends Context.Service<Service, Interface>()(
+  "@shrincs/train/Aws",
+) {}
+
+export interface AwsOptions {
+  readonly region: string;
+  readonly env: Record<string, string | undefined>;
+  readonly fetch?: TrainFetch | Fetch;
+}
+
+const decodeSqsReceive = Schema.decodeUnknownEffect(SqsReceiveResponse);
+
+export const layer = (options: AwsOptions) =>
+  Layer.effect(
+    Service,
+    Effect.gen(function* () {
+      const fetchImpl: TrainFetch = options.fetch ?? trainFetch(options.env, timeoutFor);
+      const credsRef = yield* Ref.make<Option.Option<Credentials & { expiration?: string }>>(Option.none());
+      const credsLock = Semaphore.makeUnsafe(1);
+
+      const isFresh = (c: Credentials & { expiration?: string }, nowMs: number) =>
+        !c.expiration || Date.parse(c.expiration) - 5 * 60_000 > nowMs;
+
+      const credentials = Effect.fn("TrainAws.credentials")(function* (service: string, url: string) {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const cached = yield* Ref.get(credsRef);
+        if (Option.isSome(cached) && isFresh(cached.value, nowMs)) return cached.value;
+
+        return yield* credsLock.withPermits(1)(
+          Effect.gen(function* () {
+            const innerNow = yield* Clock.currentTimeMillis;
+            const again = yield* Ref.get(credsRef);
+            if (Option.isSome(again) && isFresh(again.value, innerNow)) return again.value;
+            const fresh = yield* Effect.tryPromise({
+              try: (signal) =>
+                getCredentials(
+                  (u, init) => fetchImpl(u, { ...init, signal }),
+                  options.env,
+                ),
+              catch: (cause) => new AwsTransportError({ service, url, cause }),
+            });
+            yield* Ref.set(credsRef, Option.some(fresh));
+            return fresh;
+          }),
+        );
+      });
+
+      const request = Effect.fn("TrainAws.request")(function* (
+        service: string,
+        url: string,
+        method: string,
+        headers: Record<string, string>,
+        body: string,
+      ) {
+        const creds = yield* credentials(service, url);
+        const nowMs = yield* Clock.currentTimeMillis;
+        const signed = sign({
+          method,
+          url,
+          headers,
+          body,
+          region: options.region,
+          service,
+          credentials: creds,
+          date: new Date(nowMs),
+        });
+        const res = yield* Effect.tryPromise({
+          try: (signal) => fetchImpl(url, { method, headers: signed, body, signal }),
+          catch: (cause) => new AwsTransportError({ service, url, cause }),
+        });
+        const text = yield* Effect.tryPromise({
+          try: () => res.text(),
+          catch: (cause) => new AwsTransportError({ service, url, cause }),
+        });
+        return { status: res.status, text };
+      });
+
+      const json = Effect.fn("TrainAws.json")(function* <T>(
+        service: string,
+        host: string,
+        target: string,
+        version: "1.0" | "1.1",
+        payload: unknown,
+      ) {
+        const url = `https://${host}/`;
+        const r = yield* request(
+          service,
+          url,
+          "POST",
+          { "content-type": `application/x-amz-json-${version}`, "x-amz-target": target },
+          JSON.stringify(payload),
+        );
+        if (r.status !== 200) {
+          const body = r.text.slice(0, 300);
+          if (/ConditionalCheckFailedException/.test(r.text)) {
+            return yield* new AwsConditionalCheckFailed({ target, body });
+          }
+          return yield* new AwsRequestError({ service, target, status: r.status, body });
+        }
+        if (!r.text) return {} as T;
+        return yield* Effect.try({
+          try: () => JSON.parse(r.text) as T,
+          catch: (cause) => new AwsDecodeError({ target, cause }),
+        });
+      });
+
+      const invoke = Effect.fn("TrainAws.invoke")(function* <T>(functionName: string, payload: unknown) {
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(functionName)) {
+          return yield* new AwsInvalidInputError({ message: "bad function name" });
+        }
+        const url = `https://lambda.${options.region}.amazonaws.com/2015-03-31/functions/${functionName}/invocations`;
+        const r = yield* request("lambda", url, "POST", { "content-type": "application/json" }, JSON.stringify(payload));
+        if (r.status !== 200) {
+          return yield* new AwsRequestError({
+            service: "lambda",
+            target: `invoke:${functionName}`,
+            status: r.status,
+            body: r.text.slice(0, 300),
+          });
+        }
+        const body = yield* Effect.try({
+          try: () => JSON.parse(r.text) as T & { errorMessage?: string; errorType?: string },
+          catch: (cause) => new AwsDecodeError({ target: `invoke:${functionName}`, cause }),
+        });
+        if (Predicate.isObject(body) && "errorType" in body && typeof body.errorType === "string") {
+          return yield* new AwsFunctionError({ functionName, errorType: body.errorType });
+        }
+        return body as T;
+      });
+
+      const sqsReceive = Effect.fn("TrainAws.sqsReceive")(function* (queueUrl: string, waitSeconds = 20, max = 10) {
+        const raw = yield* json<unknown>(
+          "sqs",
+          `sqs.${options.region}.amazonaws.com`,
+          "AmazonSQS.ReceiveMessage",
+          "1.0",
+          { QueueUrl: queueUrl, WaitTimeSeconds: waitSeconds, MaxNumberOfMessages: max },
+        );
+        return yield* decodeSqsReceive(raw).pipe(
+          Effect.mapError((cause) => new AwsDecodeError({ target: "AmazonSQS.ReceiveMessage", cause })),
+        );
+      });
+
+      const sqsDelete = Effect.fn("TrainAws.sqsDelete")(function* (queueUrl: string, receipts: readonly string[]) {
+        if (!receipts.length) return;
+        yield* json<unknown>(
+          "sqs",
+          `sqs.${options.region}.amazonaws.com`,
+          "AmazonSQS.DeleteMessageBatch",
+          "1.0",
+          {
+            QueueUrl: queueUrl,
+            Entries: receipts.map((r, i) => ({ Id: String(i), ReceiptHandle: r })),
+          },
+        );
+      });
+
+      const ddb = Effect.fn("TrainAws.ddb")(function* <T>(op: DdbOp, payload: unknown) {
+        return yield* json<T>("dynamodb", `dynamodb.${options.region}.amazonaws.com`, `DynamoDB_20120810.${op}`, "1.0", payload);
+      });
+
+      return Service.of({ region: options.region, request, json, invoke, sqsReceive, sqsDelete, ddb });
+    }),
+  );
+
+export * as TrainAws from "./aws.ts";

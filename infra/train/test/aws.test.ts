@@ -1,0 +1,106 @@
+import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
+import { TestClock } from "effect/testing";
+import { describe, expect, it } from "vitest";
+import { TrainAws, type TrainFetch } from "../src/aws.ts";
+
+describe("TrainAws.layer (ADR 5098)", () => {
+  const staticEnv = {
+    AWS_ACCESS_KEY_ID: "AKIA_TEST",
+    AWS_SECRET_ACCESS_KEY: "secret_test",
+    AWS_SESSION_TOKEN: "token_test",
+  };
+
+  it("maps DynamoDB ConditionalCheckFailedException to AwsConditionalCheckFailed", async () => {
+    const fakeFetch: TrainFetch = async () => ({
+      status: 400,
+      text: async () => JSON.stringify({ __type: "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+    });
+    const layer = TrainAws.layer({ region: "us-east-1", env: staticEnv, fetch: fakeFetch });
+    const exit = await Effect.runPromiseExit(
+      Effect.gen(function* () {
+        const aws = yield* TrainAws.Service;
+        return yield* aws.ddb("PutItem", {});
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      const err = Cause.findError(exit.cause);
+      expect(Result.isSuccess(err) && err.success._tag).toBe("TrainAws.ConditionalCheckFailed");
+    }
+  });
+
+  it("maps Lambda function errorType to AwsFunctionError and validates function name", async () => {
+    const fakeFetch: TrainFetch = async () => ({
+      status: 200,
+      text: async () => JSON.stringify({ errorType: "Runtime.ExitError", errorMessage: "boom" }),
+    });
+    const layer = TrainAws.layer({ region: "us-east-1", env: staticEnv, fetch: fakeFetch });
+
+    const fnExit = await Effect.runPromiseExit(
+      Effect.gen(function* () {
+        const aws = yield* TrainAws.Service;
+        return yield* aws.invoke("my-fn", {});
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(Exit.isFailure(fnExit)).toBe(true);
+    if (Exit.isFailure(fnExit)) {
+      const err = Cause.findError(fnExit.cause);
+      expect(Result.isSuccess(err) && err.success._tag).toBe("TrainAws.FunctionError");
+    }
+
+    const badNameExit = await Effect.runPromiseExit(
+      Effect.gen(function* () {
+        const aws = yield* TrainAws.Service;
+        return yield* aws.invoke("../evil", {});
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(Exit.isFailure(badNameExit)).toBe(true);
+    if (Exit.isFailure(badNameExit)) {
+      const err = Cause.findError(badNameExit.cause);
+      expect(Result.isSuccess(err) && err.success._tag).toBe("TrainAws.InvalidInputError");
+    }
+  });
+
+  it("caches IMDS credentials until 5 minutes before expiry", async () => {
+    let imdsCalls = 0;
+    const baseMs = Date.parse("2026-12-14T12:00:00Z");
+    const fakeFetch: TrainFetch = async (url) => {
+      if (url.includes("169.254.169.254/latest/api/token")) return { status: 200, text: async () => "imds-tok" };
+      if (url.includes("security-credentials/")) {
+        if (url.endsWith("security-credentials/")) return { status: 200, text: async () => "train-role" };
+        imdsCalls++;
+        return {
+          status: 200,
+          text: async () => JSON.stringify({
+            AccessKeyId: `AKIA_${imdsCalls}`,
+            SecretAccessKey: "sec",
+            Token: "tok",
+            Expiration: new Date(baseMs + imdsCalls * 3600_000).toISOString(),
+          }),
+        };
+      }
+      return { status: 200, text: async () => "{}" };
+    };
+    const layer = TrainAws.layer({ region: "us-east-1", env: {}, fetch: fakeFetch }).pipe(
+      Layer.merge(TestClock.layer()),
+    );
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(baseMs);
+        const aws = yield* TrainAws.Service;
+        yield* aws.ddb("GetItem", {});
+        yield* aws.ddb("GetItem", {});
+        expect(imdsCalls).toBe(1);
+        yield* TestClock.adjust(Duration.minutes(56));
+        yield* aws.ddb("GetItem", {});
+        expect(imdsCalls).toBe(2);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+});
