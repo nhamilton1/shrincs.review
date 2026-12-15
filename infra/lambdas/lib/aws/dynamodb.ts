@@ -2,8 +2,97 @@
 // placeholder names/values only, so attribute names never need escaping by callers.
 import { DynamoDBClient, GetItemCommand, PutItemCommand, ScanCommand, type ScanCommandOutput, UpdateItemCommand } from "@aws-sdk/client-dynamodb";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import type { Condition, Item, ScannableTable } from "../ports.ts";
-import type { SdkClient } from "./sdk.ts";
+import { httpStatus, type SdkClient } from "./sdk.ts";
+
+/** Closed classification of DynamoDB SDK and adapter error kinds. */
+export type DynamoDbErrorKind =
+  | "conditional_check_failed"
+  | "transaction_canceled"
+  | "resource_not_found"
+  | "throttled"
+  | "validation"
+  | "empty_update"
+  | "marshal_failed"
+  | "unmarshal_failed"
+  | "unknown";
+
+/** Typed DynamoDB operation error carrying operation context, classified kind, and original cause. */
+export class DynamoDbOperationError extends Schema.TaggedError<DynamoDbOperationError>()(
+  "Lambda.DynamoDbOperationError",
+  {
+    operation: Schema.String,
+    table: Schema.String,
+    kind: Schema.Literals([
+      "conditional_check_failed",
+      "transaction_canceled",
+      "resource_not_found",
+      "throttled",
+      "validation",
+      "empty_update",
+      "marshal_failed",
+      "unmarshal_failed",
+      "unknown",
+    ]),
+    status: Schema.optionalKey(Schema.Number),
+    cause: Schema.Defect(),
+  },
+) {}
+
+/** Classifies a DynamoDB SDK error by error name and HTTP status code. */
+export function classifyDynamoDbError(error: unknown): DynamoDbErrorKind {
+  const status = httpStatus(error);
+  const name =
+    typeof error === "object" && error !== null && "name" in error && typeof error.name === "string"
+      ? error.name
+      : undefined;
+  if (name === "ConditionalCheckFailedException") return "conditional_check_failed";
+  if (name === "TransactionCanceledException") return "transaction_canceled";
+  if (name === "ResourceNotFoundException") return "resource_not_found";
+  if (
+    name === "ProvisionedThroughputExceededException"
+    || name === "ThrottlingException"
+    || name === "RequestLimitExceeded"
+    || status === 429
+  ) {
+    return "throttled";
+  }
+  if (name === "ValidationException") return "validation";
+  return "unknown";
+}
+
+function toDynamoDbOperationError(
+  operation: string,
+  table: string,
+  cause: unknown,
+  kind: DynamoDbErrorKind = classifyDynamoDbError(cause),
+): DynamoDbOperationError {
+  const status = httpStatus(cause);
+  return new DynamoDbOperationError({
+    operation,
+    table,
+    kind,
+    ...(status !== undefined ? { status } : {}),
+    cause,
+  });
+}
+
+function sendDynamoDbCommand<A>(
+  operation: string,
+  table: string,
+  run: () => Promise<A>,
+): Effect.Effect<A, DynamoDbOperationError> {
+  return Effect.tryPromise({
+    try: run,
+    catch: (cause) => toDynamoDbOperationError(operation, table, cause),
+  });
+}
+
+// Promise callers inspect the exact original SDK, marshaling, or validation errors.
+function runDynamoDbPromise<A>(effect: Effect.Effect<A, DynamoDbOperationError>): Promise<A> {
+  return Effect.runPromise(effect.pipe(Effect.mapError((error) => error.cause)));
+}
 
 export type AttributeValue =
   | { S: string } | { N: string } | { BOOL: boolean } | { NULL: true } | { L: AttributeValue[] } | { M: Record<string, AttributeValue> };
@@ -70,72 +159,179 @@ export function conditionExpression(cond: Condition | undefined, e: Expr): strin
   return parts.length ? parts.join(" AND ") : undefined;
 }
 
-const isConditionFailed = (e: unknown) => (e as Error).name === "ConditionalCheckFailedException";
+/** Effect-first DynamoDB table operations with typed DynamoDbOperationError failures. */
+export interface DynamoTableEffect {
+  getEffect(table: string, key: Item): Effect.Effect<Item | undefined, DynamoDbOperationError>;
+  putEffect(table: string, item: Item, cond?: Condition): Effect.Effect<boolean, DynamoDbOperationError>;
+  updateEffect(
+    table: string,
+    key: Item,
+    change: { set?: Item; add?: Record<string, number>; remove?: string[] },
+    cond?: Condition,
+  ): Effect.Effect<Item | undefined, DynamoDbOperationError>;
+  scanEffect(table: string, opts?: { limit?: number }): Effect.Effect<Item[], DynamoDbOperationError>;
+}
 
-export class DynamoTable implements ScannableTable {
-  constructor(private readonly client: SdkClient = new DynamoDBClient({})) {}
+/** Builds Effect-first DynamoDB table operations backed by the given SDK client. */
+export function makeDynamoTableEffect(client: SdkClient = new DynamoDBClient({})): DynamoTableEffect {
+  const getEffect = Effect.fn("DynamoTable.get")(function* (table: string, key: Item) {
+    const marshaledKey = yield* Effect.try({
+      try: () => marshalItem(key),
+      catch: (cause) => toDynamoDbOperationError("DynamoTable.get", table, cause, "marshal_failed"),
+    });
+    const r = yield* sendDynamoDbCommand(
+      "DynamoTable.get",
+      table,
+      () => client.send(new GetItemCommand({ TableName: table, Key: marshaledKey, ConsistentRead: true })),
+    );
+    if (!r.Item) return undefined;
+    return yield* Effect.try({
+      try: () => unmarshalItem(r.Item as Record<string, Record<string, unknown>>),
+      catch: (cause) => toDynamoDbOperationError("DynamoTable.get", table, cause, "unmarshal_failed"),
+    });
+  });
 
-  async get(table: string, key: Item): Promise<Item | undefined> {
-    const r = await this.client.send(new GetItemCommand({ TableName: table, Key: marshalItem(key), ConsistentRead: true }));
-    return r.Item ? unmarshalItem(r.Item as Record<string, Record<string, unknown>>) : undefined;
-  }
-
-  async put(table: string, item: Item, cond?: Condition): Promise<boolean> {
-    const e = new Expr();
-    const ConditionExpression = conditionExpression(cond, e);
-    try {
-      await this.client.send(new PutItemCommand({
-        TableName: table, Item: marshalItem(item), ConditionExpression,
-        ExpressionAttributeNames: ConditionExpression ? e.names : undefined,
-        ExpressionAttributeValues: ConditionExpression && Object.keys(e.values).length ? e.values : undefined,
-      }));
+  const putEffect = Effect.fn("DynamoTable.put")(
+    function* (table: string, item: Item, cond?: Condition) {
+      const prepared = yield* Effect.try({
+        try: () => {
+          const e = new Expr();
+          const ConditionExpression = conditionExpression(cond, e);
+          return {
+            Item: marshalItem(item),
+            ConditionExpression,
+            ExpressionAttributeNames: ConditionExpression ? e.names : undefined,
+            ExpressionAttributeValues: ConditionExpression && Object.keys(e.values).length ? e.values : undefined,
+          };
+        },
+        catch: (cause) => toDynamoDbOperationError("DynamoTable.put", table, cause, "marshal_failed"),
+      });
+      yield* sendDynamoDbCommand(
+        "DynamoTable.put",
+        table,
+        () => client.send(new PutItemCommand({ TableName: table, ...prepared })),
+      );
       return true;
-    } catch (err) {
-      if (isConditionFailed(err)) return false;
-      throw err;
-    }
+    },
+    Effect.catchIf((error: DynamoDbOperationError) => error.kind === "conditional_check_failed", () => Effect.succeed(false)),
+  );
+
+  const updateEffect = Effect.fn("DynamoTable.update")(
+    function* (
+      table: string,
+      key: Item,
+      change: { set?: Item; add?: Record<string, number>; remove?: string[] },
+      cond?: Condition,
+    ) {
+      const e = new Expr();
+      const clauses = yield* Effect.try({
+        try: () => {
+          const out: string[] = [];
+          const set = Object.entries(change.set ?? {}).map(([a, v]) => `${e.name(a)} = ${e.value(v)}`);
+          if (set.length) out.push(`SET ${set.join(", ")}`);
+          const add = Object.entries(change.add ?? {}).map(([a, v]) => `${e.name(a)} ${e.value(v)}`);
+          if (add.length) out.push(`ADD ${add.join(", ")}`);
+          const rem = (change.remove ?? []).map((a) => e.name(a));
+          if (rem.length) out.push(`REMOVE ${rem.join(", ")}`);
+          return out;
+        },
+        catch: (cause) => toDynamoDbOperationError("DynamoTable.update", table, cause, "marshal_failed"),
+      });
+      if (!clauses.length) {
+        return yield* toDynamoDbOperationError("DynamoTable.update", table, new Error("dynamodb: empty update"), "empty_update");
+      }
+      const prepared = yield* Effect.try({
+        try: () => {
+          const ConditionExpression = conditionExpression(cond, e);
+          return {
+            Key: marshalItem(key),
+            UpdateExpression: clauses.join(" "),
+            ConditionExpression,
+            ExpressionAttributeNames: e.names,
+            ExpressionAttributeValues: Object.keys(e.values).length ? e.values : undefined,
+          };
+        },
+        catch: (cause) => toDynamoDbOperationError("DynamoTable.update", table, cause, "marshal_failed"),
+      });
+      const r = yield* sendDynamoDbCommand(
+        "DynamoTable.update",
+        table,
+        () => client.send(new UpdateItemCommand({ TableName: table, ...prepared, ReturnValues: "ALL_NEW" })),
+      );
+      if (!r.Attributes) return {};
+      return yield* Effect.try({
+        try: () => unmarshalItem(r.Attributes as Record<string, Record<string, unknown>>),
+        catch: (cause) => toDynamoDbOperationError("DynamoTable.update", table, cause, "unmarshal_failed"),
+      });
+    },
+    Effect.catchIf((error: DynamoDbOperationError) => error.kind === "conditional_check_failed", () => Effect.succeed(undefined)),
+  );
+
+  const scanEffect = Effect.fn("DynamoTable.scan")(function* (table: string, opts: { limit?: number } = {}) {
+    const limit = opts.limit ?? 10_000;
+    type Page = Pick<ScanCommandOutput, "LastEvaluatedKey"> & { Items?: Parameters<typeof unmarshalItem>[0][] };
+    const out: Item[] = [];
+    let start: Page["LastEvaluatedKey"];
+    do {
+      const r = yield* sendDynamoDbCommand(
+        "DynamoTable.scan",
+        table,
+        (): Promise<Page> => client.send(new ScanCommand({ TableName: table, ExclusiveStartKey: start })),
+      );
+      for (const it of r.Items ?? []) {
+        if (out.length < limit) {
+          const item = yield* Effect.try({
+            try: () => unmarshalItem(it),
+            catch: (cause) => toDynamoDbOperationError("DynamoTable.scan", table, cause, "unmarshal_failed"),
+          });
+          out.push(item);
+        }
+      }
+      start = r.LastEvaluatedKey;
+    } while (start && out.length < limit);
+    return out;
+  });
+
+  return {
+    getEffect,
+    putEffect,
+    updateEffect,
+    scanEffect,
+  };
+}
+
+/** DynamoDB adapter implementing the Table ports with Effect-first internals and Promise compatibility. */
+export class DynamoTable implements ScannableTable, DynamoTableEffect {
+  private readonly ops: DynamoTableEffect;
+
+  readonly getEffect: DynamoTableEffect["getEffect"];
+  readonly putEffect: DynamoTableEffect["putEffect"];
+  readonly updateEffect: DynamoTableEffect["updateEffect"];
+  readonly scanEffect: DynamoTableEffect["scanEffect"];
+
+  constructor(client: SdkClient = new DynamoDBClient({})) {
+    this.ops = makeDynamoTableEffect(client);
+    this.getEffect = this.ops.getEffect;
+    this.putEffect = this.ops.putEffect;
+    this.updateEffect = this.ops.updateEffect;
+    this.scanEffect = this.ops.scanEffect;
   }
 
-  async update(table: string, key: Item, change: { set?: Item; add?: Record<string, number>; remove?: string[] }, cond?: Condition): Promise<Item | undefined> {
-    const e = new Expr();
-    const clauses: string[] = [];
-    const set = Object.entries(change.set ?? {}).map(([a, v]) => `${e.name(a)} = ${e.value(v)}`);
-    if (set.length) clauses.push(`SET ${set.join(", ")}`);
-    const add = Object.entries(change.add ?? {}).map(([a, v]) => `${e.name(a)} ${e.value(v)}`);
-    if (add.length) clauses.push(`ADD ${add.join(", ")}`);
-    const rem = (change.remove ?? []).map((a) => e.name(a));
-    if (rem.length) clauses.push(`REMOVE ${rem.join(", ")}`);
-    if (!clauses.length) throw new Error("dynamodb: empty update");
-    const ConditionExpression = conditionExpression(cond, e);
-    try {
-      const r = await this.client.send(new UpdateItemCommand({
-        TableName: table, Key: marshalItem(key), UpdateExpression: clauses.join(" "), ConditionExpression,
-        ExpressionAttributeNames: e.names, ExpressionAttributeValues: Object.keys(e.values).length ? e.values : undefined, ReturnValues: "ALL_NEW",
-      }));
-      return r.Attributes ? unmarshalItem(r.Attributes as Record<string, Record<string, unknown>>) : {};
-    } catch (err) {
-      if (isConditionFailed(err)) return undefined;
-      throw err;
-    }
+  get(table: string, key: Item): Promise<Item | undefined> {
+    return runDynamoDbPromise(this.getEffect(table, key));
+  }
+
+  put(table: string, item: Item, cond?: Condition): Promise<boolean> {
+    return runDynamoDbPromise(this.putEffect(table, item, cond));
+  }
+
+  update(table: string, key: Item, change: { set?: Item; add?: Record<string, number>; remove?: string[] }, cond?: Condition): Promise<Item | undefined> {
+    return runDynamoDbPromise(this.updateEffect(table, key, change, cond));
   }
 
   /** Full Scan, following LastEvaluatedKey (additive, ADR 5037). */
-  async scan(table: string, opts: { limit?: number } = {}): Promise<Item[]> {
-    const limit = opts.limit ?? 10_000;
-    type Page = Pick<ScanCommandOutput, "LastEvaluatedKey"> & { Items?: Parameters<typeof unmarshalItem>[0][] };
-    return Effect.runPromise(Effect.gen({ self: this }, function* () {
-      const out: Item[] = [];
-      let start: Page["LastEvaluatedKey"];
-      do {
-        const r = yield* Effect.tryPromise({
-          try: (): Promise<Page> => this.client.send(new ScanCommand({ TableName: table, ExclusiveStartKey: start })),
-          catch: (cause) => cause,
-        });
-        for (const it of r.Items ?? []) if (out.length < limit) out.push(unmarshalItem(it));
-        start = r.LastEvaluatedKey;
-      } while (start && out.length < limit);
-      return out;
-    }));
+  scan(table: string, opts: { limit?: number } = {}): Promise<Item[]> {
+    return runDynamoDbPromise(this.scanEffect(table, opts));
   }
 }
 
