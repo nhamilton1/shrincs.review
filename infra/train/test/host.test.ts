@@ -2,17 +2,33 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { AwsConditionalCheckFailed, AwsRequestError, timeoutFor, TrainAws } from "../src/aws.ts";
 import { checkRequest } from "../src/checker-main.ts";
 import { TrainDynamoState } from "../src/dynamo-state.ts";
-import { askChecker, hygieneVerdictLayer, prsFromEvents, readHostConfig } from "../src/host.ts";
-import { VerdictProvider } from "../src/train.ts";
+import {
+  askChecker,
+  CheckerSocketError,
+  daemonExitLine,
+  hygieneVerdictLayer,
+  LOCK_RENEW_EVERY,
+  LockLost,
+  prsFromEvents,
+  readHostConfig,
+  withLockHeartbeat,
+} from "../src/host.ts";
+import { CAUSE_SUMMARY_MAX, causeSummary, flatJsonLogger } from "../src/log.ts";
+import { TrainStateError, VerdictProvider } from "../src/train.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "train-host-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -126,6 +142,107 @@ describe("host helpers (ADR 5098)", () => {
     expect(sent.map((s) => s.length)).toEqual([10, 10, 5]);
     expect(v.size).toBe(20);
     expect(v.has(21)).toBe(false);
+  });
+
+  describe("the writer-lease heartbeat", () => {
+    it("renews the lease every 30 s while the cycle runs, not every 60 s", async () => {
+      const renewals: number[] = [];
+      const counts = await Effect.runPromise(
+        Effect.gen(function* () {
+          const renew = Effect.gen(function* () {
+            renewals.push(yield* Clock.currentTimeMillis);
+            return true;
+          });
+          const fiber = yield* Effect.forkChild(withLockHeartbeat(renew, "me", Effect.sleep(Duration.seconds(100)).pipe(Effect.as("done"))));
+          const counts: number[] = [];
+          for (let i = 0; i < 3; i++) {
+            yield* TestClock.adjust(LOCK_RENEW_EVERY);
+            counts.push(renewals.length);
+          }
+          yield* TestClock.adjust(Duration.seconds(10));
+          expect(yield* Fiber.join(fiber)).toBe("done");
+          return counts;
+        }).pipe(Effect.provide(TestClock.layer())),
+      );
+      expect(counts).toEqual([1, 2, 3]);
+      expect(renewals).toEqual([30_000, 60_000, 90_000]);
+    });
+
+    it("keeps going when a renewal cannot reach DynamoDB", async () => {
+      let calls = 0;
+      const renew = Effect.suspend(() =>
+        ++calls === 1 ? Effect.fail(new TrainStateError({ operation: "dynamo.lock", cause: "timeout" })) : Effect.succeed(true),
+      );
+      const out = await Effect.runPromise(
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(withLockHeartbeat(renew, "me", Effect.sleep(Duration.seconds(70)).pipe(Effect.as("done"))));
+          yield* TestClock.adjust(Duration.seconds(70));
+          return yield* Fiber.join(fiber);
+        }).pipe(Effect.provide(TestClock.layer())),
+      );
+      expect(out).toBe("done");
+      expect(calls).toBe(2);
+    });
+
+    it("stops the cycle with Train.LockLost when another writer has the lock, before it reaches the push", async () => {
+      let pushed = false;
+      let calls = 0;
+      const renew = Effect.sync(() => ++calls < 2);
+      const logs: string[] = [];
+      const capture = Logger.make(({ message }) => void logs.push(Array.isArray(message) ? message.join(" ") : String(message)));
+      const exit = await Effect.runPromise(
+        Effect.gen(function* () {
+          const cycle = Effect.sleep(Duration.minutes(5)).pipe(Effect.andThen(Effect.sync(() => void (pushed = true))));
+          const fiber = yield* Effect.forkChild(Effect.exit(withLockHeartbeat(renew, "me", cycle)));
+          yield* TestClock.adjust(Duration.seconds(60));
+          return yield* Fiber.join(fiber);
+        }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), Logger.layer([capture])))),
+      );
+      expect(Exit.isFailure(exit) && Result.getOrUndefined(Cause.findError(exit.cause))).toMatchObject({ _tag: "Train.LockLost", owner: "me" });
+      expect(pushed).toBe(false);
+      expect(logs).toContain("train.lock-lost");
+    });
+  });
+
+  describe("log lines", () => {
+    it("summarise a cause on one line: failures as Tag: message, defects, interruptions; bounded", () => {
+      const cause = Cause.fromReasons<unknown>([
+        Cause.makeFailReason(new TrainStateError({ operation: "dynamo.lock", cause: "x" })),
+        Cause.makeFailReason(new CheckerSocketError({ message: "checker:\n timeout" })),
+        Cause.makeDieReason(new TypeError("boom")),
+        Cause.makeInterruptReason(1),
+        Cause.makeInterruptReason(2),
+      ]);
+      expect(causeSummary(cause)).toBe("Train.StateError; TrainHost.CheckerSocketError: checker: timeout; defect TypeError: boom; interrupted x2");
+      expect(causeSummary(Cause.fail("x".repeat(900)))).toHaveLength(CAUSE_SUMMARY_MAX);
+      expect(causeSummary(Cause.empty)).toBe("");
+    });
+
+    it("add a cause field only when the log has a cause, keeping msg and the annotations", async () => {
+      const lines: string[] = [];
+      const spy = vi.spyOn(console, "log").mockImplementation((line: string) => void lines.push(line));
+      try {
+        await Effect.runPromise(
+          Effect.gen(function* () {
+            yield* Effect.logInfo("train.cycle").pipe(Effect.annotateLogs({ held: "x" }));
+            yield* Effect.logError("train.error", Cause.fail(new LockLost({ owner: "me" }))).pipe(Effect.annotateLogs({ error: "e" }));
+          }).pipe(Effect.provide(Logger.layer([flatJsonLogger]))),
+        );
+      } finally {
+        spy.mockRestore();
+      }
+      expect(lines.map((l) => JSON.parse(l))).toEqual([
+        { level: "info", msg: "train.cycle", held: "x" },
+        { level: "error", msg: "train.error", error: "e", cause: "Train.LockLost" },
+      ]);
+    });
+
+    it("report a daemon that stopped on a failure as train.startup-failed, but not a SIGTERM interrupt", async () => {
+      const failed = await Effect.runPromiseExit(readHostConfig({}));
+      expect(daemonExitLine(failed)).toMatchObject({ level: "error", msg: "train.startup-failed", cause: expect.stringMatching(/TRAIN_MODE/) });
+      expect(daemonExitLine(Exit.interrupt(1))).toBeUndefined();
+      expect(daemonExitLine(Exit.succeed(undefined))).toBeUndefined();
+    });
   });
 
   it("checker accepts only WORK_DIR/batch-<sha12> trees and its own context file", () => {

@@ -214,6 +214,19 @@ interface TrainInternalState {
   readonly confirmedGates: Set<string>;
 }
 
+/** A dropped PR the train closes with feedback; each step is marked done only once GitHub accepted it. */
+interface PendingClose {
+  readonly entry: DroppedEntry;
+  /** The head it was dropped on; a different head later means the author pushed a fix and the close is not sent. */
+  readonly head: string | undefined;
+  commented: boolean;
+  closed: boolean;
+  attempts: number;
+}
+
+/** Cycles in which a dropped PR's comment and close are tried before the train gives up (logged with `final: true`). */
+const CLOSE_ATTEMPTS = 10;
+
 function loadParkedMap(parkFile: string | undefined): Map<number, ParkedEntry> {
   const parked = new Map<number, ParkedEntry>();
   if (!parkFile || !existsSync(parkFile)) return parked;
@@ -274,9 +287,19 @@ export const layer = Layer.effect(
       confirmedGates: new Set(),
     });
 
+    /**
+     * Drops whose feedback comment or close has not gone through yet. A dropped PR is parked (for good when it
+     * conflicted or failed the gate), so it is never batched again on the same head: without this a failed close
+     * left it open with nobody told. Each cycle sends whatever step is still missing; the comment at most once.
+     */
+    const pendingCloses = new Map<number, PendingClose>();
+
     const applyPull = (st: TrainInternalState, p: GqlPull, nowMs: number): void => {
       const v = evaluate(p, cfg.base, { allowMissingActionsAfterMs: cfg.allowMissingActionsAfterMs, nowMs });
       if (p.headRefOid) st.heads.set(p.headRefOid, p.number);
+      // A new head on a PR still waiting to be closed: the author pushed a fix, so the close is not sent.
+      const pending = pendingCloses.get(p.number);
+      if (pending?.head !== undefined && p.headRefOid && p.headRefOid !== pending.head) pendingCloses.delete(p.number);
       if (v.ok) {
         st.eligible.set(p.number, v);
         st.skips.delete(p.number);
@@ -286,6 +309,7 @@ export const layer = Layer.effect(
           st.skips.delete(p.number);
           st.parked.delete(p.number);
           st.pushed.delete(p.number);
+          pendingCloses.delete(p.number);
         } else {
           st.skips.set(p.number, v);
         }
@@ -517,23 +541,60 @@ export const layer = Layer.effect(
     const AUTO_CLOSE_DROP_REASONS = new Set(["checks-failed", "conflict", "gate-failed"]);
     const closedInProcess = new Set<number>();
 
+    const closeStepFailed = (n: number, p: PendingClose, step: "comment" | "close") => (e: GitHubError) =>
+      Effect.logWarning("train.close-dropped-failed").pipe(
+        Effect.annotateLogs({
+          pr: n,
+          step,
+          error: e._tag,
+          ...(e._tag === "TrainGitHub.HttpError" ? { status: e.status } : {}),
+          attempt: p.attempts,
+          final: p.attempts >= CLOSE_ATTEMPTS,
+        }),
+        Effect.as(false),
+      );
+
+    /** Posts the feedback comment (unless already posted) and closes the PR; whatever fails waits for the next cycle. */
+    const sendClose = Effect.fn("Train.sendClose")(function* (n: number, p: PendingClose) {
+      p.attempts++;
+      if (!p.commented) {
+        // Not retried within the call (a POST is not idempotent, see `RestOptions.idempotent`): the next cycle tries again.
+        p.commented = yield* gh
+          .rest(`/repos/${cfg.owner}/${cfg.name}/pulls/${n}/reviews`, {
+            method: "POST",
+            body: { event: "COMMENT", body: formatTrainCloseComment(n, p.entry.reason, p.entry.detail) },
+          })
+          .pipe(Effect.as(true), Effect.catch(closeStepFailed(n, p, "comment")));
+      }
+      if (!p.closed) {
+        p.closed = yield* gh
+          .rest(`/repos/${cfg.owner}/${cfg.name}/pulls/${n}`, {
+            method: "PATCH",
+            body: { state: "closed" },
+            idempotent: true,
+          })
+          .pipe(Effect.as(true), Effect.catch(closeStepFailed(n, p, "close")));
+      }
+      if (p.closed) closedInProcess.add(n);
+      if ((p.commented && p.closed) || p.attempts >= CLOSE_ATTEMPTS) pendingCloses.delete(n);
+    });
+
     const notifyAndCloseDropped = Effect.fn("Train.notifyAndCloseDropped")(function* (d: DroppedEntry) {
       if (cfg.mode !== "live" || !cfg.closeDropped) return;
-      if (!AUTO_CLOSE_DROP_REASONS.has(d.reason) || closedInProcess.has(d.number)) return;
-      closedInProcess.add(d.number);
-      const comment = formatTrainCloseComment(d.number, d.reason, d.detail);
-      yield* gh
-        .rest(`/repos/${cfg.owner}/${cfg.name}/pulls/${d.number}/reviews`, {
-          method: "POST",
-          body: { event: "COMMENT", body: comment },
-        })
-        .pipe(Effect.ignore);
-      yield* gh
-        .rest(`/repos/${cfg.owner}/${cfg.name}/pulls/${d.number}`, {
-          method: "PATCH",
-          body: { state: "closed" },
-        })
-        .pipe(Effect.ignore);
+      if (!AUTO_CLOSE_DROP_REASONS.has(d.reason) || closedInProcess.has(d.number) || pendingCloses.has(d.number)) return;
+      const st = yield* Ref.get(stRef);
+      const p: PendingClose = { entry: d, head: st.eligible.get(d.number)?.headOid, commented: false, closed: false, attempts: 0 };
+      pendingCloses.set(d.number, p);
+      yield* sendClose(d.number, p);
+    });
+
+    /**
+     * Each cycle: send the comments and closes that failed before. A PR that has moved on since (closed, or a new head
+     * pushed) has already left `pendingCloses` in `applyPull`.
+     */
+    const retryPendingCloses = Effect.fn("Train.retryPendingCloses")(function* () {
+      // Deleting the current entry while iterating a Map is safe.
+      for (const [n, p] of pendingCloses) yield* sendClose(n, p);
     });
 
     const fetchMirror = Effect.fn("Train.fetchMirror")(function* (prs: readonly number[]) {
@@ -645,6 +706,8 @@ export const layer = Layer.effect(
 
       yield* confirmPushed(report);
       yield* catchUp();
+      // After the scan, so a PR closed or pushed to since its drop is no longer closed.
+      yield* retryPendingCloses();
       const nowPick = yield* Clock.currentTimeMillis;
       const cands = pick(st, nowPick);
       report.candidates = cands.length;
@@ -778,11 +841,13 @@ export const layer = Layer.effect(
           return yield* new TrainInvariantError({ message: "batch tip does not descend from base" });
         }
         const gitEnv = yield* gh.gitEnv();
-        yield* git.run(["push", "--quiet", "--porcelain", "origin", `${batch.tip}:refs/heads/${cfg.base}`], { env: gitEnv });
-        // Record in-memory pushed/batched state uninterruptibly right after push so a DynamoDB failure or shutdown
-        // cannot cause the next cycle to re-pick already-pushed PRs before GitHub closes them.
+        // The push and the in-memory pushed/batched record form one uninterruptible step: losing the writer lock (the
+        // host races the cycle against its lease heartbeat) or a shutdown stops the cycle before the push, never
+        // halfway through it, and a DynamoDB failure or shutdown after it cannot make the next cycle re-pick
+        // already-pushed PRs before GitHub closes them.
         const at = yield* Effect.uninterruptible(
           Effect.gen(function* () {
+            yield* git.run(["push", "--quiet", "--porcelain", "origin", `${batch.tip}:refs/heads/${cfg.base}`], { env: gitEnv });
             const nowMs = yield* Clock.currentTimeMillis;
             for (const e of batch.entries) {
               st.pushed.set(e.number, { head: e.headOid, at: nowMs });

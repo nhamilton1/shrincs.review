@@ -119,6 +119,93 @@ describe("GitHub client rate limits", () => {
     expect(calls).toBe(1);
   });
 
+  describe("REST under the shared retry policy", () => {
+    const restClient = (answers: (() => Response)[], seen: string[] = []) => {
+      const fetchImpl = (async (_u: unknown, init: RequestInit) => {
+        seen.push(String(init.method));
+        return answers.shift()!();
+      }) as unknown as typeof fetch;
+      return TrainGitHub.layer({ fetchImpl, onRateLimit: () => Effect.void }).pipe(
+        Layer.provide(TrainTokenSource.envLayer(Redacted.make("t"))),
+      );
+    };
+    const PATH = "/repos/o/r/commits/abc/check-runs?check_name=shrincs-gate";
+    const ok = () => new Response(JSON.stringify({ ok: true }), { status: 200 });
+
+    it("sends a GET again after a 5xx (2, then 4 s later) and counts every attempt", async () => {
+      const layer = restClient([() => new Response("{}", { status: 502 }), () => new Response("{}", { status: 503 }), ok]);
+      const { res, stats, early } = await Effect.runPromise(
+        Effect.gen(function* () {
+          const gh = yield* TrainGitHub.Service;
+          const fiber = yield* Effect.forkChild(gh.rest<{ ok: boolean }>(PATH));
+          yield* TestClock.adjust(Duration.millis(1999));
+          const early = (yield* gh.stats()).restCalls;
+          yield* TestClock.adjust(Duration.millis(1));
+          yield* TestClock.adjust(Duration.seconds(4));
+          const res = yield* Fiber.join(fiber);
+          return { res, stats: yield* gh.stats(), early };
+        }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), layer))),
+      );
+      expect(res).toEqual({ ok: true });
+      expect(early).toBe(1);
+      expect(stats.restCalls).toBe(3);
+    });
+
+    it("waits out a REST rate limit as long as GitHub asks", async () => {
+      const layer = restClient([() => new Response("{}", { status: 429, headers: { "retry-after": "90" } }), ok]);
+      const { res, stats } = await Effect.runPromise(
+        Effect.gen(function* () {
+          const gh = yield* TrainGitHub.Service;
+          const fiber = yield* Effect.forkChild(gh.rest<{ ok: boolean }>(PATH));
+          yield* TestClock.adjust(Duration.seconds(89));
+          expect((yield* gh.stats()).restCalls).toBe(1);
+          yield* TestClock.adjust(Duration.seconds(1));
+          const res = yield* Fiber.join(fiber);
+          return { res, stats: yield* gh.stats() };
+        }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), layer))),
+      );
+      expect(res).toEqual({ ok: true });
+      expect(stats).toMatchObject({ restCalls: 2, rateLimitWaits: 1 });
+    });
+
+    it("gives up after 3 retries of a 5xx with the HTTP status in the error", async () => {
+      const layer = restClient(Array.from({ length: 4 }, () => () => new Response("{}", { status: 500 })));
+      const { exit, stats } = await Effect.runPromise(
+        Effect.gen(function* () {
+          const gh = yield* TrainGitHub.Service;
+          const fiber = yield* Effect.forkChild(Effect.exit(gh.rest(PATH)));
+          yield* TestClock.adjust(Duration.seconds(12));
+          return { exit: yield* Fiber.join(fiber), stats: yield* gh.stats() };
+        }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), layer))),
+      );
+      expect(stats.restCalls).toBe(4);
+      expect(Exit.isFailure(exit) && Result.getOrUndefined(Cause.findError(exit.cause))).toMatchObject({
+        _tag: "TrainGitHub.HttpError",
+        status: 500,
+        path: "/repos/o/r/commits/abc/check-runs",
+        message: "HTTP 500",
+      });
+    });
+
+    it("sends an idempotent PATCH again, but never a POST", async () => {
+      const seen: string[] = [];
+      const layer = restClient([() => new Response("{}", { status: 502 }), ok, () => new Response("{}", { status: 502 })], seen);
+      const { patched, posted } = await Effect.runPromise(
+        Effect.gen(function* () {
+          const gh = yield* TrainGitHub.Service;
+          const fiber = yield* Effect.forkChild(gh.rest("/repos/o/r/pulls/1", { method: "PATCH", body: { state: "closed" }, idempotent: true }));
+          yield* TestClock.adjust(Duration.seconds(2));
+          const patched = yield* Fiber.join(fiber);
+          const posted = yield* Effect.exit(gh.rest("/repos/o/r/pulls/1/reviews", { method: "POST", body: { event: "COMMENT", body: "x" } }));
+          return { patched, posted };
+        }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), layer))),
+      );
+      expect(patched).toEqual({ ok: true });
+      expect(Exit.isFailure(posted)).toBe(true);
+      expect(seen).toEqual(["PATCH", "PATCH", "POST"]);
+    });
+  });
+
   it("retries once on 401 after invalidating the token and backs off on 502", async () => {
     let invalidations = 0;
     const answers = [

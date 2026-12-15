@@ -11,11 +11,11 @@ import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
-import * as References from "effect/References";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { TrainAws } from "./aws.ts";
@@ -23,6 +23,7 @@ import { CheckOutcome } from "./checks.ts";
 import { TrainDynamoState } from "./dynamo-state.ts";
 import { TrainGit } from "./git.ts";
 import { TrainGitHub } from "./github.ts";
+import { causeSummary, flatJsonLogger } from "./log.ts";
 import { publish, StatusBook } from "./publish.ts";
 import { TrainTokenSource } from "./token-source.ts";
 import {
@@ -32,6 +33,7 @@ import {
   Train,
   TrainCheckError,
   TrainConfigService,
+  TrainStateError,
   VerdictProvider,
   type CycleReport,
   type PrRecordState,
@@ -262,6 +264,52 @@ const fetchContextIndex = Effect.fn("TrainHost.fetchContextIndex")(function* (
   );
 });
 
+export class LockLost extends Schema.TaggedError<LockLost>()(
+  "Train.LockLost",
+  {
+    owner: Schema.String,
+  },
+) {}
+
+/** How often the writer lease is renewed while a cycle runs (the lease is `TrainDynamoState.lock`'s, 300 s). */
+export const LOCK_RENEW_EVERY = Duration.seconds(30);
+
+/**
+ * Runs `work` while renewing the writer lease every `LOCK_RENEW_EVERY`. A renewal that fails to reach DynamoDB is
+ * logged (`train.lock-renew-failed`) and the next one tries again. A renewal DynamoDB refuses means another writer
+ * holds the lock: it logs `train.lock-lost` and interrupts `work`, which then fails with `LockLost` (the cycle's push
+ * is uninterruptible, so it stops before the push or after it, never inside it).
+ */
+export const withLockHeartbeat = <A, E, R>(
+  renew: Effect.Effect<boolean, TrainStateError>,
+  owner: string,
+  work: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | LockLost | TrainStateError, R> => {
+  const beat = renew.pipe(
+    Effect.catchTag("Train.StateError", (e) =>
+      Effect.logWarning("train.lock-renew-failed").pipe(
+        Effect.annotateLogs({ error: String(e.cause).slice(0, 200) }),
+        Effect.as(true),
+      ),
+    ),
+    Effect.flatMap((ok) =>
+      ok
+        ? Effect.void
+        : Effect.logWarning("train.lock-lost").pipe(
+            Effect.annotateLogs({ owner }),
+            Effect.andThen(Effect.fail(new LockLost({ owner }))),
+          ),
+    ),
+  );
+  // First renewal one period after the lock was taken, then one every period: never a second wait on top of `spaced`.
+  const heartbeat = beat.pipe(
+    Effect.repeat(Schedule.spaced(LOCK_RENEW_EVERY)),
+    Effect.delay(LOCK_RENEW_EVERY),
+    Effect.andThen(Effect.never),
+  );
+  return Effect.raceFirst(work, heartbeat);
+};
+
 export const runDaemon = (env: Record<string, string | undefined> = process.env) =>
   Effect.gen(function* () {
     const cfg = yield* readHostConfig(env);
@@ -385,26 +433,8 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
           yield* Effect.sleep(Duration.seconds(30));
           return;
         }
-        // Renew the 120s DynamoDB writer lease while a long scan or check batch is in flight.
-        const r = yield* Effect.scoped(
-          Effect.gen(function* () {
-            yield* Effect.forkScoped(
-              state.lock(me).pipe(
-                Effect.tap((ok) =>
-                  ok ? Effect.void : Effect.logWarning("train.lock-lost").pipe(Effect.annotateLogs({ owner: me })),
-                ),
-                Effect.catchTag("Train.StateError", (e) =>
-                  Effect.logWarning("train.lock-renew-failed").pipe(
-                    Effect.annotateLogs({ error: String(e.cause).slice(0, 200) }),
-                  ),
-                ),
-                Effect.delay(Duration.seconds(30)),
-                Effect.repeat(Schedule.spaced(Duration.seconds(30))),
-              ),
-            );
-            return yield* train.cycle();
-          }),
-        );
+        // Renew the DynamoDB writer lease while a long scan or check batch is in flight; losing it stops the cycle.
+        const r = yield* withLockHeartbeat(state.lock(me), me, train.cycle());
         const eligible = yield* train.eligibleCount();
         const skips = yield* train.skipCounts();
         const ghStats = yield* gh.stats();
@@ -475,8 +505,8 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
           (cause) =>
-            Effect.logError("train.error").pipe(
-              Effect.annotateLogs({ error: Cause.pretty(cause).slice(0, 500) }),
+            Effect.logError("train.error", cause).pipe(
+              Effect.annotateLogs({ error: causeSummary(cause) }),
               // A failed cycle starts its scan over: never retry faster than once a minute.
               Effect.andThen(Effect.sleep(Duration.seconds(60))),
             ),
@@ -487,15 +517,24 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
     }).pipe(Effect.provide(appLayer));
   }).pipe(Effect.provide(Logger.layer([flatJsonLogger])));
 
-/** Flat JSON log line matching docs/runbooks/merge-train.md (`jq -c 'select(.msg=="train.cycle")'`). */
-const flatJsonLogger = Logger.make(({ logLevel, message, fiber }) => {
-  const annotations = fiber.getRef(References.CurrentLogAnnotations);
-  const msg = Array.isArray(message) ? message.map(String).join(" ") : String(message);
-  console.log(JSON.stringify({ level: logLevel.toLowerCase(), msg, ...annotations }));
-});
+/**
+ * The log line for a daemon fiber that ended, or undefined when nothing went wrong: it runs forever, and an
+ * interruption alone is the SIGINT/SIGTERM stop. Anything else (bad config, a failed layer or mirror setup) is a
+ * startup failure the service manager should see.
+ */
+export const daemonExitLine = (exit: Exit.Exit<unknown, unknown>): Record<string, string> | undefined =>
+  Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)
+    ? { level: "error", msg: "train.startup-failed", cause: causeSummary(exit.cause) }
+    : undefined;
 
 if (process.argv[1] && /(?:host\.ts|train\.js)$/.test(process.argv[1])) {
   const fiber = Effect.runFork(runDaemon(process.env));
+  fiber.addObserver((exit) => {
+    const line = daemonExitLine(exit);
+    if (line === undefined) return;
+    console.log(JSON.stringify(line));
+    process.exit(1);
+  });
   const stop = () => {
     void Effect.runPromise(Fiber.interrupt(fiber)).finally(() => process.exit(0));
   };

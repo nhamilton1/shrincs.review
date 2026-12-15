@@ -1,6 +1,7 @@
 // GitHub access for the train (ADR 5098): GraphQL reads, and git fetch/push of the mirror. The token comes from
 // broker-train (read-only in dry-run) or, for a local dry run, GH_TOKEN. It is passed to git through the environment
 // (GIT_CONFIG_*), never on a command line, and never written to disk.
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -8,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { TrainTokenSource } from "./token-source.ts";
 
@@ -102,9 +104,73 @@ const isRateLimitResponse = (status: number, headers: { get(name: string): strin
 const isRetryable5xx = (status: number): boolean =>
   status === 500 || status === 502 || status === 503 || status === 504;
 
+/**
+ * A response the shared retry policy may send again: one of GitHub's transient 5xx or a rate limit. Internal to this
+ * module: when the policy stops (or the request may not be retried) it becomes a `GitHubHttpError`.
+ */
+class GitHubRetryableResponse extends Schema.TaggedError<GitHubRetryableResponse>()(
+  "TrainGitHub.RetryableResponse",
+  {
+    kind: Schema.Literals(["server-error", "rate-limit"]),
+    status: Schema.Number,
+    path: Schema.String,
+    message: Schema.String,
+    /** For a rate limit: how long GitHub asked us to wait (`rateLimitWaitMs`). */
+    waitMs: Schema.Number,
+  },
+) {}
+
+const asHttpError = <A, E, R>(self: Effect.Effect<A, E | GitHubRetryableResponse, R>) =>
+  self.pipe(
+    Effect.mapError((e): Exclude<E, GitHubRetryableResponse> | GitHubHttpError =>
+      e instanceof GitHubRetryableResponse
+        ? new GitHubHttpError({ status: e.status, path: e.path, message: e.message })
+        : (e as Exclude<E, GitHubRetryableResponse>)),
+  );
+
+/** At most this many waits after a 5xx, 2 s longer each time (2, 4, 6 s). */
+export const SERVER_ERROR_RETRIES = 3;
+/** At most this many rate-limit waits, each as long as GitHub asks (`rateLimitWaitMs`). */
+export const RATE_LIMIT_RETRIES = 8;
+
+/**
+ * The shared retry policy for GitHub requests (GraphQL and idempotent REST): a 5xx is sent again up to 3 times after
+ * 2, 4 and 6 s; a rate limit up to 8 times, each after the wait GitHub asked for. The two budgets are separate, as they
+ * were in the GraphQL loop this replaces. Anything else (transport errors, other statuses) stops at once. Each wait for
+ * a rate limit is counted and reported through `onRateLimit` before the wait.
+ */
+const retryPolicy = (onRateLimit: (event: RateLimitEvent) => Effect.Effect<void>) =>
+  Schedule.fromStep(
+    Effect.sync(() => {
+      let serverErrors = 0;
+      let limited = 0;
+      return (_now: number, input: unknown) => {
+        if (!(input instanceof GitHubRetryableResponse)) return Cause.done(0);
+        if (input.kind === "server-error") {
+          if (serverErrors >= SERVER_ERROR_RETRIES) return Cause.done(serverErrors);
+          serverErrors++;
+          return Effect.succeed([serverErrors, Duration.millis(2000 * serverErrors)] as [number, Duration.Duration]);
+        }
+        if (limited >= RATE_LIMIT_RETRIES) return Cause.done(limited);
+        limited++;
+        const event: RateLimitEvent = { status: input.status, waitMs: input.waitMs, attempt: limited, message: input.message };
+        return onRateLimit(event).pipe(
+          Effect.as([limited, Duration.millis(input.waitMs)] as [number, Duration.Duration]),
+        );
+      };
+    }),
+  );
+
 export interface RestOptions {
   readonly method?: "GET" | "POST" | "PATCH";
   readonly body?: unknown;
+  /**
+   * Whether the request may be sent again under the shared retry policy. Default: true for GET, false otherwise. Set
+   * it only for writes that are idempotent (closing a PR: `PATCH {state: "closed"}`). A POST that creates something
+   * (a review comment) must not be retried: a 5xx can come back after GitHub created it, and a second send duplicates
+   * it. Such a write is retried by its caller on a later cycle, once.
+   */
+  readonly idempotent?: boolean;
 }
 
 export interface Interface {
@@ -139,135 +205,158 @@ export const layer = (options: GitHubOptions = {}) =>
         restCalls: 0,
       });
 
+      const reportRateLimit = (event: RateLimitEvent) =>
+        Effect.gen(function* () {
+          yield* Ref.update(statsRef, (s) => ({ ...s, rateLimitWaits: s.rateLimitWaits + 1 }));
+          if (options.onRateLimit) {
+            yield* options.onRateLimit(event);
+          } else {
+            yield* Effect.logWarning("train.rate-limited").pipe(
+              Effect.annotateLogs({
+                status: event.status,
+                wait_s: Math.round(event.waitMs / 1000),
+                attempt: event.attempt,
+                message: event.message,
+              }),
+            );
+          }
+        });
+
+      /**
+       * Sends `attempt` again under the shared retry policy (`retryPolicy`) when `retry` is set. Every attempt is a real
+       * request: it takes a token and counts in the stats like the first one.
+       */
+      const withRetry = <A, E>(attempt: Effect.Effect<A, E | GitHubRetryableResponse>, retry: boolean) =>
+        asHttpError<A, E, never>(retry ? attempt.pipe(Effect.retry(retryPolicy(reportRateLimit))) : attempt);
+
+      /** Classifies a non-OK response: retryable (5xx, rate limit) or a final `GitHubHttpError`. */
+      const failedResponse = Effect.fnUntraced(function* (res: Response, path: string, finalMessage?: string) {
+        const message = yield* readErrorMessage(res);
+        const reported = finalMessage ?? message;
+        if (isRetryable5xx(res.status)) {
+          return yield* new GitHubRetryableResponse({ kind: "server-error", status: res.status, path, message: reported, waitMs: 0 });
+        }
+        if (isRateLimitResponse(res.status, res.headers, message)) {
+          const nowMs = yield* Clock.currentTimeMillis;
+          return yield* new GitHubRetryableResponse({
+            kind: "rate-limit",
+            status: res.status,
+            path,
+            message: reported,
+            waitMs: rateLimitWaitMs(res.headers, nowMs),
+          });
+        }
+        return yield* new GitHubHttpError({ status: res.status, path, message: reported });
+      });
+
       /**
        * One GraphQL call. A 403 or 429 is GitHub's primary or secondary rate limit (the queue App is shared with the
        * merge-queue Lambda, and two scans at once trip the secondary limit): wait as long as `Retry-After` or
        * `X-RateLimit-Reset` says (at least 30 s, at most 10 minutes) and send the same request again, up to 8 times, so a
        * scan keeps its place instead of starting over. Incident 2026-12-15: without this the daemon restarted its whole
-       * scan every 15 s and spent the limit the Lambda needs.
+       * scan every 15 s and spent the limit the Lambda needs. A 5xx is sent again up to 3 times (`retryPolicy`).
        */
       const graphql = Effect.fn("TrainGitHub.graphql")(function* <T>(query: string, variables: Record<string, unknown>) {
         let authRetried = false;
-        let transientErrors = 0;
-        let limited = 0;
-        for (;;) {
-          const tok = yield* tokens.token();
-          const res = yield* Effect.tryPromise({
-            try: (signal) =>
-              fetchImpl("https://api.github.com/graphql", {
-                method: "POST",
-                headers: {
-                  authorization: `bearer ${Redacted.value(tok)}`,
-                  "content-type": "application/json",
-                  "user-agent": "shrincs-merge-train",
-                },
-                body: JSON.stringify({ query, variables }),
-                signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
-                ...(options.proxy ? { proxy: options.proxy } : {}),
-              } as RequestInit),
-            catch: (cause) => new GitHubTransportError({ url: "https://api.github.com/graphql", cause }),
-          });
+        const attempt = Effect.gen(function* () {
+          for (;;) {
+            const tok = yield* tokens.token();
+            const res = yield* Effect.tryPromise({
+              try: (signal) =>
+                fetchImpl("https://api.github.com/graphql", {
+                  method: "POST",
+                  headers: {
+                    authorization: `bearer ${Redacted.value(tok)}`,
+                    "content-type": "application/json",
+                    "user-agent": "shrincs-merge-train",
+                  },
+                  body: JSON.stringify({ query, variables }),
+                  signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
+                  ...(options.proxy ? { proxy: options.proxy } : {}),
+                } as RequestInit),
+              catch: (cause) => new GitHubTransportError({ url: "https://api.github.com/graphql", cause }),
+            });
 
-          if (res.status === 401 && !authRetried) {
-            authRetried = true;
-            yield* tokens.invalidate();
-            continue;
-          }
-          if (isRetryable5xx(res.status) && transientErrors < 3) {
-            transientErrors++;
-            yield* Effect.sleep(Duration.millis(2000 * transientErrors));
-            continue;
-          }
-          if (!res.ok) {
-            const message = yield* readErrorMessage(res);
-            if (isRateLimitResponse(res.status, res.headers, message) && limited < 8) {
-              limited++;
-              yield* Ref.update(statsRef, (s) => ({ ...s, rateLimitWaits: s.rateLimitWaits + 1 }));
-              const nowMs = yield* Clock.currentTimeMillis;
-              const waitMs = rateLimitWaitMs(res.headers, nowMs);
-              const event: RateLimitEvent = { status: res.status, waitMs, attempt: limited, message };
-              if (options.onRateLimit) {
-                yield* options.onRateLimit(event);
-              } else {
-                yield* Effect.logWarning("train.rate-limited").pipe(
-                  Effect.annotateLogs({
-                    status: event.status,
-                    wait_s: Math.round(event.waitMs / 1000),
-                    attempt: event.attempt,
-                    message: event.message,
-                  }),
-                );
-              }
-              yield* Effect.sleep(Duration.millis(waitMs));
+            if (res.status === 401 && !authRetried) {
+              authRetried = true;
+              yield* tokens.invalidate();
               continue;
             }
-            return yield* new GitHubHttpError({ status: res.status, path: "/graphql", message });
+            if (!res.ok) return yield* failedResponse(res, "/graphql");
+            return res;
           }
-          const body = yield* Effect.tryPromise({
-            try: () => res.json() as Promise<{ data?: T & { rateLimit?: RateLimit }; errors?: { message: string; type?: string }[] }>,
-            catch: (cause) => new GitHubTransportError({ url: "https://api.github.com/graphql", cause }),
-          });
-          const fatalErrors = (body.errors ?? []).filter((e) => e.type !== "NOT_FOUND");
-          if (!body.data || fatalErrors.length > 0) {
-            const errs = fatalErrors.length > 0 ? fatalErrors : (body.errors ?? []);
-            const message = errs.map((e) => e.type ?? e.message).join("; ").slice(0, 300);
-            return yield* new GitHubGraphQLError({ message });
-          }
-          if (body.data.rateLimit) {
-            const rateLimit = body.data.rateLimit;
-            yield* Ref.update(statsRef, (s) => ({
-              ...s,
-              lastRate: rateLimit,
-              spent: s.spent + rateLimit.cost,
-            }));
-          }
-          return body.data as T;
+        });
+        // The train's GraphQL queries only read, so the whole policy applies.
+        const res = yield* withRetry(attempt, true);
+        const body = yield* Effect.tryPromise({
+          try: () => res.json() as Promise<{ data?: T & { rateLimit?: RateLimit }; errors?: { message: string; type?: string }[] }>,
+          catch: (cause) => new GitHubTransportError({ url: "https://api.github.com/graphql", cause }),
+        });
+        const fatalErrors = (body.errors ?? []).filter((e) => e.type !== "NOT_FOUND");
+        if (!body.data || fatalErrors.length > 0) {
+          const errs = fatalErrors.length > 0 ? fatalErrors : (body.errors ?? []);
+          const message = errs.map((e) => e.type ?? e.message).join("; ").slice(0, 300);
+          return yield* new GitHubGraphQLError({ message });
         }
+        if (body.data.rateLimit) {
+          const rateLimit = body.data.rateLimit;
+          yield* Ref.update(statsRef, (s) => ({
+            ...s,
+            lastRate: rateLimit,
+            spent: s.spent + rateLimit.cost,
+          }));
+        }
+        return body.data as T;
       });
 
+      /**
+       * One REST call. GETs, and writes the caller marks `idempotent`, go through the same retry policy as GraphQL;
+       * other writes are sent once (see `RestOptions.idempotent`). Every attempt counts in `restCalls`.
+       */
       const rest = Effect.fn("TrainGitHub.rest")(function* <T>(path: string, opts?: RestOptions) {
         if (!REST_PATH_RE.test(path)) {
           return yield* new GitHubInvalidPathError({ path });
         }
         const url = `https://api.github.com${path}`;
         const method = opts?.method ?? "GET";
+        const idempotent = opts?.idempotent ?? method === "GET";
+        const errorPath = path.replace(/\?.*/, "");
         let authRetried = false;
-        for (;;) {
-          yield* Ref.update(statsRef, (s) => ({ ...s, restCalls: s.restCalls + 1 }));
-          const tok = yield* tokens.token();
-          const res = yield* Effect.tryPromise({
-            try: (signal) =>
-              fetchImpl(url, {
-                method,
-                headers: {
-                  authorization: `bearer ${Redacted.value(tok)}`,
-                  accept: "application/vnd.github+json",
-                  "user-agent": "shrincs-merge-train",
-                  ...(opts?.body !== undefined ? { "content-type": "application/json" } : {}),
-                },
-                ...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-                signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
-                ...(options.proxy ? { proxy: options.proxy } : {}),
-              } as RequestInit),
-            catch: (cause) => new GitHubTransportError({ url, cause }),
-          });
-          if (res.status === 401 && !authRetried) {
-            authRetried = true;
-            yield* tokens.invalidate();
-            continue;
-          }
-          if (!res.ok) {
-            return yield* new GitHubHttpError({
-              status: res.status,
-              path: path.replace(/\?.*/, ""),
-              message: `HTTP ${res.status}`,
+        const attempt = Effect.gen(function* () {
+          for (;;) {
+            yield* Ref.update(statsRef, (s) => ({ ...s, restCalls: s.restCalls + 1 }));
+            const tok = yield* tokens.token();
+            const res = yield* Effect.tryPromise({
+              try: (signal) =>
+                fetchImpl(url, {
+                  method,
+                  headers: {
+                    authorization: `bearer ${Redacted.value(tok)}`,
+                    accept: "application/vnd.github+json",
+                    "user-agent": "shrincs-merge-train",
+                    ...(opts?.body !== undefined ? { "content-type": "application/json" } : {}),
+                  },
+                  ...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+                  signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+                  ...(options.proxy ? { proxy: options.proxy } : {}),
+                } as RequestInit),
+              catch: (cause) => new GitHubTransportError({ url, cause }),
             });
+            // GitHub refuses a 401 before acting on the request, so one more send is safe for every method.
+            if (res.status === 401 && !authRetried) {
+              authRetried = true;
+              yield* tokens.invalidate();
+              continue;
+            }
+            if (!res.ok) return yield* failedResponse(res, errorPath, `HTTP ${res.status}`);
+            return res;
           }
-          return yield* Effect.tryPromise({
-            try: () => res.json() as Promise<T>,
-            catch: (cause) => new GitHubTransportError({ url, cause }),
-          });
-        }
+        });
+        const res = yield* withRetry(attempt, idempotent);
+        return yield* Effect.tryPromise({
+          try: () => res.json() as Promise<T>,
+          catch: (cause) => new GitHubTransportError({ url, cause }),
+        });
       });
 
       const gitEnv = Effect.fn("TrainGitHub.gitEnv")(function* () {

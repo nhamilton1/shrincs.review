@@ -8,6 +8,8 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as References from "effect/References";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
@@ -15,7 +17,7 @@ import type { Batch } from "../src/batch.ts";
 import type { GqlPull } from "../src/candidates.ts";
 import type { CheckOutcome } from "../src/checks.ts";
 import { TrainGit } from "../src/git.ts";
-import { TrainGitHub, type RateLimit } from "../src/github.ts";
+import { GitHubHttpError, TrainGitHub, type GitHubError, type RateLimit } from "../src/github.ts";
 import {
   CheckRunner,
   StateSink,
@@ -116,9 +118,11 @@ function fakeGitHubLayer(
           return { repository: repo } as T;
         }),
       rest: <T>(path: string, restOpts?: { method?: string; body?: unknown }) =>
-        Effect.sync(() => {
+        Effect.suspend(() => {
           if (!opts.rest) throw new Error(`unexpected rest call: ${path}`);
-          return (opts.rest as (p: string, o?: { method?: string; body?: unknown }) => unknown)(path, restOpts) as T;
+          // An answer that is an Effect is the outcome itself (a typed GitHub failure in a test).
+          const out = (opts.rest as (p: string, o?: { method?: string; body?: unknown }) => unknown)(path, restOpts);
+          return (Effect.isEffect(out) ? out : Effect.succeed(out)) as Effect.Effect<T, GitHubError>;
         }),
       gitEnv: () => Effect.succeed({}),
       stats: () => Effect.succeed({ spent: 0, lastRate: opts.lastRate, rateLimitWaits: 0, restCalls: 0 }),
@@ -769,5 +773,81 @@ describe("Train.cycle (ADR 5098)", () => {
       expect.objectContaining({ path: "/repos/o/r/pulls/1/reviews", method: "POST" }),
       expect.objectContaining({ path: "/repos/o/r/pulls/1", method: "PATCH", body: { state: "closed" } }),
     ]);
+  });
+
+  describe("a failed close of a dropped PR", () => {
+    const failPr1 = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) =>
+          Effect.succeed(
+            batch.entries.some((e) => e.number === 1)
+              ? { ok: false, steps: [{ name: "validate", ok: false, code: 1, ms: 1, tail: "error reviews/REV-000001.md: [schema.missing] missing field" }] }
+              : passOutcome,
+          ),
+      }),
+    );
+
+    /** Two cycles; the first `failures` answers to `step` fail with a 502. Returns the REST calls and the log lines. */
+    const twoCycles = async (step: "POST" | "PATCH", failures = 1, firstHead = true) => {
+      setup([1, 2]);
+      const calls: string[] = [];
+      let left = failures;
+      let open = [pull(1), pull(2)];
+      const ghLayer = fakeGitHubLayer(() => open, {
+        rest: ((path: string, o?: { method?: string }) => {
+          calls.push(`${o?.method} ${path}`);
+          if (o?.method === step && left > 0) {
+            left--;
+            return Effect.fail(new GitHubHttpError({ status: 502, path, message: "HTTP 502" }));
+          }
+          return {};
+        }) as unknown as (path: string) => unknown,
+      });
+      const logs: Record<string, unknown>[] = [];
+      const capture = Logger.make(({ message, fiber }) => {
+        const msg = Array.isArray(message) ? message.join(" ") : String(message);
+        logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+      });
+      const layer = makeTrainLayer(cfg("live", { closeDropped: true }), ghLayer, { checks: failPr1 });
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const t = yield* Train.Service;
+          yield* t.ensureMirror();
+          yield* t.cycle();
+          // The author pushed a fix before the next cycle: PR 1 now has another head.
+          if (!firstHead) open = [pull(1, { headRefOid: "f".repeat(40), updatedAt: "2026-12-14T11:00:00Z" }), pull(2)];
+          yield* t.cycle();
+        }).pipe(Effect.provide(Layer.mergeAll(layer, Logger.layer([capture])))),
+      );
+      return { calls: calls.filter((c) => c.includes("/pulls/1")), logs: logs.filter((l) => l.msg === "train.close-dropped-failed") };
+    };
+
+    it("is logged and sent again on the next cycle, without posting the comment twice", async () => {
+      const { calls, logs } = await twoCycles("PATCH");
+      expect(calls).toEqual([
+        "POST /repos/o/r/pulls/1/reviews",
+        "PATCH /repos/o/r/pulls/1",
+        "PATCH /repos/o/r/pulls/1",
+      ]);
+      expect(logs).toEqual([
+        expect.objectContaining({ pr: 1, step: "close", error: "TrainGitHub.HttpError", status: 502, attempt: 1, final: false }),
+      ]);
+    });
+
+    it("still closes when the comment fails, and posts the comment on the next cycle", async () => {
+      const { calls, logs } = await twoCycles("POST");
+      expect(calls).toEqual([
+        "POST /repos/o/r/pulls/1/reviews",
+        "PATCH /repos/o/r/pulls/1",
+        "POST /repos/o/r/pulls/1/reviews",
+      ]);
+      expect(logs).toEqual([expect.objectContaining({ pr: 1, step: "comment", status: 502 })]);
+    });
+
+    it("is not sent again once the author has pushed a new head", async () => {
+      const { calls } = await twoCycles("PATCH", 1, false);
+      expect(calls).toEqual(["POST /repos/o/r/pulls/1/reviews", "PATCH /repos/o/r/pulls/1"]);
+    });
   });
 });
