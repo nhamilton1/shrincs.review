@@ -804,3 +804,37 @@ describe("content sync (ADR 0031)", () => {
     expect(taskRow(env.ctx, "TASK-000001")?.imported_at).toBe(before);
   });
 });
+
+describe("failure detail in the ALERT and audit row", () => {
+  const failedSync = (fetcher: ContentFetcher, clock?: Clock.Clock) => {
+    const { ctx } = makeEnv();
+    const lines: string[] = [];
+    const sync = new ContentSync(ctx, { stateDir: "", fetcher, log: (line) => lines.push(line), clock }, { sha: SHA_A });
+    const audit = () => ctx.db.prepare("SELECT reason, data FROM audit WHERE op = 'content.sync'").all();
+    return { sync, lines, audit };
+  };
+
+  it("names an unavailable read credential", async () => {
+    const credential = Object.assign(async () => "unused", {
+      getEffect: () => Effect.fail(new Error("broker invoke timed out")),
+    });
+    const { sync, lines, audit } = failedSync(new GitHubContentFetcher("owner/repo", credential, 30_000, vi.fn<typeof fetch>()));
+    const detail = "commits/main: GitHub read credential unavailable";
+    expect(await sync.sync()).toEqual({ status: "failed", sha: null, error: detail });
+    expect(lines).toEqual([`ALERT content-sync-failed ${JSON.stringify({ msg: "content-sync.failed", stage: "commit", reason: "commit failed", detail })}`]);
+    expect(audit()).toEqual([{ reason: "commit failed", data: JSON.stringify({ kept: SHA_A, detail }) }]);
+  });
+
+  it("names a request that never answers within the 30 s timeout", async () => {
+    const clock = testClock();
+    const requests = vi.fn<typeof fetch>(() => new Promise<Response>(() => {}));
+    const { sync, lines, audit } = failedSync(new GitHubContentFetcher("owner/repo", null, 30_000, requests), clock);
+    const result = sync.sync();
+    await vi.waitFor(() => expect(requests).toHaveBeenCalledOnce());
+    await adjust(clock, 30_000);
+    const detail = "commits/main: request timed out";
+    expect(await result).toEqual({ status: "failed", sha: null, error: detail });
+    expect(lines).toEqual([`ALERT content-sync-failed ${JSON.stringify({ msg: "content-sync.failed", stage: "commit", reason: "commit failed", detail })}`]);
+    expect(audit()).toEqual([{ reason: "commit failed", data: JSON.stringify({ kept: SHA_A, detail }) }]);
+  });
+});

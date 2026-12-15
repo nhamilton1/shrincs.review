@@ -126,8 +126,8 @@ it.each([
   }, { sha: head });
   const error = `commits/main: Transport error${diagnostic ? `: ${diagnostic}` : ""}`;
   expect(await sync.sync()).toEqual({ status: "failed", sha: null, error });
-  expect(lines).toEqual(['ALERT content-sync-failed {"msg":"content-sync.failed","stage":"commit","reason":"commit failed"}']);
-  expect(ctx.db.prepare("SELECT object, new_state, reason FROM audit WHERE op = 'content.sync'").all()).toEqual([{ object: "main", new_state: "failed", reason: "commit failed" }]);
+  expect(lines).toEqual([`ALERT content-sync-failed ${JSON.stringify({ msg: "content-sync.failed", stage: "commit", reason: "commit failed", detail: error })}`]);
+  expect(ctx.db.prepare("SELECT object, new_state, reason, json_extract(data, '$.detail') AS detail FROM audit WHERE op = 'content.sync'").all()).toEqual([{ object: "main", new_state: "failed", reason: "commit failed", detail: error }]);
 });
 
 it("aborts stalled headers and bodies at the request deadline, with four times as long for tarballs", async () => {
@@ -188,7 +188,7 @@ it.each([
   [Object.assign(new Error("private-host"), { code: "CERT_HAS_EXPIRED" }), "CERT_HAS_EXPIRED"],
   [Object.assign(new Error("private-host"), { code: "ECONNREFUSED" }), "ECONNREFUSED"],
   [new Error("private-host"), null],
-] as const)("keeps transport detail caller-only for a pushed commit: %s", async (cause, diagnostic) => {
+] as const)("keeps only safe transport diagnostics for a pushed commit: %s", async (cause, diagnostic) => {
   const { ctx } = makeEnv();
   const token = "test-read-credential";
   const requests = vi.fn<typeof fetch>().mockRejectedValue(new TypeError(`fetch failed: Bearer ${token}`, { cause }));
@@ -198,8 +198,8 @@ it.each([
   }, { sha: head });
   const error = `commits/${candidate}: Transport error${diagnostic ? `: ${diagnostic}` : ""}`;
   expect(await sync.sync(candidate)).toEqual({ status: "failed", sha: candidate, error });
-  expect(lines).toEqual(['ALERT content-sync-failed {"msg":"content-sync.failed","stage":"commit","reason":"commit failed"}']);
-  expect(ctx.db.prepare("SELECT object, new_state, reason FROM audit WHERE op = 'content.sync'").all()).toEqual([{ object: candidate, new_state: "failed", reason: "commit failed" }]);
+  expect(lines).toEqual([`ALERT content-sync-failed ${JSON.stringify({ msg: "content-sync.failed", stage: "commit", reason: "commit failed", detail: error })}`]);
+  expect(ctx.db.prepare("SELECT object, new_state, reason, json_extract(data, '$.detail') AS detail FROM audit WHERE op = 'content.sync'").all()).toEqual([{ object: candidate, new_state: "failed", reason: "commit failed", detail: error }]);
 });
 
 it("aborts credential acquisition and hides broker errors", async () => {

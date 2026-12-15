@@ -96,8 +96,8 @@ it.each(["open", "write", "close"] as const)("keeps the primary %s failure safe 
   try {
     const error = `tarball/${sha}: ${stage === "close" ? "tarball file close failed" : "request failed"}`;
     expect(await sync.sync()).toEqual({ status: "failed", sha, error });
-    expect(lines).toEqual(['ALERT content-sync-failed {"msg":"content-sync.failed","stage":"verify","reason":"verify failed"}']);
-    expect(ctx.db.prepare("SELECT reason FROM audit WHERE op = 'content.sync'").all()).toEqual([{ reason: "verify failed" }]);
+    expect(lines).toEqual([`ALERT content-sync-failed ${JSON.stringify({ msg: "content-sync.failed", stage: "verify", reason: "verify failed", detail: error })}`]);
+    expect(ctx.db.prepare("SELECT reason, json_extract(data, '$.detail') AS detail FROM audit WHERE op = 'content.sync'").all()).toEqual([{ reason: "verify failed", detail: error }]);
     expect(close).toHaveBeenCalledTimes(stage === "open" ? 0 : 1);
     expect(warning).toHaveBeenCalledTimes(stage === "write" ? 1 : 0);
     if (stage === "write") {

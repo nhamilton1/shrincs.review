@@ -120,6 +120,9 @@ function formatFetchError(error: unknown): string {
   return "request failed";
 }
 
+/** A `GitHubContentFetcher` error: a request path of commit IDs and a `formatFetchError` message, nothing foreign. */
+const SAFE_FETCH_DETAIL = /^(?:commits\/(?:main|[0-9a-f]{40})|compare\/[0-9a-f]{40}\.\.\.[0-9a-f]{40}|tarball\/[0-9a-f]{40}): (?:request timed out|request failed|aborted|invalid response(?: body or JSON)?|HTTP \d{3}|no sha or invalid commit metadata|GitHub read credential unavailable|tarball file close failed|Transport error(?:: (?:[A-Z_]+|connection refused|DNS lookup failed|TLS failure))?)$/;
+
 const writeTarballChunk = Effect.fnUntraced(function* (file: FileHandle, chunk: Uint8Array) {
   for (let offset = 0; offset < chunk.byteLength; ) {
     // A started write cannot be cancelled. Join it before close, but allow interruption between writes.
@@ -619,18 +622,20 @@ export class ContentSync {
       } catch {
         // A foreign error can throw on property access. The stage is always available.
       }
-      this.log(`ALERT content-sync-failed ${JSON.stringify({ msg: "content-sync.failed", stage, reason })}`);
-      try {
-        appendAudit(this.ctx.db, { at: iso(this.ctx.now()), actor: "system:content-sync", op: "content.sync", object: isCommitSha(candidate) ? candidate : "main", new_state: "failed", reason, request_id: "content-sync", data: { kept: this.currentSha } });
-      } catch {
-        // The audit is best effort.
-      }
-      // Keep the legacy caller detail separate from both diagnostic sinks.
       let error = reason;
       try {
         error = String(cause instanceof Error ? cause.message : cause).slice(0, 500);
       } catch {
         // Keep the safe fallback for throwing message getters or coercion.
+      }
+      // The caller detail can hold any foreign message; only the GitHub fetcher's fixed messages reach the
+      // diagnostic sinks (2026-12-15: every ALERT said "commit failed" and hid the cause).
+      const detail = SAFE_FETCH_DETAIL.test(error) ? error : undefined;
+      this.log(`ALERT content-sync-failed ${JSON.stringify({ msg: "content-sync.failed", stage, reason, detail })}`);
+      try {
+        appendAudit(this.ctx.db, { at: iso(this.ctx.now()), actor: "system:content-sync", op: "content.sync", object: isCommitSha(candidate) ? candidate : "main", new_state: "failed", reason, request_id: "content-sync", data: { kept: this.currentSha, ...(detail && { detail }) } });
+      } catch {
+        // The audit is best effort.
       }
       return { status: "failed", sha: candidate ?? null, error };
     })));
