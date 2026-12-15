@@ -58,7 +58,14 @@ function iso(d: Date): string {
 
 type CollectorStage =
   | "lookup-job" | "reuse-check" | "open-check" | "store-check" | "reread-job" | "close-late-check"
-  | "claim-job" | "read-result" | "release-claim" | "publish-log" | "settle-job" | "complete-check" | "create-completed-check";
+  | "claim-job" | "read-result" | "release-claim" | "publish-log" | "settle-job" | "complete-check" | "create-completed-check"
+  | "mark-check-completed";
+
+/** Outcome of the single-collection guard. A duplicate carries the row as read before the failed claim. */
+type Claim =
+  | { outcome: "unknown-instance" }
+  | { outcome: "claimed"; job: JobRecord }
+  | { outcome: "duplicate"; job: JobRecord };
 
 export class Collector {
   constructor(private readonly d: CollectorDeps) {}
@@ -130,27 +137,60 @@ export class Collector {
     };
   }
 
+  /**
+   * Record the conclusion, then complete the check run. A failure before the conclusion is recorded releases the
+   * claim (so a redelivery or the reaper can collect again); a failure after it keeps the claim, and a redelivery
+   * finishes the check run instead (`duplicate`).
+   */
   private readonly settle = Effect.fnUntraced(function* (
-    this: Collector, job: JobRecord, conclusion: Conclusion, fields: Partial<JobRecord>,
+    this: Collector, job: JobRecord, claimedIn: JobState, conclusion: Conclusion, fields: Partial<JobRecord>,
   ) {
-    yield* this.collectorIO("settle-job", () => this.d.jobs.updateItem(job.job_id, { ...fields, conclusion }));
+    yield* this.releaseOnFailure(job, claimedIn, this.collectorIO("settle-job", () => this.d.jobs.updateItem(job.job_id, { ...fields, conclusion })));
+    yield* this.completeCheck({ ...job, ...fields, conclusion }, conclusion);
+  });
+
+  private readonly completeCheck = Effect.fnUntraced(function* (this: Collector, job: JobRecord, conclusion: Conclusion) {
     if (job.test) return; // test rows never touch GitHub
-    const p = this.completion({ ...job, ...fields, conclusion }, conclusion);
+    const p = this.completion(job, conclusion);
     const id = job.check_run_id;
     if (id !== undefined) yield* this.collectorIO("complete-check", () => this.d.checks.updateCheckRun(id, p));
     else {
       const created = yield* this.collectorIO("create-completed-check", () => this.d.checks.createCheckRun({ name: checkName(job.job_type), head_sha: job.head_sha, external_id: job.job_id, ...p }));
       yield* this.collectorIO("store-check", () => this.d.jobs.updateItem(job.job_id, { check_run_id: created.id }, { attribute_not_exists: ["check_run_id"] }));
     }
+    yield* this.collectorIO("mark-check-completed", () => this.d.jobs.updateItem(job.job_id, { check_completed_at: iso(this.d.now()) }, { attribute_not_exists: ["check_completed_at"] }));
   });
+
+  /**
+   * Clear this collector's claim when `self` fails, unless the conclusion was already recorded (a write that failed
+   * after it landed). A failed release takes precedence over the original error.
+   */
+  private releaseOnFailure<A, E>(job: JobRecord, claimedIn: JobState, self: Effect.Effect<A, E>) {
+    return self.pipe(Effect.tapError(() => this.collectorIO("release-claim", () =>
+      this.d.jobs.updateItem(job.job_id, { collected_at: undefined }, { state_in: [claimedIn], attribute_not_exists: ["conclusion"] }))));
+  }
 
   /** Single-collection guard: the first of (result, reaper, dispatcher) to claim the row wins. */
   private readonly claim = Effect.fnUntraced(function* (this: Collector, instanceId: string, state: JobState) {
     const job = yield* this.collectorIO("lookup-job", () => jobByInstance(this.d.jobs, instanceId));
-    if (!job) return "unknown-instance";
+    if (!job) {
+      const unknown: Claim = { outcome: "unknown-instance" };
+      return unknown;
+    }
     const claimed = yield* this.collectorIO("claim-job", () => this.d.jobs.updateItem(job.job_id, { collected_at: iso(this.d.now()) },
       { state_in: [state], attribute_not_exists: ["collected_at"] }));
-    return claimed ? job : "duplicate";
+    const claim: Claim = claimed ? { outcome: "claimed", job } : { outcome: "duplicate", job };
+    return claim;
+  });
+
+  /**
+   * A delivery that lost the claim. If the winner recorded a conclusion but its check-run update never completed
+   * (it failed and the event was redelivered), complete it now: the PATCH carries the same recorded fields.
+   */
+  private readonly duplicate = Effect.fnUntraced(function* (this: Collector, job: JobRecord) {
+    if (job.test || !job.collected_at || job.conclusion === undefined || job.check_completed_at !== undefined) return "duplicate";
+    yield* this.completeCheck(job, job.conclusion as Conclusion);
+    return "duplicate:check-completed";
   });
 
   closeWithout(instanceId: string, outcome: "timed_out" | "failure" | "cancelled", reason: Reason | undefined): Promise<string> {
@@ -160,9 +200,12 @@ export class Collector {
   private readonly closeWithoutResult = Effect.fnUntraced(function* (
     this: Collector, instanceId: string, outcome: "timed_out" | "failure" | "cancelled", reason: Reason | undefined,
   ) {
-    const job = yield* this.claim(instanceId, outcome === "cancelled" ? "CANCELLED" : "RUNNING");
-    if (typeof job === "string") return job;
-    yield* this.settle(job, outcome, {
+    const claimedIn: JobState = outcome === "cancelled" ? "CANCELLED" : "RUNNING";
+    const claim = yield* this.claim(instanceId, claimedIn);
+    if (claim.outcome === "unknown-instance") return claim.outcome;
+    if (claim.outcome === "duplicate") return yield* this.duplicate(claim.job);
+    const job = claim.job;
+    yield* this.settle(job, claimedIn, outcome, {
       state: outcome === "cancelled" ? "CANCELLED" : outcome === "timed_out" ? "TIMED_OUT" : "FAILED",
       reason: reason ?? (outcome === "timed_out" ? "timeout" : job.reason),
       finished_at: job.finished_at ?? iso(this.d.now()),
@@ -199,8 +242,10 @@ export class Collector {
     const m = KEY_RE.exec(key);
     if (bucket !== this.d.config.resultsBucket || !m || m[1] !== this.d.config.runnerRoleId) return "ignored:key";
     const instanceId = m[2]!;
-    const job = yield* this.claim(instanceId, "RUNNING");
-    if (typeof job === "string") return job;
+    const claim = yield* this.claim(instanceId, "RUNNING");
+    if (claim.outcome === "unknown-instance") return claim.outcome;
+    if (claim.outcome === "duplicate") return yield* this.duplicate(claim.job);
+    const job = claim.job;
     const { manifest, logBytes, invalid } = yield* this.readResult(bucket, key, size, instanceId, job).pipe(
       Effect.catchIf((error): error is ResultError => error instanceof ResultError, (error) =>
         Effect.succeed({ manifest: undefined, logBytes: undefined, invalid: `result-${error.code}` })),
@@ -214,16 +259,16 @@ export class Collector {
     if (manifest && !job.test) {
       const { text, truncated } = sanitizeLog(logBytes ?? new Uint8Array(), this.d.config.logMaxBytes);
       const logKey = `logs/${job.job_id}/${instanceId}.txt`;
-      yield* this.collectorIO("publish-log", () => this.d.s3.putObject({
+      yield* this.releaseOnFailure(job, "RUNNING", this.collectorIO("publish-log", () => this.d.s3.putObject({
         Bucket: this.d.config.artifactsBucket, Key: logKey, Body: wrapLog(text, { job_id: job.job_id, job_type: job.job_type, pr: job.pr, head_sha: job.head_sha, repo: this.d.config.repo }, truncated),
         ContentType: "text/plain; charset=utf-8", CacheControl: "public, max-age=300", ContentDisposition: "inline",
-      }));
+      })));
       log_url = `${this.d.config.artifactsBaseUrl}/${logKey}`;
     }
     const conclusion: Conclusion = manifest?.status === "passed" ? "success" : "failure";
     const state: JobState = manifest && manifest.status !== "error" ? "DONE" : "FAILED";
     const result = manifest ? { status: manifest.status, exit_code: manifest.exit_code, duration_s: manifest.duration_s, ...(manifest.tests ? { tests: manifest.tests } : {}) } : job.result;
-    yield* this.settle(job, conclusion, {
+    yield* this.settle(job, "RUNNING", conclusion, {
       state, finished_at: now, ...(result ? { result } : {}),
       ...(invalid ? { reason: invalid } : {}),
       ...(log_url ? { log_url } : {}),

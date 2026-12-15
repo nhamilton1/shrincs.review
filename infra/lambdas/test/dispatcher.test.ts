@@ -208,6 +208,46 @@ describe("dispatcher", () => {
     expect(calls.run).toHaveLength(1);
   });
 
+  it("repeats a cancellation's terminate and collector call on redelivery after they failed", async () => {
+    const { d, calls, deps, jobs } = setup();
+    await d.handle(await arrive(d, calls, prEvent()));
+    const next = await arrive(d, calls, prEvent(SHA2));
+    const old = jobId(7, "harness-untrusted", SHA1);
+    const terminate = deps.ec2.terminateInstances;
+    deps.ec2.terminateInstances = async () => { throw new Error("termination unavailable"); };
+    await expect(d.handle(next)).rejects.toThrow("termination unavailable");
+    expect(jobs.job(old).state).toBe("CANCELLED");
+    deps.ec2.terminateInstances = terminate;
+    const out = await d.handle(next);
+    expect(out[0]).toBe(`cancelled:${old}`);
+    expect(calls.terminated).toEqual(["i-00000000000000001"]);
+    expect(calls.collector).toContainEqual({ instance_id: "i-00000000000000001", outcome: "cancelled", reason: "superseded" });
+    expect(jobs.job(jobId(7, "harness-untrusted", SHA2)).state).toBe("RUNNING");
+    // Once the collector has closed the row, a further push does not touch it again.
+    await jobs.updateItem(old, { collected_at: "2026-12-10T12:00:00Z" });
+    expect(await d.cancelObsolete(7, "c".repeat(40))).toEqual([jobId(7, "harness-untrusted", SHA2)]);
+    expect(calls.terminated).toEqual(["i-00000000000000001", "i-00000000000000002"]);
+  });
+
+  it("a late delivery of an older push does not move latest back or cancel the newer head's jobs", async () => {
+    const { d, calls, jobs } = setup();
+    const at = (sha: string, updated_at: string) => ({ ...prEvent(sha), pr: { ...prEvent(sha).pr!, updated_at } });
+    const a = at(SHA1, "2026-12-10T11:00:00Z");
+    const b = at(SHA2, "2026-12-10T11:05:00Z");
+    expect(await d.handle(await arrive(d, calls, b))).toEqual([`launched:${jobId(7, "harness-untrusted", SHA2)}`]);
+    // A's delivery is redelivered (reconciler) after B was handled.
+    expect(await d.handle({ type: "event", event: a })).toEqual(["superseded"]);
+    expect(await jobs.getItem("latest#7")).toMatchObject({ head_sha: SHA2, updated_at: "2026-12-10T11:05:00Z" });
+    expect(await d.handle({ type: "debounced", event: a, deferrals: 0 })).toEqual(["superseded"]);
+    expect(jobs.job(jobId(7, "harness-untrusted", SHA2)).state).toBe("RUNNING");
+    expect(calls.terminated).toEqual([]);
+    // A newer push still advances, and events without updated_at keep the old behaviour.
+    expect(await d.handle({ type: "event", event: at(SHA1, "2026-12-10T11:10:00Z") })).toEqual(["debouncing"]);
+    expect(await jobs.getItem("latest#7")).toMatchObject({ head_sha: SHA1 });
+    expect(await d.handle({ type: "event", event: prEvent(SHA2) })).toEqual(["debouncing"]);
+    expect(await jobs.getItem("latest#7")).toMatchObject({ head_sha: SHA2 });
+  });
+
   it("runs nothing when no touched path needs a job", async () => {
     const { d, calls } = setup({ files: [{ filename: "findings/FND-000010/finding.md", status: "added" }, { filename: "findings/FND-000010/evidence/old.py", status: "removed" }] });
     expect(await d.handle(await arrive(d, calls, prEvent()))).toEqual(["no-job"]);
@@ -324,7 +364,38 @@ describe("dispatcher", () => {
     expect(await makeHandler(deps)({ Records })).toEqual({ batchItemFailures: [{ itemIdentifier: "7" }] });
     expect(calls.terminated).toEqual(["i-00000000000000001"]);
     expect(calls.text.map((r) => r.Key)).toEqual([`jobs/${ROLE}:i-00000000000000002/job.json`]);
-    expect(calls.collector.map((p) => p.type)).toEqual(["job-started", "job-started"]);
+    // The failure report still reaches the collector although termination failed (the reaper sweeps the VM).
+    expect(calls.collector).toEqual([
+      { type: "job-started", instance_id: "i-00000000000000001" },
+      { instance_id: "i-00000000000000001", outcome: "failure", reason: "staging-failed" },
+      { type: "job-started", instance_id: "i-00000000000000002" },
+    ]);
+  });
+
+  it("reports a staging failure to the collector even when termination fails, then fails the message", async () => {
+    const { d, calls, deps, jobs } = setup();
+    deps.s3.putObjectText = async () => { throw new Error("marker unavailable"); };
+    const failure = new Error("termination unavailable");
+    deps.ec2.terminateInstances = async () => { throw failure; };
+    const m = await arrive(d, calls, prEvent());
+    await expect(d.handle(m)).rejects.toBe(failure);
+    expect(calls.collector.at(-1)).toEqual({ instance_id: "i-00000000000000001", outcome: "failure", reason: "staging-failed" });
+    expect(calls.logs).toContain("dispatcher: staging compensation failed");
+    // The redelivery cannot compensate again (the row is RUNNING); the collector call above is what closes it.
+    expect(jobs.job(jobId(7, "harness-untrusted", SHA1)).state).toBe("RUNNING");
+    expect(await d.handle(m)).toEqual([`exists:${jobId(7, "harness-untrusted", SHA1)}`]);
+  });
+
+  it("terminates the VM even when the staging failure report fails, then fails the message", async () => {
+    const { d, calls, deps } = setup();
+    deps.s3.putObjectText = async () => { throw new Error("marker unavailable"); };
+    const failure = new Error("invoke unavailable");
+    deps.lambda.invokeCollector = async (p) => {
+      if (p.outcome) throw failure;
+      calls.collector.push(p);
+    };
+    await expect(d.handle(await arrive(d, calls, prEvent()))).rejects.toBe(failure);
+    expect(calls.terminated).toEqual(["i-00000000000000001"]);
   });
 
   it("terminates the VM and reports failure when the tarball exceeds the cap (T-11)", async () => {

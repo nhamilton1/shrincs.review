@@ -2,7 +2,8 @@
 // Triggers: schedule (EventBridge), `EC2 Spot Instance Interruption Warning`, `EC2 Instance State-change
 // Notification` (shutting-down/terminated). Events only mark the job row; the scheduled pass acts:
 //   - RUNNING, instance gone, no result after the grace period: Spot-interrupted first attempt → FAILED+requeued and
-//     one re-enqueue with market=on-demand; otherwise ask result-collector to mark the check `failure`;
+//     one re-enqueue with market=on-demand (re-sent until `requeue_sent_at` is recorded); gone at or after its
+//     deadline → `timed_out`; otherwise ask result-collector to mark the check `failure`;
 //   - RUNNING past its deadline: terminate (tag-conditioned) and ask result-collector to mark `timed_out`;
 //   - RUNNING without a check run: re-send `job-started` to the collector;
 //   - tagged job instances with no RUNNING row (orphans) and any excess over the running-VM cap: terminate.
@@ -79,7 +80,7 @@ export class Reaper {
       }
       if (!alive) {
         if (this.age(terminatedAt) < this.d.config.resultGraceSeconds) continue;
-        out.push(yield* this.gone(j));
+        out.push(yield* this.gone(j, terminatedAt!));
         continue;
       }
       if (j.deadline_at && now.getTime() > Date.parse(j.deadline_at)) {
@@ -96,24 +97,44 @@ export class Reaper {
       }
     }
 
+    // A Spot re-run whose requeue message was never confirmed sent (the send or its record failed): send it again.
+    // The dispatcher's re-run is keyed by the parent job, so a second message only finds `exists`.
+    for (const j of jobs) {
+      if (j.state === "FAILED" && j.requeued === true && j.attempt === 1 && j.requeue_sent_at === undefined) out.push(yield* this.sendRequeue(j, "requeue-resent"));
+    }
     out.push(...(yield* this.enforceCap(instances, tracked, running)));
     const aliveCount = instances.filter((i) => ALIVE.has(i.State.Name)).length;
     yield* reaperPort(() => this.d.putMetricData([{ MetricName: "RunningVMs", Value: aliveCount, Unit: "Count" }]));
     return out;
   });
 
-  /** Instance gone without a collected result: one on-demand re-run after a Spot interruption, else failure. */
-  private readonly gone = Effect.fnUntraced({ self: this }, function* (j: JobRecord) {
+  /**
+   * Instance gone without a collected result: one on-demand re-run after a Spot interruption, else failure. A VM
+   * that went away at or after its deadline was timed out (by this reaper, whose collector call then failed).
+   */
+  private readonly gone = Effect.fnUntraced({ self: this }, function* (j: JobRecord, terminatedAt: string) {
     const iid = j.instance_id!;
     if (j.spot_interrupted_at && j.market === "spot" && j.attempt === 1 && !j.requeued) {
+      // Claim first: the dispatcher only re-runs a `requeued` parent, so the message must not arrive before this
+      // write. A failed send is retried by the next sweep until `requeue_sent_at` is recorded (sendRequeue).
       const ok = yield* reaperPort(() => this.d.jobs.updateItem(j.job_id, { state: "FAILED", requeued: true, reason: "spot-interrupted", finished_at: iso(this.d.now()) },
         { state_in: ["RUNNING"], attribute_not_exists: ["collected_at"] }));
       if (!ok) return "no-change";
-      yield* reaperPort(() => this.d.sqs.sendMessage({ MessageBody: JSON.stringify({ type: "requeue", job_id: j.job_id, market: "on-demand" }), DelaySeconds: 0 }));
-      return `requeued:${j.job_id}`;
+      return yield* this.sendRequeue(j, "requeued");
+    }
+    if (j.deadline_at && Date.parse(terminatedAt) >= Date.parse(j.deadline_at)) {
+      yield* reaperPort(() => this.d.invokeCollector({ instance_id: iid, outcome: "timed_out", reason: "timeout" }));
+      return `timed-out:${j.job_id}`;
     }
     yield* reaperPort(() => this.d.invokeCollector({ instance_id: iid, outcome: "failure", reason: j.spot_interrupted_at ? "spot-interrupted" : "terminated-without-result" }));
     return `failed:${j.job_id}`;
+  });
+
+  /** Send the on-demand `requeue` message for a `requeued` parent, then record that it was sent. */
+  private readonly sendRequeue = Effect.fnUntraced({ self: this }, function* (j: JobRecord, outcome: "requeued" | "requeue-resent") {
+    yield* reaperPort(() => this.d.sqs.sendMessage({ MessageBody: JSON.stringify({ type: "requeue", job_id: j.job_id, market: "on-demand" }), DelaySeconds: 0 }));
+    yield* reaperPort(() => this.d.jobs.updateItem(j.job_id, { requeue_sent_at: iso(this.d.now()) }, { state_in: ["FAILED"], attribute_not_exists: ["requeue_sent_at"] }));
+    return `${outcome}:${j.job_id}`;
   });
 
   /** Re-check the running-VM cap against EC2 itself (T-10): orphans first, then the newest excess. */

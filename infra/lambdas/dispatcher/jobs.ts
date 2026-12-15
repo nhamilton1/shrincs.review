@@ -102,6 +102,10 @@ export interface JobRecord {
   spot_interrupted_at?: string;
   terminated_at?: string;
   requeued?: boolean;
+  /** Set by the reaper once the `requeue` message for a `requeued` row was sent (it re-sends until then). */
+  requeue_sent_at?: string;
+  /** Set by the collector once the check run was completed for `conclusion` (a redelivery re-completes until then). */
+  check_completed_at?: string;
   /** `evidence_dirs` written to job.json (CONTRACT §3); copied to the on-demand re-run. */
   evidence_dirs?: string[];
   /** Present only on phase 4 test rows (quarantine mode). */
@@ -122,6 +126,8 @@ export interface LatestPush {
   job_id: string; // `latest#<pr>`
   head_sha: string;
   at: string;
+  /** The PR's `updated_at` from the webhook that wrote this marker; `latest` never moves to an older push. */
+  updated_at?: string;
   expires_at: number;
 }
 

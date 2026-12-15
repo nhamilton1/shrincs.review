@@ -44,6 +44,8 @@ export interface NormalizedEvent {
     state: string;
     merged: boolean;
     merge_commit_sha: string | null;
+    /** `pull_request.updated_at` (ISO), when the payload has it; orders pushes for the dispatcher's debounce. */
+    updated_at?: string;
   };
   push?: { ref: string; before: string; after: string };
   merge_group?: { head_sha: string; head_ref: string; base_sha?: string; base_ref?: string };
@@ -160,6 +162,8 @@ export function normalize(eventName: string, delivery: string, p: Json): Normali
       merged: pr.merged === true,
       merge_commit_sha: str(pr.merge_commit_sha),
     };
+    const updatedAt = str(pr.updated_at);
+    if (updatedAt) ev.pr.updated_at = updatedAt;
   }
   if (eventName === "push") ev.push = { ref: str(p.ref) ?? "", before: str(p.before) ?? "", after: str(p.after) ?? "" };
   if (eventName === "merge_group" && p.merge_group) {

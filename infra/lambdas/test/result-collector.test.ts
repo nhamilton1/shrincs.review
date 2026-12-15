@@ -158,16 +158,55 @@ describe("result-collector", () => {
     expect(calls.created).toHaveLength(1);
   });
 
-  it("retains the claim and settled row if check publication fails", async () => {
+  it("retains the claim and settled row if check publication fails, and completes the check on redelivery", async () => {
     const { c, deps, jobs, j, calls } = await setup();
     const error = new Error("check unavailable");
+    const create = deps.checks.createCheckRun;
     deps.checks.createCheckRun = async () => {
       expect(jobs.job(j.job_id)).toMatchObject({ state: "DONE", conclusion: "success" });
       throw error;
     };
     await expect(c.handle(s3Event())).rejects.toBe(error);
-    expect(await c.handle(s3Event())).toEqual(["duplicate"]);
+    expect(jobs.job(j.job_id).check_completed_at).toBeUndefined();
+    deps.checks.createCheckRun = create;
+    // The redelivery does not collect again (no second read or log) but finishes the recorded conclusion.
+    expect(await c.handle(s3Event())).toEqual(["duplicate:check-completed"]);
     expect(calls.put).toHaveLength(1);
+    expect(calls.created).toEqual([expect.objectContaining({ status: "completed", conclusion: "success", completed_at: jobs.job(j.job_id).finished_at })]);
+    expect(jobs.job(j.job_id)).toMatchObject({ check_run_id: 501, check_completed_at: expect.any(String) });
+    expect(await c.handle(s3Event())).toEqual(["duplicate"]);
+    expect(calls.created).toHaveLength(1);
+  });
+
+  it("re-completes an existing check run when the PATCH failed after the conclusion was recorded", async () => {
+    const { c, deps, jobs, j, calls } = await setup(job({ check_run_id: 77 }));
+    const update = deps.checks.updateCheckRun;
+    deps.checks.updateCheckRun = async () => { throw new Error("github unavailable"); };
+    await expect(c.closeWithout(IID, "timed_out", "timeout")).rejects.toThrow("github unavailable");
+    expect(jobs.job(j.job_id)).toMatchObject({ state: "TIMED_OUT", conclusion: "timed_out", collected_at: expect.any(String) });
+    deps.checks.updateCheckRun = update;
+    expect(await c.closeWithout(IID, "timed_out", "timeout")).toBe("duplicate:check-completed");
+    expect(calls.updated).toEqual([[77, expect.objectContaining({ status: "completed", conclusion: "timed_out" })]]);
+    expect(await c.closeWithout(IID, "timed_out", "timeout")).toBe("duplicate");
+    expect(calls.updated).toHaveLength(1);
+  });
+
+  it("releases a reaper or dispatcher claim when the conclusion write fails", async () => {
+    const { c, jobs, j, calls } = await setup(job({ check_run_id: 77 }));
+    const update = jobs.updateItem.bind(jobs);
+    let fail = true;
+    jobs.updateItem = async (id, set, cond) => {
+      if (fail && "conclusion" in set) {
+        fail = false;
+        throw new Error("throttled");
+      }
+      return update(id, set, cond);
+    };
+    await expect(c.closeWithout(IID, "failure", "terminated-without-result")).rejects.toThrow("throttled");
+    expect(jobs.job(j.job_id)).toMatchObject({ state: "RUNNING" });
+    expect(jobs.job(j.job_id).collected_at).toBeUndefined();
+    expect(await c.closeWithout(IID, "failure", "terminated-without-result")).toBe(`failure:${j.job_id}`);
+    expect(calls.updated).toEqual([[77, expect.objectContaining({ conclusion: "failure" })]]);
   });
 
   it("marks an oversized or malformed result as failure without publishing a log", async () => {

@@ -172,5 +172,16 @@ describe("webhook-ingest", () => {
     });
     expect(sameRepoBot.pr?.author_id).toBe(888);
     expect(sameRepoBot.pr?.author_login).toBe("shrincs-review-orchestrator[bot]");
+    expect(sameRepoBot.pr).not.toHaveProperty("updated_at");
+  });
+
+  it("carries the PR's updated_at so the dispatcher can order pushes", () => {
+    const ev = normalize("pull_request", "d-sync", {
+      action: "synchronize",
+      repository: { full_name: "shrincsnet/shrincs.review" },
+      sender: { id: 7, login: "alice" },
+      pull_request: { number: 52, state: "open", user: { id: 7, login: "alice" }, head: { sha: "d".repeat(40) }, base: { ref: "main" }, updated_at: "2026-12-10T11:05:00Z" },
+    });
+    expect(ev.pr?.updated_at).toBe("2026-12-10T11:05:00Z");
   });
 });
