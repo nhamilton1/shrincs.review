@@ -162,6 +162,11 @@ describe("API host: private, no public ingress, reached only through a CloudFron
     expect(p).toContain("${aws_s3_bucket.site.arn}/data/api-manifest.json");
     expect(p).not.toMatch(/web-snapshots\/\*"\][^}]*DeleteObject/);
   });
+
+  it("backups: snapshots expire when their Object Lock ends, not before and not never", () => {
+    const lc = block("modules/web-host/main.tf", "aws_s3_bucket_lifecycle_configuration", "backups");
+    expect(lc).toMatch(/prefix = "backups\/web-snapshots\/"\s*\}\s*expiration \{\s*days = var\.snapshot_lock_days\s*\}\s*noncurrent_version_expiration \{\s*noncurrent_days = 1/);
+  });
 });
 
 describe("egress proxy allow-lists (03 §2.3 C; ADR 5002)", () => {

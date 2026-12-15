@@ -223,6 +223,21 @@ resource "aws_s3_bucket_lifecycle_configuration" "backups" {
       noncurrent_days = var.wal_retention_days
     }
   }
+  # Snapshots are kept as long as their Governance lock: expire on the day the lock ends, then remove the old version.
+  # Lifecycle skips a version that is still locked and deletes it on a later run.
+  rule {
+    id     = "web-snapshots-lock-days"
+    status = "Enabled"
+    filter {
+      prefix = "backups/web-snapshots/"
+    }
+    expiration {
+      days = var.snapshot_lock_days
+    }
+    noncurrent_version_expiration {
+      noncurrent_days = 1
+    }
+  }
   rule {
     id     = "abort-incomplete-mpu"
     status = "Enabled"
