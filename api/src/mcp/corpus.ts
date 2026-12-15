@@ -1,17 +1,18 @@
 // Read-only index over the API's last import of main (ctx.repo) for the MCP server (ADR 0029).
 // No second data path: records come from the same RepoContent the API imported at start/after each merge, and tasks
 // from the same DB rows the public /tasks route serves. Built once per imported repo object and cached.
-import { designationLookup, publicDesignation, type DesignationRow } from "../autoreview.ts";
+import { createHash } from "node:crypto";
+import { publicDesignation, type DesignationRow } from "../autoreview.ts";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
-  buildKnowledgeAtlas, deriveAll, deriveFollowUps, defaultContext, type DerivedLead, type FindingOutcome, type KnowledgeAtlas, type Link, type PinRef, type RepoContent,
+  buildKnowledgeAtlas, deriveAll, deriveFollowUps, type DerivedLead, type FindingOutcome, type KnowledgeAtlas, type Link, type PinRef, type RepoContent,
 } from "@shrincs/checker";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
 import type { Ctx } from "../context.ts";
 import { runSqlRead } from "../sqlite-reads.ts";
-import { escalationClosedLookup } from "../tasks.ts";
+import { deriveCtx } from "../tasks.ts";
 
 /** Kinds the MCP tools filter on. `node` covers the curated graph (SPC, CON, COD, IMP, QST, EXP, PRF, TVS, ADP). */
 export const ENTRY_KINDS = ["finding", "review", "decision", "lead", "follow-up", "graveyard", "coverage", "task", "node", "pin"] as const;
@@ -74,17 +75,38 @@ interface StaticCorpus {
 const staticCache = new WeakMap<RepoContent, StaticCorpus>();
 const cache = new WeakMap<RepoContent, { c: Corpus; dver: string }>();
 function designationVersion(ctx: Ctx): string {
-  const r = runSqlRead(
+  const rows = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      const [row] = yield* sql<{ n: number; m: string | null; c: string | null }>`
-        SELECT COUNT(*) AS n, MAX(at) AS m, MAX(confirmed_at) AS c FROM designations
+      return yield* sql<{
+        object: string;
+        verdict: string;
+        severity: string | null;
+        effect: string;
+        confirmed_at: string | null;
+        prover_verified_at: string | null;
+        at: string;
+      }>`
+        SELECT object, verdict, severity, effect, confirmed_at, prover_verified_at, at
+        FROM designations
+        ORDER BY object
       `;
-      return row;
     }),
   );
-  return `${r?.n ?? 0}:${r?.m ?? ""}:${r?.c ?? ""}`;
+  let maxAt = "";
+  let maxConfirmed = "";
+  let maxProver = "";
+  const hash = createHash("sha256");
+  for (const r of rows) {
+    if (r.at > maxAt) maxAt = r.at;
+    if (r.confirmed_at && r.confirmed_at > maxConfirmed) maxConfirmed = r.confirmed_at;
+    if (r.prover_verified_at && r.prover_verified_at > maxProver) maxProver = r.prover_verified_at;
+    hash.update(
+      `${r.object}\0${r.verdict}\0${r.severity ?? ""}\0${r.effect}\0${r.confirmed_at ?? ""}\0${r.prover_verified_at ?? ""}\0${r.at}\n`,
+    );
+  }
+  return `${rows.length}:${maxAt}:${maxConfirmed}:${maxProver}:${hash.digest("hex")}`;
 }
 
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
@@ -285,7 +307,7 @@ function build(ctx: Ctx, repo: RepoContent): Corpus {
   const incoming = new Map<string, Set<string>>();
   for (const [k, s] of base.incoming) incoming.set(k, new Set(s));
 
-  const derived = deriveAll(repo, { ...defaultContext(ctx.policy, repo, ctx.now()), designation: designationLookup(ctx), escalationClosed: escalationClosedLookup(ctx, repo) });
+  const derived = deriveAll(repo, deriveCtx(ctx, repo));
   const outcomes = new Map(derived.findings.map((o) => [o.id, o]));
 
   // Bulk-fetch synthetic follow-up tasks, repo task states, and designations in three SQLite queries instead of N+1 per-record queries.

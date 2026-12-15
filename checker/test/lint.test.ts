@@ -72,6 +72,11 @@ describe("notification lint (REQ-1218)", () => {
   it("maskCode keeps line positions", () => {
     expect(maskCode("a `b` c\n```\nx\n```\nd").split("\n")).toHaveLength(5);
   });
+  it("allows Co-Authored-By trailer emails including bot noreply addresses (#38223)", () => {
+    expect(notify("Co-Authored-By: Devin AI <158243242+devin-ai-integration[bot]@users.noreply.github.com>")).toEqual([]);
+    expect(notify("co-authored-by: Claude <noreply@anthropic.com>")).toEqual([]);
+    expect(notify("Co-Authored-By: A Person <@weird>")).toEqual(["notify.mention"]);
+  });
 });
 
 describe("quotation limits (REQ-314)", () => {

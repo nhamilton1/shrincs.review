@@ -90,9 +90,9 @@ export function maskCode(text: string): string {
   return chars.join("");
 }
 
-/** In DCO trailer lines the `<email>` part is allowed (REQ-1218); require strict email syntax so mentions cannot hide inside `<...>`. */
+/** In DCO and co-author trailer lines the `<email>` part is allowed (REQ-1218); require strict email syntax so mentions cannot hide inside `<...>`. */
 function maskTrailerEmails(text: string): string {
-  return text.replace(/^(Signed-off-by:[^<\n]*)(<[^<>\s@]+@[^<>\s]+>)/gim, (_m, a: string, b: string) => a + " ".repeat(b.length));
+  return text.replace(/^((?:Signed-off-by|Co-Authored-By):[^<\n]*)(<[^<>\s@]+@[^<>\s]+>)/gim, (_m, a: string, b: string) => a + " ".repeat(b.length));
 }
 
 const MENTION = /(?<![\w@./\\+-])@([A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38})(?:\/[A-Za-z0-9_.-]+)?(?![\w@-])/g;

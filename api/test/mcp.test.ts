@@ -562,6 +562,152 @@ describe("MCP serves public data only", () => {
     expect(bad.json.error?.code).toBe(-32602);
   });
 
+  it("corpus uses deriveCtx and invalidates cache on prover_verified_at and same-timestamp re-designation (#38033)", () => {
+    const env = makeEnv({ root: FIXTURE });
+    env.ctx.autoReviewGate = true;
+    const baseRepo = env.ctx.repo!;
+    const mkRev = (id: string, author: number) => ({
+      path: `findings/FND-000001/reviews/${id}.md`,
+      body: "Reproduced.",
+      data: {
+        id,
+        type: "review" as const,
+        title: `Review ${id}`,
+        summary: "Valid medium.",
+        authors: [author],
+        created: "2026-12-06",
+        updated: "2026-12-06",
+        license: "MIT" as const,
+        baseline: "R0",
+        subject: "FND-000001",
+        subject_blob_sha: "a".repeat(40),
+        review_round: 1,
+        lease: "LSE-000010",
+        verdict: "valid" as const,
+        severity_assessment: { level: "medium" as const, definition: "medium" as const },
+        reproduction: "reproduced" as const,
+        reviewer_confidence: 0.8,
+        agent: { tool: "fixture-agent", model: "acme/model-1", autonomy: "supervised" as const, operator_reviewed: true, protocol_version: "0.3.9", guardrail_encountered: false },
+        links: [{ type: "reviews" as const, target: "FND-000001" }],
+      },
+    });
+    env.ctx.repo = {
+      ...baseRepo,
+      findings: baseRepo.findings.map((b) =>
+        b.finding.data.id === "FND-000001"
+          ? { ...b, reviews: [mkRev("REV-099901", 9002), mkRev("REV-099902", 9003)] }
+          : b,
+      ),
+    };
+
+    // With autoReviewGate=true and auto_review_min_swarm_reviews=2, deriveCtx holds the finding in-review
+    // awaiting final cumulative auto-review rather than finalizing to accepted.
+    const c0 = corpus(env.ctx);
+    expect(c0.outcomes.get("FND-000001")?.state).toBe("in-review");
+
+    // Insert a proof-related designation and warm the corpus cache.
+    run(
+      env.ctx.db,
+      `INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, duplicate_of, citations, reasoning, model, cost_micros, effect, confirmed_by, confirmed_at, at, proof_related)
+       VALUES (?, 'finding', 'ARJ-1', 'h1', 'valid', 'medium', 0.9, NULL, '[]', 'r', 'm', 1, 'binding', NULL, NULL, '2026-12-10T12:00:00.000Z', 1)`,
+      "FND-000001",
+    );
+    const c1 = corpus(env.ctx);
+    expect((c1.entries.get("FND-000001")?.facts.designation as { verdict?: string; prover_verification?: unknown } | null)?.verdict).toBe("valid");
+    expect((c1.entries.get("FND-000001")?.facts.designation as { prover_verification?: unknown } | null)?.prover_verification).toBeNull();
+
+    // Recording prover_verified_at without changing COUNT(*), at, or confirmed_at must invalidate the cache.
+    run(
+      env.ctx.db,
+      `UPDATE designations SET prover_verified_by = ?, prover_verified_at = ?, prover_evidence = ? WHERE object = ?`,
+      "maintainer",
+      "2026-12-10T12:05:00.000Z",
+      "rocq-ok",
+      "FND-000001",
+    );
+    const c2 = corpus(env.ctx);
+    expect((c2.entries.get("FND-000001")?.facts.designation as { prover_verification?: unknown } | null)?.prover_verification).toEqual({
+      by: "maintainer",
+      at: "2026-12-10T12:05:00.000Z",
+      evidence: "rocq-ok",
+    });
+
+    // Re-designating verdict/severity/effect at the same timestamp must also invalidate the cache.
+    run(
+      env.ctx.db,
+      `UPDATE designations SET verdict = ?, severity = NULL, effect = ? WHERE object = ?`,
+      "refuted",
+      "advisory",
+      "FND-000001",
+    );
+    const c3 = corpus(env.ctx);
+    expect(c3.entries.get("FND-000001")?.facts.designation).toMatchObject({
+      verdict: "refuted",
+      severity: null,
+      effect: "advisory",
+    });
+  });
+
+  it("validate_draft enforces review link.required and link.review-subject (#38199)", async () => {
+    const env = makeEnv({ root: FIXTURE });
+    const mkReview = (linksBlock: string) => [
+      "---",
+      "id: REV-099901",
+      "type: review",
+      "title: Review of FND-000001",
+      "summary: Verified the finding.",
+      "authors: [9002]",
+      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.9\", guardrail_encountered: false }",
+      "created: \"2026-12-15\"",
+      "updated: \"2026-12-15\"",
+      "baseline: R0",
+      "license: MIT",
+      "subject: FND-000001",
+      `subject_blob_sha: "${"a".repeat(40)}"`,
+      "review_round: 1",
+      "lease: LSE-000001",
+      "verdict: valid",
+      "severity_assessment:",
+      "  level: medium",
+      "  definition: medium",
+      "reproduction: reproduced",
+      "reviewer_confidence: 0.8",
+      linksBlock,
+      "---",
+      "Verified the finding.",
+    ].join("\n");
+
+    const path = "findings/FND-000001/reviews/REV-099901.md";
+
+    const rZero = (await call(env, "validate_draft", { path, content: mkReview("links: []") })).data as {
+      ok: boolean;
+      issues: { level: string; rule: string }[];
+    };
+    expect(rZero.ok).toBe(false);
+    expect(rZero.issues.some((i) => i.level === "error" && i.rule === "link.required")).toBe(true);
+
+    const rTwo = (await call(env, "validate_draft", {
+      path,
+      content: mkReview("links:\n  - type: reviews\n    target: FND-000001\n  - type: reviews\n    target: FND-000001"),
+    })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rTwo.ok).toBe(false);
+    expect(rTwo.issues.some((i) => i.level === "error" && i.rule === "link.required")).toBe(true);
+
+    const rMismatch = (await call(env, "validate_draft", {
+      path,
+      content: mkReview("links:\n  - type: reviews\n    target: FND-000002"),
+    })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rMismatch.ok).toBe(false);
+    expect(rMismatch.issues.some((i) => i.level === "error" && i.rule === "link.review-subject")).toBe(true);
+
+    const rOk = (await call(env, "validate_draft", {
+      path,
+      content: mkReview("links:\n  - type: reviews\n    target: FND-000001"),
+    })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rOk.ok).toBe(true);
+    expect(rOk.issues.filter((i) => i.level === "error")).toEqual([]);
+  });
+
   it("the dedicated mcp bucket rate-limits per address with a JSON-RPC error and Retry-After", async () => {
     const env = makeEnv({ root: FIXTURE });
     const burst = Number((env.ctx.policy.rates as unknown as Record<string, number>).mcp_burst);

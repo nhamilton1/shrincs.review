@@ -752,6 +752,28 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
     for (const r of refs) {
       if (typeof r === "string" && /^[A-Z]+-/.test(r) && !c.entries.has(r) && !r.startsWith("LSE-")) issues.push({ path, rule: "link.unknown-target", message: `${r} is not a merged record (it may be new in your PR)`, level: "flag" });
     }
+    if (kind === "review") {
+      const id = typeof parsed.data.id === "string" && parsed.data.id ? parsed.data.id : path;
+      const revLinks = links.filter((l) => Boolean(l) && typeof l === "object" && l.type === "reviews");
+      if (revLinks.length !== 1) {
+        issues.push({
+          path,
+          rule: "link.required",
+          message: `review ${id} must have exactly one reviews link (§11.4)`,
+          level: "error",
+        });
+      } else {
+        const subject = typeof parsed.data.subject === "string" ? parsed.data.subject : "";
+        if (subject.length > 0 && revLinks[0]?.target !== subject) {
+          issues.push({
+            path,
+            rule: "link.review-subject",
+            message: `reviews link must point at the subject ${subject}`,
+            level: "error",
+          });
+        }
+      }
+    }
     if (kind === "graveyard") {
       const subject = typeof parsed.data.subject === "string" ? parsed.data.subject : "";
       if (subject.length > 0) {
