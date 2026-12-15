@@ -1,5 +1,6 @@
 // Production entry point: `bun api/src/server.ts`. Configuration via environment (see api/README.md).
 import { Clock, ConfigProvider, Console, Deferred, Effect, Redacted } from "effect";
+import { SqlClient } from "effect/sql";
 import { loadApiConfig } from "./api-config.ts";
 import { startApiWorkers } from "./api-workers.ts";
 import { createApp } from "./app.ts";
@@ -10,13 +11,16 @@ import { HttpGitHubClient } from "./github.ts";
 import { BrokerIssueFiler, brokerReadToken, lambdaInvoker } from "./issuefiler.ts";
 import { GitHubPullReader, PR_RECONCILE, reconcilePrsEffect, type CheckedAt } from "./pr-reconcile.ts";
 import { exportData } from "./snapshot.ts";
+import { runSqlRead } from "./sqlite-reads.ts";
 import { systemClock } from "./util.ts";
 
-// Answer /healthz outside the app's rate limits (ADR 5013).
-function healthz(db: Db): Response {
+const healthzProbe = Effect.flatMap(SqlClient.SqlClient, (sql) => sql`SELECT 1`);
+
+/** Probes SQLite readiness for `/healthz` outside the app's rate limits (ADR 5013). */
+export function healthz(db: Db): Response {
   let ok = true;
   try {
-    db.prepare("SELECT 1").get();
+    runSqlRead(db, healthzProbe);
   } catch {
     ok = false;
   }

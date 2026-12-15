@@ -55,6 +55,54 @@ const SQLITE_EXECUTE_ERROR_OPTS = { message: "SQLite SELECT failed", operation: 
 
 const SLOW_READ_MS = 100;
 const MAX_PENDING_READ_WARNINGS = 16;
+
+/** Known schema tables from api/src/db.ts; any other table name is reported as `"other"`. */
+const ALLOWLISTED_TABLES: ReadonlySet<string> = new Set([
+  "advisory",
+  "audit",
+  "auto_review_jobs",
+  "bot_requests",
+  "bug_reports",
+  "controls",
+  "counters",
+  "deliveries",
+  "designations",
+  "device_flows",
+  "graveyard_mission_items",
+  "graveyard_mission_leases",
+  "human_confirmations",
+  "idempotency",
+  "implementer_accepted",
+  "implementer_entries",
+  "implementer_reservations",
+  "intake",
+  "lease_ids",
+  "leases",
+  "ledger",
+  "merges",
+  "meta",
+  "misalignment_checks",
+  "misalignments",
+  "notes",
+  "operator_audit",
+  "orchestrator_credentials",
+  "orchestrator_runs",
+  "people",
+  "prs",
+  "question_reviews",
+  "quota_jobs",
+  "refresh_retired",
+  "reports",
+  "review_history",
+  "runner_approvals",
+  "schema_version",
+  "sessions",
+  "signin_addresses",
+  "submissions",
+  "tasks",
+  "triage_proposals",
+]);
+
 type ReadFailureTag = SqlError.SqlErrorReason["_tag"];
 const pendingReadWarnings: Array<{ table: string; elapsed_ms: number; reason: ReadFailureTag | undefined }> = [];
 // runSqlRead builds fresh layers. Share the cooldown across them without retaining closed databases.
@@ -67,6 +115,44 @@ function readClockMs(): number {
   } catch {
     return NaN;
   }
+}
+
+/** Replaces SQL comments and single-quoted literals with spaces so comments never obscure FROM attribution. */
+function stripSqlCommentsForAttribution(sql: string): string {
+  let out = "";
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]!;
+    if (ch === "'") {
+      out += " ";
+      for (i++; i < sql.length; i++) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") i++;
+          else break;
+        }
+      }
+      continue;
+    }
+    if (ch === "-" && sql[i + 1] === "-") {
+      out += " ";
+      for (i += 2; i < sql.length && sql[i] !== "\n"; i++) {}
+      continue;
+    }
+    if (ch === "/" && sql[i + 1] === "*") {
+      out += " ";
+      for (i += 2; i < sql.length - 1 && !(sql[i] === "*" && sql[i + 1] === "/"); i++) {}
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** Extracts an allowlisted table label from a SELECT statement, falling back to `"other"` to avoid leaking names. */
+function extractAllowlistedReadTable(sql: string): string {
+  const cleaned = stripSqlCommentsForAttribution(sql);
+  const source = /\bFROM\s+(?:main\.)?"?([a-z0-9_]+)"?/i.exec(cleaned)?.[1]?.toLowerCase();
+  return source !== undefined && ALLOWLISTED_TABLES.has(source) ? source : "other";
 }
 
 // db.tx and its savepoints unwind synchronously before the microtask can write to stderr.
@@ -84,9 +170,7 @@ function queueReadWarning(db: Db, sql: string, started: number, now: number, rea
   try {
     if (!(now >= started) || pendingReadWarnings.length >= MAX_PENDING_READ_WARNINGS) return;
     // Best-effort attribution only. Never log SQL, bindings, rows, or the native error.
-    const source = /\bFROM\s+([a-z0-9_]+)/i.exec(sql)?.[1]?.toLowerCase();
-    const table = source && /^(audit|intake|leases|ledger|people|prs|submissions|tasks)$/.test(source)
-      ? source : "other";
+    const table = extractAllowlistedReadTable(sql);
     const key = `${table}:${reason ?? "slow"}`;
     let warnings = readWarnings.get(db);
     if (!warnings) {
