@@ -24,9 +24,10 @@ const ASKER = 9_400_001;
 function task(env: TestEnv, o: { id: string; kind?: string; priority?: number; slots?: number }): void {
   const kind = o.kind ?? "lead-research";
   const review = kind === "finding-review";
+  const nowIso = env.ctx.now().toISOString();
   env.ctx.db.prepare(`INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, skill_track, min_tier, slots, priority, points_basis, base_state, synthetic, subject, subject_round, subject_authors, subject_severity, available_at, imported_at)
-    VALUES (?, ?, 't', 's', 1, 'general', 'T1', ?, ?, 'by-outcome', 'open', 1, ?, 1, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
-    .run(o.id, kind, o.slots ?? 6, o.priority ?? (review ? 0 : 90), review ? `FND-${o.id.slice(5)}` : `ASK-${o.id.slice(5)}#question`, JSON.stringify([ASKER]), review ? "low" : null);
+    VALUES (?, ?, 't', 's', 1, 'general', 'T1', ?, ?, 'by-outcome', 'open', 1, ?, 1, ?, ?, ?, ?)`)
+    .run(o.id, kind, o.slots ?? 6, o.priority ?? (review ? 0 : 90), review ? `FND-${o.id.slice(5)}` : `ASK-${o.id.slice(5)}#question`, JSON.stringify([ASKER]), review ? "low" : null, nowIso, nowIso);
 }
 
 /** Only the tasks a test creates are open (the fixture's own tasks are retired). */

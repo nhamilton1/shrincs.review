@@ -19,9 +19,10 @@ function setTier(env: TestEnv, id: number, tier: Tier): void {
 
 function task(env: TestEnv, o: { id: string; kind: string; priority?: number; slots?: number; severity?: string; minTier?: string }): void {
   const review = o.kind === "finding-review";
+  const nowIso = env.ctx.now().toISOString();
   env.ctx.db.prepare(`INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, skill_track, min_tier, slots, priority, points_basis, base_state, synthetic, subject, subject_round, subject_authors, subject_severity, available_at, imported_at)
-    VALUES (?, ?, 't', 's', 1, 'general', ?, ?, ?, 'by-outcome', 'open', 1, ?, 1, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
-    .run(o.id, o.kind, o.minTier ?? "T1", o.slots ?? 3, o.priority ?? 0, review ? `FND-${o.id.slice(5)}` : `ASK-${o.id.slice(5)}#question`, JSON.stringify([ASKER]), review ? (o.severity ?? "low") : null);
+    VALUES (?, ?, 't', 's', 1, 'general', ?, ?, ?, 'by-outcome', 'open', 1, ?, 1, ?, ?, ?, ?)`)
+    .run(o.id, o.kind, o.minTier ?? "T1", o.slots ?? 3, o.priority ?? 0, review ? `FND-${o.id.slice(5)}` : `ASK-${o.id.slice(5)}#question`, JSON.stringify([ASKER]), review ? (o.severity ?? "low") : null, nowIso, nowIso);
 }
 
 /** Many open object-review slots (30 x 3), two directed questions, an undirected question and a high-priority area review. */
@@ -182,5 +183,40 @@ describe("directed questions in next-task (ADR 0037 amendment, dispatch-2)", () 
       }
     }
     expect(seen.size).toBe(4);
+  });
+
+  it("promotes starved statement-check and object-review tasks (0 active holders >= review_starvation_hours) ahead of directed questions (#36673, #36542, #36144)", async () => {
+    const env = makeEnv();
+    env.ctx.db.prepare("UPDATE tasks SET base_state = 'retired' WHERE id != 'unsolicited-finding'").run();
+    env.clock.advance(16 * MIN);
+    task(env, { id: "TASK-009801", kind: "statement-check", slots: 3, priority: 0 });
+    task(env, { id: "TASK-009802", kind: "object-review", slots: 3, priority: 0 });
+    task(env, { id: "TASK-009811", kind: "lead-research", slots: 1, priority: 92 });
+    task(env, { id: "TASK-009812", kind: "lead-research", slots: 1, priority: 92 });
+    task(env, { id: "TASK-009813", kind: "lead-research", slots: 1, priority: 92 });
+
+    // Before review_starvation_hours (2h), directed questions still rank ahead of fresh other reviews.
+    const c1 = await contributor(env, 9_300_701);
+    expect((await nextTask(env, c1)).task?.kind).toBe("lead-research");
+
+    // Advance past review_starvation_hours (2h): both idle review tasks promote ahead of directed questions.
+    env.clock.advance(2 * 60 * MIN);
+    const c2 = await contributor(env, 9_300_702);
+    const c3 = await contributor(env, 9_300_703);
+    const picked = new Set([(await nextTask(env, c2)).task?.id, (await nextTask(env, c3)).task?.id]);
+    expect(picked).toEqual(new Set(["TASK-009801", "TASK-009802"]));
+
+    // Once both review tasks have an active holder (active > 0), directed questions resume immediately.
+    const c4 = await contributor(env, 9_300_704);
+    expect((await nextTask(env, c4)).task?.kind).toBe("lead-research");
+
+    // Finding reviews still outrank starved non-finding reviews.
+    task(env, { id: "TASK-009803", kind: "statement-check", slots: 3, priority: 0 });
+    env.clock.advance(2 * 60 * MIN);
+    task(env, { id: "TASK-009820", kind: "finding-review", slots: 1, priority: 60 });
+    const c5 = await contributor(env, 9_300_705);
+    expect((await nextTask(env, c5)).task?.id).toBe("TASK-009820");
+    const c6 = await contributor(env, 9_300_706);
+    expect((await nextTask(env, c6)).task?.id).toBe("TASK-009803");
   });
 });

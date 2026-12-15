@@ -1124,15 +1124,22 @@ interface Candidate {
 function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[], guardrailHeld: Set<string> | null = null): { eligible: Candidate[]; reasons: Map<string, number> } {
   const degraded = mode(ctx) === "degraded-no-leases";
   const prob = probation(ctx, p).on;
-  const { newcomerCount, activeOrFulfilledAgents } = runSqlRead(
+  const { newcomerCount, activeOrFulfilledAgents, lastReviewRows } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const nRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'fulfilled'`;
       const aRows = yield* sql<{ task: string; agent: string }>`SELECT task, agent FROM leases WHERE state IN ('active','fulfilled')`;
-      return { newcomerCount: nRows[0]?.n ?? 0, activeOrFulfilledAgents: aRows };
+      const rRows = yield* sql<{ task: string; last_at: string | null }>`SELECT task, MAX(COALESCE(ended_at, issued_at)) AS last_at
+        FROM leases WHERE kind IN ('object-review', 'statement-check') GROUP BY task`;
+      return { newcomerCount: nRows[0]?.n ?? 0, activeOrFulfilledAgents: aRows, lastReviewRows: rRows };
     }),
   );
+  const lastReviewAt = new Map<string, string>();
+  for (const r of lastReviewRows) if (r.last_at) lastReviewAt.set(r.task, r.last_at);
+  const nowMs = ctx.now().getTime();
+  const rawStarvationHours = Number((ctx.policy.dispatch as { review_starvation_hours?: unknown }).review_starvation_hours);
+  const starvationMs = Number.isFinite(rawStarvationHours) && rawStarvationHours > 0 ? rawStarvationHours * 60 * 60_000 : null;
   const newcomer = newcomerCount === 0;
   const newcomerTrack = String(ctx.policy.dispatch.newcomer_first_track ?? "general");
   const reasons = new Map<string, number>();
@@ -1203,10 +1210,29 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
     const isDeprioritizedReview = review && isDeprioritizedReviewTask(ctx, t);
     const highReview = review && !isDeprioritizedReview && t.kind === "finding-review" && (SEV_RANK[t.subject_severity ?? ""] ?? 0) >= 3;
     const findingReview = review && !isDeprioritizedReview && t.kind === "finding-review" && !highReview;
+    const availMs = Date.parse(t.available_at);
+    const leaseAt = lastReviewAt.get(t.id);
+    const leaseMs = leaseAt ? Date.parse(leaseAt) : Number.NaN;
+    const lastActivityMs = Number.isFinite(leaseMs) && Number.isFinite(availMs)
+      ? Math.max(availMs, leaseMs)
+      : Number.isFinite(leaseMs)
+        ? leaseMs
+        : Number.isFinite(availMs)
+          ? availMs
+          : 0;
+    const starvedOtherReview =
+      review &&
+      !isDeprioritizedReview &&
+      t.kind !== "finding-review" &&
+      counts.active === 0 &&
+      starvationMs !== null &&
+      nowMs - lastActivityMs >= starvationMs;
     const directed = launchOpen && directedMin !== null && t.priority >= directedMin && (!directedKinds || directedKinds.includes(t.kind)) && !answered.has(t.id) && !pending.has(t.id);
-    // Classes: 0 high/critical finding review, 1 other finding review (priority 60), 2 directed question (>= 50),
-    // 3 other review, 4 newcomer track, 5 the rest (incl. bulk lead-research capped < 50), 6 deprioritized finding review.
-    const cls = isDeprioritizedReview ? 6 : highReview ? 0 : findingReview ? 1 : directed ? 2 : review ? 3 : newcomer && t.skill_track === newcomerTrack ? 4 : 5;
+    // Classes: 0 high/critical finding review, 1 other finding review (priority 60),
+    // 2 starved other review (statement-check/object-review idle with 0 active holders >= review_starvation_hours),
+    // 3 directed question (>= 50), 4 other review, 5 newcomer track, 6 the rest (incl. bulk lead-research capped < 50),
+    // 7 deprioritized finding review.
+    const cls = isDeprioritizedReview ? 7 : highReview ? 0 : findingReview ? 1 : starvedOtherReview ? 2 : directed ? 3 : review ? 4 : newcomer && t.skill_track === newcomerTrack ? 5 : 6;
     const onTask = agentsByTask.get(t.id) ?? [];
     const load = review ? counts.active : counts.active + counts.fulfilled;
     eligible.push({

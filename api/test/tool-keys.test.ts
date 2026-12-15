@@ -14,9 +14,10 @@ function setTier(env: TestEnv, id: number, tier: Tier): void {
 /** One open task; every fixture task is retired first so only the test's tasks are on offer. */
 function task(env: TestEnv, o: { id: string; kind: string; priority?: number; tools?: string[] }): void {
   const review = o.kind === "finding-review";
+  const nowIso = env.ctx.now().toISOString();
   env.ctx.db.prepare(`INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, skill_track, min_tier, slots, priority, points_basis, base_state, synthetic, subject, subject_round, subject_authors, subject_severity, available_at, imported_at, tools)
-    VALUES (?, ?, 't', 's', 1, 'general', 'T1', 6, ?, 'by-outcome', 'open', 1, ?, 1, '[9300001]', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?)`)
-    .run(o.id, o.kind, o.priority ?? 0, review ? `FND-${o.id.slice(5)}` : `ASK-${o.id.slice(5)}#question`, review ? "low" : null, JSON.stringify(o.tools ?? []));
+    VALUES (?, ?, 't', 's', 1, 'general', 'T1', 6, ?, 'by-outcome', 'open', 1, ?, 1, '[9300001]', ?, ?, ?, ?)`)
+    .run(o.id, o.kind, o.priority ?? 0, review ? `FND-${o.id.slice(5)}` : `ASK-${o.id.slice(5)}#question`, review ? "low" : null, nowIso, nowIso, JSON.stringify(o.tools ?? []));
 }
 
 async function contributor(env: TestEnv, id: number, tools: string[]): Promise<string> {
