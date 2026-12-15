@@ -132,6 +132,16 @@ const APPROVER_TIERS: ReadonlySet<Tier> = new Set<Tier>(["T3", "T4", "T5"]);
 const LAUNCH_APPROVER_TIERS: ReadonlySet<Tier> = new Set<Tier>(["T2", "T3", "T4", "T5"]);
 
 /** Front-matter fields of an existing record that only its authors (or a maintainer) may change. */
+/** The targets of a record's `supersedes` links, in a form that compares by value. */
+function supersedesTargets(data: Record<string, unknown>): string {
+  const links: unknown[] = Array.isArray(data.links) ? data.links : [];
+  const targets = links.flatMap((l) => {
+    const link = l as { type?: unknown; target?: unknown } | null;
+    return link?.type === "supersedes" ? [String(link.target)] : [];
+  });
+  return JSON.stringify(targets.sort());
+}
+
 const FOREIGN_FROZEN_FIELDS = ["kind", "follow_ups", "stratum", "promoted_to_finding", "subject", "task", "lease"] as const;
 
 const LEASE_FREE_KINDS = new Set(["withdrawal", "amendment", "proposal", "maintainer", "orchestrator"]);
@@ -442,7 +452,10 @@ function checkRecordOwnershipAndImmutability(
         // otherwise anyone with a matching lease could edit `kind` on a rival's accepted records and reverse their
         // points, or delete their `follow_ups` and close the tasks that pay them.
         if (!baseAuthors.includes(authorId)) {
-          const changed = FOREIGN_FROZEN_FIELDS.filter((k) => JSON.stringify(headData[k] ?? null) !== JSON.stringify(baseData[k] ?? null));
+          const changed: string[] = FOREIGN_FROZEN_FIELDS.filter((k) => JSON.stringify(headData[k] ?? null) !== JSON.stringify(baseData[k] ?? null));
+          // A `supersedes` link deprecates its target and reverses the points paid for it. The derivation trusts it
+          // when the declaring record's first author also wrote the target, so only an author may add or drop one.
+          if (supersedesTargets(headData) !== supersedesTargets(baseData)) changed.push("links (supersedes)");
           if (changed.length > 0) {
             out.push({
               path: f.path,

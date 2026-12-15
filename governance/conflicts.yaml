@@ -2,6 +2,9 @@
 # labelled author responses, but never count toward a quorum on SHRINCS findings and never hold a deciding role.
 # Entries record a relationship stated in docs/02; they are descriptive, not accusations. Handle-to-person mappings
 # that docs/02 marks as inferred say so. Corrections go through the conflict-of-interest issue form and a PR.
+# An entry with a `login` also carries the account's numeric GitHub `id`: a login can be renamed, the id cannot, and
+# the exclusion is enforced by id. A name-only entry is a record of the relationship; it excludes no account until
+# the account is known and added.
 conflicts:
   - name: "conduition"
     relationship: "Listed author of the SHRINCS BIP draft (SHRINCS.md header)."
@@ -21,28 +24,34 @@ conflicts:
     date: "2026-12-10"
   - name: "Jonas Nick"
     login: "jonasnick"
+    id: 2582071
     relationship: "Listed author of the SHRINCS BIP draft; co-author of libshrincs, its SSProve security-proof review tutorial and the ssprove/shrincs-rom full-SHRINCS proof branch (PIN-R4-libshrincs, PIN-R4-libshrincs-tutorial, PIN-R4-libshrincs-full); author of shrincs-bench (PIN-R0-impl-bench)."
     source: "docs/02 §1, §2.3; ADR 0046"
     date: "2026-12-10"
   - name: "remix7531"
     login: "remix7531"
+    id: 131352678
     relationship: "Listed author of the SHRINCS BIP draft; copyright holder and primary C, VST and shared-model author of libshrincs (PIN-R0-libshrincs, PIN-R4-libshrincs)."
     source: "docs/02 §1, §2.3; ADR 0046"
     date: "2026-12-10"
   - login: "error0024"
+    id: 46673418
     relationship: "Author of all commits on Security-Analysis main (PIN-R0-sa) and of the Lean draft PR 2 from an upstream branch (PIN-R0-sa-lean-2): author-side analysis contributor."
     source: "docs/02 §2.3"
     date: "2026-12-10"
   - login: "kevaundray"
+    id: 37423678
     relationship: "Submitter of the Lean draft PR 1 from a personal fork (PIN-R0-sa-lean-1). Not a listed BIP author; listed because the artifact is a review input, so the submitter may not review it (docs/02 §2.3 closing note)."
     source: "docs/02 §2.3"
     date: "2026-12-10"
   - login: "yuvadm"
+    id: 315080
     relationship: "Author of yuvadm/shrincs (PIN-R0-impl-yuvadm); also contributes to shrincs-bip (handle-to-person mapping inferred in docs/02)."
     source: "docs/02 §2.3"
     date: "2026-12-10"
   - name: "Boris Nagaev"
     login: "starius"
+    id: 920155
     relationship: "Author and copyright holder of flockroot (PIN-R0-impl-flockroot); 16 shrincs-bip commits; thanked in the SHRINCS.md Acknowledgements (handle-to-person mapping inferred in docs/02)."
     source: "docs/02 §2.3, X6"
     date: "2026-12-10"

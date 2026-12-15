@@ -563,7 +563,7 @@ describe("makeSweeperHandlerEffect (TestClock & orchestration)", () => {
     // The first failing run is 8 days old; the sweeper's own stale-warning label and later edits re-ran the gate since.
     const run = (id: number, daysAgo: number) => ({
       id, head_sha: SHA, status: "completed", conclusion: "failure", started_at: new Date(fixedNowMs - daysAgo * 86_400_000).toISOString(),
-      app: { slug: "shrincs-review-bot" }, output: { summary },
+      app: { slug: "shrincs-review-bot" }, external_id: "pr:7", output: { summary },
     });
     const runs = [run(1, 8), run(2, 4), run(3, 0.01)];
     const listed: (string | null)[] = [];

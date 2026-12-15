@@ -56,6 +56,16 @@ describe("gate round 4: payout fields of a foreign record", () => {
   it("refuses a non-author removing follow_ups", () => {
     expect(rules(editGrv(999, followUpsRemoved), GRV)).toContain("gate.foreign-payout-fields");
   });
+  const supersedesAdded = grvBase().replace("kind: null-result", "kind: null-result\nlinks:\n  - type: supersedes\n    target: GRV-000002");
+  const citesAdded = grvBase().replace("kind: null-result", "kind: null-result\nlinks:\n  - type: cites\n    target: GRV-000002");
+  it("refuses a non-author adding or dropping a supersedes link, which would deprecate the target", () => {
+    expect(rules(editGrv(999, supersedesAdded), GRV)).toContain("gate.foreign-payout-fields");
+    expect(rules(editGrv(999, grvBase(), supersedesAdded), GRV)).toContain("gate.foreign-payout-fields");
+  });
+  it("control: other links stay open to curators, and an author may add a supersedes link", () => {
+    expect(rules(editGrv(999, citesAdded), GRV)).not.toContain("gate.foreign-payout-fields");
+    expect(rules(editGrv(100, supersedesAdded), GRV)).not.toContain("gate.foreign-payout-fields");
+  });
   it("lets an author of the record make the same edits", () => {
     expect(rules(editGrv(100, kindChanged), GRV)).not.toContain("gate.foreign-payout-fields");
     expect(rules(editGrv(100, followUpsRemoved), GRV)).not.toContain("gate.foreign-payout-fields");

@@ -11,6 +11,7 @@ import type { Ctx } from "./context.ts";
 import { appendAudit } from "./audit.ts";
 import { tx } from "./db.ts";
 import { GITHUB_TIMEOUT_MS, invalidateReadCredential, type ReadCredential } from "./github.ts";
+import { hasActiveLeaseRoom, voidForeignSubmissions } from "./leases.ts";
 import { handleEvent } from "./ops.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
@@ -120,7 +121,7 @@ function releaseBogusOrphanSubmissions(ctx: Ctx, pr: number, requestId: string, 
       ctx.db,
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        return yield* sql<{ id: string; hard_deadline: string }>`SELECT DISTINCT l.id, l.hard_deadline
+        return yield* sql<{ id: string; holder: number; hard_deadline: string }>`SELECT DISTINCT l.id, l.holder, l.hard_deadline
           FROM submissions s
           JOIN leases l ON l.id = s.lease
           LEFT JOIN prs p ON p.pr = s.pr
@@ -155,27 +156,28 @@ function releaseBogusOrphanSubmissions(ctx: Ctx, pr: number, requestId: string, 
     }
     if (affected.length === 0) return deletedOrphans > 0;
     const nowIso = iso(ctx.now());
-    const actions = affected.map((l) => ({
-      id: l.id,
+    const actions: { id: string; reopen: boolean }[] = [];
+    for (const l of affected) {
       // Issue #36049: a real PR closed before pr.opened reached the API (e.g. gate auto-close for bad branch)
       // must preserve an unexpired lease as active rather than penalizing the holder with no-progress.
-      // 404/nonexistent PRs (SEC-API-H01) and past-deadline leases still release as no-progress.
-      reopen: prExistsAndClosed && l.hard_deadline > nowIso,
-    }));
-    runSqlSync(
-      ctx.db,
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        for (const a of actions) {
-          if (a.reopen) {
-            yield* sql`UPDATE leases SET state = 'active', release_reason = NULL, ended_at = NULL WHERE id = ${a.id} AND state = 'fulfilled'`;
+      // 404/nonexistent PRs (SEC-API-H01) and past-deadline leases still release as no-progress. So does a lease
+      // whose holder took others while it counted as fulfilled: reopening it would put them over the lease limit,
+      // and linking closed PRs would then be a way to hold more leases than a claim allows.
+      const reopen = prExistsAndClosed && l.hard_deadline > nowIso && hasActiveLeaseRoom(ctx, l.holder);
+      actions.push({ id: l.id, reopen });
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          if (reopen) {
+            yield* sql`UPDATE leases SET state = 'active', release_reason = NULL, ended_at = NULL WHERE id = ${l.id} AND state = 'fulfilled'`;
           } else {
-            yield* sql`UPDATE leases SET state = 'released', release_reason = 'no-progress', ended_at = ${nowIso} WHERE id = ${a.id} AND state = 'fulfilled'`;
+            yield* sql`UPDATE leases SET state = 'released', release_reason = 'no-progress', ended_at = ${nowIso} WHERE id = ${l.id} AND state = 'fulfilled'`;
           }
-          yield* sql`DELETE FROM submissions WHERE lease = ${a.id} AND pr = ${pr}`;
-        }
-      }),
-    );
+          yield* sql`DELETE FROM submissions WHERE lease = ${l.id} AND pr = ${pr}`;
+        }),
+      );
+    }
     for (const a of actions) {
       if (a.reopen) {
         appendAudit(ctx.db, {
@@ -241,20 +243,25 @@ function applyPullState(ctx: Ctx, checked: CheckedAt, pr: number, live: PullStat
           return rows[0] ?? null;
         }),
       );
-      const author = typeof live.author_id === "number" && Number.isInteger(live.author_id) && live.author_id > 0
+      const liveAuthor = typeof live.author_id === "number" && Number.isInteger(live.author_id) && live.author_id > 0
         ? live.author_id
-        : sub?.holder ?? null;
+        : null;
+      const author = liveAuthor ?? sub?.holder ?? null;
       if (author !== null) {
         const nowIso = iso(ctx.now());
         const leaseId = sub && sub.holder === author ? sub.lease : null;
-        runSqlSync(
-          ctx.db,
-          Effect.gen(function* () {
-            const sql = yield* SqlClient.SqlClient;
-            yield* sql`INSERT OR IGNORE INTO prs (pr, author, state, failing_since, lease, updated_at)
-              VALUES (${pr}, ${author}, 'open', NULL, ${leaseId}, ${nowIso})`;
-          }),
-        );
+        tx(ctx.db, () => {
+          runSqlSync(
+            ctx.db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`INSERT OR IGNORE INTO prs (pr, author, state, failing_since, lease, updated_at)
+                VALUES (${pr}, ${author}, 'open', NULL, ${leaseId}, ${nowIso})`;
+            }),
+          );
+          // GitHub named the author: as on `pr.opened`, links from anyone else are void, with what they fulfilled.
+          if (liveAuthor !== null) voidForeignSubmissions(ctx, pr, liveAuthor, requestId, "system:pr-reconcile");
+        });
       }
       checked.set(pr, ctx.now().getTime());
       return;

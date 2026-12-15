@@ -88,9 +88,11 @@ function dropped(name: string): boolean {
 /** First address in a From/Reply-To value: `<a@b>` if present, else the first bare `a@b`. */
 export function firstAddress(value: string): string | undefined {
   const angle = /<\s*([^<>\s@]+@[^<>\s@]+)\s*>/.exec(value);
-  if (angle?.[1]) return angle[1];
-  const bare = /([^\s<>"(),;:@]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(value);
-  return bare?.[1];
+  const bare = angle ? undefined : /([^\s<>"(),;:@]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(value);
+  const address = angle?.[1] ?? bare?.[1];
+  // Printable ASCII only: the address goes into a header written as latin1, where a code unit above U+00FF keeps
+  // only its low byte (U+010D becomes CR, U+010A LF) and would start a header of the sender's choosing.
+  return address !== undefined && /^[\x21-\x7e]+$/.test(address) ? address : undefined;
 }
 
 /** Printable ASCII only, without the characters that end or escape a quoted string. */

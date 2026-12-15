@@ -61,3 +61,30 @@ export class RateLimiter {
     for (const [k, b] of this.buckets) if (nowMs >= b.idleAt) this.buckets.delete(k);
   }
 }
+
+/**
+ * A shared allowance of working time, for callers that cannot be told apart and whose calls cost very different
+ * amounts (anonymous MCP searches scan the whole corpus). Each call is charged the time it took, and the allowance
+ * refills at `share` milliseconds per millisecond: however many addresses the calls come from, together they can
+ * keep the single request thread busy for at most that share of the time, after a burst of `capacityMs`.
+ */
+export class WorkBudget {
+  private left: number | undefined;
+  private at = 0;
+
+  private available(capacityMs: number, share: number, nowMs: number): number {
+    return this.left === undefined ? capacityMs : Math.min(capacityMs, this.left + Math.max(0, nowMs - this.at) * share);
+  }
+
+  /** Seconds until a call is allowed again; 0 when one is allowed now. */
+  retryAfter(capacityMs: number, share: number, nowMs: number): number {
+    const left = this.available(capacityMs, share, nowMs);
+    return left > 0 ? 0 : Math.max(1, Math.ceil((1 - left) / share / 1000));
+  }
+
+  /** Charge `ms` of work that has just finished. The allowance may go below zero: the next calls wait it out. */
+  charge(ms: number, capacityMs: number, share: number, nowMs: number): void {
+    this.left = this.available(capacityMs, share, nowMs) - Math.max(0, ms);
+    this.at = nowMs;
+  }
+}

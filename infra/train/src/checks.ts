@@ -24,7 +24,7 @@ export function recordGroupSteps(contextFile: string | null): ReadonlyArray<Chec
   return [
     { name: "validate", argv: ["bun", "run", "validate", "--quiet-flags", ...(contextFile ? [`--implementer-context=${contextFile}`] : [])] },
     // `bun x` is `bunx` (ci.yml's command); the release ships bin/bun only, not the bunx alias.
-    { name: "seed-baseline", argv: ["bun", "x", "vitest", "run", "scripts/test/seed.test.ts", "scripts/test/baseline-r1.test.ts"] },
+    { name: "seed-baseline", argv: ["bun", "x", "vitest", "run", "scripts/test/seed.test.ts", "scripts/test/baseline-r1.test.ts", "scripts/test/baseline-r3.test.ts", "scripts/test/baseline-r4.test.ts"] },
   ];
 }
 

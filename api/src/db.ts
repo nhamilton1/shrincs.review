@@ -326,6 +326,8 @@ const MIGRATIONS: string[] = [
    ALTER TABLE tasks ADD COLUMN follow_up_min INTEGER;
    ALTER TABLE tasks ADD COLUMN follow_up_max INTEGER;
    CREATE INDEX IF NOT EXISTS tasks_campaign ON tasks(campaign) WHERE campaign IS NOT NULL;`,
+  // v24: the per-day report limits (`REPORT_LIMITS`) count the day's rows on every report.
+  `CREATE INDEX IF NOT EXISTS reports_at ON reports(at);`,
 ];
 
 export function openDb(path = ":memory:"): Db {

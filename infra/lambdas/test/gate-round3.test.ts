@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import { AUTHOR_CHECK_PR_NUMBER_MIN, evaluateGate, type GateInput } from "../hygiene/gate.ts";
-import { reviewMatchesLeaseSubject } from "../hygiene/handler.ts";
+import { branchTaskMatchesLease, reviewMatchesLeaseSubject } from "../hygiene/handler.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
 const NOW = "2026-12-15T12:00:00Z";
@@ -110,5 +110,17 @@ describe("reviewMatchesLeaseSubject", () => {
     expect(reviewMatchesLeaseSubject("REV-000001", review("FND-1", 3), { valid: true, reason: "ok", subject: "FND-1#escalation", subject_round: 2 })).toBe(false);
     expect(reviewMatchesLeaseSubject("REV-000001", review("FND-1", 3), { valid: true, reason: "ok", subject: "FND-1#second-look", subject_round: 1 })).toBe(true);
     expect(reviewMatchesLeaseSubject("REV-000001", review("FND-9", 7), { valid: true, reason: "ok" })).toBe(true);
+  });
+});
+
+describe("branchTaskMatchesLease", () => {
+  it("binds the branch's task to the lease's task", () => {
+    expect(branchTaskMatchesLease("TASK-000001", { valid: true, reason: "ok", task: "TASK-000001" })).toBe(true);
+    expect(branchTaskMatchesLease("TASK-000002", { valid: true, reason: "ok", task: "TASK-000001" })).toBe(false);
+    expect(branchTaskMatchesLease("TASK-000002", { valid: true, reason: "ok", task: "unsolicited-finding" })).toBe(false);
+  });
+  it("does not bind an older API's reply, nor a lease whose task no branch can name", () => {
+    expect(branchTaskMatchesLease("TASK-000002", { valid: true, reason: "ok" })).toBe(true);
+    expect(branchTaskMatchesLease("TASK-900001", { valid: true, reason: "ok", task: "MIS-000001#misalignment" })).toBe(true);
   });
 });

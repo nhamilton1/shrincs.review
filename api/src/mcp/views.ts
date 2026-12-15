@@ -1,6 +1,6 @@
 // Public views of corpus entries for MCP responses. Every contributor-written string is wrapped in the protocol
 // Part 8 untrusted envelope with one boundary per response (REQ-572); maintainer-gated text (pins, maintainer-scoped
-// task scopes) is returned as is. Views only ever read Entry fields, so nothing outside the repo import and the
+// task scopes) is returned as is. A pin reference's `symbol` is free text its record's author wrote, so it is wrapped. Views only ever read Entry fields, so nothing outside the repo import and the
 // public task rows can reach a response (ADR 0029).
 import { envelope, neutralizeForContext, type Envelope } from "@shrincs/checker";
 import type { Ctx } from "../context.ts";
@@ -48,7 +48,7 @@ export function full(ctx: Ctx, e: Entry, o: ViewOpts): Record<string, unknown> {
   out.authors = e.authors;
   out.targets = e.targets;
   out.links = e.links.map((l) => (l.note ? { type: l.type, target: l.target, note: wrap(e, l.note, o.boundary, "link-note") } : { type: l.type, target: l.target }));
-  out.pins = e.pins.map((p) => ({ pin: p.pin, path: p.path, ...(p.lines ? { lines: p.lines } : {}), ...(p.blob ? { blob: p.blob } : {}), ...(p.symbol ? { symbol: p.symbol } : {}), ...(p.permalink ? { permalink: p.permalink } : {}) }));
+  out.pins = e.pins.map((p) => ({ pin: p.pin, path: p.path, ...(p.lines ? { lines: p.lines } : {}), ...(p.blob ? { blob: p.blob } : {}), ...(p.symbol ? { symbol: wrap(e, e.trusted ? p.symbol : neutralizeForContext(p.symbol), o.boundary, "pin-symbol") } : {}), ...(p.permalink ? { permalink: p.permalink } : {}) }));
   out.facts = e.facts;
   const text: Record<string, Text> = {};
   for (const [k, v] of Object.entries(e.text)) {

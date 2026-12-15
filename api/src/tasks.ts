@@ -474,7 +474,18 @@ function buildDeriveCtx(ctx: Ctx, lookup: typeof designationLookup | undefined, 
     reviewTimes = { byRevId, byPair };
     return reviewTimes;
   };
+  let confirmations: Map<string, number> | undefined;
   return {
+    humanConfirmed: (reviewId, reviewer) => {
+      confirmations ??= new Map(runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql<{ review: string; person: number }>`SELECT review, person FROM human_confirmations`;
+        }),
+      ).map((r) => [r.review, r.person]));
+      return confirmations.get(reviewId) === reviewer;
+    },
     policy: ctx.policy,
     now: ctx.now(),
     people: (id: number) => {

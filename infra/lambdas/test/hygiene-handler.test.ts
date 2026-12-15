@@ -473,6 +473,52 @@ describe("hygiene re-evaluates on review events", () => {
   });
 });
 
+// A `t/<TASK-id>/<lease>` branch names a task: the lease must be that task's, and a review it carries is of the lease's subject.
+describe("hygiene binds a t/ branch to its lease's task and subject", () => {
+  const output = (c: unknown) => (c as { output: { summary: string } }).output.summary;
+  it("closes with no-lease when the lease belongs to another task than the branch names", async () => {
+    const { deps, calls } = fake({ api: { verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "area-review", task: "TASK-000099", reserved_ids: ["FND-000010"] }) } });
+    await handleHygiene(ev(), deps);
+    expect(output(calls.checks[0])).toContain("no-lease");
+    expect(calls.closed).toEqual([[5, "no-lease"]]);
+  });
+  it("control: passes when the lease is the branch task's", async () => {
+    const { deps, calls } = fake({ api: { verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "area-review", task: "TASK-000001", reserved_ids: ["FND-000010"] }) } });
+    await handleHygiene(ev(), deps);
+    expect(calls.checks[0]).toMatchObject({ conclusion: "success" });
+  });
+
+  const REV = "REV-000031";
+  const reviewOnTaskBranch = (subject: string, round: number) => {
+    const path = `findings/${subject}/reviews/${REV}.md`;
+    return fake({
+      pr: { head_ref: "t/TASK-000132/266", title: `${REV} review of ${subject}: valid`, body: "## Record\n\n```\ntask: TASK-000132\nlease: 266\nfinding: none\nreview: " + REV + "\nsubject: " + subject + "\n```\n\n- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n" },
+      gh: {
+        listCommits: async () => [{ sha: "c".repeat(40), message: `${REV} review of ${subject}: valid\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-000132\nSigned-off-by: A <a@users.noreply.github.com>\n` }],
+        listFiles: async () => [{ path, status: "added", bytes: 300 }],
+        readFile: async (_sha, p) => (p === path ? `---\nid: "${REV}"\nsubject: ${subject}\nreview_round: ${round}\n---\nA plain review.\n` : undefined),
+      },
+      api: { verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "finding-review", task: "TASK-000132", reserved_ids: [REV], subject: "FND-000010", subject_round: 1 }) },
+    });
+  };
+  it("closes a form-1 review of a finding the lease was not issued for", async () => {
+    const { deps, calls } = reviewOnTaskBranch("FND-000011", 1);
+    await handleHygiene(ev(), deps);
+    expect(calls.closed).toEqual([[5, "no-lease"]]);
+  });
+  it("closes a form-1 review that raises the round past the lease's", async () => {
+    const { deps, calls } = reviewOnTaskBranch("FND-000010", 2);
+    await handleHygiene(ev(), deps);
+    expect(calls.closed).toEqual([[5, "no-lease"]]);
+  });
+  it("control: a form-1 review of the lease's subject and round is not refused for its lease", async () => {
+    const { deps, calls } = reviewOnTaskBranch("FND-000010", 1);
+    await handleHygiene(ev(), deps);
+    expect(output(calls.checks[0])).not.toContain("no-lease");
+    expect(calls.closed).toEqual([]);
+  });
+});
+
 // Review PRs: branch `r/<REV-id>`, `Task: none`, the lease named only in the PR form (protocol 6.3, 6.4).
 describe("hygiene verifies the form lease of a review branch", () => {
   const REV = "REV-000031";

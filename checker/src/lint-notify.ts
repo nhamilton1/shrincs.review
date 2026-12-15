@@ -69,7 +69,10 @@ export function maskCode(text: string): string {
     let found = -1;
     while (j < chars.length) {
       if (chars[j] === "\n") {
-        if (chars[j + 1] === "\n" || BLOCK_INTERRUPT_LINE_RE.test(out.slice(j + 1, j + 256))) break;
+        // A line of only spaces or tabs is blank in CommonMark too, and ends the paragraph the span is in.
+        let k = j + 1;
+        while (chars[k] === " " || chars[k] === "\t") k++;
+        if (k >= chars.length || chars[k] === "\n" || BLOCK_INTERRUPT_LINE_RE.test(out.slice(j + 1, j + 256))) break;
       }
       if (chars[j] === "`") {
         let close = 0;

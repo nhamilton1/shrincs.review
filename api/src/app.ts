@@ -31,7 +31,7 @@ import { personRow, syncException, throughput } from "./people.ts";
 import { McpRuntime } from "./mcp/runtime.ts";
 import { handleMcpEffect } from "./mcp/server.ts";
 import { parseScope, watchItems, watchRss } from "./implementers.ts";
-import { RateLimiter } from "./ratelimit.ts";
+import { RateLimiter, WorkBudget } from "./ratelimit.ts";
 import { INTAKE_CSP, readSnapshot, renderIntake } from "./snapshot.ts";
 import { loadRepo } from "@shrincs/checker";
 import { recordThroughputChanges } from "./people.ts";
@@ -42,6 +42,9 @@ import { isSchnitzel } from "./throughput.ts";
 import { ApiError, hmacHex, iso, notFound } from "./util.ts";
 
 export { PUBLIC_BODY_LIMIT, INTERNAL_BODY_LIMIT } from "./http-boundary.ts";
+/** `/healthz` probes one address may make: a health checker asks a few times a minute. */
+const HEALTHZ_BURST = 20;
+const HEALTHZ_PER_MINUTE = 60;
 const CACHE_MS = 15_000;
 const CACHE_MAX = 2_000;
 export const CACHE_MAX_BYTES = 256 * 1024 * 1024;
@@ -213,6 +216,12 @@ export interface App {
   ctx: Ctx;
   limiter: RateLimiter;
   sweep: (now?: Date) => { expired: string[] };
+  /**
+   * Whether a `/healthz` probe from this address is within its rate. `/healthz` is answered before the app and reads
+   * SQLite, so through the CDN it needs the per-address limit every other public path has. A probe with no
+   * `X-Forwarded-For` did not come through the CDN (the host's own check) and is never limited.
+   */
+  healthzAllowed: (headers: Headers) => boolean;
 }
 
 /**
@@ -247,6 +256,7 @@ export function createApp(deps: Deps): App {
     });
   }
   const ipLimiter = new RateLimiter();
+  const mcpWork = new WorkBudget();
   const limiter = new RateLimiter();
   const cache = new SnapshotCache();
   const getRates = () => ctx.policy.rates as unknown as Record<string, number>;
@@ -266,13 +276,14 @@ export function createApp(deps: Deps): App {
     const full = [...left, ...Array<string>(missing).fill("0"), ...right].slice(0, 4).map((g) => g.padStart(4, "0").toLowerCase());
     return `${full.join(":")}::/64`;
   };
-  const addrKey = (c: Pick<TaskRequest, "headers">): string => {
+  const addrKeyOf = (forwardedFor: string | undefined): string => {
     // Key on the LAST X-Forwarded-For hop: CloudFront appends the real viewer address to it, and every earlier hop is
     // viewer-controlled. Keying on the last XFF hop is defence in depth (IPv6 normalized to /64).
-    const xff = (c.headers["x-forwarded-for"] ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+    const xff = (forwardedFor ?? "").split(",").map((x) => x.trim()).filter(Boolean);
     const raw = normalizeAddr(xff[xff.length - 1] || "unknown");
     return hmacHex(ctx.secrets.addressHashKey, raw).slice(0, 32); // keyed hash only (REQ-1318)
   };
+  const addrKey = (c: Pick<TaskRequest, "headers">): string => addrKeyOf(c.headers["x-forwarded-for"]);
 
   function requireAuth(c: TaskRequest): Auth {
     const a = authenticate(ctx, c.headers.authorization, c.headers.cookie);
@@ -455,6 +466,15 @@ export function createApp(deps: Deps): App {
       }
       // ask_question and report_bug write only with a bearer (agent session); cookies are not accepted here.
       const mcpAuth = authenticate(ctx, c.headers.authorization, undefined);
+      // Calls without a session share one allowance of working time: a search reads every record, on the thread
+      // that serves every other request, and the per-address buckets do not bound many addresses together.
+      const workBurst = getRates().mcp_anonymous_work_burst_ms ?? 10_000;
+      const workShare = getRates().mcp_anonymous_work_share ?? 0.5;
+      const started = performance.now();
+      if (!mcpAuth) {
+        const wait = mcpWork.retryAfter(workBurst, workShare, started);
+        if (wait > 0) return rpcError(429, -32000, "rate-limited: mcp-anonymous-work (sign in for your own allowance)", wait);
+      }
       const res = yield* handleMcpEffect(ctx, c.request, parsed, {
         person: mcpAuth && mcpAuth.session.role !== "orchestrator" ? mcpAuth.person : null,
         requestId: c.requestId,
@@ -465,6 +485,10 @@ export function createApp(deps: Deps): App {
           }
         },
       });
+      if (!mcpAuth) {
+        const ended = performance.now();
+        mcpWork.charge(ended - started, workBurst, workShare, ended);
+      }
       const out = new Response(res.body, res);
       out.headers.set("Cache-Control", "no-store");
       return out;
@@ -628,7 +652,17 @@ export function createApp(deps: Deps): App {
     },
   };
 
-  return { app, ctx, limiter, sweep: (now?: Date) => sweep(ctx, now ?? ctx.now()) };
+  const healthzAllowed = (headers: Headers): boolean => {
+    const xff = headers.get("x-forwarded-for");
+    if (!xff) return true;
+    try {
+      ipLimiter.take(`healthz:${addrKeyOf(xff)}`, HEALTHZ_BURST, HEALTHZ_PER_MINUTE / 60_000, nowMs(), "healthz");
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  return { app, ctx, limiter, sweep: (now?: Date) => sweep(ctx, now ?? ctx.now()), healthzAllowed };
 }
 
 export type { LeaseRow };

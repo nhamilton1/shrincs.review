@@ -70,6 +70,10 @@ export function validateGovernance(g: GovernanceRoster): Issue[] {
         if (e && e.id === undefined && e.login === undefined && e.name === undefined) {
           out.push(err(c.path, "governance.conflict-party", `conflicts[${i}]: needs an id, login or name`));
         }
+        // A login can be renamed and the old one taken by someone else; the exclusion follows the numeric id.
+        if (e && e.login !== undefined && e.id === undefined) {
+          out.push(err(c.path, "governance.conflict-login-without-id", `conflicts[${i}]: an entry with a login needs the account's numeric id`));
+        }
       });
     }
     if (key === "trusted_reporters" && Array.isArray(list)) {

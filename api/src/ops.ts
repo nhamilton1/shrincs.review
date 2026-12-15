@@ -12,7 +12,7 @@ import type { Ctx } from "./context.ts";
 import { deleteControl, getControl, setControl } from "./controls.ts";
 import { tx } from "./db.ts";
 import { releaseOnClose } from "./internal.ts";
-import { inGrace, leasePublic, leaseRow, linkSubmission, type LeaseRow } from "./leases.ts";
+import { inGrace, leasePublic, leaseRow, linkSubmission, voidForeignSubmissions, type LeaseRow } from "./leases.ts";
 import { standing } from "./onboarding.ts";
 import { effectiveTier, isBadge, isMaintainer, limits, personRow, publicImplementer, refreshTier, requirePerson, syncException, throughput, tierException } from "./people.ts";
 import { closedAsDecided, importRepo, recordReviewHistory, retiredAsAnswered, settleAnswered } from "./tasks.ts";
@@ -211,6 +211,9 @@ export function myLedger(ctx: Ctx, person: number): Record<string, unknown> {
 
 // ---- reports (REQ-556, REQ-573) -------------------------------------------------------------------------
 
+/** Reports a day (UTC), as for bug reports: every report stays in the database, the audit log and its exports. */
+export const REPORT_LIMITS = { perPersonPerDay: 25, globalPerDay: 500 };
+
 export function report(ctx: Ctx, person: number, kind: "prior-work" | "content-concern", body: Record<string, unknown>, requestId: string): Record<string, unknown> {
   // protocol.txt 5.7 sends "lease_id" and 9.3 sends "object_id"; "object" is the original name. All are accepted.
   const object = aliased(body, ["object", "object_id", "lease_id"]);
@@ -224,6 +227,17 @@ export function report(ctx: Ctx, person: number, kind: "prior-work" | "content-c
   return tx(ctx.db, () => {
     requirePerson(ctx, person);
     const now = iso(ctx.now());
+    const day = utcDay(now);
+    const today = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{ mine: number | null; n: number }>`SELECT SUM(reporter = ${person}) AS mine, COUNT(*) AS n FROM reports WHERE at >= ${day}`;
+        return { mine: Number(rows[0]?.mine ?? 0), all: Number(rows[0]?.n ?? 0) };
+      }),
+    );
+    if (today.mine >= REPORT_LIMITS.perPersonPerDay) throw new ApiError("limit-reached", "reports-per-person-per-day");
+    if (today.all >= REPORT_LIMITS.globalPerDay) throw new ApiError("limit-reached", "reports-per-day");
     const id = `RPT-${randomToken(8)}`;
     runSqlSync(
       ctx.db,
@@ -717,12 +731,10 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
             yield* sql`INSERT INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (${pr}, ${author}, 'open', ${failingSince}, ${lease}, ${now})
               ON CONFLICT(pr) DO UPDATE SET state = 'open', lease = excluded.lease, updated_at = excluded.updated_at,
               failing_since = CASE WHEN ${failingFlag} = 1 THEN COALESCE(prs.failing_since, excluded.updated_at) ELSE NULL END`;
-            // A holder may link a PR number before GitHub has it (linkSubmission skips the author check then). Once
-            // the PR exists, links from anyone but its author are void; dropping them lets the author link it.
-            yield* sql`DELETE FROM submissions WHERE pr = ${pr}
-              AND lease IN (SELECT id FROM leases WHERE holder != ${author})`;
           }),
         );
+        // Links to this PR from anyone but its author are void, and so is a fulfilment such a link caused.
+        voidForeignSubmissions(ctx, pr, author, requestId, actor);
         const out: Record<string, unknown> = { pr, recorded: true };
         const f = ev.finding as FindingPayload | undefined;
         if (f && ev.submission_gate === "passed") {

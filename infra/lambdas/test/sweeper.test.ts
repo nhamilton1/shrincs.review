@@ -14,7 +14,7 @@ interface World {
 }
 
 function gate(n: number, conclusion: string, startedDaysAgo: number, now: number): SweepCheckRun {
-  return { id: n, head_sha: sha(n), status: "completed", conclusion, started_at: new Date(now - startedDaysAgo * DAY).toISOString(), app: { slug: "shrincs-review-bot" } };
+  return { id: n, head_sha: sha(n), status: "completed", conclusion, started_at: new Date(now - startedDaysAgo * DAY).toISOString(), app: { slug: "shrincs-review-bot" }, external_id: `pr:${n}` };
 }
 
 function setup(w: World, over: Partial<SweeperDeps["config"]> = {}) {
@@ -295,5 +295,16 @@ describe("sweeper", () => {
     expect(r2.done).toBe(true);
     expect(r2.closed).toEqual([{ pr: 5, reason: "stale" }]);
     expect(calls.loads).toBe(1);
+  });
+});
+
+describe("sweeper reads only the PR's own gate runs", () => {
+  it("ignores a newer waiting verdict that another PR on the same head commit received", async () => {
+    const now = Date.parse("2026-12-11T12:00:00Z");
+    const waiting = { ...gate(1, "failure", 0, now), id: 99, external_id: "pr:77", output: { summary: "reasons: platform-approval-required" } };
+    const w: World = { discussions: [], pulls: [{ number: 1, draft: false, head: { sha: sha(1), ref: "t/TASK-000001/1" }, labels: [{ name: "hygiene:stale-warning" }], checks: [gate(1, "failure", 9, now), waiting] }] };
+    const { deps } = setup(w);
+    const r = await new Sweeper(deps).run();
+    expect(r.closed).toEqual([{ pr: 1, reason: "stale" }]);
   });
 });

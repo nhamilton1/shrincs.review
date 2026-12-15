@@ -76,13 +76,23 @@ jobs:
         with:
           bun-version: "1.4.5"
       # No repo code runs in this step; it is the only one with the (read-only) token. The last published site
-      # carries the snapshot it was built from, the fallback when the API is unreachable.
+      # carries the snapshot it was built from, the fallback when the API is unreachable. Anyone with contents:write
+      # can replace a release asset, and the pointer's digest comes from the same release, so the fallback is used
+      # only when site-publish uploaded both assets (the uploader the site-deployer requires too). Otherwise the
+      # build goes on without a fallback, and fails if the API has no fresh snapshot either.
       - name: download the published site (last good API snapshot)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           mkdir -p "$RUNNER_TEMP/last-good"
+          uploaders=$(gh api "repos/$REPO/releases/tags/site-current" \
+            --jq '[.assets[] | select(.name == "site-current.json" or .name == "site.tgz") | .uploader.login] | sort | join(",")') \
+            || { echo "::notice::no site-current release to fall back on"; exit 0; }
+          if [ "$uploaders" != "github-actions[bot],github-actions[bot]" ]; then
+            echo "::warning::site-current assets were not both uploaded by github-actions[bot] (uploaders: ${uploaders:-none}); not using them as a fallback"
+            exit 0
+          fi
           gh release download site-current --repo "$REPO" --pattern site-current.json --pattern site.tgz --dir "$RUNNER_TEMP/last-good" \
             || echo "::notice::no site-current release to fall back on"
       # Before install, so a malformed API_SNAPSHOT_URL fails fast. Node builtins only.

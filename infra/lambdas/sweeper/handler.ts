@@ -204,7 +204,8 @@ export class Sweeper {
         break;
       }
     }
-    const runs = listed.filter((r) => r.head_sha === p.head.sha && r.app?.slug === c.gateAppSlug).sort((a, b) => b.id - a.id);
+    // Only this PR's verdicts: anyone can open a second PR on the same head commit and get a different one.
+    const runs = listed.filter((r) => r.head_sha === p.head.sha && r.app?.slug === c.gateAppSlug && r.external_id === `pr:${p.number}`).sort((a, b) => b.id - a.id);
     // The age is that of the current failing streak: the newest runs back to the last one that passed, was still
     // running, or failed only while waiting on others. A gate that passed for days and has just turned red is new
     // failing work, not stale work, and goes through the warning first.

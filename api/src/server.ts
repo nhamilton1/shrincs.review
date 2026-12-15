@@ -27,6 +27,9 @@ export function healthz(db: Db): Response {
   return new Response(`${JSON.stringify({ ok })}\n`, { status: ok ? 200 : 503, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
 }
 
+/** A probe over its per-address rate: answered without touching SQLite. */
+const HEALTHZ_LIMITED = () => new Response('{"error":"rate-limited"}\n', { status: 429, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "Retry-After": "5", "X-Content-Type-Options": "nosniff" } });
+
 /** Run the API until shutdown, releasing acquired resources even when startup fails. */
 export const serveApi = Effect.gen(function* () {
   const runtime = yield* ServerRuntime.Service;
@@ -97,7 +100,7 @@ export const serveApi = Effect.gen(function* () {
       return undefined;
     })))
     : undefined;
-  const { app, sweep, ctx } = yield* Effect.acquireRelease(
+  const { app, sweep, ctx, healthzAllowed } = yield* Effect.acquireRelease(
     Effect.sync(() => runtime.createApp({
       db, clock: systemClock, github, autoReview, pullReader, repoRoot, config, recordCache,
       // READ_WORKERS=0 runs snapshot builds and MCP searches on the main thread again.
@@ -144,7 +147,9 @@ export const serveApi = Effect.gen(function* () {
   );
   let boundPort = port;
   yield* runtime.startApiWorkers({
-    fetch: async (r) => new URL(r.url).pathname === "/healthz" && (r.method === "GET" || r.method === "HEAD") ? healthz(db) : app.fetch(r),
+    fetch: async (r) => new URL(r.url).pathname === "/healthz" && (r.method === "GET" || r.method === "HEAD")
+      ? (healthzAllowed?.(r.headers) === false ? HEALTHZ_LIMITED() : healthz(db))
+      : app.fetch(r),
     // Deliberate: SIGTERM cancels pre-write I/O (body reads, GitHub calls) at once instead of at the 8 s drain deadline.
     // Writes run uninterruptibly through their last SQLite write and clients retry with idempotency keys, so an early
     // 503 is safe and keeps deploys well under the shutdown budget (server-runtime / server-lifecycle tests pin this).

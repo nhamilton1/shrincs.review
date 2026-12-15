@@ -360,9 +360,9 @@ describe("Train.cycle (ADR 5098)", () => {
     const checksLayer = Layer.succeed(
       CheckRunner,
       CheckRunner.of({
-        run: () => Effect.sync(() => {
+        run: (batch: Batch) => Effect.sync(() => {
           calls++;
-          return calls === 1
+          return batch.entries.some((e) => e.number === 2)
             ? { ok: false, steps: [{ name: "validate" as const, ok: false, code: 1, ms: 1, tail: "error reviews/REV-000002.md: bad front matter; cite REV-000001\nflag  reviews/REV-000003.md: a warning" }] }
             : passOutcome;
         }),
@@ -376,7 +376,7 @@ describe("Train.cycle (ADR 5098)", () => {
         return yield* t.cycle();
       }).pipe(Effect.provide(layer)),
     );
-    expect(calls).toBe(2);
+    expect(calls).toBe(3); // the batch, PR 2 alone, the batch without it
     expect(r.batch?.dropped).toEqual([{ number: 2, reason: "checks-failed", detail: "bad front matter; cite REV-000001" }]);
     expect(r.batch?.failures).toEqual(["validate: error reviews/REV-000002.md: bad front matter; cite REV-000001"]);
     expect(r.pushed).toMatchObject({ prs: [1, 3] });
@@ -778,6 +778,39 @@ describe("Train.cycle (ADR 5098)", () => {
     }
   });
 
+  it("does not drop or close a PR that a batch failure names but that passes alone (another PR caused the clash)", async () => {
+    setup([1, 2]);
+    const restCalls: string[] = [];
+    const ghLayer = fakeGitHubLayer(() => [pull(1), pull(2)], {
+      rest: ((path: string) => {
+        restCalls.push(path);
+        return {};
+      }) as unknown as (path: string) => unknown,
+    });
+    // A cross-record rule: the two PRs fail only together, and the error names PR 2's record.
+    const checkLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) =>
+          Effect.succeed(
+            batch.entries.length > 1
+              ? { ok: false, steps: [{ name: "validate", ok: false, code: 1, ms: 1, tail: "error reviews/REV-000002.md: [follow-up.duplicate] duplicates another record" }] }
+              : passOutcome,
+          ),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live", { closeDropped: true }), ghLayer, { checks: checkLayer });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r.batch?.dropped).toEqual([]);
+    expect(r.pushed?.prs).toEqual([1]);
+    expect(restCalls.filter((p) => p.startsWith("/repos/o/r/pulls/2"))).toEqual([]);
+  });
   it("auto-closes PRs dropped for checks-failed with structured feedback when closeDropped is enabled, without closing transient head-missing drops", async () => {
     setup([1, 2]);
     const restCalls: { path: string; method?: string; body?: unknown }[] = [];

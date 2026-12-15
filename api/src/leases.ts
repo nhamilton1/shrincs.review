@@ -44,7 +44,7 @@ import {
   effectiveTier, isBadge, isConflicted, limits, newAccountAllowance, personRow, probation, requirePerson, syncException, throughput, type Capability, type PersonRow,
 } from "./people.ts";
 import { LIVE_LEASE_SQL, UNBOUNDED, UNSOLICITED, allSlotCounts, answerOf, answerRecordAuthors, answerRecordLease, answeredDuplicateIndex, answeredOrPendingTaskIds, deriveCtx, hasPendingAnswer, liveState, nextId, questionPickEmbargo, recordReviewHistory, settleAnswered, taskDisplayTitle, taskDuplicateTexts, taskRow, singleAnswerKinds, withheld, withheldSets, type SlotCounts, type TaskRow, type Withheld } from "./tasks.ts";
-import { ApiError, DAY, HOUR, MIN, SEV_RANK, TIER_RANK, addMs, canonical, iso, isStringArray, parseJson, randomToken, sha256 } from "./util.ts";
+import { ApiError, DAY, HOUR, MIN, SEV_RANK, TIER_RANK, addMs, canonical, iso, isStringArray, parseJson, randomToken, sha256, utcDay } from "./util.ts";
 import { isSchnitzel } from "./throughput.ts";
 import { BACKLOG_REFUSAL, WINDOW_OBJECT, WINDOW_PROMOTE, isBacklogged, refillWindow, taskWindow } from "./window.ts";
 
@@ -2649,12 +2649,84 @@ export function linkSubmission(ctx: Ctx, actor: string, l: LeaseRow, body: Recor
   });
 }
 
+/** Whether `holder` may hold one more active lease: the claim-time limit, for a lease that is put back to active. */
+export function hasActiveLeaseRoom(ctx: Ctx, holder: number): boolean {
+  const p = personRow(ctx, holder);
+  if (!p) return false;
+  const active = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${holder} AND state = 'active'`;
+      return rows[0]?.n ?? 0;
+    }),
+  );
+  return active < limits(ctx, p).leases;
+}
+
+/**
+ * A holder may link a PR number before GitHub has it (`linkSubmission` skips the author check then). Once the PR's
+ * author is known, links from anyone else are void: they are dropped, so the author can link it, and a lease that
+ * such a link fulfilled is no longer fulfilled. It goes back to active while its deadline and the holder's lease
+ * limit allow, and is released as no-progress otherwise. Returns the leases whose state changed.
+ */
+export function voidForeignSubmissions(ctx: Ctx, pr: number, author: number, requestId: string, actor: string): string[] {
+  return tx(ctx.db, () => {
+    const affected = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<{ id: string; holder: number; hard_deadline: string }>`SELECT DISTINCT l.id, l.holder, l.hard_deadline
+          FROM submissions s
+          JOIN leases l ON l.id = s.lease
+          WHERE s.pr = ${pr} AND s.closing = 1 AND l.holder != ${author} AND l.state = 'fulfilled'
+            AND NOT EXISTS (
+              SELECT 1 FROM submissions s2 LEFT JOIN prs p2 ON p2.pr = s2.pr
+              WHERE s2.lease = l.id AND s2.pr != ${pr} AND s2.closing = 1 AND COALESCE(p2.state, 'open') IN ('open', 'merged')
+            )
+          ORDER BY l.id`;
+      }),
+    );
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`DELETE FROM submissions WHERE pr = ${pr}
+          AND lease IN (SELECT id FROM leases WHERE holder != ${author})`;
+      }),
+    );
+    const nowIso = iso(ctx.now());
+    for (const l of affected) {
+      const reopen = l.hard_deadline > nowIso && hasActiveLeaseRoom(ctx, l.holder);
+      runSqlSync(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          if (reopen) yield* sql`UPDATE leases SET state = 'active', release_reason = NULL, ended_at = NULL WHERE id = ${l.id} AND state = 'fulfilled'`;
+          else yield* sql`UPDATE leases SET state = 'released', release_reason = 'no-progress', ended_at = ${nowIso} WHERE id = ${l.id} AND state = 'fulfilled'`;
+        }),
+      );
+      appendAudit(ctx.db, reopen
+        ? { at: nowIso, actor, op: "lease.reopen", object: l.id, prior_state: "fulfilled", new_state: "active", reason: "pr-author-mismatch", request_id: requestId, data: { pr, pr_author: author } }
+        : { at: nowIso, actor, op: "lease.release", object: l.id, prior_state: "fulfilled", new_state: "released", reason: "no-progress", request_id: requestId, data: { pr, pr_author: author, release_reason: "no-progress", pr_author_mismatch: true } });
+    }
+    return affected.map((l) => l.id);
+  });
+}
+
 // ---- reserve IDs ---------------------------------------------------------------------------------------
 
 /** Submissions one holder may have pointing at PR numbers GitHub has not reported yet. */
 const UNVERIFIED_LINKS_PER_HOLDER = 16;
 
 export const RESERVABLE = ["FND", "TASK", "LEAD", "PRF", "TVS", "ADP", "QST", "GRV"];
+
+/**
+ * TASK IDs one person may reserve in a UTC day. Task files take their numbers from a finite range (below
+ * `GENERATED_TASK_ID_FLOOR`), a reservation is never given back, and reserving needs no lease: without a limit a
+ * few accounts could use the range up for everyone.
+ */
+export const TASK_ID_RESERVATIONS_PER_DAY = 25;
 
 /**
  * One REV- ID for an active lease of yours whose kind delivers a review file and that has none yet. Claims reserve it
@@ -2721,8 +2793,20 @@ export function reserveIds(ctx: Ctx, person: number, body: Record<string, unknow
       if (l.state !== "active") throw new ApiError("invalid-input", `lease-${l.state}`);
       leaseId = l.id;
     }
-    const ids: string[] = [];
     const now = iso(ctx.now());
+    if (prefix === "TASK" && !isSchnitzel(person, ctx)) {
+      const day = utcDay(now);
+      const today = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM lease_ids WHERE person = ${person} AND prefix = 'TASK' AND at >= ${day}`;
+          return rows[0]?.n ?? 0;
+        }),
+      );
+      if (today + count > TASK_ID_RESERVATIONS_PER_DAY) throw new ApiError("limit-reached", "task-ids-per-day");
+    }
+    const ids: string[] = [];
     for (let i = 0; i < count; i++) {
       ids.push(nextId(ctx, prefix));
     }

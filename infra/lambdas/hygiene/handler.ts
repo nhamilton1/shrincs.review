@@ -10,7 +10,7 @@ import { parseFrontMatter } from "../../../checker/src/frontmatter.ts";
 import { BUG_CREDITS_PATH } from "../../../checker/src/governance.ts";
 import type { Issue } from "../../../checker/src/issues.ts";
 import type { Policy } from "../../../checker/src/policy.ts";
-import { parseBranch, parsePrForm, type CommitInput, type PrFile } from "../../../checker/src/pr.ts";
+import { parseBranch, parsePrForm, UNSOLICITED_TASK, type CommitInput, type PrFile } from "../../../checker/src/pr.ts";
 import type { TaskKind, Tier } from "../../../checker/src/model.ts";
 import { BudgetExhaustedError } from "../lib/github.ts";
 import { HttpPortFailure } from "../lib/http-attempt.ts";
@@ -72,6 +72,8 @@ export interface LeaseVerifyResponse {
   in_grace?: boolean;
   holder_tier?: string;
   kind?: string;
+  /** The lease's task (absent from an older API: the branch's task is then not bound to it). */
+  task?: string;
   reserved_ids?: string[];
   /** IDs reserved by the lease's holder under any lease or none (issue 1166); absent from an older API. */
   holder_reserved_ids?: string[];
@@ -174,8 +176,37 @@ const verify = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, co
   const kind = r.kind as TaskKind | undefined;
   if (r.reason === "finding-id-not-reserved") return { status: "active", lease: b.lease, owns_finding_id: false, task_kind: kind, reserved_ids: reservedFor(r) };
   if (!r.valid) return { status: "none", lease: b.lease, task_kind: kind };
+  if (!branchTaskMatchesLease(b.task, r)) return { status: "none", lease: b.lease, task_kind: kind };
+  // Review form 1 (protocol 6.4) puts a review on a `t/` branch: it is bound to the lease's subject like an `r/` one.
+  for (const review of reviewRecordIds(contents)) {
+    if (!reviewMatchesLeaseSubject(review, contents, r)) return { status: "none", lease: b.lease, task_kind: kind };
+  }
   return { status: r.in_grace ? "grace" : "active", lease: b.lease, owns_finding_id: b.finding ? true : undefined, task_kind: kind, reserved_ids: reservedFor(r) };
 });
+
+/** A task ID a `t/` branch can name (checker/src/pr.ts `BRANCHES`). Synthetic tasks (`<MIS-id>#misalignment`) cannot. */
+const BRANCH_TASK_RE = new RegExp(`^(?:TASK-\\d{6,}|${UNSOLICITED_TASK})$`);
+
+/**
+ * A `t/<TASK-id>/<lease>` branch names its task, and the path rules, the record `task:` binding and the answered-task
+ * settlement all trust that name. The lease must be that task's: otherwise a lease for one task could file records
+ * under any other task, and retire it. A lease whose task no branch can name is not bound, nor is the reply of an
+ * API older than the `task` field.
+ */
+export function branchTaskMatchesLease(branchTask: string | undefined, r: LeaseVerifyResponse): boolean {
+  if (!branchTask || typeof r.task !== "string" || !BRANCH_TASK_RE.test(r.task)) return true;
+  return r.task === branchTask;
+}
+
+/** The IDs of the review records a PR changes (`…/reviews/<REV-id>.md`). */
+function reviewRecordIds(contents: Record<string, string>): string[] {
+  const ids = new Set<string>();
+  for (const path of Object.keys(contents)) {
+    const m = /(?:^|\/)reviews\/(REV-\d{6,})\.md$/.exec(path);
+    if (m?.[1]) ids.add(m[1]);
+  }
+  return [...ids];
+}
 
 /** The `lease:` front-matter field of the PR's own review record (`…/<REV-id>.md`), if the PR changes one. */
 function recordLease(review: string, contents: Record<string, string>): string | undefined {

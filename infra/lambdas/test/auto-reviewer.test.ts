@@ -1,4 +1,4 @@
-import { envelope, mergePanelVotes, parseAutoReviewOutput, REASONING_MAX_WORDS, RETRY_NOTE, shortModelName, type AutoReviewJob } from "@shrincs/checker";
+import { envelope, hasUnverifiedExecutionCaveat, mergePanelVotes, parseAutoReviewOutput, REASONING_MAX_WORDS, RETRY_NOTE, shortModelName, type AutoReviewJob } from "@shrincs/checker";
 import { describe, expect, it, vi } from "vitest";
 import { handle, MODEL_CALL_REJECTED, type PanelMember } from "../auto-reviewer/handler.ts";
 import { DEFAULT_PANEL, panelModels } from "../auto-reviewer/main.ts";
@@ -214,6 +214,21 @@ describe("cheapest-first review panel", () => {
       ok: true,
       value: { verdict: "duplicate", severity: null, duplicate_of: "FND-000003", citations: [{ pin: "PIN-1", path: "a.ts", check: "contradicts" }] },
     });
+  });
+
+  it("keeps a panel member's admission that it could not verify execution, whoever leads the merged reasoning", () => {
+    type Vote = Parameters<typeof mergePanelVotes>[0][number];
+    const vote = (model: string, reasoning: string): Vote => ({ model, output: { ...baseOut, reasoning } as Vote["output"] });
+    const merged = mergePanelVotes([
+      vote("global.amazon.ergo-1.0", "The vectors match the specification."),
+      vote("global.xai.grok-4.7", "Looks right, but the harness output could not be reproduced here."),
+    ], 2);
+    expect(merged.ok && hasUnverifiedExecutionCaveat(merged.value.reasoning)).toBe(true);
+    const clean = mergePanelVotes([
+      vote("global.amazon.ergo-1.0", "The vectors match the specification."),
+      vote("global.xai.grok-4.7", "I ran the harness and the output matches."),
+    ], 2);
+    expect(clean.ok && hasUnverifiedExecutionCaveat(clean.value.reasoning)).toBe(false);
   });
 
   it("parses panelModels and shortModelName cleanly", () => {

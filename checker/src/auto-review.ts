@@ -324,7 +324,10 @@ export function mergePanelVotes(votes: AutoReviewVote[], minAgree: number): Pane
   });
 
   const lead = majority.find((v) => v.output.severity === severity) ?? majority[0]!;
-  const suffix = n > 1 ? ` [Panel ${c}/${n}: ${tally()}]` : "";
+  // Only the lead's reasoning is kept, and cut to length. A member's admission that it could not verify execution
+  // decides whether a deliverable needs confirmation (`designationEffect`), so it is carried over whoever made it.
+  const caveat = votes.some((v) => hasUnverifiedExecutionCaveat(v.output.reasoning)) ? ` ${PANEL_UNVERIFIED_EXECUTION_NOTE}` : "";
+  const suffix = `${caveat}${n > 1 ? ` [Panel ${c}/${n}: ${tally()}]` : ""}`;
   const room = Math.max(1, REASONING_MAX_WORDS - words(suffix));
   const leadWords = lead.output.reasoning.trim().split(/\s+/);
   const body = leadWords.length > room ? `${leadWords.slice(0, room - 1).join(" ")} …` : leadWords.join(" ");
@@ -343,6 +346,9 @@ export const DELIVERABLE_CONFIRM_MIN_CONFIDENCE = 0.75;
 
 const UNVERIFIED_EXECUTION_RE =
   /\b(could not (be )?verif|cannot (be )?verif|can't (be )?verif|unable to (verif|execut|run)|not independently (verif|execut)|without (running|executing|verifying) (the )?(harness|vectors|adapter|tests?)|harness( output)? (could|can) ?not be|(test )?vectors (could|can) ?not be)\b/i;
+
+/** Added to a merged panel reasoning when a member's own reasoning carried the caveat (it matches the pattern above). */
+export const PANEL_UNVERIFIED_EXECUTION_NOTE = "[For a panel member the harness output could not be verified.]";
 
 /** Whether auto-review reasoning explicitly admits that vectors, adapters, or harness execution could not be verified. */
 export function hasUnverifiedExecutionCaveat(reasoning: string | null | undefined): boolean {

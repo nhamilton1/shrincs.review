@@ -200,6 +200,15 @@ describe("security hardening (api)", () => {
       requests: [],
     }, []);
     expect(body).toContain("`x` `https://github.com/bitcoin/bips/pull/2407`");
+    // Audit rows quoted under "Server record" can hold text the reporter wrote earlier (a profile update).
+    const quoted = formatBody(bug, {
+      reported_at: "2026-12-15T00:00:00Z", protocol_version: "0.3.7", protocol_sha256: "a".repeat(64), release: "test", reporter: "bob",
+      requests: [{ id: "req-1", recorded: 'profile.update → {"languages":["@alice | x","https://github.com/bitcoin/bips/pull/2407"]} at 2026-12-15T00:00:00Z' }],
+    }, []);
+    const row = quoted.split("\n").find((l) => l.startsWith("| `req-1`"))!;
+    expect(row).toContain("@\u200balice");
+    expect(row).not.toMatch(/(^|[^`])https:\/\/github\.com\/bitcoin\/bips/);
+    expect(row).toContain("\\|");
     expect(body).toContain("`https://github.com/SHRINCS/shrincs-bip/issues/1`");
     expect(body).toContain("`code` `https://github.com/bitcoin/bitcoin/issues/123`");
     expect(body).not.toContain("\\` https://github.com/bitcoin/bips/pull/2407 `");

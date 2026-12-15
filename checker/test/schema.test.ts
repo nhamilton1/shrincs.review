@@ -275,6 +275,12 @@ describe("governance yaml", () => {
     } as never);
     expect(bad.map((i) => i.rule).sort()).toEqual(["governance.conflict-party", "schema.range"]);
   });
+  it("a conflicts entry with a login needs the account's numeric id (a login can be renamed)", () => {
+    const entry = { login: "someone", relationship: "author", source: "paper", date: "2026-12-01" };
+    const rules = (conflicts: unknown[]) => validateGovernance({ maintainers: [], badges: [], exceptions: [], conflicts } as never).map((i) => i.rule);
+    expect(rules([entry])).toEqual(["governance.conflict-login-without-id"]);
+    expect(rules([{ ...entry, id: 7 }])).toEqual([]);
+  });
 });
 
 describe("eligibility exceptions (ADR 0019)", () => {

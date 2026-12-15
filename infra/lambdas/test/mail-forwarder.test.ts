@@ -265,6 +265,11 @@ describe("mail-forwarder: loops and refusals", () => {
     expect(firstAddress("a@b.example (A)")).toBe("a@b.example");
     expect(firstAddress("undisclosed-recipients:;")).toBeUndefined();
   });
+
+  it("firstAddress refuses an address that is not printable ASCII (latin1 would turn U+010D U+010A into CR LF)", () => {
+    expect(firstAddress("<a\u010d\u010aBcc:\u0120x@evil.example>")).toBeUndefined();
+    expect(firstAddress("j\u00f6rg@b.example")).toBeUndefined();
+  });
 });
 
 describe("mail-forwarder: configuration", () => {

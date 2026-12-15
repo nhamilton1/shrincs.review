@@ -291,7 +291,8 @@ export function formatBody(b: BugInput, facts: ServerFacts, removed: { field: st
   parts.push("", "### Server record", "| Field | Value |", "|---|---|",
     `| Reported at | ${facts.reported_at} |`, `| Reporter | ${facts.reporter ? `\`${facts.reporter}\`` : "not signed in (filed by hand)"} |`,
     `| Protocol served | ${facts.protocol_version} (\`${facts.protocol_sha256 || "unknown"}\`) |`, `| Release | ${facts.release} |`);
-  for (const r of facts.requests) parts.push(`| \`${r.id}\` | ${r.recorded} |`);
+  // `recorded` quotes audit rows, and some of those hold text the reporter wrote earlier (a profile update).
+  for (const r of facts.requests) parts.push(`| \`${r.id}\` | ${text(r.recorded).replace(/\|/g, "\\|").replace(/\n/g, " ")} |`);
   if (removed.length) parts.push("", `_Redacted before filing: ${removed.map((r) => `${r.count} ${r.kind} in ${r.field}`).join("; ")}._`);
   const labelsNote = kind === "feature" ? "`kind:platform`, `enhancement`" : "`bug`, `reported-via-api`";
   parts.push("", `<sub>Filed with \`report_bug\` / \`POST /api/v1/reports/bug\` (labels ${labelsNote}).</sub>`);

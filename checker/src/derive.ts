@@ -46,6 +46,12 @@ export interface DeriveContext {
    * peer reviews submitted later on the same UTC day as `des.at` to count toward overturning bad designations.
    */
   reviewRecordedAt?: (reviewId: string, reviewer: number, subjectId: string) => string | undefined;
+  /**
+   * Whether the badge holder confirmed this review in the browser (`POST /api/v1/reviews/:id/confirm-human`). The
+   * review's own `human_confirmed: true` is front matter its author writes, so where the confirmations are known (the
+   * Task API) a review counts as the human expert review only with one. Absent: the front matter alone decides.
+   */
+  humanConfirmed?: (reviewId: string, reviewer: number) => boolean;
 }
 
 export interface CountedReview {
@@ -141,7 +147,8 @@ export function classifyReviews(
     const d = r.data;
     const reviewer = d.authors?.[0] ?? 0;
     const info = ctx.people(reviewer);
-    const human = info.badge && (d.agent?.autonomy === "supervised" || d.agent?.autonomy === "manual") && d.human_confirmed === true;
+    const human = info.badge && (d.agent?.autonomy === "supervised" || d.agent?.autonomy === "manual") && d.human_confirmed === true
+      && (ctx.humanConfirmed?.(d.id, reviewer) ?? true);
     let reason: string | undefined;
     if (d.subject !== subjectId) reason = "wrong-subject";
     else if ((d.review_round ?? 1) !== round) reason = "wrong-round";

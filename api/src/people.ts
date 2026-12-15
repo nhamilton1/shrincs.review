@@ -10,6 +10,7 @@ import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
 import { ApiError, DAY, GUARDRAIL_REASON, TIER_RANK, iso, parseJson, utcDay } from "./util.ts";
 import { getControl } from "./controls.ts";
+import { linkedAccounts } from "./linked-accounts.ts";
 import { isSchnitzel, throughputOf, type PersonThroughput } from "./throughput.ts";
 
 export type TierSource = "computed" | "exception" | "maintainer";
@@ -165,12 +166,39 @@ export interface LedgerInputRow {
 }
 
 export interface ReviewInputRow {
+  author: number;
+  subject: string;
   matched: number | null;
   at: string;
   violation: number;
 }
 
-function computeProjectInputs(entries: readonly LedgerInputRow[], reviews: readonly ReviewInputRow[], since30: string): Record<string, number | boolean> {
+/**
+ * `review_history` holds one row per (reviewer, author, subject), for the pair caps. A review is one review however
+ * many authors its subject lists, so the rows are folded to one per subject: otherwise one matched review of a
+ * five-author record would count as the five matched reviews T3 asks for. A subject with an author linked to the
+ * reviewer (`linkedAuthor`: flagged cluster, recorded violation, second account) is a review that does not count
+ * toward quorum, so it does not count toward the reviewer's matched reviews either.
+ */
+function reviewsBySubject(rows: readonly ReviewInputRow[], linkedAuthor?: (author: number) => boolean): { matched: number | null; at: string; violation: number; linked: boolean }[] {
+  const bySubject = new Map<string, { matched: number | null; at: string; violation: number; linked: boolean }>();
+  for (const r of rows) {
+    const linked = linkedAuthor?.(r.author) ?? false;
+    const prev = bySubject.get(r.subject);
+    if (!prev) {
+      bySubject.set(r.subject, { matched: r.matched, at: r.at, violation: r.violation, linked });
+      continue;
+    }
+    prev.matched ??= r.matched;
+    if (r.at < prev.at) prev.at = r.at;
+    if (r.violation === 1) prev.violation = 1;
+    if (linked) prev.linked = true;
+  }
+  return [...bySubject.values()];
+}
+
+function computeProjectInputs(entries: readonly LedgerInputRow[], reviewRows: readonly ReviewInputRow[], since30: string, linkedAuthor?: (author: number) => boolean): Record<string, number | boolean> {
+  const reviews = reviewsBySubject(reviewRows, linkedAuthor);
   const reversed = new Set(entries.filter((e) => e.reverses !== null).map((e) => e.reverses));
   const accepted = entries.filter((e) => ACCEPTED_EVENTS.has(e.event) && e.centipoints > 0 && !reversed.has(e.seq));
   const acceptedDays = new Set(accepted.map((e) => utcDay(e.at))).size;
@@ -206,7 +234,7 @@ function computeProjectInputs(entries: readonly LedgerInputRow[], reviews: reado
     return orig ? orig.centipoints > 0 : e.centipoints < 0;
   };
   const recentReversal = entries.some((e) => e.event === REVERSAL_EVENT && e.at >= since30 && isCreditReversal(e) && !restored(e));
-  const decided = reviews.filter((r) => r.matched !== null);
+  const decided = reviews.filter((r) => r.matched !== null && !r.linked);
   const matched = decided.filter((r) => r.matched === 1);
   const points = entries.reduce((s, e) => s + e.centipoints, 0);
   const refuted = entries.filter((e) => e.event === "finding-refuted").length;
@@ -233,11 +261,12 @@ export function projectInputs(ctx: Ctx, id: number, now: Date): Record<string, n
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const entries = yield* sql<LedgerInputRow>`SELECT seq, event, subject, centipoints, at, reverses FROM ledger WHERE person = ${id} ORDER BY seq`;
-      const reviews = yield* sql<ReviewInputRow>`SELECT matched, at, violation FROM review_history WHERE reviewer = ${id}`;
+      const reviews = yield* sql<ReviewInputRow>`SELECT author, subject, matched, at, violation FROM review_history WHERE reviewer = ${id}`;
       return { entries, reviews };
     }),
   );
-  return computeProjectInputs(entries, reviews, since30);
+  const links = reviews.length > 0 ? linkedAccounts(ctx) : undefined;
+  return computeProjectInputs(entries, reviews, since30, links && links.size > 0 ? (author) => links.linked(id, author) : undefined);
 }
 
 interface TierSpec { accepted_outputs?: number; distinct_days?: number; matched_reviews?: number; match_rate?: number }
@@ -394,7 +423,7 @@ export function refreshAllTiers(ctx: Ctx, requestId: string): number {
       const people = yield* sql<PersonRow>`SELECT * FROM people ORDER BY id`;
       if (people.length === 0) return { people, ledgerRows: [], reviewRows: [] };
       const ledgerRows = yield* sql<LedgerInputRow & { person: number }>`SELECT person, seq, event, subject, centipoints, at, reverses FROM ledger ORDER BY person, seq`;
-      const reviewRows = yield* sql<ReviewInputRow & { reviewer: number }>`SELECT reviewer, matched, at, violation FROM review_history`;
+      const reviewRows = yield* sql<ReviewInputRow & { reviewer: number }>`SELECT reviewer, author, subject, matched, at, violation FROM review_history`;
       return { people, ledgerRows, reviewRows };
     }),
   );
@@ -414,11 +443,13 @@ export function refreshAllTiers(ctx: Ctx, requestId: string): number {
   const now = ctx.now();
   const nowIso = iso(now);
   const since30 = iso(new Date(now.getTime() - 30 * DAY));
+  const links = reviewRows.length > 0 ? linkedAccounts(ctx) : undefined;
+  const linkedAuthorOf = (reviewer: number) => (links && links.size > 0 ? (author: number) => links.linked(reviewer, author) : undefined);
   const updates: { id: number; tier: Tier; nextInputs: string }[] = [];
   const audits: Parameters<typeof appendAudit>[1][] = [];
   let changed = 0;
   for (const p of people) {
-    const proj = computeProjectInputs(ledgerByPerson.get(p.id) ?? EMPTY_LEDGER, reviewsByPerson.get(p.id) ?? EMPTY_REVIEWS, since30);
+    const proj = computeProjectInputs(ledgerByPerson.get(p.id) ?? EMPTY_LEDGER, reviewsByPerson.get(p.id) ?? EMPTY_REVIEWS, since30, linkedAuthorOf(p.id));
     const t = computeTierRefresh(ctx, p, now, nowIso, proj, undefined, requestId, true);
     if (t.needsWrite) updates.push({ id: p.id, tier: t.tier, nextInputs: t.nextInputs });
     if (t.exceptionAudit) audits.push(t.exceptionAudit);
@@ -520,7 +551,7 @@ export function probation(ctx: Ctx, p: PersonRow): { on: boolean; until: string 
       ctx.db,
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM review_history WHERE reviewer = ${p.id} AND matched = 1 AND at >= ${startedAt}`;
+        const rows = yield* sql<{ n: number }>`SELECT COUNT(DISTINCT subject) AS n FROM review_history WHERE reviewer = ${p.id} AND matched = 1 AND at >= ${startedAt}`;
         return rows[0]?.n ?? 0;
       }),
     );

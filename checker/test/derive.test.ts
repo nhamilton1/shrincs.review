@@ -41,6 +41,14 @@ describe("initial consensus (§5.11 step 2)", () => {
     const c = ctx({ 2: { conflicted: true } }, { notCounted: (id) => (id === reviews[2]?.data.id ? "ring" : undefined) });
     expect(deriveFinding(bundle(findingData(F), reviews), c).reviews.map((r) => r.reason)).toEqual(["conflict-register", undefined, "ring"]);
   });
+  it("where browser confirmations are known, human_confirmed in the review counts only with one", () => {
+    const f = findingData(F, { claimed_severity: "high" });
+    const reviews = [reviewRec(F, 2, "valid", "high"), reviewRec(F, 3, "valid", "high"), reviewRec(F, 4, "valid", "high", human)];
+    const badge = { 4: { badge: true } };
+    expect(deriveFinding(bundle(f, reviews), ctx(badge, { humanConfirmed: () => false })).verified_severity).toBe("medium");
+    const confirmed = ctx(badge, { humanConfirmed: (id, reviewer) => id === reviews[2]!.data.id && reviewer === 4 });
+    expect(deriveFinding(bundle(f, reviews), confirmed).verified_severity).toBe("high");
+  });
   it("high claims need a human badge holder (supervised/manual and confirmed)", () => {
     const f = findingData(F, { claimed_severity: "high" });
     const plain = [reviewRec(F, 2, "valid", "high"), reviewRec(F, 3, "valid", "high"), reviewRec(F, 4, "valid", "high")];

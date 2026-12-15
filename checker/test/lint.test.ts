@@ -69,6 +69,12 @@ describe("notification lint (REQ-1218)", () => {
     // A real mention after a CRLF fence still reports its own line number.
     expect(lintNotifications("```\r\nx\r\n```\r\n@bob", "PR body")[0]?.message).toMatch(/^line 4:/);
   });
+  it("a line of only spaces or tabs ends a code span, as a blank line does in CommonMark", () => {
+    expect(notify("an unmatched ` tick\n  \n@alice see this\nand a later ` tick")).toEqual(["notify.mention"]);
+    expect(notify("an unmatched ` tick\n\t\n@alice see this\nand a later ` tick")).toEqual(["notify.mention"]);
+    // Control: a span on one paragraph still masks its mention.
+    expect(notify("the handle `@alice\nis` quoted")).toEqual([]);
+  });
   it("maskCode keeps line positions", () => {
     expect(maskCode("a `b` c\n```\nx\n```\nd").split("\n")).toHaveLength(5);
   });

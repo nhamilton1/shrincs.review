@@ -673,7 +673,22 @@ export const layer = Layer.effect(
         }
         const entries = batch.entries.map((e) => e.number);
         if (named.size > 0) {
-          for (const [n, why] of named) report.dropped.push({ number: n, reason: "checks-failed", detail: why });
+          // A rule that compares records (a duplicate follow-up, a reused ID) names the later record, whichever PR
+          // caused the clash. So a PR named in a batch of several is checked again alone: only one that fails on
+          // its own is dropped as `checks-failed`, which closes it. One that passes alone waits for the next cycle.
+          for (const [n, why] of named) {
+            const cand = pool.find((c) => c.number === n);
+            if (entries.length > 1 && cand) {
+              t = yield* Clock.currentTimeMillis;
+              const alone = yield* buildBatch(base, [cand], { ...cfg.identity, when }).pipe(
+                Effect.provideService(TrainGit.Service, git),
+              );
+              const passesAlone = alone.entries.length === 1 && (yield* checks.run(alone)).ok;
+              ms.checks += (yield* Clock.currentTimeMillis) - t;
+              if (passesAlone) continue;
+            }
+            report.dropped.push({ number: n, reason: "checks-failed", detail: why });
+          }
           pool = pool.filter((c) => entries.includes(c.number) && !named.has(c.number));
         } else if (entries.length === 1) {
           report.dropped.push({ number: entries[0]!, reason: "checks-failed", detail: report.failures.at(-1)! });
