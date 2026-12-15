@@ -122,6 +122,9 @@ export const serveApi = Effect.gen(function* () {
   let boundPort = port;
   yield* runtime.startApiWorkers({
     fetch: async (r) => new URL(r.url).pathname === "/healthz" && (r.method === "GET" || r.method === "HEAD") ? healthz(db) : app.fetch(r),
+    // Deliberate: SIGTERM cancels pre-write I/O (body reads, GitHub calls) at once instead of at the 8 s drain deadline.
+    // Writes run uninterruptibly through their last SQLite write and clients retry with idempotency keys, so an early
+    // 503 is safe and keeps deploys well under the shutdown budget (server-runtime / server-lifecycle tests pin this).
     onShutdown: app.abortRequests,
     retainResources,
     // Keep idleTimeout above two sequential GitHub calls (2 × GITHUB_TIMEOUT_MS) so Bun doesn't drop sockets before 503.

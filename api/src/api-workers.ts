@@ -15,7 +15,9 @@ type ReviewHooks = Required<Pick<AutoReviewRuntime, "onResult" | "scheduleResett
 
 interface ApiWorkers {
   fetch: FetchHandler;
+  /** Runs as shutdown starts, before the HTTP drain. The API passes `app.abortRequests` here on purpose (server.ts). */
   onShutdown?: () => void;
+  /** Runs only if the HTTP drain misses its deadline; the drain then also waits for handlers to unwind. */
   abortRequests?: () => void;
   /** Keep the app and database alive if work outlasts the forced shutdown deadline. */
   retainResources?: () => void;
