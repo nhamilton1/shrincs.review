@@ -3,7 +3,9 @@
 // used only for logging), by a schedule, or by hand; every invocation simply deploys `site-current` if it is new.
 // GitHub: an installation token from `broker-deployer` (BROKER_FUNCTION_NAME, contents:read). S3: the site prefix
 // only. CloudFront: invalidations only. Reserved concurrency 1; state.json is also written with If-Match.
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import { CloudFrontCdn } from "../lib/aws/cloudfront.ts";
 import { LambdaInvoker } from "../lib/aws/lambda.ts";
 import { S3ObjectStore } from "../lib/aws/s3.ts";
@@ -13,6 +15,7 @@ import { GitHubClient, RateLimitedError } from "../lib/github.ts";
 import type { Cdn, FetchLike, FunctionInvoker, Sleep, TokenSource, VersionedObjectStore } from "../lib/ports.ts";
 import { loadTrustedRoots, type LoadedRoots, type TrustedRoot } from "./attestation.ts";
 import { MAX_POINTER_BYTES, POINTER_ASSET, PUT_CONCURRENCY, deploy, validatePrefix, type CdnPort, type DeployConfig, type DeployDeps, type DeployResult, type GithubPort, type StorePort } from "./handler.ts";
+import type { SiteFile } from "./untar.ts";
 // Imported (not read from disk) so `bun build` inlines it into index.mjs.
 import trustedRootsFile from "./trusted-roots.json" with { type: "json" };
 
@@ -82,51 +85,114 @@ export function loadBundledRoots(file: { roots?: unknown[] } = trustedRootsFile 
 
 // ---------------------------------------------------------------- adapters from lib to the handler's ports
 
-/** Read a capped download into memory; release the reader lock before settling, cancel only on overflow. */
-export async function readCapped(body: ReadableStream<Uint8Array>, declared: number | undefined, maxBytes: number): Promise<Uint8Array> {
-  if (declared !== undefined && declared > maxBytes) {
-    await body.cancel().catch(() => {});
-    throw new Error(`download: ${declared} bytes exceeds the ${maxBytes}-byte cap`);
-  }
-  return Effect.runPromise(Effect.gen(function* () {
-    const reader = yield* Effect.acquireRelease(
-      Effect.try({ try: () => body.getReader(), catch: (error) => error }),
-      (reader) => Effect.sync(() => reader.releaseLock()),
-    );
-    const read = Effect.tryPromise({ try: () => reader.read(), catch: (error) => error });
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = yield* read;
-      if (done) return Buffer.concat(chunks, total);
-      total += value.length;
-      if (total > maxBytes) {
-        yield* Effect.tryPromise({ try: () => reader.cancel().catch(() => {}), catch: (error) => error });
-        return yield* Effect.fail(new Error(`download: more than the ${maxBytes}-byte cap`));
-      }
-      chunks.push(value);
+/** Default timeout in milliseconds for reading the public release pointer from github.com. */
+export const DEFAULT_PEEK_TIMEOUT_MS = 5000;
+
+/**
+ * Read a byte-capped response stream into memory as an Effect, using `Effect.acquireUseRelease` so the stream
+ * reader lock is released on every exit and cancelled on declared overflow, streaming overflow, or interruption.
+ */
+export const readCappedEffect = Effect.fn("siteDeployer.readCapped")(
+  function* (
+    body: ReadableStream<Uint8Array>,
+    declared: number | undefined,
+    maxBytes: number,
+  ): Effect.fn.Return<Uint8Array, unknown> {
+    if (declared !== undefined && declared > maxBytes) {
+      yield* Effect.tryPromise({ try: () => body.cancel().catch(() => {}), catch: (error) => error });
+      return yield* Effect.fail(new Error(`download: ${declared} bytes exceeds the ${maxBytes}-byte cap`));
     }
-  }).pipe(Effect.scoped));
+    return yield* Effect.acquireUseRelease(
+      Effect.try({ try: () => body.getReader(), catch: (error) => error }),
+      (reader) => Effect.gen(function* () {
+        const read = Effect.tryPromise({ try: () => reader.read(), catch: (error) => error });
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        for (;;) {
+          const { done, value } = yield* read;
+          if (done) return Buffer.concat(chunks, total);
+          total += value.length;
+          if (total > maxBytes) {
+            // Hold the reader lock until cancellation settles, swallowing cancel failures.
+            yield* Effect.tryPromise({ try: () => reader.cancel().catch(() => {}), catch: (error) => error });
+            return yield* Effect.fail(new Error(`download: more than the ${maxBytes}-byte cap`));
+          }
+          chunks.push(value);
+        }
+      }),
+      (reader, exit) => Effect.sync(() => {
+        if (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) {
+          void reader.cancel().catch(() => {});
+        }
+        reader.releaseLock();
+      }),
+    );
+  },
+);
+
+/** Read a capped download into memory; release the reader lock before settling, cancel only on overflow. */
+export function readCapped(body: ReadableStream<Uint8Array>, declared: number | undefined, maxBytes: number): Promise<Uint8Array> {
+  return Effect.runPromise(readCappedEffect(body, declared, maxBytes));
 }
+
+/**
+ * Fetch the release pointer through github.com's public download link as an Effect bounded by `timeoutMs`
+ * (milliseconds) via `Effect.timeout` and native fiber interruption. Any network, status, size, or timeout
+ * failure resolves to undefined so the caller falls back to the REST API; external fiber interruption propagates.
+ */
+export const peekPointerPublicEffect = Effect.fn("siteDeployer.peekPointerPublic")(
+  function* (
+    fetchFn: FetchLike,
+    repo: string,
+    tag: string,
+    timeoutMs: number = DEFAULT_PEEK_TIMEOUT_MS,
+  ): Effect.fn.Return<Uint8Array | undefined> {
+    const url = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${POINTER_ASSET}`;
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(() => new AbortController()),
+      (controller) => Effect.gen(function* () {
+        const res = yield* Effect.tryPromise({
+          try: async () => {
+            const response = await fetchFn(url, {
+              method: "GET",
+              redirect: "follow",
+              signal: controller.signal,
+              headers: { accept: "application/octet-stream" },
+            });
+            // If the deadline or caller interrupted while a fetch port ignored abort, cancel any late body.
+            if (controller.signal.aborted) {
+              void response.body?.cancel().catch(() => {});
+            }
+            return response;
+          },
+          catch: (error) => error,
+        });
+        if (!res.ok || !res.body) {
+          yield* Effect.tryPromise({ try: () => res.body?.cancel().catch(() => {}) ?? Promise.resolve(), catch: (error) => error });
+          return undefined;
+        }
+        const len = Number(res.headers.get("content-length"));
+        return yield* readCappedEffect(res.body, Number.isFinite(len) && len > 0 ? len : undefined, MAX_POINTER_BYTES);
+      }),
+      (controller, exit) => Effect.sync(() => {
+        if (Exit.isFailure(exit)) {
+          controller.abort();
+        }
+      }),
+    ).pipe(
+      Effect.timeout(timeoutMs),
+      Effect.catch(() => Effect.succeed(undefined)),
+    );
+  },
+);
 
 /**
  * The pointer through the release's public download link on github.com, which is not a REST API call and so does
  * not count against the API rate limit. Any failure (network, status, size, timeout) gives undefined, and the
  * caller falls back to the API. Only used to decide that nothing changed (see GithubPort.peekPointer).
  */
-export async function peekPointerPublic(fetchFn: FetchLike, repo: string, tag: string, timeoutMs = 5000): Promise<Uint8Array | undefined> {
-  try {
-    const url = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${POINTER_ASSET}`;
-    const res = await fetchFn(url, { method: "GET", redirect: "follow", signal: AbortSignal.timeout(timeoutMs), headers: { accept: "application/octet-stream" } });
-    if (!res.ok || !res.body) {
-      await res.body?.cancel().catch(() => {});
-      return undefined;
-    }
-    const len = Number(res.headers.get("content-length"));
-    return await readCapped(res.body, Number.isFinite(len) && len > 0 ? len : undefined, MAX_POINTER_BYTES);
-  } catch {
-    return undefined;
-  }
+export function peekPointerPublic(fetchFn: FetchLike, repo: string, tag: string, timeoutMs = DEFAULT_PEEK_TIMEOUT_MS): Promise<Uint8Array | undefined> {
+  return Effect.runPromise(peekPointerPublicEffect(fetchFn, repo, tag, timeoutMs));
 }
 
 export function githubPort(gh: GitHubClient, peek?: () => Promise<Uint8Array | undefined>): GithubPort {
@@ -175,13 +241,23 @@ export function cdnPort(cdn: Cdn, distributionId: string): CdnPort {
   return { invalidate: async (paths, ref) => void (await cdn.invalidate(distributionId, paths, ref)) };
 }
 
+/** Upload site files with bounded concurrency as an Effect, draining started writes before failing. */
+export const uploadPhaseEffect = Effect.fn("siteDeployer.uploadPhase")(
+  function* (
+    files: readonly SiteFile[],
+    put: (file: SiteFile) => Promise<void>,
+  ): Effect.fn.Return<void, unknown> {
+    yield* Effect.forEach(
+      files,
+      (file) => Effect.uninterruptible(Effect.tryPromise({ try: () => put(file), catch: (error) => error })),
+      { concurrency: PUT_CONCURRENCY, discard: true },
+    );
+  },
+);
+
 /** Slots may refill until the failure is observed. Drain started writes before a retry can overlap them. */
 export const uploadPhase: DeployDeps["uploadPhase"] = (files, put) =>
-  Effect.runPromise(Effect.forEach(
-    files,
-    (file) => Effect.uninterruptible(Effect.tryPromise({ try: () => put(file), catch: (error) => error })),
-    { concurrency: PUT_CONCURRENCY, discard: true },
-  ));
+  Effect.runPromise(uploadPhaseEffect(files, put));
 
 // ---------------------------------------------------------------- handler
 
@@ -206,38 +282,44 @@ export function makeSiteDeployer(cfg: SiteDeployerConfig, ports: SiteDeployerPor
   const roots = ports.roots ?? loadBundledRoots();
   const store = storePort(ports.store, cfg.bucket);
   const cdn = cdnPort(ports.cdn, cfg.distributionId);
-  return async (event?: unknown): Promise<DeployResult> => {
-    const delivery = typeof (event as { delivery?: unknown } | null)?.delivery === "string" ? (event as { delivery: string }).delivery : undefined;
-    const gh = new GitHubClient({ tokens, repo: cfg.repo, baseUrl: cfg.githubApiBase, fetch: ports.fetch, sleep: ports.sleep, budget: cfg.callBudget });
-    // A run started by a push (it carries a webhook delivery) means something may be new: it takes the full API
-    // path. A scheduled or manual run first reads the pointer through the public link, and stops there if nothing
-    // changed. Only against github.com; a GITHUB_API_BASE override (tests, another host) always uses the API.
-    const fetchFn: FetchLike = ports.fetch ?? ((input, init) => fetch(input, init));
-    const peek = delivery === undefined && !cfg.githubApiBase ? () => peekPointerPublic(fetchFn, cfg.repo, cfg.releaseTag) : undefined;
-    // One structured line per outcome. Rejections are `{"level":"warn","msg":"site-deployer.rejected","code":...}`
-    // (CloudWatch metric filter: { $.msg = "site-deployer.rejected" }); they are returned, not thrown, because an
-    // async retry would fail the same way.
-    const deps = {
-      github: githubPort(gh, peek),
-      store,
-      uploadPhase,
-      cdn,
-      roots,
-      log: (msg: string, fields?: Record<string, unknown>) => (msg === "rejected" ? log.warn("site-deployer.rejected", { delivery, ...fields }) : log.info(`site-deployer.${msg.replace(/\s+/g, "-")}`, { delivery, ...fields })),
-    };
-    try {
-      return await deploy(cfg, deps, ports.now);
-    } catch (e) {
-      // GitHub's rate limit is not a fault of this function and a retry seconds later fails the same way: one warn
-      // line (metric filter { $.msg = "site-deployer.rate-limited" }), no throw, so no async retries and no error
-      // alarm. The next push or the schedule deploys once the limit resets.
-      if (e instanceof RateLimitedError) {
-        log.warn("site-deployer.rate-limited", { delivery, wait_ms: e.waitMs });
-        return { outcome: "rate-limited", wait_ms: e.waitMs };
-      }
-      throw e;
-    }
-  };
+  const invokeEffect = Effect.fn("siteDeployer.invoke")(
+    function* (event?: unknown): Effect.fn.Return<DeployResult, unknown> {
+      const delivery = typeof (event as { delivery?: unknown } | null)?.delivery === "string" ? (event as { delivery: string }).delivery : undefined;
+      const gh = new GitHubClient({ tokens, repo: cfg.repo, baseUrl: cfg.githubApiBase, fetch: ports.fetch, sleep: ports.sleep, budget: cfg.callBudget });
+      // A run started by a push (it carries a webhook delivery) means something may be new: it takes the full API
+      // path. A scheduled or manual run first reads the pointer through the public link, and stops there if nothing
+      // changed. Only against github.com; a GITHUB_API_BASE override (tests, another host) always uses the API.
+      const fetchFn: FetchLike = ports.fetch ?? ((input, init) => fetch(input, init));
+      const peek = delivery === undefined && !cfg.githubApiBase ? () => peekPointerPublic(fetchFn, cfg.repo, cfg.releaseTag) : undefined;
+      // One structured line per outcome. Rejections are `{"level":"warn","msg":"site-deployer.rejected","code":...}`
+      // (CloudWatch metric filter: { $.msg = "site-deployer.rejected" }); they are returned, not thrown, because an
+      // async retry would fail the same way.
+      const deps: DeployDeps = {
+        github: githubPort(gh, peek),
+        store,
+        uploadPhase,
+        cdn,
+        roots,
+        log: (msg: string, fields?: Record<string, unknown>) => (msg === "rejected" ? log.warn("site-deployer.rejected", { delivery, ...fields }) : log.info(`site-deployer.${msg.replace(/\s+/g, "-")}`, { delivery, ...fields })),
+      };
+      return yield* Effect.tryPromise({
+        try: () => deploy(cfg, deps, ports.now),
+        catch: (error) => error,
+      }).pipe(
+        Effect.catchIf(
+          (error): error is RateLimitedError => error instanceof RateLimitedError,
+          (error) => Effect.sync(() => {
+            // GitHub's rate limit is not a fault of this function and a retry seconds later fails the same way: one warn
+            // line (metric filter { $.msg = "site-deployer.rate-limited" }), no throw, so no async retries and no error
+            // alarm. The next push or the schedule deploys once the limit resets.
+            log.warn("site-deployer.rate-limited", { delivery, wait_ms: error.waitMs });
+            return { outcome: "rate-limited", wait_ms: error.waitMs } as const;
+          }),
+        ),
+      );
+    },
+  );
+  return (event?: unknown): Promise<DeployResult> => Effect.runPromise(invokeEffect(event));
 }
 
 let h: ReturnType<typeof makeSiteDeployer> | undefined;
