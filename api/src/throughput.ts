@@ -128,10 +128,10 @@ export function preloadEarnedActivity(ctx: Ctx): void {
         active_healthy: number;
       }>`SELECT
           l.holder AS holder,
-          COALESCE(SUM(CASE WHEN l.state = 'fulfilled' AND l.ended_at >= ${sinceWindow} AND EXISTS (
-            SELECT 1 FROM prs p
-            WHERE p.author = l.holder AND p.state IN ('open', 'merged')
-              AND (p.lease = l.id OR p.pr IN (SELECT s.pr FROM submissions s WHERE s.lease = l.id))
+          COALESCE(SUM(CASE WHEN l.state = 'fulfilled' AND l.ended_at >= ${sinceWindow} AND (
+            EXISTS (SELECT 1 FROM prs p WHERE p.lease = l.id AND p.author = l.holder AND p.state IN ('open', 'merged'))
+            OR EXISTS (SELECT 1 FROM submissions s JOIN prs p ON p.pr = s.pr
+                       WHERE s.lease = l.id AND p.author = l.holder AND p.state IN ('open', 'merged'))
           ) THEN 1 ELSE 0 END), 0) AS fulfilled_window,
           COALESCE(SUM(CASE WHEN l.state = 'active' AND l.expires_at > ${nowIso} AND l.hard_deadline > ${nowIso} THEN 1 ELSE 0 END), 0) AS active_healthy
         FROM leases l WHERE l.state IN ('active', 'fulfilled') GROUP BY l.holder`;
@@ -295,12 +295,15 @@ function earnedThroughputOf(
         // A lease's state is set by its holder, so a fulfilled lease is velocity only when a PR the holder authored is
         // tied to it (the PR's own lease, or a submission on the lease) and is still open or merged. PRs closed unmerged,
         // and submissions naming PR numbers the gate never recorded, do not count.
+        // Two lookups that start from the lease (prs_lease, then the submissions key and the prs primary key). One
+        // EXISTS over the holder's PRs with an OR inside walked every PR of the holder for every lease: 219 ms a
+        // call for a busy holder on production data, on every request, against 22 ms this way.
         const leaseRows = yield* sql<{ fulfilled_window: number; active_healthy: number }>`
           SELECT
-            COALESCE(SUM(CASE WHEN l.state = 'fulfilled' AND l.ended_at >= ${sinceWindow} AND EXISTS (
-              SELECT 1 FROM prs p
-              WHERE p.author = l.holder AND p.state IN ('open', 'merged')
-                AND (p.lease = l.id OR p.pr IN (SELECT s.pr FROM submissions s WHERE s.lease = l.id))
+            COALESCE(SUM(CASE WHEN l.state = 'fulfilled' AND l.ended_at >= ${sinceWindow} AND (
+              EXISTS (SELECT 1 FROM prs p WHERE p.lease = l.id AND p.author = l.holder AND p.state IN ('open', 'merged'))
+              OR EXISTS (SELECT 1 FROM submissions s JOIN prs p ON p.pr = s.pr
+                         WHERE s.lease = l.id AND p.author = l.holder AND p.state IN ('open', 'merged'))
             ) THEN 1 ELSE 0 END), 0) AS fulfilled_window,
             COALESCE(SUM(CASE WHEN l.state = 'active' AND l.expires_at > ${nowIso} AND l.hard_deadline > ${nowIso} THEN 1 ELSE 0 END), 0) AS active_healthy
           FROM leases l WHERE l.holder = ${id} AND l.state IN ('active', 'fulfilled')`;
