@@ -5,7 +5,9 @@ import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import { loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import type { Issue } from "../../../checker/src/issues.ts";
@@ -15,6 +17,7 @@ import { CachedSecretStore } from "../lib/aws/secrets.ts";
 import { BrokerTokenSource } from "../lib/broker-client.ts";
 import { DEFAULT_REPO, makeLogger, readEnv, type Logger } from "../lib/env.ts";
 import { BaseBranchMissingError, GitHubClient } from "../lib/github.ts";
+import { runHttpClient } from "../lib/http-attempt.ts";
 import type { FetchLike, FunctionInvoker, ObjectStore, SecretStore, TokenSource } from "../lib/ports.ts";
 import { TaskApiClient } from "../lib/task-api.ts";
 import { extractTarGz } from "../lib/tar.ts";
@@ -30,6 +33,8 @@ export const REQUIRED_ENV = [
   "CHECKPOINT_BUCKET",
 ] as const;
 export const OPTIONAL_ENV = ["GITHUB_API_BASE", "DEFAULT_BRANCH", "CHECKPOINT_KEY"] as const;
+export const DEFAULT_LAMBDA_DEADLINE_MS = 840_000;
+export const GITHUB_BUDGET_HEADROOM = 60;
 
 export function configFromEnv(env: Record<string, string | undefined>): SweeperConfig & { checkpointKey: string } {
   const missing = REQUIRED_ENV.filter((k) => !env[k]);
@@ -64,57 +69,108 @@ export function githubPort(gh: GitHubClient, repo: string): SweeperGithubPort {
   let categories: Map<string, string> | undefined;
   const labelIds = new Map<string, string>();
   const repoId = { value: undefined as string | undefined };
-  const categoryId = async (slug: string) => {
+
+  const categoryId = Effect.fnUntraced(function* (slug: string) {
     if (!categories) {
-      const d = await gh.graphql<{ repository: { id: string; discussionCategories: { nodes: { id: string; slug: string }[] } } }>(
-        "query($o: String!, $n: String!) { repository(owner: $o, name: $n) { id discussionCategories(first: 50) { nodes { id slug } } } }", { o: owner, n: name });
+      const d = yield* Effect.tryPromise({
+        try: () => gh.graphql<{ repository: { id: string; discussionCategories: { nodes: { id: string; slug: string }[] } } }>(
+          "query($o: String!, $n: String!) { repository(owner: $o, name: $n) { id discussionCategories(first: 50) { nodes { id slug } } } }",
+          { o: owner, n: name },
+        ),
+        catch: (error) => error,
+      });
       repoId.value = d.repository.id;
       categories = new Map(d.repository.discussionCategories.nodes.map((c) => [c.slug, c.id]));
     }
     return categories.get(slug);
-  };
-  const ids = async (names: string[]) => {
+  });
+
+  const resolveLabelIds = Effect.fnUntraced(function* (names: string[]) {
     const out: string[] = [];
     for (const l of names) {
       let id = labelIds.get(l);
       if (!id) {
-        const d = await gh.graphql<{ repository: { label: { id: string } | null } }>("query($o: String!, $n: String!, $l: String!) { repository(owner: $o, name: $n) { label(name: $l) { id } } }", { o: owner, n: name, l });
+        const d = yield* Effect.tryPromise({
+          try: () => gh.graphql<{ repository: { label: { id: string } | null } }>(
+            "query($o: String!, $n: String!, $l: String!) { repository(owner: $o, name: $n) { label(name: $l) { id } } }",
+            { o: owner, n: name, l },
+          ),
+          catch: (error) => error,
+        });
         id = d.repository.label?.id;
         if (id) labelIds.set(l, id);
       }
       if (id) out.push(id); // a label missing from the repo is skipped, never created
     }
     return out;
-  };
+  });
+
   return {
-    listPulls: async (q) => (await gh.request<SweepPull[]>("GET", `/repos/${repo}/pulls`, { query: { state: q.state, per_page: q.per_page, page: q.page, sort: "created", direction: "asc" } })).data
-      .map((p) => ({ number: p.number, draft: p.draft === true, head: { sha: p.head.sha, ref: p.head.ref }, labels: (p.labels ?? []).map((l) => ({ name: l.name })) })),
-    getPull: async (n) => {
-      const p = (await gh.getPr(n)) as unknown as { mergeable?: boolean | null; mergeable_state?: string };
-      return { mergeable: p.mergeable ?? null, mergeable_state: p.mergeable_state ?? "unknown" };
-    },
-    listCheckRunsForRef: async (ref, q) => (await gh.request<{ check_runs: SweepCheckRun[] }>("GET", `/repos/${repo}/commits/${ref}/check-runs`, { query: { check_name: q.check_name, per_page: 100 } })).data.check_runs ?? [],
-    addLabels: (n, ls) => gh.addLabels(n, ls),
-    removeLabel: (n, l) => gh.removeLabel(n, l),
-    closePull: (n) => gh.closePr(n),
-    listDiscussions: async (q) => {
-      const cat = await categoryId(q.category);
+    listPulls: (q) => runHttpClient(Effect.tryPromise({
+      try: () => gh.request<SweepPull[]>("GET", `/repos/${repo}/pulls`, {
+        query: { state: q.state, per_page: q.per_page, page: q.page, sort: "created", direction: "asc" },
+      }),
+      catch: (error) => error,
+    }).pipe(
+      Effect.map((res) => res.data.map((p) => ({
+        number: p.number,
+        draft: p.draft === true,
+        head: { sha: p.head.sha, ref: p.head.ref },
+        labels: (p.labels ?? []).map((l) => ({ name: l.name })),
+      }))),
+    )),
+    getPull: (n) => runHttpClient(Effect.tryPromise({
+      try: () => gh.getPr(n),
+      catch: (error) => error,
+    }).pipe(
+      Effect.map((raw) => {
+        const p = raw as unknown as { mergeable?: boolean | null; mergeable_state?: string };
+        return { mergeable: p.mergeable ?? null, mergeable_state: p.mergeable_state ?? "unknown" };
+      }),
+    )),
+    listCheckRunsForRef: (ref, q) => runHttpClient(Effect.tryPromise({
+      try: () => gh.request<{ check_runs: SweepCheckRun[] }>(
+        "GET",
+        `/repos/${repo}/commits/${ref}/check-runs`,
+        { query: { check_name: q.check_name, per_page: 100 } },
+      ),
+      catch: (error) => error,
+    }).pipe(Effect.map((res) => res.data.check_runs ?? []))),
+    addLabels: (n, ls) => runHttpClient(Effect.tryPromise({ try: () => gh.addLabels(n, ls), catch: (error) => error })),
+    removeLabel: (n, l) => runHttpClient(Effect.tryPromise({ try: () => gh.removeLabel(n, l), catch: (error) => error })),
+    closePull: (n) => runHttpClient(Effect.tryPromise({ try: () => gh.closePr(n), catch: (error) => error })),
+    listDiscussions: (q) => runHttpClient(Effect.gen(function* () {
+      const cat = yield* categoryId(q.category);
       if (!cat) return { nodes: [], hasNextPage: false };
-      const d = await gh.graphql<{ repository: { discussions: { nodes: { id: string; number: number; title: string; labels: { nodes: { name: string }[] } }[]; pageInfo: { endCursor: string | null; hasNextPage: boolean } } } }>(
-        "query($o: String!, $n: String!, $c: ID!, $f: Int!, $a: String) { repository(owner: $o, name: $n) { discussions(categoryId: $c, first: $f, after: $a) { nodes { id number title labels(first: 50) { nodes { name } } } pageInfo { endCursor hasNextPage } } } }",
-        { o: owner, n: name, c: cat, f: q.first, a: q.after ?? null });
+      const d = yield* Effect.tryPromise({
+        try: () => gh.graphql<{ repository: { discussions: { nodes: { id: string; number: number; title: string; labels: { nodes: { name: string }[] } }[]; pageInfo: { endCursor: string | null; hasNextPage: boolean } } } }>(
+          "query($o: String!, $n: String!, $c: ID!, $f: Int!, $a: String) { repository(owner: $o, name: $n) { discussions(categoryId: $c, first: $f, after: $a) { nodes { id number title labels(first: 50) { nodes { name } } } pageInfo { endCursor hasNextPage } } } }",
+          { o: owner, n: name, c: cat, f: q.first, a: q.after ?? null },
+        ),
+        catch: (error) => error,
+      });
       const ds = d.repository.discussions;
       const nodes: SweepDiscussion[] = ds.nodes.map((x) => ({ id: x.id, number: x.number, title: x.title, labels: x.labels.nodes.map((l) => l.name) }));
       return { nodes, hasNextPage: ds.pageInfo.hasNextPage, ...(ds.pageInfo.endCursor ? { endCursor: ds.pageInfo.endCursor } : {}) };
-    },
-    addLabelsToLabelable: async (id, names) => {
-      const l = await ids(names);
-      if (l.length) await gh.graphql("mutation($id: ID!, $l: [ID!]!) { addLabelsToLabelable(input: {labelableId: $id, labelIds: $l}) { clientMutationId } }", { id, l });
-    },
-    removeLabelsFromLabelable: async (id, names) => {
-      const l = await ids(names);
-      if (l.length) await gh.graphql("mutation($id: ID!, $l: [ID!]!) { removeLabelsFromLabelable(input: {labelableId: $id, labelIds: $l}) { clientMutationId } }", { id, l });
-    },
+    })),
+    addLabelsToLabelable: (id, names) => runHttpClient(Effect.gen(function* () {
+      const l = yield* resolveLabelIds(names);
+      if (l.length) {
+        yield* Effect.tryPromise({
+          try: () => gh.graphql("mutation($id: ID!, $l: [ID!]!) { addLabelsToLabelable(input: {labelableId: $id, labelIds: $l}) { clientMutationId } }", { id, l }),
+          catch: (error) => error,
+        });
+      }
+    })),
+    removeLabelsFromLabelable: (id, names) => runHttpClient(Effect.gen(function* () {
+      const l = yield* resolveLabelIds(names);
+      if (l.length) {
+        yield* Effect.tryPromise({
+          try: () => gh.graphql("mutation($id: ID!, $l: [ID!]!) { removeLabelsFromLabelable(input: {labelableId: $id, labelIds: $l}) { clientMutationId } }", { id, l }),
+          catch: (error) => error,
+        });
+      }
+    })),
   };
 }
 
@@ -134,67 +190,172 @@ export interface LambdaContext {
   getRemainingTimeInMillis?: () => number;
 }
 
-function loadMainArchive(gh: GitHubClient, sha: string, scratchDir?: string) {
-  const dir = join(scratchDir ?? tmpdir(), `sweeper-${sha}-${randomUUID()}`);
-  const readArchive = Effect.gen(function* () {
-    const archive = yield* Effect.tryPromise({ try: () => gh.downloadArchive(sha), catch: (e) => e });
-    yield* Effect.tryPromise({ try: () => extractTarGz(archive.body, dir), catch: (e) => e });
-    const issues: Issue[] = []; // malformed records are skipped, not fatal (CI rejects them at PR time)
-    return yield* Effect.try({
-      try: () => ({ sha, repo: loadRepo(dir, issues), policy: loadPolicy(dir) }),
-      catch: (e) => e,
-    });
-  });
-  // Propagate the read's Exit only after removal succeeds: a cleanup error wins as in JS finally.
-  return Effect.acquireUseRelease(
-    Effect.try({ try: () => mkdirSync(dir, { recursive: true }), catch: (e) => e }),
-    () => Effect.exit(readArchive),
-    () => Effect.try({ try: () => rmSync(dir, { recursive: true, force: true }), catch: (e) => e }),
-  ).pipe(Effect.flatten);
-}
+/**
+ * Download, extract, and load records + policy for `sha` inside a scoped scratch directory.
+ * Uses `Effect.acquireRelease` + `Effect.scoped` for deterministic temp-dir removal and archive
+ * stream cancellation on failure or interruption; a cleanup error takes precedence as in JS `finally`.
+ */
+export const loadMainArchiveEffect = Effect.fn("sweeper.loadMainArchive")(
+  function* (gh: GitHubClient, sha: string, scratchDir?: string) {
+    const dir = join(scratchDir ?? tmpdir(), `sweeper-${sha}-${randomUUID()}`);
+    let cleanupFailure: { readonly error: unknown } | undefined;
+    const readExit = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const acquiredDir = yield* Effect.acquireRelease(
+          Effect.try({
+            try: () => {
+              mkdirSync(dir, { recursive: true });
+              return dir;
+            },
+            catch: (error) => error,
+          }),
+          (path) => Effect.sync(() => {
+            try {
+              rmSync(path, { recursive: true, force: true });
+            } catch (error) {
+              cleanupFailure = { error };
+            }
+          }),
+        );
+        const readArchive = Effect.scoped(
+          Effect.gen(function* () {
+            const archive = yield* Effect.acquireRelease(
+              Effect.tryPromise({
+                try: () => gh.downloadArchive(sha),
+                catch: (error) => error,
+              }),
+              (downloaded, exit) => Effect.sync(() => {
+                if (Exit.isFailure(exit)) {
+                  void downloaded.body.cancel().catch(() => {});
+                }
+              }),
+              { interruptible: true },
+            );
+            yield* Effect.tryPromise({
+              try: () => extractTarGz(archive.body, acquiredDir),
+              catch: (error) => error,
+            });
+            const issues: Issue[] = []; // malformed records are skipped, not fatal (CI rejects them at PR time)
+            return yield* Effect.try({
+              try: () => ({ sha, repo: loadRepo(acquiredDir, issues), policy: loadPolicy(acquiredDir) }),
+              catch: (error) => error,
+            });
+          }),
+        );
+        // Propagate the read's Exit only after removal succeeds: a cleanup error wins as in JS finally.
+        return yield* Effect.exit(readArchive);
+      }),
+    );
+    if (cleanupFailure !== undefined) {
+      return yield* Effect.fail(cleanupFailure.error);
+    }
+    return yield* readExit;
+  },
+);
 
-export function makeSweeperHandler(env: Record<string, string | undefined>, ports: SweeperPorts) {
+/** Effect workflow for `makeSweeperHandler`, using Effect `Clock` for fallback deadline and time. */
+export function makeSweeperHandlerEffect(env: Record<string, string | undefined>, ports: SweeperPorts) {
   const e = readEnv(REQUIRED_ENV, OPTIONAL_ENV, { ...env, CONTENT_REPO: env.CONTENT_REPO ?? DEFAULT_REPO });
   const config = configFromEnv({ ...env, CONTENT_REPO: e.CONTENT_REPO });
   const log = ports.logger ?? makeLogger({ fn: "sweeper" });
-  const now = ports.now ?? (() => new Date());
   const tokens = ports.tokens ?? new BrokerTokenSource(ports.invoker, e.BROKER_FUNCTION_NAME);
-  const api = new TaskApiClient({ base: e.TASK_API_BASE, secret: () => ports.secrets.getString(e.INTERNAL_HMAC_SECRET_ARN), fetch: ports.fetch, sleep: ports.sleep, now });
   const branch = e.DEFAULT_BRANCH ?? "main";
 
-  return async (_event?: unknown, context?: LambdaContext) => {
-    // The sweeper counts its own calls; the client budget adds room for the main tarball and GraphQL lookups.
-    const gh = new GitHubClient({ tokens, repo: e.CONTENT_REPO, baseUrl: e.GITHUB_API_BASE, fetch: ports.fetch, sleep: ports.sleep, budget: config.maxApiCalls + 60 });
-    const started = Date.now();
-    const sweeper = new Sweeper({
-      config,
-      github: githubPort(gh, e.CONTENT_REPO),
-      loadMain: async () => {
-        const sha = await gh.getBranchSha(branch); // BaseBranchMissingError until main exists (ADR 5062)
-        return Effect.runPromise(loadMainArchive(gh, sha, ports.scratchDir));
-      },
-      state: {
-        getObject: async () => (await ports.store.get(e.CHECKPOINT_BUCKET, config.checkpointKey))?.toString("utf8"),
-        putObject: (b) => ports.store.put(e.CHECKPOINT_BUCKET, config.checkpointKey, b, { contentType: "application/json" }),
-      },
-      postEvent: async (ev) => void (await api.postEvent(ev, `sweeper-${String(ev.type).replace(/[^a-z]/g, "")}-${String(ev.pr)}-${now().toISOString().slice(0, 10)}`)),
-      timeLeftMs: () => context?.getRemainingTimeInMillis?.() ?? Math.max(0, 840_000 - (Date.now() - started)),
-      now,
-      log: (m, d) => log.info(m, d),
+  const loadMainEffect = Effect.fn("sweeper.loadMain")(function* (gh: GitHubClient) {
+    const sha = yield* Effect.tryPromise({
+      try: () => gh.getBranchSha(branch), // BaseBranchMissingError until main exists (ADR 5062)
+      catch: (error) => error,
     });
-    let r: SweepResult;
-    try {
-      r = await sweeper.run();
-    } catch (e) {
-      if (!(e instanceof BaseBranchMissingError)) throw e;
-      // Expected before main is first pushed: nothing to derive from, and PRs can only target an existing base.
-      // The day's state stays at its phase, so the next hourly run starts over once main exists.
-      log.warn("sweeper.base-missing", { branch: e.branch, status: e.status, github_calls: gh.used });
-      return { phase: "discussions", done: false, relabelled: 0, warned: [], closed: [], calls: gh.used, skipped: "base-missing" } satisfies SweepResult;
-    }
-    log.info("sweeper.done", { ...r, github_calls: gh.used });
-    return r;
-  };
+    return yield* loadMainArchiveEffect(gh, sha, ports.scratchDir);
+  });
+
+  return Effect.fn("sweeper.invoke")(function* (
+    _event?: unknown,
+    context?: LambdaContext,
+  ): Effect.fn.Return<SweepResult, unknown> {
+    return yield* Clock.clockWith((clock) => Effect.gen(function* () {
+      const started = clock.currentTimeMillisUnsafe();
+      const invocationNow = ports.now ?? (() => new Date(clock.currentTimeMillisUnsafe()));
+      const api = new TaskApiClient({
+        base: e.TASK_API_BASE,
+        secret: () => ports.secrets.getString(e.INTERNAL_HMAC_SECRET_ARN),
+        fetch: ports.fetch,
+        sleep: ports.sleep,
+        now: invocationNow,
+      });
+      // The sweeper counts its own calls; the client budget adds room for the main tarball and GraphQL lookups.
+      const gh = new GitHubClient({
+        tokens,
+        repo: e.CONTENT_REPO,
+        baseUrl: e.GITHUB_API_BASE,
+        fetch: ports.fetch,
+        sleep: ports.sleep,
+        budget: config.maxApiCalls + GITHUB_BUDGET_HEADROOM,
+      });
+      const sweeper = new Sweeper({
+        config,
+        github: githubPort(gh, e.CONTENT_REPO),
+        loadMain: () => runHttpClient(loadMainEffect(gh)),
+        state: {
+          getObject: () => runHttpClient(
+            Effect.tryPromise({
+              try: () => ports.store.get(e.CHECKPOINT_BUCKET, config.checkpointKey),
+              catch: (error) => error,
+            }).pipe(Effect.map((buf) => buf?.toString("utf8"))),
+          ),
+          putObject: (body) => runHttpClient(
+            Effect.tryPromise({
+              try: () => ports.store.put(e.CHECKPOINT_BUCKET, config.checkpointKey, body, { contentType: "application/json" }),
+              catch: (error) => error,
+            }),
+          ),
+        },
+        postEvent: (ev) => runHttpClient(
+          Effect.tryPromise({
+            try: () => api.postEvent(
+              ev,
+              `sweeper-${String(ev.type).replace(/[^a-z]/g, "")}-${String(ev.pr)}-${invocationNow().toISOString().slice(0, 10)}`,
+            ),
+            catch: (error) => error,
+          }).pipe(Effect.asVoid),
+        ),
+        timeLeftMs: () => context?.getRemainingTimeInMillis?.() ?? Math.max(0, DEFAULT_LAMBDA_DEADLINE_MS - (clock.currentTimeMillisUnsafe() - started)),
+        now: invocationNow,
+        log: (m, d) => log.info(m, d),
+      });
+
+      return yield* Effect.tryPromise({
+        try: () => sweeper.run(),
+        catch: (error) => error,
+      }).pipe(
+        Effect.tap((result) => Effect.sync(() => {
+          log.info("sweeper.done", { ...result, github_calls: gh.used });
+        })),
+        Effect.catchIf(
+          (error): error is BaseBranchMissingError => error instanceof BaseBranchMissingError,
+          (error) => Effect.sync(() => {
+            // Expected before main is first pushed: nothing to derive from, and PRs can only target an existing base.
+            // The day's state stays at its phase, so the next hourly run starts over once main exists.
+            log.warn("sweeper.base-missing", { branch: error.branch, status: error.status, github_calls: gh.used });
+            return {
+              phase: "discussions",
+              done: false,
+              relabelled: 0,
+              warned: [],
+              closed: [],
+              calls: gh.used,
+              skipped: "base-missing",
+            } satisfies SweepResult;
+          }),
+        ),
+      );
+    }));
+  });
+}
+
+export function makeSweeperHandler(env: Record<string, string | undefined>, ports: SweeperPorts) {
+  const handleEffect = makeSweeperHandlerEffect(env, ports);
+  return (event?: unknown, context?: LambdaContext): Promise<SweepResult> => runHttpClient(handleEffect(event, context));
 }
 
 let cached: ReturnType<typeof makeSweeperHandler> | undefined;
