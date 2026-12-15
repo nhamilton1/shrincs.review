@@ -164,6 +164,27 @@ it.effect("dispatches brokerReadToken via native getEffect without calling the P
   }),
 );
 
+it.effect("asks broker-reporter for a token, reuses it until 5 minutes before expiry on the caller's Clock, then asks again", () =>
+  Effect.gen(function* () {
+    const invocations: { fn: string; payload: unknown }[] = [];
+    const invoker: Invoker = {
+      async invoke(fn, payload) {
+        invocations.push({ fn, payload });
+        // TestClock starts at the epoch: token n expires n hours after it.
+        return { token: `ghs_${invocations.length}`, expires_at: new Date(invocations.length * 3_600_000).toISOString(), permissions: { issues: "write" } };
+      },
+    };
+    const token = brokerReadToken(invoker, "shrincs-broker-reporter").getEffect();
+    expect(yield* token).toBe("ghs_1");
+    yield* TestClock.adjust("54 minutes");
+    expect(yield* token).toBe("ghs_1");
+    expect(invocations).toEqual([{ fn: "shrincs-broker-reporter", payload: { action: "token" } }]);
+    yield* TestClock.adjust("2 minutes"); // 4 minutes left
+    expect(yield* token).toBe("ghs_2");
+    expect(invocations.length).toBe(2);
+  }),
+);
+
 it.effect("runs brokerCredential timeout on the caller's TestClock (proving no nested Effect.runPromise)", () =>
   Effect.gen(function* () {
     const started = yield* Latch.make();

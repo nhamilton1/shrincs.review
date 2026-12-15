@@ -1,4 +1,5 @@
 import { signInternal } from "@shrincs/checker/internal-hmac";
+import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 import { PR_RECONCILE, reconcilePrs } from "../src/pr-reconcile.ts";
 import { AGENT, MIN, makeEnv } from "./helpers.ts";
@@ -46,7 +47,7 @@ describe("security hardening (api)", () => {
     expect((await env.req("POST", `/api/v1/leases/${leaseBob}/submissions`, { token: bob, body: { pr: 999111, claim: "c", evidence: "e", closing: true } })).status).toBe(200);
     expect((env.ctx.db.prepare("SELECT state FROM leases WHERE id = ?").get(leaseBob) as { state: string }).state).toBe("fulfilled");
     env.clock.advance(PR_RECONCILE.settleMs + MIN);
-    const recRes = await reconcilePrs(env.ctx, { pull: async () => null }, new Map(), undefined, () => {});
+    const recRes = await reconcilePrs(env.ctx, { pull: () => Effect.succeed(null) }, new Map(), undefined, () => {});
     expect(recRes.closed).toContain(999111);
     expect((env.ctx.db.prepare("SELECT state FROM leases WHERE id = ?").get(leaseBob) as { state: string }).state).toBe("released");
   });

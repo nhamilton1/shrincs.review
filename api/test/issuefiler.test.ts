@@ -222,25 +222,6 @@ describe("brokerReadToken (Recheck tier read credential, ADR 4004 amendment)", (
     expect(await get()).toBe("test-2");
   });
 
-  it("asks broker-reporter for a token, reuses it until 5 minutes before expiry, then asks again", async () => {
-    let now = Date.parse("2026-12-12T00:00:00Z");
-    const invocations: { fn: string; payload: unknown }[] = [];
-    const invoker: Invoker = {
-      async invoke(fn, payload) {
-        invocations.push({ fn, payload });
-        return { token: `ghs_${invocations.length}`, expires_at: new Date(now + 3600_000).toISOString(), permissions: { issues: "write" } };
-      },
-    };
-    const get = brokerReadToken(invoker, "shrincs-broker-reporter", () => now);
-    expect(await get()).toBe("ghs_1");
-    now += 54 * 60_000;
-    expect(await get()).toBe("ghs_1");
-    expect(invocations).toEqual([{ fn: "shrincs-broker-reporter", payload: { action: "token" } }]);
-    now += 2 * 60_000; // 4 minutes left
-    expect(await get()).toBe("ghs_2");
-    expect(invocations.length).toBe(2);
-  });
-
   it("throws on a broker failure or a malformed answer and caches nothing", async () => {
     const failing: Invoker = { invoke: async () => { throw new Error("AccessDeniedException"); } };
     await expect(brokerReadToken(failing, "f")()).rejects.toThrow("AccessDeniedException");

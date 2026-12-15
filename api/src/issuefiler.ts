@@ -2,7 +2,7 @@
 // with the fixed scope {issues: write} on the content repository. The API sends no scope; the broker's own
 // configuration fixes it. Duplicate search uses the same token (issues: write includes issues: read).
 // Any broker or GitHub failure throws; fileBug turns that into the manual-filing fallback.
-import { Effect, Schema } from "effect";
+import { Clock, Duration, Effect, Schema } from "effect";
 import { FetchHttpClient, HttpBody, HttpClient, HttpClientResponse } from "effect/http";
 import type { IssueFiler } from "./bugreport.ts";
 
@@ -35,11 +35,11 @@ const OpenIssues = Schema.Array(Schema.Struct({
   pull_request: Schema.optionalKey(Schema.Unknown),
 }));
 
-// Share only the pending fetch. Absolute broker expiry (including the five-minute margin)
-// and 401 invalidation decide whether a completed credential can be reused.
-function brokerCredential(invoker: Invoker, functionName: string, now: () => number = Date.now, timeoutMs = ISSUE_FILER_TIMEOUT_MS) {
+// Share only the pending fetch. Absolute broker expiry (including the five-minute margin, read from the caller's
+// Clock) and 401 invalidation decide whether a completed credential can be reused.
+function brokerCredential(invoker: Invoker, functionName: string, timeoutMs = ISSUE_FILER_TIMEOUT_MS) {
   let cached: BrokerToken | undefined;
-  const refresh = Effect.gen(function* () {
+  const fetchToken = Effect.gen(function* () {
     const raw = yield* Effect.tryPromise({
       try: (signal) => invoker.invoke(functionName, { action: "token" }, signal),
       catch: (cause) => cause instanceof Error ? cause : new Error("broker-reporter: invoke failed"),
@@ -49,9 +49,13 @@ function brokerCredential(invoker: Invoker, functionName: string, now: () => num
     );
     cached = { ...result, permissions: result.permissions ?? {} };
     return cached;
-  }).pipe(Effect.timeout(timeoutMs), Effect.cachedWithTTL(0), Effect.runSync);
+  }).pipe(Effect.timeout(Duration.millis(timeoutMs)));
+  // The shared refresh is made on first use, inside the caller's fiber; every later caller joins the same one.
+  let shared: typeof fetchToken | undefined;
+  const refresh = Effect.suspend(() => shared ?? Effect.flatMap(Effect.cachedWithTTL(fetchToken, 0), (made) => (shared ??= made)));
   return {
-    get: Effect.suspend(() => cached && Date.parse(cached.expires_at) - 5 * 60_000 > now() ? Effect.succeed(cached) : refresh),
+    get: Effect.flatMap(Clock.currentTimeMillis, (now) =>
+      cached && Date.parse(cached.expires_at) - 5 * 60_000 > now ? Effect.succeed(cached) : refresh),
     invalidate: (used: BrokerToken) => { if (cached === used) cached = undefined; },
     invalidateToken: (token: string) => { if (cached?.token === token) cached = undefined; },
   };
@@ -69,9 +73,9 @@ export class BrokerIssueFiler implements IssueFiler {
     invoker: Invoker,
     functionName: string,
     private readonly repo: string,
-    private readonly opts: { fetch?: typeof fetch; now?: () => number; apiBase?: string; timeoutMs?: number } = {},
+    private readonly opts: { fetch?: typeof fetch; apiBase?: string; timeoutMs?: number } = {},
   ) {
-    this.credential = brokerCredential(invoker, functionName, opts.now, opts.timeoutMs);
+    this.credential = brokerCredential(invoker, functionName, opts.timeoutMs);
   }
 
   private runWithSignal<A, E>(effect: Effect.Effect<A, E>, signal?: AbortSignal): Promise<A> {
@@ -225,8 +229,8 @@ export async function lambdaInvoker(env: Record<string, string | undefined> = pr
  * token's `issues: write` scope on the content repository is not used. Throws when the broker gives no token.
  * Exposes `getEffect()` for native Effect callers and `invalidate(token)` so HTTP 401 responses evict a stale token.
  */
-export function brokerReadToken(invoker: Invoker, functionName: string, now: () => number = Date.now) {
-  const credential = brokerCredential(invoker, functionName, now);
+export function brokerReadToken(invoker: Invoker, functionName: string) {
+  const credential = brokerCredential(invoker, functionName);
   const tokenEffect = Effect.map(credential.get, (entry) => entry.token);
   const read = async (signal?: AbortSignal) => {
     signal?.throwIfAborted();

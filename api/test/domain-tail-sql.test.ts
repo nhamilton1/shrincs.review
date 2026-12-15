@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadRepo, type Policy } from "@shrincs/checker";
+import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { allAudit, appendAudit, auditTail, verifyDbChain } from "../src/audit.ts";
 import { clusters, deleteControl, getControl, isPaused, mode, pausedScopes, pauses, setControl } from "../src/controls.ts";
@@ -382,10 +383,10 @@ describe("pr-reconcile.ts effect/sql", () => {
     const res = await reconcilePrs(
       env.ctx,
       {
-        pull: async (pr) =>
-          pr === 102
+        pull: (pr) =>
+          Effect.succeed(pr === 102
             ? { state: "closed", merged: true, merged_at: "2026-12-10T00:00:00.000Z" }
-            : { state: "closed", merged: false, merged_at: null },
+            : { state: "closed", merged: false, merged_at: null }),
       },
       checked,
       undefined,

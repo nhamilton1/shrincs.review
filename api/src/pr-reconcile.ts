@@ -4,7 +4,8 @@
 // blocks new leases after `attention_block_hours`, and a task whose work merged stays `awaiting-outcome`. Nothing the
 // author can do clears it. This worker asks GitHub for the state of a few recorded-open pull requests on a timer and
 // applies the `pr.merged` or `pr.closed` event that was missed. Reads only: `GET /repos/<repo>/pulls/<n>`.
-import { Effect, Result } from "effect";
+import { Cause, Duration, Effect, Result, Schema } from "effect";
+import { FetchHttpClient, HttpClient, type HttpClientResponse } from "effect/http";
 import { SqlClient } from "effect/sql";
 import type { Ctx } from "./context.ts";
 import { appendAudit } from "./audit.ts";
@@ -21,19 +22,23 @@ export interface PullState {
   merged_at: string | null;
 }
 
-/** Read-only access to pull request state. Injectable for tests. `null`: GitHub has no such pull request. */
+/** A reader's failure when GitHub refuses for now (rate limit, outage): the pass stops and the next one retries. */
+export class PullReadUnavailable extends Schema.TaggedError<PullReadUnavailable>()("PrReconcile.PullReadUnavailable", {
+  reason: Schema.String,
+}) {}
+
+/**
+ * Read-only access to pull request state. Injectable for tests. `null`: GitHub has no such pull request. Reads are
+ * cancelled by interrupting their fiber.
+ */
 export interface PullReader {
-  pull(pr: number, signal?: AbortSignal): Promise<PullState | null>;
+  pull(pr: number): Effect.Effect<PullState | null, PullReadUnavailable>;
   /**
    * Optional bulk listing of all currently open PR numbers on GitHub. When available, recorded-open rows still in this
    * set are marked checked without spending one REST call per open PR, reserving per-PR lookups for rows that closed.
+   * A failure or `null` falls back to individual reads.
    */
-  openPullNumbers?(signal?: AbortSignal): Promise<ReadonlySet<number> | null>;
-}
-
-/** Thrown by a reader when GitHub refuses for now (rate limit, outage): the pass stops and the next one retries. */
-export class PullReadUnavailable extends Error {
-  override name = "PullReadUnavailable";
+  openPullNumbers?(): Effect.Effect<ReadonlySet<number> | null, unknown>;
 }
 
 export const PR_RECONCILE = {
@@ -200,8 +205,9 @@ export const reconcilePrsEffect = Effect.fn("reconcilePrsEffect")(
     let candidates = yield* Effect.try(() => reconcileCandidates(ctx, checked, Number.MAX_SAFE_INTEGER));
     if (!candidates.length || signal?.aborted) return res;
     if (reader.openPullNumbers && candidates.length > 25) {
-      // Only a rejected listing falls back to individual reads. A synchronous throw fails the pass.
-      const open = yield* Effect.tryPromise(() => reader.openPullNumbers!(signal).catch(() => null));
+      // Only a failed listing falls back to individual reads. A synchronous throw fails the pass.
+      const listing = yield* Effect.try(() => reader.openPullNumbers!());
+      const open = yield* Effect.orElseSucceed(listing, () => null);
       if (signal?.aborted) return res;
       if (open) {
         candidates = yield* Effect.try(() => {
@@ -219,7 +225,8 @@ export const reconcilePrsEffect = Effect.fn("reconcilePrsEffect")(
     for (const pr of candidates.slice(0, PR_RECONCILE.batch)) {
       if (signal?.aborted) break;
       res.asked++;
-      const read = yield* Effect.result(Effect.tryPromise(() => reader.pull(pr, signal)));
+      // Any failed read, including a synchronous throw, stops the pass.
+      const read = yield* Effect.result(Effect.flatten(Effect.try(() => reader.pull(pr))));
       if (Result.isFailure(read)) {
         res.failed++;
         break;
@@ -246,55 +253,91 @@ export function reconcilePrs(...args: Parameters<typeof reconcilePrsEffect>): Pr
   return Effect.runPromise(reconcilePrsEffect(...args).pipe(Effect.mapError((error) => error.cause)));
 }
 
-/** GitHub REST with the API's read credential. */
-export class GitHubPullReader implements PullReader {
-  constructor(private readonly repo: string, private readonly credential: ReadCredential, private readonly fetchFn: typeof fetch = fetch, private readonly timeoutMs = GITHUB_TIMEOUT_MS) {}
+// Stateless FetchHttpClient shared by every pull request read; Fetch, TracerPropagationEnabled and Scope are supplied
+// per request (as in contentsync.ts).
+const fetchClient = HttpClient.withScope(
+  Effect.runSync(Effect.provide(HttpClient.HttpClient, FetchHttpClient.layer)),
+);
 
-  async openPullNumbers(signal?: AbortSignal): Promise<ReadonlySet<number> | null> {
-    const open = new Set<number>();
-    for (let page = 1; page <= MAX_OPEN_PULL_PAGES; page++) {
-      if (signal?.aborted) return null;
-      const timeout = AbortSignal.timeout(this.timeoutMs);
-      const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
-      const token = typeof this.credential === "function" ? await this.credential(bounded) : this.credential;
-      const res = await this.fetchFn(`https://api.github.com/repos/${this.repo}/pulls?state=open&sort=created&direction=asc&per_page=100&page=${page}`, {
-        headers: { Accept: "application/vnd.github+json", "User-Agent": "shrincs-review-api", Authorization: `Bearer ${token}` },
-        signal: bounded,
-      });
-      if (!res.ok) {
-        await res.body?.cancel();
-        return null;
-      }
-      const rows = (await res.json()) as unknown;
-      if (!Array.isArray(rows)) return null;
-      for (const row of rows) {
-        const num = (row as { number?: unknown })?.number;
-        if (typeof num === "number" && Number.isInteger(num) && num > 0) open.add(num);
-      }
-      if (rows.length < 100) return open;
+interface GitHubPullsApi {
+  readonly repo: string;
+  readonly credential: ReadCredential;
+  readonly fetchFn: typeof fetch | undefined;
+  readonly timeoutMs: number;
+}
+
+const unavailable = (reason: string) => new PullReadUnavailable({ reason });
+
+const readToken = (credential: ReadCredential): Effect.Effect<string, PullReadUnavailable> => {
+  if (typeof credential === "string") return Effect.succeed(credential);
+  return typeof credential.getEffect === "function"
+    ? credential.getEffect().pipe(Effect.mapError(() => unavailable("read credential unavailable")))
+    : Effect.tryPromise({ try: (signal) => credential(signal), catch: () => unavailable("read credential unavailable") });
+};
+
+/** One GET, bounded as a whole (credential, headers and body) by the API's timeout; the response is released after `read`. */
+function getRepo<A>(
+  api: GitHubPullsApi,
+  path: string,
+  read: (response: HttpClientResponse.HttpClientResponse) => Effect.Effect<A, unknown>,
+): Effect.Effect<A, PullReadUnavailable> {
+  const url = `https://api.github.com/repos/${api.repo}/${path}`;
+  const request = Effect.gen(function* () {
+    const token = yield* readToken(api.credential);
+    const response = yield* fetchClient.get(url, {
+      headers: { Accept: "application/vnd.github+json", "User-Agent": "shrincs-review-api", Authorization: `Bearer ${token}` },
+    });
+    return yield* read(response);
+  }).pipe(
+    Effect.scoped,
+    Effect.timeout(Duration.millis(api.timeoutMs)),
+    Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+    Effect.mapError((error) => error instanceof PullReadUnavailable ? error : unavailable(Cause.isTimeoutError(error) ? "timed out" : "request failed")),
+  );
+  return api.fetchFn ? Effect.provideService(request, FetchHttpClient.Fetch, api.fetchFn) : request;
+}
+
+const isOk = (response: HttpClientResponse.HttpClientResponse) => response.status >= 200 && response.status < 300;
+
+const readPull = Effect.fn("GitHubPullReader.pull")(function* (api: GitHubPullsApi, pr: number) {
+  return yield* getRepo(api, `pulls/${pr}`, Effect.fnUntraced(function* (response) {
+    if (response.status === 404) return null;
+    if (!isOk(response)) return yield* unavailable(`HTTP ${response.status}`);
+    const body = (yield* response.json) as { state?: unknown; merged?: unknown; merged_at?: unknown } | null;
+    if (body?.state !== "open" && body?.state !== "closed") return yield* unavailable("unexpected pull request state");
+    return { state: body.state, merged: body.merged === true, merged_at: typeof body.merged_at === "string" ? body.merged_at : null } satisfies PullState;
+  }));
+});
+
+const listOpenPullNumbers = Effect.fn("GitHubPullReader.openPullNumbers")(function* (api: GitHubPullsApi) {
+  const open = new Set<number>();
+  for (let page = 1; page <= MAX_OPEN_PULL_PAGES; page++) {
+    const rows = yield* getRepo(api, `pulls?state=open&sort=created&direction=asc&per_page=100&page=${page}`, (response) =>
+      isOk(response) ? Effect.map(response.json, (rows) => Array.isArray(rows) ? rows : null) : Effect.succeed(null));
+    if (!rows) return null;
+    for (const row of rows) {
+      const num = (row as { number?: unknown } | null)?.number;
+      if (typeof num === "number" && Number.isInteger(num) && num > 0) open.add(num);
     }
-    // More than MAX_OPEN_PULL_PAGES * 100 open PRs: fall back to per-PR lookups rather than assume missing = closed.
-    return null;
+    if (rows.length < 100) return open;
+  }
+  // More than MAX_OPEN_PULL_PAGES * 100 open PRs: fall back to per-PR lookups rather than assume missing = closed.
+  return null;
+});
+
+/** GitHub REST with the API's read credential. Each request, body included, is bounded by `timeoutMs`. */
+export class GitHubPullReader implements PullReader {
+  private readonly api: GitHubPullsApi;
+
+  constructor(repo: string, credential: ReadCredential, fetchFn?: typeof fetch, timeoutMs = GITHUB_TIMEOUT_MS) {
+    this.api = { repo, credential, fetchFn, timeoutMs };
   }
 
-  async pull(pr: number, signal?: AbortSignal): Promise<PullState | null> {
-    const timeout = AbortSignal.timeout(this.timeoutMs);
-    const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const token = typeof this.credential === "function" ? await this.credential(bounded) : this.credential;
-    const res = await this.fetchFn(`https://api.github.com/repos/${this.repo}/pulls/${pr}`, {
-      headers: { Accept: "application/vnd.github+json", "User-Agent": "shrincs-review-api", Authorization: `Bearer ${token}` },
-      signal: bounded,
-    });
-    if (res.status === 404) {
-      await res.body?.cancel();
-      return null;
-    }
-    if (!res.ok) {
-      await res.body?.cancel();
-      throw new PullReadUnavailable(`HTTP ${res.status}`);
-    }
-    const body = (await res.json()) as { state?: unknown; merged?: unknown; merged_at?: unknown };
-    if (body.state !== "open" && body.state !== "closed") throw new PullReadUnavailable("unexpected pull request state");
-    return { state: body.state, merged: body.merged === true, merged_at: typeof body.merged_at === "string" ? body.merged_at : null };
+  openPullNumbers(): Effect.Effect<ReadonlySet<number> | null, PullReadUnavailable> {
+    return listOpenPullNumbers(this.api);
+  }
+
+  pull(pr: number): Effect.Effect<PullState | null, PullReadUnavailable> {
+    return readPull(this.api, pr);
   }
 }
