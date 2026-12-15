@@ -1,0 +1,577 @@
+// Effect-level tests for hygiene/adapters.ts Effect.fn workflows: scoped cleanup, TestClock schedules,
+// bounded concurrency, interruption safety, and exact error identity preservation.
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gzipSync } from "node:zlib";
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import { TestClock } from "effect/testing";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
+import { loadPolicy } from "../../../checker/src/policy.ts";
+import {
+  HeadTrees,
+  LEASE_RETRY_WAITS_MS,
+  MergeResultPendingError,
+  POST_NETWORK_RETRIES,
+  PeopleCache,
+  PersonNotFoundError,
+  StepTimes,
+  TreeValidation,
+  TrustedConfigLoader,
+  makeGithubPort,
+  makeTaskApiPort,
+  postCheckRunEffect,
+  resolveMergeResultEffect,
+  validateHeadTreeEffect,
+  validateMergeTreeEffect,
+  type TrustedConfig,
+} from "../hygiene/adapters.ts";
+import { BudgetExhaustedError, RateLimitedError, type GitHubClient } from "../lib/github.ts";
+import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
+import type { NormalizedEvent } from "../webhook-ingest/core.ts";
+
+const ROOT = new URL("../../..", import.meta.url).pathname;
+const FIXTURE = join(ROOT, "tests", "fixtures", "content");
+const HEAD = "a".repeat(40);
+const BASE = "b".repeat(40);
+const MERGE = "c".repeat(40);
+const GROUP = "d".repeat(40);
+
+const scratchDirs: string[] = [];
+function makeScratch(): string {
+  const dir = mkdtempSync(join(tmpdir(), "hygiene-adapters-effect-"));
+  scratchDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (scratchDirs.length) {
+    rmSync(scratchDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function runWithTestClock<A, E>(effect: Effect.Effect<A, E>) {
+  return Effect.runPromise(effect.pipe(Effect.provide(TestClock.layer())));
+}
+
+function makeTrusted(): TrustedConfig {
+  return { sha: "f".repeat(40), policy: loadPolicy(ROOT), governance: loadGovernance(ROOT) };
+}
+
+/** Builds a minimal valid tar.gz archive in memory for HeadTrees tests. */
+function makeTarGz(files: Record<string, string>): ReadableStream<Uint8Array> {
+  const blocks: Buffer[] = [];
+  for (const [name, content] of Object.entries(files)) {
+    const data = Buffer.from(content, "utf8");
+    const header = Buffer.alloc(512);
+    header.write(`repo/${name}`, 0, 100, "utf8");
+    header.write("0000644\0", 100, 8, "ascii");
+    header.write("0000000\0", 108, 8, "ascii");
+    header.write("0000000\0", 116, 8, "ascii");
+    header.write(`${data.length.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
+    header.write(`${Math.floor(Date.now() / 1000).toString(8).padStart(11, "0")}\0`, 136, 12, "ascii");
+    header.fill(0x20, 148, 156);
+    header.write("0", 156, 1, "ascii");
+    header.write("ustar\0", 257, 6, "ascii");
+    header.write("00", 263, 2, "ascii");
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += header[i]!;
+    header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+    blocks.push(header);
+    if (data.length > 0) {
+      blocks.push(data);
+      const pad = (512 - (data.length % 512)) % 512;
+      if (pad) blocks.push(Buffer.alloc(pad));
+    }
+  }
+  blocks.push(Buffer.alloc(1024));
+  const gz = gzipSync(Buffer.concat(blocks));
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(gz));
+      controller.close();
+    },
+  });
+}
+
+describe("TrustedConfigLoader.loadEffect", () => {
+  function fakeRepoGithub(options: { failOnPath?: string; failError?: Error; blockOnFile?: () => Promise<void> } = {}) {
+    let active = 0;
+    let maxActive = 0;
+    const gh = {
+      async getBranchSha() { return HEAD; },
+      async listDir(_ref: string, dir: string) {
+        return readdirSync(join(ROOT, dir), { withFileTypes: true })
+          .filter((e) => e.isFile() && /^[a-z0-9-]+\.ya?ml$/.test(e.name))
+          .map((e) => ({
+            name: e.name,
+            path: `${dir}/${e.name}`,
+            type: "file",
+            size: 1,
+            sha: `${dir}/${e.name}`.length.toString(16).padStart(40, "0"),
+          }));
+      },
+      async getFileContent(_ref: string, path: string) {
+        active++;
+        maxActive = Math.max(maxActive, active);
+        try {
+          if (options.blockOnFile) await options.blockOnFile();
+          if (options.failOnPath && path === options.failOnPath) {
+            if (options.failError) throw options.failError;
+            return undefined;
+          }
+          return readFileSync(join(ROOT, path), "utf8");
+        } finally {
+          active--;
+        }
+      },
+    } as unknown as GitHubClient;
+    return { gh, maxActive: () => maxActive };
+  }
+
+  it("bounds file-read concurrency to 6 and removes its scratch directory on success", async () => {
+    const scratch = makeScratch();
+    const fake = fakeRepoGithub({
+      blockOnFile: () => new Promise((resolve) => setTimeout(resolve, 2)),
+    });
+    const loader = new TrustedConfigLoader("main", 60_000, Date.now, scratch);
+
+    const cfg = await Effect.runPromise(loader.loadEffect(fake.gh));
+    expect(cfg.sha).toBe(HEAD);
+    expect(fake.maxActive()).toBeGreaterThan(1);
+    expect(fake.maxActive()).toBeLessThanOrEqual(6);
+    expect(readdirSync(scratch)).toEqual([]);
+  });
+
+  it("cleans up its scratch directory on failure and preserves exact error identity", async () => {
+    const scratch = makeScratch();
+    const boom = new Error("trusted file read exploded");
+    const fake = fakeRepoGithub({ failOnPath: "governance/maintainers.yaml", failError: boom });
+    const loader = new TrustedConfigLoader("main", 60_000, Date.now, scratch);
+
+    const exit = await Effect.runPromise(Effect.exit(loader.loadEffect(fake.gh)));
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      expect(Cause.squash(exit.cause)).toBe(boom);
+    }
+    expect(readdirSync(scratch)).toEqual([]);
+  });
+
+  it("cleans up its scratch directory when interrupted mid-download", async () => {
+    const scratch = makeScratch();
+    let releaseBlocked!: () => void;
+    let started!: () => void;
+    const fileStarted = new Promise<void>((resolve) => { started = resolve; });
+    const fileGate = new Promise<void>((resolve) => { releaseBlocked = resolve; });
+    const fake = fakeRepoGithub({
+      blockOnFile: async () => {
+        started();
+        await fileGate;
+      },
+    });
+    const loader = new TrustedConfigLoader("main", 60_000, Date.now, scratch);
+
+    await Effect.runPromise(Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(loader.loadEffect(fake.gh));
+      yield* Effect.promise(() => fileStarted);
+      expect(readdirSync(scratch).length).toBe(1);
+      yield* Fiber.interrupt(fiber);
+      expect(readdirSync(scratch)).toEqual([]);
+    }));
+    releaseBlocked();
+  });
+});
+
+describe("StepTimes.timeEffect", () => {
+  it("records elapsed duration on success, typed failure, and interruption", async () => {
+    let now = 100;
+    const times = new StepTimes(() => now);
+
+    const ok = await Effect.runPromise(times.timeEffect("ok", Effect.sync(() => {
+      now += 15;
+      return "done";
+    })));
+    expect(ok).toBe("done");
+
+    const boom = new Error("step failed");
+    const failExit = await Effect.runPromise(Effect.exit(times.timeEffect("fail", Effect.suspend(() => {
+      now += 25;
+      return Effect.fail(boom);
+    }))));
+    expect(Exit.isFailure(failExit)).toBe(true);
+    if (Exit.isFailure(failExit)) expect(Cause.squash(failExit.cause)).toBe(boom);
+
+    await runWithTestClock(Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(times.timeEffect("interrupted", Effect.sleep(5_000)));
+      yield* Effect.yieldNow;
+      now += 30;
+      yield* Fiber.interrupt(fiber);
+    }));
+
+    expect(times.report()).toEqual({ ok: 15, fail: 25, interrupted: 30, total: 70 });
+  });
+});
+
+describe("HeadTrees & validateHeadTreeEffect", () => {
+  it("loadValidationRepoEffect removes its scratch dir on success and failure, and reuses existing root without deleting it", async () => {
+    const scratch = makeScratch();
+    const gh = {
+      downloadArchive: vi.fn(async () => ({ body: makeTarGz({ "README.md": "hello\n" }) })),
+    } as unknown as GitHubClient;
+    const trees = new HeadTrees(gh, scratch);
+
+    const repo = await Effect.runPromise(trees.loadValidationRepoEffect(HEAD, []));
+    expect(repo).toBeDefined();
+    expect(readdirSync(scratch)).toEqual([]);
+
+    // Failure during archive download cleans up scratch dir and preserves error identity.
+    const dlError = new Error("archive download failed");
+    const failingTrees = new HeadTrees({
+      downloadArchive: async () => { throw dlError; },
+    } as unknown as GitHubClient, scratch);
+    const failExit = await Effect.runPromise(Effect.exit(failingTrees.loadValidationRepoEffect(HEAD, [])));
+    expect(Exit.isFailure(failExit)).toBe(true);
+    if (Exit.isFailure(failExit)) expect(Cause.squash(failExit.cause)).toBe(dlError);
+    expect(readdirSync(scratch)).toEqual([]);
+
+    // Existing root is reused and NOT deleted by loadValidationRepoEffect.
+    const existingRoot = await trees.root(BASE);
+    expect(readdirSync(scratch).length).toBe(1);
+    await Effect.runPromise(trees.loadValidationRepoEffect(BASE, []));
+    expect(readdirSync(scratch).length).toBe(1);
+    expect(existingRoot.startsWith(scratch)).toBe(true);
+    trees.cleanup();
+  });
+
+  it("extract propagates RateLimitedError and BudgetExhaustedError from getHeadFile while falling back on other errors", async () => {
+    const scratch = makeScratch();
+    const rateLimited = new RateLimitedError(Date.now() + 1000);
+    const budgetExhausted = new BudgetExhaustedError(10);
+
+    for (const fatal of [rateLimited, budgetExhausted]) {
+      const downloadArchive = vi.fn();
+      const trees = new HeadTrees({
+        getHeadFile: async () => { throw fatal; },
+        downloadArchive,
+      } as unknown as GitHubClient, scratch);
+      await expect(trees.prepareHead(HEAD, new Set(["findings/FND-000001/finding.md"]))).rejects.toBe(fatal);
+      expect(downloadArchive).not.toHaveBeenCalled();
+      expect(readdirSync(scratch)).toEqual([]);
+    }
+
+    const downloadArchive = vi.fn(async () => ({ body: makeTarGz({ "findings/FND-000001/finding.md": "ok\n" }) }));
+    const fallbackTrees = new HeadTrees({
+      getHeadFile: async () => { throw new Error("transient 404"); },
+      downloadArchive,
+    } as unknown as GitHubClient, scratch);
+    await fallbackTrees.prepareHead(HEAD, new Set(["findings/FND-000001/finding.md"]));
+    expect(downloadArchive).toHaveBeenCalledTimes(1);
+    fallbackTrees.cleanup();
+  });
+
+  it("validateHeadTreeEffect memoizes results and respects HeadTrees.prototype.loadValidationRepo spies", async () => {
+    const cfg = makeTrusted();
+    const memo = new TreeValidation();
+    const times = new StepTimes(() => 0);
+    const trees = new HeadTrees({} as GitHubClient, undefined, undefined, times);
+    const spy = vi.spyOn(HeadTrees.prototype, "loadValidationRepo").mockImplementation(async (_, issues, cache) =>
+      loadRepo(FIXTURE, issues, cache),
+    );
+    try {
+      const paths = ["tasks/TASK-000001.md"];
+      const first = await Effect.runPromise(validateHeadTreeEffect(trees, cfg, HEAD, paths, { memo }));
+      const second = await Effect.runPromise(validateHeadTreeEffect(trees, cfg, HEAD, paths, { memo }));
+      expect(second).toEqual(first);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(times.report().tree_cached).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe("resolveMergeResultEffect & validateMergeTreeEffect (TestClock)", () => {
+  it("polls with exact TestClock cadence and cancels cleanly on fiber interruption", async () => {
+    let calls = 0;
+    const gh = {
+      getPr: async () => {
+        calls++;
+        if (calls < 3) return { state: "open", head: { sha: HEAD }, base: { ref: "main" }, mergeable: null, merge_commit_sha: null };
+        return { state: "open", head: { sha: HEAD }, base: { ref: "main" }, mergeable: true, merge_commit_sha: MERGE };
+      },
+      getCommitParents: async () => [BASE, HEAD],
+    } as unknown as GitHubClient;
+
+    await runWithTestClock(Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(resolveMergeResultEffect(gh, 12, HEAD, { delayMs: 2500 }));
+      yield* Effect.yieldNow;
+      expect(calls).toBe(1);
+
+      yield* TestClock.adjust(2499);
+      expect(calls).toBe(1);
+      yield* TestClock.adjust(1);
+      expect(calls).toBe(2);
+
+      yield* TestClock.adjust(2500);
+      const res = yield* Fiber.join(fiber);
+      expect(res).toEqual({ state: "merged", sha: MERGE });
+      expect(calls).toBe(3);
+    }));
+
+    // Interruption during poll wait stops further getPr calls.
+    let interruptedCalls = 0;
+    const pendingGh = {
+      getPr: async () => {
+        interruptedCalls++;
+        return { state: "open", head: { sha: HEAD }, base: { ref: "main" }, mergeable: null, merge_commit_sha: null };
+      },
+      getCommitParents: async () => [BASE, HEAD],
+    } as unknown as GitHubClient;
+
+    await runWithTestClock(Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(resolveMergeResultEffect(pendingGh, 12, HEAD, { attempts: 5, delayMs: 3000 }));
+      yield* Effect.yieldNow;
+      expect(interruptedCalls).toBe(1);
+      yield* TestClock.adjust(1000);
+      yield* Fiber.interrupt(fiber);
+      yield* TestClock.adjust(30_000);
+      expect(interruptedCalls).toBe(1);
+    }));
+  });
+
+  it("validateMergeTreeEffect handles groupSha, merged PR, conflict, and pending exhaustion", async () => {
+    const cfg = makeTrusted();
+    const seenShas: string[] = [];
+    const trees = new HeadTrees({} as GitHubClient);
+    trees.loadValidationRepo = vi.fn(async (sha, issues, cache) => {
+      seenShas.push(sha);
+      return loadRepo(FIXTURE, issues, cache);
+    });
+
+    // 1. Merge group validates groupSha directly without calling getPr.
+    const unusedGh = {
+      getPr: vi.fn(),
+      getCommitParents: vi.fn(),
+    } as unknown as GitHubClient;
+    await Effect.runPromise(validateMergeTreeEffect(unusedGh, trees, cfg, { number: 7, head_sha: HEAD }, [], { groupSha: GROUP }));
+    expect(seenShas).toEqual([GROUP]);
+    expect(unusedGh.getPr).not.toHaveBeenCalled();
+
+    // 2. Merged PR validates merge.sha.
+    const mergedGh = {
+      getPr: async () => ({ state: "open", head: { sha: HEAD }, base: { ref: "main" }, mergeable: true, merge_commit_sha: MERGE }),
+      getCommitParents: async () => [BASE, HEAD],
+    } as unknown as GitHubClient;
+    await Effect.runPromise(validateMergeTreeEffect(mergedGh, trees, cfg, { number: 7, head_sha: HEAD }, []));
+    expect(seenShas).toEqual([GROUP, MERGE]);
+
+    // 3. Conflict validates head_sha and appends tree.merge-conflict.
+    const conflictGh = {
+      getPr: async () => ({ state: "open", head: { sha: HEAD }, base: { ref: "main" }, mergeable: false, merge_commit_sha: null }),
+      getCommitParents: async () => [],
+    } as unknown as GitHubClient;
+    const conflictIssues = await Effect.runPromise(validateMergeTreeEffect(conflictGh, trees, cfg, { number: 7, head_sha: HEAD }, []));
+    expect(seenShas).toEqual([GROUP, MERGE, HEAD]);
+    expect(conflictIssues.some((i) => i.rule === "tree.merge-conflict" && i.path === "merge")).toBe(true);
+
+    // 4. Pending exhaustion fails with MergeResultPendingError.
+    const pendingGh = {
+      getPr: async () => ({ state: "open", head: { sha: HEAD }, base: { ref: "main" }, mergeable: null, merge_commit_sha: null }),
+      getCommitParents: async () => [],
+    } as unknown as GitHubClient;
+    await runWithTestClock(Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(Effect.exit(
+        validateMergeTreeEffect(pendingGh, trees, cfg, { number: 7, head_sha: HEAD }, [], { attempts: 2, delayMs: 1000 }),
+      ));
+      yield* Effect.yieldNow;
+      yield* TestClock.adjust(1000);
+      const exit = yield* Fiber.join(fiber);
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) {
+        const err = Cause.squash(exit.cause);
+        expect(err).toBeInstanceOf(MergeResultPendingError);
+        expect((err as MergeResultPendingError).pr).toBe(7);
+      }
+    }));
+  });
+});
+
+describe("postCheckRunEffect (TestClock)", () => {
+  it("stamps completed_at from TestClock and retries TypeError with exponential 250ms backoff", async () => {
+    const fixedTime = Date.parse("2026-12-14T15:00:00.000Z");
+    const bodies: unknown[] = [];
+    let calls = 0;
+    const gh = {
+      createCheckRun: async (body: unknown) => {
+        calls++;
+        bodies.push(body);
+        if (calls <= 3) throw new TypeError("fetch failed");
+        return { id: 99 };
+      },
+    };
+
+    await runWithTestClock(Effect.gen(function* () {
+      yield* TestClock.setTime(fixedTime);
+      const fiber = yield* Effect.forkChild(postCheckRunEffect(gh, {
+        name: "shrincs-gate",
+        head_sha: HEAD,
+        external_id: "ext-1",
+        conclusion: "success",
+        output: { title: "ok", summary: "ok" },
+      }));
+      yield* Effect.yieldNow;
+      expect(calls).toBe(1);
+
+      // Exponential delays: 250ms, 500ms, 1000ms
+      yield* TestClock.adjust(249);
+      expect(calls).toBe(1);
+      yield* TestClock.adjust(1);
+      expect(calls).toBe(2);
+
+      yield* TestClock.adjust(499);
+      expect(calls).toBe(2);
+      yield* TestClock.adjust(1);
+      expect(calls).toBe(3);
+
+      yield* TestClock.adjust(999);
+      expect(calls).toBe(3);
+      yield* TestClock.adjust(1);
+      expect(calls).toBe(4);
+
+      yield* Fiber.join(fiber);
+    }));
+
+    expect(calls).toBe(POST_NETWORK_RETRIES + 1);
+    expect(bodies).toHaveLength(4);
+    for (const b of bodies) {
+      expect(b).toMatchObject({ status: "completed", completed_at: "2026-12-14T15:00:00.000Z" });
+    }
+  });
+
+  it("does not retry non-TypeError failures and preserves exact error identity", async () => {
+    const httpError = new Error("HTTP 422");
+    let calls = 0;
+    const gh = {
+      createCheckRun: async () => {
+        calls++;
+        throw httpError;
+      },
+    };
+
+    await runWithTestClock(Effect.gen(function* () {
+      const exit = yield* Effect.exit(postCheckRunEffect(gh, {
+        name: "shrincs-gate",
+        head_sha: HEAD,
+        external_id: "ext-2",
+        conclusion: "failure",
+        output: { title: "fail", summary: "fail" },
+      }));
+      expect(calls).toBe(1);
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBe(httpError);
+    }));
+  });
+});
+
+describe("PeopleCache.getEffect & port adapters", () => {
+  it("PeopleCache.getEffect retries transient snapshot failures on TestClock and caches the result", async () => {
+    let calls = 0;
+    const api = {
+      publicGet: async () => {
+        calls++;
+        if (calls < 3) throw new TaskApiError(504, "/api/v1/snapshot", "http", "");
+        return { people: [{ id: 42, login: "alice", tier: "T2" as const }] };
+      },
+    } as unknown as TaskApiClient;
+    const cache = new PeopleCache();
+
+    await runWithTestClock(Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(cache.getEffect(api));
+      yield* Effect.yieldNow;
+      expect(calls).toBe(1);
+      yield* TestClock.adjust(LEASE_RETRY_WAITS_MS[0]!);
+      expect(calls).toBe(2);
+      yield* TestClock.adjust(LEASE_RETRY_WAITS_MS[1]!);
+      const map = yield* Fiber.join(fiber);
+      expect(map.get(42)).toEqual({ id: 42, login: "alice", tier: "T2" });
+      expect(calls).toBe(3);
+
+      // Cached read makes no additional API call.
+      const cached = yield* cache.getEffect(api);
+      expect(cached).toBe(map);
+      expect(calls).toBe(3);
+    }));
+  });
+
+  it("makeGithubPort preserves label filtering/ordering and queueHeadChanged error classification", async () => {
+    const ops: string[] = [];
+    const budgetErr = new BudgetExhaustedError(10);
+    const trusted = { governance: { maintainers: [] } } as unknown as TrustedConfig;
+    const ev = {
+      delivery: "d-1",
+      kind: "merge_group.checks_requested",
+      repo: "shrincsnet/shrincs.review",
+      sender: { id: null, login: null },
+      merge_group: { head_sha: GROUP, head_ref: `refs/heads/gh-readonly-queue/main/pr-5-${BASE}` },
+    } as NormalizedEvent;
+
+    const gh = {
+      repo: "shrincsnet/shrincs.review",
+      getPr: async () => ({
+        number: 5, state: "open", title: "t", body: "", changed_files: 1,
+        user: { id: 1, login: "alice" },
+        head: { sha: HEAD, ref: "branch" },
+        base: { sha: BASE, ref: "main" },
+        labels: [{ name: "kind:finding" }, { name: "state:open" }, { name: "triage:keep" }, { name: "gate:keep" }],
+      }),
+      addLabels: async (_n: number, labels: string[]) => { ops.push(`add:${labels.join(",")}`); },
+      removeLabel: async (_n: number, label: string) => { ops.push(`remove:${label}`); },
+      listPrFiles: async () => { throw budgetErr; },
+    } as unknown as GitHubClient;
+
+    const port = makeGithubPort(gh, {} as HeadTrees, trusted, ev);
+    await port.setLabels(5, {
+      add: ["sev:high", "kind:finding", "triage:blocked", "gate:manual"],
+      remove: ["state:open", "triage:keep", "gate:keep", "hygiene:missing"],
+    });
+    expect(ops).toEqual(["add:sev:high", "remove:state:open"]);
+
+    // BudgetExhaustedError propagates from queueHeadChanged.
+    await expect(port.queueHeadChanged!(5, GROUP)).rejects.toBe(budgetErr);
+
+    // Non-budget errors fail open to false.
+    const nonBudgetGh = {
+      ...gh,
+      listPrFiles: async () => { throw new Error("network blip"); },
+    } as unknown as GitHubClient;
+    const port2 = makeGithubPort(nonBudgetGh, {} as HeadTrees, trusted, ev);
+    await expect(port2.queueHeadChanged!(5, GROUP)).resolves.toBe(false);
+  });
+
+  it("makeTaskApiPort.person falls back to listOpenPrNumbers and throws PersonNotFoundError for unknown IDs", async () => {
+    const trusted = { governance: { maintainers: [] } } as unknown as TrustedConfig;
+    const ev = { delivery: "d-1", kind: "pull_request.opened", repo: "shrincsnet/shrincs.review", sender: { id: null, login: null } } as NormalizedEvent;
+    const api = {
+      publicGet: async () => ({
+        people: [
+          { id: 1, login: "alice", tier: "T2" as const, throughput: { profile: "fast", expires: "2099-01-01T00:00:00Z", limits: { open_prs: 5 } } },
+          { id: 2, login: "bad login!", tier: "T1" as const },
+        ],
+      }),
+    } as unknown as TaskApiClient;
+    const gh = {
+      repo: "shrincsnet/shrincs.review",
+      searchIssuesCount: async () => { throw new Error("search rate limited"); },
+      listOpenPrNumbers: async () => [10, 11],
+    } as unknown as GitHubClient;
+
+    const taskPort = makeTaskApiPort(api, gh, new PeopleCache(), trusted, ev, async () => {});
+    await expect(taskPort.person(1)).resolves.toEqual({ tier: "T2", open_prs: 2, open_prs_limit: 5 });
+    await expect(taskPort.person(2)).rejects.toThrow("open-pr count unavailable");
+    await expect(taskPort.person(999)).rejects.toBeInstanceOf(PersonNotFoundError);
+  });
+});

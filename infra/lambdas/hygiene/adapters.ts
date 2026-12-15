@@ -8,8 +8,11 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { dirname, join, normalize, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Schedule from "effect/Schedule";
+import type * as Scope from "effect/Scope";
 import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy, type Policy } from "../../../checker/src/policy.ts";
 import { validateContent } from "../../../checker/src/validate.ts";
@@ -34,6 +37,10 @@ const appLabel = (l: string) => APP_LABEL_NAMESPACES.some((p) => l.startsWith(p)
 /** A GitHub login, including an App's (`name[bot]`); anything else is never sent as a query value. */
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
 
+function port<A>(call: () => Promise<A>): Effect.Effect<A, unknown> {
+  return Effect.tryPromise({ try: call, catch: (error) => error });
+}
+
 // ---------------------------------------------------------------- trusted config from the default branch
 
 export interface TrustedConfig {
@@ -45,6 +52,72 @@ export interface TrustedConfig {
 /** Policy + governance YAML from the default branch, cached for `ttlMs` per warm Lambda. */
 export class TrustedConfigLoader {
   private cached: { value: TrustedConfig; at: number; blobs: Map<string, string> } | undefined;
+  private readonly runLoad = Effect.fn("hygiene.trustedConfig.load")(
+    function* (loader: TrustedConfigLoader, gh: GitHubClient): Effect.fn.Return<TrustedConfig, unknown, Scope.Scope> {
+      const c = loader.cached;
+      if (c && loader.now() - c.at < loader.ttlMs) return c.value;
+      const sha = yield* port(() => gh.getBranchSha(loader.branch)); // BaseBranchMissingError until main exists (ADR 5062)
+      if (c && c.value.sha === sha) {
+        c.at = loader.now();
+        return c.value;
+      }
+      // A record-only merge advances main without changing any trusted YAML.
+      const blobs = new Map<string, string>();
+      const dirs = ["policy", "governance"] as const;
+      const listings = yield* Effect.forEach(
+        dirs,
+        (dir) => port(() => gh.listDir(sha, dir)).pipe(Effect.map((entries) => [dir, entries] as const)),
+        { concurrency: dirs.length },
+      );
+      for (const [dir, entries] of listings) {
+        // Contents API listings at the 1,000-entry limit may be truncated.
+        const files = entries.filter((e) => /^[a-z0-9-]+\.ya?ml$/.test(e.name));
+        if (!files.length || entries.length >= 1000) {
+          return yield* Effect.fail(new Error(`incomplete trusted directory listing: ${dir}`));
+        }
+        for (const e of files) {
+          if (e.type !== "file" || e.path !== `${dir}/${e.name}` || blobs.has(e.path)) {
+            return yield* Effect.fail(new Error(`invalid trusted entry: ${dir}`));
+          }
+          blobs.set(e.path, typeof e.sha === "string" && /^[a-f0-9]{40}$/.test(e.sha) ? e.sha : "");
+        }
+      }
+      if (c && c.blobs.size === blobs.size && [...blobs].every(([path, id]) => id && c.blobs.get(path) === id)) {
+        const value = { ...c.value, sha };
+        loader.cached = { value, at: loader.now(), blobs };
+        return value;
+      }
+      const root = yield* Effect.acquireRelease(
+        Effect.sync(() => join(loader.scratch, `trusted-${randomUUID()}`)),
+        (dir) => Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
+      );
+      yield* Effect.try({
+        try: () => {
+          for (const dir of dirs) mkdirSync(join(root, dir), { recursive: true });
+        },
+        catch: (e) => e,
+      });
+      const loaded = yield* Effect.forEach(
+        [...blobs.keys()],
+        (path) => port(async () => {
+          const text = await gh.getFileContent(sha, path);
+          if (text === undefined) throw new Error(`missing trusted file: ${path}`);
+          return [path, text] as const;
+        }),
+        { concurrency: 6 },
+      );
+      const value = yield* Effect.try({
+        try: (): TrustedConfig => {
+          for (const [path, text] of loaded) writeFileSync(join(root, path), text);
+          return { sha, policy: loadPolicy(root), governance: loadGovernance(root) };
+        },
+        catch: (e) => e,
+      });
+      loader.cached = { value, at: loader.now(), blobs };
+      return value;
+    },
+    Effect.scoped,
+  );
   constructor(
     private readonly branch = "main",
     private readonly ttlMs = 5 * 60_000,
@@ -52,51 +125,13 @@ export class TrustedConfigLoader {
     private readonly scratch = tmpdir(),
   ) {}
 
+  /** Effect workflow that loads and caches trusted policy and governance YAML with scoped temp-dir cleanup. */
+  loadEffect(gh: GitHubClient): Effect.Effect<TrustedConfig, unknown> {
+    return this.runLoad(this, gh);
+  }
+
   async load(gh: GitHubClient): Promise<TrustedConfig> {
-    const c = this.cached;
-    if (c && this.now() - c.at < this.ttlMs) return c.value;
-    const sha = await gh.getBranchSha(this.branch); // BaseBranchMissingError until main exists (ADR 5062)
-    if (c && c.value.sha === sha) {
-      c.at = this.now();
-      return c.value;
-    }
-    // A record-only merge advances main without changing any trusted YAML.
-    const blobs = new Map<string, string>();
-    const dirs = ["policy", "governance"] as const;
-    const listings = await Promise.all(dirs.map(async (dir) => [dir, await gh.listDir(sha, dir)] as const));
-    for (const [dir, entries] of listings) {
-      // Contents API listings at the 1,000-entry limit may be truncated.
-      const files = entries.filter((e) => /^[a-z0-9-]+\.ya?ml$/.test(e.name));
-      if (!files.length || entries.length >= 1000) throw new Error(`incomplete trusted directory listing: ${dir}`);
-      for (const e of files) {
-        if (e.type !== "file" || e.path !== `${dir}/${e.name}` || blobs.has(e.path)) throw new Error(`invalid trusted entry: ${dir}`);
-        blobs.set(e.path, typeof e.sha === "string" && /^[a-f0-9]{40}$/.test(e.sha) ? e.sha : "");
-      }
-    }
-    if (c && c.blobs.size === blobs.size && [...blobs].every(([path, id]) => id && c.blobs.get(path) === id)) {
-      const value = { ...c.value, sha };
-      this.cached = { value, at: this.now(), blobs };
-      return value;
-    }
-    const root = join(this.scratch, `trusted-${randomUUID()}`);
-    try {
-      for (const dir of dirs) mkdirSync(join(root, dir), { recursive: true });
-      const loaded = await Effect.runPromise(Effect.forEach([...blobs.keys()], (path) =>
-        Effect.tryPromise({
-          try: async () => {
-            const text = await gh.getFileContent(sha, path);
-            if (text === undefined) throw new Error(`missing trusted file: ${path}`);
-            return [path, text] as const;
-          },
-          catch: (e) => e,
-        }), { concurrency: 6 }));
-      for (const [path, text] of loaded) writeFileSync(join(root, path), text);
-      const value: TrustedConfig = { sha, policy: loadPolicy(root), governance: loadGovernance(root) };
-      this.cached = { value, at: this.now(), blobs };
-      return value;
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+    return Effect.runPromise(this.loadEffect(gh));
   }
 }
 
@@ -119,13 +154,15 @@ export class StepTimes {
   count(step: string): void {
     this.add(step, 1);
   }
+  /** Times an Effect step and always records its elapsed duration on success, failure, or interruption. */
+  timeEffect<A, E, R>(step: string, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+    return Effect.suspend(() => {
+      const t = this.now();
+      return Effect.ensuring(effect, Effect.sync(() => this.add(step, this.now() - t)));
+    });
+  }
   async time<T>(step: string, fn: () => Promise<T>): Promise<T> {
-    const t = this.now();
-    try {
-      return await fn();
-    } finally {
-      this.add(step, this.now() - t);
-    }
+    return Effect.runPromise(this.timeEffect(step, port(fn)));
   }
   timeSync<T>(step: string, fn: () => T): T {
     const t = this.now();
@@ -173,6 +210,116 @@ export class HeadTrees {
   private readonly heads = new Map<string, { paths: ReadonlySet<string>; root: Promise<string> }>();
   /** Per head SHA: paths the tarball held as symlinks, hard links or other non-regular entries (never extracted). */
   private readonly specials = new Map<string, Set<string>>();
+  private readonly runExtract = Effect.fn("hygiene.headTrees.extract")(function* (
+    trees: HeadTrees,
+    sha: string,
+    paths?: ReadonlySet<string>,
+    dir?: string,
+    checkout?: ArchiveCheckout,
+  ): Effect.fn.Return<string, unknown> {
+    const targetDir = dir ?? join(trees.scratch, `tree-${sha}-${randomUUID()}`);
+    return yield* Effect.gen(function* () {
+      yield* Effect.try({ try: () => mkdirSync(targetDir, { recursive: true }), catch: (e) => e });
+      const t = trees.times;
+      const single = paths?.size === 1 ? paths.values().next().value : undefined;
+      const eligibleSingle = single && single.length <= 512 && /^[a-f0-9]{40}$/.test(sha)
+        && safeRelative(`repo/${single}`) === single;
+      if (eligibleSingle && trees.headFiles) {
+        const bytes = trees.headFiles.get(sha, single);
+        if (bytes) {
+          yield* Effect.try({
+            try: () => {
+              const abs = join(targetDir, single);
+              mkdirSync(dirname(abs), { recursive: true });
+              writeFileSync(abs, bytes);
+            },
+            catch: (e) => e,
+          });
+          t?.count("head_file_cached");
+          return targetDir;
+        }
+      }
+      if (eligibleSingle && typeof trees.gh.getHeadFile === "function") {
+        const fetchHeadFile = port(() => trees.gh.getHeadFile(sha, single));
+        const timedHeadFile = t ? t.timeEffect("head_file", fetchHeadFile) : fetchHeadFile;
+        const bytes = yield* timedHeadFile.pipe(
+          Effect.catchIf(
+            (error) => !(error instanceof RateLimitedError || error instanceof BudgetExhaustedError),
+            () => Effect.succeed(undefined),
+          ),
+        );
+        if (bytes) {
+          yield* Effect.try({
+            try: () => {
+              const abs = join(targetDir, single);
+              mkdirSync(dirname(abs), { recursive: true });
+              writeFileSync(abs, bytes);
+            },
+            catch: (e) => e,
+          });
+          trees.specials.set(sha, new Set());
+          trees.headFiles?.rememberBytes(sha, single, bytes);
+          t?.count("head_file_api");
+          return targetDir;
+        }
+      }
+      t?.count("archives");
+      const download = port(() => trees.gh.downloadArchive(sha));
+      const a = yield* (t ? t.timeEffect("archive", download) : download);
+      // Includes streamed transfer and decompression even when we only write changed files.
+      const unpack = port(() => extractTarGz(a.body, targetDir, trees.limits, paths, checkout?.add.bind(checkout)));
+      const r = yield* (t ? t.timeEffect(paths ? "extract_head" : "extract", unpack) : unpack);
+      trees.specials.set(sha, new Set(r.special));
+      if (eligibleSingle && trees.headFiles && r.files === 1 && !r.special.includes(single)) {
+        yield* Effect.try({
+          try: () => trees.headFiles!.remember(sha, single, join(targetDir, single)),
+          catch: (e) => e,
+        });
+      }
+      return targetDir;
+    }).pipe(
+      Effect.onExit((exit) =>
+        Exit.isFailure(exit)
+          ? Effect.sync(() => rmSync(targetDir, { recursive: true, force: true }))
+          : Effect.void,
+      ),
+    );
+  });
+
+  private readonly runLoadValidationRepo = Effect.fn("hygiene.headTrees.loadValidationRepo")(
+    function* (
+      trees: HeadTrees,
+      sha: string,
+      issues: Issue[],
+      cache?: RecordCache,
+    ): Effect.fn.Return<ReturnType<typeof loadRepo>, unknown, Scope.Scope> {
+      const existing = trees.roots.get(sha);
+      if (existing) {
+        const dir = yield* port(() => existing);
+        const load = () => loadRepo(dir, issues, cache, undefined, undefined);
+        return yield* Effect.try({
+          try: () => (trees.times ? trees.times.timeSync("load", load) : load()),
+          catch: (e) => e,
+        });
+      }
+      const { dir, checkout } = yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const targetDir = join(trees.scratch, `validation-${randomUUID()}`);
+          return { dir: targetDir, checkout: new ArchiveCheckout(targetDir) };
+        }),
+        ({ dir: targetDir }) => Effect.sync(() => rmSync(targetDir, { recursive: true, force: true })),
+      );
+      yield* trees.extractEffect(sha, undefined, dir, checkout);
+      trees.times?.count(checkout.source ? "tree_memory" : "tree_spill");
+      const load = () => loadRepo(dir, issues, cache, undefined, checkout.source);
+      return yield* Effect.try({
+        try: () => (trees.times ? trees.times.timeSync("load", load) : load()),
+        catch: (e) => e,
+      });
+    },
+    Effect.scoped,
+  );
+
   constructor(
     private readonly gh: GitHubClient,
     private readonly scratch = tmpdir(),
@@ -181,84 +328,31 @@ export class HeadTrees {
     private readonly headFiles?: HeadFileCache,
   ) {}
 
-  private async extract(sha: string, paths?: ReadonlySet<string>, dir = join(this.scratch, `tree-${sha}-${randomUUID()}`), checkout?: ArchiveCheckout): Promise<string> {
-    mkdirSync(dir, { recursive: true });
-    try {
-      const t = this.times;
-      const single = paths?.size === 1 ? paths.values().next().value : undefined;
-      const eligibleSingle = single && single.length <= 512 && /^[a-f0-9]{40}$/.test(sha)
-        && safeRelative(`repo/${single}`) === single;
-      if (eligibleSingle && this.headFiles) {
-        const bytes = this.headFiles.get(sha, single);
-        if (bytes) {
-          const abs = join(dir, single);
-          mkdirSync(dirname(abs), { recursive: true });
-          writeFileSync(abs, bytes);
-          t?.count("head_file_cached");
-          return dir;
-        }
-      }
-      if (eligibleSingle && typeof this.gh.getHeadFile === "function") {
-        let bytes: Buffer | undefined;
-        try {
-          bytes = t ? await t.time("head_file", () => this.gh.getHeadFile(sha, single)) : await this.gh.getHeadFile(sha, single);
-        } catch (error) {
-          if (error instanceof RateLimitedError || error instanceof BudgetExhaustedError) throw error;
-        }
-        if (bytes) {
-          const abs = join(dir, single);
-          mkdirSync(dirname(abs), { recursive: true });
-          writeFileSync(abs, bytes);
-          this.specials.set(sha, new Set());
-          this.headFiles?.rememberBytes(sha, single, bytes);
-          t?.count("head_file_api");
-          return dir;
-        }
-      }
-      t?.count("archives");
-      const a = t ? await t.time("archive", () => this.gh.downloadArchive(sha)) : await this.gh.downloadArchive(sha);
-      // Includes streamed transfer and decompression even when we only write changed files.
-      const unpack = () => extractTarGz(a.body, dir, this.limits, paths, checkout?.add.bind(checkout));
-      const r = t ? await t.time(paths ? "extract_head" : "extract", unpack) : await unpack();
-      this.specials.set(sha, new Set(r.special));
-      if (eligibleSingle && this.headFiles && r.files === 1 && !r.special.includes(single)) {
-        this.headFiles.remember(sha, single, join(dir, single));
-      }
-      return dir;
-    } catch (error) {
-      rmSync(dir, { recursive: true, force: true });
-      throw error;
-    }
+  private extractEffect(sha: string, paths?: ReadonlySet<string>, dir?: string, checkout?: ArchiveCheckout): Effect.Effect<string, unknown> {
+    return this.runExtract(this, sha, paths, dir, checkout);
+  }
+
+  /** Effect workflow that loads a validation repo for `sha` with scoped scratch-directory cleanup. */
+  loadValidationRepoEffect(sha: string, issues: Issue[], cache?: RecordCache): Effect.Effect<ReturnType<typeof loadRepo>, unknown> {
+    return this.runLoadValidationRepo(this, sha, issues, cache);
   }
 
   /** A complete head already on disk (e.g. a conflict) needs no second download. */
   async loadValidationRepo(sha: string, issues: Issue[], cache?: RecordCache) {
-    const existing = this.roots.get(sha);
-    const dir = existing ? await existing : join(this.scratch, `validation-${randomUUID()}`);
-    const checkout = existing ? undefined : new ArchiveCheckout(dir);
-    try {
-      if (checkout) {
-        await this.extract(sha, undefined, dir, checkout);
-        this.times?.count(checkout.source ? "tree_memory" : "tree_spill");
-      }
-      const load = () => loadRepo(dir, issues, cache, undefined, checkout?.source);
-      return this.times ? this.times.timeSync("load", load) : load();
-    } finally {
-      if (checkout) rmSync(dir, { recursive: true, force: true });
-    }
+    return Effect.runPromise(this.loadValidationRepoEffect(sha, issues, cache));
   }
 
   /** Only full roots can serve merged-tree validation, even for an already inspected PR head. */
   root(sha: string): Promise<string> {
     let p = this.roots.get(sha);
-    if (!p) this.roots.set(sha, (p = this.extract(sha)));
+    if (!p) this.roots.set(sha, (p = Effect.runPromise(this.extractEffect(sha))));
     return p;
   }
 
   /** PR metadata and contents only need the changed paths, not a second complete checkout. */
   async prepareHead(sha: string, paths: ReadonlySet<string>): Promise<void> {
     if (!paths.size || this.roots.has(sha) || this.heads.has(sha)) return;
-    const root = this.extract(sha, paths);
+    const root = Effect.runPromise(this.extractEffect(sha, paths));
     this.heads.set(sha, { paths, root });
     await root;
   }
@@ -287,6 +381,8 @@ export class HeadTrees {
     this.specials.clear();
   }
 }
+
+const defaultLoadValidationRepo = HeadTrees.prototype.loadValidationRepo;
 
 function isBinary(abs: string): boolean {
   const b = readFileSync(abs).subarray(0, 8000);
@@ -333,10 +429,14 @@ export class TreeValidation {
   }
 }
 
-/** `validate` on the tree at `sha` with the TRUSTED policy and roster; issues restricted to changed paths. */
-export async function validateHeadTree(
-  trees: HeadTrees, trusted: TrustedConfig, sha: string, paths: string[], o: { tiers?: ReadonlyMap<number, Tier>; memo?: TreeValidation } = {},
-): Promise<Issue[]> {
+/** Effect workflow for `validateHeadTree`: validates the tree at `sha` with the trusted policy and roster. */
+export const validateHeadTreeEffect = Effect.fn("hygiene.validateHeadTree")(function* (
+  trees: HeadTrees,
+  trusted: TrustedConfig,
+  sha: string,
+  paths: string[],
+  o: { tiers?: ReadonlyMap<number, Tier>; memo?: TreeValidation } = {},
+): Effect.fn.Return<Issue[], unknown> {
   const t = trees.times;
   const memo = o.memo;
   const known = memo?.get(sha, trusted, o.tiers);
@@ -346,12 +446,27 @@ export async function validateHeadTree(
   }
   const issues: Issue[] = [];
   const cache = memo?.records;
-  const repo = await trees.loadValidationRepo(sha, issues, cache);
+  const repo = yield* (
+    trees.loadValidationRepo === defaultLoadValidationRepo
+      ? trees.loadValidationRepoEffect(sha, issues, cache)
+      : port(() => trees.loadValidationRepo(sha, issues, cache))
+  );
   repo.governance = trusted.governance;
   const check = () => validateContent(repo, trusted.policy, { tiers: o.tiers, cache });
-  issues.push(...(t ? t.timeSync("validate", check) : check()));
+  const validated = yield* Effect.try({
+    try: () => (t ? t.timeSync("validate", check) : check()),
+    catch: (e) => e,
+  });
+  issues.push(...validated);
   memo?.set(sha, trusted, issues, o.tiers);
   return keepTreeIssues(issues, paths);
+});
+
+/** `validate` on the tree at `sha` with the TRUSTED policy and roster; issues restricted to changed paths. */
+export async function validateHeadTree(
+  trees: HeadTrees, trusted: TrustedConfig, sha: string, paths: string[], o: { tiers?: ReadonlyMap<number, Tier>; memo?: TreeValidation } = {},
+): Promise<Issue[]> {
+  return Effect.runPromise(validateHeadTreeEffect(trees, trusted, sha, paths, o));
 }
 
 /** What merging the PR into its base gives: GitHub's test merge commit, a conflict, or a PR that is no longer open. */
@@ -372,6 +487,35 @@ export class MergeResultPendingError extends Error {
   }
 }
 
+/** Effect workflow for `resolveMergeResult`: polls GitHub's test merge commit using `Schedule` until ready or exhausted. */
+export const resolveMergeResultEffect = Effect.fn("hygiene.resolveMergeResult")(function* (
+  gh: GitHubClient,
+  number: number,
+  headSha: string,
+  o: MergeResultOptions = {},
+): Effect.fn.Return<MergeResult, unknown> {
+  const attempts = Math.ceil(o.attempts ?? 8);
+  if (!(attempts > 0)) return yield* Effect.fail(new MergeResultPendingError(number));
+  const read = Effect.gen(function* (): Effect.gen.Return<MergeResult | undefined, unknown> {
+    const p = yield* port(() => gh.getPr(number));
+    if (p.state !== "open") return { state: "closed" };
+    if (p.head.sha !== headSha) return yield* Effect.fail(new Error("hygiene: PR head changed during evaluation"));
+    if (p.mergeable === false) return { state: "conflict" };
+    const sha = p.merge_commit_sha;
+    if (p.mergeable !== true || typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) return undefined;
+    const parents = yield* port(() => gh.getCommitParents(sha));
+    if (parents.length === 2 && parents[1] === headSha) return { state: "merged", sha };
+    return undefined;
+  });
+  const poll = Schedule.recurs(attempts - 1).pipe(
+    Schedule.while(({ input }) => input === undefined),
+    Schedule.tap(() => retryDelay(o.delayMs ?? 3000, o.sleep)),
+  );
+  const result = yield* Effect.repeat(read, { schedule: poll });
+  if (!result) return yield* Effect.fail(new MergeResultPendingError(number));
+  return result;
+});
+
 /**
  * The commit GitHub built by merging the PR head into its base (`merge_commit_sha`, the tip of
  * `refs/pull/<n>/merge`): the tree CI's `check` job runs on. It is used only when it is a merge of this head: two
@@ -382,27 +526,26 @@ export class MergeResultPendingError extends Error {
  * reads this throws MergeResultPendingError. It never falls back to the bare head tree.
  */
 export async function resolveMergeResult(gh: GitHubClient, number: number, headSha: string, o: MergeResultOptions = {}): Promise<MergeResult> {
-  const attempts = Math.ceil(o.attempts ?? 8);
-  if (!(attempts > 0)) throw new MergeResultPendingError(number);
-  const read = Effect.gen(function* (): Effect.gen.Return<MergeResult | undefined, unknown> {
-    const p = yield* Effect.tryPromise({ try: () => gh.getPr(number), catch: (e) => e });
-    if (p.state !== "open") return { state: "closed" };
-    if (p.head.sha !== headSha) return yield* Effect.fail(new Error("hygiene: PR head changed during evaluation"));
-    if (p.mergeable === false) return { state: "conflict" };
-    const sha = p.merge_commit_sha;
-    if (p.mergeable !== true || typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) return undefined;
-    const parents = yield* Effect.tryPromise({ try: () => gh.getCommitParents(sha), catch: (e) => e });
-    if (parents.length === 2 && parents[1] === headSha) return { state: "merged", sha };
-    return undefined;
-  });
-  const poll = Schedule.recurs(attempts - 1).pipe(
-    Schedule.while(({ input }) => input === undefined),
-    Schedule.tap(() => retryDelay(o.delayMs ?? 3000, o.sleep)),
-  );
-  const result = await runHttpClient(Effect.repeat(read, { schedule: poll }));
-  if (!result) throw new MergeResultPendingError(number);
-  return result;
+  return runHttpClient(resolveMergeResultEffect(gh, number, headSha, o));
 }
+
+/** Effect workflow for `validateMergeTree`: validates either the merge group commit or resolved PR merge tree. */
+export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(function* (
+  gh: GitHubClient,
+  trees: HeadTrees,
+  trusted: TrustedConfig,
+  pr: { number: number; head_sha: string },
+  paths: string[],
+  o: MergeResultOptions & { groupSha?: string; tiers?: ReadonlyMap<number, Tier>; memo?: TreeValidation } = {},
+): Effect.fn.Return<Issue[], unknown> {
+  const v = { tiers: o.tiers, memo: o.memo };
+  if (o.groupSha) return yield* validateHeadTreeEffect(trees, trusted, o.groupSha, paths, v);
+  const merge = yield* resolveMergeResultEffect(gh, pr.number, pr.head_sha, o);
+  if (merge.state === "merged") return yield* validateHeadTreeEffect(trees, trusted, merge.sha, paths, v);
+  const issues = yield* validateHeadTreeEffect(trees, trusted, pr.head_sha, paths, v);
+  if (merge.state === "conflict") issues.push(err("merge", "tree.merge-conflict", "the PR conflicts with its base, so the merged tree cannot be validated; update the branch"));
+  return issues;
+});
 
 /**
  * `validate` on the MERGED tree (ADR 0016: tree-wide rules such as `follow-up.rate-limit` and duplicates apply to
@@ -416,13 +559,7 @@ export async function validateMergeTree(
   gh: GitHubClient, trees: HeadTrees, trusted: TrustedConfig, pr: { number: number; head_sha: string }, paths: string[],
   o: MergeResultOptions & { groupSha?: string; tiers?: ReadonlyMap<number, Tier>; memo?: TreeValidation } = {},
 ): Promise<Issue[]> {
-  const v = { tiers: o.tiers, memo: o.memo };
-  if (o.groupSha) return validateHeadTree(trees, trusted, o.groupSha, paths, v);
-  const merge = await resolveMergeResult(gh, pr.number, pr.head_sha, o);
-  if (merge.state === "merged") return validateHeadTree(trees, trusted, merge.sha, paths, v);
-  const issues = await validateHeadTree(trees, trusted, pr.head_sha, paths, v);
-  if (merge.state === "conflict") issues.push(err("merge", "tree.merge-conflict", "the PR conflicts with its base, so the merged tree cannot be validated; update the branch"));
-  return issues;
+  return runHttpClient(validateMergeTreeEffect(gh, trees, trusted, pr, paths, o));
 }
 
 /**
@@ -439,6 +576,24 @@ export function keepTreeIssues(issues: Issue[], paths: string[]): Issue[] {
 /** Extra attempts for a check-run post that failed without an HTTP response. */
 export const POST_NETWORK_RETRIES = 3;
 
+/** Effect workflow that posts a completed check run with exponential retry on connection-level TypeError failures. */
+export const postCheckRunEffect = Effect.fn("hygiene.github.postCheckRun")(function* (
+  gh: Pick<GitHubClient, "createCheckRun">,
+  run: Parameters<GithubPort["postCheckRun"]>[0],
+): Effect.fn.Return<void, unknown> {
+  const completedAt = new Date(yield* Clock.currentTimeMillis).toISOString();
+  const body = { ...run, status: "completed" as const, completed_at: completedAt };
+  // A connection-level failure ("fetch failed": no HTTP response) is retried. Without this, one dropped connection
+  // lost a merge group's result and the queue waited out check_response_timeout (2026-12-13). A duplicate completed
+  // run is harmless: GitHub reads the newest run of a name. HTTP errors (rate limits, 4xx, 5xx) are not retried here.
+  const post = port(() => gh.createCheckRun(body, { noRetry: true }));
+  yield* Effect.retry(post, {
+    schedule: Schedule.exponential(250),
+    times: POST_NETWORK_RETRIES,
+    while: (e) => e instanceof TypeError,
+  });
+});
+
 export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: TrustedConfig, event: NormalizedEvent): GithubPort {
   const pulls = new Map<number, Promise<GhPull>>();
   const pull = (n: number) => {
@@ -446,120 +601,144 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
     if (!p) pulls.set(n, (p = gh.getPr(n)));
     return p;
   };
+  const pullEffect = (n: number) => port(() => pull(n));
   const maintainers = new Set(trusted.governance.maintainers.map((m) => m.id));
+
+  const getPrEffect = Effect.fn("hygiene.github.getPr")(function* (n: number): Effect.fn.Return<PrDetails, unknown> {
+    const p = yield* pullEffect(n);
+    const sameRepository = p.head.repo?.full_name?.toLowerCase() === gh.repo.toLowerCase();
+    const { author_id, author_login } = effectivePrAuthor({
+      targetRepo: gh.repo,
+      user: p.user,
+      headRepoFullName: p.head.repo?.full_name,
+      headRepoOwner: p.head.repo?.owner,
+    });
+    return { number: p.number, head_sha: p.head.sha, head_ref: p.head.ref, sameRepository, title: p.title, body: p.body, author_id, author_login, state: p.state, changed_files: p.changed_files };
+  });
+
+  const listCommitsEffect = Effect.fn("hygiene.github.listCommits")(function* (n: number): Effect.fn.Return<CommitInput[], unknown> {
+    const commits = yield* port(() => gh.listPrCommits(n));
+    return commits.map((c) => ({ sha: c.sha, message: c.commit.message }));
+  });
+
+  const listFilesEffect = Effect.fn("hygiene.github.listFiles")(function* (n: number): Effect.fn.Return<PrFile[], unknown> {
+    const p = yield* pullEffect(n);
+    const files = yield* port(() => gh.listPrFiles(n));
+    // Only a known conflict needs the complete head tree for validation; unresolved PRs
+    // usually resolve to a test merge, and fall back to loadValidationRepo if they conflict.
+    if (event.merge_group || p.mergeable !== false) {
+      yield* port(() => trees.prepareHead(p.head.sha, new Set(files.filter((f) => f.status !== "removed").map((f) => f.filename))));
+    }
+    const out: PrFile[] = [];
+    for (const f of files) {
+      const status = STATUS[f.status] ?? "modified";
+      const entry: PrFile = { path: f.filename, status };
+      if (status === "renamed" && f.previous_filename) entry.previous = f.previous_filename;
+      if (status !== "removed") {
+        const local = yield* port(() => trees.file(p.head.sha, f.filename));
+        if (local) {
+          entry.bytes = local.size;
+          entry.binary = yield* Effect.try({ try: () => isBinary(local.abs), catch: (e) => e });
+        } else {
+          entry.tree = (yield* port(() => trees.isSpecial(p.head.sha, f.filename))) ? "special" : "missing";
+        }
+      }
+      out.push(entry);
+    }
+    return out;
+  });
+
+  const readFileEffect = Effect.fn("hygiene.github.readFile")(function* (sha: string, path: string): Effect.fn.Return<string | undefined, unknown> {
+    const local = yield* port(() => trees.file(sha, path));
+    if (!local) return undefined;
+    return yield* Effect.try({
+      try: () => (isBinary(local.abs) ? undefined : readFileSync(local.abs, "utf8")),
+      catch: (e) => e,
+    });
+  });
+
+  const listApprovalsEffect = Effect.fn("hygiene.github.listApprovals")(function* (n: number): Effect.fn.Return<{ user_id: number }[], unknown> {
+    const p = yield* pullEffect(n);
+    // Latest decisive review per user; only approvals of the current head commit count.
+    const last = new Map<number, { state: string; commit_id: string }>();
+    for (const r of yield* port(() => gh.listReviews(n))) {
+      if (!r.user || r.state === "COMMENTED" || r.state === "PENDING") continue;
+      last.set(r.user.id, { state: r.state, commit_id: r.commit_id });
+    }
+    return [...last.entries()].filter(([, r]) => r.state === "APPROVED" && r.commit_id === p.head.sha).map(([user_id]) => ({ user_id }));
+  });
+
+  const prsForMergeGroupEffect = Effect.fn("hygiene.github.prsForMergeGroup")(function* (headSha: string): Effect.fn.Return<number[], unknown> {
+    const mg = event.merge_group;
+    const nums = new Set<number>();
+    const m = /\/pr-(\d+)-[0-9a-f]+$/.exec(mg?.head_ref ?? "");
+    if (m) nums.add(Number(m[1]));
+    const baseSha = mg?.base_sha;
+    if (baseSha) {
+      const cmp = yield* port(() => gh.compareCommits(baseSha, headSha));
+      for (const c of cmp.commits) {
+        const t = /\(#(\d+)\)\s*$/.exec(c.commit.message.split("\n")[0] ?? "");
+        if (t) nums.add(Number(t[1]));
+      }
+    }
+    return [...nums].sort((a, b) => a - b);
+  });
+
+  const queueHeadChangedEffect = Effect.fn("hygiene.github.queueHeadChanged")(function* (n: number, groupSha: string): Effect.fn.Return<boolean, unknown> {
+    // Only the group's own pull request: the pull requests ahead of it in a batch are judged by their own groups.
+    const own = /(?:^|\/)pr-([1-9]\d*)-[0-9a-f]{40}$/.exec(event.merge_group?.head_ref ?? event.workflow_run?.head_branch ?? "");
+    if (!own || Number(own[1]) !== n) return false;
+    return yield* Effect.gen(function* () {
+      const p = yield* pullEffect(n);
+      const files = yield* port(() => gh.listPrFiles(n));
+      if (p.changed_files === undefined || files.length < p.changed_files) return false;
+      return (yield* port(() => queuedHead(gh, groupSha, files))) === "changed";
+    }).pipe(
+      // Any failed read other than BudgetExhaustedError leaves the question open. The gate's other rules still
+      // decide; this one never blocks the queue on its own failure.
+      Effect.catchIf((e) => !(e instanceof BudgetExhaustedError), () => Effect.succeed(false)),
+    );
+  });
+
+  const setLabelsEffect = Effect.fn("hygiene.github.setLabels")(function* (
+    n: number,
+    change: { add: string[]; remove: string[] },
+  ): Effect.fn.Return<void, unknown> {
+    const p = yield* pullEffect(n);
+    const current = new Set((p.labels ?? []).map((l) => l.name));
+    const add = change.add.filter((l) => appLabel(l) && !current.has(l));
+    yield* port(() => gh.addLabels(n, add));
+    const removals = change.remove.filter((l) => appLabel(l) && current.has(l));
+    yield* Effect.forEach(removals, (l) => port(() => gh.removeLabel(n, l)), { discard: true });
+  });
+
+  const closeEffect = Effect.fn("hygiene.github.close")(function* (n: number): Effect.fn.Return<void, unknown> {
+    // The reason code is in the shrincs-gate check-run output (REQ-742); no comment is posted (REQ-762).
+    yield* port(() => gh.closePr(n));
+  });
+
+  const listOpenPrsByAuthorEffect = Effect.fn("hygiene.github.listOpenPrsByAuthor")(function* (
+    login: string,
+    label: string,
+  ): Effect.fn.Return<number[], unknown> {
+    return appLabel(label) && LOGIN.test(login) ? yield* port(() => gh.listOpenPrNumbers(login, label)) : [];
+  });
+
   return {
-    async getPr(n): Promise<PrDetails> {
-      const p = await pull(n);
-      const sameRepository = p.head.repo?.full_name?.toLowerCase() === gh.repo.toLowerCase();
-      const { author_id, author_login } = effectivePrAuthor({
-        targetRepo: gh.repo,
-        user: p.user,
-        headRepoFullName: p.head.repo?.full_name,
-        headRepoOwner: p.head.repo?.owner,
-      });
-      return { number: p.number, head_sha: p.head.sha, head_ref: p.head.ref, sameRepository, title: p.title, body: p.body, author_id, author_login, state: p.state, changed_files: p.changed_files };
-    },
-    async listCommits(n): Promise<CommitInput[]> {
-      return (await gh.listPrCommits(n)).map((c) => ({ sha: c.sha, message: c.commit.message }));
-    },
-    async listFiles(n): Promise<PrFile[]> {
-      const p = await pull(n);
-      const files = await gh.listPrFiles(n);
-      // Only a known conflict needs the complete head tree for validation; unresolved PRs
-      // usually resolve to a test merge, and fall back to loadValidationRepo if they conflict.
-      if (event.merge_group || p.mergeable !== false) {
-        await trees.prepareHead(p.head.sha, new Set(files.filter((f) => f.status !== "removed").map((f) => f.filename)));
-      }
-      const out: PrFile[] = [];
-      for (const f of files) {
-        const status = STATUS[f.status] ?? "modified";
-        const entry: PrFile = { path: f.filename, status };
-        if (status === "renamed" && f.previous_filename) entry.previous = f.previous_filename;
-        if (status !== "removed") {
-          const local = await trees.file(p.head.sha, f.filename);
-          if (local) {
-            entry.bytes = local.size;
-            entry.binary = isBinary(local.abs);
-          } else entry.tree = (await trees.isSpecial(p.head.sha, f.filename)) ? "special" : "missing";
-        }
-        out.push(entry);
-      }
-      return out;
-    },
-    async readFile(sha, path) {
-      const local = await trees.file(sha, path);
-      if (!local || isBinary(local.abs)) return undefined;
-      return readFileSync(local.abs, "utf8");
-    },
-    async listApprovals(n) {
-      const p = await pull(n);
-      // Latest decisive review per user; only approvals of the current head commit count.
-      const last = new Map<number, { state: string; commit_id: string }>();
-      for (const r of await gh.listReviews(n)) {
-        if (!r.user || r.state === "COMMENTED" || r.state === "PENDING") continue;
-        last.set(r.user.id, { state: r.state, commit_id: r.commit_id });
-      }
-      return [...last.entries()].filter(([, r]) => r.state === "APPROVED" && r.commit_id === p.head.sha).map(([user_id]) => ({ user_id }));
-    },
-    async prsForMergeGroup(headSha) {
-      const mg = event.merge_group;
-      const nums = new Set<number>();
-      const m = /\/pr-(\d+)-[0-9a-f]+$/.exec(mg?.head_ref ?? "");
-      if (m) nums.add(Number(m[1]));
-      if (mg?.base_sha) {
-        const cmp = await gh.compareCommits(mg.base_sha, headSha);
-        for (const c of cmp.commits) {
-          const t = /\(#(\d+)\)\s*$/.exec(c.commit.message.split("\n")[0] ?? "");
-          if (t) nums.add(Number(t[1]));
-        }
-      }
-      return [...nums].sort((a, b) => a - b);
-    },
-    async queueHeadChanged(n, groupSha) {
-      // Only the group's own pull request: the pull requests ahead of it in a batch are judged by their own groups.
-      const own = /(?:^|\/)pr-([1-9]\d*)-[0-9a-f]{40}$/.exec(event.merge_group?.head_ref ?? event.workflow_run?.head_branch ?? "");
-      if (!own || Number(own[1]) !== n) return false;
-      try {
-        const p = await pull(n);
-        const files = await gh.listPrFiles(n);
-        if (p.changed_files === undefined || files.length < p.changed_files) return false;
-        return await queuedHead(gh, groupSha, files) === "changed";
-      } catch (e) {
-        if (e instanceof BudgetExhaustedError) throw e;
-        // Any other failed read leaves the question open. The gate's other rules still decide; this one never
-        // blocks the queue on its own failure.
-        return false;
-      }
-    },
+    getPr: (n) => Effect.runPromise(getPrEffect(n)),
+    listCommits: (n) => Effect.runPromise(listCommitsEffect(n)),
+    listFiles: (n) => Effect.runPromise(listFilesEffect(n)),
+    readFile: (sha, path) => Effect.runPromise(readFileEffect(sha, path)),
+    listApprovals: (n) => Effect.runPromise(listApprovalsEffect(n)),
+    prsForMergeGroup: (headSha) => Effect.runPromise(prsForMergeGroupEffect(headSha)),
+    queueHeadChanged: (n, groupSha) => Effect.runPromise(queueHeadChangedEffect(n, groupSha)),
     async isMaintainer(userId) {
       return maintainers.has(userId);
     },
-    async postCheckRun(run) {
-      const body = { ...run, status: "completed" as const, completed_at: new Date().toISOString() };
-      // A connection-level failure ("fetch failed": no HTTP response) is retried. Without this, one dropped connection
-      // lost a merge group's result and the queue waited out check_response_timeout (2026-12-13). A duplicate completed
-      // run is harmless: GitHub reads the newest run of a name. HTTP errors (rate limits, 4xx, 5xx) are not retried here.
-      const post = Effect.tryPromise({ try: () => gh.createCheckRun(body, { noRetry: true }), catch: (e) => e });
-      await Effect.runPromise(Effect.retry(post, {
-        schedule: Schedule.exponential(250),
-        times: POST_NETWORK_RETRIES,
-        while: (e) => e instanceof TypeError,
-      }));
-    },
-    async setLabels(n, change) {
-      const p = await pull(n);
-      const current = new Set((p.labels ?? []).map((l) => l.name));
-      const add = change.add.filter((l) => appLabel(l) && !current.has(l));
-      await gh.addLabels(n, add);
-      for (const l of change.remove) if (appLabel(l) && current.has(l)) await gh.removeLabel(n, l);
-    },
-    async close(n) {
-      // The reason code is in the shrincs-gate check-run output (REQ-742); no comment is posted (REQ-762).
-      await gh.closePr(n);
-    },
-    async listOpenPrsByAuthor(login, label) {
-      return appLabel(label) && LOGIN.test(login) ? gh.listOpenPrNumbers(login, label) : [];
-    },
+    postCheckRun: (run) => Effect.runPromise(postCheckRunEffect(gh, run)),
+    setLabels: (n, change) => Effect.runPromise(setLabelsEffect(n, change)),
+    close: (n) => Effect.runPromise(closeEffect(n)),
+    listOpenPrsByAuthor: (login, label) => Effect.runPromise(listOpenPrsByAuthorEffect(login, label)),
   };
 }
 
@@ -577,18 +756,38 @@ export interface SnapshotPerson {
 /** People from the public API snapshot, cached for `ttlMs` (the API has no per-person internal route yet). */
 export class PeopleCache {
   private cached: { at: number; people: Map<number, SnapshotPerson> } | undefined;
+  private readonly runGet = Effect.fn("hygiene.peopleCache.get")(function* (
+    cache: PeopleCache,
+    api: TaskApiClient,
+    sleep?: Sleep,
+    waits: readonly number[] = LEASE_RETRY_WAITS_MS,
+  ): Effect.fn.Return<Map<number, SnapshotPerson>, unknown> {
+    if (cache.cached && cache.now() - cache.cached.at < cache.ttlMs) return cache.cached.people;
+    const snap = yield* verifyLeasePatientlyEffect(
+      () => api.publicGet<{ people?: SnapshotPerson[] }>("/api/v1/snapshot"),
+      sleep,
+      waits,
+    );
+    const people = new Map((snap.people ?? []).map((p) => [p.id, p]));
+    cache.cached = { at: cache.now(), people };
+    return people;
+  });
   constructor(
     private readonly ttlMs = 60_000,
     private readonly now: () => number = Date.now,
   ) {}
+
+  /** Effect workflow that reads and caches the public people snapshot with patient retry. */
+  getEffect(api: TaskApiClient, sleep?: Sleep, waits: readonly number[] = LEASE_RETRY_WAITS_MS): Effect.Effect<Map<number, SnapshotPerson>, unknown> {
+    return this.runGet(this, api, sleep, waits);
+  }
+
   async get(api: TaskApiClient, sleep?: Sleep, waits: readonly number[] = LEASE_RETRY_WAITS_MS): Promise<Map<number, SnapshotPerson>> {
-    if (this.cached && this.now() - this.cached.at < this.ttlMs) return this.cached.people;
-    const snap = await verifyLeasePatiently(() => api.publicGet<{ people?: SnapshotPerson[] }>("/api/v1/snapshot"), sleep, waits);
-    const people = new Map((snap.people ?? []).map((p) => [p.id, p]));
-    this.cached = { at: this.now(), people };
-    return people;
+    return runHttpClient(this.getEffect(api, sleep, waits));
   }
 }
+
+const defaultPeopleCacheGet = PeopleCache.prototype.get;
 
 const NOREPLY = /^(?:(\d+)\+)?([A-Za-z0-9-]+)@users\.noreply\.github\.com$/i;
 
@@ -658,46 +857,73 @@ export async function verifyLeasePatiently<T>(lookup: () => Promise<T>, sleep?: 
 
 export function makeTaskApiPort(api: TaskApiClient, gh: GitHubClient, people: PeopleCache, trusted: TrustedConfig, event: NormalizedEvent, sleep?: Sleep): TaskApiPort {
   const maintainers = new Set(trusted.governance.maintainers.map((m) => m.id));
+  const readPeopleEffect = () => (
+    people.get === defaultPeopleCacheGet
+      ? people.getEffect(api, sleep)
+      : port(() => people.get(api, sleep))
+  );
+
+  const postEventEffect = Effect.fn("hygiene.taskApi.postEvent")(function* (
+    ev: Parameters<TaskApiPort["postEvent"]>[0],
+  ): Effect.fn.Return<void, unknown> {
+    // Same webhook delivery → same internal delivery, so redeliveries are no-ops at the API.
+    const delivery = `${event.delivery}-hyg`.replace(/[^A-Za-z0-9-]/g, "-").slice(0, 100);
+    yield* port(() => api.postEvent(ev, delivery));
+  });
+
+  const personEffect = Effect.fn("hygiene.taskApi.person")(function* (
+    id: number,
+  ): Effect.fn.Return<{ tier: Tier; open_prs: number; open_prs_limit?: number }, unknown> {
+    const p = (yield* readPeopleEffect()).get(id);
+    if (!p) return yield* Effect.fail(new PersonNotFoundError(id));
+    // The open-PR cap applies only at admission. Queue reconciliation must not depend on Search.
+    // After a closed PR (the re-run for the author's waiting PRs) the count is read from the issues listing:
+    // the search index may still count the PR that closed a moment ago, and the waiting PR would fail again.
+    const open_prs = event.merge_group || event.workflow_run?.event === "merge_group"
+      ? 0
+      : event.kind === "pull_request.closed" && LOGIN.test(p.login)
+        ? (yield* port(() => gh.listOpenPrNumbers(p.login))).length
+        : yield* port(() => gh.searchIssuesCount(`repo:${gh.repo} is:pr is:open author:${p.login}`)).pipe(
+            Effect.catch(() =>
+              LOGIN.test(p.login)
+                ? port(() => gh.listOpenPrNumbers(p.login)).pipe(Effect.map((nums) => nums.length))
+                : Effect.fail(new Error("open-pr count unavailable")),
+            ),
+          );
+    const tp = p.throughput;
+    const now = yield* Clock.currentTimeMillis;
+    const tpActive = tp && (!tp.expires || Date.parse(tp.expires) > now);
+    const open_prs_limit = tpActive ? tp.limits.open_prs : undefined;
+    return typeof open_prs_limit === "number" ? { tier: p.tier, open_prs, open_prs_limit } : { tier: p.tier, open_prs };
+  });
+
+  const approversEffect = Effect.fn("hygiene.taskApi.approvers")(function* (
+    pr: number,
+    ids: number[],
+    subject?: { author: number; commits: CommitInput[] },
+  ): Effect.fn.Return<{ user_id: number; tier: Tier; involved: boolean }[], unknown> {
+    if (!subject) {
+      // No author context: fail closed for non-maintainers (only maintainer approvals can count).
+      const all = yield* readPeopleEffect();
+      return ids.map((id) => ({ user_id: id, tier: all.get(id)?.tier ?? "T0", involved: !maintainers.has(id) }));
+    }
+    const snapshot = yield* readPeopleEffect().pipe(Effect.catch(() => Effect.succeed(new Map<number, SnapshotPerson>())));
+    const co = coAuthorIds(subject.commits, snapshot);
+    // REQ-813 / ADR 5014: tier + involvement from the Task API. Errors propagate; the handler then counts nothing.
+    const r = yield* port(() => api.approverInvolvement({ pr, author: subject.author, approvers: ids, co_authors: co.filter((id) => id !== subject.author) }));
+    const byId = new Map(r.approvers.map((a) => [a.user_id, a]));
+    return ids.map((id) => {
+      const a = byId.get(id);
+      return { user_id: id, tier: (a?.tier ?? "T0") as Tier, involved: a ? a.involved : true };
+    });
+  });
+
   return {
     async verifyLease(q) {
       return verifyLeasePatiently(() => api.verifyLease(q), sleep);
     },
-    async postEvent(ev) {
-      // Same webhook delivery → same internal delivery, so redeliveries are no-ops at the API.
-      const delivery = `${event.delivery}-hyg`.replace(/[^A-Za-z0-9-]/g, "-").slice(0, 100);
-      await api.postEvent(ev, delivery);
-    },
-    async person(id) {
-      const p = (await people.get(api, sleep)).get(id);
-      if (!p) throw new PersonNotFoundError(id);
-      // The open-PR cap applies only at admission. Queue reconciliation must not depend on Search.
-      // After a closed PR (the re-run for the author's waiting PRs) the count is read from the issues listing:
-      // the search index may still count the PR that closed a moment ago, and the waiting PR would fail again.
-      const open_prs = event.merge_group || event.workflow_run?.event === "merge_group" ? 0
-        : event.kind === "pull_request.closed" && LOGIN.test(p.login) ? (await gh.listOpenPrNumbers(p.login)).length
-        : await gh.searchIssuesCount(`repo:${gh.repo} is:pr is:open author:${p.login}`).catch(async () => {
-          if (LOGIN.test(p.login)) return (await gh.listOpenPrNumbers(p.login)).length;
-          throw new Error("open-pr count unavailable");
-        });
-      const tp = p.throughput;
-      const tpActive = tp && (!tp.expires || Date.parse(tp.expires) > Date.now());
-      const open_prs_limit = tpActive ? tp.limits.open_prs : undefined;
-      return typeof open_prs_limit === "number" ? { tier: p.tier, open_prs, open_prs_limit } : { tier: p.tier, open_prs };
-    },
-    async approvers(pr, ids, subject) {
-      if (!subject) {
-        // No author context: fail closed for non-maintainers (only maintainer approvals can count).
-        const all = await people.get(api, sleep);
-        return ids.map((id) => ({ user_id: id, tier: all.get(id)?.tier ?? "T0", involved: !maintainers.has(id) }));
-      }
-      const co = coAuthorIds(subject.commits, await people.get(api, sleep).catch(() => new Map<number, SnapshotPerson>()));
-      // REQ-813 / ADR 5014: tier + involvement from the Task API. Errors propagate; the handler then counts nothing.
-      const r = await api.approverInvolvement({ pr, author: subject.author, approvers: ids, co_authors: co.filter((id) => id !== subject.author) });
-      const byId = new Map(r.approvers.map((a) => [a.user_id, a]));
-      return ids.map((id) => {
-        const a = byId.get(id);
-        return { user_id: id, tier: (a?.tier ?? "T0") as Tier, involved: a ? a.involved : true };
-      });
-    },
+    postEvent: (ev) => Effect.runPromise(postEventEffect(ev)),
+    person: (id) => runHttpClient(personEffect(id)),
+    approvers: (pr, ids, subject) => runHttpClient(approversEffect(pr, ids, subject)),
   };
 }
