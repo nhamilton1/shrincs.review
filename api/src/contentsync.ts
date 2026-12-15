@@ -53,11 +53,14 @@ export interface ContentFetcher {
 
 /**
  * Credential for public content reads: a fixed token, or a function that returns a current one
- * (optionally exposing `invalidate(token)` so an HTTP 401 drops a stale cached token).
+ * (optionally exposing `getEffect()` for native Effect callers and `invalidate(token)` so an HTTP 401 drops a stale cached token).
  */
 export type ContentReadCredential =
   | string
-  | (((signal: AbortSignal) => Promise<string>) & { invalidate?: (token: string) => void });
+  | (((signal: AbortSignal) => Promise<string>) & {
+      readonly getEffect?: () => Effect.Effect<string, unknown>;
+      readonly invalidate?: (token: string) => void;
+    });
 
 const decodeComparison = HttpClientResponse.schemaBodyJson(Schema.Struct({
   status: Schema.Literals(["ahead", "identical", "behind", "diverged"]),
@@ -154,10 +157,14 @@ export class GitHubContentFetcher implements ContentFetcher {
     const url = `https://api.github.com/repos/${this.repo}/${path}`;
     // Bound the entire body read and release unread responses (including compare 404) immediately.
     const request = Effect.gen(function* () {
-      const token = typeof credential === "function" ? yield* Effect.tryPromise({
-        try: (signal) => credential(signal),
-        catch: () => new Error("GitHub read credential unavailable"),
-      }) : credential;
+      const token = typeof credential === "function"
+        ? yield* (typeof credential.getEffect === "function"
+          ? credential.getEffect().pipe(Effect.mapError(() => new Error("GitHub read credential unavailable")))
+          : Effect.tryPromise({
+              try: (signal) => credential(signal),
+              catch: () => new Error("GitHub read credential unavailable"),
+            }))
+        : credential;
       const headers = {
         Accept: "application/vnd.github+json",
         "User-Agent": "shrincs-review-api",

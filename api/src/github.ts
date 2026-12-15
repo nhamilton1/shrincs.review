@@ -56,9 +56,15 @@ export const GITHUB_TIMEOUT_MS = 10_000;
 
 /**
  * Credential for public reads by login (Recheck tier): a fixed token, or a function that returns a current one
- * (in production a short-lived installation token from `broker-reporter`; ADR 4004 amendment).
+ * (in production a short-lived installation token from `broker-reporter`; ADR 4004 amendment). Optionally exposes
+ * `getEffect()` for native Effect callers and `invalidate(token)` so HTTP 401 responses evict a stale cached token.
  */
-export type ReadCredential = string | ((signal?: AbortSignal) => Promise<string>);
+export type ReadCredential =
+  | string
+  | (((signal?: AbortSignal) => Promise<string>) & {
+      readonly getEffect?: () => Effect.Effect<string, unknown>;
+      readonly invalidate?: (token: string) => void;
+    });
 
 const OAuthValue = Schema.NonEmptyString.check(Schema.isTrimmed());
 // Only an explicit OAuth error may end a poll without a token.
@@ -134,10 +140,21 @@ const readToken = Effect.fn("GitHub.readToken")(function* (credential: ReadCrede
   if (!credential) return yield* new GitHubLookupError({ reason: "github-app-credential-unconfigured" });
   if (typeof credential === "string") return credential;
   const unavailable = () => new GitHubLookupError({ reason: "github-app-credential-unavailable" });
-  const token = yield* Effect.tryPromise({ try: (signal) => credential(signal), catch: unavailable });
+  const token = yield* (typeof credential.getEffect === "function"
+    ? credential.getEffect().pipe(Effect.mapError(unavailable))
+    : Effect.tryPromise({ try: (signal) => credential(signal), catch: unavailable }));
   if (!token) return yield* unavailable();
   return token;
 });
+
+function invalidateReadCredential(credential: ReadCredential | null, token: string): void {
+  if (!token || typeof credential !== "function" || typeof credential.invalidate !== "function") return;
+  try {
+    credential.invalidate(token);
+  } catch {
+    // Best-effort credential invalidation must never mask the HTTP 401 error or leak details.
+  }
+}
 
 const decodeViewer = Effect.fn("GitHub.decodeViewer")(function* (response: typeof GraphQLResponse.Type, login?: string) {
   if (response.errors?.length) {
@@ -297,9 +314,19 @@ export class HttpGitHubClient implements GitHubClient {
   }
 
   fetchUserEffect(login: string, from: Date, to: Date): Effect.Effect<Viewer, ApiError> {
-    return this.runEffect(readToken(this.appToken).pipe(
+    const credential = this.appToken;
+    return this.runEffect(readToken(credential).pipe(
       Effect.timeoutOrElse({ duration: this.timeoutMs, orElse: () => new GitHubLookupError({ reason: "github-app-credential-unavailable" }) }),
-      Effect.flatMap((token) => this.query(token, from, to, login)),
+      Effect.flatMap((token) =>
+        this.query(token, from, to, login).pipe(
+          Effect.tapError((error) => {
+            if (error._tag === "GitHub.RequestError" && error.reason === 401) {
+              invalidateReadCredential(credential, token);
+            }
+            return Effect.void;
+          }),
+        ),
+      ),
     ));
   }
 

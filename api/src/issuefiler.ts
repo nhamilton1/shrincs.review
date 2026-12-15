@@ -53,6 +53,7 @@ function brokerCredential(invoker: Invoker, functionName: string, now: () => num
   return {
     get: Effect.suspend(() => cached && Date.parse(cached.expires_at) - 5 * 60_000 > now() ? Effect.succeed(cached) : refresh),
     invalidate: (used: BrokerToken) => { if (cached === used) cached = undefined; },
+    invalidateToken: (token: string) => { if (cached?.token === token) cached = undefined; },
   };
 }
 
@@ -222,17 +223,23 @@ export async function lambdaInvoker(env: Record<string, string | undefined> = pr
  * `broker-reporter`, cached until 5 minutes before it expires. The API host already may invoke that broker and
  * holds no App key and no long-lived GitHub token (03 §2.1 principle 2). The query reads public data only; the
  * token's `issues: write` scope on the content repository is not used. Throws when the broker gives no token.
+ * Exposes `getEffect()` for native Effect callers and `invalidate(token)` so HTTP 401 responses evict a stale token.
  */
 export function brokerReadToken(invoker: Invoker, functionName: string, now: () => number = Date.now) {
-  const token = Effect.map(brokerCredential(invoker, functionName, now).get, (credential) => credential.token);
-  return async (signal?: AbortSignal) => {
+  const credential = brokerCredential(invoker, functionName, now);
+  const tokenEffect = Effect.map(credential.get, (entry) => entry.token);
+  const read = async (signal?: AbortSignal) => {
     signal?.throwIfAborted();
     try {
-      return await Effect.runPromise(token, { signal });
+      return await Effect.runPromise(tokenEffect, { signal });
     } finally {
       signal?.throwIfAborted();
     }
   };
+  return Object.assign(read, {
+    getEffect: () => tokenEffect,
+    invalidate: (used: string) => { credential.invalidateToken(used); },
+  });
 }
 
 /** On unless ISSUE_FILER=0; needs BROKER_REPORTER_FUNCTION_NAME. Tests build the app without it (createApp). */
