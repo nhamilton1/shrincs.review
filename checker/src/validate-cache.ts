@@ -480,8 +480,10 @@ export async function loadValidatedRepoAsync(
     try {
       const worktreeId = realpathSync(root);
       const contextSha = computeContextSha(root, pinItems, pinBuffers);
-      const nowNs = BigInt(Date.now()) * 1_000_000n;
-      const nowS = Math.floor(Date.now() / 1000);
+      // One clock read for the whole run: L1 `written_ns` and L2 `last_used_s` describe the same instant.
+      const nowMs = Date.now();
+      const nowNs = BigInt(nowMs) * 1_000_000n;
+      const nowS = Math.floor(nowMs / 1000);
 
       // Stream the SQLite JOIN cursor directly into `loaded[]`, statting each candidate synchronously on the fly
       // (avoids 35k async stat Promises, a 35k StatInfo array, and 70k BigInt fields on warm runs).

@@ -104,7 +104,8 @@ describe("one full load at a time across worktrees", () => {
     const { main, wt, lockDir } = cloneWithWorktree();
     const holder = await hold(main);
     expect(JSON.parse(readFileSync(join(lockDir, "slot-0.lock"), "utf8"))).toMatchObject({ pid: holder.pid, root: main });
-    for (const cmd of ["validate", "derive"]) {
+    // atlas and rank-graveyard load the whole repository too
+    for (const cmd of ["validate", "derive", "atlas", "rank-graveyard"]) {
       const r = validate(wt, localEnv({ SHRINCS_VALIDATE_WAIT: "0.5" }), cmd);
       expect(r.status).toBe(SLOT_TIMEOUT_EXIT);
       expect(r.stdout).toBe("");

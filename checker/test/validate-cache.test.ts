@@ -1,6 +1,7 @@
 // Cross-worktree SQLite cache + bounded async loader (validate-cache.ts):
 // verifies L1 stat hits, cross-worktree L2 hits, invalidation on file/policy/pin/symlink changes,
 // strict adapter errors, malformed finding child skipping, corrupt DB fail-open, and CI/env toggles.
+import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -195,5 +196,32 @@ describe("validate-cache", () => {
     const warm = await runCached(root, cacheDir);
     expect(warm.issues).toEqual(ref);
     if (warm.stats) expect(warm.stats.misses).toBe(0);
+  });
+
+  it("reads the clock once per run, so L1 written_ns and L2 last_used_s name the same instant", () => {
+    // bun:sqlite exists only under Bun, so the cached run happens in a Bun child whose clock jumps 1 s per read.
+    const cacheDir = mkdtempSync(join(tmpdir(), "vcache-db-"));
+    dirs.push(cacheDir);
+    const { root } = makeCheckout();
+    const script = `
+      let t = 1_700_000_000_500;
+      Date.now = () => (t += 1000);
+      const { loadPolicy } = await import(${JSON.stringify(join(ROOT, "checker/src/policy.ts"))});
+      const { loadValidatedRepoAsync } = await import(${JSON.stringify(join(ROOT, "checker/src/validate-cache.ts"))});
+      const { Database } = await import("bun:sqlite");
+      const [root, dir] = process.argv.slice(-2);
+      const res = await loadValidatedRepoAsync(root, loadPolicy(root), [], { env: { SHRINCS_VALIDATE_CACHE_DIR: dir } });
+      const db = new Database(dir + "/cache.sqlite", { readonly: true });
+      const written = db.query("SELECT DISTINCT written_ns AS v FROM l1_stat").all().map((r) => Math.floor(Number(BigInt(r.v) / 1_000_000_000n)));
+      const used = db.query("SELECT DISTINCT last_used_s AS v FROM l2_record").all().map((r) => r.v);
+      console.log(JSON.stringify({ stats: res.cacheStats, written, used }));
+    `;
+    const r = spawnSync("bun", ["-e", script, root, cacheDir], { encoding: "utf8" });
+    expect(r.error, "bun must be on PATH for this test").toBeUndefined();
+    expect(r.stderr).toBe("");
+    const out = JSON.parse(r.stdout) as { stats?: { misses: number }; written: number[]; used: number[] };
+    expect(out.stats?.misses).toBeGreaterThan(0);
+    expect(out.written).toHaveLength(1);
+    expect(out.used).toEqual(out.written);
   });
 });

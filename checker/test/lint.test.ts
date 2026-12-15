@@ -61,6 +61,14 @@ describe("notification lint (REQ-1218)", () => {
     expect(notify("https://github.com/shrincsnet/shrincs.review/issues/123")).toEqual([]);
     expect(notify("mail me at bob@example.org")).toEqual([]);
   });
+  it("masks fences and inline code in CRLF bodies (github.com-edited PR bodies) as in LF bodies", () => {
+    const lf = "Intro.\n\n```\n@decorator\nSHRINCS/x#1\nhttps://github.com/bitcoin/bips/pull/2407\n```\n\nSee `a\n\nb` @alice\n";
+    expect(notify(lf)).toEqual(["notify.mention"]);
+    expect(notify(lf.replace(/\n/g, "\r\n"))).toEqual(["notify.mention"]);
+    expect(notify(lf.replace(/\n/g, "\r"))).toEqual(["notify.mention"]);
+    // A real mention after a CRLF fence still reports its own line number.
+    expect(lintNotifications("```\r\nx\r\n```\r\n@bob", "PR body")[0]?.message).toMatch(/^line 4:/);
+  });
   it("maskCode keeps line positions", () => {
     expect(maskCode("a `b` c\n```\nx\n```\nd").split("\n")).toHaveLength(5);
   });

@@ -679,29 +679,42 @@ export interface DerivedAll {
   graveyard: DerivedGraveyardEntry[];
 }
 
+function declaresSupersession(n: RecordFile<CommonFrontMatter>): boolean {
+  const links: unknown = n.data.links;
+  return Array.isArray(links) && (links as NonNullable<CommonFrontMatter["links"]>).some((l) => l.type === "supersedes" && l.target !== n.data.id);
+}
+
 /**
  * Supersession: `supersedes` links (declared on the newer node) deprecate their targets (§11.2).
  * When `ctx` is supplied, only nodes whose own unsuperseded derived status is `"accepted"` can deprecate targets
  * (and mutual/cyclic supersession claims never deprecate an already-accepted node via an unaccepted or cyclic peer).
+ * Acceptance is judged on the declaring record itself: if two records share an ID (validate rejects that, `id.duplicate`), an
+ * accepted record without the link does not lend its status to an unaccepted one that declares it.
  */
 export function supersessions(repo: RepoContent, ctx?: DeriveContext): Map<string, string[]> {
-  const allNodes = [...repo.nodes, ...repo.graveyard] as RecordFile<CommonFrontMatter>[];
+  // Only a node that declares a `supersedes` link can deprecate anything, so only those are read and need a derived
+  // status (the graveyard alone holds ~24k records, almost none with such a link).
+  const declaring = ([...repo.nodes, ...repo.graveyard] as RecordFile<CommonFrontMatter>[]).filter(declaresSupersession);
+  if (declaring.length === 0) return new Map();
   let acceptedIds: Set<string> | null = null;
   if (ctx) {
+    const ids = new Set(declaring.map((n) => n.data.id));
     const reviewsBySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
     for (const r of repo.reviews) {
+      if (!ids.has(r.data.subject)) continue;
       const list = reviewsBySubject.get(r.data.subject);
       if (list) list.push(r);
       else reviewsBySubject.set(r.data.subject, [r]);
     }
     const decisionsBySubject = new Map<string, RecordFile<DecisionFrontMatter>[]>();
     for (const d of repo.decisions) {
+      if (!ids.has(d.data.subject)) continue;
       const list = decisionsBySubject.get(d.data.subject);
       if (list) list.push(d);
       else decisionsBySubject.set(d.data.subject, [d]);
     }
     acceptedIds = new Set<string>();
-    for (const n of allNodes) {
+    for (const n of declaring) {
       const id = n.data.id;
       if (typeof id !== "string") continue;
       if (deriveNodeStatus(n, reviewsBySubject.get(id) ?? [], ctx, undefined, decisionsBySubject.get(id) ?? []) === "accepted") {
@@ -710,7 +723,7 @@ export function supersessions(repo: RepoContent, ctx?: DeriveContext): Map<strin
     }
   }
   const m = new Map<string, string[]>();
-  for (const n of allNodes) {
+  for (const n of declaring) {
     if (acceptedIds && !acceptedIds.has(n.data.id)) continue;
     for (const l of n.data.links ?? []) {
       if (l.type === "supersedes" && l.target !== n.data.id) {

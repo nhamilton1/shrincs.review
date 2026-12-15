@@ -3,6 +3,14 @@
 import { err, type Issue } from "./issues.ts";
 
 /**
+ * Bodies edited on github.com carry CRLF line ends (see `parsePrForm`). The masks below are line-based on `\n` and
+ * would otherwise miss every closing fence (`[ \t]*$` does not match a trailing `\r`) and every `\r\n\r\n` blank line.
+ */
+function normalizeNewlines(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
+}
+
+/**
  * Mask closed CommonMark fenced code blocks with spaces (keeping `\n` positions).
  * - Backtick fences (` ``` `) MUST NOT contain a backtick in their info string (CommonMark §4.5); otherwise GFM renders
  *   the line as inline code rather than a fenced block.
@@ -109,7 +117,7 @@ const EXTERNAL_ACTIVITY_URL_RE =
 
 export function lintNotifications(text: string, where: string, upstreamOrgs: string[] = []): Issue[] {
   const out: Issue[] = [];
-  const masked = maskTrailerEmails(maskCode(text));
+  const masked = maskTrailerEmails(maskCode(normalizeNewlines(text)));
   // Strip URLs in a single O(L) pass so their paths are not mistaken for mentions or cross-refs; check external issue/PR/discussion/commit URLs.
   const extra = new Set(upstreamOrgs.map((o) => o.toLowerCase()));
   const urlRe = /\bhttps?:\/\/[^\s<>)\]]+/gi;
