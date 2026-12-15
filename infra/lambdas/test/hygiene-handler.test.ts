@@ -1,9 +1,13 @@
+import { it as effectIt } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Logger from "effect/Logger";
+import * as References from "effect/References";
 import { describe, expect, it } from "vitest";
 import { loadGovernance } from "../../../checker/src/loader.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
-import { BudgetExhaustedError } from "../lib/github.ts";
-import { CHECK_NAME, RECHECK_DEADLINE_MS, RECHECK_MAX, authorChecks, formLeaseId, handleHygiene, parsePrForm, type GithubPort, type HygieneDeps, type PrDetails, type TaskApiPort } from "../hygiene/handler.ts";
+import { BudgetExhaustedError, GitHubError } from "../lib/github.ts";
+import { CHECK_NAME, RECHECK_DEADLINE_MS, RECHECK_MAX, authorChecks, formLeaseId, handleHygiene, handleHygieneEffect, parsePrForm, type GithubPort, type HygieneDeps, type PrDetails, type TaskApiPort } from "../hygiene/handler.ts";
 import { normalize, routesFor, sideRoutesFor } from "../webhook-ingest/core.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
@@ -825,4 +829,52 @@ describe("security hardening: fork orchestrator/* rejection & unknown-person T0 
     expect(summaryOf(calls)).not.toContain("paths.kind");
     expect(calls.events[0]).toMatchObject({ type: "pr.opened", pr: 5, checks: "passing" });
   });
+});
+
+// A failed PR comment must not stop the close that follows it, nor vanish: it is logged as hygiene.comment_failed.
+describe("hygiene logs a failed PR comment and carries on", () => {
+  const capture = () => {
+    const logs: { level: string; message: string; fields: Record<string, unknown> }[] = [];
+    const layer = Logger.layer([Logger.make(({ logLevel, message, fiber }) => {
+      logs.push({ level: logLevel, message: (Array.isArray(message) ? message : [message]).map(String).join(" "), fields: { ...fiber.getRef(References.CurrentLogAnnotations) } });
+    })]);
+    return { logs, layer };
+  };
+  const failingComment = { commentOnPr: async () => { throw new GitHubError(403, "POST", "/repos/example/repo/issues/5/comments", "Resource not accessible by integration"); } };
+
+  effectIt.effect("closes the PR after a failed close explanation and logs the failure", () => Effect.gen(function* () {
+    const { logs, layer } = capture();
+    const { deps, calls } = fake({ pr: { head_ref: "patch-1" }, gh: failingComment });
+    const r = yield* handleHygieneEffect(ev(), deps).pipe(Effect.provide(layer));
+    expect(calls.closed).toEqual([[5, "naming"]]);
+    expect(r.closed).toEqual([5]);
+    expect(logs).toEqual([{
+      level: "Warn", message: "hygiene.comment_failed",
+      fields: { pr: 5, stage: "close", error_tag: "Lambda.GitHubError", status: 403, error: expect.stringContaining("-> 403") },
+    }]);
+  }));
+
+  effectIt.effect("keeps a fixable PR open after failed feedback and logs the failure", () => Effect.gen(function* () {
+    const { logs, layer } = capture();
+    const { deps, calls } = fake({
+      api: { verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: ["FND-000011"], holder_reserved_ids: ["FND-000012"] }) },
+      gh: failingComment,
+    });
+    yield* handleHygieneEffect(ev(), deps).pipe(Effect.provide(layer));
+    expect(calls.checks[0]).toMatchObject({ conclusion: "failure" });
+    expect(calls.closed).toEqual([]);
+    expect(logs.map((l) => [l.message, l.fields.stage, l.fields.status])).toEqual([["hygiene.comment_failed", "feedback", 403]]);
+  }));
+
+  effectIt.effect("logs a failed record-pr feedback comment", () => Effect.gen(function* () {
+    const { logs, layer } = capture();
+    const { deps } = fake({ pr: { state: "open" }, gh: { commentOnPr: async () => { throw new TypeError("fetch failed"); } } });
+    const checkEv: NormalizedEvent = {
+      kind: "check_run.completed", delivery: "d-rec-fail", repo: "example/repo", sender: { id: 1, login: "github-actions[bot]" },
+      check: { name: "record-pr", head_sha: "b".repeat(40), status: "completed", conclusion: "failure", app_slug: "github-actions", external_id: null, pull_requests: [5] },
+    };
+    const r = yield* handleHygieneEffect(checkEv, deps).pipe(Effect.provide(layer));
+    expect(r.evaluated).toEqual([5]);
+    expect(logs.map((l) => l.fields)).toEqual([{ pr: 5, stage: "record-pr-feedback", error_tag: "TypeError", error: "fetch failed" }]);
+  }));
 });

@@ -187,6 +187,48 @@ describe("broker", () => {
     expect(f.requests.map((r) => r.url.pathname)).toEqual([2, 3, 1, 1].map((id) => `/app/hook/deliveries/${id}/attempts`));
   });
 
+  it("signs one App JWT per call and reuses it until a minute before exp, never past it", async () => {
+    let advance = (_ms: number) => 0;
+    const s = setup({ mode: "reconciler" }, undefined, () => {
+      advance(3 * 60_000); // each redelivery takes 3 minutes of the test clock
+      return jsonResponse({}, 202);
+    });
+    advance = s.advance;
+    await expect(s.broker.handle({ action: "redeliver", ids: [1, 2, 3, 4] })).resolves.toStrictEqual({
+      results: [1, 2, 3, 4].map((id) => ({ id: String(id), ok: true })),
+    });
+    // Sent at +0, +3, +6 and +9 minutes: the JWT minted at +0 (exp +9) serves until +8, then a new one is signed.
+    expect(s.signer.calls).toHaveLength(2);
+    const auth = s.f.requests.map((r) => r.headers.authorization!);
+    expect(auth[1]).toBe(auth[0]);
+    expect(auth[2]).toBe(auth[0]);
+    expect(auth[3]).not.toBe(auth[0]);
+    s.f.requests.forEach((r, i) => {
+      const { ok, claims } = verifyJwt(r.headers.authorization!.slice("Bearer ".length), s.signer);
+      expect(ok).toBe(true);
+      expect(claims.exp * 1000 - (T0 + i * 3 * 60_000)).toBeGreaterThanOrEqual(60_000);
+    });
+  });
+
+  it("does not keep a failed JWT signature: the next request signs again", async () => {
+    const { broker, signer, f } = setup({ mode: "reconciler" }, undefined, () => jsonResponse({}, 202));
+    const sign = signer.signRs256.bind(signer);
+    let failNext = true;
+    signer.signRs256 = async (keyId, message) => {
+      if (failNext) {
+        failNext = false;
+        signer.calls.push({ keyId, bytes: message.length });
+        throw new Error("kms unavailable");
+      }
+      return sign(keyId, message);
+    };
+    await expect(broker.handle({ action: "redeliver", ids: [1, 2, 3] })).resolves.toStrictEqual({
+      results: [{ id: "1", ok: false, status: undefined }, { id: "2", ok: true }, { id: "3", ok: true }],
+    });
+    expect(signer.calls).toHaveLength(2);
+    expect(f.requests.map((r) => r.url.pathname)).toEqual(["/app/hook/deliveries/2/attempts", "/app/hook/deliveries/3/attempts"]);
+  });
+
   it("resync mints only read permissions and projects one bounded page with the fixed label", async () => {
     const { broker, f } = setup({ mode: "reconciler" }, undefined, ({ method }) => method === "GET"
       ? jsonResponse([{ number: 3, pull_request: {}, body: "private" }, { number: "4" }, { number: 5 }], 200, { link: `<${API}/issues?page=11>; rel="next"` })

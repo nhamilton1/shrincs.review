@@ -1034,7 +1034,8 @@ export function makeTaskApiPort(api: TaskApiClient, gh: GitHubClient, people: Pe
     const byId = new Map(r.approvers.map((a) => [a.user_id, a]));
     return ids.map((id) => {
       const a = byId.get(id);
-      return { user_id: id, tier: (a?.tier ?? "T0") as Tier, involved: a ? a.involved : true };
+      // Fail closed: only an explicit `involved: false` lets an approval count (a missing or malformed field is involved).
+      return { user_id: id, tier: (a?.tier ?? "T0") as Tier, involved: a?.involved !== false };
     });
   });
 

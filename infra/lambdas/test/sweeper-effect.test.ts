@@ -554,6 +554,61 @@ describe("makeSweeperHandlerEffect (TestClock & orchestration)", () => {
     expect(deliveredIds).toEqual(["sweeper-prclosed-7-2026-12-14"]);
   });
 
+  it("closes as stale from the first gate run on the head, though re-evaluations posted newer failing runs", async () => {
+    const scratchDir = makeScratchDir();
+    const fixedNowMs = Date.parse("2026-12-14T15:30:00Z");
+    const store = new MemoryObjectStore();
+    await store.put("audit", "sweeper/state.json", JSON.stringify({ version: 1, day: "2026-12-14", phase: "prs", cursor: "1", conflict_since: {} }));
+    const summary = "```\nstatus: failure\nreasons: schema\nerrors: 1\nflags: 0\n```";
+    // The first failing run is 8 days old; the sweeper's own stale-warning label and later edits re-ran the gate since.
+    const run = (id: number, daysAgo: number) => ({
+      id, head_sha: SHA, status: "completed", conclusion: "failure", started_at: new Date(fixedNowMs - daysAgo * 86_400_000).toISOString(),
+      app: { slug: "shrincs-review-bot" }, output: { summary },
+    });
+    const runs = [run(1, 8), run(2, 4), run(3, 0.01)];
+    const listed: (string | null)[] = [];
+    const deliveredIds: string[] = [];
+    const f = fakeFetch((req) => {
+      if (req.url.pathname === `/repos/${REPO}/pulls`) {
+        return jsonResponse([{ number: 7, draft: false, head: { sha: SHA, ref: "p/proposal" }, labels: [{ name: "hygiene:stale-warning" }, { name: "kind:proposal" }] }]);
+      }
+      if (req.url.pathname === `/repos/${REPO}/commits/${SHA}/check-runs`) {
+        // As GitHub: `latest` (the default) lists only the newest run of the name, `all` lists every run.
+        listed.push(req.url.searchParams.get("filter"));
+        const all = req.url.searchParams.get("filter") === "all";
+        return jsonResponse({ total_count: all ? runs.length : 1, check_runs: all ? [...runs].reverse() : [runs[2]] });
+      }
+      if (req.url.pathname === `/repos/${REPO}/pulls/7`) {
+        if (req.method === "GET") return jsonResponse({ mergeable: true, mergeable_state: "clean" });
+        if (req.method === "PATCH") return jsonResponse({ number: 7, state: "closed" });
+      }
+      if (req.method === "DELETE" && req.url.pathname === `/repos/${REPO}/issues/7/labels/hygiene%3Astale-warning`) return jsonResponse([]);
+      if (req.url.origin === API && req.url.pathname === "/internal/events") {
+        const delivery = req.headers["x-shrincs-delivery"];
+        if (delivery) deliveredIds.push(delivery);
+        return jsonResponse({ ok: true }, 200);
+      }
+      return undefined;
+    });
+    const handle = makeSweeperHandlerEffect(BASE_ENV, {
+      secrets: new StaticSecrets({ "arn:hmac": "test-hmac-secret" }),
+      invoker: new FakeInvoker(),
+      store,
+      tokens: { token: async () => "fake" },
+      fetch: f,
+      sleep: async () => {},
+      scratchDir,
+      logger: silentLogger,
+    });
+    const result = await runWithTestClock(Effect.gen(function* () {
+      yield* TestClock.setTime(fixedNowMs);
+      return yield* handle();
+    }));
+    expect(listed).toEqual(["all"]);
+    expect(result).toMatchObject({ done: true, closed: [{ pr: 7, reason: "stale" }] });
+    expect(deliveredIds).toEqual(["sweeper-prclosed-7-2026-12-14"]);
+  });
+
   it("stops cleanly when TestClock advances past fallback DEFAULT_LAMBDA_DEADLINE_MS safety margin", async () => {
     const scratchDir = makeScratchDir();
     const store = new MemoryObjectStore();

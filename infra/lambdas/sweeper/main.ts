@@ -132,7 +132,9 @@ export function githubPort(gh: GitHubClient, repo: string): SweeperGithubPort {
       try: () => gh.request<{ check_runs: SweepCheckRun[] }>(
         "GET",
         `/repos/${repo}/commits/${ref}/check-runs`,
-        { query: { check_name: q.check_name, filter: "latest", per_page: 100 } },
+        // `all`, not `latest`: hygiene posts a new gate run on every re-evaluation (labels, edits, reviews), and the
+        // stale age counts from the first run on this head. The sweeper pages and bounds the listing itself.
+        { query: { check_name: q.check_name, filter: "all", per_page: q.per_page, page: q.page } },
       ),
       catch: (error) => error,
     }).pipe(Effect.map((res) => res.data.check_runs ?? []))),

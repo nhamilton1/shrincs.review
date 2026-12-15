@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { bundle, emptyRepo, findingData, policy } from "../../../checker/test/fixtures.ts";
-import { Sweeper, diffLabels, makeHandler, protectedLabel } from "../sweeper/handler.ts";
+import { MAX_CHECK_RUN_PAGES, Sweeper, diffLabels, makeHandler, protectedLabel } from "../sweeper/handler.ts";
 import { REQUIRED_ENV, configFromEnv } from "../sweeper/main.ts";
 import type { SweepCheckRun, SweepDiscussion, SweepPull, SweeperDeps } from "../sweeper/ports.ts";
 import { Clock } from "./dispatcher-fakes.ts";
@@ -171,6 +171,32 @@ describe("sweeper", () => {
     expect(w.pulls[0]!.closed).toBeUndefined();
     expect(calls.events).toEqual([]);
     expect(w.pulls[1]!.labels).toEqual([]);
+  });
+
+  it("pages through every gate run on the head, counting each page as a call, and bounds the listing", async () => {
+    const now = Date.parse("2026-12-10T12:00:00Z");
+    // 150 failing runs, newest first as GitHub lists them: the first page holds only the last hours' re-evaluations.
+    const runs = Array.from({ length: 150 }, (_, i) => ({ ...gate(1, "failure", i < 100 ? 0.1 : 8, now), id: 1000 - i }));
+    const { deps, w } = setup({ discussions: [], pulls: [pull(1, "p/first", ["hygiene:stale-warning"])] });
+    const pages: { page: number; per_page: number }[] = [];
+    deps.github.listCheckRunsForRef = async (_ref, q) => {
+      pages.push({ page: q.page, per_page: q.per_page });
+      return runs.slice((q.page - 1) * q.per_page, q.page * q.per_page);
+    };
+    const r = await new Sweeper(deps).run();
+    expect(pages).toEqual([{ page: 1, per_page: 100 }, { page: 2, per_page: 100 }]);
+    expect(r).toMatchObject({ calls: 8, closed: [{ pr: 1, reason: "stale" }] }); // discussions, pulls, 2 check pages, getPull, 2 label writes, close
+    expect(w.pulls[0]!.closed).toBe("stale");
+
+    // An endless listing stops after MAX_CHECK_RUN_PAGES and logs it; the age then counts from the oldest run read.
+    const endless = setup({ discussions: [], pulls: [pull(2, "p/second")] });
+    const logged: [string, Record<string, unknown> | undefined][] = [];
+    endless.deps.log = (m, d) => void logged.push([m, d]);
+    endless.deps.github.listCheckRunsForRef = async () => Array.from({ length: 100 }, () => ({ ...gate(2, "failure", 0.1, now) }));
+    const e = await new Sweeper(endless.deps).run();
+    expect(e.closed).toEqual([]);
+    expect(e.calls).toBe(2 + MAX_CHECK_RUN_PAGES + 2); // discussions, pulls, the bounded check pages, getPull, addLabels (kind)
+    expect(logged).toEqual([["sweeper.check_runs_truncated", { pr: 2, head_sha: sha(2), pages: MAX_CHECK_RUN_PAGES, runs: 100 * MAX_CHECK_RUN_PAGES }]]);
   });
 
   it("rechecks the deadline before closing and resumes from the same page", async () => {

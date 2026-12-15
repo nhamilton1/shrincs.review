@@ -12,6 +12,7 @@ import type { Policy } from "../../../checker/src/policy.ts";
 import { parseBranch, parsePrForm, type CommitInput, type PrFile } from "../../../checker/src/pr.ts";
 import type { TaskKind, Tier } from "../../../checker/src/model.ts";
 import { BudgetExhaustedError } from "../lib/github.ts";
+import { HttpPortFailure } from "../lib/http-attempt.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import { OPEN_PR_LIMIT_LABEL, evaluateGate, formatGateCloseComment, formatRecordPrCloseComment, waitsOnOthers, type Approval, type GateDecision, type LeaseVerification } from "./gate.ts";
 
@@ -122,6 +123,36 @@ export function formLeaseId(value: string | undefined): string | undefined {
 // Preserve the original port error, including BudgetExhaustedError on rechecks.
 function port<A>(call: () => Promise<A>) {
   return Effect.tryPromise({ try: call, catch: error => error });
+}
+
+/** Where a PR comment is posted: record-pr failure feedback, the explanation before a close, or in-place feedback. */
+export type CommentStage = "record-pr-feedback" | "close" | "feedback";
+
+/**
+ * Post a PR comment (best effort). A failed post is logged as `hygiene.comment_failed` and the caller carries on:
+ * a comment is never worth failing the gate, the labels or the close that follows it. Defects still propagate.
+ */
+const commentOrLog = Effect.fnUntraced(function* (deps: HygieneDeps, pr: number, body: string, stage: CommentStage) {
+  if (!deps.github.commentOnPr) return;
+  const comment = deps.github.commentOnPr.bind(deps.github);
+  yield* port(() => comment(pr, body)).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("hygiene.comment_failed").pipe(Effect.annotateLogs({ pr, stage, ...describePortError(error) })),
+    ),
+  );
+});
+
+/** Loggable fields of a port failure: its tag and HTTP status when it has them, and its message. */
+function describePortError(error: unknown): { error_tag?: string; status?: number; phase?: string; error: string } {
+  if (error instanceof HttpPortFailure) return { ...describePortError(error.cause), phase: error.phase };
+  const e = error as { _tag?: unknown; status?: unknown } | null;
+  const tag = typeof e?._tag === "string" ? e._tag : error instanceof Error ? error.name : undefined;
+  const status = typeof e?.status === "number" ? e.status : undefined;
+  return {
+    ...(tag === undefined ? {} : { error_tag: tag }),
+    ...(status === undefined ? {} : { status }),
+    error: error instanceof Error ? error.message : String(error),
+  };
 }
 
 const verify = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, contents: Record<string, string>): Effect.fn.Return<LeaseVerification> {
@@ -359,7 +390,7 @@ export function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): Promis
   return Effect.runPromise(handleHygieneEffect(event, deps));
 }
 
-const handleHygieneEffect = Effect.fnUntraced(function* (event: NormalizedEvent, deps: HygieneDeps) {
+export const handleHygieneEffect = Effect.fnUntraced(function* (event: NormalizedEvent, deps: HygieneDeps) {
   const res: HygieneResult = { evaluated: [], closed: [], intake: [] };
   if (event.review && REVIEW_REEVALUATE.test(event.kind)) {
     // A maintainer approval (or a dismissal) changes the approvals the gate counts: re-post `shrincs-gate` and the
@@ -406,7 +437,7 @@ const handleHygieneEffect = Effect.fnUntraced(function* (event: NormalizedEvent,
       res.evaluated.push(prNum);
       if (deps.github.commentOnPr) {
         const body = formatRecordPrCloseComment(prNum, cur.head_sha);
-        yield* Effect.ignore(port(() => deps.github.commentOnPr!(prNum, body)));
+        yield* commentOrLog(deps, prNum, body, "record-pr-feedback");
       }
     }
     return res;
@@ -446,7 +477,8 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
         leaseActive: lease.status === "active" || lease.status === "grace",
         closed: true,
       });
-      yield* Effect.ignore(port(() => deps.github.commentOnPr!(pr.number, comment)));
+      // The close goes ahead even when the explanation could not be posted; the failure is logged.
+      yield* commentOrLog(deps, pr.number, comment, "close");
     }
     yield* port(() => deps.github.close(pr.number, close));
     res.closed.push(pr.number);
@@ -468,7 +500,7 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
       leaseActive: lease.status === "active" || lease.status === "grace",
       closed: false,
     });
-    yield* Effect.ignore(port(() => deps.github.commentOnPr!(pr.number, comment)));
+    yield* commentOrLog(deps, pr.number, comment, "feedback");
   }
   // Record the PR with the Task API (REQ-1211 intake only once submission-gate passed; never for closed PRs).
   // `pr` was read from GitHub for this run: when it is no longer open (the webhook waited, and the PR was closed or

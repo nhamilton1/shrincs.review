@@ -10,10 +10,13 @@ import * as Effect from "effect/Effect";
 import { defaultContext, deriveAll, type FindingOutcome } from "../../../checker/src/derive.ts";
 import { parseBranch, type BranchKind } from "../../../checker/src/pr.ts";
 import { waitsOnOthers } from "../hygiene/gate.ts";
-import type { SweepDiscussion, SweepPull, SweeperDeps, SweeperState } from "./ports.ts";
+import type { SweepCheckRun, SweepDiscussion, SweepPull, SweeperDeps, SweeperState } from "./ports.ts";
 
 const DAY_MS = 86_400_000;
 const SAFETY_MS = 20_000;
+/** Gate runs per page, and the most pages read for one head (each page is one budgeted GitHub call). */
+export const CHECK_RUN_PAGE_SIZE = 100;
+export const MAX_CHECK_RUN_PAGES = 5;
 export const STALE = "hygiene:stale-warning";
 export const CONFLICT = "hygiene:conflict";
 
@@ -174,9 +177,21 @@ export class Sweeper {
     const kind = KIND_LABEL[branchInfo?.kind ?? "deliverable"];
     if (kind) desired.push(kind);
 
-    // Staleness (§7.5): failing binding check and no push since the first gate run on this head.
-    const runs = (yield* this.gh(() => this.d.github.listCheckRunsForRef(p.head.sha, { check_name: c.gateCheckName })))
-      .filter((r) => r.head_sha === p.head.sha && r.app?.slug === c.gateAppSlug);
+    // Staleness (§7.5): failing binding check and no push since the first gate run on this head. Every run is read,
+    // not only the latest: hygiene posts a new run on each re-evaluation, including the one this sweeper's own
+    // stale-warning label triggers, so the latest run alone would restart the clock and the close would never come.
+    const listed: SweepCheckRun[] = [];
+    for (let page = 1; ; page++) {
+      const batch = yield* this.gh(() => this.d.github.listCheckRunsForRef(p.head.sha, { check_name: c.gateCheckName, per_page: CHECK_RUN_PAGE_SIZE, page }));
+      listed.push(...batch);
+      if (batch.length < CHECK_RUN_PAGE_SIZE) break;
+      if (page >= MAX_CHECK_RUN_PAGES) {
+        // Bounded: the age then counts from the oldest run read, so it can only come out too young (no early close).
+        this.d.log("sweeper.check_runs_truncated", { pr: p.number, head_sha: p.head.sha, pages: page, runs: listed.length });
+        break;
+      }
+    }
+    const runs = listed.filter((r) => r.head_sha === p.head.sha && r.app?.slug === c.gateAppSlug);
     const newest = [...runs].sort((a, b) => b.id - a.id)[0];
     // A gate that fails only while it waits on approvals or open-PR quota is not broken work: never close as stale (issue 1131, tiers-5).
     const reasons = /^reasons: (.*)$/m.exec(newest?.output?.summary ?? "")?.[1]?.split(", ").filter(Boolean) ?? [];

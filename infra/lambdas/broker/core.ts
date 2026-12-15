@@ -21,6 +21,8 @@ export const TOKEN_CACHE_MS = 50 * 60_000;
 /** JWT lifetime: GitHub allows at most 10 minutes; iat is back-dated 60 s for clock drift. */
 export const JWT_BACKDATE_S = 60;
 export const JWT_LIFETIME_S = 9 * 60;
+/** An App client stops reusing its JWT this long before `exp` (`exp` is whole seconds; a minute covers drift). */
+export const JWT_REUSE_MARGIN_MS = 60_000;
 /** At most this many redeliveries per reconciler call (GitHub API budget, REQ-762). */
 export const MAX_REDELIVER = 25;
 /** The only label the reconciler broker lists, and the fixed read-only scope it uses for that (ADR 5061). */
@@ -142,8 +144,23 @@ export class Broker {
   }
 
   private appClient(): GitHubClient {
-    // A fresh JWT per client; the JWT never leaves this function.
-    const tokens = new StaticTokenSource(() => mintAppJwt(this.deps.signer, this.config.keyId, this.config.appId, this.now()));
+    // One JWT per client, reused across its requests until JWT_REUSE_MARGIN_MS before `exp`, so a list or redeliver
+    // call costs one KMS Sign rather than one per GitHub request. A failed mint is not kept: the next request retries.
+    // The JWT never leaves this function.
+    let cached: { jwt: Promise<string>; reuseUntilMs: number } | undefined;
+    const tokens = new StaticTokenSource(() => {
+      const nowMs = this.now();
+      if (cached && nowMs < cached.reuseUntilMs) return cached.jwt;
+      const entry = {
+        jwt: mintAppJwt(this.deps.signer, this.config.keyId, this.config.appId, nowMs),
+        reuseUntilMs: nowMs + JWT_LIFETIME_S * 1000 - JWT_REUSE_MARGIN_MS,
+      };
+      cached = entry;
+      entry.jwt.catch(() => {
+        if (cached === entry) cached = undefined;
+      });
+      return entry.jwt;
+    });
     return new GitHubClient({ tokens, repo: this.config.contentRepo, baseUrl: this.config.apiBase, fetch: this.deps.fetch, sleep: this.deps.sleep, budget: 60, maxWaitMs: 10_000 });
   }
 

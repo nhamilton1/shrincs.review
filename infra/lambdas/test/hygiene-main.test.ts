@@ -1242,6 +1242,22 @@ None.
     expect(s.api.events).toEqual([]);
   });
 
+  it("still closes when the close explanation cannot be posted, and logs hygiene.comment_failed", async () => {
+    const s = setup(false);
+    const commentRefused = (r: FakeRequest) => (r.method === "POST" && r.url.pathname.endsWith("/pulls/5/reviews")
+      ? jsonResponse({ message: "Resource not accessible by integration" }, 403) : undefined);
+    const warned: Record<string, unknown>[] = [];
+    const logger = { ...quiet, warn(msg: string, fields: Record<string, unknown>) { warned.push({ msg, ...fields }); } };
+    const h = makeHygieneHandler(configFromEnv(env), { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: s.broker, fetch: fakeFetch(commentRefused, s.gh.route, s.api.route), sleep: async () => {}, scratchDir: s.scratchDir, logger });
+    const r = await h(prEvent()) as HygieneResult;
+    expect(r.closed).toEqual([5]);
+    expect(s.gh.closed).toEqual([5]);
+    expect(s.gh.comments).toEqual([]);
+    expect(warned.filter((l) => l.msg === "hygiene.comment_failed")).toEqual([
+      expect.objectContaining({ pr: 5, stage: "close", error_tag: "Lambda.GitHubError", status: 403 }),
+    ]);
+  });
+
   it("after a merged PR, runs the gate again for the author's PR that waits on the open-PR limit, counting from the issues listing", async () => {
     const closedEvent = { ...prEvent("pull_request.closed"), pr: { ...prEvent().pr!, number: 3, state: "closed", merged: true } };
     const limit = loadPolicy(ROOT).tiers.tiers.T1!.open_prs;

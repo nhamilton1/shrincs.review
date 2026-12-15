@@ -121,6 +121,26 @@ describe("hygiene approvers port", () => {
     expect(sent).toEqual([[1003]]);
   });
 
+  it("fails closed when the API answers without a boolean involved: such an approver is involved", async () => {
+    const api = {
+      approverInvolvement: async () => ({
+        approvers: [
+          { user_id: 1002, tier: "T3" },
+          { user_id: 1003, tier: "T3", involved: null },
+          { user_id: 1004, tier: "T3", involved: "false" },
+          { user_id: 1005, tier: "T3", involved: false },
+        ],
+      }),
+    } as unknown as TaskApiClient;
+    const people = new PeopleCache();
+    people.get = async () => new Map<number, SnapshotPerson>();
+    const trusted = { sha: "x", policy, governance: { maintainers: [], badges: [], exceptions: [], conflicts: [] } } as unknown as TrustedConfig;
+    const p = makeTaskApiPort(api, { repo: "shrincsnet/shrincs.review" } as GitHubClient, people, trusted, { delivery: "d-3" } as NormalizedEvent);
+    const r = await p.approvers(30, [1002, 1003, 1004, 1005], { author: 1001, commits: [{ message: trailers() }] });
+    expect(r.map((a) => [a.user_id, a.involved])).toEqual([[1002, true], [1003, true], [1004, true], [1005, false]]);
+    expect(evaluateGate(taskPr(r.map((a) => ({ ...a, maintainer: false }))), policy).reasons).toContain("approval-required");
+  });
+
   it("holders of the lease linked to the PR are involved", async () => {
     const env = makeEnv();
     const t = await person(env, 1201, "holder");
