@@ -11,11 +11,15 @@ const ALL_INCLUDES = [
   "infra/train/test/**/*.test.ts",
 ];
 
-// Suites that mock modules, stub globals, or mutate process.env run in their own isolated worker context.
+// Suites that mock modules, stub globals, mutate process.env, or spawn child `bun server.ts` processes
+// run in their own isolated worker context (and after `fast`/`real-repo` so child servers don't stack on warm heaps).
 const ISOLATED_SUITES = [
   "api/test/hono-golden.test.ts",
   "api/test/http-diagnostics.test.ts",
   "api/test/github.test.ts",
+  "api/test/hardening.test.ts",
+  "api/test/server-lifecycle.test.ts",
+  "api/test/server-runtime.test.ts",
   "infra/lambdas/test/hygiene-file-reads.test.ts",
   "site/test/prizes.test.ts",
   "scripts/test/real-repo-cache.test.ts",
@@ -37,15 +41,22 @@ function resolveMaxWorkers(): number {
   if (Number.isInteger(override) && override > 0) return override;
   return process.env.CI
     ? Math.min(8, Math.max(4, availableParallelism()))
-    : Math.min(2, availableParallelism());
+    : 1;
 }
 
-// Keep V8 worker heaps compact so forked workers run incremental GC instead of growing toward Node's 4 GB default.
-const STANDARD_WORKER_EXEC_ARGV = ["--max-old-space-size=512", "--max-semi-space-size=8"];
-const REAL_REPO_WORKER_EXEC_ARGV = [
-  process.env.SHRINCS_FULL_REAL_REPO_TESTS === "1" ? "--max-old-space-size=2048" : "--max-old-space-size=512",
-  "--max-semi-space-size=8",
-];
+const IS_BUN = Boolean(process.versions.bun);
+
+// Keep forked worker heaps tightly bounded so V8 runs incremental GC instead of hoarding hundreds of MB
+// of dead objects across `isolate: false` suites. Distinct `groupOrder` values prevent projects from overlapping.
+const WORKER_EXEC_ARGV = IS_BUN
+  ? ["--smol"]
+  : ["--max-old-space-size=192", "--max-semi-space-size=4"];
+const REAL_REPO_EXEC_ARGV = IS_BUN
+  ? ["--smol"]
+  : [
+      process.env.SHRINCS_FULL_REAL_REPO_TESTS === "1" ? "--max-old-space-size=2048" : "--max-old-space-size=256",
+      "--max-semi-space-size=4",
+    ];
 
 export default defineConfig({
   test: {
@@ -59,19 +70,10 @@ export default defineConfig({
           name: "fast",
           pool: "forks",
           isolate: false,
-          execArgv: STANDARD_WORKER_EXEC_ARGV,
+          sequence: { groupOrder: 0 },
+          execArgv: WORKER_EXEC_ARGV,
           include: ALL_INCLUDES,
           exclude: [...ISOLATED_SUITES, ...REAL_REPO_SUITES],
-        },
-      },
-      {
-        extends: true,
-        test: {
-          name: "isolated",
-          pool: "forks",
-          isolate: true,
-          execArgv: STANDARD_WORKER_EXEC_ARGV,
-          include: ISOLATED_SUITES,
         },
       },
       {
@@ -82,10 +84,21 @@ export default defineConfig({
           isolate: false,
           maxWorkers: 1,
           fileParallelism: false,
-          execArgv: REAL_REPO_WORKER_EXEC_ARGV,
+          execArgv: REAL_REPO_EXEC_ARGV,
           sequence: { groupOrder: 1 },
           globalSetup: ["scripts/test/vitest-real-repo-setup.ts"],
           include: REAL_REPO_SUITES,
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "isolated",
+          pool: "forks",
+          isolate: true,
+          sequence: { groupOrder: 2 },
+          execArgv: WORKER_EXEC_ARGV,
+          include: ISOLATED_SUITES,
         },
       },
     ],

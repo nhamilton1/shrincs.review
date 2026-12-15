@@ -367,7 +367,7 @@ describe("serveApi lifecycle and production wiring", () => {
 
 it.each(["idle keep-alive", "slow POST"])("serves traffic under Bun and exits on SIGTERM (%s)", async (mode) => {
   const host = "127.0.0.1";
-  const child = spawn("bun", ["--no-env-file", "src/server.ts"], {
+  const child = spawn("bun", ["--smol", "--no-env-file", "src/server.ts"], {
     cwd: new URL("../", import.meta.url),
     env: {
       PATH: process.env.PATH, ...baseCredentials, HOST: host, API_PORT: "0", DB_PATH: ":memory:",

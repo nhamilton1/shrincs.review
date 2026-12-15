@@ -305,7 +305,7 @@ for (const mode of ["SIGTERM", "interrupt", "forced"] as const) {
 }
 
 it.each(["idle keep-alive", "slow POST"])("serves traffic under Bun and exits on SIGTERM (%s)", async (mode) => {
-  const child = spawn("bun", ["--no-env-file", "src/server.ts"], {
+  const child = spawn("bun", ["--smol", "--no-env-file", "src/server.ts"], {
     cwd: new URL("../", import.meta.url),
     env: { PATH: process.env.PATH, ...environment },
     timeout: 45_000, killSignal: "SIGKILL",

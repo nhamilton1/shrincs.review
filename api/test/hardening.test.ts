@@ -249,7 +249,7 @@ describe("server startup and shutdown", () => {
   it("serves health with HTTP controls off by default and exits cleanly on SIGTERM", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "shrincs-api-sigterm-"));
     const port = await freePort();
-    const proc = spawn("bun", ["--no-env-file", serverTs], {
+    const proc = spawn("bun", ["--smol", "--no-env-file", serverTs], {
       env: { ...serverEnv(tmp, port), INTERNAL_HMAC_KEY: "k" },
       stdio: ["ignore", "pipe", "pipe"],
     });
