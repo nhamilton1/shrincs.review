@@ -387,4 +387,21 @@ describe("session storage and lifetimes", () => {
     expect(late.status).toBe(401);
     expect(await late.json()).toMatchObject({ reason: "refresh-token-expired" });
   });
+
+  it("returns refresh-token-revoked when refreshing a revoked session before refresh_expires", async () => {
+    const env = makeEnv();
+    const ok = await deviceSession(env, 505, "revoked-user");
+    const revoked = await env.req("DELETE", `/api/v1/auth/sessions/${ok.session_id}`, { token: ok.access_token });
+    expect(revoked.status).toBe(200);
+
+    const res = await env.req("POST", "/api/v1/auth/refresh", { body: { refresh_token: ok.refresh_token }, key: null });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toMatchObject({ error: "unauthenticated", reason: "refresh-token-revoked" });
+
+    // Revoked check takes precedence even after refresh_expires has passed.
+    env.clock.advance(31 * DAY);
+    const afterExpiry = await env.req("POST", "/api/v1/auth/refresh", { body: { refresh_token: ok.refresh_token }, key: null });
+    expect(afterExpiry.status).toBe(401);
+    expect(await afterExpiry.json()).toMatchObject({ error: "unauthenticated", reason: "refresh-token-revoked" });
+  });
 });

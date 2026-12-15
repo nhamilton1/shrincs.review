@@ -500,7 +500,8 @@ export function refreshSession(ctx: Ctx, refreshToken: string, requestId: string
       revokeForReuse(reusedSession);
       return null;
     }
-    if (s.revoked_at || !s.refresh_expires || s.refresh_expires <= iso(now)) throw new ApiError("unauthenticated", "refresh-token-expired");
+    if (s.revoked_at) throw new ApiError("unauthenticated", "refresh-token-revoked");
+    if (!s.refresh_expires || s.refresh_expires <= iso(now)) throw new ApiError("unauthenticated", "refresh-token-expired");
     const personRow = runSqlRead(
       ctx.db,
       Effect.gen(function* () {
