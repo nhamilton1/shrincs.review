@@ -7,7 +7,10 @@
 // - A per-invocation call budget: every HTTP attempt (including retries) counts; at the limit the client throws
 //   BudgetExhaustedError instead of calling GitHub. Create one client per Lambda invocation.
 import { createHash } from "node:crypto";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import { httpAttempt, HttpPortFailure, retryDelay, runHttpClient } from "./http-attempt.ts";
 import type { FetchLike, Sleep, TokenSource } from "./ports.ts";
 
@@ -69,6 +72,7 @@ export class BudgetExhaustedError extends Error {
  * `main` is first pushed; callers log `<fn>.base-missing` and finish cleanly instead of failing (ADR 5062).
  */
 export class BaseBranchMissingError extends Error {
+  readonly _tag = "Lambda.BaseBranchMissingError";
   constructor(
     readonly branch: string,
     readonly status: number,
@@ -84,6 +88,40 @@ export class RateLimitedError extends Error {
     super(`github: rate limited for ${Math.ceil(waitMs / 1000)} s, longer than the allowed wait`);
     this.name = "RateLimitedError";
   }
+}
+
+export type GitHubRequestError = GitHubError | BudgetExhaustedError | RateLimitedError | HttpPortFailure;
+
+type ReplayKind = "query" | "labels" | "check-completion";
+
+interface ReaderRefusedFailure {
+  readonly _tag: "Lambda.ReaderRefused";
+}
+
+interface RateLimitRetryFailure {
+  readonly _tag: "Lambda.RateLimitRetry";
+  readonly waitMs: number;
+  readonly error: GitHubError;
+}
+
+type AttemptFailure = GitHubRequestError | ReaderRefusedFailure | RateLimitRetryFailure;
+
+/** Milliseconds to wait before retrying a rate-limited response, or undefined when it is not a rate limit. */
+function computeRateLimitWait(res: Response, bodyText: string, nowMs: number): number | undefined {
+  if (res.status !== 403 && res.status !== 429) return undefined;
+  const retryAfter = res.headers.get("retry-after")?.trim();
+  if (retryAfter) {
+    if (/^\d+$/.test(retryAfter)) return Number(retryAfter) * 1000;
+    const dateMs = Date.parse(retryAfter);
+    if (Number.isFinite(dateMs)) return Math.max(0, dateMs - nowMs);
+  }
+  if (res.headers.get("x-ratelimit-remaining") === "0") {
+    const reset = Number(res.headers.get("x-ratelimit-reset"));
+    if (Number.isFinite(reset) && reset > 0) return Math.max(0, reset * 1000 - nowMs) + 1000;
+  }
+  // Secondary rate limit without headers: GitHub asks for at least one minute.
+  if (res.status === 429 || /secondary rate limit|abuse detection/i.test(bodyText)) return 60_000;
+  return undefined;
 }
 
 /** A request path with numbers and hashes replaced, for counting by endpoint. */
@@ -287,7 +325,6 @@ export class GitHubClient {
   private readonly backoffMs: number;
   private readonly timeoutMs: number;
   private readonly downloadTimeoutMs: number;
-  private readonly now: () => number;
   private readonly random: () => number;
   private calls = 0;
 
@@ -306,7 +343,6 @@ export class GitHubClient {
     this.backoffMs = opts.backoffMs ?? 500;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.downloadTimeoutMs = opts.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
-    this.now = opts.now ?? Date.now;
     this.random = opts.random ?? Math.random;
   }
 
@@ -325,22 +361,31 @@ export class GitHubClient {
     return u.toString();
   }
 
-  /** Milliseconds to wait before retrying a rate-limited response, or undefined when it is not a rate limit. */
-  private rateLimitWait(res: Response, bodyText: string): number | undefined {
-    if (res.status !== 403 && res.status !== 429) return undefined;
-    const retryAfter = res.headers.get("retry-after")?.trim();
-    if (retryAfter) {
-      if (/^\d+$/.test(retryAfter)) return Number(retryAfter) * 1000;
-      const dateMs = Date.parse(retryAfter);
-      if (Number.isFinite(dateMs)) return Math.max(0, dateMs - this.now());
-    }
-    if (res.headers.get("x-ratelimit-remaining") === "0") {
-      const reset = Number(res.headers.get("x-ratelimit-reset"));
-      if (Number.isFinite(reset) && reset > 0) return Math.max(0, reset * 1000 - this.now()) + 1000;
-    }
-    // Secondary rate limit without headers: GitHub asks for at least one minute.
-    if (res.status === 429 || /secondary rate limit|abuse detection/i.test(bodyText)) return 60_000;
-    return undefined;
+  private currentTimeMillis(): Effect.Effect<number> {
+    return this.opts.now ? Effect.sync(() => this.opts.now!()) : Clock.currentTimeMillis;
+  }
+
+  private makeRetrySchedule(retryable: boolean, maxReaderRefusals: number): Schedule.Schedule<number, AttemptFailure, HttpPortFailure> {
+    let retries = 0;
+    return Schedule.recurs(maxReaderRefusals + this.maxRetries).pipe(
+      Schedule.setInputType<AttemptFailure>(),
+      Schedule.while(({ input }) => {
+        if (input._tag === "Lambda.ReaderRefused") return true;
+        if (!retryable || retries >= this.maxRetries) return false;
+        if (input._tag === "Lambda.RateLimitRetry") return true;
+        if (input instanceof HttpPortFailure) return input.phase === "fetch" || input.phase === "body";
+        return input instanceof GitHubError && input.status >= 500;
+      }),
+      Schedule.modifyDelay(({ input }) => {
+        if (input._tag === "Lambda.ReaderRefused") return Effect.succeed(Duration.zero);
+        const waitMs = input._tag === "Lambda.RateLimitRetry" ? input.waitMs : this.backoff(retries);
+        retries++;
+        if (this.opts.sleep) {
+          return retryDelay(waitMs, this.opts.sleep).pipe(Effect.as(Duration.zero));
+        }
+        return Effect.succeed(Duration.millis(waitMs));
+      }),
+    );
   }
 
   /** The read token sources still usable, the one in use first. */
@@ -358,141 +403,184 @@ export class GitHubClient {
     if (res.headers.get("x-ratelimit-limit") !== null && Number.isFinite(limit) && Number.isFinite(remaining)) this.rateLimit = { limit, remaining };
   }
 
+  requestEffect<T = unknown>(method: string, path: string, o: RequestOptions = {}): Effect.Effect<GhResponse<T>, GitHubRequestError> {
+    return this.dispatchEffect(method, path, o) as Effect.Effect<GhResponse<T>, GitHubRequestError>;
+  }
+
   request<T = unknown>(method: string, path: string, o: RequestOptions = {}): Promise<GhResponse<T>> {
-    return this.dispatch<T>(method, path, o);
+    return runHttpClient(this.requestEffect<T>(method, path, o));
   }
 
   // Only a named operation can opt a non-GET/HEAD request into replay. This
   // neither grants access to reader tokens nor permits automatic POST redirects.
-  private async dispatch<T>(method: string, path: string, o: RequestOptions, replay?: "query" | "labels" | "check-completion"): Promise<GhResponse<T>> {
-    const url = this.url(o.url ?? path, o.url ? undefined : o.query);
-    assertOrgWrite(method, new URL(url).pathname.slice(new URL(this.baseUrl).pathname.replace(/\/+$/, "").length));
-    const body = o.body === undefined ? undefined : JSON.stringify(o.body);
-    const read = READ_METHODS.has(method.toUpperCase());
-    const retryable = !o.noRetry && (read || replay === "query" || replay === "labels"
-      || (replay === "check-completion" && body !== undefined && isCheckCompletion(body)));
-    const allowed = (res: Response) => res.ok || o.allow?.includes(res.status) === true;
-    let mainOnly = false;
-    let retries = 0;
-    let delay: number | undefined;
-    const attempt = Effect.gen({ self: this }, function* () {
-      if (delay !== undefined) yield* retryDelay(delay, this.opts.sleep);
-      delay = undefined;
-      if (this.calls >= this.budget) return yield* Effect.fail(new BudgetExhaustedError(this.budget));
-      this.calls++;
-      const getToken = (source: TokenSource) => Effect.tryPromise({
-        try: () => source.token(), catch: (e) => new HttpPortFailure("token", e),
-      });
-      let reader = read && !mainOnly ? this.readers[0] : undefined;
-      let token: string | undefined;
-      while (reader) {
-        token = yield* getToken(reader).pipe(Effect.orElseSucceed(() => undefined));
-        if (token !== undefined) break;
-        if (this.readers[0] === reader) this.readers.shift();
-        reader = this.readers[0];
-      }
-      token ??= yield* getToken(this.opts.tokens);
-      const headers: Record<string, string> = {
-        ...(token ? { authorization: `Bearer ${token}` } : {}), // "" = anonymous (public repo, AnonymousTokenSource)
-        accept: o.accept ?? "application/vnd.github+json",
-        "x-github-api-version": API_VERSION,
-        "user-agent": USER_AGENT,
-      };
-      if (body !== undefined) headers["content-type"] = "application/json";
-      let received: Response | undefined;
-      const { res, text } = yield* httpAttempt(this.fetchFn, url, {
-        method, headers, body, redirect: read && !o.manualRedirect && !o.noRetry ? "follow" : "manual",
-      }, this.timeoutMs, {
-        transfer: o.raw ? allowed : undefined,
-        onHeaders: (response) => {
-          received = response;
-          if (reader) this.callsBy.read++;
-          else if (read) this.callsBy.main_read++;
-          else this.callsBy.main_write++;
-          if (!reader) this.noteRateLimit(response);
-        },
-      }).pipe(Effect.catch((error) =>
-        // A broken error body must not hide the HTTP status or Retry-After.
-        received && !allowed(received) ? Effect.succeed({ res: received, text: "" }) : Effect.fail(error)
-      ));
-      if (allowed(res)) {
-        if (o.raw) return { status: res.status, headers: res.headers, data: res as unknown as T };
-        const ctype = res.headers.get("content-type") ?? "";
-        const data = (text && !o.text && isJsonBody(ctype) ? yield* Effect.try({
-          try: () => JSON.parse(text) as unknown, catch: (e) => new HttpPortFailure("decode", e),
-        }) : text) as T;
-        return { status: res.status, headers: res.headers, data };
-      }
-      const wait = this.rateLimitWait(res, text);
-      if (reader && retryable && (wait !== undefined || res.status === 401 || res.status === 403)) {
-        // This reader is out of calls: this read and the later ones use the next reader, or `tokens` when none is
-        // left. Do NOT evict a healthy reader App for a Search API (/search/*) 30/min limit — only fall back to the
-        // main token for that single call so core REST reads keep using the reader pool.
-        const pathname = new URL(url).pathname;
-        if (wait !== undefined && !pathname.startsWith("/search/")) {
+  private readonly dispatchEffect = Effect.fn("GitHubClient.dispatch")(
+    { self: this },
+    function* (
+      this: GitHubClient,
+      method: string,
+      path: string,
+      o: RequestOptions,
+      replay?: ReplayKind,
+    ): Effect.fn.Return<GhResponse<unknown>, GitHubRequestError> {
+      const url = this.url(o.url ?? path, o.url ? undefined : o.query);
+      assertOrgWrite(method, new URL(url).pathname.slice(new URL(this.baseUrl).pathname.replace(/\/+$/, "").length));
+      const body = o.body === undefined ? undefined : JSON.stringify(o.body);
+      const read = READ_METHODS.has(method.toUpperCase());
+      const retryable = !o.noRetry && (read || replay === "query" || replay === "labels"
+        || (replay === "check-completion" && body !== undefined && isCheckCompletion(body)));
+      const allowed = (res: Response) => res.ok || o.allow?.includes(res.status) === true;
+      let mainOnly = false;
+      const attempt: Effect.Effect<GhResponse<unknown>, AttemptFailure> = Effect.gen({ self: this }, function* () {
+        if (this.calls >= this.budget) return yield* Effect.fail(new BudgetExhaustedError(this.budget));
+        this.calls++;
+        const getToken = (source: TokenSource) => Effect.tryPromise({
+          try: () => source.token(),
+          catch: (e) => new HttpPortFailure("token", e),
+        });
+        let reader = read && !mainOnly ? this.readers[0] : undefined;
+        let token: string | undefined;
+        while (reader) {
+          token = yield* getToken(reader).pipe(Effect.orElseSucceed(() => undefined));
+          if (token !== undefined) break;
           if (this.readers[0] === reader) this.readers.shift();
-        } else mainOnly = true;
-        const key = `${wait !== undefined ? "limited" : res.status} ${endpointShape(pathname)}`;
-        this.readRefused[key] = (this.readRefused[key] ?? 0) + 1;
-        return yield* Effect.fail({ _tag: "Lambda.ReaderRefused" as const });
-      }
-      if (wait !== undefined) {
-        if (wait > this.maxWaitMs) {
-          const resource = res.headers.get("x-ratelimit-remaining") === "0" ? res.headers.get("x-ratelimit-resource") : null;
-          return yield* Effect.fail(new RateLimitedError(wait, resource ?? undefined));
+          reader = this.readers[0];
         }
-        delay = wait;
-        return yield* Effect.fail(new GitHubError(res.status, method, path, "rate limited"));
-      }
-      return yield* Effect.fail(new GitHubError(res.status, method, path, messageOf(text)));
-    });
-    return runHttpClient(Effect.retry(attempt, {
-      // Each reader refusal removes a reader or switches this request to main.
-      times: this.readers.length + this.maxRetries,
-      while: (e) => {
-        if (e._tag === "Lambda.ReaderRefused") return true;
-        if (!retryable || retries >= this.maxRetries) return false;
-        const transient = e instanceof HttpPortFailure
-          ? e.phase === "fetch" || e.phase === "body"
-          : e instanceof GitHubError && (e.status >= 500 || delay !== undefined);
-        if (!transient) return false;
-        delay ??= this.backoff(retries);
-        retries++;
-        return true;
-      },
-    }));
-  }
+        token ??= yield* getToken(this.opts.tokens);
+        const headers: Record<string, string> = {
+          ...(token ? { authorization: `Bearer ${token}` } : {}), // "" = anonymous (public repo, AnonymousTokenSource)
+          accept: o.accept ?? "application/vnd.github+json",
+          "x-github-api-version": API_VERSION,
+          "user-agent": USER_AGENT,
+        };
+        if (body !== undefined) headers["content-type"] = "application/json";
+        let received: Response | undefined;
+        const { res, text } = yield* httpAttempt(this.fetchFn, url, {
+          method, headers, body, redirect: read && !o.manualRedirect && !o.noRetry ? "follow" : "manual",
+        }, this.timeoutMs, {
+          transfer: o.raw ? allowed : undefined,
+          onHeaders: (response) => {
+            received = response;
+            if (reader) this.callsBy.read++;
+            else if (read) this.callsBy.main_read++;
+            else this.callsBy.main_write++;
+            if (!reader) this.noteRateLimit(response);
+          },
+        }).pipe(Effect.catch((error) =>
+          // A broken error body must not hide the HTTP status or Retry-After.
+          received && !allowed(received) ? Effect.succeed({ res: received, text: "" }) : Effect.fail(error)
+        ));
+        if (allowed(res)) {
+          if (o.raw) return { status: res.status, headers: res.headers, data: res };
+          const ctype = res.headers.get("content-type") ?? "";
+          const data: unknown = text && !o.text && isJsonBody(ctype) ? yield* Effect.try({
+            try: () => JSON.parse(text) as unknown,
+            catch: (e) => new HttpPortFailure("decode", e),
+          }) : text;
+          return { status: res.status, headers: res.headers, data };
+        }
+        const wait = res.status === 403 || res.status === 429
+          ? computeRateLimitWait(res, text, yield* this.currentTimeMillis())
+          : undefined;
+        if (reader && retryable && (wait !== undefined || res.status === 401 || res.status === 403)) {
+          // This reader is out of calls: this read and the later ones use the next reader, or `tokens` when none is
+          // left. Do NOT evict a healthy reader App for a Search API (/search/*) 30/min limit — only fall back to the
+          // main token for that single call so core REST reads keep using the reader pool.
+          const pathname = new URL(url).pathname;
+          if (wait !== undefined && !pathname.startsWith("/search/")) {
+            if (this.readers[0] === reader) this.readers.shift();
+          } else mainOnly = true;
+          const key = `${wait !== undefined ? "limited" : res.status} ${endpointShape(pathname)}`;
+          this.readRefused[key] = (this.readRefused[key] ?? 0) + 1;
+          return yield* Effect.fail({ _tag: "Lambda.ReaderRefused" as const });
+        }
+        if (wait !== undefined) {
+          if (wait > this.maxWaitMs) {
+            const resource = res.headers.get("x-ratelimit-remaining") === "0" ? res.headers.get("x-ratelimit-resource") : null;
+            return yield* Effect.fail(new RateLimitedError(wait, resource ?? undefined));
+          }
+          return yield* Effect.fail({
+            _tag: "Lambda.RateLimitRetry" as const,
+            waitMs: wait,
+            error: new GitHubError(res.status, method, path, "rate limited"),
+          });
+        }
+        return yield* Effect.fail(new GitHubError(res.status, method, path, messageOf(text)));
+      });
+      const schedule = this.makeRetrySchedule(retryable, this.readers.length);
+      return yield* Effect.retry(attempt, schedule).pipe(
+        Effect.mapError((error): GitHubRequestError => {
+          if (error._tag === "Lambda.RateLimitRetry") return error.error;
+          if (error._tag === "Lambda.ReaderRefused") return new GitHubError(403, method, path, "reader refused");
+          return error;
+        }),
+      );
+    },
+  );
 
   private backoff(attempt: number): number {
     return Math.min(this.maxWaitMs, Math.round(this.backoffMs * 2 ** attempt * (0.5 + this.random() / 2)));
   }
 
-  /** All pages of a list endpoint (`per_page=100`), following `Link: rel="next"`. `pick` extracts the array. */
-  async paginate<T>(path: string, query: RequestOptions["query"] = {}, pick?: (page: any) => T[], maxPages = 30): Promise<T[]> {
-    const out: T[] = [];
-    let next: string | undefined = this.url(path, { per_page: 100, ...query });
-    for (let i = 0; next && i < maxPages; i++) {
-      const r: GhResponse<unknown> = await this.request<unknown>("GET", path, { url: next });
-      const items = pick ? pick(r.data) : (r.data as T[]);
-      out.push(...items);
-      next = parseLink(r.headers.get("link")).next;
-    }
-    return out;
+  private readonly runPaginate = Effect.fn("GitHubClient.paginate")(
+    { self: this },
+    function* (
+      this: GitHubClient,
+      path: string,
+      query: RequestOptions["query"] = {},
+      pick?: (page: any) => unknown[],
+      maxPages = 30,
+    ): Effect.fn.Return<unknown[], GitHubRequestError> {
+      const out: unknown[] = [];
+      let next: string | undefined = this.url(path, { per_page: 100, ...query });
+      for (let i = 0; next && i < maxPages; i++) {
+        const r: GhResponse<unknown> = yield* this.requestEffect<unknown>("GET", path, { url: next });
+        const items = pick ? pick(r.data) : (r.data as unknown[]);
+        out.push(...items);
+        next = parseLink(r.headers.get("link")).next;
+      }
+      return out;
+    },
+  );
+
+  /** Effectful pagination across all pages of a list endpoint (`per_page=100`), following `Link: rel="next"`. */
+  paginateEffect<T>(path: string, query: RequestOptions["query"] = {}, pick?: (page: any) => T[], maxPages = 30): Effect.Effect<T[], GitHubRequestError> {
+    return this.runPaginate(path, query, pick, maxPages) as Effect.Effect<T[], GitHubRequestError>;
   }
 
-  async graphql<T = unknown>(query: string, variables: Record<string, unknown> = {}, options: Pick<RequestOptions, "noRetry"> = {}): Promise<T> {
-    // All our reads start with an explicit query operation. Fail closed on
-    // mixed documents, shorthand, leading comments and non-string inputs.
-    const read = typeof query === "string" && /^\s*query\b/.test(query) && !/\bmutation\b/.test(query);
-    const r = await this.dispatch<{ data?: T; errors?: { message: string; type?: string }[] }>(
-      "POST", "/graphql", { body: { query, variables }, noRetry: options.noRetry }, read ? "query" : undefined,
-    );
-    const errors = r.data.errors;
-    if (errors?.length) {
-      const detail = errors.map((e) => e.type ?? e.message).join("; ").slice(0, 300);
-      throw new GitHubError(r.status, "POST", "/graphql", detail, errors.length === 1 ? errors[0]?.type : undefined);
-    }
-    return r.data.data as T;
+  /** All pages of a list endpoint (`per_page=100`), following `Link: rel="next"`. `pick` extracts the array. */
+  paginate<T>(path: string, query: RequestOptions["query"] = {}, pick?: (page: any) => T[], maxPages = 30): Promise<T[]> {
+    return runHttpClient(this.paginateEffect<T>(path, query, pick, maxPages));
+  }
+
+  private readonly runGraphql = Effect.fn("GitHubClient.graphql")(
+    { self: this },
+    function* (
+      this: GitHubClient,
+      query: string,
+      variables: Record<string, unknown> = {},
+      options: Pick<RequestOptions, "noRetry"> = {},
+    ): Effect.fn.Return<unknown, GitHubRequestError> {
+      // All our reads start with an explicit query operation. Fail closed on
+      // mixed documents, shorthand, leading comments and non-string inputs.
+      const read = typeof query === "string" && /^\s*query\b/.test(query) && !/\bmutation\b/.test(query);
+      const r = (yield* this.dispatchEffect(
+        "POST", "/graphql", { body: { query, variables }, noRetry: options.noRetry }, read ? "query" : undefined,
+      )) as GhResponse<{ data?: unknown; errors?: { message: string; type?: string }[] }>;
+      const errors = r.data.errors;
+      if (errors?.length) {
+        const detail = errors.map((e) => e.type ?? e.message).join("; ").slice(0, 300);
+        return yield* Effect.fail(new GitHubError(r.status, "POST", "/graphql", detail, errors.length === 1 ? errors[0]?.type : undefined));
+      }
+      return r.data.data;
+    },
+  );
+
+  graphqlEffect<T = unknown>(query: string, variables: Record<string, unknown> = {}, options: Pick<RequestOptions, "noRetry"> = {}): Effect.Effect<T, GitHubRequestError> {
+    return this.runGraphql(query, variables, options) as Effect.Effect<T, GitHubRequestError>;
+  }
+
+  graphql<T = unknown>(query: string, variables: Record<string, unknown> = {}, options: Pick<RequestOptions, "noRetry"> = {}): Promise<T> {
+    return runHttpClient(this.graphqlEffect<T>(query, variables, options));
   }
 
   private r(rest: string): string {
@@ -576,86 +664,132 @@ export class GitHubClient {
     const r = await this.request<{ parents?: { sha?: string }[] }>("GET", this.r(`/git/commits/${sha}`));
     return (r.data?.parents ?? []).map((x) => String(x.sha ?? ""));
   }
-  async getBranchSha(branch: string): Promise<string> {
-    const r = await this.request<{ object?: { sha?: string } }>("GET", this.r(`/git/ref/heads/${branch}`), { allow: [404, 409] });
-    if (r.status === 404 || r.status === 409) throw new BaseBranchMissingError(branch, r.status);
-    const sha = r.data?.object?.sha;
-    if (typeof sha !== "string") throw new Error(`github: no sha for heads/${branch}`);
-    return sha;
+  private readonly runGetBranchSha = Effect.fn("GitHubClient.getBranchSha")(
+    { self: this },
+    function* (this: GitHubClient, branch: string): Effect.fn.Return<string, GitHubRequestError | BaseBranchMissingError> {
+      const r = yield* this.requestEffect<{ object?: { sha?: string } }>("GET", this.r(`/git/ref/heads/${branch}`), { allow: [404, 409] });
+      if (r.status === 404 || r.status === 409) return yield* Effect.fail(new BaseBranchMissingError(branch, r.status));
+      const sha = r.data?.object?.sha;
+      if (typeof sha !== "string") throw new Error(`github: no sha for heads/${branch}`);
+      return sha;
+    },
+  );
+
+  getBranchShaEffect(branch: string): Effect.Effect<string, GitHubRequestError | BaseBranchMissingError> {
+    return this.runGetBranchSha(branch);
   }
+
+  getBranchSha(branch: string): Promise<string> {
+    return runHttpClient(this.getBranchShaEffect(branch));
+  }
+
+  branchExistsEffect(branch: string): Effect.Effect<boolean, GitHubRequestError> {
+    return this.getBranchShaEffect(branch).pipe(
+      Effect.as(true),
+      Effect.catchTag("Lambda.BaseBranchMissingError", () => Effect.succeed(false)),
+    );
+  }
+
   /** True when `refs/heads/<branch>` exists. */
-  async branchExists(branch: string): Promise<boolean> {
-    try {
-      await this.getBranchSha(branch);
-      return true;
-    } catch (e) {
-      if (e instanceof BaseBranchMissingError) return false;
-      throw e;
-    }
+  branchExists(branch: string): Promise<boolean> {
+    return runHttpClient(this.branchExistsEffect(branch));
   }
   async compareCommits(base: string, head: string): Promise<{ status: string; ahead_by: number; behind_by: number; commits: GhCommit[]; files?: GhPullFile[] }> {
     return (await this.request<{ status: string; ahead_by: number; behind_by: number; commits: GhCommit[]; files?: GhPullFile[] }>("GET", this.r(`/compare/${base}...${head}`))).data;
   }
+
+  downloadArchiveEffect(sha: string, format: "tarball" | "zipball" = "tarball"): Effect.Effect<Download, GitHubRequestError> {
+    return Effect.suspend(() => {
+      if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("github: archive needs a full commit SHA");
+      return this.runDownload(this.r(`/${format}/${sha}`), "*/*");
+    });
+  }
+
   /**
    * Tarball/zipball at a SHA as a stream. GitHub answers with a redirect to a short-lived signed URL on another host
    * (codeload / objects); that hop is fetched WITHOUT our Authorization header.
    */
-  async downloadArchive(sha: string, format: "tarball" | "zipball" = "tarball"): Promise<Download> {
-    if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("github: archive needs a full commit SHA");
-    return this.download(this.r(`/${format}/${sha}`), "*/*");
+  downloadArchive(sha: string, format: "tarball" | "zipball" = "tarball"): Promise<Download> {
+    return runHttpClient(this.downloadArchiveEffect(sha, format));
   }
   async getReleaseByTag(tag: string): Promise<GhRelease | undefined> {
     const r = await this.request<GhRelease>("GET", this.r(`/releases/tags/${encodeURIComponent(tag)}`), { allow: [404] });
     return r.status === 404 ? undefined : r.data;
   }
-  downloadReleaseAsset(assetId: number): Promise<Download> {
-    return this.download(this.r(`/releases/assets/${assetId}`), "application/octet-stream");
+
+  downloadReleaseAssetEffect(assetId: number): Effect.Effect<Download, GitHubRequestError> {
+    return this.runDownload(this.r(`/releases/assets/${assetId}`), "application/octet-stream");
   }
 
-  private async download(path: string, accept: string): Promise<Download> {
-    const first = (await this.request<Response>("GET", path, { raw: true, accept, manualRedirect: true, allow: [301, 302, 303, 307, 308] })).data;
-    let res = first;
-    for (let hops = 0; res.status >= 300 && res.status < 400; hops++) {
-      const loc = res.headers.get("location");
-      await res.body?.cancel().catch(() => {});
-      if (!loc || hops >= 3) throw new Error("github: bad download redirect");
-      const target = new URL(loc, this.baseUrl);
-      if (target.protocol !== "https:" && target.origin !== this.origin) throw new Error("github: refusing non-https download redirect");
-      if (this.calls >= this.budget) throw new BudgetExhaustedError(this.budget);
-      this.calls++;
-      const hop = httpAttempt(this.fetchFn, target.toString(), {
-        method: "GET",
-        headers: { "user-agent": USER_AGENT, accept },
-        redirect: "manual",
-      }, this.downloadTimeoutMs, { transfer: () => true });
-      res = (await runHttpClient(hop)).res;
-    }
-    if (!res.ok || !res.body) {
-      await res.body?.cancel().catch(() => {});
-      throw new GitHubError(res.status, "GET", path, "download failed");
-    }
-    const len = res.headers.get("content-length");
-    return { body: res.body, length: len ? Number(len) : undefined };
+  downloadReleaseAsset(assetId: number): Promise<Download> {
+    return runHttpClient(this.downloadReleaseAssetEffect(assetId));
   }
+
+  private readonly runDownload = Effect.fn("GitHubClient.download")(
+    { self: this },
+    function* (this: GitHubClient, path: string, accept: string): Effect.fn.Return<Download, GitHubRequestError> {
+      const first = (yield* this.requestEffect<Response>("GET", path, {
+        raw: true, accept, manualRedirect: true, allow: [301, 302, 303, 307, 308],
+      })).data;
+      let res = first;
+      for (let hops = 0; res.status >= 300 && res.status < 400; hops++) {
+        const loc = res.headers.get("location");
+        yield* Effect.promise(() => res.body?.cancel().catch(() => {}) ?? Promise.resolve());
+        if (!loc || hops >= 3) throw new Error("github: bad download redirect");
+        const target = new URL(loc, this.baseUrl);
+        if (target.protocol !== "https:" && target.origin !== this.origin) throw new Error("github: refusing non-https download redirect");
+        if (this.calls >= this.budget) return yield* Effect.fail(new BudgetExhaustedError(this.budget));
+        this.calls++;
+        res = (yield* httpAttempt(this.fetchFn, target.toString(), {
+          method: "GET",
+          headers: { "user-agent": USER_AGENT, accept },
+          redirect: "manual",
+        }, this.downloadTimeoutMs, { transfer: () => true })).res;
+      }
+      if (!res.ok || !res.body) {
+        yield* Effect.promise(() => res.body?.cancel().catch(() => {}) ?? Promise.resolve());
+        return yield* Effect.fail(new GitHubError(res.status, "GET", path, "download failed"));
+      }
+      const len = res.headers.get("content-length");
+      return { body: res.body, length: len ? Number(len) : undefined };
+    },
+  );
 
   // ---- checks
   async createCheckRun(input: CheckRunInput, options: Pick<RequestOptions, "noRetry"> = {}): Promise<{ id: number }> {
     return (await this.request<{ id: number }>("POST", this.r("/check-runs"), { body: input, noRetry: options.noRetry ?? false })).data;
   }
-  async updateCheckRun(id: number, input: Partial<CheckRunInput>, options: Pick<RequestOptions, "noRetry"> = {}): Promise<void> {
-    await this.dispatch("PATCH", this.r(`/check-runs/${id}`), { body: input, noRetry: options.noRetry }, "check-completion");
+
+  updateCheckRunEffect(id: number, input: Partial<CheckRunInput>, options: Pick<RequestOptions, "noRetry"> = {}): Effect.Effect<void, GitHubRequestError> {
+    return Effect.asVoid(this.dispatchEffect("PATCH", this.r(`/check-runs/${id}`), { body: input, noRetry: options.noRetry }, "check-completion"));
+  }
+
+  updateCheckRun(id: number, input: Partial<CheckRunInput>, options: Pick<RequestOptions, "noRetry"> = {}): Promise<void> {
+    return runHttpClient(this.updateCheckRunEffect(id, input, options));
   }
 
   // ---- labels (issues API)
-  /** Nonempty label additions are set unions, not issue or comment creation. */
-  async addLabels(n: number, labels: string[], options: Pick<RequestOptions, "noRetry"> = {}): Promise<void> {
-    if (labels.length) await this.dispatch("POST", this.r(`/issues/${n}/labels`), { body: { labels }, noRetry: options.noRetry }, "labels");
+  addLabelsEffect(n: number, labels: string[], options: Pick<RequestOptions, "noRetry"> = {}): Effect.Effect<void, GitHubRequestError> {
+    if (!labels.length) return Effect.void;
+    return Effect.asVoid(this.dispatchEffect("POST", this.r(`/issues/${n}/labels`), { body: { labels }, noRetry: options.noRetry }, "labels"));
   }
+
+  /** Nonempty label additions are set unions, not issue or comment creation. */
+  addLabels(n: number, labels: string[], options: Pick<RequestOptions, "noRetry"> = {}): Promise<void> {
+    return runHttpClient(this.addLabelsEffect(n, labels, options));
+  }
+
+  removeLabelEffect(n: number, label: string, options: Pick<RequestOptions, "noRetry"> = {}): Effect.Effect<void, GitHubRequestError> {
+    return Effect.suspend(() => {
+      // URL normalization must not turn a single-label DELETE into a collection DELETE.
+      if (!label || label === "." || label === "..") throw new Error("github: expected a single label name");
+      return Effect.asVoid(this.dispatchEffect("DELETE", this.r(`/issues/${n}/labels/${encodeURIComponent(label)}`), { allow: [404], noRetry: options.noRetry }, "labels"));
+    });
+  }
+
   /** 404 (label not on the PR) is not an error. */
-  async removeLabel(n: number, label: string, options: Pick<RequestOptions, "noRetry"> = {}): Promise<void> {
-    // URL normalization must not turn a single-label DELETE into a collection DELETE.
-    if (!label || label === "." || label === "..") throw new Error("github: expected a single label name");
-    await this.dispatch("DELETE", this.r(`/issues/${n}/labels/${encodeURIComponent(label)}`), { allow: [404], noRetry: options.noRetry }, "labels");
+  removeLabel(n: number, label: string, options: Pick<RequestOptions, "noRetry"> = {}): Promise<void> {
+    return runHttpClient(this.removeLabelEffect(n, label, options));
   }
 
   /**
