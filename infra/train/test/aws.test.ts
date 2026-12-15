@@ -3,6 +3,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { describe, expect, it } from "vitest";
@@ -102,5 +103,27 @@ describe("TrainAws.layer (ADR 5098)", () => {
         expect(imdsCalls).toBe(2);
       }).pipe(Effect.provide(layer)),
     );
+  });
+
+  it("deletes SQS messages in batches of 10 and logs, but does not fail on, Failed entries", async () => {
+    const batches: number[] = [];
+    const fakeFetch: TrainFetch = async (_url, init) => {
+      const entries = (JSON.parse(String(init.body)) as { Entries: unknown[] }).Entries;
+      batches.push(entries.length);
+      const failed = batches.length === 2 ? [{ Id: "0", Code: "ReceiptHandleIsInvalid", SenderFault: true }] : [];
+      return { status: 200, text: async () => JSON.stringify({ Successful: [], Failed: failed }) };
+    };
+    const logs: string[] = [];
+    const capture = Logger.make(({ message }) => void logs.push(Array.isArray(message) ? message.join(" ") : String(message)));
+    const layer = TrainAws.layer({ region: "us-east-1", env: staticEnv, fetch: fakeFetch });
+    const exit = await Effect.runPromiseExit(
+      Effect.gen(function* () {
+        const aws = yield* TrainAws.Service;
+        yield* aws.sqsDelete("q", Array.from({ length: 23 }, (_, i) => `rh-${i}`));
+      }).pipe(Effect.provide(Layer.mergeAll(layer, Logger.layer([capture])))),
+    );
+    expect(Exit.isSuccess(exit)).toBe(true);
+    expect(batches).toEqual([10, 10, 3]);
+    expect(logs).toEqual(["train.events-delete-failed"]);
   });
 });

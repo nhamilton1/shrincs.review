@@ -18,7 +18,7 @@ import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import { TrainAws } from "./aws.ts";
+import { TrainAws, type SqsMessage } from "./aws.ts";
 import { CheckOutcome } from "./checks.ts";
 import { TrainDynamoState } from "./dynamo-state.ts";
 import { TrainGit } from "./git.ts";
@@ -238,6 +238,45 @@ export function prsFromEvents(
   }
   return [...out].filter((x) => Number.isSafeInteger(x) && x > 0);
 }
+
+/** Receives per drain: about 100 messages a pass, roughly 11k an hour against the 2–4.7k sent. */
+export const MAX_RECEIVES = 10;
+/** Stop receiving after this long, well inside the queue's 60 s visibility timeout. */
+const DRAIN_BUDGET_MS = 30_000;
+
+/**
+ * Drain the events queue: receive until a short batch, MAX_RECEIVES or the time budget, refresh each named PR once,
+ * then delete. Deleting only after the refresh keeps delivery at least once: a failed refresh leaves the messages.
+ */
+export const drainEvents = Effect.fn("TrainHost.drainEvents")(function* (url: string, firstWaitSeconds: number) {
+  const aws = yield* TrainAws.Service;
+  const train = yield* Train.Service;
+  const startMs = yield* Clock.currentTimeMillis;
+  const msgs: SqsMessage[] = [];
+  for (let i = 0; i < MAX_RECEIVES; i++) {
+    const got = (yield* aws.sqsReceive(url, i === 0 ? firstWaitSeconds : 0)).Messages ?? [];
+    msgs.push(...got);
+    if (got.length < 10 || (yield* Clock.currentTimeMillis) - startMs >= DRAIN_BUDGET_MS) break;
+  }
+  if (!msgs.length) return;
+  const headCache = new Map<string, number | undefined>();
+  const bodies = msgs.map((m) => m.Body);
+  for (const b of bodies) {
+    const parsed = decodeTrainEvent(b);
+    if (Option.isSome(parsed) && typeof parsed.value.check?.head_sha === "string") {
+      const sha = parsed.value.check.head_sha;
+      if (!headCache.has(sha)) {
+        headCache.set(sha, Option.getOrUndefined(yield* train.numberForHead(sha)));
+      }
+    }
+  }
+  const prs = prsFromEvents(bodies, (sha) => headCache.get(sha));
+  if (prs.length) yield* train.refresh(prs);
+  yield* aws.sqsDelete(url, msgs.map((m) => m.ReceiptHandle));
+  yield* Effect.logInfo("train.events").pipe(
+    Effect.annotateLogs({ received: msgs.length, prs: prs.length, deleted: msgs.length }),
+  );
+});
 
 const fetchContextIndex = Effect.fn("TrainHost.fetchContextIndex")(function* (
   taskApiBase: string,
@@ -483,24 +522,7 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
 
         // Pushed or a full batch waiting: go again at once. Otherwise wait for a wake-up (long poll, 20 s).
         const busy = (r.pushed && !r.pushed.dryRun) || r.candidates >= train.config.maxBatch;
-        const recv = yield* aws.sqsReceive(cfg.eventsQueueUrl, busy ? 0 : 20);
-        const msgs = recv.Messages ?? [];
-        if (msgs.length) {
-          const headCache = new Map<string, number | undefined>();
-          const bodies = msgs.map((m) => m.Body);
-          for (const b of bodies) {
-            const parsed = decodeTrainEvent(b);
-            if (Option.isSome(parsed) && typeof parsed.value.check?.head_sha === "string") {
-              const sha = parsed.value.check.head_sha;
-              if (!headCache.has(sha)) {
-                headCache.set(sha, Option.getOrUndefined(yield* train.numberForHead(sha)));
-              }
-            }
-          }
-          const prs = prsFromEvents(bodies, (sha) => headCache.get(sha));
-          if (prs.length) yield* train.refresh(prs);
-          yield* aws.sqsDelete(cfg.eventsQueueUrl, msgs.map((m) => m.ReceiptHandle));
-        }
+        yield* drainEvents(cfg.eventsQueueUrl, busy ? 0 : 20);
       }).pipe(
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),

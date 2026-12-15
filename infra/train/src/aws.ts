@@ -290,17 +290,22 @@ export const layer = (options: AwsOptions) =>
       });
 
       const sqsDelete = Effect.fn("TrainAws.sqsDelete")(function* (queueUrl: string, receipts: readonly string[]) {
-        if (!receipts.length) return;
-        yield* json<unknown>(
-          "sqs",
-          `sqs.${options.region}.amazonaws.com`,
-          "AmazonSQS.DeleteMessageBatch",
-          "1.0",
-          {
-            QueueUrl: queueUrl,
-            Entries: receipts.map((r, i) => ({ Id: String(i), ReceiptHandle: r })),
-          },
-        );
+        // DeleteMessageBatch takes at most 10 entries. A failed entry is only logged: the messages are idempotent
+        // wake-ups, and SQS redelivers them.
+        for (let start = 0; start < receipts.length; start += 10) {
+          const res = yield* json<{ readonly Failed?: unknown }>(
+            "sqs",
+            `sqs.${options.region}.amazonaws.com`,
+            "AmazonSQS.DeleteMessageBatch",
+            "1.0",
+            {
+              QueueUrl: queueUrl,
+              Entries: receipts.slice(start, start + 10).map((r, i) => ({ Id: String(i), ReceiptHandle: r })),
+            },
+          );
+          const failed = Array.isArray(res.Failed) ? res.Failed.length : 0;
+          if (failed) yield* Effect.logWarning("train.events-delete-failed").pipe(Effect.annotateLogs({ failed }));
+        }
       });
 
       const ddb = Effect.fn("TrainAws.ddb")(function* <T>(op: DdbOp, payload: unknown) {
