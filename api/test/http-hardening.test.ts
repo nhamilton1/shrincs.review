@@ -150,7 +150,7 @@ describe("error logging and typed-failure middleware coverage (C08, #4905225709)
       }
       expect(error).toEqual([
         ["http.unexpected_failure", {
-          requestId: ids[0], source: "failure", method: "GET", route: "/api/v1/admin/sql-fail",
+          requestId: ids[0], source: "failure", method: "GET", route: "/api/v1/admin/sql-fail", error: "CustomSqlError",
         }],
         ["http.schema_mismatch", "$[0][*].id", {
           requestId: ids[1], source: "failure", method: "GET", route: "/api/v1/admin/schema-fail",

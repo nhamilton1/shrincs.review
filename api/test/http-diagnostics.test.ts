@@ -34,23 +34,24 @@ function diagnosticFixture(typedFailure?: unknown) {
 it("correlates each unexpected failure once using only generated IDs and registered templates", async () => {
   const { request, log } = diagnosticFixture();
   const cases = [
-    ["/sync/private", "/sync/:id", "sync"],
-    ["/typed/private%ZZ", "/typed/:id", "failure"],
-    ["/defect/private", "/defect/:id", "defect"],
-    ["/internal/private", undefined, "failure"],
+    ["/sync/private", "/sync/:id", "sync", "Error"],
+    // A tag that is not identifier-shaped ("private tag") is never logged; the constructor name stands in.
+    ["/typed/private%ZZ", "/typed/:id", "failure", "Object"],
+    ["/defect/private", "/defect/:id", "defect", "Error"],
+    ["/internal/private", undefined, "failure", "Error"],
   ] as const;
   const responses = await Promise.all(cases.map(([path]) => request(path)));
   const ids = responses.map((response) => response.headers.get("x-request-id"));
   expect(new Set(ids).size).toBe(cases.length);
   expect(log).toHaveLength(cases.length);
-  for (const [index, [, route, source]] of cases.entries()) {
+  for (const [index, [, route, source, kind]] of cases.entries()) {
     const response = responses[index]!;
     expect(response.status).toBe(503);
     expect(await response.json()).toEqual({ error: "unavailable", reason: "internal-error" });
     expect(ids[index]).toMatch(/^req_[A-Za-z0-9_-]{12}$/);
     expect(ids[index]).not.toBe("req_abcdefghijkl");
     expect(log).toContainEqual(["http.unexpected_failure", {
-      requestId: ids[index], source, route, method: route ? "POST" : undefined,
+      requestId: ids[index], source, route, method: route ? "POST" : undefined, error: kind,
     }]);
   }
 });
@@ -91,19 +92,39 @@ const forgedIssue = {
 };
 
 it.each([
-  ["forged schema issue", forgedIssue],
-  ["malformed issue", { [issueBrand]: issueBrand, _tag: "Composite" }],
+  ["forged schema issue", forgedIssue, "Composite"],
+  ["malformed issue", { [issueBrand]: issueBrand, _tag: "Composite" }, "Composite"],
   ["throwing cause", Object.defineProperty(new Error("private"), "cause", {
     get() { throw new Error("private getter"); },
-  })],
-] as const)("uses one generic diagnostic for a %s", async (_, failure) => {
+  }), "Error"],
+] as const)("uses one generic diagnostic for a %s", async (_, failure, kind) => {
   const { request, log } = diagnosticFixture(failure);
   const response = await request("/typed/private");
   expect(response.status).toBe(503);
   expect(await response.json()).toEqual({ error: "unavailable", reason: "internal-error" });
   expect(log).toEqual([["http.unexpected_failure", {
-    requestId: response.headers.get("x-request-id"), source: "failure", method: "POST", route: "/typed/:id",
+    requestId: response.headers.get("x-request-id"), source: "failure", method: "POST", route: "/typed/:id", error: kind,
   }]]);
+});
+
+it.each([
+  ["SQLite error", Object.assign(new Error("private: database is locked"), { code: "SQLITE_BUSY", errcode: 5 }), { error: "Error", code: "SQLITE_BUSY" }],
+  ["Node error", Object.assign(new TypeError("private path /tmp/x"), { code: "ERR_INVALID_ARG_TYPE" }), { error: "TypeError", code: "ERR_INVALID_ARG_TYPE" }],
+  ["numeric code", Object.assign(new RangeError("private"), { code: 5 }), { error: "RangeError", code: 5 }],
+  ["tagged error", { _tag: "Store.Unavailable", message: "private" }, { error: "Store.Unavailable" }],
+  ["tag and code built from input", { _tag: "private value with spaces", code: "private code?" }, { error: "Object" }],
+  ["fractional code", Object.assign(new Error("private"), { code: 1.5 }), { error: "Error" }],
+  ["string", "private string failure", { error: "string" }],
+  ["null-prototype object", Object.create(null), { error: "object" }],
+  ["throwing tag getter", Object.defineProperty({}, "_tag", { get() { throw new Error("private"); } }), { error: "unknown" }],
+] as const)("identifies a %s in http.unexpected_failure without its message", async (_, failure, identity) => {
+  const { request, log } = diagnosticFixture(failure);
+  const response = await request("/typed/private");
+  expect(response.status).toBe(503);
+  expect(log).toEqual([["http.unexpected_failure", {
+    requestId: response.headers.get("x-request-id"), source: "failure", method: "POST", route: "/typed/:id", ...identity,
+  }]]);
+  expect(JSON.stringify(log)).not.toContain("private");
 });
 
 it("masks record keys even when allowlisted and suppresses arbitrary declared names", async () => {

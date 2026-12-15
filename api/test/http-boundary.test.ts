@@ -81,7 +81,7 @@ it("wraps unexpected typed failures in private JSON responses but leaves interru
   expect(failed.headers.get("x-content-type-options")).toBe("nosniff");
   expect(failed.headers.get("cache-control")).toBe("no-store");
   expect(log).toEqual([["http.unexpected_failure", {
-    requestId: failed.headers.get("x-request-id"), source: "failure", method: "GET", route: "/api/v1/me/fail",
+    requestId: failed.headers.get("x-request-id"), source: "failure", method: "GET", route: "/api/v1/me/fail", error: "Error",
   }]]);
 
   const interrupted = await handler(new Request("http://localhost/api/v1/me/interrupt"));

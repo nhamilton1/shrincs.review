@@ -65,8 +65,35 @@ export function protocolInfo(ctx: Ctx, version: string): { version: string; text
   return null;
 }
 
-/** Highest released version whose `versions/protocol-v<v>.txt.minisig` verifies against its own file, or null. */
+interface SignedVersionMemo {
+  readonly repoRoot: string;
+  readonly repo: Ctx["repo"];
+  readonly minisignKeys: Ctx["config"]["minisignKeys"] | undefined;
+  readonly minisignPubkey: Ctx["config"]["minisignPubkey"];
+  readonly version: string | null;
+}
+
+/** One entry per context; content sync swaps repoRoot and repo, so either change recomputes. */
+const signedVersionMemo = new WeakMap<Ctx, SignedVersionMemo>();
+
+/**
+ * Highest released version whose `versions/protocol-v<v>.txt.minisig` verifies against its own file, or null.
+ * /status and MCP call this on every request; the directory scan and minisign checks only rerun when the content
+ * checkout (repoRoot or the imported repo) or the configured keyring changes.
+ */
 export function lastSignedProtocolVersion(ctx: Ctx): string | null {
+  const { repoRoot, repo } = ctx;
+  const { minisignKeys, minisignPubkey } = ctx.config;
+  const memo = signedVersionMemo.get(ctx);
+  if (memo && memo.repoRoot === repoRoot && memo.repo === repo && memo.minisignKeys === minisignKeys && memo.minisignPubkey === minisignPubkey) {
+    return memo.version;
+  }
+  const version = scanSignedProtocolVersion(ctx);
+  signedVersionMemo.set(ctx, { repoRoot, repo, minisignKeys, minisignPubkey, version });
+  return version;
+}
+
+function scanSignedProtocolVersion(ctx: Ctx): string | null {
   const dir = join(ctx.repoRoot, "protocol", "versions");
   if (!existsSync(dir)) return null;
   const signed = readdirSync(dir)

@@ -18,6 +18,28 @@ export interface TaskRequest {
 /** Set once by the global middleware, including for unmatched routes. */
 export const CurrentRequest = Context.Service<TaskRequest>("TaskApi.CurrentRequest");
 
+/**
+ * The error's kind and code, enough to tell a SQLite busy error from a broken invariant. Never its message or stack:
+ * those can embed the URL, params or stored data. Only identifier-shaped tags, names and codes are kept, so a tag or
+ * code built from input is dropped rather than logged.
+ */
+function errorIdentity(error: unknown): { error: string; code?: string | number } {
+  try {
+    if (typeof error !== "object" || error === null) return { error: typeof error };
+    const tag: unknown = (error as { _tag?: unknown })._tag;
+    const name: unknown = error.constructor?.name;
+    const kind = isIdentifier(tag) ? tag : isIdentifier(name) ? name : "object";
+    const code: unknown = (error as { code?: unknown }).code;
+    if (isIdentifier(code) || (typeof code === "number" && Number.isSafeInteger(code))) return { error: kind, code };
+    return { error: kind };
+  } catch {
+    // A proxy or accessor can throw; the log line must still be written.
+    return { error: "unknown" };
+  }
+}
+
+const isIdentifier = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z_$][\w$.-]{0,63}$/.test(value);
+
 const apiError = Effect.fnUntraced(function* (error: unknown, source: "sync" | "failure" | "defect") {
   try {
     if (error instanceof ApiError) return error;
@@ -33,7 +55,7 @@ const apiError = Effect.fnUntraced(function* (error: unknown, source: "sync" | "
   const fields = { requestId, source, method: route?.method, route: route?.path };
   const path = schemaFailurePath(error);
   yield* path === undefined
-    ? Console.error("http.unexpected_failure", fields)
+    ? Console.error("http.unexpected_failure", { ...fields, ...errorIdentity(error) })
     : Console.error("http.schema_mismatch", path, fields);
   return new ApiError("unavailable", "internal-error");
 });
