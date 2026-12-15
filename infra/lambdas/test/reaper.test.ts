@@ -147,6 +147,39 @@ describe("reaper", () => {
     expect(calls.collector).toEqual([{ instance_id: iid(1), outcome: "timed_out", reason: "timeout" }]);
   });
 
+  it("reports a VM that died unnoticed past its deadline as failure, not timeout (the reaper did not time it out)", async () => {
+    const { r, calls, clock } = await setup([{ deadline_at: "2026-12-10T11:59:00Z" }], []);
+    expect(await r.handle(sched)).toEqual([]); // first noticed gone now, after the deadline
+    clock.advance(301_000);
+    expect(await r.handle(sched)).toEqual(["failed:job-0"]);
+    expect(calls.collector).toEqual([{ instance_id: iid(1), outcome: "failure", reason: "terminated-without-result" }]);
+  });
+
+  it("isolates a failed requeue re-send: the cap and the metric still run, then the sweep fails", async () => {
+    const failed = { state: "FAILED" as const, requeued: true, finished_at: "2026-12-10T11:58:00Z" };
+    const { r, deps, calls } = await setup([failed, failed, {}], [inst(3), inst(9, "running", "2026-12-10T11:00:00Z")]);
+    const logs: string[] = [];
+    deps.log = (m) => void logs.push(m);
+    const failure = new Error("queue unavailable");
+    let n = 0;
+    deps.sqs.sendMessage = async (m) => {
+      if (n++ === 0) throw failure;
+      calls.sent.push(JSON.parse(m.MessageBody));
+    };
+    await expect(r.sweep()).rejects.toBe(failure);
+    expect(calls.sent).toEqual([{ type: "requeue", job_id: "job-1", market: "on-demand" }]);
+    expect(calls.terminated).toEqual([iid(9)]); // orphan still terminated
+    expect(calls.metrics).toEqual([2]);
+    expect(logs).toEqual(["reaper: requeue resend failed"]);
+    expect(await r.sweep()).toEqual(["requeue-resent:job-0", `orphan:${iid(9)}`]);
+  });
+
+  it("never re-sends the requeue of an old parent (e.g. rows from before requeue_sent_at existed)", async () => {
+    const { r, calls } = await setup([{ state: "FAILED", requeued: true, finished_at: "2026-12-10T05:59:00Z" }], []);
+    expect(await r.sweep()).toEqual([]);
+    expect(calls.sent).toEqual([]);
+  });
+
   it("does nothing for a job already collected", async () => {
     const { r, calls, clock } = await setup([{ collected_at: "2026-12-10T11:58:00Z", terminated_at: "2026-12-10T11:58:00Z" }], []);
     clock.advance(3_600_000);

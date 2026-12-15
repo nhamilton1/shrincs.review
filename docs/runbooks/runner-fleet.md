@@ -314,3 +314,21 @@ against yours and stop on any difference.
   `module.runner_fleet[0].aws_launch_template.job[*]` ×6 (user data `mode`)
 - destroy: `module.runner_fleet[0].aws_fis_experiment_template.spot_requeue[0]`, `aws_iam_role.fis_spot_test[0]`,
   `aws_iam_role_policy.fis_spot_test[0]`
+
+## 10. Job-row recovery fields and outcomes
+
+Fields and outcomes added so a failed side effect is retried instead of leaving a row RUNNING or a check run
+`in_progress` (ADRs 5031–5033). Each one points to the step that is still pending:
+
+| Field / outcome | Where | Meaning |
+|---|---|---|
+| `requeue_sent_at` absent on a `FAILED` + `requeued` attempt-1 row | reaper | Spot re-run message not confirmed sent; re-sent every sweep for 6 h (`requeue-resent:<job>`) |
+| `requeue-resend-failed:<job>`, log `reaper: requeue resend failed` | reaper | re-send failed; the sweep still enforces the cap and the metric, then errors (alarm) |
+| `timeout_terminated_at` | reaper | the reaper terminated the VM for its deadline; the job is reported `timed_out` even if the first collector call failed |
+| `check_completed_at` absent with `conclusion` set | collector | check run not yet completed; the next duplicate delivery completes it (`duplicate:check-completed`) |
+| `CANCELLED` + `instance_id`, no `collected_at` | dispatcher | cancellation not yet closed; a redelivery within 2 h repeats terminate and the collector call |
+| log `dispatcher: staging compensation failed` | dispatcher | terminate or the failure report failed after a staging error; the reaper's orphan sweep / no-result rule closes it |
+| `latest#<pr>.updated_at` | dispatcher | the PR's `updated_at` of the newest push; an older late delivery is dropped as `superseded` |
+
+A row stuck past these windows (for example a `requeued` parent older than 6 h without `requeue_sent_at`) is not
+retried automatically; close its check run by hand or re-push the PR.

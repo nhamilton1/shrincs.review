@@ -104,6 +104,8 @@ export interface JobRecord {
   requeued?: boolean;
   /** Set by the reaper once the `requeue` message for a `requeued` row was sent (it re-sends until then). */
   requeue_sent_at?: string;
+  /** Set by the reaper just before it terminates the VM for its deadline; the job is then reported `timed_out`. */
+  timeout_terminated_at?: string;
   /** Set by the collector once the check run was completed for `conclusion` (a redelivery re-completes until then). */
   check_completed_at?: string;
   /** `evidence_dirs` written to job.json (CONTRACT §3); copied to the on-demand re-run. */

@@ -20,9 +20,16 @@ debounce works with SQS, how the tarball key (which needs the instance ID) relat
   retries never consume twice. The quota route also reports `maintainer-approved-sha`, so the dispatcher makes no
   separate approval call. A quota denial records no job row.
 - **Debounce**: on arrival the dispatcher writes `latest#<pr>` and re-sends the event to the jobs queue with
-  `DelaySeconds = PUSH_DEBOUNCE_SECONDS` (120). The delayed copy is dropped if `latest#<pr>` has moved on;
-  otherwise it cancels older QUEUED/RUNNING jobs of the PR (TerminateInstances, IAM-conditioned on
-  `shrincs:role=job`) and launches. Cap-full events are re-sent with a 300 s delay, at most 24 times, then dropped
+  `DelaySeconds = PUSH_DEBOUNCE_SECONDS` (120). `latest#<pr>` stores the PR's `updated_at` from the webhook and
+  never moves back to an older push: a late delivery (reconciler redelivery, SQS retry) of an older head is
+  dropped as `superseded` on arrival. Events or rows without `updated_at` advance it as before. The read-then-put
+  is safe because the dispatcher has reserved concurrency 1. The delayed copy is dropped if `latest#<pr>` has
+  moved on; otherwise it cancels older QUEUED/RUNNING jobs of the PR (TerminateInstances, IAM-conditioned on
+  `shrincs:role=job`) and launches. The row is set to CANCELLED first (the collector only closes a CANCELLED
+  row), then the VM is terminated and the collector asked to close it. If either call fails, the message is
+  redelivered; for 2 h after `finished_at` (the queue's redelivery window) a CANCELLED row with an instance and
+  no `collected_at` gets both calls again. EC2 `InvalidInstanceID.NotFound` counts as terminated. Older rows
+  are left to the reaper's orphan sweep, so they never block a later push. Cap-full events are re-sent with a 300 s delay, at most 24 times, then dropped
   and logged. Re-sending (rather than extending visibility) keeps the receive count below the DLQ
   `maxReceiveCount = 3`.
 - **Touched paths**: `GET /compare/main...<head_sha>` (contents:read). `harness-untrusted` ⇐
@@ -33,7 +40,9 @@ debounce works with SQS, how the tarball key (which needs the instance ID) relat
 - **Launch order**: RunInstances first (Spot; on a capacity error, on-demand at once), then the tarball is
   streamed to `jobs/<instance-id>/input.tar.gz` through a byte limiter (200 MiB). The host agent must poll for
   that key (it appears during boot). On oversize or staging failure the VM is terminated and the collector marks
-  the check `failure`. The VM learns its job from instance tags `shrincs:job-id`, `shrincs:job-type`,
+  the check `failure`. Both calls are made even if the other fails, and the message then fails
+  (`dispatcher: staging compensation failed`). A redelivery finds the row RUNNING (`exists`), so the reaper's
+  orphan sweep and no-result rule are the backstop. The VM learns its job from instance tags `shrincs:job-id`, `shrincs:job-type`,
   `shrincs:pr`, `shrincs:head-sha` (the launch template must enable tags in instance metadata).
 - **Spot re-run** (from the reaper): one on-demand attempt, no second quota consumption, same check run.
 

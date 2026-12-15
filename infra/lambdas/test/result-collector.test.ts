@@ -27,6 +27,7 @@ async function setup(j: JobRecord = job(), obj?: Uint8Array) {
   const jobs = new FakeJobsTable();
   await jobs.putItem(j);
   await jobs.putItem({ kind: "instance", job_id: instanceKey(IID), target: j.job_id, expires_at: 0 });
+  const clock = new Clock();
   const calls = { created: [] as CreateCheckRunParams[], updated: [] as [number, UpdateCheckRunParams][], put: [] as { Key: string; Body: string; ContentType: string }[] };
   let next = 500;
   const deps: CollectorDeps = {
@@ -43,10 +44,10 @@ async function setup(j: JobRecord = job(), obj?: Uint8Array) {
       },
       updateCheckRun: async (id, p) => void calls.updated.push([id, p]),
     },
-    now: new Clock().now,
+    now: clock.now,
     log: () => {},
   };
-  return { deps, jobs, calls, c: new Collector(deps), j };
+  return { deps, jobs, calls, clock, c: new Collector(deps), j };
 }
 
 const s3Event = (key = KEY, size = 100, bucket = "results-b") => ({ Records: [{ s3: { bucket: { name: bucket }, object: { key, size } } }] });
@@ -159,7 +160,7 @@ describe("result-collector", () => {
   });
 
   it("retains the claim and settled row if check publication fails, and completes the check on redelivery", async () => {
-    const { c, deps, jobs, j, calls } = await setup();
+    const { c, deps, jobs, j, calls, clock } = await setup();
     const error = new Error("check unavailable");
     const create = deps.checks.createCheckRun;
     deps.checks.createCheckRun = async () => {
@@ -169,6 +170,7 @@ describe("result-collector", () => {
     await expect(c.handle(s3Event())).rejects.toBe(error);
     expect(jobs.job(j.job_id).check_completed_at).toBeUndefined();
     deps.checks.createCheckRun = create;
+    clock.advance(121_000); // past the collector timeout: the first collector cannot still be running
     // The redelivery does not collect again (no second read or log) but finishes the recorded conclusion.
     expect(await c.handle(s3Event())).toEqual(["duplicate:check-completed"]);
     expect(calls.put).toHaveLength(1);

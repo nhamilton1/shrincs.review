@@ -229,6 +229,27 @@ describe("dispatcher", () => {
     expect(calls.terminated).toEqual(["i-00000000000000001", "i-00000000000000002"]);
   });
 
+  it("an old CANCELLED row whose VM EC2 no longer knows never blocks a new push", async () => {
+    const { d, calls, deps, jobs, clock } = setup();
+    await d.handle(await arrive(d, calls, prEvent(SHA1)));
+    const first = jobId(7, "harness-untrusted", SHA1);
+    // A cancellation whose collector call never landed (left before this fix, or after its retries ran out).
+    await jobs.updateItem(first, { state: "CANCELLED", reason: "superseded", finished_at: clock.now().toISOString() });
+    const notFound = Object.assign(new Error("The instance ID does not exist"), { name: "InvalidInstanceID.NotFound" });
+    deps.ec2.terminateInstances = async () => { throw notFound; };
+    // Inside the retry window, terminate reporting NotFound counts as terminated and the collector is asked again.
+    clock.advance(30 * 60_000);
+    expect(await d.handle(await arrive(d, calls, prEvent(SHA2)))).toEqual([`cancelled:${first}`, `launched:${jobId(7, "harness-untrusted", SHA2)}`]);
+    expect(calls.collector).toContainEqual({ instance_id: "i-00000000000000001", outcome: "cancelled", reason: "superseded" });
+    // Past the window the row is no longer retried at all.
+    clock.advance(3 * 3600_000);
+    await jobs.updateItem(jobId(7, "harness-untrusted", SHA2), { collected_at: clock.now().toISOString(), state: "DONE" });
+    deps.ec2.terminateInstances = async () => { throw new Error("must not be called"); };
+    const invoked = calls.collector.length;
+    expect(await d.handle(await arrive(d, calls, prEvent("c".repeat(40))))).toEqual([`launched:${jobId(7, "harness-untrusted", "c".repeat(40))}`]);
+    expect(calls.collector.slice(invoked)).toEqual([{ type: "job-started", instance_id: "i-00000000000000003" }]);
+  });
+
   it("a late delivery of an older push does not move latest back or cancel the newer head's jobs", async () => {
     const { d, calls, jobs } = setup();
     const at = (sha: string, updated_at: string) => ({ ...prEvent(sha), pr: { ...prEvent(sha).pr!, updated_at } });

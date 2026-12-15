@@ -28,8 +28,9 @@ async function setup() {
   };
   await jobs.putItem(job);
   await jobs.putItem({ kind: "instance", job_id: instanceKey(start.instance_id), target: job.job_id, expires_at: 0 });
+  const clock = new Clock();
   const deps = {
-    jobs, now: new Clock().now, log: vi.fn<CollectorDeps["log"]>(),
+    jobs, now: clock.now, log: vi.fn<CollectorDeps["log"]>(),
     checks: {
       createCheckRun: vi.fn<CollectorDeps["checks"]["createCheckRun"]>().mockResolvedValue({ id: 501 }),
       updateCheckRun: vi.fn<CollectorDeps["checks"]["updateCheckRun"]>().mockResolvedValue(undefined),
@@ -40,7 +41,7 @@ async function setup() {
       repo: "test/repo", resultMaxBytes: 1000, unpackedMaxBytes: 4096, logMaxBytes: 500,
     },
   } satisfies CollectorDeps;
-  return { deps, jobs, job, handle: makeHandler(deps) };
+  return { deps, jobs, job, clock, handle: makeHandler(deps) };
 }
 
 it("closes only the late check when another collector wins the conditional ID write", async () => {
@@ -133,7 +134,7 @@ it("releases the claim when the conclusion write fails, then collects on redeliv
 });
 
 it("keeps the claim when the conclusion landed but its write reported failure, and completes the check on redelivery", async () => {
-  const { deps, jobs, job, handle } = await setup();
+  const { deps, jobs, job, clock, handle } = await setup();
   const error = new Error("private settle error");
   deps.s3.getObject.mockResolvedValue(archive);
   deps.s3.putObject.mockResolvedValue(undefined);
@@ -144,6 +145,10 @@ it("keeps the claim when the conclusion landed but its write reported failure, a
   });
   await expect(handle(result)).rejects.toBe(error);
   expect(jobs.job(job.job_id)).toMatchObject({ state: "DONE", conclusion: "success", collected_at: expect.any(String) });
+  // No check run ID yet: within the collector's timeout the winner may still be running, so nothing is created.
+  await expect(handle(result)).resolves.toEqual({ out: ["duplicate"] });
+  expect(deps.checks.createCheckRun).not.toHaveBeenCalled();
+  clock.advance(121_000);
   await expect(handle(result)).resolves.toEqual({ out: ["duplicate:check-completed"] });
   expect(deps.s3.getObject).toHaveBeenCalledOnce();
   expect(deps.checks.createCheckRun).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: "completed", conclusion: "success" }));

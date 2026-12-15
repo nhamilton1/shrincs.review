@@ -27,7 +27,16 @@ duration_s (0..86400), tests?: {passed, failed, skipped}}`. Unknown keys are rej
 Single-collection guard: a conditional write that sets `collected_at` only if it is absent and the row is
 `RUNNING` (or `CANCELLED` for cancellations). The S3 result, the reaper's timeout and the dispatcher's
 staging failure all use it, so exactly one of them completes the check. A transient S3 read error releases the
-claim and rethrows, so the Lambda retry can collect.
+claim and rethrows, so the Lambda retry can collect. So does a failure to publish the log or to write the
+conclusion. The release is conditioned on no `conclusion` yet, so a write whose reply was lost after it landed
+keeps the claim. Once the conclusion is recorded, a failed check-run update keeps the claim. A redelivery that
+loses the claim (`duplicate`) then completes the check run from the recorded row fields (outcome
+`duplicate:check-completed`, counted as `duplicate`). The collector sets `check_completed_at` once the check
+run is completed; until then every duplicate retries it. If the row has no check run ID yet, a duplicate waits
+until the claim is older than the collector timeout (120 s), so it cannot race a winner that is still running.
+Known gap: if the winner creates the completed check run and then fails to store its ID, the next duplicate
+creates a second completed run with the same conclusion. When a release itself fails, its error replaces the
+original one (the original stage is still logged), as for read errors.
 
 Logs: decoded as UTF-8 (invalid bytes → U+FFFD), capped at 20 MiB, CR/CRLF → LF. ESC/C1 string sequences (OSC
 incl. OSC-52, DCS, SOS, PM, APC), CSI sequences, the remaining C0/C1 controls except TAB/LF, DEL and the BiDi

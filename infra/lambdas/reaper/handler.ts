@@ -2,12 +2,13 @@
 // Triggers: schedule (EventBridge), `EC2 Spot Instance Interruption Warning`, `EC2 Instance State-change
 // Notification` (shutting-down/terminated). Events only mark the job row; the scheduled pass acts:
 //   - RUNNING, instance gone, no result after the grace period: Spot-interrupted first attempt → FAILED+requeued and
-//     one re-enqueue with market=on-demand (re-sent until `requeue_sent_at` is recorded); gone at or after its
-//     deadline → `timed_out`; otherwise ask result-collector to mark the check `failure`;
+//     one re-enqueue with market=on-demand (re-sent for 6 h until `requeue_sent_at` is recorded); terminated by this
+//     reaper for its deadline (`timeout_terminated_at`) → `timed_out`; otherwise ask result-collector for `failure`;
 //   - RUNNING past its deadline: terminate (tag-conditioned) and ask result-collector to mark `timed_out`;
 //   - RUNNING without a check run: re-send `job-started` to the collector;
 //   - tagged job instances with no RUNNING row (orphans) and any excess over the running-VM cap: terminate.
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import { INSTANCE_ID_RE, jobByInstance, type JobRecord } from "../dispatcher/jobs.ts";
 import type { Ec2Instance, ReaperDeps } from "./ports.ts";
 
@@ -16,6 +17,9 @@ export interface EventBridgeEvent {
   "detail-type"?: string;
   detail?: { "instance-id"?: string; state?: string };
 }
+
+/** Re-send an unconfirmed Spot requeue only this long after the parent failed, so old rows never re-run late. */
+export const REQUEUE_RESEND_WINDOW_MS = 6 * 3600_000;
 
 const ALIVE = new Set(["pending", "running", "stopping", "stopped"]);
 
@@ -80,10 +84,13 @@ export class Reaper {
       }
       if (!alive) {
         if (this.age(terminatedAt) < this.d.config.resultGraceSeconds) continue;
-        out.push(yield* this.gone(j, terminatedAt!));
+        out.push(yield* this.gone(j));
         continue;
       }
       if (j.deadline_at && now.getTime() > Date.parse(j.deadline_at)) {
+        // Recorded before terminating, so a failed collector call below is still reported as a timeout once the
+        // instance is gone (gone()), not as a VM that died without a result.
+        yield* reaperPort(() => this.d.jobs.updateItem(j.job_id, { timeout_terminated_at: iso(now) }, { state_in: ["RUNNING"], attribute_not_exists: ["timeout_terminated_at"] }));
         yield* reaperPort(() => this.d.ec2.terminateInstances([iid]));
         yield* reaperPort(() => this.d.invokeCollector({ instance_id: iid, outcome: "timed_out", reason: "timeout" }));
         tracked.delete(iid);
@@ -97,22 +104,34 @@ export class Reaper {
       }
     }
 
-    // A Spot re-run whose requeue message was never confirmed sent (the send or its record failed): send it again.
-    // The dispatcher's re-run is keyed by the parent job, so a second message only finds `exists`.
+    // A recent Spot re-run whose requeue message was never confirmed sent (the send or its record failed): send it
+    // again. The dispatcher's re-run is keyed by the parent job, so a second message only finds `exists`. Each row is
+    // isolated so the cap and the metric still run; the sweep then fails with the first error so it stays visible.
+    const resendFailures: unknown[] = [];
     for (const j of jobs) {
-      if (j.state === "FAILED" && j.requeued === true && j.attempt === 1 && j.requeue_sent_at === undefined) out.push(yield* this.sendRequeue(j, "requeue-resent"));
+      if (j.state !== "FAILED" || j.requeued !== true || j.attempt !== 1 || j.requeue_sent_at !== undefined) continue;
+      if (!j.finished_at || now.getTime() - Date.parse(j.finished_at) >= REQUEUE_RESEND_WINDOW_MS) continue;
+      const sent = yield* Effect.result(this.sendRequeue(j, "requeue-resent"));
+      if (Result.isSuccess(sent)) out.push(sent.success);
+      else {
+        this.d.log("reaper: requeue resend failed", { job_id: j.job_id });
+        out.push(`requeue-resend-failed:${j.job_id}`);
+        resendFailures.push(sent.failure);
+      }
     }
     out.push(...(yield* this.enforceCap(instances, tracked, running)));
     const aliveCount = instances.filter((i) => ALIVE.has(i.State.Name)).length;
     yield* reaperPort(() => this.d.putMetricData([{ MetricName: "RunningVMs", Value: aliveCount, Unit: "Count" }]));
+    if (resendFailures.length) return yield* Effect.fail(resendFailures[0]);
     return out;
   });
 
   /**
    * Instance gone without a collected result: one on-demand re-run after a Spot interruption, else failure. A VM
-   * that went away at or after its deadline was timed out (by this reaper, whose collector call then failed).
+   * this reaper terminated for its deadline (`timeout_terminated_at`) is reported as timed out: its first collector
+   * call failed.
    */
-  private readonly gone = Effect.fnUntraced({ self: this }, function* (j: JobRecord, terminatedAt: string) {
+  private readonly gone = Effect.fnUntraced({ self: this }, function* (j: JobRecord) {
     const iid = j.instance_id!;
     if (j.spot_interrupted_at && j.market === "spot" && j.attempt === 1 && !j.requeued) {
       // Claim first: the dispatcher only re-runs a `requeued` parent, so the message must not arrive before this
@@ -122,7 +141,7 @@ export class Reaper {
       if (!ok) return "no-change";
       return yield* this.sendRequeue(j, "requeued");
     }
-    if (j.deadline_at && Date.parse(terminatedAt) >= Date.parse(j.deadline_at)) {
+    if (j.timeout_terminated_at) {
       yield* reaperPort(() => this.d.invokeCollector({ instance_id: iid, outcome: "timed_out", reason: "timeout" }));
       return `timed-out:${j.job_id}`;
     }

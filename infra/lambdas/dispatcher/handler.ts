@@ -48,6 +48,11 @@ const JOB_EVENTS = new Set(["pull_request.opened", "pull_request.synchronize", "
 const SHA_RE = /^[0-9a-f]{40}$/;
 const CAPACITY_ERRORS = new Set(["InsufficientInstanceCapacity", "SpotMaxPriceTooLow", "MaxSpotInstanceCountExceeded", "InsufficientCapacity", "UnfulfillableCapacity"]);
 const TTL_DAYS = 30;
+/**
+ * How long a CANCELLED row whose terminate or collector call failed is retried by later messages: the jobs queue's
+ * redelivery window (visibility timeout 1800 s x maxReceiveCount 3, infra/modules/runner-fleet) plus slack.
+ */
+export const CANCEL_RETRY_WINDOW_MS = 2 * 3600_000;
 
 const TEST_ID_RE = /^p4-[a-z0-9-]{1,48}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -249,22 +254,26 @@ export class Dispatcher {
 
   private readonly cancelObsoleteJobs = Effect.fnUntraced({ self: this }, function* (pr: number, headSha: string) {
     const jobs = yield* dispatchCall(() => this.d.jobs.scanJobs());
+    const now = this.d.now();
     // Test rows (pr 0) are never obsolete: real PR numbers are >= 1, and the explicit guard keeps it that way.
-    // A CANCELLED row with a VM and no collected result is a cancellation whose terminate or collector call failed
-    // before this message was redelivered: both calls are repeated (terminate is idempotent, the collector claims once).
-    // The state is written first because the collector only closes a CANCELLED row.
-    const old = jobs.filter((j) => !j.test && j.pr === pr && j.head_sha !== headSha
-      && (j.state === "QUEUED" || j.state === "RUNNING" || (j.state === "CANCELLED" && j.instance_id !== undefined && j.collected_at === undefined)));
+    // A recent CANCELLED row with a VM and no collected result is a cancellation whose terminate or collector call
+    // failed before this message was redelivered: both calls are repeated (terminate is idempotent, the collector
+    // claims once). Only inside the jobs queue's retry window: an older row is left to the reaper's orphan sweep, so
+    // it can never block a later push. The state is written first because the collector only closes a CANCELLED row.
+    const retryable = (j: JobRecord) => j.state === "CANCELLED" && j.instance_id !== undefined && j.collected_at === undefined
+      && j.finished_at !== undefined && now.getTime() - Date.parse(j.finished_at) < CANCEL_RETRY_WINDOW_MS;
+    const old = jobs.filter((j) => !j.test && j.pr === pr && j.head_sha !== headSha && (j.state === "QUEUED" || j.state === "RUNNING" || retryable(j)));
     const done: string[] = [];
     for (const j of old) {
       if (j.state !== "CANCELLED") {
-        const ok = yield* dispatchCall(() => this.d.jobs.updateItem(j.job_id, { state: "CANCELLED", reason: "superseded", finished_at: iso(this.d.now()) }, { state_in: sourcesOf("CANCELLED") }));
+        const ok = yield* dispatchCall(() => this.d.jobs.updateItem(j.job_id, { state: "CANCELLED", reason: "superseded", finished_at: iso(now) }, { state_in: sourcesOf("CANCELLED") }));
         if (!ok) continue;
       }
       done.push(j.job_id);
       const instanceId = j.instance_id;
       if (instanceId) {
-        yield* dispatchCall(() => this.d.ec2.terminateInstances([instanceId]));
+        // An instance EC2 no longer knows (gone about an hour after termination) is terminated.
+        yield* dispatchCall(() => this.d.ec2.terminateInstances([instanceId])).pipe(Effect.catchIf(isInstanceNotFound, () => Effect.void));
         yield* dispatchCall(() => this.d.lambda.invokeCollector({ instance_id: instanceId, outcome: "cancelled", reason: "superseded" }));
       }
     }
@@ -470,6 +479,12 @@ export class Dispatcher {
       }));
     });
   }
+}
+
+/** EC2 `InvalidInstanceID.NotFound`: the instance is gone (the EC2 adapter passes the SDK error through). */
+function isInstanceNotFound(error: unknown): boolean {
+  const e = error as { name?: unknown; Code?: unknown } | null;
+  return typeof e === "object" && e !== null && (e.name === "InvalidInstanceID.NotFound" || e.Code === "InvalidInstanceID.NotFound");
 }
 
 /**

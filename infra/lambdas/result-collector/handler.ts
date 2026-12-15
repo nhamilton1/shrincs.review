@@ -28,6 +28,9 @@ export type CollectorEvent =
   | { type: "job-started"; instance_id: string }
   | { instance_id: string; outcome: "timed_out" | "failure" | "cancelled"; reason?: string };
 
+/** The collector Lambda's timeout (infra/modules/runner-fleet, 120 s): no invocation holds a claim longer. */
+const WINNER_MAX_RUN_MS = 120_000;
+
 type Conclusion = "success" | "failure" | "timed_out" | "cancelled";
 
 // `results/<runner role unique id>:<instance id>/result.tar.zst`, the VM's `${aws:userid}` (CONTRACT §0).
@@ -185,10 +188,13 @@ export class Collector {
 
   /**
    * A delivery that lost the claim. If the winner recorded a conclusion but its check-run update never completed
-   * (it failed and the event was redelivered), complete it now: the PATCH carries the same recorded fields.
+   * (it failed and the event was redelivered), complete it now: the PATCH carries the same recorded fields. Without
+   * a check run ID this would create a second completed run if the winner is still working, so that case waits until
+   * the claim is older than the collector's own timeout (a winner still running cannot be that old).
    */
   private readonly duplicate = Effect.fnUntraced(function* (this: Collector, job: JobRecord) {
     if (job.test || !job.collected_at || job.conclusion === undefined || job.check_completed_at !== undefined) return "duplicate";
+    if (job.check_run_id === undefined && this.d.now().getTime() - Date.parse(job.collected_at) < WINNER_MAX_RUN_MS) return "duplicate";
     yield* this.completeCheck(job, job.conclusion as Conclusion);
     return "duplicate:check-completed";
   });

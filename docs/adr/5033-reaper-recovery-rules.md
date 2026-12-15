@@ -14,11 +14,19 @@ uploaded just before shutdown, what to do with tagged VMs that have no job row, 
   so a late result upload (S3 notification lag) still wins. Result grace after termination: 300 s.
 - Instance gone + no result after the grace: a first-attempt Spot job with `spot_interrupted_at` becomes
   `FAILED` + `requeued` (conditional on `RUNNING` and no `collected_at`, which also blocks a later result) and
-  one `{type: "requeue", job_id, market: "on-demand"}` message goes to the jobs queue. The re-run reuses the
+  one `{type: "requeue", job_id, market: "on-demand"}` message goes to the jobs queue. The row is written first:
+  the dispatcher only re-runs a `requeued` parent, so the message must not arrive before the write. After the send
+  the reaper sets `requeue_sent_at`. For 6 h after `finished_at`, every sweep re-sends the message for a
+  `requeued` attempt-1 row without it (outcome `requeue-resent`). The re-run's job ID is derived from the parent,
+  so a duplicate message only finds `exists`. A failed re-send is logged (`reaper: requeue resend failed`,
+  outcome `requeue-resend-failed`); the sweep still enforces the cap and publishes the metric, then fails. The re-run reuses the
   check run (ADR 5030). Anything else → collector `{outcome: "failure", reason: spot-interrupted |
   terminated-without-result}`.
-- Past `deadline_at` (container timeout + 10 min boot/staging allowance): TerminateInstances, then collector
-  `{outcome: "timed_out", reason: "timeout"}`.
+- Past `deadline_at` (container timeout + 10 min boot/staging allowance): set `timeout_terminated_at`,
+  TerminateInstances, then collector `{outcome: "timed_out", reason: "timeout"}`. If that collector call fails,
+  the instance is later found gone with no result; because `timeout_terminated_at` is set, the reaper reports
+  `timed_out`/`timeout` then, not `failure`. A VM that died by itself (no `timeout_terminated_at`) is still
+  reported as `failure`, even when it is first noticed after its deadline.
 - A RUNNING row without `check_run_id` after 120 s: re-send `job-started` to the collector.
 - Cap re-check from EC2 itself (`DescribeInstances`, tag `shrincs:role=job`): alive instances not backing a
   RUNNING row and older than 600 s are orphans and are terminated; if tracked alive instances still exceed
