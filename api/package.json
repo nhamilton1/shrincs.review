@@ -5,7 +5,8 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "start": "bun src/server.ts"
+    "start": "bun src/server.ts",
+    "test": "vitest run --root .. --config ../vitest.config.ts"
   },
   "dependencies": {
     "@aws-sdk/client-lambda": "3.1188.0",

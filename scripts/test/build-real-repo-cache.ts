@@ -9,11 +9,33 @@ import { createApp } from "../../api/src/app.ts";
 import { defaultConfig } from "../../api/src/context.ts";
 import { openDb } from "../../api/src/db.ts";
 import { FakeClock, FakeGitHub, POLICY, REAL_ROOT } from "../../api/test/helpers.ts";
+import { CACHE_FORMAT_VERSION, isProcessAlive, type CacheManifest } from "./real-repo-cache.ts";
 
 const cacheDir = process.argv[2];
 if (!cacheDir) {
   console.error("usage: bun scripts/test/build-real-repo-cache.ts <cacheDir>");
   process.exit(2);
+}
+
+const rawParentPid = process.env.SHRINCS_CACHE_PARENT_PID;
+const parentPid = rawParentPid ? Number(rawParentPid) : NaN;
+const hasParentWatchdog = Number.isInteger(parentPid) && parentPid > 0;
+
+function exitIfParentDead(): void {
+  if (!hasParentWatchdog) return;
+  if (process.ppid === 1 || !isProcessAlive(parentPid)) {
+    process.exit(143);
+  }
+}
+
+let watchdog: ReturnType<typeof setInterval> | undefined;
+if (hasParentWatchdog) {
+  process.stdin.resume();
+  process.stdin.unref();
+  process.stdin.once("end", () => process.exit(143));
+  process.stdin.once("close", () => process.exit(143));
+  watchdog = setInterval(exitIfParentDead, 500);
+  watchdog.unref();
 }
 
 function defaultWalk(dir: string, pred: (p: string) => boolean, out: string[] = []): string[] {
@@ -146,14 +168,18 @@ function buildSlicedCheckout(root: string): RecordCheckout {
   };
 }
 
-const repo = process.env.SHRINCS_FULL_REAL_REPO_TESTS === "1"
+exitIfParentDead();
+const fullMode = process.env.SHRINCS_FULL_REAL_REPO_TESTS === "1";
+const repo = fullMode
   ? loadRepo(REAL_ROOT)
   : loadRepo(REAL_ROOT, undefined, undefined, undefined, buildSlicedCheckout(REAL_ROOT));
 
+exitIfParentDead();
 const jsonTmp = join(cacheDir, "real-repo.json.tmp");
 writeFileSync(jsonTmp, JSON.stringify(repo));
 renameSync(jsonTmp, join(cacheDir, "real-repo.json"));
 
+exitIfParentDead();
 const sqliteTmp = join(cacheDir, "real-repo.sqlite.tmp");
 const db = openDb(sqliteTmp);
 const app = createApp({
@@ -171,3 +197,17 @@ await app.app.dispose();
 db.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;");
 db.close();
 renameSync(sqliteTmp, join(cacheDir, "real-repo.sqlite"));
+
+exitIfParentDead();
+const manifest: CacheManifest = {
+  version: CACHE_FORMAT_VERSION,
+  cacheKey: process.env.SHRINCS_CACHE_KEY ?? "standalone",
+  fullMode,
+  createdAt: new Date().toISOString(),
+};
+const manifestTmp = join(cacheDir, "manifest.json.tmp");
+writeFileSync(manifestTmp, JSON.stringify(manifest));
+renameSync(manifestTmp, join(cacheDir, "manifest.json"));
+
+if (watchdog) clearInterval(watchdog);
+if (hasParentWatchdog) process.stdin.pause();

@@ -18,13 +18,32 @@ const ISOLATED_SUITES = [
   "api/test/github.test.ts",
   "infra/lambdas/test/hygiene-file-reads.test.ts",
   "site/test/prizes.test.ts",
+  "scripts/test/real-repo-cache.test.ts",
   "scripts/test/upstream-drift.test.ts",
 ];
+
+// Suites that call `makeEnv({ root: REAL_ROOT })` run sequentially in a single worker so the parsed real-repo
+// snapshot is loaded once instead of duplicated across every Vitest worker heap.
+const REAL_REPO_SUITES = [
+  "api/test/directed-questions.test.ts",
+  "api/test/knowledge-web-api.test.ts",
+  "api/test/launch-policy.test.ts",
+  "api/test/mcp.test.ts",
+  "api/test/real-repo.test.ts",
+];
+
+function resolveMaxWorkers(): number {
+  const override = Number(process.env.SHRINCS_VITEST_MAX_WORKERS);
+  if (Number.isInteger(override) && override > 0) return override;
+  return process.env.CI
+    ? Math.min(8, Math.max(4, availableParallelism()))
+    : Math.min(2, availableParallelism());
+}
 
 export default defineConfig({
   test: {
     globalSetup: ["scripts/test/vitest-global-setup.ts"],
-    maxWorkers: process.env.CI ? Math.min(8, Math.max(4, availableParallelism())) : 8,
+    maxWorkers: resolveMaxWorkers(),
     testTimeout: 120_000,
     projects: [
       {
@@ -34,7 +53,7 @@ export default defineConfig({
           pool: "forks",
           isolate: false,
           include: ALL_INCLUDES,
-          exclude: ISOLATED_SUITES,
+          exclude: [...ISOLATED_SUITES, ...REAL_REPO_SUITES],
         },
       },
       {
@@ -44,6 +63,19 @@ export default defineConfig({
           pool: "forks",
           isolate: true,
           include: ISOLATED_SUITES,
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "real-repo",
+          pool: "forks",
+          isolate: false,
+          maxWorkers: 1,
+          fileParallelism: false,
+          sequence: { groupOrder: 1 },
+          globalSetup: ["scripts/test/vitest-real-repo-setup.ts"],
+          include: REAL_REPO_SUITES,
         },
       },
     ],

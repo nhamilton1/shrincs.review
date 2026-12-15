@@ -1,11 +1,12 @@
-import { spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadPolicy, loadRepo, type Policy, type RepoContent } from "@shrincs/checker";
 import { signInternal } from "@shrincs/checker/internal-hmac";
 import type { Console } from "effect";
 import { afterAll, onTestFinished, TestRunner } from "vitest";
+import { isRealRepoCacheReady, readReadyRealRepoCache, type ReadyRealRepoCache } from "../../scripts/test/real-repo-cache.ts";
 import { createApp, type App } from "../src/app.ts";
 import type { AutoReviewRuntime } from "../src/autoreview.ts";
 import { defaultConfig, type ApiConfig } from "../src/context.ts";
@@ -154,48 +155,17 @@ function registerFixtureCleanup(cleanup: () => Promise<void>): void {
 /** Vitest releases the fixture automatically. Standalone callers await env.app.dispose() before closing env.ctx.db. */
 let cachedRealRepo: RepoContent | undefined;
 
-function ensureRealRepoCache(): { jsonPath: string; sqlitePath: string } | null {
+function resolveRealRepoCache(): ReadyRealRepoCache | null {
   const cacheDir = process.env.SHRINCS_VITEST_CACHE_DIR;
-  if (!cacheDir || !existsSync(cacheDir)) return null;
-  const jsonPath = join(cacheDir, "real-repo.json");
-  const sqlitePath = join(cacheDir, "real-repo.sqlite");
-  if (existsSync(jsonPath) && existsSync(sqlitePath)) return { jsonPath, sqlitePath };
-
-  const lockDir = join(cacheDir, "build.lock");
-  let acquired = false;
-  try {
-    mkdirSync(lockDir);
-    acquired = true;
-  } catch {
-    acquired = false;
+  if (process.env.SHRINCS_ALLOW_UNCACHED_REAL_REPO === "1") {
+    return cacheDir && isRealRepoCacheReady(cacheDir) ? readReadyRealRepoCache(cacheDir) : null;
   }
-
-  if (acquired) {
-    try {
-      if (!existsSync(jsonPath) || !existsSync(sqlitePath)) {
-        const res = spawnSync("bun", [resolve(REAL_ROOT, "scripts/test/build-real-repo-cache.ts"), cacheDir], {
-          cwd: REAL_ROOT,
-          stdio: "inherit",
-        });
-        if (res.status !== 0) return null;
-      }
-    } finally {
-      rmSync(lockDir, { recursive: true, force: true });
-    }
-  } else {
-    const waitBuf = new Int32Array(new SharedArrayBuffer(4));
-    const deadline = Date.now() + 120_000;
-    while (existsSync(lockDir) && Date.now() < deadline) {
-      Atomics.wait(waitBuf, 0, 0, 100);
-    }
-  }
-
-  return existsSync(jsonPath) && existsSync(sqlitePath) ? { jsonPath, sqlitePath } : null;
+  return readReadyRealRepoCache(cacheDir);
 }
 
 function getRealRepo(): RepoContent {
   if (cachedRealRepo) return cachedRealRepo;
-  const cache = ensureRealRepoCache();
+  const cache = resolveRealRepoCache();
   if (cache) {
     cachedRealRepo = JSON.parse(readFileSync(cache.jsonPath, "utf8")) as RepoContent;
     return cachedRealRepo;
@@ -211,9 +181,11 @@ export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => n
   let clonedSqlitePath: string | undefined;
   let skipStartupImport = false;
   if (repoRoot === REAL_ROOT && !opts.dbPath && !opts.policy && !opts.autoReview) {
-    const cache = ensureRealRepoCache();
-    if (cache && process.env.SHRINCS_VITEST_CACHE_DIR) {
-      clonedSqlitePath = join(process.env.SHRINCS_VITEST_CACHE_DIR, `clone-${process.pid}-${randomUUID()}.sqlite`);
+    const cache = resolveRealRepoCache();
+    if (cache) {
+      const cloneDir = process.env.SHRINCS_VITEST_RUN_TMP_DIR ?? tmpdir();
+      mkdirSync(cloneDir, { recursive: true });
+      clonedSqlitePath = join(cloneDir, `clone-${process.pid}-${randomUUID()}.sqlite`);
       copyFileSync(cache.sqlitePath, clonedSqlitePath);
       skipStartupImport = true;
     }
