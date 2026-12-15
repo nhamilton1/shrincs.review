@@ -79,7 +79,7 @@ describe("native merge queue CI with verification disabled", () => {
       if (path === "/internal/leases/verify") return jsonResponse({
         lease: "7", valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: ["FND-000005"],
       });
-      if (path === "/api/v1/snapshot") return jsonResponse({ people: [{ id: 42, login: "alice", tier: "T1" }] });
+      if (path === "/internal/people" || path === "/api/v1/snapshot") return jsonResponse({ people: [{ id: 42, login: "alice", tier: "T1" }] });
       if (path === "/check-runs" && method === "POST") return jsonResponse({ id: 1 }, 201);
       return undefined;
     });

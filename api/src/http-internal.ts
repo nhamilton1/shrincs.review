@@ -15,6 +15,7 @@ import { approverInvolvement, reassignableLeases } from "./internal.ts";
 import { settleLease, sweep } from "./leases.ts";
 import { mutationErrors as error } from "./mutation-boundary.ts";
 import { consumeQuota, handleEvent, recordDelivery, verifyHmac, verifyLease } from "./ops.ts";
+import { publicPerson, type PersonRow } from "./people.ts";
 import { ApiError, DAY, MIN, iso } from "./util.ts";
 
 const optionalHeader = Schema.optionalKey(Schema.String);
@@ -59,6 +60,7 @@ const event = Schema.StructWithRest(Schema.Struct({
   ]),
 }), [Schema.Record(Schema.String, Schema.Json)]);
 const receipt = Schema.Struct({ delivery: Schema.String, result: Schema.JsonObject });
+const peopleList = Schema.Struct({ people: Schema.Array(Schema.JsonObject) });
 
 /** HMAC headers are checked after size limits, never by the router's automatic decoders. */
 export const api = HttpApi.make("InternalApi").add(HttpApiGroup.make("internal").add(
@@ -67,6 +69,7 @@ export const api = HttpApi.make("InternalApi").add(HttpApiGroup.make("internal")
   Endpoint.get("verify", "/internal/leases/verify", {
     headers, query: { lease: queryValue, holder: queryValue, finding: queryValue }, success: verification, error,
   }),
+  Endpoint.get("people", "/internal/people", { headers, success: peopleList, error }),
   Endpoint.post("involvement", "/internal/approvals/involvement", {
     headers, payload: Schema.Struct({ pr: Schema.Number, author: Schema.Number, approvers: people, co_authors: Schema.optionalKey(people) }),
     success: involvement, error,
@@ -144,6 +147,19 @@ function makeInternal(ctx: Ctx) {
         return checkVerification(verifyLease(ctx, { lease: q("lease"), holder: q("holder"), finding: q("finding") }));
       });
     }),
+    people: Effect.gen(function* () {
+      yield* signedQuery;
+      return yield* attemptSync(() => {
+        const rows = runSqlRead(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            return yield* sql<PersonRow>`SELECT * FROM people ORDER BY id`;
+          }),
+        );
+        return { people: rows.map((p) => publicPerson(ctx, p)) };
+      });
+    }),
     reassignable: Effect.gen(function* () {
       const q = yield* signedQuery;
       return yield* attemptSync(() => {
@@ -194,6 +210,7 @@ export const layer = (ctx: Ctx) => HttpApiBuilder.layer(api).pipe(
       .handleRaw("consume", () => finishRequest(Effect.map(service.consume, jsonReply)))
       .handleRaw("involvement", () => finishRequest(Effect.map(service.involvement, jsonReply)))
       .handleRaw("verify", () => finishRequest(Effect.map(service.verify, jsonReply)))
+      .handleRaw("people", () => finishRequest(Effect.map(service.people, jsonReply)))
       .handleRaw("reassignable", () => finishRequest(Effect.map(service.reassignable, jsonReply)))
       .handleRaw("credential", () => finishRequest(Effect.map(service.credential, jsonReply)));
   }))),

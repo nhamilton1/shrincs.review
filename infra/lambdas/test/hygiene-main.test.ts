@@ -311,6 +311,7 @@ function taskApi(leaseValid = true) {
     const v = verifyInternal(HMAC, { timestamp: r.headers["x-shrincs-timestamp"], delivery: r.headers["x-shrincs-delivery"], signature: r.headers["x-shrincs-signature-256"] }, r.method === "GET" ? "" : r.body, new Date());
     if (!v.ok) return jsonResponse({ error: "unauthenticated", reason: v.reason }, 401);
     if (r.url.pathname === "/internal/leases/verify") return jsonResponse(leaseValid ? { lease: "7", valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: ["FND-000005"] } : { lease: "7", valid: false, reason: "lease-expired", kind: "area-review" });
+    if (r.url.pathname === "/internal/people") return jsonResponse({ people: [{ id: 42, login: "alice", tier: "T1" }] });
     if (r.url.pathname === "/internal/events") {
       events.push({ delivery: v.delivery, body: JSON.parse(r.body) });
       return jsonResponse({ delivery: v.delivery, result: {} });

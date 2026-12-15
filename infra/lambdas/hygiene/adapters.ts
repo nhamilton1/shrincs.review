@@ -753,9 +753,13 @@ export interface SnapshotPerson {
   throughput?: { profile: string; expires: string; limits: { open_prs?: number | null } } | null;
 }
 
-/** People from the public API snapshot, cached for `ttlMs` (the API has no per-person internal route yet). */
+/**
+ * People list from the Task API (`GET /internal/people`, falling back to `/api/v1/snapshot` on 404 before API deploy),
+ * cached for `ttlMs` with singleflight in-flight deduplication so concurrent PR batches share one fetch.
+ */
 export class PeopleCache {
   private cached: { at: number; people: Map<number, SnapshotPerson> } | undefined;
+  private inFlight: Promise<Map<number, SnapshotPerson>> | undefined;
   private readonly runGet = Effect.fn("hygiene.peopleCache.get")(function* (
     cache: PeopleCache,
     api: TaskApiClient,
@@ -763,14 +767,52 @@ export class PeopleCache {
     waits: readonly number[] = LEASE_RETRY_WAITS_MS,
   ): Effect.fn.Return<Map<number, SnapshotPerson>, unknown> {
     if (cache.cached && cache.now() - cache.cached.at < cache.ttlMs) return cache.cached.people;
-    const snap = yield* verifyLeasePatientlyEffect(
-      () => api.publicGet<{ people?: SnapshotPerson[] }>("/api/v1/snapshot"),
-      sleep,
-      waits,
+    if (cache.inFlight) {
+      const pending = cache.inFlight;
+      return yield* Effect.tryPromise({ try: () => pending, catch: (error) => error });
+    }
+    let resolve!: (people: Map<number, SnapshotPerson>) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<Map<number, SnapshotPerson>>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    promise.catch(() => {});
+    cache.inFlight = promise;
+    const fetchPeople = async (): Promise<{ people?: SnapshotPerson[] }> => {
+      if (typeof api.people === "function") {
+        try {
+          return await api.people<SnapshotPerson>();
+        } catch (error) {
+          if (!(error instanceof TaskApiError && error.status === 404)) throw error;
+        }
+      }
+      return api.publicGet<{ people?: SnapshotPerson[] }>("/api/v1/snapshot");
+    };
+    let settled = false;
+    return yield* verifyLeasePatientlyEffect(fetchPeople, sleep, waits).pipe(
+      Effect.map((snap) => {
+        const people = new Map((snap.people ?? []).map((p) => [p.id, p]));
+        cache.cached = { at: cache.now(), people };
+        return people;
+      }),
+      Effect.tap((people) => Effect.sync(() => {
+        settled = true;
+        if (cache.inFlight === promise) cache.inFlight = undefined;
+        resolve(people);
+      })),
+      Effect.tapError((error) => Effect.sync(() => {
+        settled = true;
+        if (cache.inFlight === promise) cache.inFlight = undefined;
+        reject(error);
+      })),
+      Effect.ensuring(Effect.sync(() => {
+        if (!settled) {
+          if (cache.inFlight === promise) cache.inFlight = undefined;
+          reject(new Error("people-cache-interrupted"));
+        }
+      })),
     );
-    const people = new Map((snap.people ?? []).map((p) => [p.id, p]));
-    cache.cached = { at: cache.now(), people };
-    return people;
   });
   constructor(
     private readonly ttlMs = 60_000,

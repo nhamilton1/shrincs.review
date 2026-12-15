@@ -122,4 +122,17 @@ describe("sweepIfStale (next, claim)", () => {
     sweepIfStale(env.ctx);
     expect(leaseRow(env, l2).state).toBe("expired");
   });
+
+  it("GET /internal/people requires HMAC and matches snapshot people without serializing the full snapshot", async () => {
+    const env = makeEnv();
+    await contributor(env, 860, "alice");
+    await contributor(env, 861, "bob");
+    expect((await env.req("GET", "/internal/people")).status).toBe(401);
+    const res = await env.internal("/internal/people", undefined, { method: "GET" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { people: Array<{ id: number; login: string }> };
+    const snap = (await (await env.req("GET", "/api/v1/snapshot")).json()) as { people: Array<{ id: number; login: string }> };
+    expect(body.people).toEqual(snap.people);
+    expect(body.people.map((p) => p.login)).toEqual(["alice", "bob"]);
+  });
 });

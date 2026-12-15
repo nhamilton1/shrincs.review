@@ -183,6 +183,11 @@ export class TaskApiClient {
     return (await this.call<LeaseVerifyResult>("GET", "/internal/leases/verify", { query: { lease: q.lease, holder: q.holder, finding: q.finding }, idempotent: true })).data;
   }
 
+  /** GET /internal/people (HMAC-signed lightweight people list, avoiding the full /api/v1/snapshot payload). */
+  async people<T = Record<string, unknown>>(): Promise<{ people?: T[] }> {
+    return (await this.call<{ people?: T[] }>("GET", "/internal/people", { idempotent: true })).data;
+  }
+
   /** GET /api/v1/leases?include_grace=1 (HMAC-signed read: active leases plus those inside the grace period). */
   async leasesWithGrace(): Promise<{ leases: Record<string, unknown>[] }> {
     return (await this.call<{ leases: Record<string, unknown>[] }>("GET", "/api/v1/leases", { query: { include_grace: 1 }, idempotent: true })).data;

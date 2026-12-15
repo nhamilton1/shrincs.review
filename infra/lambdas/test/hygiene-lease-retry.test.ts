@@ -82,6 +82,47 @@ describe("verifyLeasePatiently", () => {
     expect(calls).toBe(3);
   });
 
+  it("PeopleCache.get deduplicates concurrent cold fetches into a singleflight request", async () => {
+    let peopleCalls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const api = {
+      people: async () => {
+        peopleCalls++;
+        await gate;
+        return { people: [{ id: 7, login: "bob", tier: "T2" as const }] };
+      },
+      publicGet: async () => { throw new Error("should not fall back when /internal/people succeeds"); },
+    } as unknown as TaskApiClient;
+    const cache = new PeopleCache();
+    const pending = Promise.all(Array.from({ length: 10 }, () => cache.get(api, async () => {})));
+    await Promise.resolve();
+    release();
+    const maps = await pending;
+    expect(peopleCalls).toBe(1);
+    expect(maps.every((m) => m.get(7)?.login === "bob")).toBe(true);
+  });
+
+  it("PeopleCache.get falls back to /api/v1/snapshot when /internal/people returns 404", async () => {
+    let peopleCalls = 0;
+    let snapshotCalls = 0;
+    const api = {
+      people: async () => {
+        peopleCalls++;
+        throw new TaskApiError(404, "/internal/people", "http", "");
+      },
+      publicGet: async () => {
+        snapshotCalls++;
+        return { people: [{ id: 9, login: "carol", tier: "T1" as const }] };
+      },
+    } as unknown as TaskApiClient;
+    const cache = new PeopleCache();
+    const map = await cache.get(api, async () => {});
+    expect(peopleCalls).toBe(1);
+    expect(snapshotCalls).toBe(1);
+    expect(map.get(9)?.login).toBe("carol");
+  });
+
   it("makeGithubPort.getPr attributes bot-opened fork PRs to head.repo.owner while keeping same-repo bot identity", async () => {
     const trusted = { governance: { maintainers: [] } } as unknown as TrustedConfig;
     const ev = { delivery: "d-1" } as NormalizedEvent;
