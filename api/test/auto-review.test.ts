@@ -5,7 +5,7 @@ import { Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
 import { buildAutoReviewPrompt } from "@shrincs/checker";
 import { autoReviewDeliveryKey, deriveFinding, deriveNodeStatus, isProofRelated, loadRepo, parseAutoReviewOutput, requireFinalAutoReviewFromSnapshot, type AutoReviewJob, type RecordFile, type ReviewFrontMatter } from "@shrincs/checker";
-import { AUTO_REVIEW_LIMITS, applyResult, autoReviewStatus, backfill, confirmDesignation, dispatch, dispatchReviews, failedWithoutUsage, proverVerified, resettleForTest, retryFailed, spend, type AutoReviewRuntime } from "../src/autoreview.ts";
+import { AUTO_REVIEW_LIMITS, allDesignations, applyResult, autoReviewStatus, backfill, confirmDesignation, designationLookup, dispatch, dispatchReviews, failedWithoutUsage, proverVerified, resettleForTest, retryFailed, spend, type AutoReviewRuntime } from "../src/autoreview.ts";
 import { allAudit } from "../src/audit.ts";
 import { all, get, openDb, run } from "../src/db.ts";
 import { makeCtx } from "../src/context.ts";
@@ -837,5 +837,55 @@ describe("two-stage cumulative swarm + Claude review & scaling guards (2026-12-1
     const applied = applyResult(s.env.ctx, events[0]!, "multi-range-test");
     expect(applied).toMatchObject({ state: "done", object: "FND-000004", verdict: "valid" });
     expect(outcome(s.env).state).toBe("accepted");
+  });
+
+  it("surfaces and confirms retroactively provisional finding and deliverable designations (#38127)", () => {
+    const s = setup();
+    const { db } = s.env.ctx;
+    const at = "2026-12-15T12:00:00Z";
+
+    // Case 1: Legacy finding designation stored with effect='decides', verdict='valid', severity=NULL,
+    // while FND-000004 has claimed_severity='high' in repo.findings.
+    run(
+      db,
+      `INSERT INTO designations(object,kind,job,content_hash,verdict,severity,confidence,duplicate_of,citations,reasoning,model,cost_micros,effect,confirmed_by,confirmed_at,at)
+       VALUES ('FND-000004','finding','job-fnd','hash-fnd','valid',NULL,0.9,NULL,'[]','Supported.','test-model',100,'decides',NULL,NULL,?)`,
+      at,
+    );
+
+    // Case 2: Legacy deliverable designations (TVS-*) stored with effect='decides', verdict='valid':
+    // one with confidence < 0.75, one with an unverified-execution caveat.
+    run(
+      db,
+      `INSERT INTO designations(object,kind,job,content_hash,verdict,severity,confidence,duplicate_of,citations,reasoning,model,cost_micros,effect,confirmed_by,confirmed_at,at)
+       VALUES ('TVS-000091','object','job-tvs1','hash-tvs1','valid',NULL,0.7,NULL,'[]','Looks plausible.','test-model',100,'decides',NULL,NULL,?)`,
+      at,
+    );
+    run(
+      db,
+      `INSERT INTO designations(object,kind,job,content_hash,verdict,severity,confidence,duplicate_of,citations,reasoning,model,cost_micros,effect,confirmed_by,confirmed_at,at)
+       VALUES ('TVS-000092','object','job-tvs2','hash-tvs2','valid',NULL,0.9,NULL,'[]','Code looks correct, though test vectors could not be verified.','test-model',100,'decides',NULL,NULL,?)`,
+      at,
+    );
+
+    // All three must appear in autoReviewStatus().provisional.
+    const statusBefore = autoReviewStatus(s.env.ctx);
+    expect(statusBefore.provisional).toEqual(["FND-000004", "TVS-000091", "TVS-000092"]);
+
+    // allDesignations() and designationLookup() must report them as provisional.
+    const allBefore = allDesignations(s.env.ctx);
+    for (const id of ["FND-000004", "TVS-000091", "TVS-000092"]) {
+      expect(allBefore.find((d) => d.object === id)).toMatchObject({ effect: "provisional", status: "provisional" });
+      expect(designationLookup(s.env.ctx)(id)).toMatchObject({ effect: "provisional", confirmed: false });
+    }
+    expect(outcome(s.env).state).toBe("in-review");
+
+    // confirmDesignation() must accept all three retroactively provisional designations.
+    expect(confirmDesignation(s.env.ctx, "FND-000004", "operator:test", "verified high severity", "c-fnd")).toMatchObject({ object: "FND-000004", confirmed: true });
+    expect(confirmDesignation(s.env.ctx, "TVS-000091", "operator:test", "ran vectors locally", "c-tvs1")).toMatchObject({ object: "TVS-000091", confirmed: true });
+    expect(confirmDesignation(s.env.ctx, "TVS-000092", "operator:test", "verified execution", "c-tvs2")).toMatchObject({ object: "TVS-000092", confirmed: true });
+
+    expect(outcome(s.env).state).toBe("accepted");
+    expect(autoReviewStatus(s.env.ctx).provisional).toEqual([]);
   });
 });

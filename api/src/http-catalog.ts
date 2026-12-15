@@ -3,7 +3,7 @@ import { Effect, Layer, Schema } from "effect";
 import { publicProjectionJson } from "./http-public-projection.ts";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
 import { SchemaJITCompiler } from "effect/schema";
-import { allDesignations, designationRow, publicDesignation } from "./autoreview.ts";
+import { allDesignations, claimedSeverityOf, designationRow, publicDesignation } from "./autoreview.ts";
 import type { Ctx } from "./context.ts";
 import { CurrentRequest } from "./http-boundary.ts";
 import { readErrors } from "./http-read-errors.ts";
@@ -158,7 +158,7 @@ export const layer = (ctx: Ctx) => HttpApiBuilder.group(api, "catalog", (handler
   }))
   .handle("designations", ({ endpoint }) => Effect.sync(() => publicProjectionJson(endpoint, { designations: allDesignations(ctx) })))
   .handle("designation", ({ endpoint, params }) => Effect.suspend(() => {
-    const designation = publicDesignation(designationRow(ctx, params.id));
+    const designation = publicDesignation(designationRow(ctx, params.id), claimedSeverityOf(ctx.repo, params.id));
     return designation ? Effect.succeed(publicProjectionJson(endpoint, designation)) : missing("not-found: designation");
   }));
 })).pipe(Layer.provide(taskReadLayer(ctx)));

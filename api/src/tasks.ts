@@ -404,13 +404,20 @@ function buildDeriveCtx(ctx: Ctx, lookup: typeof designationLookup | undefined, 
     if (reviewTimes) return reviewTimes;
     const byRevId = new Map<string, string>();
     const byPair = new Map<string, string>();
-    const leaseIdRows = readAll<{ id: string; issued_at: string }>(
+    const leaseIdRows = readAll<{ id: string; recorded_at: string | null }>(
       ctx.db,
-      (sql) => sql`SELECT i.id, l.issued_at FROM lease_ids i JOIN leases l ON l.id = i.lease WHERE i.id LIKE 'REV-%'`,
+      (sql) =>
+        sql`SELECT i.id, COALESCE(MAX(s.at), l.ended_at) AS recorded_at
+            FROM lease_ids i
+            JOIN leases l ON l.id = i.lease
+            LEFT JOIN submissions s ON s.lease = l.id
+            WHERE i.id LIKE 'REV-%'
+            GROUP BY i.id, l.id, l.ended_at`,
     );
     for (const r of leaseIdRows) {
+      if (!r.recorded_at) continue;
       const prev = byRevId.get(r.id);
-      if (!prev || r.issued_at > prev) byRevId.set(r.id, r.issued_at);
+      if (!prev || r.recorded_at > prev) byRevId.set(r.id, r.recorded_at);
     }
     const histRows = readAll<{ reviewer: number; subject: string; at: string }>(
       ctx.db,

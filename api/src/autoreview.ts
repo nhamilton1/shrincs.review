@@ -188,7 +188,11 @@ export function designationRow(ctx: Ctx, object: string): DesignationRow | undef
   );
 }
 
-function rowNeedsConfirmation(r: DesignationRow): boolean {
+export function claimedSeverityOf(repo: RepoContent | null | undefined, object: string): Severity | null {
+  return repo?.findings.find((b) => String(b.finding.data.id) === object)?.finding.data.claimed_severity ?? null;
+}
+
+function rowNeedsConfirmation(r: DesignationRow, claimedSeverity?: Severity | null): boolean {
   return designationRequiresConfirmation({
     object: r.object,
     verdict: r.verdict,
@@ -196,7 +200,7 @@ function rowNeedsConfirmation(r: DesignationRow): boolean {
     effect: r.effect,
     confidence: r.confidence,
     unverified_execution: hasUnverifiedExecutionCaveat(r.reasoning),
-  });
+  }, claimedSeverity);
 }
 
 /**
@@ -217,7 +221,8 @@ export function designationLookup(ctx: Ctx, opts: { includePromotedMisalignments
   );
   const rows = new Map(designationRows.map((r) => [r.object, r]));
   const promotedMis = opts.includePromotedMisalignments === false ? null : promotedMisalignmentDesignations(ctx);
-  const currentHash = findingHashLookup(opts.repo === undefined ? ctx.repo : opts.repo);
+  const repo = opts.repo === undefined ? ctx.repo : opts.repo;
+  const currentHash = findingHashLookup(repo);
   return (id) => {
     const r = rows.get(id);
     if (!r) return promotedMis?.get(id);
@@ -226,14 +231,7 @@ export function designationLookup(ctx: Ctx, opts: { includePromotedMisalignments
       if (now !== undefined && now !== r.finding_hash) return undefined;
     }
     const unverifiedExec = hasUnverifiedExecutionCaveat(r.reasoning);
-    const needsConfirm = designationRequiresConfirmation({
-      object: r.object,
-      verdict: r.verdict,
-      severity: r.severity,
-      effect: r.effect,
-      confidence: r.confidence,
-      unverified_execution: unverifiedExec,
-    });
+    const needsConfirm = rowNeedsConfirmation(r, claimedSeverityOf(repo, id));
     return {
       object: r.object,
       verdict: r.verdict,
@@ -251,9 +249,9 @@ export function designationLookup(ctx: Ctx, opts: { includePromotedMisalignments
 }
 
 /** Public shape (API, MCP, snapshot, site). */
-export function publicDesignation(r: DesignationRow | undefined) {
+export function publicDesignation(r: DesignationRow | undefined, claimedSeverity?: Severity | null) {
   if (!r) return null;
-  const needsConfirm = rowNeedsConfirmation(r);
+  const needsConfirm = rowNeedsConfirmation(r, claimedSeverity);
   const effect = needsConfirm ? "provisional" : r.effect;
   return {
     object: r.object, kind: r.kind, verdict: r.verdict, severity: r.severity, confidence: r.confidence, duplicate_of: r.duplicate_of,
@@ -274,7 +272,7 @@ export function allDesignations(ctx: Ctx) {
       return yield* sql<DesignationRow>`SELECT * FROM designations ORDER BY object`;
     }),
   );
-  return rows.map((r) => publicDesignation(r)!);
+  return rows.map((r) => publicDesignation(r, claimedSeverityOf(ctx.repo, r.object))!);
 }
 
 // ---------------------------------------------------------------- enqueue
@@ -962,7 +960,7 @@ export function applyResult(ctx: Ctx, ev: Record<string, unknown>, requestId: st
 export function confirmDesignation(ctx: Ctx, object: string, actor: string, reason: string, requestId: string): Record<string, unknown> {
   const d = designationRow(ctx, object);
   if (!d) throw new ApiError("invalid-input", `not-found: designation ${object}`, undefined, 404);
-  if (!rowNeedsConfirmation(d)) throw new ApiError("invalid-input", `${object}: designation is not provisional`);
+  if (!rowNeedsConfirmation(d, claimedSeverityOf(ctx.repo, object))) throw new ApiError("invalid-input", `${object}: designation is not provisional`);
   if (d.confirmed_by) return { object, confirmed: true, already: true };
   if (!reason.trim()) throw new ApiError("invalid-input", "reason is required");
   const now = iso(ctx.now());
@@ -1085,16 +1083,17 @@ export function retryFailed(ctx: Ctx, opts: { object?: string; dryRun?: boolean 
  */
 export function autoReviewStatus(ctx: Ctx, env?: Record<string, string | undefined>): Record<string, unknown> {
   const cfg = ctx.autoReview ? { functionName: ctx.autoReview.functionName, model: ctx.autoReview.model } : env ? autoReviewEnabled(env) : null;
-  const { states, provisional, advisory } = runSqlRead(
+  const { states, unconfirmed, advisory } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const states = yield* sql<{ state: string; n: number }>`SELECT state, COUNT(*) AS n FROM auto_review_jobs GROUP BY state ORDER BY state`;
-      const provisional = yield* sql<{ object: string }>`SELECT object FROM designations WHERE effect = 'provisional' AND confirmed_by IS NULL ORDER BY object`;
+      const unconfirmed = yield* sql<DesignationRow>`SELECT * FROM designations WHERE confirmed_by IS NULL ORDER BY object`;
       const advisory = yield* sql<{ object: string }>`SELECT object FROM designations WHERE proof_related = 1 AND prover_verified_by IS NULL ORDER BY object`;
-      return { states, provisional, advisory };
+      return { states, unconfirmed, advisory };
     }),
   );
+  const provisional = unconfirmed.filter((r) => rowNeedsConfirmation(r, claimedSeverityOf(ctx.repo, r.object)));
   const s = spend(ctx);
   const l = ctx.autoReview?.limits ?? AUTO_REVIEW_LIMITS;
   return {

@@ -344,7 +344,7 @@ function build(ctx: Ctx, repo: RepoContent): Corpus {
         verified_severity: o?.verified_severity ?? null,
         review_round: o?.review_round ?? 1,
         duplicate_of: o?.duplicate_of ?? null,
-        designation: publicDesignation(designationByObject.get(id)),
+        designation: publicDesignation(designationByObject.get(id), b.finding.data.claimed_severity),
       },
     });
   }
