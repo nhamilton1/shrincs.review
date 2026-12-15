@@ -2432,8 +2432,28 @@ export function inGrace(ctx: Ctx, l: LeaseRow, now: Date): boolean {
   return now.getTime() <= new Date(l.ended_at).getTime() + ctx.policy.leases.grace_minutes * MIN;
 }
 
-export function claimHash(claim: string, targets: string[], evidence: string): string {
-  return sha256(canonical({ claim, targets, evidence }));
+export const UNVERIFIED_SUBMISSIONS_CAP = 8;
+
+export function claimHash(claim: string, targets: string[], evidence: string, pr: number): string {
+  return sha256(canonical({ claim, targets, evidence, pr }));
+}
+
+export function needsUnverifiedPrLookup(ctx: Ctx, lease: LeaseRow, pr: number, closing: boolean): boolean {
+  if (!closing || (lease.state !== "active" && lease.state !== "expired")) return false;
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const prRows = yield* sql<{ x: number }>`SELECT 1 AS x FROM prs WHERE pr = ${pr} LIMIT 1`;
+      if (prRows.length > 0) return false;
+      const unvRows = yield* sql<{ n: number }>`SELECT COUNT(DISTINCT l.id) AS n
+        FROM leases l
+        JOIN submissions s ON s.lease = l.id AND s.closing = 1
+        LEFT JOIN prs p ON p.pr = s.pr
+        WHERE l.holder = ${lease.holder} AND l.state = 'fulfilled' AND l.id != ${lease.id} AND p.pr IS NULL`;
+      return (unvRows[0]?.n ?? 0) >= UNVERIFIED_SUBMISSIONS_CAP;
+    }),
+  );
 }
 
 /** The PR number of a pull-request URL in the content repository, or null if it is not one. */
@@ -2496,10 +2516,10 @@ export function linkSubmission(ctx: Ctx, actor: string, l: LeaseRow, body: Recor
     const guardrail = applyGuardrailDisclosure(ctx, fresh, body);
     const multi = fresh.kind === "area-review" || fresh.kind === "lead-research";
     const closing = typeof body.closing === "boolean" ? body.closing : !(multi && findingId);
-    if (closing && !knownPr && (fresh.state === "active" || fresh.state === "expired") && unverifiedFulfilled >= 8) {
+    if (closing && !knownPr && (fresh.state === "active" || fresh.state === "expired") && unverifiedFulfilled >= UNVERIFIED_SUBMISSIONS_CAP) {
       throw new ApiError("limit-reached", "unverified-submissions");
     }
-    const hash = claimHash(claim, targets, evidence);
+    const hash = claimHash(claim, targets, evidence, pr);
     const prev = runSqlRead(
       ctx.db,
       Effect.gen(function* () {

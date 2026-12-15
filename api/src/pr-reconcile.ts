@@ -20,6 +20,7 @@ export interface PullState {
   state: "open" | "closed";
   merged: boolean;
   merged_at: string | null;
+  author_id?: number | null;
 }
 
 /** A reader's failure when GitHub refuses for now (rate limit, outage): the pass stops and the next one retries. */
@@ -63,15 +64,16 @@ export type CheckedAt = Map<number, number>;
  * then closing submissions of fulfilled leases (the task waits on them), then the rest; within a class the least
  * recently touched row first. Rows touched in the last `settleMs` and rows seen open in the last `recheckMs` wait.
  */
-export function reconcileCandidates(ctx: Ctx, checked: CheckedAt, limit: number = PR_RECONCILE.batch): number[] {
+function reconcileCandidateRows(ctx: Ctx, checked: CheckedAt, limit: number = PR_RECONCILE.batch): Array<{ pr: number; orphan: boolean }> {
   const now = ctx.now().getTime();
   const cutoff = iso(new Date(now - PR_RECONCILE.settleMs));
   const rows = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      return yield* sql<{ pr: number }>`SELECT pr FROM (
+      return yield* sql<{ pr: number; orphan: number }>`SELECT pr, orphan FROM (
           SELECT p.pr AS pr,
+            0 AS orphan,
             CASE
               WHEN p.failing_since IS NOT NULL THEN 0
               WHEN EXISTS (SELECT 1 FROM submissions s JOIN leases l ON l.id = s.lease WHERE s.pr = p.pr AND s.closing = 1 AND l.state = 'fulfilled') THEN 1
@@ -80,7 +82,7 @@ export function reconcileCandidates(ctx: Ctx, checked: CheckedAt, limit: number 
             p.updated_at AS updated_at
           FROM prs p WHERE p.state = 'open' AND p.updated_at < ${cutoff}
           UNION ALL
-          SELECT s.pr AS pr, 1 AS prio, MIN(s.at) AS updated_at
+          SELECT s.pr AS pr, 1 AS orphan, 1 AS prio, MIN(s.at) AS updated_at
           FROM submissions s
           JOIN leases l ON l.id = s.lease
           LEFT JOIN prs p ON p.pr = s.pr
@@ -90,14 +92,18 @@ export function reconcileCandidates(ctx: Ctx, checked: CheckedAt, limit: number 
         ORDER BY prio, updated_at, pr`;
     }),
   );
-  const out: number[] = [];
-  for (const { pr } of rows) {
-    const at = checked.get(pr);
+  const out: Array<{ pr: number; orphan: boolean }> = [];
+  for (const row of rows) {
+    const at = checked.get(row.pr);
     if (at !== undefined && now - at < PR_RECONCILE.recheckMs && now >= at) continue;
-    out.push(pr);
+    out.push({ pr: row.pr, orphan: row.orphan === 1 });
     if (out.length >= limit) break;
   }
   return out;
+}
+
+export function reconcileCandidates(ctx: Ctx, checked: CheckedAt, limit: number = PR_RECONCILE.batch): number[] {
+  return reconcileCandidateRows(ctx, checked, limit).map((r) => r.pr);
 }
 
 export interface ReconcileResult {
@@ -125,7 +131,29 @@ function releaseBogusOrphanSubmissions(ctx: Ctx, pr: number, requestId: string, 
             )`;
       }),
     );
-    if (affected.length === 0) return false;
+    let deletedOrphans = 0;
+    if (!prExistsAndClosed) {
+      // Issue #31493: always drop 404/nonexistent orphan submission rows even when another valid closing
+      // submission keeps the lease fulfilled, so reconcile does not re-query the bogus PR forever.
+      deletedOrphans = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM submissions WHERE pr = ${pr} AND NOT EXISTS (SELECT 1 FROM prs WHERE prs.pr = submissions.pr)`;
+          return rows[0]?.n ?? 0;
+        }),
+      );
+      if (deletedOrphans > 0) {
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`DELETE FROM submissions WHERE pr = ${pr} AND NOT EXISTS (SELECT 1 FROM prs WHERE prs.pr = submissions.pr)`;
+          }),
+        );
+      }
+    }
+    if (affected.length === 0) return deletedOrphans > 0;
     const nowIso = iso(ctx.now());
     const actions = affected.map((l) => ({
       id: l.id,
@@ -198,6 +226,36 @@ function applyPullState(ctx: Ctx, checked: CheckedAt, pr: number, live: PullStat
       return;
     }
     if (live.state === "open") {
+      // Issue #36585: backfill `prs` for confirmed-open orphan submissions so a missed pr.opened webhook
+      // during a gate outage does not leave the PR unverified forever.
+      const sub = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ lease: string; holder: number }>`SELECT s.lease, l.holder
+            FROM submissions s
+            JOIN leases l ON l.id = s.lease
+            WHERE s.pr = ${pr}
+            ORDER BY s.closing DESC, s.at ASC
+            LIMIT 1`;
+          return rows[0] ?? null;
+        }),
+      );
+      const author = typeof live.author_id === "number" && Number.isInteger(live.author_id) && live.author_id > 0
+        ? live.author_id
+        : sub?.holder ?? null;
+      if (author !== null) {
+        const nowIso = iso(ctx.now());
+        const leaseId = sub && sub.holder === author ? sub.lease : null;
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`INSERT OR IGNORE INTO prs (pr, author, state, failing_since, lease, updated_at)
+              VALUES (${pr}, ${author}, 'open', NULL, ${leaseId}, ${nowIso})`;
+          }),
+        );
+      }
       checked.set(pr, ctx.now().getTime());
       return;
     }
@@ -228,7 +286,7 @@ export const reconcilePrsEffect = Effect.fn("reconcilePrsEffect")(
   function* (ctx: Ctx, reader: PullReader, checked: CheckedAt, signal?: AbortSignal, log: (line: string) => void = console.log) {
     const res: ReconcileResult = { asked: 0, merged: [], closed: [], failed: 0 };
     if (signal?.aborted) return res;
-    let candidates = yield* Effect.try(() => reconcileCandidates(ctx, checked, Number.MAX_SAFE_INTEGER));
+    let candidates = yield* Effect.try(() => reconcileCandidateRows(ctx, checked, Number.MAX_SAFE_INTEGER));
     if (!candidates.length || signal?.aborted) return res;
     if (reader.openPullNumbers && candidates.length > 25) {
       // Only a failed listing falls back to individual reads. A synchronous throw fails the pass.
@@ -239,16 +297,16 @@ export const reconcilePrsEffect = Effect.fn("reconcilePrsEffect")(
         candidates = yield* Effect.try(() => {
           if (signal?.aborted) return [];
           const checkedAt = ctx.now().getTime();
-          const missing: number[] = [];
-          for (const pr of candidates) {
-            if (open.has(pr)) checked.set(pr, checkedAt);
-            else missing.push(pr);
+          const missing: Array<{ pr: number; orphan: boolean }> = [];
+          for (const c of candidates) {
+            if (!c.orphan && open.has(c.pr)) checked.set(c.pr, checkedAt);
+            else missing.push(c);
           }
           return missing;
         });
       }
     }
-    for (const pr of candidates.slice(0, PR_RECONCILE.batch)) {
+    for (const { pr } of candidates.slice(0, PR_RECONCILE.batch)) {
       if (signal?.aborted) break;
       res.asked++;
       // Any failed read, including a synchronous throw, stops the pass.
@@ -329,9 +387,20 @@ const readPull = Effect.fn("GitHubPullReader.pull")(function* (api: GitHubPullsA
   return yield* getRepo(api, `pulls/${pr}`, Effect.fnUntraced(function* (response) {
     if (response.status === 404) return null;
     if (!isOk(response)) return yield* unavailable(`HTTP ${response.status}`);
-    const body = (yield* response.json) as { state?: unknown; merged?: unknown; merged_at?: unknown } | null;
+    const body = (yield* response.json) as {
+      state?: unknown;
+      merged?: unknown;
+      merged_at?: unknown;
+      user?: { id?: unknown } | null;
+    } | null;
     if (body?.state !== "open" && body?.state !== "closed") return yield* unavailable("unexpected pull request state");
-    return { state: body.state, merged: body.merged === true, merged_at: typeof body.merged_at === "string" ? body.merged_at : null } satisfies PullState;
+    const authorId = typeof body.user?.id === "number" && Number.isInteger(body.user.id) && body.user.id > 0 ? body.user.id : null;
+    return {
+      state: body.state,
+      merged: body.merged === true,
+      merged_at: typeof body.merged_at === "string" ? body.merged_at : null,
+      ...(authorId !== null ? { author_id: authorId } : {}),
+    } satisfies PullState;
   }));
 });
 

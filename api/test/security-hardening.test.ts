@@ -62,6 +62,50 @@ describe("security hardening (api)", () => {
     const leaseRow = env.ctx.db.prepare("SELECT state, release_reason, ended_at FROM leases WHERE id = ?").get(leaseBob2) as { state: string; release_reason: string | null; ended_at: string | null };
     expect(leaseRow).toEqual({ state: "active", release_reason: null, ended_at: null });
     expect((env.ctx.db.prepare("SELECT COUNT(*) AS n FROM submissions WHERE lease = ? AND pr = 999222").get(leaseBob2) as { n: number }).n).toBe(0);
+
+    // Issue #31493: a 404 orphan submission alongside a valid closing submission on the same lease is deleted
+    // without releasing the fulfilled lease.
+    await env.internal("/internal/events", { type: "pr.opened", pr: 999300, author: 6102, lease: leaseBob2, checks: "passing" });
+    expect((await env.req("POST", `/api/v1/leases/${leaseBob2}/submissions`, { token: bob, body: { pr: 999300, closing: true } })).status).toBe(200);
+    expect((await env.req("POST", `/api/v1/leases/${leaseBob2}/submissions`, { token: bob, body: { pr: 999301, closing: true } })).status).toBe(200);
+    env.clock.advance(PR_RECONCILE.settleMs + MIN);
+    const recMixed = await reconcilePrs(
+      env.ctx,
+      { pull: (pr) => Effect.succeed(pr === 999301 ? null : { state: "open", merged: false, merged_at: null }) },
+      new Map(),
+      undefined,
+      () => {},
+    );
+    expect(recMixed.closed).toContain(999301);
+    expect((env.ctx.db.prepare("SELECT state FROM leases WHERE id = ?").get(leaseBob2) as { state: string }).state).toBe("fulfilled");
+    expect((env.ctx.db.prepare("SELECT COUNT(*) AS n FROM submissions WHERE lease = ? AND pr = 999301").get(leaseBob2) as { n: number }).n).toBe(0);
+    expect((env.ctx.db.prepare("SELECT COUNT(*) AS n FROM submissions WHERE lease = ? AND pr = 999300").get(leaseBob2) as { n: number }).n).toBe(1);
+  });
+
+  it("issue #36585: pullReader cap bypass refuses to backfill an open PR authored by a different user", async () => {
+    const env = makeEnv({
+      pullReader: {
+        pull: () => Effect.succeed({ state: "open", merged: false, merged_at: null, author_id: 9999 }),
+      },
+    });
+    const mallory = await env.signIn(6109, "mallory-cap");
+    await env.req("PUT", "/api/v1/me/profile", { token: mallory, body: CAP });
+    const at = env.clock.now().toISOString();
+    for (let i = 1; i <= 8; i++) {
+      const lid = `LSE-CAP-${i}`;
+      env.ctx.db.prepare(`INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at,
+        expires_at, hard_deadline, state, last_checkpoint_at, ended_at)
+        VALUES (?, 'TASK-000001', ?, 6109, 'area-review', '{}', ?, ?, ?, ?, 'fulfilled', ?, ?)`)
+        .run(lid, i + 20, at, at, at, at, at, at);
+      env.ctx.db.prepare(`INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, closing, at)
+        VALUES (?, ?, ?, 'h', ?, 1, ?)`)
+        .run(lid, 7000 + i, `https://github.com/shrincsnet/shrincs.review/pull/${7000 + i}`, at, at);
+    }
+    const c = await (await env.req("POST", "/api/v1/leases/claim", { token: mallory, body: { agent: AGENT, task: "TASK-000002" } })).json() as { lease: { id: string } };
+    const res = await env.req("POST", `/api/v1/leases/${c.lease.id}/submissions`, { token: mallory, body: { pr: 7999, closing: true } });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({ error: "limit-reached", reason: "unverified-submissions" });
+    expect(env.ctx.db.prepare("SELECT 1 FROM prs WHERE pr = 7999").get()).toBeUndefined();
   });
 
   it("SEC-API-H02 & M03 & M06: suspending an account revokes active leases, invalidates /internal/leases/verify, blocks bug/prior-work reports, and returns clean 403 on /me", async () => {

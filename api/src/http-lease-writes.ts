@@ -1,14 +1,16 @@
 import { AUTONOMY } from "@shrincs/checker";
-import { Context, Effect, Layer, Schema, Struct } from "effect";
+import { Context, Effect, Layer, Result, Schema, Struct } from "effect";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint as Endpoint, HttpApiGroup } from "effect/http-api";
+import { SqlClient } from "effect/sql";
 import { attemptSync, checkedOutput } from "./http-boundary.ts";
 import {
-  LeaseRow, cancelReservation, claimTask, confirmReservation, extend, heartbeat, leaseRow, linkSubmission, nextTask, postNote, release, reserveIds, reserveTask, settleLease, sweepIfStale,
+  LeaseRow, cancelReservation, claimTask, confirmReservation, extend, heartbeat, leaseRow, linkSubmission, needsUnverifiedPrLookup, nextTask, postNote, prNumberFromUrl, release, reserveIds, reserveTask, settleLease, sweepIfStale,
 } from "./leases.ts";
 import { Mutations, mutationErrors as error, type MutationEnv } from "./mutation-boundary.ts";
 import { sourcingDone } from "./replenish.ts";
+import { runSqlSync } from "./sqlite-client.ts";
 import { isSchnitzel } from "./throughput.ts";
-import { notFound } from "./util.ts";
+import { iso, notFound } from "./util.ts";
 
 const params = { id: LeaseRow.fields.id };
 const strings = Schema.Array(Schema.String);
@@ -215,11 +217,48 @@ function makeLeaseWrites({ ctx, limiter, nowMs, personLimit, getRates }: Mutatio
     notes: (person: number, id: string, body: Body, rid: string) => attemptSync(() => posted(postNote(ctx, person, id, body, rid))),
     release: (person: number, id: string, body: Body, rid: string) => attemptSync(() => ended(release(ctx, person, id, body, rid))),
     sourcingDone: (person: number, id: string, rid: string) => attemptSync(() => done(sourcingDone(ctx, person, id, rid))),
-    submit: (person: number, id: string, body: Body, rid: string) => attemptSync(() => {
-      settleLease(ctx, id);
-      const row = leaseRow(ctx, id);
-      if (!row || row.holder !== person) throw notFound("lease");
-      return linked(linkSubmission(ctx, `u${person}`, row, body, rid));
+    submit: Effect.fn("LeaseWrites.submit")(function* (person: number, id: string, body: Body, rid: string) {
+      const lookupPr = yield* attemptSync(() => {
+        settleLease(ctx, id);
+        const row = leaseRow(ctx, id);
+        if (!row || row.holder !== person) throw notFound("lease");
+        if (!ctx.pullReader) return null;
+        const urlPr = prNumberFromUrl(ctx.config.contentRepo, body.pr_url);
+        if (body.pr === undefined && body.pr_url !== undefined && urlPr === null) return null;
+        const pr = body.pr ?? urlPr;
+        if (typeof pr !== "number" || !Number.isInteger(pr) || pr < 1 || pr > 10_000_000) return null;
+        if (urlPr !== null && urlPr !== pr) return null;
+        const findingId = typeof body.finding_id === "string" ? body.finding_id : null;
+        const multi = row.kind === "area-review" || row.kind === "lead-research";
+        const closing = typeof body.closing === "boolean" ? body.closing : !(multi && findingId);
+        return needsUnverifiedPrLookup(ctx, row, pr, closing) ? pr : null;
+      });
+      if (lookupPr !== null && ctx.pullReader) {
+        // Issue #36585: if shrincs-gate missed pr.opened and the holder hit the unverified-submissions cap,
+        // verify the PR directly against GitHub before linkSubmission and backfill `prs` when confirmed open.
+        const read = yield* Effect.result(Effect.flatten(Effect.try(() => ctx.pullReader!.pull(lookupPr))));
+        if (Result.isSuccess(read) && read.success !== null && read.success.state === "open") {
+          const authorId = read.success.author_id;
+          if (authorId === undefined || authorId === null || authorId === person) {
+            const nowIso = iso(ctx.now());
+            const author = authorId ?? person;
+            runSqlSync(
+              ctx.db,
+              Effect.gen(function* () {
+                const sql = yield* SqlClient.SqlClient;
+                yield* sql`INSERT OR IGNORE INTO prs (pr, author, state, failing_since, lease, updated_at)
+                  VALUES (${lookupPr}, ${author}, 'open', NULL, ${id}, ${nowIso})`;
+              }),
+            );
+          }
+        }
+      }
+      return yield* attemptSync(() => {
+        settleLease(ctx, id);
+        const row = leaseRow(ctx, id);
+        if (!row || row.holder !== person) throw notFound("lease");
+        return linked(linkSubmission(ctx, `u${person}`, row, body, rid));
+      });
     }),
     reserve: (person: number, body: Body, rid: string) => attemptSync(() => reserved(reserveIds(ctx, person, body, rid))),
   };

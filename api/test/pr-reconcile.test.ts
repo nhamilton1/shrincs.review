@@ -150,6 +150,7 @@ describe("the GitHub pull request reader", () => {
       .toEqual({ state: "closed", merged: true, merged_at: "2026-12-13T05:56:39Z" });
     expect(seen).toEqual({ url: "https://api.github.com/repos/o/r/pulls/3392", auth: "Bearer tok" });
     expect(await pull(reader(Response.json({ state: "open", merged: false, merged_at: null })), 1)).toEqual({ state: "open", merged: false, merged_at: null });
+    expect(await pull(reader(Response.json({ state: "open", merged: false, merged_at: null, user: { id: 4242 } })), 2)).toEqual({ state: "open", merged: false, merged_at: null, author_id: 4242 });
     expect(await pull(reader(new Response("{}", { status: 404 })), 1)).toBeNull();
     expect(await refusal(reader(new Response("{}", { status: 403 })), 1)).toEqual(new PullReadUnavailable({ reason: "HTTP 403" }));
     expect(await refusal(reader(Response.json({ state: "draft" })), 1)).toEqual(new PullReadUnavailable({ reason: "unexpected pull request state" }));
@@ -189,5 +190,51 @@ describe("the GitHub pull request reader", () => {
     expect(checked.size).toBe(28);
     expect(prRow(env, 29).state).toBe("merged");
     expect(prRow(env, 30).state).toBe("closed");
+  });
+
+  it("issue #36585: backfills prs row when an orphan submission is confirmed open on GitHub", async () => {
+    const env = makeEnv({ policy: LEGACY_POLICY });
+    const a = await contributor(env, 4310, "orphan-open");
+    const c1 = (await (await env.req("POST", "/api/v1/leases/claim", { token: a, body: { agent: AGENT, task: "TASK-000001" } })).json()) as { lease: { id: string } };
+    const c2 = (await (await env.req("POST", "/api/v1/leases/claim", { token: a, body: { agent: AGENT, task: "TASK-000002" } })).json()) as { lease: { id: string } };
+    // Neither PR has a `prs` row (simulating a shrincs-gate outage).
+    expect((await env.req("POST", `/api/v1/leases/${c1.lease.id}/submissions`, { token: a, body: { pr: 4101, closing: true } })).status).toBe(200);
+    expect((await env.req("POST", `/api/v1/leases/${c2.lease.id}/submissions`, { token: a, body: { pr: 4102, closing: true } })).status).toBe(200);
+    env.clock.advance(PR_RECONCILE.settleMs + MIN);
+
+    // 4101 returns author_id from GitHub; 4102 omits author_id and falls back to the lease holder.
+    const gh = github({
+      4101: { state: "open", merged: false, merged_at: null, author_id: 4310 },
+      4102: { state: "open", merged: false, merged_at: null },
+    });
+    const res = await reconcilePrs(env.ctx, gh, new Map(), undefined, silent);
+    expect(res).toEqual({ asked: 2, merged: [], closed: [], failed: 0 });
+    expect(env.ctx.db.prepare("SELECT author, state, lease FROM prs WHERE pr = 4101").get()).toEqual({ author: 4310, state: "open", lease: c1.lease.id });
+    expect(env.ctx.db.prepare("SELECT author, state, lease FROM prs WHERE pr = 4102").get()).toEqual({ author: 4310, state: "open", lease: c2.lease.id });
+  });
+
+  it("issue #31493: deletes a 404 orphan submission even when another valid closing submission keeps the lease fulfilled", async () => {
+    const env = makeEnv({ policy: LEGACY_POLICY });
+    const a = await contributor(env, 4311, "orphan-404");
+    const c = (await (await env.req("POST", "/api/v1/leases/claim", { token: a, body: { agent: AGENT, task: "TASK-000001" } })).json()) as { lease: { id: string } };
+    const leaseId = c.lease.id;
+    // Valid open PR #4200 + bogus nonexistent PR #4201 on the same fulfilled lease.
+    await post(env, { type: "pr.opened", pr: 4200, author: 4311, lease: leaseId, checks: "passing" });
+    expect((await env.req("POST", `/api/v1/leases/${leaseId}/submissions`, { token: a, body: { pr: 4200, closing: true } })).status).toBe(200);
+    expect((await env.req("POST", `/api/v1/leases/${leaseId}/submissions`, { token: a, body: { pr: 4201, closing: true } })).status).toBe(200);
+    env.clock.advance(PR_RECONCILE.settleMs + MIN);
+
+    const gh = github({
+      4200: { state: "open", merged: false, merged_at: null },
+      4201: null,
+    });
+    const checked: CheckedAt = new Map();
+    const res = await reconcilePrs(env.ctx, gh, checked, undefined, silent);
+    expect(res.closed).toContain(4201);
+    // The lease stays fulfilled because PR #4200 is valid, but the 404 row for PR #4201 is deleted.
+    expect((env.ctx.db.prepare("SELECT state FROM leases WHERE id = ?").get(leaseId) as { state: string }).state).toBe("fulfilled");
+    expect((env.ctx.db.prepare("SELECT pr FROM submissions WHERE lease = ? ORDER BY pr").all(leaseId) as { pr: number }[]).map((r) => r.pr)).toEqual([4200]);
+    // Subsequent reconcileCandidates no longer re-queries 4201.
+    expect(reconcileCandidates(env.ctx, checked)).not.toContain(4201);
   });
 });

@@ -5,6 +5,7 @@ import { expect, it, onTestFinished } from "vitest";
 import { run } from "../src/db.ts";
 import { CurrentRequest, type TaskRequest } from "../src/http-boundary.ts";
 import { api, layer } from "../src/http-leases.ts";
+import { PullReadUnavailable, type PullReader, type PullState } from "../src/pr-reconcile.ts";
 import { sqliteReadLayer } from "../src/sqlite-reads.ts";
 import { ApiError } from "../src/util.ts";
 import { AGENT, makeEnv } from "./helpers.ts";
@@ -152,4 +153,73 @@ it("returns typed 401 and 429 (with Retry-After) from standalone HttpApiBuilder.
   expect(rateLimited.status).toBe(429);
   expect(rateLimited.headers.get("retry-after")).toBe("17");
   expect(await rateLimited.json()).toEqual({ error: "rate-limited", reason: "internal-per-address", retry_after: 17 });
+});
+
+it("issue #36594: claim_hash includes pr so distinct PR-only submissions produce distinct hashes", async () => {
+  const env = makeEnv();
+  const token = await env.signIn(7101, "hasher");
+  await env.req("PUT", "/api/v1/me/profile", {
+    token,
+    body: { capability: { tracks: ["cryptography", "engineering", "general"], tools: ["python"] } },
+  });
+  const claim = await (await env.req("POST", "/api/v1/leases/claim", { token, body: { agent: AGENT, task: "TASK-000001" } })).json() as { lease: { id: string } };
+  const leaseId = claim.lease.id;
+
+  const s1 = await (await env.req("POST", `/api/v1/leases/${leaseId}/submissions`, { token, body: { pr: 1001, closing: false } })).json() as { claim_hash: string; receipt_time: string };
+  const s2 = await (await env.req("POST", `/api/v1/leases/${leaseId}/submissions`, { token, body: { pr: 1002, closing: false } })).json() as { claim_hash: string; receipt_time: string };
+  expect(s1.claim_hash).not.toBe(s2.claim_hash);
+
+  env.clock.advance(5_000);
+  const s1Replay = await (await env.req("POST", `/api/v1/leases/${leaseId}/submissions`, { token, body: { pr: 1001, closing: false } })).json() as { claim_hash: string; receipt_time: string };
+  expect(s1Replay.claim_hash).toBe(s1.claim_hash);
+  expect(s1Replay.receipt_time).toBe(s1.receipt_time);
+});
+
+it("issue #36585: verifies an unknown PR via pullReader when hitting the unverified-submissions cap and falls back cleanly on errors", async () => {
+  const responses = new Map<number, Effect.Effect<PullState | null, PullReadUnavailable>>();
+  const asked: number[] = [];
+  const pullReader: PullReader = {
+    pull(pr: number) {
+      asked.push(pr);
+      return responses.get(pr) ?? Effect.succeed(null);
+    },
+  };
+  const env = makeEnv({ pullReader });
+  const holder = 7102;
+  const token = await env.signIn(holder, "gate-outage");
+  await env.req("PUT", "/api/v1/me/profile", {
+    token,
+    body: { capability: { tracks: ["cryptography", "engineering", "general"], tools: ["python"] } },
+  });
+
+  // Seed 8 fulfilled leases with unverified closing submissions (no `prs` rows).
+  const at = env.clock.now().toISOString();
+  for (let i = 1; i <= 8; i++) {
+    const lid = `LSE-UNV-${i}`;
+    run(env.ctx.db, `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at,
+      expires_at, hard_deadline, state, last_checkpoint_at, ended_at)
+      VALUES (?, 'TASK-000001', ?, ?, 'area-review', '{}', ?, ?, ?, ?, 'fulfilled', ?, ?)`,
+      lid, i + 10, holder, at, at, at, at, at, at);
+    run(env.ctx.db, `INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, closing, at)
+      VALUES (?, ?, ?, 'h', ?, 1, ?)`,
+      lid, 8000 + i, `https://github.com/shrincsnet/shrincs.review/pull/${8000 + i}`, at, at);
+  }
+
+  const claim = await (await env.req("POST", "/api/v1/leases/claim", { token, body: { agent: AGENT, task: "TASK-000002" } })).json() as { lease: { id: string } };
+  const leaseId = claim.lease.id;
+
+  // When GitHub is unavailable, gracefully fall back to unverified-submissions cap (403).
+  responses.set(9001, Effect.fail(new PullReadUnavailable({ reason: "HTTP 503" })));
+  const unavailableRes = await env.req("POST", `/api/v1/leases/${leaseId}/submissions`, { token, body: { pr: 9001, closing: true } });
+  expect(unavailableRes.status).toBe(403);
+  expect(await unavailableRes.json()).toMatchObject({ error: "limit-reached", reason: "unverified-submissions" });
+
+  // When GitHub confirms the PR is open and authored by the holder, backfill `prs` and allow the submission.
+  responses.set(9002, Effect.succeed({ state: "open", merged: false, merged_at: null, author_id: holder }));
+  const okRes = await env.req("POST", `/api/v1/leases/${leaseId}/submissions`, { token, body: { pr: 9002, closing: true } });
+  expect(okRes.status).toBe(200);
+  expect(await okRes.json()).toMatchObject({ lease: leaseId, pr: 9002, state: "fulfilled", closing: true });
+  expect(asked).toEqual([9001, 9002]);
+  const prRow = env.ctx.db.prepare("SELECT author, state, lease FROM prs WHERE pr = 9002").get() as { author: number; state: string; lease: string | null };
+  expect(prRow).toEqual({ author: holder, state: "open", lease: leaseId });
 });

@@ -12,6 +12,7 @@ import { defaultConfig, type ApiConfig } from "../src/context.ts";
 import { openDb } from "../src/db.ts";
 import { setSqliteDiagnostics, type SqliteDiagnostics } from "../src/sqlite-diagnostics.ts";
 import type { DeviceFlowPoll, DeviceFlowStart, GitHubClient, Viewer } from "../src/github.ts";
+import type { PullReader } from "../src/pr-reconcile.ts";
 import { hmacHex } from "../src/util.ts";
 
 export const FIXTURE = resolve(import.meta.dirname, "fixtures", "repo");
@@ -202,7 +203,7 @@ function getRealRepo(): RepoContent {
   return (cachedRealRepo = loadRepo(REAL_ROOT));
 }
 
-export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => number; config?: Partial<ApiConfig>; policy?: Policy; autoReview?: AutoReviewRuntime; sqliteDiagnostics?: SqliteDiagnostics.Interface; console?: Console.Console } = {}): TestEnv {
+export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => number; config?: Partial<ApiConfig>; policy?: Policy; autoReview?: AutoReviewRuntime; pullReader?: PullReader; sqliteDiagnostics?: SqliteDiagnostics.Interface; console?: Console.Console } = {}): TestEnv {
   const clock = new FakeClock();
   const gh = new FakeGitHub();
   const hmacKey = randomBytes(32).toString("hex");
@@ -244,6 +245,7 @@ export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => n
     policy: opts.policy ?? structuredClone(POLICY),
     ...(repoRoot === REAL_ROOT ? { repo: getRealRepo(), skipStartupImport } : {}),
     ...(opts.autoReview ? { autoReview: opts.autoReview } : {}),
+    ...(opts.pullReader ? { pullReader: opts.pullReader } : {}),
     ...(opts.console ? { console: opts.console } : {}),
   });
   const env: TestEnv = {

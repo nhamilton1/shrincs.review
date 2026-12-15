@@ -6,6 +6,7 @@ import type { Db } from "./db.ts";
 import type { GitHubClient } from "./github.ts";
 import type { IssueFiler } from "./bugreport.ts";
 import type { AutoReviewRuntime } from "./autoreview.ts";
+import type { PullReader } from "./pr-reconcile.ts";
 import type { Clock } from "./util.ts";
 
 export interface ApiConfig {
@@ -74,6 +75,8 @@ export interface Deps {
   contentSync?: { trigger(sha?: string): { scheduled: true; sha: string | null } };
   /** SQL read layer for the snapshot and account routes (tests); defaults to sqliteReadLayer from sqlite-reads.ts. */
   sqliteReadLayer?: (db: Db) => Layer.Layer<SqlClient.SqlClient>;
+  /** Read-only GitHub PR reader for reconciling and verifying orphan PRs during gate outages; absent in tests unless injected. */
+  pullReader?: PullReader;
   /** Console for HTTP diagnostics (tests capture them); defaults to the Effect default, globalThis.console. */
   console?: Console.Console;
 }
