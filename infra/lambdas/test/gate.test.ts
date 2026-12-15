@@ -393,11 +393,11 @@ describe("shrincs-gate: new record IDs must be reserved to the PR's lease or aut
     expect(evaluateGate(lead({}, ["FND-000322", "GRV-000057"]), policy)).toMatchObject({ conclusion: "success", close: null });
   });
 
-  it("auto-closes a PR whose new record uses an unreserved ID, with a note that says how to fix and reopen it", () => {
+  it("keeps open a PR whose new record uses an unreserved ID, with a note that says how to fix it in place", () => {
     const d = evaluateGate(lead({}, ["FND-000322"]), policy);
     expect(d.conclusion).toBe("failure");
     expect(d.reasons).toEqual(["id-not-reserved"]);
-    expect(d.close).toBe("id-not-reserved");
+    expect(d.close).toBeNull();
     expect(d.issues).toEqual([{ path: "graveyard/GRV-000057.md", rule: "gate.id-not-reserved" }]);
     expect(d.summary.error_count).toBe(1);
     expect(d.notes).toEqual([
@@ -469,7 +469,7 @@ describe("shrincs-gate: cyber-guardrail disclosure and automatic PR flagging", (
     }), policy);
     expect(missingOnFuture.conclusion).toBe("failure");
     expect(missingOnFuture.reasons).toContain("schema");
-    expect(missingOnFuture.close).toBe("schema");
+    expect(missingOnFuture.close).toBeNull();
     expect(missingOnFuture.issues).toContainEqual({
       path: "findings/FND-000010/finding.md",
       rule: "agent.guardrail_encountered.required",

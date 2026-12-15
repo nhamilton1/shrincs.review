@@ -512,9 +512,9 @@ export const layer = Layer.effect(
           "",
           `Pull request #${n} conflicted with \`${cfg.base}\` during merge-train integration and was automatically closed so it does not hold up your open-PR limit or attention queue. Any active lease and reserved IDs remain intact.`,
           "",
-          "**How to fix and reopen:**",
-          `1. Reopen this pull request **first** (\`gh pr reopen ${n}\`).`,
-          `2. Rebase your branch onto \`origin/${cfg.base}\`, resolve the conflict, verify \`bun run validate\` locally, and push (either \`git push --force-with-lease\` on a fork or push a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers).`,
+          "**How to resubmit:**",
+          `1. Rebase your branch onto \`origin/${cfg.base}\`, resolve the conflict, verify \`bun run validate\` locally, and push to your branch (either \`git push --force-with-lease\` on a fork or push a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers).`,
+          `2. Open a new pull request from the updated branch and link it to your lease (\`POST /api/v1/leases/<id>/submissions\`). (GitHub does not allow non-collaborators to reopen bot-closed pull requests.)`,
         ].join("\n");
       }
       if (reason === "gate-failed") {
@@ -523,7 +523,7 @@ export const layer = Layer.effect(
           "",
           `Pull request #${n} failed merge-time \`shrincs-gate\` verification${safeDetail ? ` (\`${safeDetail}\`)` : ""} and was automatically closed.`,
           "",
-          `**How to fix and reopen:** Check your lease and standing (\`GET /api/v1/me\`), address the reason above, and run \`gh pr reopen ${n}\` (or open a new pull request under an active lease).`,
+          `**How to resubmit:** Check your lease and standing (\`GET /api/v1/me\`), address the reason above, and open a new pull request under an active lease (linking it with \`POST /api/v1/leases/<id>/submissions\`).`,
         ].join("\n");
       }
       return [
@@ -532,9 +532,9 @@ export const layer = Layer.effect(
         `Pull request #${n} failed merge-train validation against current \`${cfg.base}\` and was automatically closed so it does not block your open-PR limit or attention queue. Any active lease and reserved IDs remain intact.`,
         ...(safeDetail ? ["", `**Validation detail:** \`${safeDetail}\``] : []),
         "",
-        "**How to fix and reopen:**",
-        `1. **You are encouraged to fix and reopen this pull request!** Pull the latest \`origin/${cfg.base}\` and run \`bun run validate\` locally to reproduce and fix the issue (e.g., citing prior records or fixing schema/link errors).`,
-        `2. Run \`gh pr reopen ${n}\` **first**, then push your fix (either a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers, or \`git commit --amend && git push --force-with-lease\` on a fork).`,
+        "**How to resubmit:**",
+        `1. Pull the latest \`origin/${cfg.base}\` and run \`bun run validate\` locally to reproduce and fix the issue (e.g., citing prior records or fixing schema/link errors).`,
+        `2. Push your fix to your branch (either a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers, or \`git commit --amend && git push --force-with-lease\` on a fork), open a new pull request, and link it to your lease (\`POST /api/v1/leases/<id>/submissions\`).`,
       ].join("\n");
     };
 

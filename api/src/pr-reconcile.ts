@@ -108,13 +108,13 @@ export interface ReconcileResult {
   failed: number;
 }
 
-function releaseBogusOrphanSubmissions(ctx: Ctx, pr: number, requestId: string): boolean {
+function releaseBogusOrphanSubmissions(ctx: Ctx, pr: number, requestId: string, prExistsAndClosed: boolean): boolean {
   return tx(ctx.db, () => {
     const affected = runSqlRead(
       ctx.db,
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        return yield* sql<{ id: string }>`SELECT DISTINCT l.id
+        return yield* sql<{ id: string; hard_deadline: string }>`SELECT DISTINCT l.id, l.hard_deadline
           FROM submissions s
           JOIN leases l ON l.id = s.lease
           LEFT JOIN prs p ON p.pr = s.pr
@@ -127,28 +127,53 @@ function releaseBogusOrphanSubmissions(ctx: Ctx, pr: number, requestId: string):
     );
     if (affected.length === 0) return false;
     const nowIso = iso(ctx.now());
+    const actions = affected.map((l) => ({
+      id: l.id,
+      // Issue #36049: a real PR closed before pr.opened reached the API (e.g. gate auto-close for bad branch)
+      // must preserve an unexpired lease as active rather than penalizing the holder with no-progress.
+      // 404/nonexistent PRs (SEC-API-H01) and past-deadline leases still release as no-progress.
+      reopen: prExistsAndClosed && l.hard_deadline > nowIso,
+    }));
     runSqlSync(
       ctx.db,
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        for (const l of affected) {
-          yield* sql`UPDATE leases SET state = 'released', release_reason = 'no-progress', ended_at = ${nowIso} WHERE id = ${l.id} AND state = 'fulfilled'`;
-          yield* sql`DELETE FROM submissions WHERE lease = ${l.id} AND pr = ${pr}`;
+        for (const a of actions) {
+          if (a.reopen) {
+            yield* sql`UPDATE leases SET state = 'active', release_reason = NULL, ended_at = NULL WHERE id = ${a.id} AND state = 'fulfilled'`;
+          } else {
+            yield* sql`UPDATE leases SET state = 'released', release_reason = 'no-progress', ended_at = ${nowIso} WHERE id = ${a.id} AND state = 'fulfilled'`;
+          }
+          yield* sql`DELETE FROM submissions WHERE lease = ${a.id} AND pr = ${pr}`;
         }
       }),
     );
-    for (const l of affected) {
-      appendAudit(ctx.db, {
-        at: nowIso,
-        actor: "system:pr-reconcile",
-        op: "lease.release",
-        object: l.id,
-        prior_state: "fulfilled",
-        new_state: "released",
-        reason: "no-progress",
-        request_id: requestId,
-        data: { pr, release_reason: "no-progress", orphan_pr_missing_or_closed: true },
-      });
+    for (const a of actions) {
+      if (a.reopen) {
+        appendAudit(ctx.db, {
+          at: nowIso,
+          actor: "system:pr-reconcile",
+          op: "lease.reopen",
+          object: a.id,
+          prior_state: "fulfilled",
+          new_state: "active",
+          reason: "orphan-pr-closed",
+          request_id: requestId,
+          data: { pr, orphan_pr_closed_before_deadline: true },
+        });
+      } else {
+        appendAudit(ctx.db, {
+          at: nowIso,
+          actor: "system:pr-reconcile",
+          op: "lease.release",
+          object: a.id,
+          prior_state: "fulfilled",
+          new_state: "released",
+          reason: "no-progress",
+          request_id: requestId,
+          data: { pr, release_reason: "no-progress", orphan_pr_missing_or_closed: true },
+        });
+      }
     }
     return true;
   });
@@ -165,10 +190,11 @@ function applyPullState(ctx: Ctx, checked: CheckedAt, pr: number, live: PullStat
     }),
   );
   if (!row) {
-    // Orphan submission with no `prs` row: if GitHub reports 404 or closed-unmerged, release the bogus fulfilled slot.
+    // Orphan submission with no `prs` row: if GitHub reports 404 or closed-unmerged, reconcile the fulfilled slot.
     if (!live || (live.state === "closed" && !live.merged)) {
       checked.delete(pr);
-      if (releaseBogusOrphanSubmissions(ctx, pr, requestId)) res.closed.push(pr);
+      const prExistsAndClosed = live !== null && live.state === "closed" && !live.merged;
+      if (releaseBogusOrphanSubmissions(ctx, pr, requestId, prExistsAndClosed)) res.closed.push(pr);
       return;
     }
     if (live.state === "open") {

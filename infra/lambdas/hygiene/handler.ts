@@ -408,8 +408,6 @@ const handleHygieneEffect = Effect.fnUntraced(function* (event: NormalizedEvent,
         const body = formatRecordPrCloseComment(prNum, cur.head_sha);
         yield* Effect.ignore(port(() => deps.github.commentOnPr!(prNum, body)));
       }
-      yield* port(() => deps.github.close(prNum, "check-failed"));
-      res.closed.push(prNum);
     }
     return res;
   }
@@ -436,8 +434,6 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
   }
   if (decision.labels.add.length || decision.labels.remove.length) yield* port(() => deps.github.setLabels(pr.number, decision.labels));
   const close = decision.close;
-  // Do not re-close on `pull_request.reopened`: on GitHub, fork contributors fixing a 1-commit PR must reopen first and
-  // then push (`pull_request.synchronize`), because GitHub disables reopening if a branch was force-pushed while closed.
   const shouldClose = Boolean(close) && !REVIEW_REEVALUATE.test(kind) && kind !== RECHECK_KIND && kind !== "pull_request.reopened" && !pr.draft;
   if (shouldClose && close) {
     if (deps.github.commentOnPr) {
@@ -448,11 +444,31 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
         decision,
         lease: lease.lease,
         leaseActive: lease.status === "active" || lease.status === "grace",
+        closed: true,
       });
       yield* Effect.ignore(port(() => deps.github.commentOnPr!(pr.number, comment)));
     }
     yield* port(() => deps.github.close(pr.number, close));
     res.closed.push(pr.number);
+  } else if (
+    deps.github.commentOnPr &&
+    decision.conclusion === "failure" &&
+    !pr.draft &&
+    !pr.head_ref.startsWith("m/") &&
+    /^pull_request\.(?:opened|synchronize|edited)$/.test(kind) &&
+    !waitsOnOthers(decision.reasons)
+  ) {
+    // Keep fixable PRs open and post structured remediation feedback so contributors can edit or push in place.
+    const comment = formatGateCloseComment({
+      number: pr.number,
+      headSha: pr.head_sha,
+      branchParsed: parseBranch(pr.head_ref) !== undefined,
+      decision,
+      lease: lease.lease,
+      leaseActive: lease.status === "active" || lease.status === "grace",
+      closed: false,
+    });
+    yield* Effect.ignore(port(() => deps.github.commentOnPr!(pr.number, comment)));
   }
   // Record the PR with the Task API (REQ-1211 intake only once submission-gate passed; never for closed PRs).
   // `pr` was read from GitHub for this run: when it is no longer open (the webhook waited, and the PR was closed or

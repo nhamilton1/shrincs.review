@@ -475,24 +475,9 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   const failing = [...reasons].filter((x) => x !== "lease-unverified");
   const conclusion = failing.length === 0 && !pathsUnchecked ? "success" : "failure";
 
-  // Auto-close author-actionable check failures on non-platform, non-draft PRs so contributors get immediate structured
-  // remediation feedback and can fix + reopen (keeping `no-form` blank bodies and `unnamed` review-form leases open for
-  // quick in-browser edits, and never closing PRs that only wait on approvals, API reachability, or open-PR caps).
-  if (input.event === "pull_request" && !r.platform && !input.pr.draft && close === null && conclusion === "failure") {
-    const actionable = failing.filter((x) => !WAITING_REASONS.has(x) && x !== "limit-open-prs");
-    const onlyBlankForm =
-      input.pr.body.trim() === "" &&
-      kind !== undefined &&
-      actionable.every((x) => x === "no-form" || x === "naming") &&
-      errors.every((e) => e.rule === "pr.no-form" || e.rule === "pr.org-only-tick" || e.rule === "pr.id-mismatch");
-    const onlyUnnamedReviewLease =
-      input.lease.status === "unnamed" &&
-      actionable.every((x) => x === "no-lease" || x === "paths") &&
-      errors.every((e) => e.rule === "paths.kind");
-    if (actionable.length > 0 && !onlyBlankForm && !onlyUnnamedReviewLease) {
-      close = actionable[0]!;
-    }
-  }
+  // Keep fixable check failures open so fork contributors can edit the PR body/title or push a fix in place
+  // (GitHub forbids non-collaborators from reopening PRs closed by a bot; issues #36055, #36599, #36715, #36726).
+  // Only unfixable-in-place failures (`naming`/invalid branch, `tier-t0`, `no-lease` set above) auto-close.
 
   // submission-gate for findings (REQ-1211, 03 §2.3 A): T1+, valid lease owning the ID, lint clean.
   let intake: GateDecision["intake"] = null;
@@ -519,7 +504,8 @@ const SAFE_PATH_RE = /[^A-Za-z0-9._/ -]/g;
 const cleanPath = (p: string): string => p.replace(SAFE_PATH_RE, "?").slice(0, 140);
 
 /**
- * Structured, untrusted-text-free feedback comment posted before auto-closing a PR that failed `shrincs-gate`.
+ * Structured, untrusted-text-free feedback comment posted when a PR fails `shrincs-gate` (either kept open for
+ * in-place fixes or auto-closed for unfixable branch/tier/lease failures).
  * Never echoes raw PR title, body, or commit text (REQ-577 / lint-notify safe).
  */
 export function formatGateCloseComment(opts: {
@@ -529,12 +515,16 @@ export function formatGateCloseComment(opts: {
   decision: GateDecision;
   lease?: string;
   leaseActive?: boolean;
+  closed?: boolean;
 }): string {
-  const { number, headSha, branchParsed, decision, lease, leaseActive } = opts;
+  const { number, headSha, branchParsed, decision, lease, leaseActive, closed = true } = opts;
+  const statusPhrase = closed
+    ? "and was automatically closed because this failure cannot be fixed in place on this pull request."
+    : "and remains open so you can fix it in place (checks will re-run automatically when you push or edit).";
   const lines: string[] = [
     `### Automated check feedback (\`shrincs-gate\`)`,
     "",
-    `Pull request #${number} (commit \`${headSha.slice(0, 12)}\`) failed \`shrincs-gate\` with reason(s): \`${decision.reasons.join(", ")}\` and was automatically closed so it does not block your open-PR limit or attention queue.`,
+    `Pull request #${number} (commit \`${headSha.slice(0, 12)}\`) failed \`shrincs-gate\` with reason(s): \`${decision.reasons.join(", ")}\` ${statusPhrase}`,
   ];
   if (decision.notes.length > 0) {
     lines.push("", "**Details:**");
@@ -555,27 +545,41 @@ export function formatGateCloseComment(opts: {
   }
   const hasBadBranch = !branchParsed || decision.issues.some((i) => i.rule === "pr.branch");
   const hasBadTrailers = decision.issues.some((i) => i.rule.startsWith("pr.trailer") || i.rule === "pr.commit-count");
-  lines.push("", "**How to fix and reopen:**");
-  if (hasBadBranch) {
+  const bodyOnly =
+    decision.issues.length > 0 &&
+    decision.issues.every((i) => i.rule === "pr.no-form" || i.rule === "pr.org-only-tick" || i.rule === "pr.id-mismatch");
+  lines.push("", closed ? "**How to resubmit:**" : "**How to fix:**");
+  if (closed) {
+    if (hasBadBranch) {
+      lines.push(
+        "- GitHub does not allow renaming an existing pull request's head branch. Push your commit to a new branch matching §7.2 (`t/<TASK-id>/<lease>[/<FND-id>]`, `r/<REV-id>`, `w/<FND-id>`, `a/<FND-id>`, or `p/<slug>`) and open a new pull request" +
+          (lease && leaseActive ? ` under lease \`${lease}\` (then link the new PR with \`POST /api/v1/leases/${lease}/submissions\`).` : "."),
+      );
+    } else if (decision.close === "tier-t0" || decision.close === "no-lease") {
+      lines.push(
+        "- Verify your account standing (`GET /api/v1/me`) and claim or confirm an active lease (`POST /api/v1/leases/next` or `/api/v1/leases/claim`).",
+        "- Open a new pull request on the valid lease's branch and link it with `POST /api/v1/leases/<id>/submissions`.",
+      );
+    } else {
+      lines.push(
+        "- Fix the issue locally, push to your branch, and open a new pull request" +
+          (lease && leaseActive ? ` (then link it with \`POST /api/v1/leases/${lease}/submissions\`).` : "."),
+      );
+    }
+  } else if (bodyOnly) {
     lines.push(
-      "- GitHub does not allow renaming an existing pull request's head branch. Push your commit to a new branch matching §7.2 (`t/<TASK-id>/<lease>[/<FND-id>]`, `r/<REV-id>`, `w/<FND-id>`, `a/<FND-id>`, or `p/<slug>`) and open a new pull request" +
-        (lease && leaseActive ? ` under lease \`${lease}\`.` : "."),
-    );
-  } else if (decision.close === "tier-t0" || decision.close === "no-lease") {
-    lines.push(
-      "- Verify your account standing (`GET /api/v1/me`) and claim or confirm an active lease (`POST /api/v1/leases/next` or `/api/v1/leases/claim`). If this pull request already matches a valid lease once fixed, reopen it (`gh pr reopen " +
-        `${number}\`); otherwise open a new pull request on the new lease's branch.`,
+      `- Edit the pull request title or form body directly on #${number} (for example, check the exact F4 hard-rule box from the task template). \`shrincs-gate\` will re-run automatically — no new push or PR is needed.`,
     );
   } else if (hasBadTrailers) {
     lines.push(
       `- Every commit must end with a trailer paragraph containing \`Agent: <tool>/<model>\`, \`Task: <TASK-id | unsolicited-finding | none>\`, and \`Signed-off-by: Name <email>\`.`,
-      `- On a fork branch, run \`gh pr reopen ${number}\` **first**, then amend your commit trailers and \`git push --force-with-lease\` to re-trigger checks on this pull request (if you force-push while closed, GitHub disables reopening). On a same-repository branch where force-push is disabled, open a new pull request from a fresh branch` +
+      `- On a fork branch, amend your commit trailers and \`git push --force-with-lease\` to update #${number} and re-trigger checks. On a same-repository branch where force-push is disabled, open a new pull request from a fresh branch` +
         (lease && leaseActive ? ` under lease \`${lease}\`.` : "."),
     );
   } else {
     lines.push(
-      `- **You are encouraged to fix and reopen this pull request!** Run \`gh pr reopen ${number}\` and push your fix (either \`git commit --amend && git push --force-with-lease\` on a fork after reopening, or push a fixup commit — up to 5 commits are accepted when every commit carries \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers).`,
-      `- If only the pull request title or form body needed updating, edit the title/body and run \`gh pr reopen ${number}\`.`,
+      `- Push your fix directly to this branch (either \`git commit --amend && git push --force-with-lease\` on a fork, or push a fixup commit — up to 5 commits are accepted when every commit carries \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers). Checks will re-run automatically on #${number}.`,
+      `- If only the pull request title or form body needed updating, edit the title/body directly on #${number}.`,
       `- Tip: run \`bun run validate\` locally before pushing to verify all schema and citation checks pass.`,
     );
   }
@@ -587,10 +591,10 @@ export function formatRecordPrCloseComment(number: number, headSha: string): str
   return [
     "### Automated check feedback (`record-pr`)",
     "",
-    `Pull request #${number} (commit \`${headSha.slice(0, 12)}\`) failed the \`record-pr\` validation job and was automatically closed so it does not hold up your open-PR limit or attention queue. Any active lease and reserved IDs remain intact.`,
+    `Pull request #${number} (commit \`${headSha.slice(0, 12)}\`) failed the \`record-pr\` validation job and remains open so you can push a fix. Any active lease and reserved IDs remain intact.`,
     "",
-    "**How to fix and reopen:**",
+    "**How to fix:**",
     `1. Inspect the failed \`record-pr\` job log on this pull request and run \`bun run validate\` locally to reproduce and fix the error.`,
-    `2. Reopen this pull request **first** (\`gh pr reopen ${number}\`), then push your fix (either a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers, or \`git commit --amend && git push --force-with-lease\` on a fork). Checks will re-run automatically.`,
+    `2. Push your fix directly to this branch (either a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers, or \`git commit --amend && git push --force-with-lease\` on a fork). Checks will re-run automatically.`,
   ].join("\n");
 }

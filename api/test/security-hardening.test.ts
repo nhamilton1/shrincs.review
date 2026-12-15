@@ -50,6 +50,18 @@ describe("security hardening (api)", () => {
     const recRes = await reconcilePrs(env.ctx, { pull: () => Effect.succeed(null) }, new Map(), undefined, () => {});
     expect(recRes.closed).toContain(999111);
     expect((env.ctx.db.prepare("SELECT state FROM leases WHERE id = ?").get(leaseBob) as { state: string }).state).toBe("released");
+
+    // Issue #36049: a real PR closed unmerged before pr.opened reached the API (e.g. gate auto-close for bad branch)
+    // returns an unexpired fulfilled lease to active rather than penalizing it as no-progress.
+    const cBob2 = await (await env.req("POST", "/api/v1/leases/claim", { token: bob, body: { agent: AGENT, task: "TASK-000002" } })).json() as any;
+    const leaseBob2 = cBob2.lease.id as string;
+    expect((await env.req("POST", `/api/v1/leases/${leaseBob2}/submissions`, { token: bob, body: { pr: 999222, claim: "c", evidence: "e", closing: true } })).status).toBe(200);
+    env.clock.advance(PR_RECONCILE.settleMs + MIN);
+    const recClosed = await reconcilePrs(env.ctx, { pull: () => Effect.succeed({ state: "closed", merged: false, merged_at: null }) }, new Map(), undefined, () => {});
+    expect(recClosed.closed).toContain(999222);
+    const leaseRow = env.ctx.db.prepare("SELECT state, release_reason, ended_at FROM leases WHERE id = ?").get(leaseBob2) as { state: string; release_reason: string | null; ended_at: string | null };
+    expect(leaseRow).toEqual({ state: "active", release_reason: null, ended_at: null });
+    expect((env.ctx.db.prepare("SELECT COUNT(*) AS n FROM submissions WHERE lease = ? AND pr = 999222").get(leaseBob2) as { n: number }).n).toBe(0);
   });
 
   it("SEC-API-H02 & M03 & M06: suspending an account revokes active leases, invalidates /internal/leases/verify, blocks bug/prior-work reports, and returns clean 403 on /me", async () => {

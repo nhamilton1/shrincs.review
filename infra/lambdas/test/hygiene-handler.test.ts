@@ -620,7 +620,7 @@ describe("an object review in its template's form passes the gate (issue 754)", 
 // author's reservations leaves the check off.
 describe("hygiene passes the reserved IDs to the gate (issue 1166)", () => {
   const output = (c: unknown) => (c as { output: { summary: string } }).output.summary;
-  it("auto-closes a finding PR whose FND is reserved to neither the lease nor the author, posting structured feedback and encouraging reopen", async () => {
+  it("keeps open a finding PR whose FND is reserved to neither the lease nor the author, posting in-place feedback without gh pr reopen", async () => {
     const comments: [number, string][] = [];
     const { deps, calls } = fake({
       api: { verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: ["FND-000011"], holder_reserved_ids: ["FND-000012"] }) },
@@ -631,12 +631,25 @@ describe("hygiene passes the reserved IDs to the gate (issue 1166)", () => {
     expect(calls.checks[0]).toMatchObject({ conclusion: "failure" });
     expect(output(calls.checks[0])).toContain("reasons: id-not-reserved");
     expect(output(calls.checks[0])).toContain('- gate.id-not-reserved "findings/FND-000010/finding.md"');
-    expect(calls.closed).toEqual([[5, "id-not-reserved"]]);
+    expect(calls.closed).toEqual([]);
     expect(comments).toHaveLength(1);
-    expect(comments[0]![1]).toContain("gh pr reopen 5");
+    expect(comments[0]![1]).toContain("remains open");
+    expect(comments[0]![1]).not.toContain("gh pr reopen");
     expect(comments[0]![1]).toContain("Lease preserved:");
   });
-  it("does not slam-close on pull_request.reopened so fork contributors can reopen first and then push their fix", async () => {
+  it("auto-closes on unfixable branch/lease failures and tells the author to open a new PR instead of gh pr reopen", async () => {
+    const comments: [number, string][] = [];
+    const { deps, calls } = fake({
+      pr: { head_ref: "patch-1" },
+      gh: { commentOnPr: async (n, body) => void comments.push([n, body]) },
+    });
+    await handleHygiene(ev(), deps);
+    expect(calls.closed).toEqual([[5, "naming"]]);
+    expect(comments).toHaveLength(1);
+    expect(comments[0]![1]).toContain("open a new pull request");
+    expect(comments[0]![1]).not.toContain("gh pr reopen");
+  });
+  it("does not slam-close on pull_request.reopened", async () => {
     const comments: [number, string][] = [];
     const { deps, calls } = fake({
       api: { verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: ["FND-000011"], holder_reserved_ids: ["FND-000012"] }) },
@@ -647,7 +660,7 @@ describe("hygiene passes the reserved IDs to the gate (issue 1166)", () => {
     expect(calls.closed).toEqual([]);
     expect(comments).toEqual([]);
   });
-  it("auto-closes and comments when a GitHub Actions record-pr validation run fails on an open contributor PR", async () => {
+  it("keeps open and comments when a GitHub Actions record-pr validation run fails on an open contributor PR", async () => {
     const comments: [number, string][] = [];
     const { deps, calls } = fake({
       pr: { state: "open" },
@@ -669,10 +682,11 @@ describe("hygiene passes the reserved IDs to the gate (issue 1166)", () => {
       },
     };
     const r = await handleHygiene(checkEv, deps);
-    expect(r.closed).toEqual([5]);
-    expect(calls.closed).toEqual([[5, "check-failed"]]);
+    expect(r.closed).toEqual([]);
+    expect(calls.closed).toEqual([]);
     expect(comments).toHaveLength(1);
-    expect(comments[0]![1]).toContain("gh pr reopen 5");
+    expect(comments[0]![1]).toContain("remains open");
+    expect(comments[0]![1]).not.toContain("gh pr reopen");
   });
   it("passes when the ID is among the author's reservations, and skips the check on an older API", async () => {
     const own = fake({ api: { verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: [], holder_reserved_ids: ["FND-000010"] }) } });
