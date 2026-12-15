@@ -97,12 +97,27 @@ describe("mail-forwarder: forwarding", () => {
     const send = vi.spyOn(mail, "sendRaw").mockResolvedValueOnce("first").mockRejectedValueOnce(error);
     const head = vi.spyOn(store, "head");
     const mixed = notification({ recipients: [FROM, "ops@shrincs.review"] });
-    await expect(fwd(sns(mixed, notification({ spamVerdict: { status: "FAIL" } }), notification()))).rejects.toBe(error);
+    await expect(fwd(sns(mixed, notification(), notification()))).rejects.toBe(error);
     expect(head).toHaveBeenCalledTimes(2);
     expect(send).toHaveBeenCalledTimes(2);
     expect(send.mock.invocationCallOrder[0]!).toBeLessThan(head.mock.invocationCallOrder[1]!);
     expect(send.mock.calls[0]![0].destinations).toEqual([TO]);
-    expect(header(send.mock.calls[1]![0].raw, "subject")).toMatch(/^\[SPAM\]/);
+  });
+
+  it("records an exhausted daily SES quota instead of failing, so retries and the error alarm cannot loop", async () => {
+    const { mail, fwd } = setup();
+    const quota = Object.assign(new Error("Daily message quota exceeded."), { name: "Throttling" });
+    const send = vi.spyOn(mail, "sendRaw").mockRejectedValue(quota);
+    expect((await fwd(sns(notification(), notification()))).outcomes).toEqual(["quota-exhausted", "quota-exhausted"]);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a send refused for the per-second rate, then forwards", async () => {
+    const { mail, fwd } = setup();
+    const rate = Object.assign(new Error("Maximum sending rate exceeded."), { name: "Throttling" });
+    const send = vi.spyOn(mail, "sendRaw").mockRejectedValueOnce(rate).mockResolvedValueOnce("ok");
+    expect((await fwd(sns(notification()))).outcomes).toEqual(["forwarded"]);
+    expect(send).toHaveBeenCalledTimes(2);
   });
 
   it("re-sends the original as the forwarder with Reply-To = the original sender, body and attachments unchanged", async () => {
@@ -154,10 +169,10 @@ describe("mail-forwarder: forwarding", () => {
     expect(bodyOf(s).equals(Buffer.from([0, 1, 0xfe, 0xff, 0x0d, 0x0a]))).toBe(true);
   });
 
-  it("marks SES spam verdict FAIL in the subject", async () => {
+  it("keeps SES spam verdict FAIL in S3 and spends no sending quota on it", async () => {
     const { mail, fwd } = setup();
-    await fwd(sns(notification({ spamVerdict: { status: "FAIL" } })));
-    expect(header(mail.sent[0]!.raw, "subject")).toBe("[SPAM] =?UTF-8?B?w4RwZmVsIHVuZCBCaXJuZW4=?=");
+    expect((await fwd(sns(notification({ spamVerdict: { status: "FAIL" } })))).outcomes).toEqual(["dropped-spam"]);
+    expect(mail.sent).toHaveLength(0);
   });
 
   it("cannot be tricked into header injection through the From display name", () => {

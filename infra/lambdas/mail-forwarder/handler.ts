@@ -3,6 +3,7 @@
 // a normal email from the forwarder address to one configured recipient, with Reply-To = the original sender.
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import type { Logger } from "../lib/env.ts";
 import type { HeadableObjectStore, MailSender } from "../lib/ports.ts";
 import { firstAddress, noticeMessage, rewriteForForward } from "./mime.ts";
@@ -53,10 +54,22 @@ export type Outcome =
   | "notice-virus"
   | "notice-rejected"
   | "skipped-loop"
-  | "skipped-not-received";
+  | "skipped-not-received"
+  | "dropped-spam"
+  | "quota-exhausted";
 
 /** SES error codes that mean "this message will never be accepted", so retrying is useless. */
 const PERMANENT = new Set(["MessageRejected", "InvalidParameterValue", "InvalidParameterCombination"]);
+
+/**
+ * SES throttling, by message. The account's daily quota is small (sandbox: 200 a day, 1 a second). Throwing on an
+ * exhausted quota made every later message fail the Lambda, retry, and trip the forwarder's error alarm, whose own
+ * email then needed the same quota (production 2026-12-10..15). The message stays in S3 either way.
+ */
+const isDailyQuota = (e: unknown) => e instanceof Error && e.name === "Throttling" && /daily message quota/i.test(e.message);
+const isSendRate = (e: unknown) => e instanceof Error && e.name === "Throttling" && /sending rate/i.test(e.message);
+/** Up to three more tries, spaced past the 1-per-second sending rate. SES accepted nothing, so a retry is safe. */
+const SEND_RATE_RETRY = Schedule.spaced("1100 millis");
 
 export const VIA = "via shrincs.review";
 
@@ -136,11 +149,12 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
     const raw = yield* Effect.tryPromise({ try: () => ports.store.get(loc.bucket, loc.key), catch: (error) => error });
     if (!raw) return yield* Effect.fail(new Error(`mail-forwarder: s3://${loc.bucket}/${loc.key} vanished`));
     const spam = n.receipt?.spamVerdict?.status === "FAIL";
+    // Spam would spend the shared sending quota that alarms and security reports need; it stays in S3 for review.
+    if (spam) return "dropped-spam";
     const out = rewriteForForward(raw, {
       forwardFrom: cfg.forwardFrom,
       via: VIA,
       envelopeSender: n.mail?.source,
-      subjectPrefix: spam ? "[SPAM] " : undefined,
       extra: { "X-Shrincs-Forwarded-From-Key": `s3://${loc.bucket}/${loc.key}` },
     });
     if (out.raw.length > cfg.maxRawBytes) {
@@ -148,8 +162,12 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
       return "notice-too-large";
     }
     // Only a rejection of the original can trigger a notice; never retry a send here.
-    const sent = yield* Effect.result(sendRaw(out.raw));
+    const sent = yield* Effect.result(sendRaw(out.raw).pipe(Effect.retry({ schedule: SEND_RATE_RETRY, times: 3, while: isSendRate })));
     if (Result.isSuccess(sent)) return "forwarded";
+    if (isDailyQuota(sent.failure)) {
+      ports.log.warn("mail-forwarder.quota-exhausted", { key: loc.key });
+      return "quota-exhausted";
+    }
     const code = (sent.failure as Error).name;
     if (!PERMANENT.has(code)) return yield* Effect.fail(sent.failure);
     ports.log.warn("mail-forwarder.rejected", { code, key: loc.key });

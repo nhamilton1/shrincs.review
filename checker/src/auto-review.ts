@@ -19,6 +19,8 @@ export const AUTO_REVIEW_VERDICTS = ["valid", "invalid", "duplicate", "needs-inf
 export type AutoReviewVerdict = (typeof AUTO_REVIEW_VERDICTS)[number];
 export const CITATION_CHECKS = ["supports", "contradicts", "not-found"] as const;
 export type CitationCheck = (typeof CITATION_CHECKS)[number];
+/** How conservative a citation judgement is: when one file is judged twice, the higher rank wins. */
+const CHECK_RANK: Record<CitationCheck, number> = { supports: 0, "not-found": 1, contradicts: 2 };
 const SEVERITIES: Severity[] = ["informational", "low", "medium", "high", "critical"];
 export const REASONING_MAX_WORDS = 300;
 
@@ -155,7 +157,14 @@ export function parseAutoReviewOutput(text: string, kind: AutoReviewKind, citati
     const citKey = `${r.pin}\u0000${r.path}`;
     const allowance = citationAllowance.get(citKey);
     if (allowance === undefined) return { ok: false, error: `citation ${r.pin} ${r.path} was not in the input` };
-    if (allowance === 0) return { ok: false, error: `duplicate citation ${r.pin} ${r.path}` };
+    if (allowance === 0) {
+      // Models often judge one file twice. Rejecting the whole output for that left hundreds of findings with no
+      // designation at all (production 2026-12-13..15: "duplicate citation", panel "no votes"). Fold the extra
+      // judgement into the earlier one instead, keeping the more conservative check so a "contradicts" is never lost.
+      const prev = [...cits].reverse().find((x) => x.pin === r.pin && x.path === r.path)!;
+      if (CHECK_RANK[r.check as CitationCheck] > CHECK_RANK[prev.check]) prev.check = r.check as CitationCheck;
+      continue;
+    }
     citationAllowance.set(citKey, allowance - 1);
     cits.push({ pin: r.pin, path: r.path, ...(typeof r.lines === "string" ? { lines: r.lines } : {}), check: r.check as CitationCheck, ...(typeof r.note === "string" ? { note: r.note.slice(0, 500) } : {}) });
   }

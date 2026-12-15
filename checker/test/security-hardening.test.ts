@@ -159,7 +159,8 @@ describe("security hardening (checker)", () => {
       "finding",
       [{ pin: "PIN-R0-bip", path: "SHRINCS.md", repo: "SHRINCS/shrincs-bip", commit: COMMIT }],
     );
-    expect(dupCit.ok).toBe(false);
+    // M03: a repeated citation must not count twice; it is folded into the one input citation.
+    expect(dupCit.ok && dupCit.value.citations).toHaveLength(1);
 
     // One file cited at two line ranges is two input citations; judging each once is not a duplicate.
     const twoRanges = [
@@ -182,7 +183,19 @@ describe("security hardening (checker)", () => {
     const judgedTwice = twoRangeOutput(2);
     expect(judgedTwice.ok).toBe(true);
     expect(judgedTwice.ok && judgedTwice.value.citations).toHaveLength(2);
-    expect(twoRangeOutput(3)).toEqual({ ok: false, error: "duplicate citation PIN-R0-bip SHRINCS.md" });
+    // A surplus judgement is folded in, never counted twice (it must not add weight in the panel's citation vote),
+    // and the more conservative check wins so a contradiction is kept.
+    const judgedThrice = twoRangeOutput(3);
+    expect(judgedThrice.ok && judgedThrice.value.citations).toHaveLength(2);
+    const withContradiction = parseAutoReviewOutput(
+      JSON.stringify({
+        verdict: "valid", severity: "low", confidence: 0.9, duplicate_of: null, reasoning: "Checked.",
+        citations: ["supports", "supports", "contradicts"].map((check, i) => ({ pin: "PIN-R0-bip", path: "SHRINCS.md", lines: `L${i}`, check })),
+      }),
+      "finding",
+      twoRanges,
+    );
+    expect(withContradiction.ok && withContradiction.value.citations.map((c) => c.check)).toEqual(["supports", "contradicts"]);
 
     const nonDupWithId = parseAutoReviewOutput(
       JSON.stringify({
