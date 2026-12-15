@@ -11,6 +11,7 @@ import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { describe, expect, it } from "vitest";
 import { rateLimitWaitMs, TrainGitHub } from "../src/github.ts";
+import { TrainTokenSource } from "../src/token-source.ts";
 
 const h = (o: Record<string, string>) => ({ get: (k: string) => o[k] ?? null });
 
@@ -44,7 +45,7 @@ describe("GitHub client rate limits", () => {
         seen.push(`${e.status}:${e.message}`);
         waits.push(e.waitMs);
       }),
-    }).pipe(Layer.provide(TrainGitHub.envTokenLayer(Redacted.make("t"))));
+    }).pipe(Layer.provide(TrainTokenSource.envLayer(Redacted.make("t"))));
 
     const program = Effect.gen(function* () {
       const gh = yield* TrainGitHub.Service;
@@ -70,7 +71,7 @@ describe("GitHub client rate limits", () => {
     const ghLayer = TrainGitHub.layer({
       fetchImpl,
       onRateLimit: () => Effect.void,
-    }).pipe(Layer.provide(TrainGitHub.envTokenLayer(Redacted.make("t"))));
+    }).pipe(Layer.provide(TrainTokenSource.envLayer(Redacted.make("t"))));
 
     const program = Effect.gen(function* () {
       const gh = yield* TrainGitHub.Service;
@@ -106,7 +107,7 @@ describe("GitHub client rate limits", () => {
       return new Response(JSON.stringify({ message: "Resource not accessible by integration" }), { status: 403 });
     }) as unknown as typeof fetch;
     const ghLayer = TrainGitHub.layer({ fetchImpl }).pipe(
-      Layer.provide(TrainGitHub.envTokenLayer(Redacted.make("t"))),
+      Layer.provide(TrainTokenSource.envLayer(Redacted.make("t"))),
     );
     const exit = await Effect.runPromiseExit(
       Effect.gen(function* () {
@@ -127,8 +128,8 @@ describe("GitHub client rate limits", () => {
     ];
     const fetchImpl = (async () => answers.shift()!) as unknown as typeof fetch;
     const tokenLayer = Layer.succeed(
-      TrainGitHub.TokenSource,
-      TrainGitHub.TokenSource.of({
+      TrainTokenSource.Service,
+      TrainTokenSource.Service.of({
         token: () => Effect.succeed(Redacted.make(`tok-${invalidations}`)),
         invalidate: () => Effect.sync(() => { invalidations++; }),
       }),

@@ -6,20 +6,10 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
-import { TrainAws } from "./aws.ts";
-
-export class TokenError extends Schema.TaggedError<TokenError>()(
-  "TrainGitHub.TokenError",
-  {
-    message: Schema.String,
-    cause: Schema.optionalKey(Schema.Defect()),
-  },
-) {}
+import { TrainTokenSource } from "./token-source.ts";
 
 export class GitHubTransportError extends Schema.TaggedError<GitHubTransportError>()(
   "TrainGitHub.TransportError",
@@ -53,78 +43,11 @@ export class GitHubInvalidPathError extends Schema.TaggedError<GitHubInvalidPath
 ) {}
 
 export type GitHubError =
-  | TokenError
+  | TrainTokenSource.TokenError
   | GitHubTransportError
   | GitHubHttpError
   | GitHubGraphQLError
   | GitHubInvalidPathError;
-
-export interface TokenSourceInterface {
-  readonly token: () => Effect.Effect<Redacted.Redacted<string>, TokenError>;
-  readonly invalidate: () => Effect.Effect<void>;
-}
-
-export class TokenSource extends Context.Service<TokenSource, TokenSourceInterface>()(
-  "@shrincs/train/TokenSource",
-) {}
-
-const BrokerTokenResponse = Schema.Struct({
-  token: Schema.NonEmptyString,
-  expires_at: Schema.NonEmptyString,
-});
-const decodeBrokerToken = Schema.decodeUnknownEffect(BrokerTokenResponse);
-
-export const brokerTokenLayer = (fn: string) =>
-  Layer.effect(
-    TokenSource,
-    Effect.gen(function* () {
-      const aws = yield* TrainAws.Service;
-      const cache = yield* Ref.make<Option.Option<{ readonly token: Redacted.Redacted<string>; readonly expiresAtMs: number }>>(Option.none());
-      const lock = Semaphore.makeUnsafe(1);
-
-      const token = Effect.fn("TrainGitHub.BrokerTokens.token")(function* () {
-        const nowMs = yield* Clock.currentTimeMillis;
-        const cached = yield* Ref.get(cache);
-        if (Option.isSome(cached) && cached.value.expiresAtMs - 5 * 60_000 > nowMs) {
-          return cached.value.token;
-        }
-        return yield* lock.withPermits(1)(
-          Effect.gen(function* () {
-            const innerNow = yield* Clock.currentTimeMillis;
-            const again = yield* Ref.get(cache);
-            if (Option.isSome(again) && again.value.expiresAtMs - 5 * 60_000 > innerNow) {
-              return again.value.token;
-            }
-            const raw = yield* aws.invoke<unknown>(fn, { action: "token" }).pipe(
-              Effect.mapError((cause) => new TokenError({ message: "broker-train: invoke failed", cause })),
-            );
-            const decoded = yield* decodeBrokerToken(raw).pipe(
-              Effect.mapError((cause) => new TokenError({ message: "broker-train: malformed token response", cause })),
-            );
-            const expiresAtMs = Date.parse(decoded.expires_at);
-            const redacted = Redacted.make(decoded.token);
-            yield* Ref.set(cache, Option.some({ token: redacted, expiresAtMs }));
-            return redacted;
-          }),
-        );
-      });
-
-      const invalidate = Effect.fn("TrainGitHub.BrokerTokens.invalidate")(function* () {
-        yield* Ref.set(cache, Option.none());
-      });
-
-      return TokenSource.of({ token, invalidate });
-    }),
-  );
-
-export const envTokenLayer = (value: Redacted.Redacted<string>) =>
-  Layer.succeed(
-    TokenSource,
-    TokenSource.of({
-      token: () => Effect.succeed(value),
-      invalidate: () => Effect.void,
-    }),
-  );
 
 export const RateLimit = Schema.Struct({
   cost: Schema.Number,
@@ -187,7 +110,7 @@ export interface RestOptions {
 export interface Interface {
   readonly graphql: <T>(query: string, variables: Record<string, unknown>) => Effect.Effect<T, GitHubError>;
   readonly rest: <T>(path: string, opts?: RestOptions) => Effect.Effect<T, GitHubError>;
-  readonly gitEnv: () => Effect.Effect<Record<string, string>, TokenError>;
+  readonly gitEnv: () => Effect.Effect<Record<string, string>, TrainTokenSource.TokenError>;
   readonly stats: () => Effect.Effect<GitHubStats>;
 }
 
@@ -207,7 +130,7 @@ export const layer = (options: GitHubOptions = {}) =>
   Layer.effect(
     Service,
     Effect.gen(function* () {
-      const tokens = yield* TokenSource;
+      const tokens = yield* TrainTokenSource.Service;
       const fetchImpl = options.fetchImpl ?? fetch;
       const statsRef = yield* Ref.make<GitHubStats>({
         spent: 0,

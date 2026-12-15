@@ -20,6 +20,7 @@ import {
   TrainStateError,
   type CycleReport,
 } from "./train.ts";
+import { TrainTokenSource } from "./token-source.ts";
 import { ensureDeps, manifestPaths, materialize } from "./workspace.ts";
 
 const arg = (name: string, d: string) => {
@@ -47,7 +48,7 @@ const program = Effect.gen(function* () {
 
   const gitLayer = TrainGit.layer(mirrorDir);
   const githubLayer = TrainGitHub.layer().pipe(
-    Layer.provide(TrainGitHub.envTokenLayer(token)),
+    Layer.provide(TrainTokenSource.envLayer(token)),
   );
 
   const checkRunnerLayer = Layer.effect(

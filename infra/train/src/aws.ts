@@ -311,4 +311,21 @@ export const layer = (options: AwsOptions) =>
     }),
   );
 
+const notStubbed = (method: string) => () => Effect.die(new Error(`TrainAws.${method} not stubbed`));
+
+/** A TrainAws for tests: every method not in `overrides` dies naming itself. Region defaults to us-east-1. */
+export const make = (overrides: Partial<Interface> = {}): Interface =>
+  Service.of({
+    region: "us-east-1",
+    request: notStubbed("request"),
+    json: notStubbed("json"),
+    invoke: notStubbed("invoke"),
+    sqsReceive: notStubbed("sqsReceive"),
+    sqsDelete: notStubbed("sqsDelete"),
+    ddb: notStubbed("ddb"),
+    ...overrides,
+  });
+
+export const testLayer = (overrides: Partial<Interface> = {}) => Layer.succeed(Service, make(overrides));
+
 export * as TrainAws from "./aws.ts";

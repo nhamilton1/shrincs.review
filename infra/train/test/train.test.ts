@@ -10,7 +10,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import type { Batch } from "../src/batch.ts";
 import type { GqlPull } from "../src/candidates.ts";
 import type { CheckOutcome } from "../src/checks.ts";
@@ -426,25 +426,26 @@ describe("Train.cycle (ADR 5098)", () => {
         run: () => Effect.sync(() => (refuse ? { ok: false, steps: [{ name: "validate" as const, ok: false, code: 1, ms: 1, tail: "error reviews/REV-000001.md: bad" }] } : passOutcome)),
       }),
     );
-    const start = Date.now();
-    const now = vi.spyOn(Date, "now").mockImplementation(() => start);
-    try {
-      const prs = await Effect.runPromise(
-        Effect.gen(function* () {
-          const t = yield* Train.Service;
-          yield* t.ensureMirror();
-          const first = yield* t.cycle();
-          refuse = false;
-          now.mockImplementation(() => start + 61 * 60_000);
-          const second = yield* t.cycle();
-          const third = yield* t.cycle();
-          return [first.pushed?.prs, second.pushed?.prs, third.pushed?.prs];
-        }).pipe(Effect.provide(makeTrainLayer(cfg("live", { maxBatch: 1 }), fakeGitHubLayer(() => [pull(1), pull(2)]), { checks: checksLayer }))),
-      );
-      expect(prs).toEqual([undefined, [2], [1]]);
-    } finally {
-      now.mockRestore();
-    }
+    const prs = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.now());
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const first = yield* t.cycle();
+        refuse = false;
+        yield* TestClock.adjust(Duration.minutes(61));
+        const second = yield* t.cycle();
+        const third = yield* t.cycle();
+        return [first.pushed?.prs, second.pushed?.prs, third.pushed?.prs];
+      }).pipe(
+        Effect.provide(
+          makeTrainLayer(cfg("live", { maxBatch: 1 }), fakeGitHubLayer(() => [pull(1), pull(2)]), { checks: checksLayer }).pipe(
+            Layer.merge(TestClock.layer()),
+          ),
+        ),
+      ),
+    );
+    expect(prs).toEqual([undefined, [2], [1]]);
   });
 
   it("never pushes a head that moved after the batch was built", async () => {

@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -624,7 +625,7 @@ export const layer = Layer.effect(
       const t0 = yield* Clock.currentTimeMillis;
       const stats0 = yield* gh.stats();
       const ms = { fetch: 0, build: 0, checks: 0, verify: 0, verdict: 0, push: 0, total: 0 };
-      const report: CycleReport = { at: new Date(t0).toISOString(), candidates: 0, ms, graphqlPoints: 0 };
+      const report: CycleReport = { at: DateTime.formatIso(DateTime.makeUnsafe(t0)), candidates: 0, ms, graphqlPoints: 0 };
 
       const finish = Effect.fnUntraced(function* () {
         const nowEnd = yield* Clock.currentTimeMillis;

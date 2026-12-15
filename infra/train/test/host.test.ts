@@ -10,7 +10,8 @@ import { TestClock } from "effect/testing";
 import { afterAll, describe, expect, it } from "vitest";
 import { AwsConditionalCheckFailed, AwsRequestError, timeoutFor, TrainAws } from "../src/aws.ts";
 import { checkRequest } from "../src/checker-main.ts";
-import { askChecker, DynamoState, dynamoStateLayer, hygieneVerdictLayer, prsFromEvents, readHostConfig } from "../src/host.ts";
+import { TrainDynamoState } from "../src/dynamo-state.ts";
+import { askChecker, hygieneVerdictLayer, prsFromEvents, readHostConfig } from "../src/host.ts";
 import { VerdictProvider } from "../src/train.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "train-host-"));
@@ -68,27 +69,18 @@ describe("host helpers (ADR 5098)", () => {
   it("the lock is a conditional put: free, expired, or already ours", async () => {
     const calls: unknown[] = [];
     let fail = false;
-    const awsLayer = Layer.succeed(
-      TrainAws.Service,
-      TrainAws.Service.of({
-        region: "us-east-1",
-        request: () => Effect.die("unused"),
-        json: () => Effect.die("unused"),
-        invoke: () => Effect.die("unused"),
-        sqsReceive: () => Effect.die("unused"),
-        sqsDelete: () => Effect.die("unused"),
-        ddb: (op, p) =>
-          Effect.gen(function* () {
-            calls.push([op, p]);
-            if (fail) {
-              return yield* new AwsConditionalCheckFailed({ target: "DynamoDB_20120810.PutItem", body: "held" });
-            }
-            return {} as never;
-          }),
-      }),
-    );
+    const awsLayer = TrainAws.testLayer({
+      ddb: (op, p) =>
+        Effect.gen(function* () {
+          calls.push([op, p]);
+          if (fail) {
+            return yield* new AwsConditionalCheckFailed({ target: "DynamoDB_20120810.PutItem", body: "held" });
+          }
+          return {} as never;
+        }),
+    });
 
-    const layer = dynamoStateLayer("tbl").pipe(
+    const layer = TrainDynamoState.layer("tbl").pipe(
       Layer.provide(awsLayer),
       Layer.merge(TestClock.layer()),
     );
@@ -96,7 +88,7 @@ describe("host helpers (ADR 5098)", () => {
     const { first, second } = await Effect.runPromise(
       Effect.gen(function* () {
         yield* TestClock.setTime(1_000_000);
-        const st = yield* DynamoState;
+        const st = yield* TrainDynamoState.Service;
         const first = yield* st.lock("me");
         fail = true;
         const second = yield* st.lock("me");
@@ -111,27 +103,18 @@ describe("host helpers (ADR 5098)", () => {
 
   it("asks hygiene 10 PRs at a time and treats a failed chunk as unavailable (absent)", async () => {
     const sent: number[][] = [];
-    const awsLayer = Layer.succeed(
-      TrainAws.Service,
-      TrainAws.Service.of({
-        region: "us-east-1",
-        request: () => Effect.die("unused"),
-        json: () => Effect.die("unused"),
-        sqsReceive: () => Effect.die("unused"),
-        sqsDelete: () => Effect.die("unused"),
-        ddb: () => Effect.die("unused"),
-        invoke: (_fn, payload) =>
-          Effect.gen(function* () {
-            const req = payload as { train: { prs: { number: number }[] } };
-            const nums = req.train.prs.map((p) => p.number);
-            sent.push(nums);
-            if (nums.includes(21)) {
-              return yield* new AwsRequestError({ service: "lambda", target: "invoke:h", status: 429, body: "throttled" });
-            }
-            return { verdicts: nums.map((n) => ({ number: n, conclusion: "success", reasons: ["ok"] })) } as never;
-          }),
-      }),
-    );
+    const awsLayer = TrainAws.testLayer({
+      invoke: (_fn, payload) =>
+        Effect.gen(function* () {
+          const req = payload as { train: { prs: { number: number }[] } };
+          const nums = req.train.prs.map((p) => p.number);
+          sent.push(nums);
+          if (nums.includes(21)) {
+            return yield* new AwsRequestError({ service: "lambda", target: "invoke:h", status: 429, body: "throttled" });
+          }
+          return { verdicts: nums.map((n) => ({ number: n, conclusion: "success", reasons: ["ok"] })) } as never;
+        }),
+    });
 
     const prs = Array.from({ length: 25 }, (_, i) => ({ number: i + 1, head_sha: "a".repeat(40) }));
     const v = await Effect.runPromise(

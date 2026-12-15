@@ -1,5 +1,4 @@
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import { describe, expect, it } from "vitest";
 import { TrainAws } from "../src/aws.ts";
 import { publish, StatusBook } from "../src/publish.ts";
@@ -31,22 +30,13 @@ describe("status documents (ADR 5098)", () => {
 
   it("writes each document to data/api/merge-train/ with a short cache", async () => {
     const puts: { url: string; headers: Record<string, string> }[] = [];
-    const awsLayer = Layer.succeed(
-      TrainAws.Service,
-      TrainAws.Service.of({
-        region: "us-east-1",
-        request: (_svc, url, _m, headers) =>
-          Effect.sync(() => {
-            puts.push({ url, headers });
-            return { status: 200, text: "" };
-          }),
-        json: () => Effect.die("unused"),
-        invoke: () => Effect.die("unused"),
-        sqsReceive: () => Effect.die("unused"),
-        sqsDelete: () => Effect.die("unused"),
-        ddb: () => Effect.die("unused"),
-      }),
-    );
+    const awsLayer = TrainAws.testLayer({
+      request: (_svc, url, _m, headers) =>
+        Effect.sync(() => {
+          puts.push({ url, headers });
+          return { status: 200, text: "" };
+        }),
+    });
 
     await Effect.runPromise(
       publish("shrincs-review-site-123456789012", { "status.json": {}, "prs.json": {} }).pipe(
