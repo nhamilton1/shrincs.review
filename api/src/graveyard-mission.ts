@@ -1304,6 +1304,11 @@ export function verifyMisalignment(ctx: Ctx, person: number, misId: string, body
     if (!reasoning) throw new ApiError("invalid-input", "reasoning: non-empty string required");
 
     const findingId = typeof body.finding_id === "string" && /^FND-\d+$/.test(body.finding_id.trim()) ? body.finding_id.trim() : null;
+    // A check's record_id feeds misalignmentFindingOriginCredit, so it must name a finding that exists in the
+    // imported repo; an arbitrary FND-* id would otherwise be stored and later linked to this misalignment.
+    if (findingId !== null && !(ctx.repo?.findings ?? []).some((b) => b.finding.data.id === findingId)) {
+      throw new ApiError("invalid-input", `finding_id: ${findingId} is not a finding in the current repo`);
+    }
     const outcome: "confirm" | "refute" = rawVerdict.startsWith("confirm") ? "confirm" : "refute";
     const updated = recordValidMisalignmentCheck(ctx, mis, l, outcome, findingId, reasoning, requestId, `u${person}`);
     return {
@@ -1497,7 +1502,7 @@ export function misalignmentFindingOriginCredit(
       `;
       const byTaskMap = new Map<string, string>();
       const byLeaseMap = new Map<string, string>();
-      const byCheckRecordMap = new Map<string, string>();
+      const byCheckRecordMap = new Map<string, { grvId: string; leaseId: string }>();
       const promotedGrvIdSet = new Set<string>();
       for (const m of promotedRows) {
         promotedGrvIdSet.add(m.grv_id);
@@ -1506,12 +1511,16 @@ export function misalignmentFindingOriginCredit(
         for (const l of leases) {
           byLeaseMap.set(l.id, m.grv_id);
         }
-        const checks = yield* sql<{ record_id: string }>`
-          SELECT record_id FROM misalignment_checks
+        const checks = yield* sql<{ record_id: string; lease_id: string }>`
+          SELECT record_id, lease_id FROM misalignment_checks
           WHERE misalignment_id = ${m.id} AND outcome = 'confirm' AND record_id IS NOT NULL
+          ORDER BY id
         `;
+        // First check wins: a later check naming the same finding cannot take over an earlier mapping.
         for (const c of checks) {
-          if (c.record_id.startsWith("FND-")) byCheckRecordMap.set(c.record_id, m.grv_id);
+          if (c.record_id.startsWith("FND-") && !byCheckRecordMap.has(c.record_id)) {
+            byCheckRecordMap.set(c.record_id, { grvId: m.grv_id, leaseId: c.lease_id });
+          }
         }
       }
       return {
@@ -1578,10 +1587,16 @@ export function misalignmentFindingOriginCredit(
     const linkHit = (Array.isArray(f.links) ? f.links : [])
       .map((l) => (l as { target?: unknown })?.target)
       .find((t): t is string => typeof t === "string" && promotedGrvIds.has(t) && sharesConcreteAnchor(f, t));
+    // A check's record_id is chosen by the verifier, so it only links a finding to the check's misalignment when the
+    // finding itself corroborates it: it cites the verifier's lease, or shares a concrete anchor with the GRV record.
+    const checkRecord = byCheckRecord.get(f.id);
+    const checkHit = checkRecord && (f.lease === checkRecord.leaseId || sharesConcreteAnchor(f, checkRecord.grvId))
+      ? checkRecord.grvId
+      : undefined;
     const grvId =
-      byCheckRecord.get(f.id)
-      ?? (typeof f.lease === "string" ? byLease.get(f.lease) : undefined)
+      (typeof f.lease === "string" ? byLease.get(f.lease) : undefined)
       ?? (typeof f.task === "string" ? byTask.get(f.task) : undefined)
+      ?? checkHit
       ?? byAmnestyFinding.get(f.id)
       ?? targetHit
       ?? linkHit;

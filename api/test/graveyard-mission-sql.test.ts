@@ -392,6 +392,14 @@ describe("graveyard-mission effect/sql migration regressions", () => {
 
     // 2. Promote m1 with 3 confirm + 2 refute.
     const m1Verdicts: ("confirm" | "refute")[] = ["confirm", "confirm", "confirm", "refute", "refute"];
+    // A verifier may name its finding only once that finding is merged (the API checks it exists).
+    const m1Finding = {
+      dir: "findings/FND-000099",
+      finding: { path: "findings/FND-000099/finding.md", body: "", data: { id: "FND-000099", authors: [VERIFIERS[0].id], targets: [], links: [] } },
+      reviews: [], decisions: [], evidence: [],
+    } as unknown as RepoContent["findings"][number];
+    env.ctx.repo!.findings.push(m1Finding);
+    let m1Lease0 = "";
     for (let i = 0; i < 5; i++) {
       const v = VERIFIERS[i]!;
       const l = claimTask(
@@ -400,6 +408,7 @@ describe("graveyard-mission effect/sql migration regressions", () => {
         { task: m1!.verification_task_id, agent: { ...AGENT, model: v.model } },
         `req-m1-c-${i}`,
       ) as { lease: { id: string } };
+      if (i === 0) m1Lease0 = l.lease.id;
       verifyMisalignment(
         env.ctx,
         v.id,
@@ -503,6 +512,8 @@ describe("graveyard-mission effect/sql migration regressions", () => {
             data: {
               id: "FND-000099",
               authors: [VERIFIERS[0].id],
+              // Credit follows the verifier's own lease (or a shared anchor), never a bare finding_id.
+              lease: m1Lease0,
               targets: [],
               links: [],
             } as unknown as RepoContent["findings"][number]["finding"]["data"],

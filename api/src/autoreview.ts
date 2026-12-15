@@ -87,6 +87,8 @@ interface JobRow {
   error: string | null;
   created_at: string;
   updated_at: string;
+  /** Hash of the finding record alone (`findingContentHash`) as sent at the latest dispatch; null for objects and older rows. */
+  finding_hash: string | null;
 }
 
 export interface DesignationRow {
@@ -110,6 +112,8 @@ export interface DesignationRow {
   prover_verified_by: string | null;
   prover_verified_at: string | null;
   prover_evidence: string | null;
+  /** Hash of the finding record the designation judged (`findingContentHash`); null for objects and older rows. */
+  finding_hash: string | null;
 }
 
 const log = (ctx: Ctx, line: string) => (ctx.autoReview?.log ?? ((l: string) => console.log(l)))(line);
@@ -132,6 +136,7 @@ interface DesignationUpsert {
   readonly effect: string;
   readonly at: string;
   readonly proof_related: 0 | 1;
+  readonly finding_hash: string | null;
 }
 
 /**
@@ -139,10 +144,14 @@ interface DesignationUpsert {
  * (its content hash changed, for example when a review of it merged) as long as that review reaches the same verdict,
  * severity and effect. A different verdict or severity drops it, and a maintainer has to confirm again. The live path
  * and the audit replay share this rule, so a rebuilt database agrees with the running one.
+ *
+ * `at` follows the same rule: a re-review that reaches the same verdict, severity and effect keeps the original `at`.
+ * Reviews merged after a designation re-queue the automatic review; if each unchanged re-designation moved `at` past
+ * them, no review could ever be "created after the designation" and peer overturns would never count.
  */
 function upsertDesignation(sql: SqlClient.SqlClient, d: DesignationUpsert) {
-  return sql`INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, duplicate_of, citations, reasoning, model, cost_micros, effect, confirmed_by, confirmed_at, at, proof_related)
-    VALUES (${d.object}, ${d.kind}, ${d.job}, ${d.content_hash}, ${d.verdict}, ${d.severity}, ${d.confidence}, ${d.duplicate_of}, ${d.citations}, ${d.reasoning}, ${d.model}, ${d.cost_micros}, ${d.effect}, NULL, NULL, ${d.at}, ${d.proof_related})
+  return sql`INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, duplicate_of, citations, reasoning, model, cost_micros, effect, confirmed_by, confirmed_at, at, proof_related, finding_hash)
+    VALUES (${d.object}, ${d.kind}, ${d.job}, ${d.content_hash}, ${d.verdict}, ${d.severity}, ${d.confidence}, ${d.duplicate_of}, ${d.citations}, ${d.reasoning}, ${d.model}, ${d.cost_micros}, ${d.effect}, NULL, NULL, ${d.at}, ${d.proof_related}, ${d.finding_hash})
     ON CONFLICT(object) DO UPDATE SET
       kind=excluded.kind,
       job=excluded.job,
@@ -158,8 +167,9 @@ function upsertDesignation(sql: SqlClient.SqlClient, d: DesignationUpsert) {
       effect=excluded.effect,
       confirmed_by=CASE WHEN designations.verdict IS excluded.verdict AND designations.severity IS excluded.severity AND designations.effect IS excluded.effect THEN designations.confirmed_by ELSE NULL END,
       confirmed_at=CASE WHEN designations.verdict IS excluded.verdict AND designations.severity IS excluded.severity AND designations.effect IS excluded.effect THEN designations.confirmed_at ELSE NULL END,
-      at=excluded.at,
+      at=CASE WHEN designations.verdict IS excluded.verdict AND designations.severity IS excluded.severity AND designations.effect IS excluded.effect THEN designations.at ELSE excluded.at END,
       proof_related=excluded.proof_related,
+      finding_hash=excluded.finding_hash,
       prover_verified_by=NULL,
       prover_verified_at=NULL,
       prover_evidence=NULL`;
@@ -189,8 +199,15 @@ function rowNeedsConfirmation(r: DesignationRow): boolean {
   });
 }
 
-/** For DeriveContext.designation. Pass `{ includePromotedMisalignments: false }` for ledger settlement guardrail amnesty. */
-export function designationLookup(ctx: Ctx, opts: { includePromotedMisalignments?: boolean } = {}): (id: string) => Designation | undefined {
+/**
+ * For DeriveContext.designation. Pass `{ includePromotedMisalignments: false }` for ledger settlement guardrail amnesty.
+ * `repo` (default `ctx.repo`) is the content being derived: a finding designation bound to a finding hash applies only
+ * while that finding's record still hashes the same. An author who amends the finding (for example its
+ * `claimed_severity`) after the designation cannot change how the earlier judgement applies; the amended content
+ * re-queues the automatic review (its content hash changed) and the next designation is bound to the new record.
+ * Rows without a finding hash (objects, designations from before the hash was recorded) apply as before.
+ */
+export function designationLookup(ctx: Ctx, opts: { includePromotedMisalignments?: boolean; repo?: RepoContent | null } = {}): (id: string) => Designation | undefined {
   const designationRows = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
@@ -200,9 +217,14 @@ export function designationLookup(ctx: Ctx, opts: { includePromotedMisalignments
   );
   const rows = new Map(designationRows.map((r) => [r.object, r]));
   const promotedMis = opts.includePromotedMisalignments === false ? null : promotedMisalignmentDesignations(ctx);
+  const currentHash = findingHashLookup(opts.repo === undefined ? ctx.repo : opts.repo);
   return (id) => {
     const r = rows.get(id);
     if (!r) return promotedMis?.get(id);
+    if (r.kind === "finding" && r.finding_hash) {
+      const now = currentHash(id);
+      if (now !== undefined && now !== r.finding_hash) return undefined;
+    }
     const unverifiedExec = hasUnverifiedExecutionCaveat(r.reasoning);
     const needsConfirm = designationRequiresConfirmation({
       object: r.object,
@@ -259,6 +281,32 @@ export function allDesignations(ctx: Ctx) {
 
 function hashRecord(r: RecordFile<unknown>): string {
   return createHash("sha256").update(JSON.stringify([r.path, r.data, r.body])).digest("hex");
+}
+
+/** Hash of a finding's own record (path, front matter, body), without its reviews: the content a designation judged. */
+export function findingContentHash(b: FindingBundle): string {
+  return hashRecord(b.finding as RecordFile<unknown>);
+}
+
+const findingHashCaches = new WeakMap<RepoContent, { bundles: Map<string, FindingBundle>; hashes: Map<string, string> }>();
+
+/** Finding ID -> `findingContentHash` in `repo`, computed on first use per ID and cached per repo object. */
+function findingHashLookup(repo: RepoContent | null | undefined): (id: string) => string | undefined {
+  if (!repo) return () => undefined;
+  let cache = findingHashCaches.get(repo);
+  return (id) => {
+    if (!cache) {
+      cache = { bundles: new Map(repo.findings.map((b) => [String(b.finding.data.id), b])), hashes: new Map() };
+      findingHashCaches.set(repo, cache);
+    }
+    const known = cache.hashes.get(id);
+    if (known !== undefined) return known;
+    const b = cache.bundles.get(id);
+    if (!b) return undefined;
+    const h = findingContentHash(b);
+    cache.hashes.set(id, h);
+    return h;
+  };
 }
 
 function countedSwarmReviews(ctx: Ctx, b: FindingBundle): RecordFile<ReviewFrontMatter>[] {
@@ -576,11 +624,15 @@ function claimReview(ctx: Ctx, j: JobRow, perItem: number, maxInFlight: number):
     }
     const day = at.slice(0, 10);
     const month = at.slice(0, 7);
+    // The finding record this dispatch sends (buildJob reads the same `ctx.repo` in this transaction); the result's
+    // designation is bound to it, not to whatever the finding says when the result arrives.
+    const bundle = j.kind === "finding" ? ctx.repo?.findings.find((b) => b.finding.data.id === j.object) : undefined;
+    const findingHash = bundle ? findingContentHash(bundle) : null;
     const claim = runSqlSync(
       ctx.db,
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        return (yield* sql`UPDATE auto_review_jobs SET state = 'dispatched', attempts = attempts + 1, reserved_micros = ${perItem}, day = ${day}, month = ${month}, updated_at = ${at} WHERE id = ${j.id} AND state = 'queued'`.raw) as SqlWriteResult;
+        return (yield* sql`UPDATE auto_review_jobs SET state = 'dispatched', attempts = attempts + 1, reserved_micros = ${perItem}, day = ${day}, month = ${month}, finding_hash = ${findingHash}, updated_at = ${at} WHERE id = ${j.id} AND state = 'queued'`.raw) as SqlWriteResult;
       }),
     );
     return Number(claim.changes) === 1 ? { kind: "claimed", payload, at } : { kind: "skip" };
@@ -841,6 +893,10 @@ export function applyResult(ctx: Ctx, ev: Record<string, unknown>, requestId: st
     reasoning: v.reasoning,
   });
   const proofRelated = (j.kind === "finding" && proofRelatedRecord(ctx, j.object)) || v.proof_related;
+  // Bind the designation to the finding record the reviewer was sent (recorded at dispatch). A job dispatched before
+  // that column existed falls back to the current record.
+  const currentBundle = j.kind === "finding" ? repo?.findings.find((b) => b.finding.data.id === j.object) : undefined;
+  const findingHash = j.kind === "finding" ? (j.finding_hash ?? (currentBundle ? findingContentHash(currentBundle) : null)) : null;
   const prior = designationRow(ctx, j.object);
   const applied = tx(ctx.db, () => {
     const written = runSqlSync(
@@ -866,6 +922,7 @@ export function applyResult(ctx: Ctx, ev: Record<string, unknown>, requestId: st
           effect,
           at: now,
           proof_related: proofRelated ? 1 : 0,
+          finding_hash: findingHash,
         });
         return true;
       }),
@@ -873,7 +930,7 @@ export function applyResult(ctx: Ctx, ev: Record<string, unknown>, requestId: st
     if (!written) return false;
     appendAudit(ctx.db, {
       at: now, actor: "system:auto-review", op: "auto-review.designate", object: j.object, prior_state: prior ? prior.verdict : null, new_state: v.verdict, request_id: requestId,
-      data: { job: j.id, kind: j.kind, content_hash: j.content_hash, verdict: v.verdict, severity: v.severity, confidence: v.confidence, duplicate_of: v.duplicate_of, citations: v.citations, reasoning: v.reasoning, model, cost_micros: cost, effect, at: now, proof_related: proofRelated },
+      data: { job: j.id, kind: j.kind, content_hash: j.content_hash, verdict: v.verdict, severity: v.severity, confidence: v.confidence, duplicate_of: v.duplicate_of, citations: v.citations, reasoning: v.reasoning, model, cost_micros: cost, effect, at: now, proof_related: proofRelated, finding_hash: findingHash },
     });
     return true;
   });
@@ -1075,6 +1132,7 @@ export function replayAutoReview(ctx: Ctx, e: { op: string; object: string; acto
             effect: String(d.effect),
             at: String(d.at ?? e.at),
             proof_related: d.proof_related === true ? 1 : 0,
+            finding_hash: typeof d.finding_hash === "string" ? d.finding_hash : null,
           });
           yield* sql`INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, actual_micros, day, month, created_at, updated_at)
             VALUES (${job}, ${kind}, ${e.object}, ${contentHash}, 'done', ${costMicros}, ${day}, ${month}, ${e.at}, ${e.at})

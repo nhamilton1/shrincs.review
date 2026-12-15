@@ -306,6 +306,12 @@ const MIGRATIONS: string[] = [
   // v20: covering index on prs(author, state, failing_since, updated_at) so per-contributor high-clip velocity
   // and open-PR hygiene checks in throughputOf / snapshot never full-scan the prs table.
   `CREATE INDEX IF NOT EXISTS prs_author_state_updated ON prs(author, state, failing_since, updated_at);`,
+  // v21: bind a finding designation to the finding record it judged. `auto_review_jobs.finding_hash` is the hash of
+  // the finding record sent at dispatch; the designation copies it, and derivation ignores a designation whose finding
+  // record has since changed (an amended claimed_severity cannot re-target an earlier judgement). NULL = not recorded
+  // (objects, rows from before v21): such designations apply as before.
+  `ALTER TABLE auto_review_jobs ADD COLUMN finding_hash TEXT;
+   ALTER TABLE designations ADD COLUMN finding_hash TEXT;`,
 ];
 
 export function openDb(path = ":memory:"): Db {

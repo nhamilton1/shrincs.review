@@ -21,6 +21,7 @@ import {
   type PointsPolicy,
   type RecordFile,
   type RepoContent,
+  type DecisionFrontMatter,
   type ReviewFrontMatter,
   type Severity,
   type Stratum,
@@ -508,6 +509,24 @@ export const REVIEWED_GRAVEYARD_KINDS: readonly string[] = ["null-result", "fail
  * Object reviews whose verdict agrees with the decided outcome of the object they review, one per reviewer and
  * object (owner decision 2026-12-12).
  */
+/**
+ * Status for review-side and rejection-side settlement. A deprecated (or superseded) record pays its reviewers
+ * nothing, as before, unless it had been rejected: then it stays rejected, so its authors cannot deprecate or
+ * supersede it to erase the rejection penalty and reverse the refuting reviewers' bounties.
+ */
+function settledStatus(
+  n: RecordFile<CommonFrontMatter>,
+  reviews: RecordFile<ReviewFrontMatter>[],
+  ctx: DeriveContext,
+  supersededBy: string[] | undefined,
+  decisions: RecordFile<DecisionFrontMatter>[],
+): ReturnType<typeof deriveNodeStatus> {
+  const status = deriveNodeStatus(n, reviews, ctx, supersededBy, decisions);
+  if (status !== "deprecated") return status;
+  const asReviewed = n.data.deprecated ? ({ ...n, data: { ...n.data, deprecated: undefined } } as RecordFile<CommonFrontMatter>) : n;
+  return deriveNodeStatus(asReviewed, reviews, ctx, undefined, decisions) === "rejected" ? "rejected" : status;
+}
+
 export function matchedObjectReviews(repo: RepoContent, ctx: DeriveContext, sup: ReadonlyMap<string, string[]> = supersessions(repo, ctx)): MatchedObjectReview[] {
   const bySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
   for (const r of repo.reviews) {
@@ -524,7 +543,7 @@ export function matchedObjectReviews(repo: RepoContent, ctx: DeriveContext, sup:
     if (!reviews || authors.length === 0) continue;
     const amnesty = ctx.policy.strata?.synthesis?.graveyard_upgrade_guardrail_amnesty !== false && isAmnestyPromotedGraveyard(n);
     const evalNode = amnesty ? ({ ...n, data: { ...n.data, deprecated: undefined, promoted_to_finding: undefined } } as RecordFile<CommonFrontMatter>) : n;
-    const status = deriveNodeStatus(evalNode, reviews, ctx, amnesty ? undefined : sup.get(id), repo.decisions);
+    const status = settledStatus(evalNode, reviews, ctx, amnesty ? undefined : sup.get(id), repo.decisions);
     const side = status === "accepted" ? OBJECT_SUPPORT : status === "rejected" ? OBJECT_REFUTE : undefined;
     if (!side || (status !== "accepted" && status !== "rejected")) continue;
     const round = Math.max(...reviews.map((r) => r.data.review_round ?? 1));
@@ -562,7 +581,7 @@ export function mismatchedObjectReviews(repo: RepoContent, ctx: DeriveContext, s
     const reviews = bySubject.get(id);
     const authors = cleanAuthors(n.data.authors);
     if (!reviews || authors.length === 0) continue;
-    const status = deriveNodeStatus(n, reviews, ctx, sup.get(id), repo.decisions);
+    const status = settledStatus(n, reviews, ctx, sup.get(id), repo.decisions);
     if (status !== "accepted" && status !== "rejected") continue;
     const winSide = status === "accepted" ? OBJECT_SUPPORT : OBJECT_REFUTE;
     const loseSide = status === "accepted" ? OBJECT_REFUTE : OBJECT_SUPPORT;
@@ -600,7 +619,9 @@ export function rejectedObjects(repo: RepoContent, ctx: DeriveContext, sup: Read
     const authors = cleanAuthors(n.data.authors);
     if (authors.length === 0) continue;
     const reviews = bySubject.get(id) ?? [];
-    if (deriveNodeStatus(n, reviews, ctx, sup.get(id), repo.decisions) !== "rejected") continue;
+    // A rejected record stays rejected for settlement even if its author later deprecates or supersedes it: otherwise
+    // that edit would erase the rejection penalty and reverse the refuting reviewers' bounties.
+    if (settledStatus(n, reviews, ctx, sup.get(id), repo.decisions) !== "rejected") continue;
     out.push({ subject: id, authors });
   }
   return out.sort((a, b) => a.subject.localeCompare(b.subject));

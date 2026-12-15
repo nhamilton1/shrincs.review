@@ -750,11 +750,22 @@ export function supersessions(repo: RepoContent, ctx?: DeriveContext): Map<strin
       acceptedIds.add(id);
     }
   }
+  // A record may only supersede work its own authors share: otherwise any accepted record could gain a `supersedes`
+  // link in a later edit (no re-review) and deprecate other contributors' accepted records, reversing their points.
+  const targetIds = new Set(declaring.flatMap((n) => (n.data.links ?? []).filter((l) => l.type === "supersedes").map((l) => l.target)));
+  const authorsById = new Map<string, number[]>();
+  for (const r of [...repo.nodes, ...repo.graveyard] as RecordFile<CommonFrontMatter>[]) {
+    if (typeof r.data.id === "string" && targetIds.has(r.data.id)) authorsById.set(r.data.id, r.data.authors ?? []);
+  }
+  const sharesAuthor = (n: RecordFile<CommonFrontMatter>, target: string) => {
+    const targetAuthors = authorsById.get(target);
+    return targetAuthors === undefined || (n.data.authors ?? []).some((a) => targetAuthors.includes(a));
+  };
   const m = new Map<string, string[]>();
   for (const n of declaring) {
     if (acceptedIds && !acceptedIds.has(n.data.id)) continue;
     for (const l of n.data.links ?? []) {
-      if (l.type === "supersedes" && l.target !== n.data.id) {
+      if (l.type === "supersedes" && l.target !== n.data.id && sharesAuthor(n, l.target)) {
         m.set(l.target, [...(m.get(l.target) ?? []), n.data.id]);
       }
     }

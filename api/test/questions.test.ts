@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { isEnvelope, loadRepo, type RepoContent } from "@shrincs/checker";
 import { defaultConfig, makeCtx } from "../src/context.ts";
-import { all, get, openDb } from "../src/db.ts";
+import { all, get, openDb, run } from "../src/db.ts";
 import { eligibleFor } from "../src/leases.ts";
 import { personRow } from "../src/people.ts";
 import { exportData, rebuildFromAudit } from "../src/snapshot.ts";
@@ -203,9 +203,13 @@ describe("POST /api/v1/questions (ADR 0039)", () => {
     const t = await env.signIn(ASKER, "asker");
     const r = await j(await ask(env, t, Q));
     expect(all(env.ctx.db, "SELECT * FROM ledger WHERE event = 'follow-up-credit'")).toEqual([]);
-    // FND-000001 (accepted in the fixture; authors 9000005 and 9000007) was written under the question's task.
+    // FND-000001 (accepted in the fixture; authors 9000005 and 9000007) was written under the question's task, on a
+    // lease its author held for that task.
+    const at = env.clock.now().toISOString();
+    run(env.ctx.db, `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+      VALUES ('LSE-900001', ?, 1, 9000005, 'lead-research', '{}', ?, ?, ?, ?, 'fulfilled', ?)`, r.task, at, at, at, at, at);
     const base = loadRepo(CONTENT);
-    const repo = { ...base, findings: base.findings.map((b) => b.finding.data.id === "FND-000001" ? { ...b, finding: { ...b.finding, data: { ...b.finding.data, task: r.task } } } : b) } as RepoContent;
+    const repo = { ...base, findings: base.findings.map((b) => b.finding.data.id === "FND-000001" ? { ...b, finding: { ...b.finding, data: { ...b.finding.data, task: r.task, lease: "LSE-900001" } } } : b) } as RepoContent;
     importRepo(env.ctx, "r2", "system:import", repo);
     const credit = all<{ person: number; centipoints: number; subject: string }>(env.ctx.db, "SELECT person, centipoints, subject FROM ledger WHERE event = 'follow-up-credit'");
     expect(credit).toEqual([{ person: ASKER, centipoints: (POLICY.points as any).follow_up_credit, subject: "FND-000001" }]);

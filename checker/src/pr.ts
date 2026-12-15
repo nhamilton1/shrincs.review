@@ -526,6 +526,42 @@ export function checkGraveyardTaskRequired(
   return out;
 }
 
+const TASK_BOUND_RECORD_RE = /^(?:findings\/FND-[^/]+\/finding\.md|findings\/coverage\/COV-[^/]+\.md|graveyard\/GRV-[^/]+\.md)$/;
+
+/**
+ * A new finding, coverage or graveyard record answers the task of the branch it comes on. Its front-matter `task`
+ * (and a graveyard `subject` naming a task) must be that task: settlement pays follow-up credit to the task's asker
+ * and marks single-answer tasks answered from these fields, so pointing them at any other open task would retire it
+ * or mint credit for it.
+ */
+export function checkRecordTaskBinding(branch: BranchInfo | undefined, files: PrFile[], contents: Record<string, string> | undefined): Issue[] {
+  if (!branch?.task || !contents) return [];
+  const out: Issue[] = [];
+  for (const f of files) {
+    if (f.status !== "added" || !TASK_BOUND_RECORD_RE.test(f.path)) continue;
+    const text = contents[f.path];
+    if (text === undefined) continue;
+    let data: Record<string, unknown>;
+    try {
+      data = parseFrontMatter(text, f.path).data;
+    } catch {
+      continue; // malformed front matter is reported by schema validation
+    }
+    // A generated task (TASK-9xxxxx: cross-checks, re-asks) legitimately records the older task it is about as the
+    // graveyard `subject`, so only `task` is bound on those branches.
+    const subjectTask: unknown = f.path.startsWith("graveyard/") && /^TASK-/.test(String(data.subject ?? "")) && !GENERATED_TASK_RE.test(branch.task)
+      ? data.subject
+      : undefined;
+    const named: unknown[] = [data.task, subjectTask].filter((v) => v !== undefined && v !== null && v !== "");
+    for (const v of named) {
+      if (String(v) !== branch.task) {
+        out.push(err(f.path, "record.task-mismatch", `this record names task ${String(v)}, but the branch is for ${branch.task}`));
+      }
+    }
+  }
+  return out;
+}
+
 export interface PrCheckResult {
   issues: Issue[];
   branch?: BranchInfo;
@@ -572,6 +608,7 @@ export function checkPr(input: PrInput, policy: Policy): PrCheckResult {
     issues.push(err("files", "paths.kind", "task kind unknown; cannot apply path rules"));
   }
   issues.push(...checkGraveyardTaskRequired(branch, files, input.contents));
+  issues.push(...checkRecordTaskBinding(branch, files, input.contents));
   return {
     issues,
     branch,

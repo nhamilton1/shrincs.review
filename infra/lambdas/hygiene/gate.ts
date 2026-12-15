@@ -123,6 +123,9 @@ const WITHDRAWAL_BACKDATE_ISO_MS = 2 * 3_600_000;
 const APPROVER_TIERS: ReadonlySet<Tier> = new Set<Tier>(["T3", "T4", "T5"]);
 const LAUNCH_APPROVER_TIERS: ReadonlySet<Tier> = new Set<Tier>(["T2", "T3", "T4", "T5"]);
 
+/** Front-matter fields of an existing record that only its authors (or a maintainer) may change. */
+const FOREIGN_FROZEN_FIELDS = ["kind", "follow_ups", "stratum", "promoted_to_finding", "subject", "task", "lease"] as const;
+
 const LEASE_FREE_KINDS = new Set(["withdrawal", "amendment", "proposal", "maintainer", "orchestrator"]);
 
 /** Rule of a new record whose sequential ID is not reserved to the PR's lease or author (issue 1166). */
@@ -295,6 +298,26 @@ function checkRecordOwnershipAndImmutability(
     }
   }
 
+  // 2c. `promoted_to_finding` marks a graveyard record as promoted on the owner's model track and gives it guardrail
+  // amnesty (no rejection penalty, refuters unpaid). Only a maintainer may set or change it.
+  for (const f of input.files) {
+    if (f.status === "removed" || !f.path.endsWith(".md")) continue;
+    const headText = input.contents[f.path];
+    if (headText === undefined) continue;
+    let head: unknown;
+    let base: unknown;
+    try {
+      head = parseFrontMatter(headText, f.path).data.promoted_to_finding;
+      const baseText = input.baseContents?.[f.path];
+      base = baseText === undefined ? undefined : parseFrontMatter(baseText, f.path).data.promoted_to_finding;
+    } catch {
+      continue;
+    }
+    if (head !== undefined && head !== base) {
+      out.push({ path: f.path, rule: "gate.maintainer-only-field", message: "only a maintainer may set promoted_to_finding", level: "error" });
+    }
+  }
+
   // 3. Base-branch ownership & metadata immutability checks when baseContents are available.
   if (input.baseContents) {
     if ((kind === "withdrawal" || kind === "amendment") && findingId) {
@@ -333,12 +356,15 @@ function checkRecordOwnershipAndImmutability(
               headData.id !== baseData.id ||
               String(headData.created ?? "") !== String(baseData.created ?? "") ||
               JSON.stringify(headData.authors ?? []) !== JSON.stringify(baseAuthors) ||
-              JSON.stringify(headData.co_finder_shares ?? null) !== JSON.stringify(baseData.co_finder_shares ?? null)
+              JSON.stringify(headData.co_finder_shares ?? null) !== JSON.stringify(baseData.co_finder_shares ?? null) ||
+              // `task` and `lease` tie the finding to the work it answers (follow-up credit, answered tasks).
+              String(headData.task ?? "") !== String(baseData.task ?? "") ||
+              String(headData.lease ?? "") !== String(baseData.lease ?? "")
             ) {
               out.push({
                 path: fndPath,
                 rule: "gate.immutable-metadata",
-                message: "amendments may not alter finding id, created date, authors or co_finder_shares",
+                message: "amendments may not alter finding id, created date, authors, co_finder_shares, task or lease",
                 level: "error",
               });
             }
@@ -383,6 +409,30 @@ function checkRecordOwnershipAndImmutability(
             message: "only an author of a record may mark it deprecated",
             level: "error",
           });
+        }
+        // Deprecation is one-way for contributors: clearing it re-posts the record's whole historical credit with
+        // today's timestamp, so toggling it around a prize cutoff would move lifetime points into one week.
+        if (baseData.deprecated && !headData.deprecated) {
+          out.push({
+            path: f.path,
+            rule: "gate.undeprecate",
+            message: "only a maintainer may clear deprecated on a record",
+            level: "error",
+          });
+        }
+        // Fields that decide whether and how a record pays (or keeps its follow-up tasks) belong to its authors:
+        // otherwise anyone with a matching lease could edit `kind` on a rival's accepted records and reverse their
+        // points, or delete their `follow_ups` and close the tasks that pay them.
+        if (!baseAuthors.includes(authorId)) {
+          const changed = FOREIGN_FROZEN_FIELDS.filter((k) => JSON.stringify(headData[k] ?? null) !== JSON.stringify(baseData[k] ?? null));
+          if (changed.length > 0) {
+            out.push({
+              path: f.path,
+              rule: "gate.foreign-payout-fields",
+              message: `only an author of the record may change ${changed.join(", ")}`,
+              level: "error",
+            });
+          }
         }
       } catch {
         // Malformed YAML is reported by schema validation.

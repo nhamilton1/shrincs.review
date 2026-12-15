@@ -1,6 +1,7 @@
 // Task import from the repo (REQ-301) and synthesis of review slots / unsolicited-finding (REQ-301, REQ-591).
 import { designationLookup, enqueueFromImport } from "./autoreview.ts";
 import { enrollGraveyardMission, isMisalignmentTask, settleMisalignmentRepoDeliverables } from "./graveyard-mission.ts";
+import { linkedAccountNotCounted } from "./linked-accounts.ts";
 import { settleLedger } from "./settle.ts";
 import {
   FOLLOW_UP_SUBJECT_PREFIX, GENERATED_TASK_ID_FLOOR, LEAD_AUTO_ID, autoTaskFollowUps, classifyReviews, deriveFinding, deriveFollowUps, deriveNodeStatus, followUpPolicy, loadGovernance, loadRepo, type DeriveContext, type FindingFrontMatter, type RepoContent, type Severity, type Tier, type CommonFrontMatter, type RecordFile,
@@ -383,16 +384,20 @@ export function requireFinalAutoReview(ctx: Ctx): boolean {
   return Boolean((ctx.autoReview || ctx.autoReviewGate) && Number(ctx.policy.quorum.auto_review_min_swarm_reviews ?? 0) > 0);
 }
 
-export function deriveCtx(ctx: Ctx): DeriveContext {
-  return buildDeriveCtx(ctx, designationLookup);
+/**
+ * The derivation context for `repo` (default: the imported content). `repo` is where review IDs are resolved to their
+ * reviewer and subject authors for the linked-account rule; pass it when deriving content other than `ctx.repo`.
+ */
+export function deriveCtx(ctx: Ctx, repo: RepoContent | null = ctx.repo): DeriveContext {
+  return buildDeriveCtx(ctx, designationLookup, repo);
 }
 
 /** Automatic review evaluates peer evidence without reading prior designations. */
-export function deriveCtxWithoutDesignations(ctx: Ctx): DeriveContext {
-  return buildDeriveCtx(ctx);
+export function deriveCtxWithoutDesignations(ctx: Ctx, repo: RepoContent | null = ctx.repo): DeriveContext {
+  return buildDeriveCtx(ctx, undefined, repo);
 }
 
-function buildDeriveCtx(ctx: Ctx, lookup?: typeof designationLookup): DeriveContext {
+function buildDeriveCtx(ctx: Ctx, lookup: typeof designationLookup | undefined, repo: RepoContent | null): DeriveContext {
   let reviewTimes: { byRevId: Map<string, string>; byPair: Map<string, string> } | null = null;
   const getReviewTimes = () => {
     if (reviewTimes) return reviewTimes;
@@ -426,7 +431,10 @@ function buildDeriveCtx(ctx: Ctx, lookup?: typeof designationLookup): DeriveCont
       const row = personRow(ctx, id);
       return { tier: (row?.tier ?? "T1") as Tier, badge: isBadge(ctx, id), conflicted: row ? isConflicted(ctx, row) : isImplementerId(ctx, id) };
     },
-    designation: lookup?.(ctx),
+    designation: lookup?.(ctx, { repo }),
+    // Independence (REQ-593, REQ-596, REQ-204): a review by an account linked to an author of its subject (flagged
+    // cluster, recorded violation, declared second account) does not count toward quorum. Without links nothing changes.
+    notCounted: linkedAccountNotCounted(ctx, repo),
     requireFinalAutoReview: requireFinalAutoReview(ctx),
     reviewRecordedAt: (reviewId, reviewer, subjectId) => {
       const times = getReviewTimes();

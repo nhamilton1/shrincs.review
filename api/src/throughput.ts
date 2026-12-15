@@ -81,6 +81,9 @@ export interface PreloadedEarnedActivity {
   open_failing: number;
   merged_total: number;
   merged_window: number;
+  /** PRs closed without merging whose last update is inside the high-clip window; they count against the clean ratio. */
+  closed_window: number;
+  /** Fulfilled leases in the window tied to an open or merged PR authored by the holder. */
   fulfilled_window: number;
   active_healthy: number;
 }
@@ -109,22 +112,29 @@ export function preloadEarnedActivity(ctx: Ctx): void {
         open_failing: number;
         merged_total: number;
         merged_window: number;
+        closed_window: number;
       }>`SELECT
           author,
           COALESCE(SUM(CASE WHEN state = 'open' AND failing_since IS NULL THEN 1 ELSE 0 END), 0) AS open_clean,
           COALESCE(SUM(CASE WHEN state = 'open' AND failing_since IS NOT NULL THEN 1 ELSE 0 END), 0) AS open_failing,
           COALESCE(SUM(CASE WHEN state = 'merged' THEN 1 ELSE 0 END), 0) AS merged_total,
-          COALESCE(SUM(CASE WHEN state = 'merged' AND updated_at >= ${sinceWindow} THEN 1 ELSE 0 END), 0) AS merged_window
+          COALESCE(SUM(CASE WHEN state = 'merged' AND updated_at >= ${sinceWindow} THEN 1 ELSE 0 END), 0) AS merged_window,
+          COALESCE(SUM(CASE WHEN state = 'closed' AND updated_at >= ${sinceWindow} THEN 1 ELSE 0 END), 0) AS closed_window
         FROM prs GROUP BY author`;
+      // Same rule as earnedThroughputOf: a fulfilled lease counts only with an open or merged PR of the holder's tied to it.
       const leaseRows = yield* sql<{
         holder: number;
         fulfilled_window: number;
         active_healthy: number;
       }>`SELECT
-          holder,
-          COALESCE(SUM(CASE WHEN state = 'fulfilled' AND ended_at >= ${sinceWindow} THEN 1 ELSE 0 END), 0) AS fulfilled_window,
-          COALESCE(SUM(CASE WHEN state = 'active' AND expires_at > ${nowIso} AND hard_deadline > ${nowIso} THEN 1 ELSE 0 END), 0) AS active_healthy
-        FROM leases WHERE state IN ('active', 'fulfilled') GROUP BY holder`;
+          l.holder AS holder,
+          COALESCE(SUM(CASE WHEN l.state = 'fulfilled' AND l.ended_at >= ${sinceWindow} AND EXISTS (
+            SELECT 1 FROM prs p
+            WHERE p.author = l.holder AND p.state IN ('open', 'merged')
+              AND (p.lease = l.id OR p.pr IN (SELECT s.pr FROM submissions s WHERE s.lease = l.id))
+          ) THEN 1 ELSE 0 END), 0) AS fulfilled_window,
+          COALESCE(SUM(CASE WHEN l.state = 'active' AND l.expires_at > ${nowIso} AND l.hard_deadline > ${nowIso} THEN 1 ELSE 0 END), 0) AS active_healthy
+        FROM leases l WHERE l.state IN ('active', 'fulfilled') GROUP BY l.holder`;
       const out = new Map<number, PreloadedEarnedActivity>();
       for (const r of prRows) {
         out.set(r.author, {
@@ -132,6 +142,7 @@ export function preloadEarnedActivity(ctx: Ctx): void {
           open_failing: r.open_failing,
           merged_total: r.merged_total,
           merged_window: r.merged_window,
+          closed_window: r.closed_window,
           fulfilled_window: 0,
           active_healthy: 0,
         });
@@ -147,6 +158,7 @@ export function preloadEarnedActivity(ctx: Ctx): void {
             open_failing: 0,
             merged_total: 0,
             merged_window: 0,
+            closed_window: 0,
             fulfilled_window: r.fulfilled_window,
             active_healthy: r.active_healthy,
           });
@@ -263,6 +275,7 @@ function earnedThroughputOf(
       open_failing: 0,
       merged_total: 0,
       merged_window: 0,
+      closed_window: 0,
       fulfilled_window: 0,
       active_healthy: 0,
     };
@@ -271,19 +284,27 @@ function earnedThroughputOf(
       ctx.db,
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        const prRows = yield* sql<{ open_clean: number; open_failing: number; merged_total: number; merged_window: number }>`
+        const prRows = yield* sql<{ open_clean: number; open_failing: number; merged_total: number; merged_window: number; closed_window: number }>`
           SELECT
             COALESCE(SUM(CASE WHEN state = 'open' AND failing_since IS NULL THEN 1 ELSE 0 END), 0) AS open_clean,
             COALESCE(SUM(CASE WHEN state = 'open' AND failing_since IS NOT NULL THEN 1 ELSE 0 END), 0) AS open_failing,
             COALESCE(SUM(CASE WHEN state = 'merged' THEN 1 ELSE 0 END), 0) AS merged_total,
-            COALESCE(SUM(CASE WHEN state = 'merged' AND updated_at >= ${sinceWindow} THEN 1 ELSE 0 END), 0) AS merged_window
+            COALESCE(SUM(CASE WHEN state = 'merged' AND updated_at >= ${sinceWindow} THEN 1 ELSE 0 END), 0) AS merged_window,
+            COALESCE(SUM(CASE WHEN state = 'closed' AND updated_at >= ${sinceWindow} THEN 1 ELSE 0 END), 0) AS closed_window
           FROM prs WHERE author = ${id}`;
+        // A lease's state is set by its holder, so a fulfilled lease is velocity only when a PR the holder authored is
+        // tied to it (the PR's own lease, or a submission on the lease) and is still open or merged. PRs closed unmerged,
+        // and submissions naming PR numbers the gate never recorded, do not count.
         const leaseRows = yield* sql<{ fulfilled_window: number; active_healthy: number }>`
           SELECT
-            COALESCE(SUM(CASE WHEN state = 'fulfilled' AND ended_at >= ${sinceWindow} THEN 1 ELSE 0 END), 0) AS fulfilled_window,
-            COALESCE(SUM(CASE WHEN state = 'active' AND expires_at > ${nowIso} AND hard_deadline > ${nowIso} THEN 1 ELSE 0 END), 0) AS active_healthy
-          FROM leases WHERE holder = ${id} AND state IN ('active', 'fulfilled')`;
-        const pr = prRows[0] ?? { open_clean: 0, open_failing: 0, merged_total: 0, merged_window: 0 };
+            COALESCE(SUM(CASE WHEN l.state = 'fulfilled' AND l.ended_at >= ${sinceWindow} AND EXISTS (
+              SELECT 1 FROM prs p
+              WHERE p.author = l.holder AND p.state IN ('open', 'merged')
+                AND (p.lease = l.id OR p.pr IN (SELECT s.pr FROM submissions s WHERE s.lease = l.id))
+            ) THEN 1 ELSE 0 END), 0) AS fulfilled_window,
+            COALESCE(SUM(CASE WHEN l.state = 'active' AND l.expires_at > ${nowIso} AND l.hard_deadline > ${nowIso} THEN 1 ELSE 0 END), 0) AS active_healthy
+          FROM leases l WHERE l.holder = ${id} AND l.state IN ('active', 'fulfilled')`;
+        const pr = prRows[0] ?? { open_clean: 0, open_failing: 0, merged_total: 0, merged_window: 0, closed_window: 0 };
         const ls = leaseRows[0] ?? { fulfilled_window: 0, active_healthy: 0 };
         return { ...pr, ...ls };
       }),
@@ -319,7 +340,8 @@ function earnedThroughputOf(
   if (hc && hc.enabled !== false) {
     const maxFailing = hc.max_failing_open_prs ?? 2;
     const minCleanRatio = hc.min_clean_pr_ratio ?? 0.85;
-    const totalTrackedPrs = state.prs.open_clean + state.prs.open_failing + state.prs.merged_total;
+    // PRs closed unmerged inside the window are tracked but never clean, so closing junk PRs lowers the ratio.
+    const totalTrackedPrs = state.prs.open_clean + state.prs.open_failing + state.prs.merged_total + state.prs.closed_window;
     const cleanRatio = totalTrackedPrs > 0 ? (state.prs.open_clean + state.prs.merged_total) / totalTrackedPrs : 1;
     // Productive-work quality gate: requires at least 1 accepted output or 1 merged PR, and clean passing PR hygiene.
     const provenProductive = accepted >= 1 || state.prs.merged_total >= 1;

@@ -79,6 +79,8 @@ describe("points-10 API hardening: settlement history, T2 null-result exclusion,
     await env.signIn(8103, "secondAcctRev");
     await env.signIn(8104, "violationRev");
     await env.signIn(8105, "honestRev");
+    await env.signIn(8106, "honestRev2");
+    await env.signIn(8107, "honestRev3");
 
     setControl(env.ctx, "cluster:test-ring", { members: [8101, 8102] }, "ring", "u1");
     env.ctx.governance.conflicts.push({
@@ -95,11 +97,12 @@ describe("points-10 API hardening: settlement history, T2 null-result exclusion,
 
     const repo: RepoContent = {
       ...env.ctx.repo!,
-      findings: [makeSimpleFindingBundle("FND-810001", 8101, [8102, 8103, 8104, 8105])],
+      // Linked reviews also leave quorum (DeriveContext.notCounted), so three honest reviews carry the finding.
+      findings: [makeSimpleFindingBundle("FND-810001", 8101, [8102, 8103, 8104, 8105, 8106, 8107])],
     };
     const drafts = desiredLedger(env.ctx, repo);
     const paidReviewers = drafts.filter((d) => d.subject === "FND-810001" && d.event === "review-matched").map((d) => d.person);
-    expect(paidReviewers).toEqual([8105]);
+    expect(paidReviewers.sort()).toEqual([8105, 8106, 8107]);
   });
 
   it("excludes auto-accepted 0-review null-results from ACCEPTED_EVENTS so 1 null-result PR cannot promote T1 -> T2", async () => {
