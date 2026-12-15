@@ -602,6 +602,25 @@ describe("content sync (ADR 0031)", () => {
     expect(imported?.duration_ms).toBe(1_234);
   });
 
+  it("logs resident and heap memory before the load, after it and after the import", async () => {
+    const { f, sync, lines } = setup(0, false);
+    f.head = { sha: SHA_B, date: "2026-12-11T03:00:00Z" };
+    const tar = tarOf(contentTree(), `shrincsnet-shrincs.review-${SHA_B.slice(0, 7)}`);
+    vi.spyOn(f, "tarball").mockImplementationOnce(async () => tar);
+    const usage = [100, 300, 450].map((mib) => ({ rss: mib * 2 ** 20 * 2, heapTotal: 0, heapUsed: mib * 2 ** 20, external: 0, arrayBuffers: 0 }));
+    const memory = vi.spyOn(process, "memoryUsage").mockImplementation(() => usage.shift() ?? { rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 });
+    try {
+      expect((await sync.sync()).status).toBe("imported");
+    } finally {
+      memory.mockRestore();
+    }
+    const imported = lines.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line) as { msg: string; memory_mib?: unknown })
+      .find((line) => line.msg === "content-sync.imported");
+    expect(imported?.memory_mib).toEqual({
+      before: { rss: 200, heap: 100 }, loaded: { rss: 600, heap: 300 }, imported: { rss: 900, heap: 450 },
+    });
+  });
+
   it("shutdown cancels a held import before a slow HTTP stop and ignores delayed pushes during it", async () => {
     const { sync, f } = setup(300);
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
