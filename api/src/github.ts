@@ -147,7 +147,8 @@ const readToken = Effect.fn("GitHub.readToken")(function* (credential: ReadCrede
   return token;
 });
 
-function invalidateReadCredential(credential: ReadCredential | null, token: string): void {
+/** Evict a cached read token after an HTTP 401 so the next read mints a fresh one. Never throws. */
+export function invalidateReadCredential(credential: ReadCredential | null, token: string): void {
   if (!token || typeof credential !== "function" || typeof credential.invalidate !== "function") return;
   try {
     credential.invalidate(token);

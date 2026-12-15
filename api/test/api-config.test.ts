@@ -42,6 +42,17 @@ it.effect("uses checkout defaults, preserves credential bytes and redacts every 
     for (const secret of [...Object.values(credentials), token]) expect(JSON.stringify(settings)).not.toContain(secret);
   }));
 
+it.effect("reads the auto-review panel from AUTO_REVIEW_MODELS ahead of AUTO_REVIEW_MODEL, trimmed", () =>
+  Effect.gen(function* () {
+    const model = (overrides: Record<string, string>) => loadApiConfig.pipe(
+      environment({ AUTO_REVIEW_FUNCTION_NAME: "reviewer", ...overrides }),
+      Effect.map((settings) => settings.autoReview?.model),
+    );
+    expect(yield* model({ AUTO_REVIEW_MODELS: " m1,m2 ", AUTO_REVIEW_MODEL: "single" })).toBe("m1,m2");
+    expect(yield* model({ AUTO_REVIEW_MODELS: "  ", AUTO_REVIEW_MODEL: " single " })).toBe("single");
+    expect(yield* model({ AUTO_REVIEW_MODELS: "m1,m2" })).toBe("m1,m2");
+  }));
+
 it.effect("rejects absent or empty required credentials by name without leaking prior values", () =>
   Effect.gen(function* () {
     for (const name of Object.keys(credentials)) {

@@ -13,9 +13,11 @@ import { createApp, type App } from "../src/app.ts";
 import { ContentSync, GitHubContentFetcher } from "../src/contentsync.ts";
 import { openDb } from "../src/db.ts";
 import { HttpGitHubClient } from "../src/github.ts";
+import { applyWorkerOutageGrace, leaseRow, sweepIfStale } from "../src/leases.ts";
 import { ServerRuntime } from "../src/server-runtime.ts";
 import { serveApi } from "../src/server.ts";
-import { FIXTURE, REAL_ROOT } from "./helpers.ts";
+import type { Ctx } from "../src/context.ts";
+import { AGENT, FIXTURE, FakeClock, MIN, REAL_ROOT, makeEnv } from "./helpers.ts";
 
 const environment = {
   CONTENT_ROOT: "",
@@ -143,6 +145,50 @@ for (const mode of ["SIGTERM", "startup failure", "startup failure with throwing
       }
     }));
 }
+
+it.effect("applies the outage grace before listening so a restart's first request sweep keeps leases (#28884)", () =>
+  Effect.gen(function* () {
+    const terms = process.rawListeners("SIGTERM");
+    const dir = mkdtempSync(join(tmpdir(), "api-grace-"));
+    yield* Effect.addFinalizer(() => Effect.sync(() => rmSync(dir, { recursive: true, force: true })));
+    const dbPath = join(dir, "api.sqlite");
+    // Before the outage: a lease and a worker tick that stamps worker_sweep_at.
+    const before = makeEnv({ root: environment.CONTENT_ROOT, dbPath });
+    const token = yield* Effect.promise(() => before.signIn(961, "graceuser"));
+    const claim = yield* Effect.promise(() => before.req("POST", "/api/v1/leases/claim", { token, body: { agent: AGENT, task: "TASK-000002" } }));
+    expect(claim.status).toBe(200);
+    const leaseId = ((yield* Effect.promise(() => claim.json())) as { lease: { id: string } }).lease.id;
+    expect(applyWorkerOutageGrace(before.ctx)).toBe(0);
+    yield* Effect.promise(() => before.app.dispose());
+    before.ctx.db.close();
+    // Restart 90 minutes later: past the silence expiry, before the first 30 s worker tick.
+    const clock = new FakeClock(before.clock.t + 90 * MIN);
+    let ctx!: Ctx;
+    let atListen: string | undefined;
+    const listening = yield* Latch.make();
+    const runtime = ServerRuntime.testLayer({
+      createApp: (deps) => {
+        const built = createApp({ ...deps, clock });
+        ctx = built.ctx;
+        return built;
+      },
+      serve: () => {
+        atListen = leaseRow(ctx, leaseId)?.expires_at;
+        listening.openUnsafe();
+        return { port: 1234, stop() {} };
+      },
+    });
+    const server = yield* Effect.forkScoped(serveApi.pipe(
+      Effect.provide(runtime),
+      Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord({ ...environment, DB_PATH: dbPath })),
+    ));
+    yield* listening.await;
+    expect(atListen! > clock.now().toISOString()).toBe(true);
+    sweepIfStale(ctx); // what POST /leases/next or /claim does first
+    expect(leaseRow(ctx, leaseId)?.state).toBe("active");
+    process.rawListeners("SIGTERM").find((listener) => !terms.includes(listener))!();
+    yield* Fiber.join(server);
+  }));
 
 for (const mode of ["SIGTERM", "interrupt", "forced"] as const) {
   it.effect(`keeps signal guards through ${mode} teardown and releases only idle resources`, () =>

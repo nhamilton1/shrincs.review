@@ -10,7 +10,7 @@ import { SqlClient } from "effect/sql";
 import type { Ctx } from "./context.ts";
 import { appendAudit } from "./audit.ts";
 import { tx } from "./db.ts";
-import { GITHUB_TIMEOUT_MS, type ReadCredential } from "./github.ts";
+import { GITHUB_TIMEOUT_MS, invalidateReadCredential, type ReadCredential } from "./github.ts";
 import { handleEvent } from "./ops.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
@@ -313,6 +313,8 @@ function getRepo<A>(
     const response = yield* fetchClient.get(url, {
       headers: { Accept: "application/vnd.github+json", "User-Agent": "shrincs-review-api", Authorization: `Bearer ${token}` },
     });
+    // Drop a revoked or expired cached token so the next read mints a fresh one (as github.ts and contentsync.ts do).
+    if (response.status === 401) invalidateReadCredential(api.credential, token);
     return yield* read(response);
   }).pipe(
     Effect.scoped,

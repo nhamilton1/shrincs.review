@@ -119,6 +119,15 @@ export const serveApi = Effect.gen(function* () {
   }, sync.boot) : undefined;
   const pullReader = readCredential ? new GitHubPullReader(config.contentRepo, readCredential) : undefined;
   const pullsChecked: CheckedAt = new Map();
+  // The worker's first sweep tick comes one interval after start, but next/claim/heartbeat sweep on demand.
+  // Extend the leases for the downtime before listening so no request expires them without the grace (#28884).
+  // This stamps worker_sweep_at and assumes listen follows: in a fast crash loop after this point (bind or worker
+  // start failure) later attempts see a gap under 3 minutes, so only the first one's 15-minute recovery window
+  // applies. Fail-open on purpose: a failure alerts and the server still listens; the first 30 s tick retries it,
+  // and requests in between sweep without the grace. A failing grace transaction usually means SQLite is broken.
+  yield* Effect.try(() => applyWorkerOutageGrace(ctx)).pipe(
+    Effect.catch(() => Effect.sync(() => logShutdownMessage('ALERT api-worker-failed {"stage":"outage-grace","error":"failure"}'))),
+  );
   let boundPort = port;
   yield* runtime.startApiWorkers({
     fetch: async (r) => new URL(r.url).pathname === "/healthz" && (r.method === "GET" || r.method === "HEAD") ? healthz(db) : app.fetch(r),

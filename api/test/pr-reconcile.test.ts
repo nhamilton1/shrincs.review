@@ -155,6 +155,34 @@ describe("the GitHub pull request reader", () => {
     expect(await refusal(reader(Response.json({ state: "draft" })), 1)).toEqual(new PullReadUnavailable({ reason: "unexpected pull request state" }));
   });
 
+  it("evicts the cached read token on 401 so the next pass mints a fresh one, and keeps it on other refusals", async () => {
+    let minted = 0;
+    let cached: string | undefined;
+    const invalidated: string[] = [];
+    const credential = Object.assign(async () => (cached ??= `tok-${++minted}`), {
+      invalidate: (token: string) => {
+        invalidated.push(token);
+        if (cached === token) cached = undefined;
+      },
+    });
+    const statuses = [401, 403, 500, 401];
+    const auths: (string | null)[] = [];
+    const r = new GitHubPullReader("o/r", credential, (async (_url: URL | string, init: RequestInit) => {
+      auths.push(new Headers(init.headers).get("authorization"));
+      return new Response("{}", { status: statuses.shift() ?? 200 });
+    }) as typeof fetch);
+    expect(await refusal(r, 1)).toEqual(new PullReadUnavailable({ reason: "HTTP 401" }));
+    expect(await refusal(r, 1)).toEqual(new PullReadUnavailable({ reason: "HTTP 403" }));
+    expect(await Effect.runPromise(r.openPullNumbers())).toBeNull(); // HTTP 500
+    expect(await Effect.runPromise(r.openPullNumbers())).toBeNull(); // HTTP 401
+    expect(invalidated).toEqual(["tok-1", "tok-2"]);
+    expect(auths).toEqual(["Bearer tok-1", "Bearer tok-2", "Bearer tok-2", "Bearer tok-2"]);
+    // A throwing invalidate is best-effort and does not mask the refusal.
+    const throwing = new GitHubPullReader("o/r", Object.assign(async () => "tok", { invalidate: () => { throw new Error("boom"); } }),
+      (async () => new Response("{}", { status: 401 })) as typeof fetch);
+    expect(await refusal(throwing, 1)).toEqual(new PullReadUnavailable({ reason: "HTTP 401" }));
+  });
+
   it("lists open pull request numbers page by page and falls back to null on a refused page", async () => {
     const pages = [Response.json(Array.from({ length: 100 }, (_, i) => ({ number: i + 1 }))), Response.json([{ number: 101 }, { number: "x" }])];
     const urls: string[] = [];
