@@ -6,8 +6,8 @@ import { expect, it, vi } from "@effect/vitest";
 import { Cause, ConfigProvider, Effect, Exit, Redacted } from "effect";
 import { loadApiConfig } from "../src/api-config.ts";
 import * as App from "../src/app.ts";
-import * as AutoReview from "../src/autoreview.ts";
 import { ContentSync } from "../src/contentsync.ts";
+import { ServerRuntime } from "../src/server-runtime.ts";
 import { serveApi } from "../src/server.ts";
 import { makeEnv, FakeClock, FakeGitHub, POLICY, REAL_ROOT } from "./helpers.ts";
 import { defaultConfig } from "../src/context.ts";
@@ -198,20 +198,20 @@ it.effect("preserves alias precedence, exact switches and broker reads when fili
 it.effect("passes the review gate to startup import and closes SQLite when the import throws", () =>
   Effect.gen(function* () {
     const invoke = vi.fn(async () => {});
-    const reviewer = vi.spyOn(AutoReview, "asyncLambdaInvoker").mockResolvedValue(invoke);
-    const startup = vi.spyOn(App, "createApp").mockImplementation(() => { throw new Error("startup import failed"); });
-    try {
-      const exit = yield* Effect.exit(serveApi.pipe(environment({
+    const startup = vi.fn<typeof App.createApp>(() => { throw new Error("startup import failed"); });
+    const exit = yield* Effect.exit(serveApi.pipe(
+      Effect.provide(ServerRuntime.testLayer({
+        asyncLambdaInvoker: async () => invoke,
+        createApp: startup,
+      })),
+      environment({
         DB_PATH: ":memory:", AUTO_REVIEW_FUNCTION_NAME: " reviewer ", AUTO_REVIEW_MODEL: " model ", AUTO_REVIEW_MAX_IN_FLIGHT: "4.5",
-      })));
-      expect(Exit.isFailure(exit)).toBe(true);
-      const deps = startup.mock.calls[0]![0];
-      expect(deps.autoReview).toEqual({ functionName: "reviewer", model: "model", maxInFlight: 4, invoke });
-      expect(deps.db.isOpen).toBe(false);
-    } finally {
-      startup.mockRestore();
-      reviewer.mockRestore();
-    }
+      }),
+    ));
+    expect(Exit.isFailure(exit)).toBe(true);
+    const deps = startup.mock.calls[0]![0];
+    expect(deps.autoReview).toEqual({ functionName: "reviewer", model: "model", maxInFlight: 4, invoke });
+    expect(deps.db.isOpen).toBe(false);
   }));
 
 it("runs real createApp startup import with the auto-review gate enabled and enqueues eligible candidates", async () => {

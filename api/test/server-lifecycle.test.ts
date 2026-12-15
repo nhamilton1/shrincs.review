@@ -6,12 +6,14 @@ import { Agent, createServer, get, type IncomingMessage, request as httpRequest,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "@effect/vitest";
-import { ConfigProvider, Effect, Exit, Fiber, Latch } from "effect";
+import { ConfigProvider, Console, Effect, Exit, Fiber, Latch } from "effect";
 import { TestClock } from "effect/testing";
-import * as App from "../src/app.ts";
+import { createApp, type App } from "../src/app.ts";
 import * as AutoReview from "../src/autoreview.ts";
+import { GitHubContentFetcher } from "../src/contentsync.ts";
 import { run } from "../src/db.ts";
-import * as IssueFiler from "../src/issuefiler.ts";
+import type { Invoker } from "../src/issuefiler.ts";
+import { ServerRuntime } from "../src/server-runtime.ts";
 import { serveApi } from "../src/server.ts";
 import { FIXTURE, makeEnv, REAL_ROOT } from "./helpers.ts";
 
@@ -46,78 +48,66 @@ function provideEnv(overrides: Record<string, string | undefined>) {
 }
 
 /**
- * Minimal Bun.serve shim backed by node:http when running under Vitest/Node so `serveApi` executes its real
+ * Minimal Bun.serve adapter backed by node:http when running under Vitest/Node so `serveApi` executes its real
  * listener, /healthz bypass, hook attachment, and non-idle shutdown path in both Node and Bun.
  */
-function installServeHarness(opts: {
+function makeServeHarness(opts: {
   onListening?: (port: number) => void;
   onStop?: (force?: boolean) => void | Promise<void>;
 } = {}) {
-  const realBun = (globalThis as Record<string, unknown>).Bun;
   const serveCalls: Array<{ port: number; hostname: string }> = [];
-  const shim = {
-    serve(cfg: { port: number; hostname: string; fetch: (r: Request) => Response | Promise<Response> }) {
-      serveCalls.push({ port: cfg.port, hostname: cfg.hostname });
-      let actualPort = cfg.port;
-      const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
-        try {
-          const chunks: Buffer[] = [];
-          for await (const chunk of req) chunks.push(Buffer.from(chunk));
-          const method = req.method ?? "GET";
-          const hasBody = method !== "GET" && method !== "HEAD" && chunks.length > 0;
-          const headers = new Headers();
-          for (const [k, v] of Object.entries(req.headers)) {
-            if (typeof v === "string") headers.set(k, v);
-            else if (Array.isArray(v)) headers.set(k, v.join(", "));
-          }
-          const webReq = new Request(`http://${cfg.hostname}:${actualPort}${req.url ?? "/"}`, {
-            method,
-            headers,
-            ...(hasBody ? { body: Buffer.concat(chunks) } : {}),
-          });
-          const webRes = await cfg.fetch(webReq);
-          res.statusCode = webRes.status;
-          webRes.headers.forEach((value, key) => res.setHeader(key, value));
-          const body = Buffer.from(await webRes.arrayBuffer());
-          res.end(body);
-        } catch {
-          res.statusCode = 500;
-          res.end("internal error");
+  const serve: ServerRuntime.Interface["serve"] = (cfg) => {
+    serveCalls.push({ port: cfg.port, hostname: cfg.hostname });
+    let actualPort = cfg.port;
+    const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      try {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        const method = req.method ?? "GET";
+        const hasBody = method !== "GET" && method !== "HEAD" && chunks.length > 0;
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (typeof v === "string") headers.set(k, v);
+          else if (Array.isArray(v)) headers.set(k, v.join(", "));
         }
-      });
-      // Synchronously start listening; onListening notifies once bound.
-      server.listen(cfg.port, cfg.hostname, () => {
-        const addr = server.address();
-        if (addr && typeof addr !== "string") {
-          actualPort = addr.port;
-          opts.onListening?.(addr.port);
-        }
-      });
-      return {
-        get port() { return actualPort; },
-        async stop(force?: boolean) {
-          await opts.onStop?.(force);
-          await new Promise<void>((resolve) => {
-            if (force) server.closeAllConnections?.();
-            server.close(() => resolve());
-          });
-        },
-      };
-    },
+        const webReq = new Request(`http://${cfg.hostname}:${actualPort}${req.url ?? "/"}`, {
+          method,
+          headers,
+          ...(hasBody ? { body: Buffer.concat(chunks) } : {}),
+        });
+        const webRes = await cfg.fetch(webReq);
+        res.statusCode = webRes.status;
+        webRes.headers.forEach((value, key) => res.setHeader(key, value));
+        const body = Buffer.from(await webRes.arrayBuffer());
+        res.end(body);
+      } catch {
+        res.statusCode = 500;
+        res.end("internal error");
+      }
+    });
+    // Synchronously start listening; onListening notifies once bound.
+    server.listen(cfg.port, cfg.hostname, () => {
+      const addr = server.address();
+      if (addr && typeof addr !== "string") {
+        actualPort = addr.port;
+        opts.onListening?.(addr.port);
+      }
+    });
+    return {
+      get port() { return actualPort; },
+      async stop(force?: boolean) {
+        await opts.onStop?.(force);
+        await new Promise<void>((resolve) => {
+          if (force) server.closeAllConnections?.();
+          server.close(() => resolve());
+        });
+      },
+    };
   };
-  (globalThis as Record<string, unknown>).Bun = shim;
-  return {
-    serveCalls,
-    restore() {
-      if (realBun === undefined) delete (globalThis as Record<string, unknown>).Bun;
-      else (globalThis as Record<string, unknown>).Bun = realBun;
-    },
-  };
+  return { serveCalls, serve };
 }
 
 afterEach(() => {
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
   for (const dir of tmps.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -128,28 +118,39 @@ describe("serveApi lifecycle and production wiring", () => {
       const listening = yield* Latch.make();
       const release = yield* Latch.make();
       let handle!: (request: Request) => Promise<Response>;
-      vi.stubGlobal("Bun", { serve: (options: { fetch: typeof handle }) => {
-        handle = options.fetch;
-        listening.openUnsafe();
-        return { stop() {} };
-      } });
-      const create = App.createApp;
-      const startup = vi.spyOn(App, "createApp").mockImplementation((deps) => {
-        const built = create(deps);
-        built.app.fetch = async () => {
-          await Effect.runPromise(release.await);
-          deps.db.prepare("SELECT 1").get();
-          return new Response();
-        };
-        return built;
+      let builtApp!: App;
+      const dispose = vi.fn();
+      const runtime = ServerRuntime.testLayer({
+        serve: (options) => {
+          handle = options.fetch;
+          listening.openUnsafe();
+          return { port: 0, stop() {} };
+        },
+        createApp: (deps) => {
+          const built = createApp(deps);
+          const origDispose = built.app.dispose;
+          built.app.dispose = async () => {
+            dispose();
+            await origDispose();
+          };
+          built.app.fetch = async () => {
+            await Effect.runPromise(release.await);
+            deps.db.prepare("SELECT 1").get();
+            return new Response();
+          };
+          builtApp = built;
+          return built;
+        },
       });
-      const server = yield* Effect.forkScoped(serveApi.pipe(provideEnv({
-        API_PORT: "0", HOST: "127.0.0.1", DB_PATH: ":memory:", CONTENT_SYNC: "0",
-        CONTENT_ROOT: makeContentRoot(makeTmp("shrincs-stuck-")),
-      })));
+      const server = yield* Effect.forkScoped(serveApi.pipe(
+        Effect.provide(runtime),
+        provideEnv({
+          API_PORT: "0", HOST: "127.0.0.1", DB_PATH: ":memory:", CONTENT_SYNC: "0",
+          CONTENT_ROOT: makeContentRoot(makeTmp("shrincs-stuck-")),
+        }),
+      ));
       yield* listening.await;
-      const { app, ctx } = startup.mock.results[0]!.value as App.App;
-      const dispose = vi.spyOn(app, "dispose");
+      const { app, ctx } = builtApp;
       const request = handle(new Request("http://localhost/stuck"));
       try {
         process.rawListeners("SIGTERM").find((listener) => !terms.includes(listener))!();
@@ -168,11 +169,9 @@ describe("serveApi lifecycle and production wiring", () => {
 
   it("unwinds a SIGTERM during router startup without binding a listener", async () => {
     const terms = process.rawListeners("SIGTERM");
-    const serve = vi.fn();
-    vi.stubGlobal("Bun", { serve });
-    const create = App.createApp;
-    const startup = vi.spyOn(App, "createApp").mockImplementation((deps) => {
-      const built = create(deps);
+    const serve = vi.fn<ServerRuntime.Interface["serve"]>();
+    const startup = vi.fn<typeof createApp>((deps) => {
+      const built = createApp(deps);
       const ready = built.app.ready;
       built.app.ready = async () => {
         process.rawListeners("SIGTERM").find((listener) => !terms.includes(listener))!();
@@ -180,9 +179,12 @@ describe("serveApi lifecycle and production wiring", () => {
       };
       return built;
     });
-    await Effect.runPromise(serveApi.pipe(provideEnv({
-      CONTENT_ROOT: makeContentRoot(makeTmp("shrincs-startup-")), CONTENT_SYNC: "0", DB_PATH: ":memory:",
-    })));
+    await Effect.runPromise(serveApi.pipe(
+      Effect.provide(ServerRuntime.testLayer({ serve, createApp: startup })),
+      provideEnv({
+        CONTENT_ROOT: makeContentRoot(makeTmp("shrincs-startup-")), CONTENT_SYNC: "0", DB_PATH: ":memory:",
+      }),
+    ));
     expect(serve).not.toHaveBeenCalled();
     expect(startup.mock.calls[0]![0].db.isOpen).toBe(false);
     expect(process.rawListeners("SIGTERM")).toEqual(terms);
@@ -194,37 +196,38 @@ describe("serveApi lifecycle and production wiring", () => {
     const termBefore = process.listenerCount("SIGTERM");
     const intBefore = process.listenerCount("SIGINT");
 
-    const harness = installServeHarness();
+    const harness = makeServeHarness();
     let capturedDb: { isOpen: boolean } | undefined;
-    const origCreateApp = App.createApp;
-    vi.spyOn(App, "createApp").mockImplementation((deps) => {
-      capturedDb = deps.db;
-      const built = origCreateApp(deps);
-      return {
-        ...built,
-        app: {
-          ...built.app,
-          ready: async () => { throw new Error("router layer build failed"); },
-        },
-      };
+    const runtime = ServerRuntime.testLayer({
+      serve: harness.serve,
+      createApp: (deps) => {
+        capturedDb = deps.db;
+        const built = createApp(deps);
+        return {
+          ...built,
+          app: {
+            ...built.app,
+            ready: async () => { throw new Error("router layer build failed"); },
+          },
+        };
+      },
     });
 
-    try {
-      const exit = await Effect.runPromise(Effect.exit(serveApi.pipe(provideEnv({
+    const exit = await Effect.runPromise(Effect.exit(serveApi.pipe(
+      Effect.provide(runtime),
+      provideEnv({
         API_PORT: "0",
         HOST: "127.0.0.1",
         CONTENT_ROOT: contentRoot,
         CONTENT_SYNC: "0",
         DB_PATH: join(tmp, "api.sqlite"),
-      }))));
-      expect(Exit.isFailure(exit)).toBe(true);
-      expect(harness.serveCalls).toHaveLength(0);
-      expect(capturedDb?.isOpen).toBe(false);
-      expect(process.listenerCount("SIGTERM")).toBe(termBefore);
-      expect(process.listenerCount("SIGINT")).toBe(intBefore);
-    } finally {
-      harness.restore();
-    }
+      }),
+    )));
+    expect(Exit.isFailure(exit)).toBe(true);
+    expect(harness.serveCalls).toHaveLength(0);
+    expect(capturedDb?.isOpen).toBe(false);
+    expect(process.listenerCount("SIGTERM")).toBe(termBefore);
+    expect(process.listenerCount("SIGINT")).toBe(intBefore);
   });
 
   it("wires autoReview hooks, broker, contentSync, exportData, ignores duplicate SIGTERM during non-idle drain, and releases resources cleanly", async () => {
@@ -239,7 +242,7 @@ describe("serveApi lifecycle and production wiring", () => {
     let boundPort = 0;
     const stopGate = Latch.makeUnsafe();
     const stopEntered = Latch.makeUnsafe();
-    const harness = installServeHarness({
+    const harness = makeServeHarness({
       onListening: (port) => { boundPort = port; listening.openUnsafe(); },
       onStop: async () => {
         stopEntered.openUnsafe();
@@ -248,45 +251,43 @@ describe("serveApi lifecycle and production wiring", () => {
     });
 
     const invoke = vi.fn(async () => {});
-    const brokerInvoker: IssueFiler.Invoker = {
+    const brokerInvoker: Invoker = {
       invoke: vi.fn(async () => ({ token: "ghs_test", expires_at: "2099-01-01T00:00:00Z", permissions: {} })),
     };
-    vi.spyOn(AutoReview, "asyncLambdaInvoker").mockResolvedValue(invoke);
-    vi.spyOn(IssueFiler, "lambdaInvoker").mockResolvedValue(brokerInvoker);
 
-    // Intercept content-sync fetch so no external network calls occur.
-    const realFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", (input: string | URL | Request, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.startsWith("https://api.github.com/")) {
-        return Promise.resolve(new Response(null, { status: 304 }));
-      }
-      return realFetch(input, init);
-    });
-
-    let capturedApp: App.App | undefined;
+    let capturedApp: App | undefined;
     let disposeCalled = false;
-    const origCreateApp = App.createApp;
-    vi.spyOn(App, "createApp").mockImplementation((deps) => {
-      const built = origCreateApp(deps);
-      const origDispose = built.app.dispose;
-      built.app.dispose = async () => {
-        disposeCalled = true;
-        expect(built.ctx.db.isOpen).toBe(true);
-        await origDispose();
-      };
-      capturedApp = built;
-      return built;
-    });
-
     const logs: string[] = [];
-    const origLog = console.log;
-    vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
-      logs.push(args.map(String).join(" "));
+    const defaultConsole = Effect.runSync(Console.Console);
+    const runtime = ServerRuntime.testLayer({
+      serve: harness.serve,
+      asyncLambdaInvoker: async () => invoke,
+      lambdaInvoker: async () => brokerInvoker,
+      // Intercept content-sync fetch so no external network calls occur.
+      createContentFetcher: (repo, token) =>
+        new GitHubContentFetcher(repo, token, undefined, () => Promise.resolve(new Response(null, { status: 304 }))),
+      createApp: (deps) => {
+        const built = createApp(deps);
+        const origDispose = built.app.dispose;
+        built.app.dispose = async () => {
+          disposeCalled = true;
+          expect(built.ctx.db.isOpen).toBe(true);
+          await origDispose();
+        };
+        capturedApp = built;
+        return built;
+      },
     });
 
-    try {
-      const fiber = Effect.runFork(serveApi.pipe(provideEnv({
+    const fiber = Effect.runFork(serveApi.pipe(
+      Effect.provide(runtime),
+      Effect.provideService(Console.Console, {
+        ...defaultConsole,
+        log(...args: unknown[]) {
+          logs.push(args.map(String).join(" "));
+        },
+      }),
+      provideEnv({
         API_PORT: "0",
         HOST: "127.0.0.1",
         CONTENT_ROOT: contentRoot,
@@ -298,45 +299,42 @@ describe("serveApi lifecycle and production wiring", () => {
         AUTO_REVIEW_FUNCTION_NAME: "shrincs-auto-reviewer",
         AUTO_REVIEW_MODEL: "test-model",
         BROKER_REPORTER_FUNCTION_NAME: "shrincs-broker-reporter",
-      })));
+      }),
+    ));
 
-      await Effect.runPromise(listening.await);
-      expect(boundPort).toBeGreaterThan(0);
+    await Effect.runPromise(listening.await);
+    expect(boundPort).toBeGreaterThan(0);
 
-      // Verify all production hooks and subsystems were wired.
-      expect(capturedApp?.ctx.autoReview?.onResult).toBeTypeOf("function");
-      expect(capturedApp?.ctx.autoReview?.scheduleResettle).toBeTypeOf("function");
-      expect(capturedApp?.ctx.contentSync).toBeDefined();
-      expect(capturedApp?.ctx.issueFiler).toBeDefined();
+    // Verify all production hooks and subsystems were wired.
+    expect(capturedApp?.ctx.autoReview?.onResult).toBeTypeOf("function");
+    expect(capturedApp?.ctx.autoReview?.scheduleResettle).toBeTypeOf("function");
+    expect(capturedApp?.ctx.contentSync).toBeDefined();
+    expect(capturedApp?.ctx.issueFiler).toBeDefined();
 
-      // Verify /healthz and an HttpApi route both answer 200.
-      const healthRes = await realFetch(`http://127.0.0.1:${boundPort}/healthz`);
-      expect(healthRes.status).toBe(200);
-      expect(await healthRes.json()).toEqual({ ok: true });
+    // Verify /healthz and an HttpApi route both answer 200.
+    const healthRes = await fetch(`http://127.0.0.1:${boundPort}/healthz`);
+    expect(healthRes.status).toBe(200);
+    expect(await healthRes.json()).toEqual({ ok: true });
 
-      const boardRes = await realFetch(`http://127.0.0.1:${boundPort}/api/v1/board`);
-      expect(boardRes.status).toBe(200);
+    const boardRes = await fetch(`http://127.0.0.1:${boundPort}/api/v1/board`);
+    expect(boardRes.status).toBe(200);
 
-      // Trigger first SIGTERM, wait until drain is mid-stop, then send a duplicate SIGTERM.
-      process.emit("SIGTERM");
-      await Effect.runPromise(stopEntered.await);
-      process.emit("SIGTERM");
-      expect(logs.some((l) => l.includes("ignoring duplicate SIGTERM during shutdown"))).toBe(true);
-      expect(disposeCalled).toBe(false);
-      expect(capturedApp?.ctx.db.isOpen).toBe(true);
+    // Trigger first SIGTERM, wait until drain is mid-stop, then send a duplicate SIGTERM.
+    process.emit("SIGTERM");
+    await Effect.runPromise(stopEntered.await);
+    process.emit("SIGTERM");
+    expect(logs.some((l) => l.includes("ignoring duplicate SIGTERM during shutdown"))).toBe(true);
+    expect(disposeCalled).toBe(false);
+    expect(capturedApp?.ctx.db.isOpen).toBe(true);
 
-      // Let HTTP stop finish and verify full teardown order and zero signal listener leaks.
-      stopGate.openUnsafe();
-      await Effect.runPromise(Fiber.join(fiber));
+    // Let HTTP stop finish and verify full teardown order and zero signal listener leaks.
+    stopGate.openUnsafe();
+    await Effect.runPromise(Fiber.join(fiber));
 
-      expect(disposeCalled).toBe(true);
-      expect(capturedApp?.ctx.db.isOpen).toBe(false);
-      expect(process.listenerCount("SIGTERM")).toBe(termBefore);
-      expect(process.listenerCount("SIGINT")).toBe(intBefore);
-    } finally {
-      console.log = origLog;
-      harness.restore();
-    }
+    expect(disposeCalled).toBe(true);
+    expect(capturedApp?.ctx.db.isOpen).toBe(false);
+    expect(process.listenerCount("SIGTERM")).toBe(termBefore);
+    expect(process.listenerCount("SIGINT")).toBe(intBefore);
   });
 
   it("detaches SIGTERM and SIGINT listeners cleanly when serveApi is interrupted in-process", async () => {
@@ -346,25 +344,24 @@ describe("serveApi lifecycle and production wiring", () => {
     const intBefore = process.listenerCount("SIGINT");
 
     const listening = Latch.makeUnsafe();
-    const harness = installServeHarness({ onListening: () => listening.openUnsafe() });
-    try {
-      const fiber = Effect.runFork(serveApi.pipe(provideEnv({
+    const harness = makeServeHarness({ onListening: () => listening.openUnsafe() });
+    const fiber = Effect.runFork(serveApi.pipe(
+      Effect.provide(ServerRuntime.testLayer({ serve: harness.serve })),
+      provideEnv({
         API_PORT: "0",
         HOST: "127.0.0.1",
         CONTENT_ROOT: contentRoot,
         CONTENT_SYNC: "0",
         DB_PATH: join(tmp, "api.sqlite"),
-      })));
-      await Effect.runPromise(listening.await);
-      expect(process.listenerCount("SIGTERM")).toBe(termBefore + 1);
-      expect(process.listenerCount("SIGINT")).toBe(intBefore + 1);
+      }),
+    ));
+    await Effect.runPromise(listening.await);
+    expect(process.listenerCount("SIGTERM")).toBe(termBefore + 1);
+    expect(process.listenerCount("SIGINT")).toBe(intBefore + 1);
 
-      await Effect.runPromise(Fiber.interrupt(fiber));
-      expect(process.listenerCount("SIGTERM")).toBe(termBefore);
-      expect(process.listenerCount("SIGINT")).toBe(intBefore);
-    } finally {
-      harness.restore();
-    }
+    await Effect.runPromise(Fiber.interrupt(fiber));
+    expect(process.listenerCount("SIGTERM")).toBe(termBefore);
+    expect(process.listenerCount("SIGINT")).toBe(intBefore);
   });
 });
 

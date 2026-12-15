@@ -2,14 +2,11 @@
 import { Clock, ConfigProvider, Console, Deferred, Effect, Redacted } from "effect";
 import { SqlClient } from "effect/sql";
 import { loadApiConfig } from "./api-config.ts";
-import { startApiWorkers } from "./api-workers.ts";
-import { createApp } from "./app.ts";
-import { asyncLambdaInvoker, dispatchReviews, resettle } from "./autoreview.ts";
-import { ContentSync, GitHubContentFetcher } from "./contentsync.ts";
-import { type Db, openDb } from "./db.ts";
-import { HttpGitHubClient } from "./github.ts";
-import { BrokerIssueFiler, brokerReadToken, lambdaInvoker } from "./issuefiler.ts";
+import { dispatchReviews, resettle } from "./autoreview.ts";
+import { type Db } from "./db.ts";
+import { BrokerIssueFiler, brokerReadToken } from "./issuefiler.ts";
 import { GitHubPullReader, PR_RECONCILE, reconcilePrsEffect, type CheckedAt } from "./pr-reconcile.ts";
+import { ServerRuntime } from "./server-runtime.ts";
 import { exportData } from "./snapshot.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
 import { systemClock } from "./util.ts";
@@ -29,6 +26,7 @@ export function healthz(db: Db): Response {
 
 /** Run the API until shutdown, releasing acquired resources even when startup fails. */
 export const serveApi = Effect.gen(function* () {
+  const runtime = yield* ServerRuntime.Service;
   const sink = yield* Console.Console;
   const logShutdownMessage = (message: string) => {
     try {
@@ -58,27 +56,27 @@ export const serveApi = Effect.gen(function* () {
   let retained = false;
   const retainResources = () => { retained = true; };
   const db = yield* Effect.acquireRelease(
-    Effect.sync(() => openDb(settings.dbPath)),
+    Effect.sync(() => runtime.openDb(settings.dbPath)),
     (db) => retained ? Effect.void : Effect.try(() => db.close()).pipe(
       Effect.catch(() => Effect.sync(() => logShutdownMessage("ALERT api-shutdown-failed: database close failed"))),
     ),
   );
   // One Lambda invoker serves broker-reporter (reads + issue filing).
   const broker = settings.broker.functionName
-    ? { name: settings.broker.functionName, invoker: yield* Effect.tryPromise(() => lambdaInvoker()) }
+    ? { name: settings.broker.functionName, invoker: yield* Effect.tryPromise(() => runtime.lambdaInvoker()) }
     : null;
   const readCredential = (settings.githubReadToken && Redacted.value(settings.githubReadToken)) ||
     (broker ? brokerReadToken(broker.invoker, broker.name) : null);
-  const github = new HttpGitHubClient(
+  const github = runtime.createGitHubClient(
     Redacted.value(settings.githubClientId), Redacted.value(settings.githubClientSecret),
     `${config.siteOrigin}/auth/github/callback`, readCredential,
   );
   // Startup import settles findings. It must see the same review gate as later content syncs.
   const autoReview = settings.autoReview
-    ? { ...settings.autoReview, invoke: yield* Effect.tryPromise(() => asyncLambdaInvoker()) }
+    ? { ...settings.autoReview, invoke: yield* Effect.tryPromise(() => runtime.asyncLambdaInvoker()) }
     : undefined;
   const { app, sweep, ctx } = yield* Effect.acquireRelease(
-    Effect.sync(() => createApp({
+    Effect.sync(() => runtime.createApp({
       db, clock: systemClock, github, autoReview, repoRoot, config,
       secrets: {
         internalHmacKey: Redacted.value(settings.internalHmacKey),
@@ -103,24 +101,24 @@ export const serveApi = Effect.gen(function* () {
   yield* Effect.tryPromise(app.ready);
   // A signal during startup must unwind acquired resources without binding or polling.
   if (yield* Deferred.isDone(signal)) return yield* logShutdown;
-  const contentSync = sync ? new ContentSync(ctx, {
+  const contentSync = sync ? runtime.createContentSync(ctx, {
     clock: yield* Clock.Clock,
     stateDir: sync.stateDir,
-    fetcher: new GitHubContentFetcher(config.contentRepo, readCredential),
+    fetcher: runtime.createContentFetcher(config.contentRepo, readCredential),
     minGapMs: sync.minGapMs,
   }, sync.boot) : undefined;
   if (contentSync) ctx.contentSync = contentSync;
   const pullReader = readCredential ? new GitHubPullReader(config.contentRepo, readCredential) : undefined;
   const pullsChecked: CheckedAt = new Map();
   let boundPort = port;
-  yield* startApiWorkers({
+  yield* runtime.startApiWorkers({
     fetch: async (r) => new URL(r.url).pathname === "/healthz" && (r.method === "GET" || r.method === "HEAD") ? healthz(db) : app.fetch(r),
     onShutdown: app.abortRequests,
     retainResources,
     // Keep idleTimeout above two sequential GitHub calls (2 × GITHUB_TIMEOUT_MS) so Bun doesn't drop sockets before 503.
     listen: (fetch, hooks) => {
       if (ctx.autoReview) Object.assign(ctx.autoReview, hooks);
-      const server = Bun.serve({
+      const server = runtime.serve({
         port, hostname, maxRequestBodySize: 512 * 1024, idleTimeout: 30,
         fetch,
       });
@@ -144,8 +142,11 @@ export const serveApi = Effect.gen(function* () {
 if (import.meta.main) {
   // Explicit empty overrides differ from absent keys (notably MINISIGN_PUBKEY).
   const provider = ConfigProvider.fromEnv({ preserveEmptyStrings: true });
-  await Effect.runPromise(Effect.provideService(serveApi, ConfigProvider.ConfigProvider, provider));
+  await Effect.runPromise(
+    serveApi.pipe(
+      Effect.provide(ServerRuntime.layer),
+      Effect.provideService(ConfigProvider.ConfigProvider, provider),
+    ),
+  );
   process.exit(0);
 }
-
-declare const Bun: { serve(o: { port: number; hostname: string; fetch: (r: Request) => Response | Promise<Response>; maxRequestBodySize: number; idleTimeout?: number }): { port: number; stop(closeActiveConnections?: boolean): void | Promise<void> } };

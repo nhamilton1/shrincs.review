@@ -8,13 +8,12 @@ import { beforeAll, expect, it, vi } from "@effect/vitest";
 import { ConfigProvider, Console, Effect, Exit, Fiber, Latch, Layer } from "effect";
 import { SqlClient } from "effect/sql";
 import { TestClock, TestConsole } from "effect/testing";
-import * as Workers from "../src/api-workers.ts";
-import * as App from "../src/app.ts";
-import * as Review from "../src/autoreview.ts";
+import { startApiWorkers } from "../src/api-workers.ts";
+import { createApp, type App } from "../src/app.ts";
 import { ContentSync, GitHubContentFetcher } from "../src/contentsync.ts";
-import * as Database from "../src/db.ts";
+import { openDb } from "../src/db.ts";
 import { HttpGitHubClient } from "../src/github.ts";
-import * as Broker from "../src/issuefiler.ts";
+import { ServerRuntime } from "../src/server-runtime.ts";
 import { serveApi } from "../src/server.ts";
 import * as Reads from "../src/sqlite-reads.ts";
 import { FIXTURE, REAL_ROOT } from "./helpers.ts";
@@ -39,11 +38,10 @@ it.effect("rejects a failed router build before workers or listen and disposes t
   Effect.gen(function* () {
     const failure = new Error("router SQL layer failed");
     const reads = vi.spyOn(Reads, "sqliteReadLayer").mockReturnValue(Layer.effect(SqlClient.SqlClient, Effect.die(failure)));
-    const workers = vi.spyOn(Workers, "startApiWorkers");
-    const create = App.createApp;
+    const workers = vi.fn(startApiWorkers);
     const disposed = vi.fn();
-    const startup = vi.spyOn(App, "createApp").mockImplementation((deps) => {
-      const result = create(deps);
+    const startup = vi.fn<typeof createApp>((deps) => {
+      const result = createApp(deps);
       const dispose = result.app.dispose;
       result.app.dispose = async () => {
         await dispose();
@@ -53,6 +51,7 @@ it.effect("rejects a failed router build before workers or listen and disposes t
     });
     try {
       const error = yield* Effect.flip(serveApi.pipe(
+        Effect.provide(ServerRuntime.testLayer({ createApp: startup, startApiWorkers: workers })),
         Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord(environment)),
       ));
       expect(error).toMatchObject({ cause: failure });
@@ -60,8 +59,6 @@ it.effect("rejects a failed router build before workers or listen and disposes t
       expect(disposed).toHaveBeenCalledWith(true);
       expect(startup.mock.calls[0]![0].db.isOpen).toBe(false);
     } finally {
-      startup.mockRestore();
-      workers.mockRestore();
       reads.mockRestore();
     }
   }));
@@ -69,11 +66,10 @@ it.effect("rejects a failed router build before workers or listen and disposes t
 it.effect("unwinds a SIGTERM during router startup without binding or starting workers", () =>
   Effect.gen(function* () {
     const terms = process.rawListeners("SIGTERM");
-    const workers = vi.spyOn(Workers, "startApiWorkers");
-    const create = App.createApp;
+    const workers = vi.fn(startApiWorkers);
     const disposed = vi.fn();
-    const startup = vi.spyOn(App, "createApp").mockImplementation((deps) => {
-      const result = create(deps);
+    const startup = vi.fn<typeof createApp>((deps) => {
+      const result = createApp(deps);
       const { ready, dispose } = result.app;
       result.app.ready = async () => {
         process.rawListeners("SIGTERM").find((listener) => !terms.includes(listener))!();
@@ -85,17 +81,15 @@ it.effect("unwinds a SIGTERM during router startup without binding or starting w
       };
       return result;
     });
-    try {
-      yield* serveApi.pipe(Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord(environment)));
-      expect(workers).not.toHaveBeenCalled();
-      expect(disposed).toHaveBeenCalledWith(true);
-      expect(startup.mock.calls[0]![0].db.isOpen).toBe(false);
-      expect(process.rawListeners("SIGTERM")).toEqual(terms);
-      expect(yield* TestConsole.logLines).toContain("task api shutting down (SIGTERM)");
-    } finally {
-      startup.mockRestore();
-      workers.mockRestore();
-    }
+    yield* serveApi.pipe(
+      Effect.provide(ServerRuntime.testLayer({ createApp: startup, startApiWorkers: workers })),
+      Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord(environment)),
+    );
+    expect(workers).not.toHaveBeenCalled();
+    expect(disposed).toHaveBeenCalledWith(true);
+    expect(startup.mock.calls[0]![0].db.isOpen).toBe(false);
+    expect(process.rawListeners("SIGTERM")).toEqual(terms);
+    expect(yield* TestConsole.logLines).toContain("task api shutting down (SIGTERM)");
   }));
 
 for (const mode of ["SIGTERM", "startup failure", "startup failure with throwing console"] as const) {
@@ -103,24 +97,28 @@ for (const mode of ["SIGTERM", "startup failure", "startup failure with throwing
     Effect.gen(function* () {
       const terms = process.rawListeners("SIGTERM");
       const failure = new Error("router startup failed");
-      const db = Database.openDb();
-      const open = vi.spyOn(Database, "openDb").mockReturnValue(db);
+      const db = openDb();
       const close = vi.spyOn(db, "close").mockImplementation(() => {
         throw new Error("private SQLite details");
       });
-      const create = App.createApp;
-      const startup = vi.spyOn(App, "createApp").mockImplementation((deps) => {
-        const result = create(deps);
-        const ready = result.app.ready;
-        result.app.ready = async () => {
-          await ready();
-          if (mode !== "SIGTERM") throw failure;
-          process.rawListeners("SIGTERM").find((listener) => !terms.includes(listener))!();
-        };
-        return result;
+      const runtime = ServerRuntime.testLayer({
+        openDb: () => db,
+        createApp: (deps) => {
+          const result = createApp(deps);
+          const ready = result.app.ready;
+          result.app.ready = async () => {
+            await ready();
+            if (mode !== "SIGTERM") throw failure;
+            process.rawListeners("SIGTERM").find((listener) => !terms.includes(listener))!();
+          };
+          return result;
+        },
       });
       try {
-        const server = serveApi.pipe(Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord(environment)));
+        const server = serveApi.pipe(
+          Effect.provide(runtime),
+          Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord(environment)),
+        );
         if (mode === "startup failure with throwing console") {
           const sink = yield* Console.Console;
           const exit = yield* Effect.exit(server.pipe(Effect.provideService(Console.Console, {
@@ -145,8 +143,6 @@ for (const mode of ["SIGTERM", "startup failure", "startup failure with throwing
           "ALERT api-shutdown-failed: database close failed",
         ]);
       } finally {
-        startup.mockRestore();
-        open.mockRestore();
         close.mockRestore();
         if (db.isOpen) db.close();
       }
@@ -163,32 +159,55 @@ for (const mode of ["SIGTERM", "interrupt", "forced"] as const) {
       const release = yield* Latch.make();
       const stop = vi.fn();
       let fetch!: (request: Request) => Promise<Response>;
-      vi.stubGlobal("Bun", { serve: (options: { port: number; fetch: typeof fetch }) => {
-        expect(options.port).toBe(0);
-        fetch = options.fetch;
-        return { port: 1234, stop };
-      } });
-      const broker = vi.spyOn(Broker, "lambdaInvoker").mockResolvedValue({ invoke: vi.fn() });
-      const invoker = vi.spyOn(Review, "asyncLambdaInvoker").mockResolvedValue(vi.fn());
+      const broker = vi.fn(async () => ({ invoke: vi.fn() }));
+      const invoker = vi.fn(async () => vi.fn());
       const draining = yield* Latch.make();
-      const drainContent = ContentSync.prototype.drain;
-      const drain = vi.spyOn(ContentSync.prototype, "drain").mockImplementation(function (this: ContentSync) {
-        draining.openUnsafe();
-        return drainContent.call(this);
-      });
-      const latest = vi.spyOn(GitHubContentFetcher.prototype, "latest").mockImplementation(async () => {
+      const drain = vi.fn<() => Promise<void>>();
+      const latest = vi.fn(async () => {
         polling.openUnsafe();
         await Effect.runPromise(release.await);
         return null;
       });
-      const start = vi.spyOn(HttpGitHubClient.prototype, "startDeviceFlow").mockImplementation(async (signal) => {
+      const start = vi.fn(async (signal?: AbortSignal) => {
         entered.openUnsafe();
         await new Promise<void>((resolve) => signal!.addEventListener("abort", () => resolve(), { once: true }));
         throw new Error("cancelled");
       });
-      const create = vi.spyOn(App, "createApp");
+      const create = vi.fn(createApp);
+      const runtime = ServerRuntime.testLayer({
+        serve: (options) => {
+          expect(options.port).toBe(0);
+          fetch = options.fetch;
+          return { port: 1234, stop };
+        },
+        lambdaInvoker: broker,
+        asyncLambdaInvoker: invoker,
+        createGitHubClient: (...args) => {
+          const client = new HttpGitHubClient(...args);
+          client.startDeviceFlow = start;
+          return client;
+        },
+        createContentFetcher: (...args) => {
+          const fetcher = new GitHubContentFetcher(...args);
+          fetcher.latest = latest;
+          return fetcher;
+        },
+        createContentSync: (...args) => {
+          const sync = new ContentSync(...args);
+          const drainContent = sync.drain.bind(sync);
+          sync.drain = () => {
+            draining.openUnsafe();
+            const pending = drainContent();
+            drain.mockImplementationOnce(() => pending);
+            return drain();
+          };
+          return sync;
+        },
+        createApp: create,
+      });
       try {
         const server = yield* Effect.forkScoped(serveApi.pipe(
+          Effect.provide(runtime),
           Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord({
             ...environment, CONTENT_SYNC: "1", CONTENT_STATE_DIR: join(environment.CONTENT_ROOT, "state"),
             AUTO_REVIEW: "1", AUTO_REVIEW_FUNCTION_NAME: "review", BROKER_REPORTER_FUNCTION_NAME: "broker",
@@ -196,7 +215,7 @@ for (const mode of ["SIGTERM", "interrupt", "forced"] as const) {
         ));
         // Binding precedes the boot poll. Wait until the worker really owns in-flight I/O.
         yield* polling.await;
-        const { app, ctx } = create.mock.results[0]!.value as App.App;
+        const { app, ctx } = create.mock.results[0]!.value as App;
         const dispose = app.dispose;
         const disposed = vi.fn();
         app.dispose = async () => {
@@ -240,8 +259,6 @@ for (const mode of ["SIGTERM", "interrupt", "forced"] as const) {
         }
       } finally {
         yield* release.open;
-        vi.restoreAllMocks();
-        vi.unstubAllGlobals();
       }
     }), 10_000);
 }
