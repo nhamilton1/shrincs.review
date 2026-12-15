@@ -54,7 +54,7 @@ describe("ModelGateway Promise boundary", () => {
     let duringSettlement;
     settle.mockImplementationOnce(async () => {
       duringSettlement = gateway.calls.length;
-      return { settled: true, overrun: 1 };
+      return { outcome: "settled", overrun: 1 };
     });
     expect(await gateway.call(provider, pass, "reader", req)).toEqual({ ok: true, text: "yes", reserved: 20, actual: 21 });
     expect(duringInference).toBe(0);

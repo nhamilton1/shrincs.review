@@ -50,6 +50,8 @@ export interface OrchestratorDeps {
   now?: () => Date;
   nonce?: string;
   log?: (line: Record<string, unknown>) => void;
+  /** Structured warning events (lowercase dotted names), separate from the `log` pass lines. */
+  warn?: (msg: string, fields: Record<string, unknown>) => void;
 }
 
 export interface RunReport {
@@ -166,7 +168,7 @@ const passWorkflow = Effect.fnUntraced(function* (deps: OrchestratorDeps, event:
   const exec = new PolicyExecutor({ runId, policy, inputs, texts, prPause });
   const guard = new BudgetGuard(deps.ledger, config.limits, now, nonce);
   const shares = Object.fromEntries(Object.entries(policy.sub_passes).map(([k, v]) => [k, v.spend_share])) as Record<SubPass, number>;
-  const gw = new ModelGateway(guard, runId, policy.prices_usd_per_mtok, policy.model_calls.prompt_overhead_tokens, shares);
+  const gw = new ModelGateway(guard, runId, policy.prices_usd_per_mtok, policy.model_calls.prompt_overhead_tokens, shares, deps.warn);
   const knownIds = [...new Set([...goodIntake.map((i) => i.object_id), ...goodGraph.map((g) => g.object_id), ...tasks.map((t) => t.task)])];
   const vocab = labelVocabulary(policy, areas);
   let deferred = 0;

@@ -148,6 +148,10 @@ export interface Reservation {
 
 export type ReserveResult = { ok: true; reservation: Reservation } | { ok: false; reason: RefusalReason };
 
+/** How a settlement ended: written now, found already settled on the ledger, or not recorded at all. */
+export type SettleOutcome = "settled" | "already-settled" | "failed";
+export interface SettleResult { outcome: SettleOutcome; overrun: Micros }
+
 export interface Usage {
   month: Micros;
   day: Micros;
@@ -241,8 +245,10 @@ export class BudgetGuard {
   /**
    * Replace the reservation with the actual cost. Idempotent: a second settle of the same reservation is a no-op.
    * Settlement is never refused — real spend must always be recorded, even above the limits.
+   * `already-settled` means the ledger shows this reservation settled (by this call after a lost response, or by an
+   * earlier one); `failed` means every attempt failed and the worst-case reservation stays booked.
    */
-  async settle(r: Reservation, actual: Micros): Promise<{ settled: boolean; overrun: Micros }> {
+  async settle(r: Reservation, actual: Micros): Promise<SettleResult> {
     if (!Number.isSafeInteger(actual) || actual < 0) throw new Error("budget: actual cost must be a non-negative integer of µUSD");
     const delta = actual - r.amount;
     const ops: LedgerOp[] = [
@@ -252,18 +258,18 @@ export class BudgetGuard {
       { op: "add", key: ledgerKeys.month(r.month), field: "committed", delta },
     ];
     const overrun = Math.max(0, delta);
-    const settled = await Effect.runPromise(Effect.gen({ self: this }, function* () {
+    const outcome = await Effect.runPromise(Effect.gen({ self: this }, function* (): Effect.gen.Return<SettleOutcome> {
       for (let attempt = 0; attempt < LEDGER_ATTEMPTS; attempt++) {
-        if (yield* writeAcknowledged(this.store, ops)) return true;
+        if (yield* writeAcknowledged(this.store, ops)) return "settled";
         // Only a rejected read is retryable; a synchronous port exception still escapes.
         const pending = this.store.get(ledgerKeys.call(r.runId, r.callId));
         const read = yield* Effect.result(Effect.tryPromise(() => pending));
-        if (read._tag === "Success" && read.success?.state === "settled") return false;
+        if (read._tag === "Success" && read.success?.state === "settled") return "already-settled";
       }
       // Could not settle: the worst-case reservation stays booked.
-      return false;
+      return "failed";
     }));
-    return { settled, overrun };
+    return { outcome, overrun };
   }
 
   async read(runId: string, month?: string, day?: string): Promise<Usage> {

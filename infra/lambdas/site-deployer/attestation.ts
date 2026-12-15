@@ -177,7 +177,14 @@ function fulcioString(ext: Map<string, Uint8Array>, id: string): string | undefi
   const v = ext.get(id);
   if (!v) return undefined;
   if (id === FULCIO.issuerV1) return decodeString(v);
-  const t = readTlv(v);
+  let t: ReturnType<typeof readTlv>;
+  try {
+    t = readTlv(v);
+  } catch (e) {
+    // Malformed certificate bytes are a rejection, not an infrastructure failure for the deploy handler.
+    if (e instanceof DerError) return fail("certificate", `extension ${id} is malformed (${e.message})`);
+    throw e;
+  }
   if (t.tag !== 0x0c || t.end !== v.length) fail("certificate", `extension ${id} is not a UTF8String`);
   return decodeString(content(v, t));
 }

@@ -69,7 +69,7 @@ export const CITATION_FETCH_TIMEOUT = Duration.seconds(15);
 export type CitationFetch = (url: string, init: RequestInit) => Promise<Response>;
 
 const fetchCappedTextOnce = Effect.fnUntraced(function* (url: string, fetchImpl: CitationFetch) {
-  // Scope closes in reverse order: unlock the reader, then cancel even an unread
+  // Scope closes in reverse order: cancel and unlock the reader, then cancel even an unread
   // response. Start cancellation before backoff without waiting for the peer.
   const r = yield* Effect.acquireRelease(
     Effect.tryPromise({
@@ -101,7 +101,12 @@ const fetchCappedTextOnce = Effect.fnUntraced(function* (url: string, fetchImpl:
   if (!body) return "";
   const reader = yield* Effect.acquireRelease(
     Effect.try({ try: () => body.getReader(), catch: (error) => error }),
-    (reader) => Effect.ignore(Effect.try(() => reader.releaseLock())),
+    // Cancel through the reader first (as lib/http-attempt.ts does): it works while a read is still pending
+    // at the deadline, even where releaseLock refuses to drop the lock and body.cancel() would then reject.
+    (reader) => Effect.ignore(Effect.try(() => {
+      void reader.cancel().catch(() => {});
+      reader.releaseLock();
+    })),
   );
   return yield* Effect.tryPromise({ try: () => readCitationText(reader), catch: (error) => error });
 }, Effect.scoped, Effect.timeoutOrElse({

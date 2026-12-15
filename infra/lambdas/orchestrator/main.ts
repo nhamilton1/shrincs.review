@@ -68,6 +68,7 @@ export function makeOrchestrator(config: OrchestratorConfig, ports: Orchestrator
     ledger: new DynamoLedgerStore(ports.dynamo, config.budgetTable),
     providers: makeProviders(config.providers, config.bedrockModelId, { bedrock: () => ports.converse }),
     log: (line) => log.info("pass", line),
+    warn: (msg, fields) => log.warn(msg, fields),
   };
   return async (event: unknown) => {
     let gh: GitHubClient | undefined; // one client (and call budget) per invocation

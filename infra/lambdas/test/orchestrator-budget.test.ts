@@ -48,7 +48,7 @@ describe("BudgetGuard reserve/settle", () => {
     expect(await committed(s, ledgerKeys.month("2026-12"))).toBe(150_000);
     if (!r.ok) return;
     const st = await g.settle(r.reservation, 40_000);
-    expect(st).toEqual({ settled: true, overrun: 0 });
+    expect(st).toEqual({ outcome: "settled", overrun: 0 });
     expect(await committed(s, ledgerKeys.run("run-a"))).toBe(40_000);
     expect(await committed(s, ledgerKeys.month("2026-12"))).toBe(40_000);
     expect((await s.get(ledgerKeys.call("run-a", "c1")))?.state).toBe("settled");
@@ -59,7 +59,7 @@ describe("BudgetGuard reserve/settle", () => {
     const g = new BudgetGuard(s, LIM, clock(T0), "n1");
     const r = await g.reserve("run-a", "c1", 150_000);
     if (!r.ok) throw new Error("reserve");
-    expect(await g.settle(r.reservation, 230_000)).toEqual({ settled: true, overrun: 80_000 });
+    expect(await g.settle(r.reservation, 230_000)).toEqual({ outcome: "settled", overrun: 80_000 });
     expect(await committed(s, ledgerKeys.run("run-a"))).toBe(230_000); // above the ceiling: real spend is recorded
     expect(await g.reserve("run-a", "c2", 1)).toEqual({ ok: false, reason: "run-ceiling" });
   });
@@ -141,7 +141,7 @@ describe("BudgetGuard reserve/settle", () => {
     if (operation === "reserve") {
       expect(await g.reserve("r", "c", 10)).toEqual({ ok: true, reservation: r });
     } else {
-      expect(await g.settle(r, 15)).toEqual({ settled: true, overrun: 5 });
+      expect(await g.settle(r, 15)).toEqual({ outcome: "settled", overrun: 5 });
     }
     expect(writes).toBe(2);
   });
@@ -194,7 +194,7 @@ describe("BudgetGuard reserve/settle", () => {
         return reads % 2 ? Promise.reject(outage) : Promise.resolve({ state: "reserved" });
       },
     }, LIM, clock(T0), "n");
-    expect(await g.settle(r, 15)).toEqual({ settled: false, overrun: 5 });
+    expect(await g.settle(r, 15)).toEqual({ outcome: "failed", overrun: 5 });
     expect([writes, reads]).toEqual([4, 4]);
     await expect(g.settle(r, 15)).rejects.toBe(outage);
     expect([writes, reads]).toEqual([5, 5]);
@@ -213,9 +213,9 @@ describe("BudgetGuard reserve/settle", () => {
     const r = await g.reserve("run-a", "c1", 50_000);
     if (!r.ok) throw new Error("reserve");
     s.loseResponses = 1;
-    expect((await g.settle(r.reservation, 20_000)).settled).toBe(false); // applied, response lost, then seen as settled
+    expect((await g.settle(r.reservation, 20_000)).outcome).toBe("already-settled"); // applied, response lost, then seen as settled
     expect(s.transactCalls).toBe(2);
-    expect((await g.settle(r.reservation, 20_000)).settled).toBe(false);
+    expect((await g.settle(r.reservation, 20_000)).outcome).toBe("already-settled");
     expect(await committed(s, ledgerKeys.month("2026-12"))).toBe(20_000);
   });
 
@@ -298,6 +298,25 @@ describe("ModelGateway: reserve before the call, settle after", () => {
     const fault = Object.assign(new Error("internal"), { $fault: "server", $metadata: { httpStatusCode: 500 } });
     await gw.call(new FakeProvider(() => fault), "intake-triage", "reader", req);
     expect(await committed(s, ledgerKeys.run("run-a"))).toBe(worstCaseMicros(req, price, 512));
+  });
+
+  it("a failed settlement keeps the worst case in the sub-pass budget and warns", async () => {
+    class SettleOutage extends MemoryLedgerStore {
+      override async transact(ops: Parameters<MemoryLedgerStore["transact"]>[0]): Promise<boolean> {
+        if (ops.some((o) => o.op === "transition")) throw new Error("ledger down");
+        return super.transact(ops);
+      }
+    }
+    const s = new SettleOutage();
+    const lim = budgetLimits(ORCHESTRATOR_POLICY.budget);
+    const warnings: { msg: string; fields: Record<string, unknown> }[] = [];
+    const gw = new ModelGateway(new BudgetGuard(s, lim, clock(T0), "n"), "run-a", PRICES, 512, shares, (msg, fields) => warnings.push({ msg, fields }));
+    const before = gw.remainingFor("intake-triage");
+    const worst = worstCaseMicros(req, price, 512);
+    expect(await gw.call(new FakeProvider(), "intake-triage", "reader", req)).toMatchObject({ ok: true, actual: 750 });
+    expect(gw.remainingFor("intake-triage")).toBe(before - worst);
+    expect(await committed(s, ledgerKeys.run("run-a"))).toBe(worst);
+    expect(warnings).toEqual([{ msg: "budget.settle_failed", fields: expect.objectContaining({ run: "run-a", sub_pass: "intake-triage", reserved_micros: worst, actual_micros: 750 }) }]);
   });
 
   it("a response without usage settles at the reservation", async () => {

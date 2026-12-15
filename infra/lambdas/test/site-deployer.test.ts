@@ -87,21 +87,22 @@ interface Identity {
 }
 const identity = (over: Partial<Identity> = {}): Identity => ({ repo: REPO, workflow: WORKFLOW, ref: "refs/heads/main", sha: SHA1, runId: 4242, issuer: GITHUB_ACTIONS_ISSUER, runner: "github-hosted", trigger: "push", ...over });
 
-function leafCert(id: Identity, key: KeyObject, ca = FULCIO_CA, validFrom = new Date(T0.getTime() - MIN)) {
+function leafCert(id: Identity, key: KeyObject, ca = FULCIO_CA, validFrom = new Date(T0.getTime() - MIN), rawExtValues: Record<string, Uint8Array> = {}) {
+  const fext = (oid: string, value: Uint8Array) => ext(oid, rawExtValues[oid] ?? value);
   const signer = `https://github.com/${id.repo}/${id.workflow}@${id.ref}`;
   const extensions = [
     ext("2.5.29.15", d.bitString(Uint8Array.of(0x80), 7), true),
     ext("2.5.29.37", d.seq(d.oid("1.3.6.1.5.5.7.3.3"))),
     ext("2.5.29.17", d.seq(d.tlv(0x86, new TextEncoder().encode(signer))), true),
-    ext(FULCIO.issuer, d.utf8(id.issuer)),
-    ext(FULCIO.buildSignerUri, d.utf8(signer)),
-    ext(FULCIO.runnerEnvironment, d.utf8(id.runner)),
-    ext(FULCIO.sourceRepositoryUri, d.utf8(`https://github.com/${id.repo}`)),
-    ext(FULCIO.sourceRepositoryDigest, d.utf8(id.sha)),
-    ext(FULCIO.sourceRepositoryRef, d.utf8(id.ref)),
-    ext(FULCIO.buildConfigUri, d.utf8(signer)),
-    ext(FULCIO.buildTrigger, d.utf8(id.trigger)),
-    ext(FULCIO.runInvocationUri, d.utf8(`https://github.com/${id.repo}/actions/runs/${id.runId}/attempts/1`)),
+    fext(FULCIO.issuer, d.utf8(id.issuer)),
+    fext(FULCIO.buildSignerUri, d.utf8(signer)),
+    fext(FULCIO.runnerEnvironment, d.utf8(id.runner)),
+    fext(FULCIO.sourceRepositoryUri, d.utf8(`https://github.com/${id.repo}`)),
+    fext(FULCIO.sourceRepositoryDigest, d.utf8(id.sha)),
+    fext(FULCIO.sourceRepositoryRef, d.utf8(id.ref)),
+    fext(FULCIO.buildConfigUri, d.utf8(signer)),
+    fext(FULCIO.buildTrigger, d.utf8(id.trigger)),
+    fext(FULCIO.runInvocationUri, d.utf8(`https://github.com/${id.repo}/actions/runs/${id.runId}/attempts/1`)),
   ];
   return makeCert({ issuer: `${ca.cn} intermediate`, issuerKey: ca.inter.privateKey, publicKey: key, notBefore: validFrom, notAfter: new Date(validFrom.getTime() + 10 * MIN), extensions });
 }
@@ -126,12 +127,14 @@ interface BundleOpts {
   signedAt?: Date;
   tamperPayload?: boolean;
   tsaKey?: KeyObject;
+  /** Raw extnValue bytes that replace a Fulcio extension's encoded value. */
+  rawExtValues?: Record<string, Uint8Array>;
 }
 
 function makeBundle(o: BundleOpts): string {
   const id = identity(o.id);
   const key = ec();
-  const leafDer = leafCert(id, key.publicKey, o.ca ?? FULCIO_CA);
+  const leafDer = leafCert(id, key.publicKey, o.ca ?? FULCIO_CA, undefined, o.rawExtValues);
   const statement = {
     _type: IN_TOTO_STATEMENT_V1,
     subject: [{ name: o.subjectName ?? SITE_ASSET, digest: { sha256: o.digest } }],
@@ -212,6 +215,10 @@ describe("attestation verification", () => {
   it("rejects a timestamp outside the certificate's validity", () => reject({ digest: DIGEST, signedAt: new Date(T0.getTime() + 60 * MIN) }, /not valid at/));
   it("fails closed with no pinned roots", () => {
     expect(() => verifyAttestation(makeBundle({ digest: DIGEST }), expected(DIGEST), loadTrustedRoots([]))).toThrow(/trusted-roots/);
+  });
+  it("rejects a Fulcio extension that is not well-formed DER as a certificate error", () => {
+    const truncated = { [FULCIO.issuer]: Uint8Array.of(0x0c, 0x05, 0x61) };
+    expect(() => verifyAttestation(makeBundle({ digest: DIGEST, rawExtValues: truncated }), expected(DIGEST), ROOTS)).toThrow(/^certificate: extension .* is malformed/);
   });
   it("rejects garbage", () => {
     expect(() => verifyAttestation("{", expected(DIGEST), ROOTS)).toThrow(/^bundle/);
@@ -656,6 +663,15 @@ describe("deploy", () => {
     s.github.publish({ sha: SHA1, runId: 4242, files: SITE_V1, bundle: (dg) => makeBundle({ digest: dg, id }) });
     const r = await deploy(CFG, s.deps, now);
     expect(r).toMatchObject({ outcome: "rejected", code: "identity" });
+    expect(s.store.puts).toEqual([]);
+    expect(s.invalidations).toEqual([]);
+  });
+
+  it("rejects (does not throw on) an attestation whose Fulcio extension is malformed DER", async () => {
+    const s = setup();
+    const truncated = { [FULCIO.sourceRepositoryRef]: Uint8Array.of(0x0c, 0x7f) };
+    s.github.publish({ sha: SHA1, runId: 4242, files: SITE_V1, bundle: (dg) => makeBundle({ digest: dg, rawExtValues: truncated }) });
+    expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "rejected", code: "certificate" });
     expect(s.store.puts).toEqual([]);
     expect(s.invalidations).toEqual([]);
   });

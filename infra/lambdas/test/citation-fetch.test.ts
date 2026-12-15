@@ -147,3 +147,29 @@ it.each([null, undefined])("preserves a nullish rejection (%s) without retrying"
   await expect(fetchText()).rejects.toBe(failure);
   expect(fetchFile).toHaveBeenCalledOnce();
 });
+
+it.each(["releases", "refuses to release"])("cancels a never-ending body at the deadline when releaseLock %s", async (mode) => {
+  const bodies: ReadableStream<Uint8Array>[] = [];
+  const cancel = vi.fn();
+  fetchFile.mockImplementation(async () => {
+    // A peer that sends headers and then nothing: every read stays pending.
+    const body = new ReadableStream<Uint8Array>({ pull: () => new Promise<void>(() => {}), cancel }, { highWaterMark: 0 });
+    bodies.push(body);
+    if (mode === "refuses to release") {
+      // Older stream implementations threw on releaseLock while a read was pending and kept the lock.
+      const getReader = body.getReader.bind(body);
+      vi.spyOn(body, "getReader").mockImplementation(() => {
+        const reader = getReader();
+        vi.spyOn(reader, "releaseLock").mockImplementation(() => { throw new TypeError("pending read"); });
+        return reader;
+      });
+    }
+    return new Response(body);
+  });
+  const result = expect(fetchText()).rejects.toMatchObject({ name: "TimeoutError" });
+  await vi.runAllTimersAsync();
+  await result;
+  expect(fetchFile).toHaveBeenCalledTimes(3);
+  expect(cancel).toHaveBeenCalledTimes(3);
+  if (mode === "releases") expect(bodies.map((body) => body.locked)).toEqual([false, false, false]);
+});

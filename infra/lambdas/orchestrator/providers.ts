@@ -170,6 +170,8 @@ export class ModelGateway {
     private readonly overheadTokens: number,
     /** Share of the per-run ceiling each sub-pass may commit (REQ-812 partitioning, applied to spend). */
     private readonly shares: Record<SubPass, number>,
+    /** Structured warnings (e.g. `budget.settle_failed`); silent by default. */
+    private readonly warn: (msg: string, fields: Record<string, unknown>) => void = () => {},
   ) {}
 
   priceFor(p: ModelProvider): Price | undefined {
@@ -209,7 +211,7 @@ export class ModelGateway {
       const actual = Result.isFailure(response)
         ? (rejectedBeforeInference(response.failure) ? 0 : worst)
         : (response.success.usage ? actualMicros(response.success.usage, price) : worst);
-      yield* Effect.tryPromise({ try: () => this.settle(r.reservation, actual, subPass), catch: (e) => e });
+      yield* Effect.tryPromise({ try: () => this.settle(r.reservation, actual, subPass, provider), catch: (e) => e });
       if (Result.isFailure(response)) {
         rec(worst, actual, actual === 0 ? "provider-error:rejected" : "provider-error");
         return { ok: false, reason: "provider-error", reserved: worst, actual };
@@ -219,8 +221,20 @@ export class ModelGateway {
     }));
   }
 
-  private async settle(r: Reservation, actual: Micros, subPass: SubPass): Promise<void> {
-    await this.guard.settle(r, actual);
-    this.subSpent.set(subPass, (this.subSpent.get(subPass) ?? 0) - r.amount + actual);
+  private async settle(r: Reservation, actual: Micros, subPass: SubPass, provider: ModelProvider): Promise<void> {
+    const settled = await this.guard.settle(r, actual);
+    switch (settled.outcome) {
+      case "settled":
+      case "already-settled":
+        this.subSpent.set(subPass, (this.subSpent.get(subPass) ?? 0) - r.amount + actual);
+        return;
+      case "failed":
+        // The ledger still holds the worst-case reservation, so the sub-pass keeps counting it too.
+        this.warn("budget.settle_failed", {
+          run: r.runId, call: r.callId, sub_pass: subPass, provider: provider.name, model: provider.model,
+          reserved_micros: r.amount, actual_micros: actual,
+        });
+        return;
+    }
   }
 }
