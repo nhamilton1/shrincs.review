@@ -45,7 +45,7 @@ a Promise or a lazy Effect from a transaction callback.
 | `CONTENT_ROOT` | no | Repo checkout (default: repo root; needs `config/project.json`, `policy/`) |
 | `CONTENT_SYNC` | no | Sync content from `main` by default; set `0` to disable |
 | `CONTENT_SYNC_INTERVAL_SECONDS` | no | Poll interval in seconds (default `150`, minimum `30`) |
-| `CONTENT_SYNC_MIN_GAP_SECONDS` | no | Minimum seconds between sync starts (default `25`; `0` disables the gap, negative values count as `0`) |
+| `CONTENT_SYNC_MIN_GAP_SECONDS` | no | Least seconds from the end of one sync run to the start of the next (default `120`; `0` disables the gap, negative values count as `0`) |
 | `DATABASE_PATH` | no | SQLite file (default `api/data/api.sqlite`) |
 | `EXPORT_DIR` | no | Where `api-manifest.json` + segments are written |
 | `SITE_ORIGIN`, `API_BASE`, `CONTENT_REPO`, `PROTOCOL_VERSION`, `MINISIGN_PUBKEY`, `JOB_QUOTA_PER_DAY`, `PORT`, `HOST` | no | Overrides |

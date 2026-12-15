@@ -135,8 +135,10 @@ it.effect("takes project and database defaults from newer synced content unless 
     expect(current).toMatchObject({
       repoRoot: synced, dbPath: join(synced, "api/data/api.sqlite"),
       config: { protocolVersion: "2", exceptionTemplate: "custom.yml", minisignPubkey: null, minisignKeys: [] },
-      contentSync: { stateDir: state, boot: { sha, date }, minGapMs: 25_000 },
+      contentSync: { stateDir: state, boot: { sha, date }, minGapMs: 120_000 },
     });
+    const tuned = yield* loadApiConfig.pipe(environment({ ...paths, CONTENT_SYNC: undefined, CONTENT_SYNC_MIN_GAP_SECONDS: "45" }));
+    expect(tuned.contentSync?.minGapMs).toBe(45_000);
     const pinned = yield* loadApiConfig.pipe(environment({ ...paths, DATABASE_PATH: "local.sqlite", PORT: "8090" }));
     expect(pinned).toMatchObject({ repoRoot: release, dbPath: "local.sqlite", port: 8090, config: { protocolVersion: "1" } });
   }));

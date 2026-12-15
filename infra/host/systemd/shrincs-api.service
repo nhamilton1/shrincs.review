@@ -20,10 +20,11 @@ Environment=HOST=0.0.0.0
 Environment=CONTENT_ROOT=/opt/shrincs/current/content
 # The release version shown in bug reports and /status (api/src/release.ts reads `version` from it).
 Environment=RELEASE_FILE=/opt/shrincs/current/release.json
-# Content sync from main (ADR 0031): versioned checkouts under /var/lib/shrincs/content, fallback timer 150 s.
+# Content sync from main (ADR 0031): versioned checkouts under /var/lib/shrincs/content, fallback timer 150 s,
+# and at least 120 s from the end of one run to the start of the next (a run takes 75-110 s on the full repo).
 Environment=CONTENT_STATE_DIR=/var/lib/shrincs/content
 Environment=CONTENT_SYNC_INTERVAL_SECONDS=150
-Environment=CONTENT_SYNC_MIN_GAP_SECONDS=25
+Environment=CONTENT_SYNC_MIN_GAP_SECONDS=120
 Environment=DB_PATH=/var/lib/shrincs/api.sqlite
 EnvironmentFile=/etc/shrincs/api.env
 # Written by ExecStartPre. Marked optional because systemd also reads it before ExecStartPre runs; the API

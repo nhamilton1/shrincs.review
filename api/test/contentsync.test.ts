@@ -546,6 +546,62 @@ describe("content sync (ADR 0031)", () => {
     expect(latest).toHaveBeenCalledTimes(2);
   });
 
+  it("minGapMs counts from the end of a run longer than the gap, and pushes inside it collapse into one run", async () => {
+    const clock = testClock();
+    const { sync, f } = setup(300, false, undefined, clock);
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    let finish!: () => void;
+    const latest = vi.spyOn(f, "latest").mockImplementationOnce(() => {
+      f.calls++;
+      entered();
+      return new Promise<null>((resolve) => { finish = () => resolve(null); });
+    });
+    const first = sync.sync();
+    await started;
+    await adjust(clock, 1_000); // the run takes longer than the gap
+    sync.trigger(SHA_B);
+    finish();
+    await first;
+    for (let i = 0; i < 5; i++) sync.trigger(SHA_C);
+    await adjust(clock, 299);
+    expect(f.calls).toBe(1);
+    await adjust(clock, 1);
+    await vi.waitFor(() => expect(f.calls).toBe(2));
+    await adjust(clock, 1_000);
+    expect(f.calls).toBe(2);
+    expect(latest).toHaveBeenCalledTimes(2); // one latest-main lookup for every push in the gap
+  });
+
+  it("the first trigger after boot runs at once, and stop during the gap cancels the held run", async () => {
+    const clock = testClock();
+    const { sync, f } = setup(300, false, undefined, clock);
+    sync.trigger();
+    expect(armedTimers(clock)).toBe(0);
+    await vi.waitFor(() => expect(f.calls).toBe(1));
+    sync.trigger(SHA_B);
+    expect(armedTimers(clock)).toBe(1);
+    sync.stop();
+    expect(armedTimers(clock)).toBe(0);
+    await adjust(clock, 1_000);
+    expect(f.calls).toBe(1);
+  });
+
+  it("logs how long an imported run took", async () => {
+    const clock = testClock();
+    const { f, sync, lines } = setup(0, false, undefined, clock);
+    f.head = { sha: SHA_B, date: "2026-12-11T03:00:00Z" };
+    const tar = tarOf(contentTree(), `shrincsnet-shrincs.review-${SHA_B.slice(0, 7)}`);
+    vi.spyOn(f, "tarball").mockImplementationOnce(async () => {
+      await Effect.runPromise(clock.adjust(1_234));
+      return tar;
+    });
+    expect((await sync.sync()).status).toBe("imported");
+    const imported = lines.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line) as { msg: string; duration_ms?: unknown })
+      .find((line) => line.msg === "content-sync.imported");
+    expect(imported?.duration_ms).toBe(1_234);
+  });
+
   it("shutdown cancels a held import before a slow HTTP stop and ignores delayed pushes during it", async () => {
     const { sync, f } = setup(300);
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });

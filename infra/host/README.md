@@ -164,6 +164,7 @@ content.
 |---|---|---|
 | `CONTENT_STATE_DIR` | `/var/lib/shrincs/content` | Versioned content, `current` symlink, `state.json` |
 | `CONTENT_SYNC_INTERVAL_SECONDS` | `150` | Fallback timer (minimum 30) |
+| `CONTENT_SYNC_MIN_GAP_SECONDS` | `120` | Least time from the end of one run to the start of the next; pushes inside it collapse into one run of the latest main |
 | `CONTENT_SYNC` | on | `0` disables the sync (the API then serves the release content only) |
 
 - Which commit is live: `cat /var/lib/shrincs/content/state.json`; `readlink /var/lib/shrincs/content/current`.

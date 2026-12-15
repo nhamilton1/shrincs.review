@@ -316,7 +316,7 @@ export interface ContentSyncOptions {
   stateDir: string;
   fetcher: ContentFetcher;
   log?: (line: string) => void;
-  /** Least time between the starts of two runs; triggers inside it collapse into one later run. Absent or 0: no limit. */
+  /** Least time from the end of one run to the start of the next; triggers inside it collapse into one later run. Absent or 0: no limit. */
   minGapMs?: number;
   clock?: Clock.Clock;
   runtime?: ContentSyncRuntime.Interface;
@@ -403,8 +403,8 @@ export class ContentSync {
   private running: Promise<SyncOutcome> | null = null;
   private readonly fetchIdle = Latch.makeUnsafe(true);
   private queued: string | undefined | null = null; // null: nothing queued; undefined: "latest"
-  /** When the last run started (wall clock), and the timer of a run held back by `minGapMs`. */
-  private lastStart = -Infinity;
+  /** When the last run ended (wall clock), and the timer of a run held back by `minGapMs`. */
+  private lastEnd = -Infinity;
   private timer: Fiber.Fiber<void> | null = null;
   private readonly shutdown = new AbortController();
   private readonly clock: Clock.Clock;
@@ -438,7 +438,7 @@ export class ContentSync {
       this.queued = sha;
     } else if (!this.timer) {
       const gap = this.opts.minGapMs ?? 0;
-      const delay = gap > 0 ? this.lastStart + gap - this.clock.currentTimeMillisUnsafe() : 0;
+      const delay = gap > 0 ? this.lastEnd + gap - this.clock.currentTimeMillisUnsafe() : 0;
       if (delay <= 0) {
         void this.sync(sha);
       } else {
@@ -512,13 +512,13 @@ export class ContentSync {
     if (this.running) return this.running;
     const { signal } = this.shutdown;
     if (signal.aborted) return Promise.resolve({ status: "failed", sha: sha ?? null, error: "content sync closed" });
-    this.lastStart = this.clock.currentTimeMillisUnsafe();
+    const startedAt = this.clock.currentTimeMillisUnsafe();
     // Publish the shared promise before calling any injected fetcher (it may trigger another sync).
     this.running = Promise.resolve().then(async (): Promise<SyncOutcome> => {
       // close() may have run since publication. A pre-aborted runtime can still evaluate a
       // synchronous prefix, so do not enter it (or call any injected fetcher) in that case.
       const exit = signal.aborted ? undefined : await Effect.runPromiseExit(
-        this.attempt(sha).pipe(Effect.provideService(Clock.Clock, this.clock)),
+        this.attempt(startedAt, sha).pipe(Effect.provideService(Clock.Clock, this.clock)),
         { signal },
       );
       const result: SyncOutcome = !exit || signal.aborted ? { status: "failed", sha: sha ?? null, error: "content sync cancelled" }
@@ -529,6 +529,7 @@ export class ContentSync {
       return result;
     }).finally(() => {
       this.running = null;
+      this.lastEnd = this.clock.currentTimeMillisUnsafe();
       if (this.queued !== null) {
         const next = this.queued;
         this.queued = null;
@@ -538,7 +539,7 @@ export class ContentSync {
     return this.running;
   }
 
-  private attempt(sha?: string): Effect.Effect<SyncOutcome> {
+  private attempt(startedAt: number, sha?: string): Effect.Effect<SyncOutcome> {
     const { fetcher } = this.opts;
     let candidate = sha;
     let stage: "commit" | "compare" | "verify" | "publish" = "commit";
@@ -582,7 +583,8 @@ export class ContentSync {
       const { dir, policy, repo } = yield* this.fetchVerified(target.sha);
       stage = "publish";
       const result = yield* Effect.try(() => this.importAndSwap(dir, target, policy, repo));
-      this.log(JSON.stringify({ msg: "content-sync.imported", sha: target.sha, ...result }));
+      const durationMs = (yield* Clock.currentTimeMillis) - startedAt;
+      this.log(JSON.stringify({ msg: "content-sync.imported", sha: target.sha, duration_ms: durationMs, ...result }));
       // Keep cleanup inside the single-flight run so a new import cannot reuse a directory being removed.
       yield* Effect.tryPromise(() => this.prune()).pipe(
         Effect.uninterruptible,
