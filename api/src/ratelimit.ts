@@ -30,6 +30,12 @@ export class RateLimiter {
     if (tokens < 1) throw new ApiError("rate-limited", reason, Math.max(1, Math.ceil((1 - tokens) / perMs / 1000)));
   }
 
+  /** Whether `take` would succeed right now, without spending a token or creating the bucket. */
+  peek(key: string, capacity: number, perMs: number, nowMs: number): boolean {
+    const b = this.buckets.get(key);
+    return (b ? Math.min(capacity, b.tokens + (nowMs - b.at) * perMs) : capacity) >= 1;
+  }
+
   /** Minimum interval between calls (next-task 1 per 10 s). */
   interval(key: string, ms: number, nowMs: number, reason: string): void {
     const b = this.buckets.get(key);

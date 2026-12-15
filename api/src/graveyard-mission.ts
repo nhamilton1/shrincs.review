@@ -1523,11 +1523,15 @@ export function misalignmentFindingOriginCredit(
       };
     }),
   );
+  // `promoted_to_finding` is front matter any contributor can write, so it only counts on a graveyard record the
+  // server itself promoted (a `misalignments` row in state 'promoted'); otherwise anyone could point a record at
+  // someone else's accepted finding and collect its origin credit. The first promoted record keeps the mapping.
   const byAmnestyFinding = new Map<string, string>();
   for (const g of repo.graveyard) {
+    if (!promotedGrvIds.has(g.data.id)) continue;
     if (isAmnestyPromotedGraveyard(g as unknown as RecordFile<CommonFrontMatter>)) {
       const fnd = (g.data as unknown as { promoted_to_finding?: string }).promoted_to_finding;
-      if (typeof fnd === "string") byAmnestyFinding.set(fnd, g.data.id);
+      if (typeof fnd === "string" && !byAmnestyFinding.has(fnd)) byAmnestyFinding.set(fnd, g.data.id);
     }
   }
   if (promoted.length === 0 && byAmnestyFinding.size === 0) return [];

@@ -110,12 +110,20 @@ export const headTrailers = Effect.fn("TrainBatch.headTrailers")(function* (head
   return /^Agent:/m.test(last) && /^Task:/m.test(last) ? last : "";
 });
 
+/** git's `crud()` set (ident.c): characters stripped from both ends of an identity. */
+// eslint-disable-next-line no-control-regex
+const GIT_CRUD_ENDS = /^[\x00-\x20.,:;<>"\\']+|[\x00-\x20.,:;<>"\\']+$/g;
+
 /** Author of the PR's head commit, or undefined when it has no usable name and email (the train is then the author). */
 export const headAuthor = Effect.fn("TrainBatch.headAuthor")(function* (head: string) {
   const git = yield* TrainGit.Service;
   const [name, email] = (yield* git.run(["log", "-1", "--format=%an%x00%ae", head])).stdout.replace(/\n$/, "").split("\0");
   // git refuses angle brackets and newlines in identities; an empty or odd one falls back to the train.
   if (!name || !email || /[<>\n\r]/.test(name + email) || name.length > 200 || email.length > 200) return undefined;
+  // git strips these "crud" characters from both ends and refuses an identity that is nothing else (`.`, `;`, ...),
+  // and controls anywhere: such a name would fail commit-tree and stop every train cycle.
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x1f\x7f]/.test(name + email) || name.replace(GIT_CRUD_ENDS, "") === "" || email.replace(GIT_CRUD_ENDS, "") === "") return undefined;
   return { name, email };
 });
 
@@ -179,7 +187,11 @@ export const buildBatch = Effect.fn("TrainBatch.buildBatch")(function* (
     // is the committer.
     const trailers = yield* headTrailers(c.headOid);
     const author = yield* headAuthor(c.headOid);
-    const commit = yield* TrainGit.commitTree(tree, [tip, c.headOid], mergeMessage(c, trailers), who, author);
+    // If git still refuses the contributor's identity, fall back to the train's rather than failing the cycle.
+    const commit = yield* TrainGit.commitTree(tree, [tip, c.headOid], mergeMessage(c, trailers), who, author).pipe(
+      Effect.catchTag("TrainGit.CommandError", (e) =>
+        author ? TrainGit.commitTree(tree, [tip, c.headOid], mergeMessage(c, trailers), who, undefined) : Effect.fail(e)),
+    );
     entries.push({ number: c.number, headOid: c.headOid, commit, scope });
     tip = commit;
   }

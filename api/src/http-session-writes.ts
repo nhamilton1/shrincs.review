@@ -94,9 +94,14 @@ function makeSessions({ ctx, limiter, getRates, nowMs }: MutationEnv) {
       const global = rates.signin_start_global_per_hour ?? 300;
       const local = rates.signin_start_per_hour_per_address ?? 30;
       yield* attemptSync(() => {
-        // Never allocate an address bucket after the global cap.
-        limiter.take("signin:global", global, global / 3_600_000, nowMs(), "sign-in-start-global");
-        limiter.take(`signin:${address}`, local, local / 3_600_000, nowMs(), "sign-in-start-per-address");
+        // Never allocate an address bucket after the global cap, and never let a request the address limit refuses
+        // spend the global budget: otherwise one address could drain sign-in for everyone.
+        const now = nowMs();
+        if (!limiter.peek("signin:global", global, global / 3_600_000, now)) {
+          limiter.take("signin:global", global, global / 3_600_000, now, "sign-in-start-global");
+        }
+        limiter.take(`signin:${address}`, local, local / 3_600_000, now, "sign-in-start-per-address");
+        limiter.take("signin:global", global, global / 3_600_000, now, "sign-in-start-global");
       });
       return checkStart(yield* deviceStartEffect(ctx, rid, cancellation));
     }),

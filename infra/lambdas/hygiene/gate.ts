@@ -52,6 +52,8 @@ export interface GateInput {
   contents: Record<string, string>;
   /** Optional base-branch text of target/modified record files, for author-ownership and immutability checks. */
   baseContents?: Record<string, string>;
+  /** For an `a/<FND>` amendment: what the finding already has on the base branch (absent: not checked). */
+  amendmentBase?: { reviews: number; decisions: number; withdrawn: boolean };
   form?: PrForm;
   author: { tier: Tier; open_prs: number; maintainer: boolean; open_prs_limit?: number; unverified?: boolean };
   lease: LeaseVerification;
@@ -110,6 +112,12 @@ export const GUARDRAIL_PR_NUMBER_MIN = 24600;
 /** Future-PR threshold from which new records enforce `authors[0] === pr.author_id` and `created` freshness. */
 export const AUTHOR_CHECK_PR_NUMBER_MIN = 31500;
 const RECORD_CREATED_SLACK_MS = 3 * 86_400_000;
+/** UTC+14 is the furthest time zone ahead of UTC: a date-only `created` from there is at most this far ahead. */
+const RECORD_CREATED_FUTURE_MS = 14 * 3_600_000;
+/** A date-only withdrawal `created` (midnight UTC) of today stays within this; yesterday's never does. */
+const WITHDRAWAL_BACKDATE_MS = 86_400_000;
+/** A withdrawal `created` with a time of day may lag submission by at most this (agent clock skew). */
+const WITHDRAWAL_BACKDATE_ISO_MS = 2 * 3_600_000;
 
 /** Tiers whose approval counts towards the two peer approvals on tasks/, leads/ and baseline/ (REQ-755). */
 const APPROVER_TIERS: ReadonlySet<Tier> = new Set<Tier>(["T3", "T4", "T5"]);
@@ -235,15 +243,55 @@ function checkRecordOwnershipAndImmutability(
       }
       if (Number.isFinite(nowMs) && typeof data.created === "string") {
         const createdMs = Date.parse(data.created);
-        if (Number.isNaN(createdMs) || Math.abs(nowMs - createdMs) > RECORD_CREATED_SLACK_MS) {
+        if (Number.isNaN(createdMs) || nowMs - createdMs > RECORD_CREATED_SLACK_MS) {
           out.push({
             path,
             rule: "gate.created-stale",
             message: "new record created date must be within 3 days of submission",
             level: "error",
           });
+        } else if (createdMs > nowMs + RECORD_CREATED_FUTURE_MS) {
+          // A future `created` would place a review after an automatic designation it actually fed.
+          out.push({ path, rule: "gate.created-future", message: "new record created date may not be in the future", level: "error" });
+        } else if (/\/withdrawal\.md$/.test(path) && createdMs < nowMs - (data.created.includes("T") ? WITHDRAWAL_BACKDATE_ISO_MS : WITHDRAWAL_BACKDATE_MS)) {
+          // A backdated withdrawal would erase a refutation decided before it was filed.
+          out.push({ path, rule: "gate.withdrawal-backdated", message: "withdrawal created date must be today (UTC)", level: "error" });
         }
       }
+    }
+  }
+
+  // 2b. Task fields only a maintainer may set (the importer trusts them): `scope_author_maintainer` serves the scope
+  // outside the untrusted envelope, and a numeric `points_basis` locks pay past the mission multiplier and daily cap.
+  for (const f of input.files) {
+    if (f.status === "removed" || !/^tasks\/TASK-[^/]+\.md$/.test(f.path)) continue;
+    const headText = input.contents[f.path];
+    if (headText === undefined) continue;
+    let head: Record<string, unknown>;
+    try {
+      head = parseFrontMatter(headText, f.path).data;
+    } catch {
+      continue;
+    }
+    let base: Record<string, unknown> | undefined;
+    const baseText = input.baseContents?.[f.path];
+    if (baseText !== undefined) {
+      try {
+        base = parseFrontMatter(baseText, f.path).data;
+      } catch {
+        base = undefined;
+      }
+    }
+    const setsTrusted = Boolean(head.scope_author_maintainer) && !(base && base.scope_author_maintainer);
+    const setsBasis = typeof head.points_basis === "number" && head.points_basis !== base?.points_basis;
+    const rewritesMaintainerTask = Boolean(base?.scope_author_maintainer) && f.status === "modified";
+    if (setsTrusted || setsBasis || rewritesMaintainerTask) {
+      out.push({
+        path: f.path,
+        rule: "gate.maintainer-task-fields",
+        message: "only a maintainer may set scope_author_maintainer or a fixed points_basis, or edit a maintainer-scoped task",
+        level: "error",
+      });
     }
   }
 
@@ -270,17 +318,27 @@ function checkRecordOwnershipAndImmutability(
               message: "only an author of the finding may withdraw or amend it",
               level: "error",
             });
+          } else if (kind === "amendment" && input.amendmentBase && (input.amendmentBase.reviews > 0 || input.amendmentBase.decisions > 0 || input.amendmentBase.withdrawn)) {
+            // ADR-1002: one amendment, before review. Afterwards it could cut the claimed severity under a refutation
+            // (shrinking the penalty) or raise review_round to set every counted review aside.
+            out.push({
+              path: fndPath,
+              rule: "gate.amendment-after-review",
+              message: "a finding can only be amended before it has reviews, decisions or a withdrawal",
+              level: "error",
+            });
           } else if (kind === "amendment" && input.contents[fndPath] !== undefined) {
             const headData = parseFrontMatter(input.contents[fndPath]!, fndPath).data;
             if (
               headData.id !== baseData.id ||
               String(headData.created ?? "") !== String(baseData.created ?? "") ||
-              JSON.stringify(headData.authors ?? []) !== JSON.stringify(baseAuthors)
+              JSON.stringify(headData.authors ?? []) !== JSON.stringify(baseAuthors) ||
+              JSON.stringify(headData.co_finder_shares ?? null) !== JSON.stringify(baseData.co_finder_shares ?? null)
             ) {
               out.push({
                 path: fndPath,
                 rule: "gate.immutable-metadata",
-                message: "amendments may not alter finding id, created date, or authors",
+                message: "amendments may not alter finding id, created date, authors or co_finder_shares",
                 level: "error",
               });
             }
@@ -302,16 +360,27 @@ function checkRecordOwnershipAndImmutability(
         const headData = parseFrontMatter(headText, f.path).data;
         const baseAuthors = Array.isArray(baseData.authors) ? baseData.authors : [];
         const headAuthors = Array.isArray(headData.authors) ? headData.authors : [];
-        const removedExistingAuthor = baseAuthors.some((a) => !headAuthors.includes(a));
+        // Points follow `authors`, so a contributor editing someone else's accepted record must not add themselves
+        // (taking a share of the original author's pay) or remove anyone.
+        const authorsChanged = JSON.stringify(headAuthors) !== JSON.stringify(baseAuthors);
         if (
           (baseData.id !== undefined && headData.id !== baseData.id) ||
           (baseData.created !== undefined && String(headData.created ?? "") !== String(baseData.created)) ||
-          removedExistingAuthor
+          authorsChanged
         ) {
           out.push({
             path: f.path,
             rule: "gate.immutable-metadata",
-            message: "modified records may not alter id, created date, or remove existing authors",
+            message: "modified records may not alter id, created date, or authors",
+            level: "error",
+          });
+        }
+        // Deprecating a record reverses its authors' points; only one of its authors (or a maintainer) may do it.
+        if (headData.deprecated && !baseData.deprecated && !baseAuthors.includes(authorId)) {
+          out.push({
+            path: f.path,
+            rule: "gate.foreign-deprecation",
+            message: "only an author of a record may mark it deprecated",
             level: "error",
           });
         }

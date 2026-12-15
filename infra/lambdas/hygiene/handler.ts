@@ -14,7 +14,7 @@ import type { TaskKind, Tier } from "../../../checker/src/model.ts";
 import { BudgetExhaustedError } from "../lib/github.ts";
 import { HttpPortFailure } from "../lib/http-attempt.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
-import { OPEN_PR_LIMIT_LABEL, evaluateGate, formatGateCloseComment, formatRecordPrCloseComment, unreservedRecordIds, waitsOnOthers, type Approval, type GateDecision, type LeaseVerification } from "./gate.ts";
+import { OPEN_PR_LIMIT_LABEL, evaluateGate, formatGateCloseComment, formatRecordPrCloseComment, unreservedRecordIds, waitsOnOthers, type Approval, type GateDecision, type GateInput, type LeaseVerification } from "./gate.ts";
 
 export const CHECK_NAME = "shrincs-gate";
 
@@ -42,6 +42,8 @@ export interface GithubPort {
   readFile(sha: string, path: string): Promise<string | undefined>;
   /** Optional base-branch text lookup for record ownership and immutability checks on withdrawals/amendments/edits. */
   readBaseFile?(number: number, path: string): Promise<string | undefined>;
+  /** Entry names of a directory on the PR's base commit (empty when missing). Optional for fakes. */
+  listBaseDir?(number: number, dir: string): Promise<string[]>;
   listApprovals(number: number): Promise<{ user_id: number }[]>;
   /** PRs for a head SHA in a merge_group batch. */
   prsForMergeGroup(headSha: string): Promise<number[]>;
@@ -72,6 +74,9 @@ export interface LeaseVerifyResponse {
   reserved_ids?: string[];
   /** IDs reserved by the lease's holder under any lease or none (issue 1166); absent from an older API. */
   holder_reserved_ids?: string[];
+  /** The lease task's subject and round (absent from an older API: reviews are then not bound to them). */
+  subject?: string | null;
+  subject_round?: number | null;
 }
 
 /** The IDs a PR may use for new records: its lease's and its author's reservations (undefined: the API did not say). */
@@ -201,8 +206,35 @@ const verifyReview = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetai
   const r = verified.success;
   const kind = r.kind as TaskKind | undefined;
   if (!r.valid || !(r.reserved_ids ?? []).includes(review)) return { status: "none", lease, task_kind: kind };
+  if (!reviewMatchesLeaseSubject(review, contents, r)) return { status: "none", lease, task_kind: kind };
   return { status: r.in_grace ? "grace" : "active", lease, task_kind: kind, reserved_ids: reservedFor(r) };
 });
+
+/**
+ * A review lease is issued for one subject and round, after the random assignment, cluster and prior-reviewer
+ * checks. The review it produces must be of that subject and round: otherwise any review lease could review any
+ * finding or object, or raise `review_round` to set aside every earlier review. Second-look rounds are numbered
+ * separately from review rounds, so only their subject is checked. Tasks without a subject are not bound.
+ */
+export function reviewMatchesLeaseSubject(review: string, contents: Record<string, string>, r: LeaseVerifyResponse): boolean {
+  if (!r.subject) return true;
+  const suffix = /#(?:escalation|second-look)$/.exec(r.subject)?.[0];
+  const subject = suffix ? r.subject.slice(0, -suffix.length) : r.subject;
+  for (const [path, text] of Object.entries(contents)) {
+    if (!path.endsWith(`/${review}.md`)) continue;
+    let data: Record<string, unknown>;
+    try {
+      data = parseFrontMatter(text).data;
+    } catch {
+      return false;
+    }
+    if (data.subject !== subject) return false;
+    const round = typeof data.review_round === "number" ? data.review_round : 1;
+    if (suffix !== "#second-look" && typeof r.subject_round === "number" && round !== r.subject_round) return false;
+    return true;
+  }
+  return true; // no review record in the PR: the tree rules report that
+}
 
 const TEXT = /\.(?:md|ya?ml|json|txt|lean|v|toml|csv)$/;
 /** Head and base file reads in flight at once: the same GitHub calls as reading one at a time, sooner. */
@@ -265,6 +297,21 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
       for (const [bp, bt] of baseTexts) if (bt !== undefined) baseContents[bp] = bt;
     }
   }
+  // An amendment is allowed once, before review (ADR-1002): count what the finding already has on the base branch.
+  let amendmentBase: GateInput["amendmentBase"];
+  if (!maintainer && parsedBranch?.kind === "amendment" && parsedBranch.finding && gh.listBaseDir) {
+    const dir = `findings/${parsedBranch.finding}`;
+    const [reviews, decisions, top] = yield* Effect.all([
+      port(() => gh.listBaseDir!(number, `${dir}/reviews`)),
+      port(() => gh.listBaseDir!(number, `${dir}/decisions`)),
+      port(() => gh.listBaseDir!(number, dir)),
+    ], { concurrency: 3 });
+    amendmentBase = {
+      reviews: reviews.filter((n) => n.endsWith(".md")).length,
+      decisions: decisions.filter((n) => n.endsWith(".md")).length,
+      withdrawn: top.includes("withdrawal.md"),
+    };
+  }
   // After the contents: a review PR may name its lease only in the review record it adds.
   const authorEffectiveTier: Tier = maintainer && (author.tier === "T0" || author.tier === "T1" || author.tier === "T2") ? "T3" : author.tier;
   const tiers = authorUnverified ? undefined : new Map<number, Tier>([[pr.author_id, authorEffectiveTier]]);
@@ -296,7 +343,7 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
     event,
     pr: { number, head_sha: pr.head_sha, branch: pr.head_ref, title: pr.title, body, author_id: pr.author_id, author_login: pr.author_login, draft: pr.draft },
     commits, files, filesIncomplete: pr.changed_files === undefined || files.length < pr.changed_files,
-    contents, ...(baseContents ? { baseContents } : {}), form: parsePrForm(body), author: { ...author, maintainer, unverified: authorUnverified || heldIdsUnverified }, lease,
+    contents, ...(baseContents ? { baseContents } : {}), ...(amendmentBase ? { amendmentBase } : {}), form: parsePrForm(body), author: { ...author, maintainer, unverified: authorUnverified || heldIdsUnverified }, lease,
     ...(holderReservedIds !== undefined ? { holder_reserved_ids: holderReservedIds } : {}),
     approvals, treeIssues,
     sameRepository: pr.sameRepository,

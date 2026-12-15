@@ -224,12 +224,6 @@ export function findingPoints(bundle: FindingBundle, outcome: FindingOutcome, pp
   );
   const mMult = missionMultiplier(pp, cls.missionTier);
 
-  const toFinders = (total: number, event: string) => {
-    splitHalfEven(total, shares.map((s) => s.weight)).forEach((cp, i) => {
-      const person = shares[i]?.person;
-      if (person !== undefined && cp !== 0) out.push({ person, centipoints: cp, event, subject: f.id, policy_version: v });
-    });
-  };
   const reviewCreatedById = new Map<string, string>();
   for (const r of bundle.reviews) {
     if (typeof r.data.id === "string" && typeof r.data.created === "string") {
@@ -276,7 +270,13 @@ export function findingPoints(bundle: FindingBundle, outcome: FindingOutcome, pp
   const refutation = (claimed: Severity) => {
     const refScale = pp.scale_refutation_penalty_by_mission ? Math.max(1, mMult) : 1;
     const penalty = roundHalfEven(pp.finding_refuted[claimed] * refScale);
-    toFinders(penalty, "finding-refuted");
+    // The submitter carries the penalty (authors[0], which the gate ties to the PR author). Co-authors are listed by
+    // the submitter without their consent, so splitting by co_finder_shares would let a finder hand the whole
+    // penalty to someone else.
+    const submitter = f.authors?.[0];
+    if (submitter !== undefined && penalty !== 0) {
+      out.push({ person: submitter, centipoints: penalty, event: "finding-refuted", subject: f.id, policy_version: v });
+    }
     const wrongAcceptPenalty = pp.review_mismatched_accept?.[claimed] ?? 0;
     let wrongAcceptTotal = 0;
     if (wrongAcceptPenalty < 0) {
@@ -1073,14 +1073,11 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
       const penScale = pp.scale_refutation_penalty_by_mission ? Math.max(1, missionMultiplier(pp, cls.missionTier)) : 1;
       const penalty = typeof basePen === "number" && basePen < 0 ? roundHalfEven(basePen * penScale) : 0;
       let emittedAbs = 0;
-      if (penalty < 0) {
-        splitHalfEven(penalty, rej.authors.map(() => 1)).forEach((cp, i) => {
-          const person = rej.authors[i];
-          if (person !== undefined && cp !== 0) {
-            rejectedDrafts.push({ person, centipoints: cp, event: OBJECT_REJECTED_EVENT, subject: rej.subject, policy_version: pp.version });
-            emittedAbs += Math.abs(cp);
-          }
-        });
+      // As for refuted findings: only the submitter (authors[0]) carries the penalty, never unconsenting co-authors.
+      const submitter = rej.authors[0];
+      if (penalty < 0 && submitter !== undefined) {
+        rejectedDrafts.push({ person: submitter, centipoints: penalty, event: OBJECT_REJECTED_EVENT, subject: rej.subject, policy_version: pp.version });
+        emittedAbs += Math.abs(penalty);
       }
       rejectedPoolBySubject.set(rej.subject, emittedAbs);
     }

@@ -1002,10 +1002,11 @@ export function verifyLease(ctx: Ctx, q: { lease?: string; holder?: string; find
     valid = false;
     reason = "holder-mismatch";
   }
-  const { reserved, holderTier, holderSuspended, holderReserved } = runSqlRead(
+  const { reserved, holderTier, holderSuspended, holderReserved, subject, subjectRound } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      const taskRows = yield* sql<{ subject: string | null; subject_round: number | null }>`SELECT subject, subject_round FROM tasks WHERE id = ${l.task}`;
       const leaseIds = yield* sql<{ id: string }>`SELECT id FROM lease_ids WHERE lease = ${l.id}`;
       const people = yield* sql<{ tier: string; suspended_reason: string | null }>`SELECT tier, suspended_reason FROM people WHERE id = ${l.holder}`;
       // Issue 1166: the gate checks that each new record's ID was reserved to this lease or its holder.
@@ -1015,6 +1016,8 @@ export function verifyLease(ctx: Ctx, q: { lease?: string; holder?: string; find
         holderTier: people[0]?.tier ?? "T0",
         holderSuspended: Boolean(people[0]?.suspended_reason),
         holderReserved: holderIds.map((r) => r.id),
+        subject: taskRows[0]?.subject ?? null,
+        subjectRound: taskRows[0]?.subject_round ?? null,
       };
     }),
   );
@@ -1026,7 +1029,7 @@ export function verifyLease(ctx: Ctx, q: { lease?: string; holder?: string; find
     valid = false;
     reason = "finding-id-not-reserved";
   }
-  return { lease: l.id, valid, reason, state: l.state, in_grace: effectiveGrace, holder: l.holder, holder_tier: holderTier, kind: l.kind, task: l.task, reserved_ids: reserved, holder_reserved_ids: holderReserved };
+  return { lease: l.id, valid, reason, state: l.state, in_grace: effectiveGrace, holder: l.holder, holder_tier: holderTier, kind: l.kind, task: l.task, reserved_ids: reserved, holder_reserved_ids: holderReserved, subject, subject_round: subjectRound };
 }
 
 /** Issue #36053: IDs reserved to a person under any lease or none (`POST /api/v1/ids/reserve`), for lease-free PRs. */

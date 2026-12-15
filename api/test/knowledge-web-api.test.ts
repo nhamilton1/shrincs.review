@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { isEnvelope } from "@shrincs/checker";
+import { isEnvelope, type FindingOutcome, type PointsPolicy } from "@shrincs/checker";
 import { all } from "../src/db.ts";
+import { misalignmentFindingOriginCredit } from "../src/graveyard-mission.ts";
 import { settleLedger } from "../src/settle.ts";
 import { callTool } from "../src/mcp/tools.ts";
 import { FIXTURE, REAL_ROOT, makeEnv } from "./helpers.ts";
@@ -106,5 +107,30 @@ describe("Knowledge Web in lease work packets, MCP, and ledger settlement", () =
       "SELECT person, centipoints, event, subject FROM ledger WHERE subject = 'GRV-000901'",
     );
     expect(rowsAfter).toEqual(rowsBefore);
+  });
+
+  it("pays no finding-origin credit for a promoted_to_finding the server never promoted", () => {
+    const env = makeEnv({ root: FIXTURE });
+    const repo = structuredClone(env.ctx.repo!);
+    const credited = () => all<{ person: number }>(env.ctx.db, "SELECT person FROM ledger WHERE event = 'misalignment-finding-origin-credit' AND person = 8802");
+    // Any contributor can write this field on their own graveyard record and point it at someone else's finding.
+    for (const target of repo.findings.map((b) => b.finding.data.id)) {
+      repo.graveyard.push({
+        path: `graveyard/GRV-9${target.slice(4)}.md`,
+        data: {
+          id: `GRV-9${target.slice(4)}`, type: "graveyard", title: "Null check", summary: "Held.", authors: [8802],
+          agent: AGENT as never, created: "2026-12-12", updated: "2026-12-12", license: "MIT", kind: "null-result",
+          subject: "SPC-state", reason_code: "claim-survived", what_was_tried: "x", where_it_broke: "y", promoted_to_finding: target,
+        },
+        body: "Null result.",
+      });
+    }
+    settleLedger(env.ctx, repo, "req-claim");
+    expect(credited()).toEqual([]);
+    // Direct: an accepted outcome for the target, and no misalignment row promoting the claimant's record.
+    const target = repo.findings[0]!.finding.data;
+    const outcome = { id: target.id, state: "accepted", claimed_severity: "high", verified_severity: "high" } as unknown as FindingOutcome;
+    const drafts = misalignmentFindingOriginCredit(env.ctx, repo, [outcome], env.ctx.policy.points as unknown as PointsPolicy);
+    expect(drafts.filter((d) => d.person === 8802)).toEqual([]);
   });
 });

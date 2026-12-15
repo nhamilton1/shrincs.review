@@ -798,8 +798,18 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
     return appLabel(label) && LOGIN.test(login) ? yield* port(() => gh.listOpenPrNumbers(login, label)) : [];
   });
 
+  /** Entry names of a directory on the PR's base commit; empty when it does not exist. */
+  const listBaseDirEffect = Effect.fn("hygiene.github.listBaseDir")(function* (n: number, dir: string): Effect.fn.Return<string[], unknown> {
+    const p = yield* pullEffect(n);
+    const baseSha = p.base?.sha;
+    if (!baseSha) return yield* Effect.fail(new Error("hygiene: pull request has no base sha"));
+    const entries = yield* port(() => gh.listDir(baseSha, dir));
+    return entries.map((e) => e.name);
+  });
+
   return {
     getPr: (n) => Effect.runPromise(getPrEffect(n)),
+    listBaseDir: (n, dir) => Effect.runPromise(listBaseDirEffect(n, dir)),
     listCommits: (n) => Effect.runPromise(listCommitsEffect(n)),
     listFiles: (n) => Effect.runPromise(listFilesEffect(n)),
     readFile: (sha, path) => Effect.runPromise(readFileEffect(sha, path)),

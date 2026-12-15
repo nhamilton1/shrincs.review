@@ -48,6 +48,7 @@ const verification = Schema.Struct({
   in_grace: Schema.optionalKey(Schema.Boolean), holder: Schema.optionalKey(Schema.Number),
   holder_tier: Schema.optionalKey(Schema.String), kind: Schema.optionalKey(Schema.String), task: Schema.optionalKey(Schema.String),
   reserved_ids: Schema.optionalKey(strings), holder_reserved_ids: Schema.optionalKey(strings),
+  subject: Schema.optionalKey(Schema.NullOr(Schema.String)), subject_round: Schema.optionalKey(Schema.NullOr(Schema.Number)),
 });
 const heldIdsSchema = Schema.Struct({
   holder: Schema.Number,

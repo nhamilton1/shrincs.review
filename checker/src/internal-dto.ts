@@ -17,6 +17,12 @@ export interface LeaseVerifyResult {
    * record whose sequential ID is in neither list. Absent from an API older than this field: the gate skips the check.
    */
   holder_reserved_ids?: string[];
+  /**
+   * The lease's task subject (e.g. `FND-000123`, `FND-000123#escalation`, `GRV-000042`) and round, when the task has
+   * one. The gate binds a review PR to them, so a review lease cannot review a different record or round.
+   */
+  subject?: string | null;
+  subject_round?: number | null;
 }
 
 export interface HeldIdsResult {

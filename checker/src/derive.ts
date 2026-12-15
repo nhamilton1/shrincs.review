@@ -347,6 +347,13 @@ export function deriveFinding(bundle: FindingBundle, ctx: DeriveContext): Findin
     // In two-stage cumulative mode, reviews filed on or before `des.at` were the input swarm reviews Claude just
     // adjudicated; only post-designation reviews (strictly after `des.at` and within `appeal_window_days`) overturn it.
     const inWindow = reviews.filter((r) => {
+      // The server's record of when the review arrived wins over the reviewer's own `created`, which the gate lets
+      // run up to a few hours ahead: a future date must not turn an input review into a post-designation overturn.
+      const serverAt = twoStage ? ctx.reviewRecordedAt?.(r.id, r.reviewer, f.id) : undefined;
+      if (serverAt && serverAt.includes("T")) {
+        const sMs = Date.parse(serverAt);
+        return Number.isFinite(sMs) && Number.isFinite(desMs) && sMs > desMs && serverAt.slice(0, 10) <= windowEnd;
+      }
       const rawCreated = String(r.created ?? "");
       const day = rawCreated.slice(0, 10);
       if (day > windowEnd) return false;
@@ -398,18 +405,17 @@ export function deriveFinding(bundle: FindingBundle, ctx: DeriveContext): Findin
   let withdrawnAfterRefutation: boolean | undefined;
   if (bundle.withdrawal) {
     const at = String(bundle.withdrawal.data.created ?? "");
-    const before = reviews.filter((r) => String(r.created ?? "") <= at);
+    // Compare instants, not raw strings: a bare date sorts before every ISO time on that day, so a same-day (or
+    // backdated) withdrawal would otherwise erase a refutation already decided. A bare date counts as the end of
+    // its day, so everything recorded that day stays "before" the withdrawal.
+    const atInstant = acceptanceInstant(at);
+    const isBefore = (s: unknown) => acceptanceInstant(String(s ?? "")) <= atInstant;
+    const before = reviews.filter((r) => isBefore(r.created));
     const prior = evaluateRound(f.id, f.claimed_severity, round, before, ctx);
     const terminal: FindingState[] = ["accepted", "refuted", "duplicate", "rescoped"];
-    const priorDecision = decisions.some((d) => String(d.data.created ?? "") <= at && terminal.includes(d.data.outcome as FindingState));
+    const priorDecision = decisions.some((d) => isBefore(d.data.created) && terminal.includes(d.data.outcome as FindingState));
     const desAt = String(des?.at ?? "");
-    const priorDesignation = Boolean(
-      des &&
-        designationInfo?.applied &&
-        terminal.includes(decided.state) &&
-        desAt &&
-        (at.includes("T") ? desAt <= at : desAt.slice(0, 10) <= at.slice(0, 10)),
-    );
+    const priorDesignation = Boolean(des && designationInfo?.applied && terminal.includes(decided.state) && desAt && isBefore(desAt));
     if (!terminal.includes(prior.state) && !priorDecision && !priorDesignation) {
       withdrawnAfterRefutation = before.some((r) => r.counted && REFUTE.has(r.verdict));
       decided = { state: "withdrawn", explanation: `withdrawn by the finder on ${at}${withdrawnAfterRefutation ? " after a refuting review was submitted" : ""}` };
@@ -461,6 +467,23 @@ function isAutoAcceptedNullResult(node: RecordFile<CommonFrontMatter>, ctx: Deri
   const d = node.data as CommonFrontMatter & { kind?: unknown };
   if (d.type !== "graveyard" || d.kind !== "null-result") return false;
   return ctx.policy.quorum.deliverables.null_result_object_reviews_required === 0;
+}
+
+/** Accepted by a maintainer decision, an accepting designation or the curated-node quorum, not only by auto-accept. */
+function acceptedOnMerit(
+  node: RecordFile<CommonFrontMatter>,
+  reviews: RecordFile<ReviewFrontMatter>[],
+  decisions: RecordFile<DecisionFrontMatter>[],
+  ctx: DeriveContext,
+): boolean {
+  const id = String(node.data.id);
+  if (nodeDecisionOutcome(id, decisions)?.status === "accepted") return true;
+  const des = ctx.designation?.(id);
+  if (des && designationNodeStatus(des) === "accepted") return true;
+  const mine = reviews.filter((r) => r.data.subject === id);
+  if (mine.length === 0) return false;
+  const round = Math.max(...mine.map((r) => r.data.review_round ?? 1));
+  return tally(classifyReviews(id, node.data.authors ?? [], mine, round, ctx)).S.length >= ctx.policy.quorum.curated_node.accept_supporting;
 }
 
 /** Latest non-credit maintainer decision on a node or graveyard record, if any. */
@@ -717,9 +740,14 @@ export function supersessions(repo: RepoContent, ctx?: DeriveContext): Map<strin
     for (const n of declaring) {
       const id = n.data.id;
       if (typeof id !== "string") continue;
-      if (deriveNodeStatus(n, reviewsBySubject.get(id) ?? [], ctx, undefined, decisionsBySubject.get(id) ?? []) === "accepted") {
-        acceptedIds.add(id);
-      }
+      const mine = reviewsBySubject.get(id) ?? [];
+      const decs = decisionsBySubject.get(id) ?? [];
+      if (deriveNodeStatus(n, mine, ctx, undefined, decs) !== "accepted") continue;
+      // A null-result record is accepted on merge with no review at all. Deprecating other people's records is too
+      // much power for that: its `supersedes` links count only once a maintainer decision, an accepting designation
+      // or the curated-node quorum of counted supporting reviews has accepted it on its merits.
+      if (isAutoAcceptedNullResult(n, ctx) && !acceptedOnMerit(n, mine, decs, ctx)) continue;
+      acceptedIds.add(id);
     }
   }
   const m = new Map<string, string[]>();

@@ -1375,6 +1375,11 @@ export interface SearchOpenTasksOptions extends CallerFilterInput {
   boundary?: string;
 }
 
+/** Query words used by the public task search (the route is unauthenticated and uncached). */
+const MAX_SEARCH_WORDS = 16;
+/** Words with no exact posting that may fall back to a prefix scan of the vocabulary. */
+const MAX_PREFIX_SCANS = 4;
+
 export function searchOpenTasks(ctx: Ctx, opts: SearchOpenTasksOptions = {}): Record<string, unknown> {
   const staticIdx = getStaticOpenTaskIndex(ctx);
   const live = buildLiveOverlay(ctx, staticIdx);
@@ -1414,9 +1419,11 @@ export function searchOpenTasks(ctx: Ctx, opts: SearchOpenTasksOptions = {}): Re
     opts.status ??
     (opts.available_only === false || isExactTaskIdQuery ? "all" : "available");
 
+  // Bounded like the MCP search: each word that misses the index is a scan of the whole vocabulary.
   const queryWords = rawQ
-    ? [...new Set([...extractWords(rawQ), ...tokens(rawQ)])]
+    ? [...new Set([...extractWords(rawQ), ...tokens(rawQ)])].slice(0, MAX_SEARCH_WORDS)
     : [];
+  let prefixScans = 0;
 
   // Candidate pre-selection via inverted token postings when query words exist.
   let candidateIndices: Iterable<number>;
@@ -1431,7 +1438,7 @@ export function searchOpenTasks(ctx: Ctx, opts: SearchOpenTasksOptions = {}): Re
       const exactPost = staticIdx.tokenPostings.get(qw);
       if (exactPost) {
         for (const idx of exactPost) counts.set(idx, (counts.get(idx) ?? 0) + 1);
-      } else if (qw.length >= 3) {
+      } else if (qw.length >= 3 && prefixScans++ < MAX_PREFIX_SCANS) {
         // Prefix scan over vocabulary for partial identifier/keyword queries (e.g. "fxmss", "sighash", "p2mr").
         for (const [vocabWord, post] of staticIdx.tokenPostings) {
           if (vocabWord.startsWith(qw)) {

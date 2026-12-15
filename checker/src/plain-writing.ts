@@ -37,7 +37,14 @@ export interface PlainSections {
   rest: string;
 }
 
-const norm = (h: string) => h.trim().replace(/[?:.]+$/, "").replace(/\s+/g, " ").toLowerCase();
+/** Strip trailing ?, : and . with a backward scan: `/[?:.]+$/` retries from every run start and is quadratic. */
+function stripTrailingPunct(s: string): string {
+  let e = s.length;
+  while (e > 0 && "?:.".includes(s[e - 1]!)) e--;
+  return s.slice(0, e);
+}
+
+const norm = (h: string) => stripTrailingPunct(h.trim()).replace(/\s+/g, " ").toLowerCase();
 
 /**
  * The five opening sections of a body, or null when the body does not open with them. An optional single `# title`
@@ -81,7 +88,8 @@ export function parsePlainSections(body: string): PlainSections | null {
 
 /** Words of Markdown text: links count by their text, code spans and list markers do not add words of their own. */
 export function plainWordCount(md: string): number {
-  const text = md.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[`*_>#|]/g, " ");
+  // No `[` inside the link text and no parentheses inside the target, so a run of `[` is scanned once (linear).
+  const text = md.replace(/\[([^[\]]*)\]\([^()]*\)/g, "$1").replace(/[`*_>#|]/g, " ");
   return text.split(/\s+/).filter((w) => /[A-Za-z0-9]/.test(w)).length;
 }
 
