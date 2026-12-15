@@ -1315,8 +1315,51 @@ export function verifyMisalignment(ctx: Ctx, person: number, misId: string, body
   });
 }
 
+const EXPLICIT_REFUTE_PATTERNS: readonly RegExp[] = [
+  /\b(?:verdict|answer)\s*[:.]\s*[*_`]*\s*(?:refute|refuted|not\s+confirmed|does\s+not\s+confirm|cannot\s+confirm|can't\s+confirm|unconfirmed)\b/i,
+  /\b(?:verdict|answer)\s*[:.]\s*[*_`]*\s*(?:`?mis-\d+`?|the\s+(?:cross-check|misalignment|proposal)(?:\s+claim)?)\s+(?:is\s+)?(?:refuted|rejected|invalid|not\s+confirmed|does\s+not\s+hold|fails)\b/i,
+  /\bthe\s+verdict\s+is\s+[*_`]*refute[ds]?\b/i,
+  /\b(?:does\s+not|do\s+not|did\s+not|cannot|can't|could\s+not|fails?\s+to|unable\s+to)\s+confirm\b/i,
+  /\b(?:`?mis-\d+`?|the\s+(?:misalignment|proposal))\s+(?:is\s+)?(?:refuted|rejected|invalid|not\s+confirmed|does\s+not\s+hold|fails\s+to\s+hold)\b/i,
+  /\brefutes?\s+(?:the\s+)?(?:misalignment|proposal|`?mis-\d+`?)\b/i,
+  /\b(?:not\s+confirmed|unconfirmed)\s*[:—–-]\s*`?mis-\d+`?\b/i,
+];
+
+const EXPLICIT_CONFIRM_PATTERNS: readonly RegExp[] = [
+  /\b(?:verdict|answer)\s*[:.]\s*[*_`]*\s*(?:confirm|confirmed|holds)\b/i,
+  /\b(?:verdict|answer)\s*[:.]\s*[*_`]*\s*(?:`?mis-\d+`?|the\s+(?:cross-check|misalignment|proposal)(?:\s+claim)?)\s+(?:is\s+)?(?:confirmed|holds)\b/i,
+  /\bthe\s+verdict\s+is\s+[*_`]*confirm(?:ed)?\b/i,
+  /\b(?:confirm|confirms|confirmed)\s+`?mis-\d+`?\b/i,
+  /\b`?mis-\d+`?(?:\s+on\s+`?grv-\d+`?)?\s*(?:[:—–-]\s*|\s+(?:is\s+|half\s+|partly\s+)?)?(?:confirmed|confirmation|holds)\b/i,
+  /\b(?:cross-check|misalignment\s+check)\s+of\s+`?mis-\d+`?(?:\s+on\s+`?grv-\d+`?)?\s*[:—–-]\s*confirmed\b/i,
+  /\b(?:the\s+)?misalignment\s+(?:is\s+(?:correct|confirmed)|holds)\b/i,
+];
+
 /**
- * Settle merged repo deliverables (`findings/FND-*` -> confirm, `graveyard/GRV-*` -> refute) written under a
+ * Derives the misalignment verification verdict (`"confirm"` vs `"refute"`) from a graveyard record.
+ * Checks an optional explicit front-matter `verdict` field first, then inspects `title`, `summary`,
+ * `where_it_broke`, and `body` in order, checking explicit refutation markers before confirmation markers
+ * so negated confirmations (e.g. "does not confirm", "cannot confirm") are never misclassified.
+ */
+export function deriveGraveyardMisalignmentOutcome(record: RecordFile<GraveyardFrontMatter>): "confirm" | "refute" {
+  const d = record.data;
+  const rawVerdict = (d as { verdict?: unknown }).verdict;
+  if (typeof rawVerdict === "string") {
+    const v = rawVerdict.trim().toLowerCase();
+    if (v === "confirm" || v === "confirmed") return "confirm";
+    if (v === "refute" || v === "refuted") return "refute";
+  }
+  const fields = [d.title, d.summary, d.where_it_broke, record.body];
+  for (const field of fields) {
+    if (typeof field !== "string" || !field.trim()) continue;
+    if (EXPLICIT_REFUTE_PATTERNS.some((re) => re.test(field))) return "refute";
+    if (EXPLICIT_CONFIRM_PATTERNS.some((re) => re.test(field))) return "confirm";
+  }
+  return "refute";
+}
+
+/**
+ * Settle merged repo deliverables (`findings/FND-*` -> confirm, `graveyard/GRV-*` -> derived verdict) written under a
  * `#misalignment` verification lease onto `misalignment_checks`, evaluating survival & promotion automatically.
  */
 export function settleMisalignmentRepoDeliverables(ctx: Ctx, repo: RepoContent, requestId: string, actor: string): void {
@@ -1366,7 +1409,8 @@ export function settleMisalignmentRepoDeliverables(ctx: Ctx, repo: RepoContent, 
   }
   for (const g of repo.graveyard) {
     const d = g.data;
-    trySettleRecord(d.id, typeof d.subject === "string" ? d.subject : undefined, typeof d.lease === "string" ? d.lease : undefined, d.authors ?? [], "refute");
+    const taskId = typeof d.task === "string" ? d.task : (typeof d.subject === "string" ? d.subject : undefined);
+    trySettleRecord(d.id, taskId, typeof d.lease === "string" ? d.lease : undefined, d.authors ?? [], deriveGraveyardMisalignmentOutcome(g));
   }
 }
 

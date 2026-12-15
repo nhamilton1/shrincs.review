@@ -1,11 +1,12 @@
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deriveNodeStatus, loadRepo, type CommonFrontMatter, type DecisionFrontMatter, type FindingFrontMatter, type RecordFile } from "@shrincs/checker";
+import { deriveNodeStatus, loadRepo, type CommonFrontMatter, type DecisionFrontMatter, type FindingFrontMatter, type GraveyardFrontMatter, type RecordFile } from "@shrincs/checker";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { makeCtx } from "../src/context.ts";
 import { all, get, openDb } from "../src/db.ts";
 import {
+  deriveGraveyardMisalignmentOutcome,
   MISALIGNMENT_ADVISORY_KIND,
   MISALIGNMENT_FINDING_ORIGIN_EVENT,
   MISALIGNMENT_ORIGIN_BONUS_EVENT,
@@ -685,5 +686,230 @@ describe("Schnitzel graveyard cross-check mission & 5-agent MISALIGNMENT pipelin
         ORIG_AUTHOR,
       ),
     ).toEqual(origAuthorLedger);
+  });
+
+  it("derives confirm vs refute outcomes from graveyard deliverables without misclassifying negated confirmations (#37030)", () => {
+    const mk = (overrides: Partial<GraveyardFrontMatter> & { verdict?: string }, body = "Body text."): RecordFile<GraveyardFrontMatter> => ({
+      path: "graveyard/GRV-099999.md",
+      body,
+      data: {
+        id: "GRV-099999",
+        type: "graveyard",
+        kind: "null-result",
+        title: "Neutral null-result title",
+        summary: "Neutral summary.",
+        authors: [VERIFIERS[0]!.id],
+        agent: { ...AGENT, model: VERIFIERS[0]!.model },
+        created: "2026-12-15",
+        updated: "2026-12-15",
+        license: "MIT",
+        baseline: "R3",
+        pins: [],
+        links: [],
+        subject: "COD-net-wallet-hypertree",
+        reason_code: "already-known",
+        what_was_tried: "Static reading.",
+        where_it_broke: "Checked pinned sources.",
+        ...overrides,
+      } as GraveyardFrontMatter,
+    });
+
+    // Explicit front-matter verdict wins
+    expect(deriveGraveyardMisalignmentOutcome(mk({ verdict: "confirm", title: "Does not confirm MIS-000173" }))).toBe("confirm");
+    expect(deriveGraveyardMisalignmentOutcome(mk({ verdict: "refute", title: "MIS-000173 confirmed" }))).toBe("refute");
+
+    // Real-world confirming records (GRV-023434, GRV-024834, GRV-024843, GRV-024853, GRV-028602, and refuting-GRV phrasings)
+    expect(deriveGraveyardMisalignmentOutcome(mk({
+      title: "Cross-check of MIS-000173 on GRV-004200: confirmed. One input can spend several counters",
+      summary: "Confirm MIS-000173.",
+    }))).toBe("confirm");
+    expect(deriveGraveyardMisalignmentOutcome(mk({
+      title: "MIS-000276 confirmed: wallet signers can produce the same-R pair via a multi-SHRINCS-key leaf",
+      summary: "Cross-check of MIS-000276: CONFIRMED.",
+    }))).toBe("confirm");
+    expect(deriveGraveyardMisalignmentOutcome(mk({
+      title: "Independent cross-check of MIS-000276 on GRV-023219: confirmed, narrowed: multi-key leaf",
+    }))).toBe("confirm");
+    expect(deriveGraveyardMisalignmentOutcome(mk({
+      title: "Confirmed MIS-000276: a multi-SHRINCS-key 0xc2 leaf lets the wallet PSBT signer emit the same-R pair",
+    }))).toBe("confirm");
+    expect(deriveGraveyardMisalignmentOutcome(mk({
+      title: "MIS-000034 confirmed: exact SHRINCS Verify DP gives min 468",
+      summary: "Confirmed MIS-000034, refuting GRV-000619's exact bounds.",
+    }))).toBe("confirm");
+    expect(deriveGraveyardMisalignmentOutcome(mk({
+      where_it_broke: "MIS-000495 holds; the verdict is confirm.",
+    }))).toBe("confirm");
+    expect(deriveGraveyardMisalignmentOutcome(mk({}, "**Verdict: confirm.** The claim holds."))).toBe("confirm");
+    expect(deriveGraveyardMisalignmentOutcome(mk({}, "MIS-000276 is correct. Verdict: **confirm** — section 3 fails."))).toBe("confirm");
+    expect(deriveGraveyardMisalignmentOutcome(mk({}, "**Answer: confirm MIS-000495.**"))).toBe("confirm");
+
+    // Refutations and negated confirmations MUST NOT be misclassified as confirm
+    expect(deriveGraveyardMisalignmentOutcome(mk({
+      title: "Misalignment check: early message hash is not CPU amplification",
+      summary: "Does not confirm MIS-000494. GRV-010895 stands.",
+    }, "**Verdict: MIS-000494 is not confirmed.**"))).toBe("refute");
+    expect(deriveGraveyardMisalignmentOutcome(mk({
+      summary: "Cannot confirm MIS-000494 from pinned code.",
+    }))).toBe("refute");
+    expect(deriveGraveyardMisalignmentOutcome(mk({
+      summary: "Refutes MIS-000482 as stated. GRV-010758 stands.",
+    }, "**Verdict: MIS-000482 is refuted as stated.**"))).toBe("refute");
+    expect(deriveGraveyardMisalignmentOutcome(mk({}, "**Verdict: refute.**"))).toBe("refute");
+    expect(deriveGraveyardMisalignmentOutcome(mk({}))).toBe("refute");
+  });
+
+  it("settles confirming graveyard deliverables as confirm and matches by front-matter task when lease is omitted (#37030)", async () => {
+    const dir = makeMissionFixture([{ id: "GRV-000001", authors: [ORIG_AUTHOR], model: "claude-opus-5-5" }]);
+    const env = makeEnv({ root: dir });
+    const schnitzel = await signInWithProfile(env, SCHNITZEL_ID, "Schnitzel");
+    const verifierTokens: string[] = [];
+    for (const v of VERIFIERS.slice(0, 5)) {
+      verifierTokens.push(await signInWithProfile(env, v.id, v.login));
+    }
+
+    const claimed = (await (await env.req("POST", "/api/v1/missions/graveyard/claim", {
+      token: schnitzel,
+      key: null,
+      body: { count: 1, agent: { tool: "schnitzel-swarm", model: "deepseek-r1" } },
+    })).json()) as { leases: { lease_id: string; grv_id: string }[] };
+
+    const misRes = await env.req("POST", "/api/v1/missions/graveyard/verdicts", {
+      token: schnitzel,
+      key: null,
+      body: {
+        lease: claimed.leases[0]!.lease_id,
+        decision: "misalignment",
+        title: "Multi-key leaf defeats wallet-level immunity argument",
+        proposal: "GRV-000001 section 3 overlooks multi-SHRINCS-key 0xc2 leaves.",
+      },
+    });
+    expect(misRes.status).toBe(200);
+    const misCreated = ((await misRes.json()) as {
+      verdicts: { misalignment_id: string; verification_task_id: string }[];
+    }).verdicts[0]!;
+    const taskId = misCreated.verification_task_id;
+
+    // Avoid colliding with FIXTURE's FND-000001 (which references LSE-000001)
+    env.ctx.db.prepare("INSERT INTO counters (prefix, next) VALUES ('LSE', 5000) ON CONFLICT(prefix) DO UPDATE SET next = 5000").run();
+
+    // All 5 verifiers claim their slots on the misalignment verification task
+    const leaseIds: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const c = await env.req("POST", "/api/v1/leases/claim", {
+        token: verifierTokens[i],
+        body: { task: taskId, agent: { ...AGENT, model: VERIFIERS[i]!.model } },
+      });
+      expect(c.status).toBe(200);
+      leaseIds.push(((await c.json()) as { lease: { id: string } }).lease.id);
+    }
+
+    // Deliver 5 graveyard records: 3 confirming (including one matched via `task` with `lease` omitted and non-task `subject`),
+    // and 2 refuting ("Does not confirm" / "Refutes").
+    const makeGrvDeliverable = (
+      id: string,
+      verifierIdx: number,
+      opts: {
+        includeLease?: boolean;
+        task?: string;
+        verdict?: string;
+        title: string;
+        summary: string;
+        whereItBroke?: string;
+        body: string;
+      },
+    ): RecordFile<GraveyardFrontMatter> => ({
+      path: `graveyard/${id}.md`,
+      body: opts.body,
+      data: {
+        id,
+        type: "graveyard",
+        kind: "null-result",
+        title: opts.title,
+        summary: opts.summary,
+        authors: [VERIFIERS[verifierIdx]!.id],
+        agent: { ...AGENT, model: VERIFIERS[verifierIdx]!.model },
+        created: "2026-12-15",
+        updated: "2026-12-15",
+        license: "MIT",
+        baseline: "R3",
+        pins: [],
+        links: [],
+        subject: "COD-net-wallet-hypertree",
+        ...(opts.includeLease === false ? {} : { lease: leaseIds[verifierIdx] }),
+        ...(opts.task ? { task: opts.task } : {}),
+        ...(opts.verdict ? { verdict: opts.verdict } : {}),
+        reason_code: "already-known",
+        what_was_tried: "Checked pinned sources.",
+        where_it_broke: opts.whereItBroke ?? "See body.",
+      } as GraveyardFrontMatter,
+    });
+
+    const deliverables: RecordFile<GraveyardFrontMatter>[] = [
+      // Verifier 0: confirms via title/summary/body, matched ONLY by `task` (no `lease`, `subject` is COD-*)
+      makeGrvDeliverable("GRV-090001", 0, {
+        includeLease: false,
+        task: taskId,
+        title: `Confirmed ${misCreated.misalignment_id}: multi-SHRINCS-key leaf emits same-R pair`,
+        summary: `Confirm ${misCreated.misalignment_id}. Corrects GRV-000001 section 3.`,
+        body: "**Verdict: confirm.** Confirmed against pinned code.",
+      }),
+      // Verifier 1: confirms via explicit front-matter `verdict: "confirm"`
+      makeGrvDeliverable("GRV-090002", 1, {
+        task: taskId,
+        verdict: "confirm",
+        title: "Cross-check of multi-key leaf behavior",
+        summary: "Verified multi-key leaf signing path.",
+        body: "Detailed trace.",
+      }),
+      // Verifier 2: confirms via where_it_broke + body
+      makeGrvDeliverable("GRV-090003", 2, {
+        title: "Cross-check of multi-key leaf",
+        summary: "Checked both signers against the pinned commits.",
+        whereItBroke: `${misCreated.misalignment_id} holds; the verdict is confirm.`,
+        body: `**Answer: confirm ${misCreated.misalignment_id}.**`,
+      }),
+      // Verifier 3: refutes with "Does not confirm"
+      makeGrvDeliverable("GRV-090004", 3, {
+        task: taskId,
+        title: "Misalignment check: single-key wallet flow unaffected",
+        summary: `Does not confirm ${misCreated.misalignment_id}. GRV-000001 stands.`,
+        body: `**Verdict: ${misCreated.misalignment_id} is not confirmed.**`,
+      }),
+      // Verifier 4: refutes with "Refutes MIS-..."
+      makeGrvDeliverable("GRV-090005", 4, {
+        task: taskId,
+        title: "Misalignment check: original claim stands",
+        summary: `Refutes ${misCreated.misalignment_id} as stated.`,
+        body: "**Verdict: refute.**",
+      }),
+    ];
+
+    env.ctx.repo = {
+      ...env.ctx.repo!,
+      graveyard: [...env.ctx.repo!.graveyard, ...deliverables],
+    };
+    importRepo(env.ctx, "merge-grv-verdicts", "system:import", env.ctx.repo ?? undefined);
+
+    const detail = (await (await env.req("GET", `/api/v1/misalignments/${misCreated.misalignment_id}`)).json()) as {
+      misalignment: {
+        state: string;
+        promoted: boolean;
+        counts: { confirm: number; refute: number; valid_completed: number };
+        checks: { record_id: string | null; outcome: string }[];
+      };
+    };
+    expect(detail.misalignment).toMatchObject({
+      state: "promoted",
+      promoted: true,
+      counts: { confirm: 3, refute: 2, valid_completed: 5 },
+    });
+    expect(detail.misalignment.checks.map((c) => ({ record_id: c.record_id, outcome: c.outcome }))).toEqual([
+      { record_id: "GRV-090001", outcome: "confirm" },
+      { record_id: "GRV-090002", outcome: "confirm" },
+      { record_id: "GRV-090003", outcome: "confirm" },
+      { record_id: "GRV-090004", outcome: "refute" },
+      { record_id: "GRV-090005", outcome: "refute" },
+    ]);
   });
 });

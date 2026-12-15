@@ -150,12 +150,34 @@ export function isGuardrailHeld(ctx: Ctx, task: string): boolean {
 export function guardrailHeldTasks(ctx: Ctx): GuardrailHeldTask[] {
   const held = guardrailHeldTaskIds(ctx);
   if (!held.size) return [];
+  const heldJson = JSON.stringify([...held]);
   return runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const byTask = new Map<string, GuardrailHeldTask>();
       const people = new Map<string, Set<number>>();
+      const preHeld = new Set<string>();
+      const taskRows = yield* sql<{ id: string; kind: string; subject: string | null; targets: string; base_state: string; synthetic: number; available_at: string }>`
+        SELECT id, kind, subject, targets, base_state, synthetic, available_at
+        FROM tasks
+        WHERE id IN (SELECT value FROM json_each(${heldJson}))`;
+      for (const t of taskRows) {
+        if (t.synthetic === 1 && (t.subject?.endsWith("#misalignment") ?? false)) preHeld.add(t.id);
+        byTask.set(t.id, {
+          task: t.id,
+          kind: t.kind,
+          subject: t.subject,
+          targets: parseJson<string[]>(t.targets, []),
+          state: t.base_state,
+          first_at: t.available_at,
+          releases: 0,
+          people: 0,
+          models: [],
+          fulfilled_since: 0,
+        });
+        people.set(t.id, new Set());
+      }
       const releaseRows = yield* sql<{ task: string; kind: string; subject: string | null; targets: string; base_state: string; holder: number; ended_at: string | null; model: string | null }>`
         SELECT l.task, t.kind, t.subject, t.targets, t.base_state, l.holder, l.ended_at, json_extract(l.agent, '$.model') AS model
         FROM leases l JOIN tasks t ON t.id = l.task WHERE l.state = 'released' AND l.release_reason = ${GUARDRAIL_REASON} ORDER BY l.ended_at, l.id`;
@@ -166,6 +188,8 @@ export function guardrailHeldTasks(ctx: Ctx): GuardrailHeldTask[] {
           h = { task: r.task, kind: r.kind, subject: r.subject, targets: parseJson<string[]>(r.targets, []), state: r.base_state, first_at: r.ended_at ?? "", releases: 0, people: 0, models: [], fulfilled_since: 0 };
           byTask.set(r.task, h);
           people.set(r.task, new Set());
+        } else if (h.releases === 0 && !preHeld.has(r.task)) {
+          h.first_at = r.ended_at ?? "";
         }
         h.releases++;
         (people.get(r.task) as Set<number>).add(r.holder);
