@@ -15,9 +15,27 @@ export class FrontMatterError extends Error {
   }
 }
 
+/**
+ * Bun's native YAML 1.2 parser misparsed unquoted line ranges (e.g. `lines: 298-309` -> `298`) and some
+ * mappings in Bun 1.3.x. Require Bun >= 1.4.0 before enabling the native fast path; older versions fall back
+ * cleanly to the `yaml` npm parser.
+ */
+export function isBunYamlVersionSupported(version: string | undefined): boolean {
+  if (!version) return false;
+  const match = /^(\d+)\.(\d+)/.exec(version.trim());
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 1 || (major === 1 && minor >= 4);
+}
+
+const bunGlobal = (globalThis as {
+  Bun?: { version?: string; YAML?: { parse?: (s: string) => unknown } };
+}).Bun;
+
 const bunYamlParse: ((s: string) => unknown) | undefined =
-  typeof (globalThis as { Bun?: { YAML?: { parse?: (s: string) => unknown } } }).Bun?.YAML?.parse === "function"
-    ? (globalThis as unknown as { Bun: { YAML: { parse: (s: string) => unknown } } }).Bun.YAML.parse
+  isBunYamlVersionSupported(bunGlobal?.version) && typeof bunGlobal?.YAML?.parse === "function"
+    ? bunGlobal.YAML.parse
     : undefined;
 
 // Reusable flat buffer for zero-allocation duplicate-key checking: triples of (indent, keyStart, keyEnd).
