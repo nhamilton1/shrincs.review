@@ -184,4 +184,23 @@ describe("API event-loop unfreeze & startup rollback protections", () => {
     expect(reversals).toEqual([]);
     db.close();
   });
+
+  it("createApp skips startup settleLedger when contentSync is configured so initial sync runs first", () => {
+    const db = openDb(":memory:");
+    const clock = new FakeClock();
+    const gh = new FakeGitHub();
+    const secrets = { internalHmacKey: "h", addressHashKey: "a", botRequestKey: "b" };
+    createApp({
+      db,
+      clock,
+      github: gh,
+      repoRoot: FIXTURE,
+      config: defaultConfig(),
+      secrets,
+      policy: POLICY,
+      contentSync: { trigger: (sha) => ({ scheduled: true, sha: sha ?? null }) },
+    });
+    expect(all(db, "SELECT * FROM ledger")).toEqual([]);
+    db.close();
+  });
 });

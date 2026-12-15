@@ -694,8 +694,8 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
       settleAnsweredTasks(ctx, requestId, actor);
     }
   }));
-  if (opts.settle !== false) res.ledger_posted = settleLedger(ctx, repo, requestId);
   if (ctx.autoReview) tx(ctx.db, () => enqueueFromImport(ctx, repo, requestId));
+  if (opts.settle !== false) res.ledger_posted = settleLedger(ctx, repo, requestId);
   tx(ctx.db, () => refreshAllTiers(ctx, requestId));
   return res;
 }

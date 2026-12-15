@@ -329,9 +329,20 @@ export function settleLedger(ctx: Ctx, repo: RepoContent, requestId: string): nu
       }),
     );
     const posted = postedDrafts(rows).filter(isSettled);
+    const pendingAutoReview = new Set(
+      runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* sql<{ object: string }>`SELECT DISTINCT object FROM auto_review_jobs WHERE state IN ('queued', 'dispatched')`;
+        }),
+      ).map((r) => r.object),
+    );
+    const activeDesired = pendingAutoReview.size > 0 ? desired.filter((d) => !pendingAutoReview.has(d.subject)) : desired;
+    const activePosted = pendingAutoReview.size > 0 ? posted.filter((d) => !pendingAutoReview.has(d.subject)) : posted;
     let standing: Set<string> | undefined;
     const stands = (d: LedgerDraft) => (standing ??= standingKeys(ctx, repo)).has(ledgerKey(d));
-    const delta = reconcileLedger(posted, desired, pp.version, { stands });
+    const delta = reconcileLedger(activePosted, activeDesired, pp.version, { stands });
     const agentOf = agentLookup(repo);
     const bySeq = new Map(rows.map((r) => [r.seq, r]));
     const revIndex = buildReversalIndex(rows);

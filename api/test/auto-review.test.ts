@@ -698,4 +698,86 @@ describe("two-stage cumulative swarm + Claude review & scaling guards (2026-12-1
     const failed = all<{ state: string }>(s2.env.ctx.db, "SELECT state FROM auto_review_jobs WHERE state = 'auto-review-failed'");
     expect(failed).toHaveLength(1);
   });
+
+  it("freezes settlement for a previously invalid-designated finding while a re-queued auto-review job is pending", async () => {
+    const s = setup(undefined, { minSwarm: 2 });
+    const repo = s.env.ctx.repo!;
+    const bundle = repo.findings.find((b) => b.finding.data.id === "FND-000004")!;
+    const base = bundle.reviews[0]!;
+    // Add a 2nd swarm review so FND-000004 reaches auto_review_min_swarm_reviews (2) and gets designated invalid.
+    const secondReview: RecordFile<ReviewFrontMatter> = {
+      ...base,
+      path: base.path.replace("REV-000007", "REV-000902"),
+      body: "Second independent swarm review.",
+      data: { ...base.data, id: "REV-000902", authors: [9000003], lease: "LSE-000902", created: "2026-12-02", updated: "2026-12-02" },
+    };
+    bundle.reviews = [...bundle.reviews, secondReview];
+    importRepo(s.env.ctx, "import-2", "system:import", repo);
+    await dispatch(s.env.ctx);
+    const job1 = s.jobs.find((j) => j.object === "FND-000004")!;
+    expect(job1).toBeDefined();
+    await runJob(s.env, job1, [verdict(job1, { verdict: "invalid", severity: null })]);
+    expect(outcome(s.env).state).toBe("refuted");
+
+    const ledgerRows = () =>
+      all<{ seq: number; person: number; centipoints: number; event: string; subject: string }>(
+        s.env.ctx.db,
+        "SELECT seq, person, centipoints, event, subject FROM ledger WHERE subject = 'FND-000004' ORDER BY seq",
+      );
+    const before = ledgerRows();
+    expect(before.length).toBeGreaterThan(0);
+
+    // Import a new supporting review onto the previously invalid-designated finding.
+    const inWindow = new Date(Date.parse(designationAt(s.env)) + 2 * 86_400_000).toISOString().slice(0, 10);
+    const newReviewer = 9000001;
+    const thirdReview: RecordFile<ReviewFrontMatter> = {
+      ...base,
+      path: base.path.replace("REV-000007", "REV-000901"),
+      data: {
+        ...base.data,
+        id: "REV-000901",
+        authors: [newReviewer],
+        lease: "LSE-000901",
+        created: inWindow,
+        updated: inWindow,
+      },
+    };
+    bundle.reviews = [...bundle.reviews, thirdReview];
+
+    importRepo(s.env.ctx, "new-review-import", "system:import", repo);
+
+    // A new auto-review job must be queued for FND-000004 before settlement runs.
+    const queuedJobs = all<{ id: string; state: string }>(
+      s.env.ctx.db,
+      "SELECT id, state FROM auto_review_jobs WHERE object = 'FND-000004' AND state = 'queued'",
+    );
+    expect(queuedJobs).toHaveLength(1);
+
+    // Zero new review-mismatched or reversal rows may be emitted while the job is queued.
+    const afterImport = ledgerRows();
+    expect(afterImport).toEqual(before);
+    expect(afterImport.filter((r) => r.person === newReviewer && r.event === "review-mismatched")).toEqual([]);
+    expect(afterImport.filter((r) => r.event === "reversal")).toEqual([]);
+
+    // Dispatching the job keeps settlement frozen while the job is in-flight ('dispatched').
+    await dispatch(s.env.ctx);
+    const dispatchedJobs = all<{ id: string; state: string }>(
+      s.env.ctx.db,
+      "SELECT id, state FROM auto_review_jobs WHERE object = 'FND-000004' AND state = 'dispatched'",
+    );
+    expect(dispatchedJobs).toHaveLength(1);
+    expect(confirmOrResettle(s.env)).toBe(0);
+    expect(ledgerRows()).toEqual(before);
+
+    // Once applyResult completes with a new valid designation, settlement unfreezes and posts cleanly.
+    const job2 = s.jobs.find((j) => j.job_id === dispatchedJobs[0]!.id)!;
+    expect(job2).toBeDefined();
+    await runJob(s.env, job2, [verdict(job2, { verdict: "valid", severity: "medium" })]);
+    expect(outcome(s.env).state).toBe("accepted");
+    const afterApply = ledgerRows();
+    expect(afterApply.length).toBeGreaterThan(before.length);
+    // The new supporting reviewer was never penalized with review-mismatched and is now rewarded.
+    expect(afterApply.filter((r) => r.person === newReviewer && r.event === "review-mismatched")).toEqual([]);
+    expect(afterApply.some((r) => r.person === newReviewer && r.centipoints > 0)).toBe(true);
+  });
 });

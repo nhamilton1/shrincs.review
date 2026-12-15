@@ -205,7 +205,7 @@ export function createApp(deps: Deps): App {
     ctx.repo = deps.repo;
   } else {
     importRepo(ctx, "startup", "system:import", deps.repo ?? undefined, {
-      settle: !isSupersededBootSha(ctx.db, deps.bootSha),
+      settle: !deps.contentSync && !isSupersededBootSha(ctx.db, deps.bootSha),
     });
   }
   const ipLimiter = new RateLimiter();
