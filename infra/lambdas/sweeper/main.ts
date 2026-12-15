@@ -20,7 +20,7 @@ import { BaseBranchMissingError, GitHubClient } from "../lib/github.ts";
 import { runHttpClient } from "../lib/http-attempt.ts";
 import type { FetchLike, FunctionInvoker, ObjectStore, SecretStore, TokenSource } from "../lib/ports.ts";
 import { TaskApiClient } from "../lib/task-api.ts";
-import { extractTarGz } from "../lib/tar.ts";
+import { extractTarGzEffect } from "../lib/tar.ts";
 import { Sweeper, type SweepResult } from "./handler.ts";
 import type { SweepCheckRun, SweepDiscussion, SweepPull, SweeperConfig, SweeperGithubPort } from "./ports.ts";
 
@@ -219,11 +219,14 @@ export const loadMainArchiveEffect = Effect.fn("sweeper.loadMainArchive")(
         );
         const readArchive = Effect.scoped(
           Effect.gen(function* () {
+            const downloadArchive = typeof gh.downloadArchiveEffect === "function"
+              ? gh.downloadArchiveEffect(sha)
+              : Effect.tryPromise({
+                  try: () => gh.downloadArchive(sha),
+                  catch: (error) => error,
+                });
             const archive = yield* Effect.acquireRelease(
-              Effect.tryPromise({
-                try: () => gh.downloadArchive(sha),
-                catch: (error) => error,
-              }),
+              downloadArchive,
               (downloaded, exit) => Effect.sync(() => {
                 if (Exit.isFailure(exit)) {
                   void downloaded.body.cancel().catch(() => {});
@@ -231,10 +234,7 @@ export const loadMainArchiveEffect = Effect.fn("sweeper.loadMainArchive")(
               }),
               { interruptible: true },
             );
-            yield* Effect.tryPromise({
-              try: () => extractTarGz(archive.body, acquiredDir),
-              catch: (error) => error,
-            });
+            yield* extractTarGzEffect(archive.body, acquiredDir);
             const issues: Issue[] = []; // malformed records are skipped, not fatal (CI rejects them at PR time)
             return yield* Effect.try({
               try: () => ({ sha, repo: loadRepo(acquiredDir, issues), policy: loadPolicy(acquiredDir) }),
@@ -262,10 +262,12 @@ export function makeSweeperHandlerEffect(env: Record<string, string | undefined>
   const branch = e.DEFAULT_BRANCH ?? "main";
 
   const loadMainEffect = Effect.fn("sweeper.loadMain")(function* (gh: GitHubClient) {
-    const sha = yield* Effect.tryPromise({
-      try: () => gh.getBranchSha(branch), // BaseBranchMissingError until main exists (ADR 5062)
-      catch: (error) => error,
-    });
+    const sha = yield* (typeof gh.getBranchShaEffect === "function"
+      ? gh.getBranchShaEffect(branch) // BaseBranchMissingError until main exists (ADR 5062)
+      : Effect.tryPromise({
+          try: () => gh.getBranchSha(branch),
+          catch: (error) => error,
+        }));
     return yield* loadMainArchiveEffect(gh, sha, ports.scratchDir);
   });
 

@@ -2,6 +2,7 @@
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -14,6 +15,8 @@ import { AnonymousTokenSource } from "../lib/broker-client.ts";
 import { makeLogger, silentLogger } from "../lib/env.ts";
 import { FakeInvoker, MemoryObjectStore, StaticSecrets, fakeFetch, jsonResponse } from "../lib/fakes.ts";
 import { BaseBranchMissingError, BudgetExhaustedError, GitHubClient, GitHubError, RateLimitedError } from "../lib/github.ts";
+import type { FetchLike } from "../lib/ports.ts";
+import { extractTarGz } from "../lib/tar.ts";
 import { writeTar } from "../result-collector/result.ts";
 import {
   DEFAULT_LAMBDA_DEADLINE_MS,
@@ -120,13 +123,28 @@ describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
     }
   });
 
-  it("removes scratch dir and propagates interruption when interrupted during archive download", async () => {
+  it("aborts in-flight archive download before removing scratch dir on interruption", async () => {
     const scratchDir = makeScratchDir();
+    const events: string[] = [];
     const started = Latch.makeUnsafe(false);
-    const gh = makeGh(fakeFetch());
-    vi.spyOn(gh, "downloadArchive").mockImplementation(() => {
+    const fetchFn: FetchLike = (_url, init) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        events.push("fetch.abort");
+        reject(init.signal?.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+      }, { once: true });
       started.openUnsafe();
-      return new Promise(() => {});
+    });
+    const gh = new GitHubClient({
+      repo: REPO,
+      baseUrl: GH,
+      tokens: new AnonymousTokenSource(),
+      fetch: fetchFn,
+      maxRetries: 0,
+    });
+    const realRmSync = rmSync;
+    vi.mocked(rmSync).mockImplementationOnce((path, options) => {
+      events.push("rmSync");
+      realRmSync(path, options);
     });
 
     await runWithTestClock(Effect.gen(function* () {
@@ -140,25 +158,71 @@ describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
       if (Exit.isFailure(exit)) {
         expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true);
       }
+      expect(events).toEqual(["fetch.abort", "rmSync"]);
       expect(readdirSync(scratchDir)).toEqual([]);
     }));
   });
 
-  it("removes scratch dir and propagates interruption when interrupted during stalled tar extraction", async () => {
+  it("destroys stalled extraction stream and stops writes before scratch dir cleanup on interruption", async () => {
     const scratchDir = makeScratchDir();
-    const pulling = Latch.makeUnsafe(false);
+    const tarball = gzipSync(writeTar([
+      ["repo/first.bin", randomBytes(64 * 1024)],
+      ["repo/second.bin", randomBytes(64 * 1024)],
+    ]));
+    const splitAt = Math.floor(tarball.length / 2);
+    const firstChunk = new Uint8Array(tarball.subarray(0, splitAt));
+    const secondChunk = new Uint8Array(tarball.subarray(splitAt));
+
+    const events: string[] = [];
+    const pullingSecond = Latch.makeUnsafe(false);
+    let pulls = 0;
+    let cancelled = false;
+    let cancelReason: unknown;
+    let releaseStalledPull: (() => void) | undefined;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+
     const body = new ReadableStream<Uint8Array>({
-      pull() {
-        pulling.openUnsafe();
-        return new Promise<void>(() => {});
+      start(controller) {
+        streamController = controller;
+      },
+      pull(controller) {
+        pulls++;
+        if (pulls === 1) {
+          controller.enqueue(firstChunk);
+          return;
+        }
+        pullingSecond.openUnsafe();
+        return new Promise<void>((resolve) => {
+          releaseStalledPull = () => {
+            try {
+              controller.enqueue(secondChunk);
+              controller.close();
+            } catch {
+              // Stream is already cancelled/closed after abort.
+            }
+            resolve();
+          };
+        });
+      },
+      cancel(reason) {
+        cancelled = true;
+        cancelReason = reason;
+        events.push("stream.cancel");
       },
     }, { highWaterMark: 0 });
+
     const gh = makeGh(fakeFetch());
-    vi.spyOn(gh, "downloadArchive").mockResolvedValue({ body, length: undefined });
+    const downloadSpy = vi.spyOn(gh, "downloadArchiveEffect").mockReturnValue(Effect.succeed({ body, length: tarball.length }));
+    const realRmSync = rmSync;
+    vi.mocked(rmSync).mockImplementationOnce((path, options) => {
+      events.push("rmSync");
+      realRmSync(path, options);
+    });
 
     await runWithTestClock(Effect.gen(function* () {
       const fiber = yield* Effect.forkChild(loadMainArchiveEffect(gh, SHA, scratchDir));
-      yield* pulling.await;
+      yield* pullingSecond.await;
+      expect(downloadSpy).toHaveBeenCalledWith(SHA);
       expect(readdirSync(scratchDir)).toEqual([expect.stringMatching(`^sweeper-${SHA}-`)]);
 
       yield* Fiber.interrupt(fiber);
@@ -167,8 +231,85 @@ describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
       if (Exit.isFailure(exit)) {
         expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true);
       }
+      expect(cancelled).toBe(true);
+      expect(cancelReason).toBeInstanceOf(Error);
+      expect(events).toEqual(["stream.cancel", "rmSync"]);
       expect(readdirSync(scratchDir)).toEqual([]);
     }));
+
+    // Even if the stalled producer later tries to emit more chunks, no files are written into the deleted scratch dir.
+    releaseStalledPull?.();
+    expect(() => streamController?.enqueue(secondChunk)).toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(readdirSync(scratchDir)).toEqual([]);
+  });
+
+  it("falls back to Promise-based downloadArchive when downloadArchiveEffect is unavailable", async () => {
+    const scratchDir = makeScratchDir();
+    const tarball = minimalMainTarGz();
+    const promiseOnlyGh = {
+      downloadArchive: vi.fn(async (sha: string) => {
+        expect(sha).toBe(SHA);
+        return {
+          body: new Response(new Uint8Array(tarball)).body!,
+          length: tarball.length,
+        };
+      }),
+    } as unknown as GitHubClient;
+
+    const loaded = await Effect.runPromise(loadMainArchiveEffect(promiseOnlyGh, SHA, scratchDir));
+    expect(loaded.sha).toBe(SHA);
+    expect(loaded.policy.paths.platform).toEqual(["infra/**"]);
+    expect(readdirSync(scratchDir)).toEqual([]);
+  });
+
+  it("extractTarGz stops pulling and writes nothing when aborted before or during extraction", async () => {
+    const scratchDir = makeScratchDir();
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("pre-aborted"));
+    let pulledPre = 0;
+    const preSource = {
+      async *[Symbol.asyncIterator]() {
+        pulledPre++;
+        yield minimalMainTarGz();
+      },
+    };
+    await expect(extractTarGz(preSource, scratchDir, undefined, undefined, undefined, preAborted.signal)).rejects.toThrow("pre-aborted");
+    expect(pulledPre).toBe(0);
+    expect(readdirSync(scratchDir)).toEqual([]);
+
+    const midController = new AbortController();
+    const written: string[] = [];
+    let closed = false;
+    let releaseWait!: () => void;
+    const stalled = Latch.makeUnsafe(false);
+    const midSource = {
+      async *[Symbol.asyncIterator]() {
+        try {
+          stalled.openUnsafe();
+          await new Promise<void>((resolve) => { releaseWait = resolve; });
+          yield minimalMainTarGz();
+        } finally {
+          closed = true;
+        }
+      },
+    };
+    const extraction = extractTarGz(
+      midSource,
+      scratchDir,
+      undefined,
+      undefined,
+      (abs) => void written.push(abs),
+      midController.signal,
+    );
+    await Effect.runPromise(stalled.await);
+    midController.abort();
+    await expect(extraction).rejects.toMatchObject({ name: "AbortError" });
+    releaseWait();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(closed).toBe(true);
+    expect(written).toEqual([]);
+    expect(readdirSync(scratchDir)).toEqual([]);
   });
 });
 
