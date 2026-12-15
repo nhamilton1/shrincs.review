@@ -37,14 +37,19 @@ export interface Viewer {
 
 export interface GitHubClient {
   startDeviceFlow(signal?: AbortSignal): Promise<DeviceFlowStart>;
+  startDeviceFlowEffect?(): Effect.Effect<DeviceFlowStart, ApiError>;
   pollDeviceFlow(deviceCode: string, signal?: AbortSignal): Promise<DeviceFlowPoll>;
+  pollDeviceFlowEffect?(deviceCode: string): Effect.Effect<DeviceFlowPoll, ApiError>;
   /** Browser web flow (maintainers, badge confirmations): authorize URL for a given state value. */
   webAuthorizeUrl(state: string): string;
   exchangeWebCode(code: string, signal?: AbortSignal): Promise<{ token: string } | null>;
+  exchangeWebCodeEffect?(code: string): Effect.Effect<{ token: string } | null, ApiError>;
   /** GraphQL viewer query with contributionsCollection over the given window. The token is discarded after. */
   fetchViewer(token: string, from: Date, to: Date, signal?: AbortSignal): Promise<Viewer>;
+  fetchViewerEffect?(token: string, from: Date, to: Date): Effect.Effect<Viewer, ApiError>;
   /** Public data for a known login (Recheck tier), with a server-side read credential and no user token (ADR 4004). */
   fetchUser(login: string, from: Date, to: Date, signal?: AbortSignal): Promise<Viewer>;
+  fetchUserEffect?(login: string, from: Date, to: Date): Effect.Effect<Viewer, ApiError>;
 }
 
 export const GITHUB_TIMEOUT_MS = 10_000;
@@ -156,6 +161,11 @@ const decodeViewer = Effect.fn("GitHub.decodeViewer")(function* (response: typeo
   return { databaseId: v.databaseId, login: v.login, createdAt: v.createdAt, contributionsByMonth: byMonth };
 });
 
+// Stateless module-scoped FetchHttpClient; Fetch and TracerPropagationEnabled are provided per request.
+const fetchHttpClient = HttpClient.withScope(
+  Effect.runSync(Effect.provide(HttpClient.HttpClient, FetchHttpClient.layer)),
+);
+
 /** Production client against github.com (sign-in App 0). */
 export class HttpGitHubClient implements GitHubClient {
   private readonly shutdownSignal?: AbortSignal;
@@ -175,17 +185,38 @@ export class HttpGitHubClient implements GitHubClient {
     this.fetchFn = transport ? (url, init) => transport(String(url), init) : fetch;
   }
 
-  private async run<A>(
-    program: Effect.Effect<A, GitHubRequestError | GitHubLookupError, HttpClient.HttpClient>, signal?: AbortSignal,
-  ): Promise<A> {
-    if (this.shutdownSignal) signal = signal ? AbortSignal.any([signal, this.shutdownSignal]) : this.shutdownSignal;
-    if (signal?.aborted) throw new ApiError("unavailable", "request-aborted");
-    return Effect.runPromise(program.pipe(
-      Effect.provide(FetchHttpClient.layer),
+  private runEffect<A>(
+    program: Effect.Effect<A, GitHubRequestError | GitHubLookupError>,
+  ): Effect.Effect<A, ApiError> {
+    const shutdown = this.shutdownSignal;
+    const execute = program.pipe(
       Effect.provideService(FetchHttpClient.Fetch, this.fetchFn),
       Effect.provideService(HttpClient.TracerPropagationEnabled, false),
       Effect.mapError(toApiError),
-    ), { signal }).catch((error: unknown) => {
+    );
+    if (!shutdown) return execute;
+    return Effect.suspend(() => {
+      if (shutdown.aborted) return Effect.fail(new ApiError("unavailable", "request-aborted"));
+      const aborted = Effect.callback<never, ApiError>((resume) => {
+        const onAbort = () => resume(Effect.fail(new ApiError("unavailable", "request-aborted")));
+        if (shutdown.aborted) {
+          onAbort();
+          return;
+        }
+        shutdown.addEventListener("abort", onAbort, { once: true });
+        return Effect.sync(() => shutdown.removeEventListener("abort", onAbort));
+      });
+      return Effect.raceFirst(aborted, execute).pipe(
+        Effect.catch((error) => Effect.fail(shutdown.aborted ? new ApiError("unavailable", "request-aborted") : error)),
+        Effect.flatMap((result) => shutdown.aborted ? Effect.fail(new ApiError("unavailable", "request-aborted")) : Effect.succeed(result)),
+      );
+    });
+  }
+
+  private async runPromise<A>(effect: Effect.Effect<A, ApiError>, signal?: AbortSignal): Promise<A> {
+    if (this.shutdownSignal) signal = signal ? AbortSignal.any([signal, this.shutdownSignal]) : this.shutdownSignal;
+    if (signal?.aborted) throw new ApiError("unavailable", "request-aborted");
+    return Effect.runPromise(effect, { signal }).catch((error: unknown) => {
       if (signal?.aborted) throw new ApiError("unavailable", "request-aborted");
       throw error;
     });
@@ -194,8 +225,7 @@ export class HttpGitHubClient implements GitHubClient {
   private postJson<A>(operation: keyof typeof endpoints, body: unknown, schema: Schema.Decoder<A>, token?: string) {
     const failure = (reason: GitHubRequestError["reason"]) => new GitHubRequestError({ operation, reason });
     return Effect.gen(function* () {
-      const client = HttpClient.withScope(yield* HttpClient.HttpClient);
-      const response = yield* client.post(endpoints[operation], {
+      const response = yield* fetchHttpClient.post(endpoints[operation], {
         headers: token === undefined ? { Accept: "application/json" } : { Authorization: `bearer ${token}` },
         body: HttpBody.raw(JSON.stringify(body), { contentType: "application/json" }),
       }).pipe(Effect.mapError((error) => failure(timedOut(error.cause) ? "timeout" : "network")));
@@ -215,12 +245,16 @@ export class HttpGitHubClient implements GitHubClient {
     );
   }
 
-  startDeviceFlow(signal?: AbortSignal): Promise<DeviceFlowStart> {
-    return this.run(this.postJson("device-start", { client_id: this.clientId }, DeviceStart), signal);
+  startDeviceFlowEffect(): Effect.Effect<DeviceFlowStart, ApiError> {
+    return this.runEffect(this.postJson("device-start", { client_id: this.clientId }, DeviceStart));
   }
 
-  pollDeviceFlow(deviceCode: string, signal?: AbortSignal): Promise<DeviceFlowPoll> {
-    return this.run(this.postJson(
+  startDeviceFlow(signal?: AbortSignal): Promise<DeviceFlowStart> {
+    return this.runPromise(this.startDeviceFlowEffect(), signal);
+  }
+
+  pollDeviceFlowEffect(deviceCode: string): Effect.Effect<DeviceFlowPoll, ApiError> {
+    return this.runEffect(this.postJson(
       "device-poll",
       { client_id: this.clientId, device_code: deviceCode, grant_type: "urn:ietf:params:oauth:grant-type:device_code" },
       TokenResponse,
@@ -231,7 +265,11 @@ export class HttpGitHubClient implements GitHubClient {
       if (j.error === "access_denied") return Effect.succeed({ status: "denied" });
       if (j.error && DEVICE_EXPIRED_ERRORS.has(j.error)) return Effect.succeed({ status: "expired" });
       return Effect.fail(new GitHubRequestError({ operation: "device-poll", reason: "unavailable" }));
-    })), signal);
+    })));
+  }
+
+  pollDeviceFlow(deviceCode: string, signal?: AbortSignal): Promise<DeviceFlowPoll> {
+    return this.runPromise(this.pollDeviceFlowEffect(deviceCode), signal);
   }
 
   webAuthorizeUrl(state: string): string {
@@ -242,8 +280,8 @@ export class HttpGitHubClient implements GitHubClient {
     return u.toString();
   }
 
-  exchangeWebCode(code: string, signal?: AbortSignal): Promise<{ token: string } | null> {
-    return this.run(this.postJson(
+  exchangeWebCodeEffect(code: string): Effect.Effect<{ token: string } | null, ApiError> {
+    return this.runEffect(this.postJson(
       "oauth-exchange",
       { client_id: this.clientId, client_secret: this.clientSecret, code, redirect_uri: this.callbackUrl },
       TokenResponse,
@@ -251,18 +289,30 @@ export class HttpGitHubClient implements GitHubClient {
       if (j.access_token) return Effect.succeed({ token: j.access_token });
       if (j.error && WEB_CODE_INVALID_ERRORS.has(j.error)) return Effect.succeed(null);
       return Effect.fail(new GitHubRequestError({ operation: "oauth-exchange", reason: "unavailable" }));
-    })), signal);
+    })));
+  }
+
+  exchangeWebCode(code: string, signal?: AbortSignal): Promise<{ token: string } | null> {
+    return this.runPromise(this.exchangeWebCodeEffect(code), signal);
+  }
+
+  fetchUserEffect(login: string, from: Date, to: Date): Effect.Effect<Viewer, ApiError> {
+    return this.runEffect(readToken(this.appToken).pipe(
+      Effect.timeoutOrElse({ duration: this.timeoutMs, orElse: () => new GitHubLookupError({ reason: "github-app-credential-unavailable" }) }),
+      Effect.flatMap((token) => this.query(token, from, to, login)),
+    ));
   }
 
   fetchUser(login: string, from: Date, to: Date, signal?: AbortSignal): Promise<Viewer> {
-    return this.run(readToken(this.appToken).pipe(
-      Effect.timeoutOrElse({ duration: this.timeoutMs, orElse: () => new GitHubLookupError({ reason: "github-app-credential-unavailable" }) }),
-      Effect.flatMap((token) => this.query(token, from, to, login)),
-    ), signal);
+    return this.runPromise(this.fetchUserEffect(login, from, to), signal);
   }
 
-  async fetchViewer(token: string, from: Date, to: Date, signal?: AbortSignal): Promise<Viewer> {
-    return this.run(this.query(token, from, to), signal);
+  fetchViewerEffect(token: string, from: Date, to: Date): Effect.Effect<Viewer, ApiError> {
+    return this.runEffect(this.query(token, from, to));
+  }
+
+  fetchViewer(token: string, from: Date, to: Date, signal?: AbortSignal): Promise<Viewer> {
+    return this.runPromise(this.fetchViewerEffect(token, from, to), signal);
   }
 
   private query(token: string, from: Date, to: Date, login?: string) {
@@ -277,4 +327,23 @@ export class HttpGitHubClient implements GitHubClient {
       token,
     ).pipe(Effect.flatMap((response) => decodeViewer(response, login)));
   }
+}
+
+const HTTP_GITHUB_PROMISE_ADAPTERS = {
+  startDeviceFlow: HttpGitHubClient.prototype.startDeviceFlow,
+  pollDeviceFlow: HttpGitHubClient.prototype.pollDeviceFlow,
+  exchangeWebCode: HttpGitHubClient.prototype.exchangeWebCode,
+  fetchViewer: HttpGitHubClient.prototype.fetchViewer,
+  fetchUser: HttpGitHubClient.prototype.fetchUser,
+} as const;
+
+/** True when `github` exposes a native Effect method whose Promise adapter has not been spied on or overridden. */
+export function hasNativeGitHubEffect<K extends keyof typeof HTTP_GITHUB_PROMISE_ADAPTERS>(
+  github: GitHubClient,
+  method: K,
+): boolean {
+  const effectMethod = `${method}Effect` as `${K}Effect`;
+  if (typeof github[effectMethod] !== "function") return false;
+  if (github instanceof HttpGitHubClient && github[method] !== HTTP_GITHUB_PROMISE_ADAPTERS[method]) return false;
+  return true;
 }

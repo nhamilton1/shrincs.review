@@ -6,6 +6,7 @@ import { SqlClient } from "effect/sql";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { getMeta, setMeta, tx, type SyncTxResult } from "./db.ts";
+import { hasNativeGitHubEffect } from "./github.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
 import { ApiError, DAY, HOUR, MIN, addMs, iso, randomToken, safeEqual, sha256, utcDay } from "./util.ts";
@@ -176,6 +177,37 @@ function authTransaction<A>(ctx: Ctx, cancellation: AuthCancellation | undefined
   });
 }
 
+const requestAborted = () => Effect.fail(new ApiError("unavailable", "request-aborted"));
+
+const awaitAbortSignal = (signal: AbortSignal): Effect.Effect<never, ApiError> =>
+  Effect.callback<never, ApiError>((resume) => {
+    const onAbort = () => resume(requestAborted());
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    return Effect.sync(() => signal.removeEventListener("abort", onAbort));
+  });
+
+/** Run a native GitHub Effect directly under request/shutdown cancellation without a Promise round-trip. */
+export const runGitHubEffect = Effect.fnUntraced(function* <A>(
+  cancellation: AuthCancellation | undefined,
+  effect: Effect.Effect<A, ApiError>,
+) {
+  const transport = effect.pipe(Effect.mapError(authError));
+  if (!cancellation) return yield* transport;
+  const { signal, shutdown } = cancellation;
+  if (signal.aborted || shutdown.aborted) return yield* requestAborted();
+  const abortSignal = signal === shutdown ? shutdown : AbortSignal.any([signal, shutdown]);
+  const stopped = awaitAbortSignal(abortSignal);
+  const result = yield* Effect.raceFirst(stopped, transport).pipe(
+    Effect.catch((error) => Effect.fail(abortSignal.aborted ? new ApiError("unavailable", "request-aborted") : error)),
+  );
+  if (abortSignal.aborted) return yield* requestAborted();
+  return result;
+});
+
 /** Race only the transport. A late result must never own a SQLite continuation. */
 export const githubRequestEffect = Effect.fnUntraced(function* <A>(
   cancellation: AuthCancellation | undefined, request: (signal: AbortSignal) => Promise<A>,
@@ -186,13 +218,12 @@ export const githubRequestEffect = Effect.fnUntraced(function* <A>(
   });
   if (!cancellation) return yield* transport;
   const { signal, shutdown } = cancellation;
-  const aborted = () => Effect.fail(new ApiError("unavailable", "request-aborted"));
-  if (signal.aborted || shutdown.aborted) return yield* aborted();
+  if (signal.aborted || shutdown.aborted) return yield* requestAborted();
   // Register first, even if the transport triggers shutdown synchronously. Interrupting
   // this wait removes the listener; a client disconnect alone only signals the transport.
-  const stopped = Effect.promise((signal) => once(shutdown, "abort", { signal })).pipe(Effect.flatMap(aborted));
+  const stopped = Effect.promise((signal) => once(shutdown, "abort", { signal })).pipe(Effect.flatMap(requestAborted));
   const result = yield* Effect.raceFirst(stopped, transport);
-  if (shutdown.aborted) return yield* aborted();
+  if (shutdown.aborted) return yield* requestAborted();
   return result;
 });
 
@@ -203,7 +234,9 @@ export function awaitGitHub<A>(cancellation: AuthCancellation | undefined, reque
 
 /** Store the device flow and its redacted audit entry together. */
 export const deviceStartEffect = Effect.fnUntraced(function* (ctx: Ctx, requestId: string, cancellation?: AuthCancellation) {
-  const d = yield* githubRequestEffect(cancellation, (signal) => ctx.github.startDeviceFlow(signal));
+  const d = hasNativeGitHubEffect(ctx.github, "startDeviceFlow")
+    ? yield* runGitHubEffect(cancellation, ctx.github.startDeviceFlowEffect!())
+    : yield* githubRequestEffect(cancellation, (signal) => ctx.github.startDeviceFlow(signal));
   const poll = `shr_pt_${randomToken()}`;
   const now = ctx.now();
   const pollHash = sha256(poll);
@@ -305,7 +338,9 @@ export const devicePollEffect = Effect.fnUntraced(function* (ctx: Ctx, pollToken
   // GitHub may consume the code as soon as we dispatch. Only forced shutdown
   // may cancel the exchange or viewer lookup before we save the replay.
   const shutdownOnly = cancellation && { signal: cancellation.shutdown, shutdown: cancellation.shutdown };
-  const r = yield* githubRequestEffect(shutdownOnly, (signal) => ctx.github.pollDeviceFlow(flow.device_code, signal));
+  const r = hasNativeGitHubEffect(ctx.github, "pollDeviceFlow")
+    ? yield* runGitHubEffect(shutdownOnly, ctx.github.pollDeviceFlowEffect!(flow.device_code))
+    : yield* githubRequestEffect(shutdownOnly, (signal) => ctx.github.pollDeviceFlow(flow.device_code, signal));
   if (r.status === "pending") return { status: 200, body: { status: "pending", interval: flow.interval } };
   if (r.status === "slow_down") {
     runSqlSync(
@@ -340,8 +375,10 @@ export function devicePoll(...args: Parameters<typeof devicePollEffect>): Promis
 /** Exchange a GitHub user token for a project session. The GitHub token goes out of scope here (discarded). */
 export const signInEffect = Effect.fnUntraced(function* (ctx: Ctx, githubToken: string, channel: Channel, requestId: string, pollHash?: string, cancellation?: AuthCancellation) {
   const now = ctx.now();
-  const viewer = yield* githubRequestEffect(cancellation, (signal) =>
-    ctx.github.fetchViewer(githubToken, new Date(now.getTime() - 365 * DAY), now, signal));
+  const from = new Date(now.getTime() - 365 * DAY);
+  const viewer = hasNativeGitHubEffect(ctx.github, "fetchViewer")
+    ? yield* runGitHubEffect(cancellation, ctx.github.fetchViewerEffect!(githubToken, from, now))
+    : yield* githubRequestEffect(cancellation, (signal) => ctx.github.fetchViewer(githubToken, from, now, signal));
   const bar = entryBar(ctx, viewer, now);
   return yield* authTransaction(ctx, cancellation, () => {
     if (pollHash) {
@@ -548,8 +585,10 @@ export const recheckTierEffect = Effect.fnUntraced(function* (ctx: Ctx, person: 
     const tomorrow = new Date(`${today}T00:00:00.000Z`).getTime() + DAY;
     return yield* Effect.fail(new ApiError("rate-limited", "recheck-tier-1-per-day", Math.ceil((tomorrow - now.getTime()) / 1000)));
   }
-  const v = yield* githubRequestEffect(cancellation, (signal) =>
-    ctx.github.fetchUser(p.login, new Date(now.getTime() - 365 * DAY), now, signal));
+  const from = new Date(now.getTime() - 365 * DAY);
+  const v = hasNativeGitHubEffect(ctx.github, "fetchUser")
+    ? yield* runGitHubEffect(cancellation, ctx.github.fetchUserEffect!(p.login, from, now))
+    : yield* githubRequestEffect(cancellation, (signal) => ctx.github.fetchUser(p.login, from, now, signal));
   if (v.databaseId !== person) return yield* Effect.fail(new ApiError("invalid-input", "login-now-belongs-to-another-account"));
   const entryInputs = entryBar(ctx, v, ctx.now()).inputs;
   return yield* authTransaction(ctx, cancellation, () => {

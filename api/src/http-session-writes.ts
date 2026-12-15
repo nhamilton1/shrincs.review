@@ -5,8 +5,9 @@ import { HttpApi, HttpApiBuilder, HttpApiEndpoint as Endpoint, HttpApiGroup, Htt
 import { SqlClient } from "effect/sql";
 import {
   devicePollEffect, deviceStartEffect, githubRequestEffect, recheckTierEffect, refreshSession, revokeSession,
-  signInEffect, type Auth, type AuthCancellation,
+  runGitHubEffect, signInEffect, type Auth, type AuthCancellation,
 } from "./auth.ts";
+import { hasNativeGitHubEffect } from "./github.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
 import {
@@ -135,7 +136,9 @@ function makeSessions({ ctx, limiter, getRates, nowMs }: MutationEnv) {
           yield* sql`DELETE FROM meta WHERE key = ${key}`;
         }),
       );
-      const tok = yield* githubRequestEffect(cancellation, (signal) => ctx.github.exchangeWebCode(code, signal));
+      const tok = hasNativeGitHubEffect(ctx.github, "exchangeWebCode")
+        ? yield* runGitHubEffect(cancellation, ctx.github.exchangeWebCodeEffect!(code))
+        : yield* githubRequestEffect(cancellation, (signal) => ctx.github.exchangeWebCode(code, signal));
       if (!tok) return yield* Effect.fail(new ApiError("unauthenticated", "oauth-code-invalid"));
       return checkBrowser(yield* signInEffect(ctx, tok.token, "browser", rid, undefined, cancellation));
     }),
