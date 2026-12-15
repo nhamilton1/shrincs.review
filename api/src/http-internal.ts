@@ -1,9 +1,11 @@
+import { AUTO_REVIEW_VERDICTS, SEVERITIES } from "@shrincs/checker";
 import type { OrchestratorCredentialResponse } from "@shrincs/checker/internal-dto";
 import { HEADER_DELIVERY, HEADER_SIGNATURE, HEADER_SIGNATURE_V2, HEADER_TIMESTAMP } from "@shrincs/checker/internal-hmac";
 import { Context, Effect, Layer, Schema } from "effect";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint as Endpoint, HttpApiGroup } from "effect/http-api";
 import { SqlClient } from "effect/sql";
 import { createSession } from "./auth.ts";
+import { effectiveDesignations } from "./autoreview.ts";
 import type { Ctx } from "./context.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
@@ -71,6 +73,21 @@ const event = Schema.StructWithRest(Schema.Struct({
 }), [Schema.Record(Schema.String, Schema.Json)]);
 const receipt = Schema.Struct({ delivery: Schema.String, result: Schema.JsonObject });
 const peopleList = Schema.Struct({ people: Schema.Array(Schema.JsonObject) });
+const designation = Schema.Struct({
+  object: Schema.String,
+  verdict: Schema.Literals(AUTO_REVIEW_VERDICTS),
+  severity: Schema.NullOr(Schema.Literals(SEVERITIES)),
+  duplicate_of: Schema.NullOr(Schema.String),
+  effect: Schema.Literals(["decides", "provisional"]),
+  confirmed: Schema.Boolean,
+  at: Schema.String,
+  accepted_since: Schema.optionalKey(Schema.String),
+  proof_related: Schema.optionalKey(Schema.Boolean),
+  prover_verified: Schema.optionalKey(Schema.Boolean),
+  confidence: Schema.optionalKey(Schema.Number),
+  unverified_execution: Schema.optionalKey(Schema.Boolean),
+});
+const designationsList = Schema.Struct({ designations: Schema.Array(designation) });
 
 /** HMAC headers are checked after size limits, never by the router's automatic decoders. */
 export const api = HttpApi.make("InternalApi").add(HttpApiGroup.make("internal").add(
@@ -83,6 +100,7 @@ export const api = HttpApi.make("InternalApi").add(HttpApiGroup.make("internal")
     headers, query: { holder: queryValue }, success: heldIdsSchema, error,
   }),
   Endpoint.get("people", "/internal/people", { headers, success: peopleList, error }),
+  Endpoint.get("designations", "/internal/designations", { headers, success: designationsList, error }),
   Endpoint.post("involvement", "/internal/approvals/involvement", {
     headers, payload: Schema.Struct({ pr: Schema.Number, author: Schema.Number, approvers: people, co_authors: Schema.optionalKey(people) }),
     success: involvement, error,
@@ -124,6 +142,7 @@ function makeInternal(ctx: Ctx) {
   const hasQuotaIdentity = Schema.is(quotaIdentity);
   const checkReceipt = checkedOutput(receipt);
   const checkPeople = checkedOutput(peopleList);
+  const checkDesignations = checkedOutput(designationsList);
   const checkQuota = checkedOutput(quota);
   const checkInvolvement = checkedOutput(involvement);
   const checkVerification = checkedOutput(verification);
@@ -188,6 +207,10 @@ function makeInternal(ctx: Ctx) {
         return checkPeople({ people: rows.map((p) => publicPerson(ctx, p)) });
       });
     }),
+    designations: Effect.gen(function* () {
+      yield* signedQuery;
+      return yield* attemptSync(() => checkDesignations({ designations: effectiveDesignations(ctx) }));
+    }),
     reassignable: Effect.gen(function* () {
       const q = yield* signedQuery;
       return yield* attemptSync(() => {
@@ -240,6 +263,7 @@ export const layer = (ctx: Ctx) => HttpApiBuilder.layer(api).pipe(
       .handleRaw("verify", () => finishRequest(Effect.map(service.verify, jsonReply)))
       .handleRaw("heldIds", () => finishRequest(Effect.map(service.heldIds, jsonReply)))
       .handleRaw("people", () => finishRequest(Effect.map(service.people, jsonReply)))
+      .handleRaw("designations", () => finishRequest(Effect.map(service.designations, jsonReply)))
       .handleRaw("reassignable", () => finishRequest(Effect.map(service.reassignable, jsonReply)))
       .handleRaw("credential", () => finishRequest(Effect.map(service.credential, jsonReply)));
   }))),

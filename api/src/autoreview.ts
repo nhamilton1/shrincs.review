@@ -203,6 +203,32 @@ function rowNeedsConfirmation(r: DesignationRow, claimedSeverity?: Severity | nu
   }, claimedSeverity);
 }
 
+function rowToDesignation(
+  r: DesignationRow,
+  repo: RepoContent | null | undefined,
+  currentHash: (id: string) => string | undefined,
+): Designation | undefined {
+  if (r.kind === "finding" && r.finding_hash) {
+    const now = currentHash(r.object);
+    if (now !== undefined && now !== r.finding_hash) return undefined;
+  }
+  const unverifiedExec = hasUnverifiedExecutionCaveat(r.reasoning);
+  const needsConfirm = rowNeedsConfirmation(r, claimedSeverityOf(repo, r.object));
+  return {
+    object: r.object,
+    verdict: r.verdict,
+    severity: r.severity,
+    duplicate_of: r.duplicate_of,
+    effect: needsConfirm ? "provisional" : r.effect,
+    confirmed: r.confirmed_by !== null,
+    at: r.at,
+    proof_related: r.proof_related === 1,
+    prover_verified: r.prover_verified_by !== null,
+    confidence: r.confidence,
+    unverified_execution: unverifiedExec,
+  };
+}
+
 /**
  * For DeriveContext.designation. Pass `{ includePromotedMisalignments: false }` for ledger settlement guardrail amnesty.
  * `repo` (default `ctx.repo`) is the content being derived: a finding designation bound to a finding hash applies only
@@ -226,26 +252,44 @@ export function designationLookup(ctx: Ctx, opts: { includePromotedMisalignments
   return (id) => {
     const r = rows.get(id);
     if (!r) return promotedMis?.get(id);
-    if (r.kind === "finding" && r.finding_hash) {
-      const now = currentHash(id);
-      if (now !== undefined && now !== r.finding_hash) return undefined;
-    }
-    const unverifiedExec = hasUnverifiedExecutionCaveat(r.reasoning);
-    const needsConfirm = rowNeedsConfirmation(r, claimedSeverityOf(repo, id));
-    return {
-      object: r.object,
-      verdict: r.verdict,
-      severity: r.severity,
-      duplicate_of: r.duplicate_of,
-      effect: needsConfirm ? "provisional" : r.effect,
-      confirmed: r.confirmed_by !== null,
-      at: r.at,
-      proof_related: r.proof_related === 1,
-      prover_verified: r.prover_verified_by !== null,
-      confidence: r.confidence,
-      unverified_execution: unverifiedExec,
-    };
+    return rowToDesignation(r, repo, currentHash);
   };
+}
+
+/** Merged effective checker designations from `designations` plus non-overridden promoted misalignments. */
+export function effectiveDesignations(ctx: Ctx): Designation[] {
+  const designationRows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<DesignationRow>`SELECT * FROM designations ORDER BY object`;
+    }),
+  );
+  const seen = new Set<string>();
+  const currentHash = findingHashLookup(ctx.repo);
+  const out: Designation[] = [];
+  for (const r of designationRows) {
+    seen.add(r.object);
+    const d = rowToDesignation(r, ctx.repo, currentHash);
+    if (d) out.push(d);
+  }
+  for (const d of promotedMisalignmentDesignations(ctx).values()) {
+    if (!seen.has(d.object)) out.push(d);
+  }
+  return out.sort((a, b) => a.object.localeCompare(b.object));
+}
+
+/** Cheap fingerprint of live designations and promoted misalignments for Knowledge Atlas cache invalidation. */
+export function designationsFingerprint(ctx: Ctx): string {
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const [d] = yield* sql<{ n: number; latest: string | null }>`SELECT COUNT(*) AS n, MAX(COALESCE(confirmed_at, prover_verified_at, at)) AS latest FROM designations`;
+      const [m] = yield* sql<{ n: number; latest: string | null }>`SELECT COUNT(*) AS n, MAX(COALESCE(promoted_at, decided_at, created_at)) AS latest FROM misalignments WHERE state = 'promoted'`;
+      return `${d?.n ?? 0}:${d?.latest ?? ""}|${m?.n ?? 0}:${m?.latest ?? ""}`;
+    }),
+  );
 }
 
 /** Public shape (API, MCP, snapshot, site). */

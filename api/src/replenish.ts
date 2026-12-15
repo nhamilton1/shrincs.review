@@ -14,13 +14,14 @@ import {
   type AgentDeclaration, type Area, type AreaMention, type KnowledgeAtlas, type RecordFile, type RepoContent, type ReplenishPolicy, type WebRecordInput,
 } from "@shrincs/checker";
 import { appendAudit } from "./audit.ts";
+import { designationsFingerprint } from "./autoreview.ts";
 import type { Ctx } from "./context.ts";
 import { pausedScopes } from "./controls.ts";
 import { tx, type Db } from "./db.ts";
 import { postLedger } from "./ops.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
-import { ANSWERABLE_KINDS, allSlotCounts, answeredOrPendingTaskIds, ensureSynthetic, liveState, taskRow, type SlotCounts, type SynthSpec, type TaskRow } from "./tasks.ts";
+import { ANSWERABLE_KINDS, allSlotCounts, answeredOrPendingTaskIds, deriveCtx, ensureSynthetic, liveState, taskRow, type SlotCounts, type SynthSpec, type TaskRow } from "./tasks.ts";
 import { ApiError, iso, parseJson } from "./util.ts";
 import { backlogCount, taskWindow } from "./window.ts";
 
@@ -40,7 +41,7 @@ export const DIGEST_FRESH = "digest-fresh";
 export const DIGEST_OFF = "digest-off";
 export const SOURCING_CLOSE_REASONS: readonly string[] = [SOURCING_COMPLETE, SOURCING_EXHAUSTED, SOURCING_NOT_NEEDED, SOURCING_OFF, DIGEST_FRESH, DIGEST_OFF];
 const DIGEST_LIKE = `%${DIGEST_SUFFIX}`;
-const digestAtlasCache = new WeakMap<RepoContent, KnowledgeAtlas>();
+const digestAtlasCache = new WeakMap<object, { repo: RepoContent; fingerprint: string; atlas: KnowledgeAtlas }>();
 /** Existing records named in a sourcing task's text; the rest are reached through the coverage tool. */
 const EXISTING_SHOWN = 15;
 
@@ -290,10 +291,14 @@ export function replenishDigests(ctx: Ctx, requestId: string): DigestReplenishRe
   }
   if (!ctx.repo) return res;
 
-  let atlas = digestAtlasCache.get(ctx.repo);
-  if (!atlas) {
-    atlas = buildKnowledgeAtlas(ctx.repo, { policy: ctx.policy });
-    digestAtlasCache.set(ctx.repo, atlas);
+  const fingerprint = designationsFingerprint(ctx);
+  const cached = digestAtlasCache.get(ctx.db as object);
+  let atlas: KnowledgeAtlas;
+  if (cached && cached.repo === ctx.repo && cached.fingerprint === fingerprint) {
+    atlas = cached.atlas;
+  } else {
+    atlas = buildKnowledgeAtlas(ctx.repo, { policy: ctx.policy, ctx: deriveCtx(ctx) });
+    digestAtlasCache.set(ctx.db as object, { repo: ctx.repo, fingerprint, atlas });
   }
   const plans = planDigestShards(atlas);
   const planById = new Map(plans.map((p) => [p.shard_id, p]));

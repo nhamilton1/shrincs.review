@@ -1,7 +1,8 @@
 // /api/v1/queue, /internal/approvals/involvement, /internal/leases/reassignable, and pr.closed lease_release.
 import { describe, expect, it } from "vitest";
 import { allAudit } from "../src/audit.ts";
-import type { Policy } from "@shrincs/checker";
+import { findingContentHash } from "../src/autoreview.ts";
+import type { Designation, Policy } from "@shrincs/checker";
 import { AGENT, LEGACY_POLICY, POLICY, makeEnv, type TestEnv } from "./helpers.ts";
 
 async function contributor(env: TestEnv, id: number, login: string): Promise<string> {
@@ -240,5 +241,94 @@ describe("GET /internal/ids/held (issue #36053)", () => {
     expect(held1.holder).toBe(901);
     expect(held1.reserved_ids).toEqual([rLead.ids[0]!, rTask.ids[0]!].sort());
     expect(held1.reserved_ids).not.toContain(rOther.ids[0]!);
+  });
+});
+
+describe("GET /internal/designations (issue #38534)", () => {
+  it("requires HMAC, returns merged effective designations honoring finding_hash freshness, confirmation, execution caveats, and promoted misalignments", async () => {
+    const env = makeEnv();
+    expect((await env.app.request("/internal/designations")).status).toBe(401);
+
+    const emptyRes = await env.internal("/internal/designations", undefined, { method: "GET" });
+    expect(emptyRes.status).toBe(200);
+    expect(await emptyRes.json()).toEqual({ designations: [] });
+
+    const fndBundle = env.ctx.repo!.findings[0]!;
+    const fndId = String(fndBundle.finding.data.id);
+    const freshHash = findingContentHash(fndBundle);
+    const now = env.clock.now().toISOString();
+
+    const insertDesig = env.ctx.db.prepare(
+      `INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, duplicate_of, citations, reasoning, model, cost_micros, effect, confirmed_by, confirmed_at, at, proof_related, prover_verified_by, prover_verified_at, prover_evidence, finding_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, 'test-model', 100, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?)`,
+    );
+
+    // 1. Fresh finding designation (high severity -> rowNeedsConfirmation forces effect = 'provisional').
+    insertDesig.run(fndId, "finding", "ARJ-1", "ch-1", "valid", "high", 0.9, null, "Verified finding.", "decides", null, null, now, freshHash);
+    // 2. Execution deliverable with unverified-execution caveat -> provisional + unverified_execution: true.
+    insertDesig.run("TVS-000001", "object", "ARJ-2", "ch-2", "valid", null, 0.95, null, "Unable to execute the test harness locally; vectors could not be verified.", "decides", null, null, now, null);
+    // 3. Explicit designation on GRV-000101 (should override any promoted misalignment for the same GRV).
+    insertDesig.run("GRV-000101", "object", "ARJ-3", "ch-3", "valid", null, 0.85, null, "Looks sound.", "decides", null, null, now, null);
+
+    // 4. Promoted misalignment on GRV-000102 (included) and GRV-000101 (overridden by designations row), plus non-promoted GRV-000103 (excluded).
+    const insertMis = env.ctx.db.prepare(
+      `INSERT INTO misalignments (id, grv_id, mission_lease, proposer, title, proposal, task_id, state, created_at, decided_at, promoted_at)
+       VALUES (?, ?, ?, 100, 't', 'p', ?, ?, ?, ?, ?)`,
+    );
+    insertMis.run("MIS-000101", "GRV-000101", "GML-1", "TASK-901", "promoted", now, now, "2026-12-12T00:00:00.000Z");
+    insertMis.run("MIS-000102", "GRV-000102", "GML-2", "TASK-902", "promoted", now, now, "2026-12-12T01:00:00.000Z");
+    insertMis.run("MIS-000103", "GRV-000103", "GML-3", "TASK-903", "open", now, null, null);
+
+    const res = await env.internal("/internal/designations", undefined, { method: "GET" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { designations: Designation[] };
+    const byId = new Map(body.designations.map((d) => [d.object, d]));
+
+    expect(body.designations).toHaveLength(4);
+    expect(byId.get(fndId)).toEqual({
+      object: fndId,
+      verdict: "valid",
+      severity: "high",
+      duplicate_of: null,
+      effect: "provisional",
+      confirmed: false,
+      at: now,
+      proof_related: false,
+      prover_verified: false,
+      confidence: 0.9,
+      unverified_execution: false,
+    });
+    expect(byId.get("TVS-000001")).toMatchObject({
+      object: "TVS-000001",
+      verdict: "valid",
+      effect: "provisional",
+      unverified_execution: true,
+    });
+    // Explicit designations row wins over promoted misalignment for GRV-000101.
+    expect(byId.get("GRV-000101")).toMatchObject({
+      object: "GRV-000101",
+      verdict: "valid",
+      effect: "decides",
+    });
+    // Promoted misalignment without explicit designation is merged in.
+    expect(byId.get("GRV-000102")).toEqual({
+      object: "GRV-000102",
+      verdict: "invalid",
+      severity: null,
+      duplicate_of: null,
+      effect: "decides",
+      confirmed: true,
+      at: "2026-12-12T01:00:00.000Z",
+      proof_related: false,
+      prover_verified: false,
+    });
+    expect(byId.has("GRV-000103")).toBe(false);
+
+    // 5. Stale finding_hash is filtered out (honors finding_hash freshness).
+    env.ctx.db.prepare("UPDATE designations SET finding_hash = 'stale-hash' WHERE object = ?").run(fndId);
+    const staleRes = await env.internal("/internal/designations", undefined, { method: "GET" });
+    expect(staleRes.status).toBe(200);
+    const staleBody = (await staleRes.json()) as { designations: Designation[] };
+    expect(staleBody.designations.map((d) => d.object)).not.toContain(fndId);
   });
 });

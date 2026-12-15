@@ -3,11 +3,11 @@
 // holder sends questions through POST /api/v1/questions with the lease attached; duplicates are refused and unpaid;
 // the batch is paid once. All IDs here are synthetic; no real person's name or ID appears in this file.
 import { describe, expect, it } from "vitest";
-import { loadPolicy, loadRepo, replenishPolicy, type CommonFrontMatter, type Policy, type RecordFile } from "@shrincs/checker";
+import { loadPolicy, loadRepo, replenishPolicy, type CommonFrontMatter, type GraveyardFrontMatter, type Policy, type RecordFile, type RepoContent } from "@shrincs/checker";
 import { allAudit } from "../src/audit.ts";
 import { defaultConfig, makeCtx } from "../src/context.ts";
 import { all, get, openDb } from "../src/db.ts";
-import { QUESTION_BATCH_EVENT, SOURCING_SUFFIX, issuableQuestions, rankedAreas, replenish } from "../src/replenish.ts";
+import { DIGEST_SUFFIX, QUESTION_BATCH_EVENT, SOURCING_SUFFIX, issuableQuestions, rankedAreas, replenish, replenishDigests } from "../src/replenish.ts";
 import { rebuildFromAudit } from "../src/snapshot.ts";
 import { importRepo, liveState, taskPublic, taskRow, type TaskRow } from "../src/tasks.ts";
 import { AGENT, FIXTURE, MIN, POLICY, REAL_ROOT, makeEnv, type TestEnv } from "./helpers.ts";
@@ -531,5 +531,114 @@ describe("rebuild from the audit log", () => {
     expect(replenish(fresh, "after-rebuild", { force: true }).paid).toBe(0);
     expect(fresh.db.prepare(ledgerSql).all()).toEqual(before[3]);
     expect((fresh.db.prepare("SELECT next FROM counters WHERE prefix = 'TASKGEN'").get() as any).next).toBeGreaterThan(Number(open.id.slice(5)));
+  });
+});
+
+describe("Knowledge Atlas parity with live designations & promoted misalignments (issue #38534)", () => {
+  function grvRecord(id: string, subject: string): RecordFile<GraveyardFrontMatter> {
+    return {
+      path: `graveyard/${id}.md`,
+      body: "Verified invariant.",
+      data: {
+        id,
+        type: "graveyard",
+        title: `Invariant check ${id}`,
+        summary: `Null result for ${subject}.`,
+        authors: [ASKER],
+        agent: AGENT,
+        created: "2026-12-10",
+        updated: "2026-12-10",
+        license: "MIT",
+        kind: "null-result",
+        subject,
+        reason_code: "claim-survived",
+        what_was_tried: "Checked boundary",
+        where_it_broke: "Held",
+      } as GraveyardFrontMatter,
+    };
+  }
+
+  it("lease knowledge_context immediately drops promoted misalignments and reflects live designations without re-importing repo", async () => {
+    const env = makeEnv();
+    const repo = structuredClone(loadRepo(FIXTURE)) as RepoContent;
+    repo.nodes.push(node("state"));
+    repo.findings[0]!.finding.data.targets = ["SPC-state"];
+    repo.graveyard.push(grvRecord("GRV-000901", "SPC-state"));
+    importRepo(env.ctx, "imp-atlas-1", "system:import", repo);
+
+    const makeOpenTask = (id: string) => {
+      env.ctx.db.prepare(`INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, skill_track, min_tier, slots, priority, points_basis, targets, pins, base_state, synthetic, available_at, imported_at)
+        VALUES (?, 'area-review', 'Check SPC-state', 's', 1, 'general', 'T1', 1, 90, 'by-outcome', '["SPC-state"]', '["PIN-R0-bip"]', 'open', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
+        .run(id);
+    };
+    makeOpenTask("TASK-009801");
+    makeOpenTask("TASK-009802");
+
+    const tokA = await contributor(env, A);
+    const pkt1 = await j(await env.req("POST", "/api/v1/leases/claim", { token: tokA, body: { agent: AGENT, task: "TASK-009801" } }));
+    expect(pkt1.knowledge_context.prior_holds.map((h: { id: string }) => h.id)).toContain("GRV-000901");
+    expect(pkt1.knowledge_context.prior_breaks.find((b: { id: string }) => b.id === "FND-000001")?.state).toBe("in-review");
+
+    // Promote a misalignment on GRV-000901 and add a live auto-review designation on FND-000001 without changing ctx.repo.
+    const now = env.clock.now().toISOString();
+    env.ctx.db.prepare(
+      `INSERT INTO misalignments (id, grv_id, mission_lease, proposer, title, proposal, task_id, state, created_at, decided_at, promoted_at)
+       VALUES ('MIS-000901', 'GRV-000901', 'GML-901', ?, 'Overturned', 'Counterexample found', 'TASK-901', 'promoted', ?, ?, ?)`,
+    ).run(A, now, now, now);
+    env.ctx.db.prepare(
+      `INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, duplicate_of, citations, reasoning, model, cost_micros, effect, confirmed_by, confirmed_at, at, proof_related)
+       VALUES ('FND-000001', 'finding', 'ARJ-901', 'ch-901', 'valid', 'medium', 0.92, NULL, '[]', 'Confirmed discrepancy.', 'test-model', 100, 'decides', NULL, NULL, ?, 0)`,
+    ).run(now);
+
+    const tokB = await contributor(env, B);
+    const pkt2 = await j(await env.req("POST", "/api/v1/leases/claim", { token: tokB, body: { agent: AGENT, task: "TASK-009802" } }));
+    expect(pkt2.knowledge_context.prior_holds.map((h: { id: string }) => h.id)).not.toContain("GRV-000901");
+    expect(pkt2.knowledge_context.prior_breaks.find((b: { id: string }) => b.id === "FND-000001")).toMatchObject({
+      state: "accepted",
+      severity: "medium",
+    });
+  });
+
+  it("replenishDigests invalidates its atlas cache when a misalignment is promoted and recomputes inputs_merkle_root with rejected GRV state", () => {
+    const pol = structuredClone(POLICY) as Policy;
+    pol.strata = {
+      ...pol.strata!,
+      synthesis: {
+        ...pol.strata!.synthesis,
+        auto_dispatch_digests: true,
+        min_records_per_digest: 2,
+        target_records_per_digest: 10,
+        max_open_digest_tasks: 3,
+        digest_priority: 52,
+      },
+    };
+    const env = makeEnv({ policy: pol });
+    const repo = structuredClone(loadRepo(FIXTURE)) as RepoContent;
+    repo.nodes.push(node("state"));
+    repo.findings = [];
+    repo.graveyard.push(grvRecord("GRV-000911", "SPC-state"), grvRecord("GRV-000912", "SPC-state"));
+    importRepo(env.ctx, "imp-dig-1", "system:import", repo);
+
+    const r1 = replenishDigests(env.ctx, "dig-1");
+    expect(r1.opened).toHaveLength(1);
+    const firstTask = all<TaskRow>(env.ctx.db, `SELECT * FROM tasks WHERE subject LIKE '%${DIGEST_SUFFIX}' AND base_state = 'open'`)[0]!;
+    const root1 = /inputs_merkle_root: "([0-9a-f]+)"/.exec(firstTask.scope)?.[1];
+    expect(root1).toBeTruthy();
+
+    // Retire the open digest task and promote a misalignment on GRV-000912 without re-importing ctx.repo.
+    env.ctx.db.prepare("UPDATE tasks SET base_state = 'retired' WHERE id = ?").run(firstTask.id);
+    const now = env.clock.now().toISOString();
+    env.ctx.db.prepare(
+      `INSERT INTO misalignments (id, grv_id, mission_lease, proposer, title, proposal, task_id, state, created_at, decided_at, promoted_at)
+       VALUES ('MIS-000912', 'GRV-000912', 'GML-912', ?, 'Overturned', 'Counterexample found', 'TASK-912', 'promoted', ?, ?, ?)`,
+    ).run(A, now, now, now);
+
+    // Re-running replenishDigests must invalidate the cached atlas and reflect GRV-000912's rejected state in inputs_merkle_root.
+    const r2 = replenishDigests(env.ctx, "dig-2");
+    expect(r2.opened).toHaveLength(1);
+    const secondTask = all<TaskRow>(env.ctx.db, `SELECT * FROM tasks WHERE id = ?`, r2.opened[0]!)[0]!;
+    const root2 = /inputs_merkle_root: "([0-9a-f]+)"/.exec(secondTask.scope)?.[1];
+    expect(root2).toBeTruthy();
+    expect(root2).not.toBe(root1);
   });
 });

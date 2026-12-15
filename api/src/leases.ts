@@ -6,19 +6,20 @@ import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, rea
 import { resolve } from "node:path";
 import { MAX_SUBAGENTS, buildKnowledgeAtlas, buildLeaseKnowledgeContext, currentRound, envelope, followUpPolicy, newBoundary, similar, tokens, type AgentDeclaration, type Envelope, type KnowledgeAtlas, type RepoContent, type SubagentDeclaration } from "@shrincs/checker";
 
-const leaseAtlasCache = new WeakMap<RepoContent, KnowledgeAtlas>();
+const leaseAtlasCache = new WeakMap<object, { repo: RepoContent; fingerprint: string; atlas: KnowledgeAtlas }>();
 function leaseAtlas(ctx: Ctx): KnowledgeAtlas | null {
   if (!ctx.repo) return null;
-  let a = leaseAtlasCache.get(ctx.repo);
-  if (!a) {
-    a = buildKnowledgeAtlas(ctx.repo, { policy: ctx.policy });
-    leaseAtlasCache.set(ctx.repo, a);
-  }
-  return a;
+  const fingerprint = designationsFingerprint(ctx);
+  const cached = leaseAtlasCache.get(ctx.db as object);
+  if (cached && cached.repo === ctx.repo && cached.fingerprint === fingerprint) return cached.atlas;
+  const atlas = buildKnowledgeAtlas(ctx.repo, { policy: ctx.policy, ctx: deriveCtx(ctx) });
+  leaseAtlasCache.set(ctx.db as object, { repo: ctx.repo, fingerprint, atlas });
+  return atlas;
 }
 import { Effect, Schema, Struct } from "effect";
 import { SqlClient, SqlError } from "effect/sql";
 import { appendAudit } from "./audit.ts";
+import { designationsFingerprint } from "./autoreview.ts";
 import type { Ctx } from "./context.ts";
 import { clusters, isPaused, mode, pausedScopes } from "./controls.ts";
 import { tx } from "./db.ts";
@@ -32,7 +33,7 @@ import { lintText } from "./lint.ts";
 import {
   effectiveTier, isBadge, isConflicted, limits, newAccountAllowance, personRow, probation, requirePerson, syncException, throughput, type Capability, type PersonRow,
 } from "./people.ts";
-import { LIVE_LEASE_SQL, UNBOUNDED, UNSOLICITED, allSlotCounts, answerOf, answerRecordAuthors, answerRecordLease, answeredDuplicateIndex, answeredOrPendingTaskIds, hasPendingAnswer, liveState, nextId, questionPickEmbargo, recordReviewHistory, settleAnswered, taskDisplayTitle, taskDuplicateTexts, taskRow, singleAnswerKinds, withheld, withheldSets, type SlotCounts, type TaskRow, type Withheld } from "./tasks.ts";
+import { LIVE_LEASE_SQL, UNBOUNDED, UNSOLICITED, allSlotCounts, answerOf, answerRecordAuthors, answerRecordLease, answeredDuplicateIndex, answeredOrPendingTaskIds, deriveCtx, hasPendingAnswer, liveState, nextId, questionPickEmbargo, recordReviewHistory, settleAnswered, taskDisplayTitle, taskDuplicateTexts, taskRow, singleAnswerKinds, withheld, withheldSets, type SlotCounts, type TaskRow, type Withheld } from "./tasks.ts";
 import { ApiError, DAY, HOUR, MIN, SEV_RANK, TIER_RANK, addMs, canonical, iso, isStringArray, parseJson, randomToken, sha256 } from "./util.ts";
 import { isSchnitzel } from "./throughput.ts";
 import { BACKLOG_REFUSAL, WINDOW_OBJECT, WINDOW_PROMOTE, isBacklogged, refillWindow, taskWindow } from "./window.ts";
