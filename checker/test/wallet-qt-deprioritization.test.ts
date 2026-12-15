@@ -44,7 +44,7 @@ describe("Bitcoin Core Qt/GUI, generic C++ wallet, unpinned Core deprioritizatio
   it("preserves the 4 STRATA invariant while adding deprioritized (0.05x) to MISSION_TIERS and policy/points.yaml", () => {
     expect(STRATA).toEqual(["core-protocol", "core-consensus", "core-node", "auxiliary-apps"]);
     expect(MISSION_TIERS).toContain("deprioritized");
-    expect(pp.version).toBe("points-10");
+    expect(pp.version).toBe("points-11");
     expect(pp.mission_multipliers?.deprioritized).toBe(0.05);
     expect(DEFAULT_POINTS_POLICY.mission_multipliers?.deprioritized).toBe(0.05);
     expect(validatePointsPolicy(policy)).toEqual([]);

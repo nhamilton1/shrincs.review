@@ -1,5 +1,5 @@
 name: Platform bug (non-security)
-description: Bug in the site, Task API, MCP, checker or gate (01 §7.3; not SHRINCS findings or security). File an issue, never a platform PR; bugs fixed by a maintainer PR earn bug-report-accepted points.
+description: Bug in the site, Task API, MCP, checker or gate (01 §7.3; not SHRINCS findings or security). File an issue, never a platform PR; a maintainer may credit the original reporter of a fixed bug with small, graded bug-report-accepted points (GOVERNANCE.md).
 title: "bug: <component>: <summary>"
 labels: ["kind:platform", "bug"]
 body:

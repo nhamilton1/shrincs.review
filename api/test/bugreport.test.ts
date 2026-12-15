@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { all } from "../src/db.ts";
 import { appendAudit } from "../src/audit.ts";
-import { BUG_LIMITS, fileBug, formatBody, redact, validateBug, type IssueFiler } from "../src/bugreport.ts";
+import { attributionLine, BUG_LIMITS, fileBug, formatBody, plusOneBody, plusOneMarker, redact, reporterOf, reportMarker, validateBug, type IssueFiler } from "../src/bugreport.ts";
 import { makeEnv, type TestEnv } from "./helpers.ts";
 
 const BUG = {
@@ -478,5 +478,106 @@ describe("MCP report_bug", () => {
     expect(String(afterComment.check_url)).toBe(String(afterCreate.check_url));
     expect(String(afterComment.operator_step)).toContain(String(afterComment.check_url));
     expect(String(afterComment.operator_step)).toMatch(/may have already succeeded/i);
+  });
+});
+
+describe("reporter attribution (bug credits)", () => {
+  const FEATURE = { kind: "feature", title: "Return open PR link directly from POST /api/v1/pulls", component: "api", severity: "minor", suggestion: "One call, no browser." };
+  const lines = (body: unknown) => String(body).split("\n");
+
+  it("formats the attribution line and both markers exactly", () => {
+    const r = reporterOf(501, "reporter-1");
+    expect(attributionLine(r, "BUG-abc")).toBe("**Reported by:** [`reporter-1`](https://github.com/reporter-1) (GitHub ID `501`) · report `BUG-abc`");
+    expect(reportMarker(r, "BUG-abc", "bug")).toBe("<!-- shrincs-report: v1 report=BUG-abc reporter_id=501 login=reporter-1 kind=bug -->");
+    expect(reportMarker(r, "BUG-abc", "feature")).toBe("<!-- shrincs-report: v1 report=BUG-abc reporter_id=501 login=reporter-1 kind=feature -->");
+    expect(plusOneMarker(r, "BUG-abc")).toBe("<!-- shrincs-report-plus-one: v1 report=BUG-abc reporter_id=501 login=reporter-1 -->");
+  });
+
+  it("falls back to `u<id>` without a link for anything that is not a GitHub login", () => {
+    for (const bad of [null, undefined, "", "-lead", "has space", "a".repeat(40), "x](https://evil)", "a`b", "x-->", "@someone", "名前"]) {
+      const r = reporterOf(77, bad);
+      expect(r.login).toBeNull();
+      expect(attributionLine(r, "BUG-x")).toBe("**Reported by:** `u77` (GitHub ID `77`) · report `BUG-x`");
+      expect(reportMarker(r, "BUG-x", "bug")).toBe("<!-- shrincs-report: v1 report=BUG-x reporter_id=77 login=u77 kind=bug -->");
+      expect(plusOneMarker(r, "BUG-x")).toBe("<!-- shrincs-report-plus-one: v1 report=BUG-x reporter_id=77 login=u77 -->");
+    }
+    expect(reporterOf(77, "a".repeat(39)).login).toBe("a".repeat(39));
+    expect(reporterOf(77, "A1-b").login).toBe("A1-b");
+  });
+
+  it("puts the attribution first and the marker last on a filed bug", async () => {
+    const { env, token, filer } = await setup();
+    const j = (await (await env.req("POST", "/api/v1/reports/bug", { token, body: BUG })).json()) as Record<string, unknown>;
+    expect(j).toMatchObject({ filed: true });
+    const report = String(j.report);
+    expect(report).toMatch(/^BUG-/);
+    const body = lines(filer.issues[0]?.body);
+    expect(body[0]).toBe(`**Reported by:** [\`reporter1\`](https://github.com/reporter1) (GitHub ID \`501\`) · report \`${report}\``);
+    expect(body.at(-1)).toBe(`<!-- shrincs-report: v1 report=${report} reporter_id=501 login=reporter1 kind=bug -->`);
+    expect(String(filer.issues[0]?.body)).not.toContain("@reporter1");
+  });
+
+  it("attributes a filed feature with kind=feature", async () => {
+    const { env, token, filer } = await setup();
+    const j = (await (await env.req("POST", "/api/v1/reports/bug", { token, body: FEATURE })).json()) as Record<string, unknown>;
+    expect(j).toMatchObject({ filed: true });
+    const body = lines(filer.issues[0]?.body);
+    expect(body[0]).toContain("[`reporter1`](https://github.com/reporter1) (GitHub ID `501`)");
+    expect(body.at(-1)).toBe(`<!-- shrincs-report: v1 report=${String(j.report)} reporter_id=501 login=reporter1 kind=feature -->`);
+  });
+
+  it("uses `u<id>` when the stored login is not a valid GitHub login or the person has no row", async () => {
+    const { env, filer } = await setup();
+    env.ctx.db.exec("UPDATE people SET login = 'evil](https://x) -->' WHERE id = 501");
+    const j = await fileBug(env.ctx, 501, BUG, "req_a", filer);
+    expect(lines(filer.issues[0]?.body)[0]).toBe(`**Reported by:** \`u501\` (GitHub ID \`501\`) · report \`${String(j.report)}\``);
+    expect(lines(filer.issues[0]?.body).at(-1)).toBe(`<!-- shrincs-report: v1 report=${String(j.report)} reporter_id=501 login=u501 kind=bug -->`);
+    const k = await fileBug(env.ctx, 777, { ...BUG, title: "another unrelated failure entirely" }, "req_b", filer);
+    expect(lines(filer.issues[1]?.body)[0]).toBe(`**Reported by:** \`u777\` (GitHub ID \`777\`) · report \`${String(k.report)}\``);
+    expect(String(filer.issues[1]?.body)).not.toContain("github.com/u777");
+  });
+
+  it("puts the reporter ID and a +1 marker on the duplicate comment", async () => {
+    const { env, token, filer } = await setup();
+    await env.req("POST", "/api/v1/reports/bug", { token, body: BUG });
+    const token2 = await env.signIn(509, "reporter9");
+    const dup = (await (await env.req("POST", "/api/v1/reports/bug", { token: token2, body: BUG })).json()) as Record<string, unknown>;
+    expect(dup).toMatchObject({ filed: false, duplicate_of: filer.issues[0]?.url });
+    const comment = String(filer.comments[0]?.body);
+    expect(lines(comment)[0]).toBe("+1 from `reporter9` (GitHub ID `509`) (major, always).");
+    expect(lines(comment).at(-1)).toBe(`<!-- shrincs-report-plus-one: v1 report=${String(dup.report)} reporter_id=509 login=reporter9 -->`);
+    expect(comment).not.toContain("shrincs-report: v1");
+  });
+
+  it("plusOneBody falls back to `u<id>` for an invalid login", () => {
+    const body = plusOneBody(reporterOf(42, "not valid"), "BUG-z", validateBug(BUG));
+    expect(lines(body)[0]).toBe("+1 from `u42` (GitHub ID `42`) (major, always).");
+    expect(lines(body).at(-1)).toBe("<!-- shrincs-report-plus-one: v1 report=BUG-z reporter_id=42 login=u42 -->");
+  });
+
+  it("leaves the unauthenticated preview without attribution or marker", async () => {
+    const { env } = await setup();
+    for (const args of [BUG, FEATURE]) {
+      const r = await env.req("POST", "/api/v1/mcp", { key: null, headers: { accept: "application/json, text/event-stream", "content-type": "application/json", "mcp-protocol-version": "2025-06-18" }, body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "report_bug", arguments: args } } });
+      const data = JSON.parse(((await r.json()) as { result: { content: { text: string }[] } }).result.content[0]!.text) as Record<string, unknown>;
+      expect(data.filed).toBe(false);
+      expect(String(data.body)).not.toContain("Reported by");
+      expect(String(data.body)).not.toContain("shrincs-report");
+      expect(lines(data.body)[0]).toMatch(/^\*\*Component:\*\*/);
+    }
+  });
+
+  it("still redacts and neutralizes user fields in an attributed body and +1", async () => {
+    const { env, token, filer } = await setup();
+    const hostile = { ...REPORT_WITH_COOKIE, steps: "Ping @murchandamus and bitcoin/bips#2407 at https://github.com/bitcoin/bips/pull/2407" };
+    expect(await (await env.req("POST", "/api/v1/reports/bug", { token, body: hostile })).json()).toMatchObject({ filed: true });
+    expect(await (await env.req("POST", "/api/v1/reports/bug", { token, body: hostile })).json()).toMatchObject({ duplicate_of: filer.issues[0]?.url });
+    const body = String(filer.issues[0]?.body);
+    expect(lines(body)[0]).toMatch(/^\*\*Reported by:\*\* \[`reporter1`\]/);
+    expectRedactedCookie(body);
+    expect(body).toContain("@​murchandamus");
+    expect(body).toContain("bitcoin/bips#​2407");
+    expect(body).toContain("`https://github.com/bitcoin/bips/pull/2407`");
+    expectRedactedCookie(filer.comments[0]?.body);
   });
 });

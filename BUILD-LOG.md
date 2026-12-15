@@ -1803,3 +1803,30 @@ The owner asked for a share image that shows the Merkle tree of the home page in
   as spent, because the cost of an attempt that never reported is unknown; that is unchanged and now has a test.
 - Takes effect in production with the next API release and Lambda deploy.
 
+
+## Platform reports: reporter attribution, graded credits, security bonus (2026-12-15, owner request; ADR 0047)
+
+- Ask (Rob1Ham): tie API-filed issues to the reporter's GitHub account; credit reporters for fixes when maintainers
+  agree, graded `info` to `critical` with a rubric; keep the points small so nobody files issues for points; give
+  real bonus points for platform security reports.
+- Attribution: an authenticated `report_bug` / `POST /api/v1/reports/bug` issue opens with a "Reported by" line
+  (login link and GitHub numeric ID, never an @mention) and ends with a hidden `shrincs-report: v1` marker. `+1`
+  comments carry a `shrincs-report-plus-one: v1` marker. The preview path and the reporter-facing `severity` enum are
+  unchanged.
+- Points (`points-11`): bug and feature credits are graded by the maintainer, 25/50/100/200/300 cp for
+  `info`/`low`/`medium`/`high`/`critical`, capped at 1,000 cp (10 pts) per reporter in any rolling 30 days. New
+  `security` entries name a `GHSA-...` advisory and pay 25/100/200/300/500 cp as ledger event
+  `security-report-accepted`, with no cap (maintainer decision 2026-12-15, lowered from the first draft). Old grade words stay valid for entries granted before 2026-12-15; the one
+  existing entry keeps its 200 cp.
+- Only the original reporter is credited; `+1`ers are not.
+- Timing (maintainer decision 2026-12-15): a bug or feature credit is recorded only after the fixing PR is merged, a
+  security credit only after the advisory is published.
+- No backdating (maintainer decision 2026-12-15): `granted_at` is always the grant day's UTC date; the helper has no
+  `--date` option, and the checker rule `bug-credit.order` requires entries in non-decreasing `granted_at` order.
+- `scripts/bug-credit/grant.ts`: a maintainer's helper that reads the issue (read-only `gh api`), trusts only the
+  marker on the last line of an App-filed issue, and appends an entry to `governance/bug-credits.yaml`.
+- Docs: GOVERNANCE.md "Platform bug and feature credits", SECURITY.md "Credit", CONTRIBUTING.md, AGENTS.md 1.5,
+  `docs/templates/platform-report-draft.md`. `protocol/protocol.txt` is not changed.
+- ADR 0048 (proposed, design only): how accepted issues could be fixed by agents and shipped, with issue text treated
+  as untrusted data, path allow-lists, maintainer review, the existing MFA and owner-approved production handoff,
+  rollback, rate limits and audit. Nothing of it is built.

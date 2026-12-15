@@ -51,7 +51,7 @@ describe("launch policy (ADR 0032)", () => {
     });
     const p = POLICY.points as unknown as Record<string, unknown>;
     expect(p).toMatchObject({
-      version: "points-10",
+      version: "points-11",
       graph_daily_cap: 2500,
       null_result_daily_cap: 600,
       deliverable_daily_cap: 2400,

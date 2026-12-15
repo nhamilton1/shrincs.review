@@ -5,22 +5,25 @@ Contributors and agents **never submit platform pull requests directly**. Platfo
 (CODEOWNERS, REQ-701). Instead, file an issue in `shrincsnet/shrincs.review`:
 
 1. **Maintainers build the platform PR** off the filed issue after reviewing safety, protocol invariants and scope.
-2. **The reporter is credited on merge** via an entry in `governance/bug-credits.yaml`, which settles into the ledger
-   automatically on `content.sync` as event `bug-report-accepted` (subject `ISSUE-<number>`):
+2. **The maintainer may credit the original reporter** only after the fixing PR is merged, with an entry in
+   `governance/bug-credits.yaml` dated the day of the grant (no backdating). It settles into the ledger on `content.sync` as event `bug-report-accepted`
+   (subject `ISSUE-<number>`). Issues filed through the API or MCP name the reporter in their first line
+   (GitHub login and numeric ID, no @mention) and end with a hidden `shrincs-report: v1` marker; `+1`ers are not
+   credited.
 
-| Severity (`policy/points.yaml`, `points-7`) | Points | Centipoints | Typical scope |
-|---|---:|---:|---|
-| `blocker` | 5.0 pts | 500 cp | Work or submissions completely blocked across a task kind or route |
-| `major` | 3.0 pts | 300 cp | Workflow broken with no clean workaround |
-| `feature` | 2.0 pts | 200 cp | Shipped workflow feature or endpoint removing an operational bottleneck or token risk |
-| `minor` | 1.5 pts | 150 cp | Defect with a workable manual or API workaround |
-| `cosmetic` | 0.5 pt | 50 cp | Copy, layout, error-message clarity or template polish |
+The `severity` you file (`blocker`, `major`, `minor`, `cosmetic`) is your triage claim. The maintainer grades the
+credit by impact on the platform and its contributors (`policy/points.yaml`, `points-11`; full rubric in
+[GOVERNANCE.md](../../GOVERNANCE.md#platform-bug-and-feature-credits)): `critical` 3 pts (300 cp), `high` 2 pts
+(200 cp), `medium` 1 pt (100 cp), `low` 0.5 pt (50 cp), `info` 0.25 pt (25 cp).
 
-`bug-report-accepted` awards points in the public ledger without counting toward review tier promotion (`ACCEPTED_EVENTS`
-remains strictly tied to accepted SHRINCS review outputs).
+A feature is graded by the size of the bottleneck it removes. Bug and feature credits are capped at 10 pts (1,000 cp)
+per reporter in any rolling 30 days. `bug-report-accepted` awards points in the public ledger without counting toward
+review tier promotion (`ACCEPTED_EVENTS` remains strictly tied to accepted SHRINCS review outputs).
 
 > **Security flaws in shrincs.review infrastructure** go to GitHub private vulnerability reporting
 > (`https://github.com/shrincsnet/shrincs.review/security/advisories/new`), never public issues (`SECURITY.md`).
+> Accepted reports earn `security-report-accepted` points, 0.25 to 5 pts by grade, with no cap, credited only after
+> the advisory is published (`SECURITY.md`, "Credit").
 > **SHRINCS cryptographic findings** go through task leases as finding PRs, never issues.
 
 ---

@@ -1,6 +1,7 @@
 // Points (01 §9.1–9.3, REQ-901–909, policy/points.yaml). Pure: outcomes in, ledger entry drafts out.
 // All amounts are integer centipoints. The API assigns seq/time and appends; nothing is edited (REQ-903).
 import { acceptanceInstant, classifyReviews, deriveFinding, deriveNodeStatus, isAmnestyPromotedGraveyard, nodeAcceptedAt, nodeDecisionOutcome, supersessions, type CountedReview, type DeriveContext, type FindingOutcome } from "./derive.ts";
+import { bugCreditSubject } from "./governance.ts";
 import {
   buildLocusIndex,
   classifyRecordMission,
@@ -10,8 +11,10 @@ import {
   type MissionClassification,
 } from "./knowledge-web.ts";
 import {
+  GHSA_ID_RE,
   SEVERITIES,
   STRATA,
+  type BugCreditEntry,
   type CommonFrontMatter,
   type FindingBundle,
   type FindingFrontMatter,
@@ -473,6 +476,9 @@ export const OBJECT_REJECTED_EVENT = "object-rejected";
 /** Ledger event of a maintainer-confirmed platform bug or feature credit (governance/bug-credits.yaml). Not an accepted output for tiers. */
 export const BUG_REPORT_ACCEPTED_EVENT = "bug-report-accepted";
 
+/** Ledger event of a maintainer-confirmed platform security report credit, subject the GHSA advisory ID (points-11). Not an accepted output for tiers. */
+export const SECURITY_REPORT_ACCEPTED_EVENT = "security-report-accepted";
+
 /** Ledger event of a cross-stratum breadth milestone bonus (points-8). Not an accepted output for tiers. */
 export const BREADTH_BONUS_EVENT = "breadth-bonus";
 
@@ -483,7 +489,7 @@ export const BREADTH_BONUS_EVENT = "breadth-bonus";
 export const OBJECT_POINT_EVENTS: readonly string[] = [
   "graph-accepted", "null-result-accepted", "failed-refutation-accepted", "proof-accepted", "vectors-accepted", "adapter-accepted", "explainer-approved",
   "web-digest-accepted", "web-topic-accepted", "object-review-matched", "object-review-mismatched", "object-rejected",
-  "bug-report-accepted", "breadth-bonus",
+  "bug-report-accepted", "security-report-accepted", "breadth-bonus",
 ];
 
 const HIGH_EFFORT_DELIVERABLE_RE = /^(TVS|ADP|EXP|DIG|TOP)-/;
@@ -1166,19 +1172,63 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
 
   out.push(...mismatchedDrafts, ...rejectedDrafts);
 
-  const bugRates = pp.bug_report_accepted;
-  if (bugRates && typeof bugRates === "object" && !Array.isArray(bugRates)) {
-    const credits = [...(repo.governance?.bug_credits ?? [])].sort((a, b) => a.issue - b.issue || a.reporter - b.reporter);
-    for (const c of credits) {
-      if (!Number.isInteger(c.issue) || c.issue < 1 || !Number.isInteger(c.reporter) || c.reporter < 1) continue;
-      const centipoints = bugRates[c.severity] ?? 0;
-      if (typeof centipoints === "number" && centipoints > 0) {
-        out.push({ person: c.reporter, centipoints, event: BUG_REPORT_ACCEPTED_EVENT, subject: `ISSUE-${c.issue}`, policy_version: pp.version });
-      }
-    }
-  }
+  out.push(...bugCreditPoints(repo.governance?.bug_credits ?? [], pp));
 
   out.push(...breadthBonusPoints(repo, ctx, pp, accepted, locusIndex, objectStrata, facts.findingOutcomes, facts.acceptedProofSubjects, objectClass, sup));
+  return out;
+}
+
+const DAY_MS = 86_400_000;
+
+/**
+ * Ledger drafts for governance/bug-credits.yaml (points-11). Bug/feature credits pay `bug_report_accepted[severity]`
+ * as `bug-report-accepted` on `ISSUE-<issue>`; security credits pay `security_report_accepted[severity]` as
+ * `security-report-accepted` on the advisory ID. Per reporter, bug/feature credits granted within any rolling 30-day
+ * window (granted_at, 30 days inclusive) total at most `bug_report_cap_30d`: entries are processed in
+ * (granted_at, issue, reporter) order and each pays min(rate, cap - paid in its trailing window). Security credits are
+ * uncapped and do not count toward the cap. Malformed entries (rejected by `validateBugCredits`) pay nothing.
+ */
+export function bugCreditPoints(credits: readonly BugCreditEntry[], pp: PointsPolicy): LedgerDraft[] {
+  const bugRates = pp.bug_report_accepted;
+  const securityRates = pp.security_report_accepted;
+  const cap = typeof pp.bug_report_cap_30d === "number" && Number.isInteger(pp.bug_report_cap_30d) && pp.bug_report_cap_30d >= 0
+    ? pp.bug_report_cap_30d
+    : undefined;
+  const dayMs = (c: BugCreditEntry) => (typeof c.granted_at === "string" && /^\d{4}-\d{2}-\d{2}$/.test(c.granted_at) ? Date.parse(`${c.granted_at}T00:00:00Z`) : Number.NaN);
+  const validPerson = (c: BugCreditEntry) => Number.isInteger(c.reporter) && c.reporter >= 1;
+  const validIssue = (c: BugCreditEntry) => typeof c.issue === "number" && Number.isInteger(c.issue) && c.issue >= 1;
+  const ordered = [...credits].filter((c) => c && typeof c === "object" && validPerson(c) && !Number.isNaN(dayMs(c))).sort((a, b) =>
+    a.granted_at.localeCompare(b.granted_at)
+    || (a.issue ?? 0) - (b.issue ?? 0)
+    || String(a.advisory ?? "").localeCompare(String(b.advisory ?? ""))
+    || a.reporter - b.reporter
+  );
+  const paidByReporter = new Map<number, { at: number; cp: number }[]>();
+  const out: LedgerDraft[] = [];
+  for (const c of ordered) {
+    if (c.kind === "security") {
+      if (typeof c.advisory !== "string" || !GHSA_ID_RE.test(c.advisory)) continue;
+      if (!securityRates || typeof securityRates !== "object" || Array.isArray(securityRates)) continue;
+      const cp = (securityRates as Record<string, number | undefined>)[c.severity] ?? 0;
+      if (typeof cp === "number" && cp > 0) {
+        out.push({ person: c.reporter, centipoints: cp, event: SECURITY_REPORT_ACCEPTED_EVENT, subject: bugCreditSubject(c), policy_version: pp.version });
+      }
+      continue;
+    }
+    if (c.kind !== "bug" && c.kind !== "feature") continue;
+    if (!validIssue(c) || !bugRates || typeof bugRates !== "object" || Array.isArray(bugRates)) continue;
+    const rate = bugRates[c.severity] ?? 0;
+    if (typeof rate !== "number" || rate <= 0) continue;
+    // Entries come in granted_at order, so everything already paid is at or before `at`.
+    const at = dayMs(c);
+    const history = paidByReporter.get(c.reporter) ?? [];
+    const used = history.reduce((sum, h) => (h.at >= at - 29 * DAY_MS ? sum + h.cp : sum), 0);
+    const pay = cap === undefined ? rate : Math.max(0, Math.min(rate, cap - used));
+    if (pay <= 0) continue;
+    history.push({ at, cp: pay });
+    paidByReporter.set(c.reporter, history);
+    out.push({ person: c.reporter, centipoints: pay, event: BUG_REPORT_ACCEPTED_EVENT, subject: bugCreditSubject(c), policy_version: pp.version });
+  }
   return out;
 }
 

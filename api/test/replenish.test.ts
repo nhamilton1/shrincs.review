@@ -88,7 +88,7 @@ describe("the shipped policy", () => {
       per_person_concurrent: 1, per_person_tasks_per_day: 10, area_kinds: ["SPC", "COD", "IMP", "CON"],
       min_area_lines: 5, recycle_productive_areas: true,
     });
-    expect(shipped.points).toMatchObject({ version: "points-10", question_batch_full: 125 });
+    expect(shipped.points).toMatchObject({ version: "points-11", question_batch_full: 125 });
     expect(replenishPolicy(POLICY).enabled).toBe(false);
   });
 });

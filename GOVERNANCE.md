@@ -153,17 +153,80 @@ REQ-701). Instead they file an issue in `shrincsnet/shrincs.review` through `POS
 [.github/ISSUE_TEMPLATE/feature.yml](.github/ISSUE_TEMPLATE/feature.yml); see
 [docs/templates/platform-report-draft.md](docs/templates/platform-report-draft.md)).
 
-When a maintainer builds and lands a platform PR from a filed bug report or workflow feature request (owner decision
-2026-12-14, `points-7`), they record a public entry in [governance/bug-credits.yaml](governance/bug-credits.yaml) with
-the `issue` number, `reporter` GitHub numeric ID, optional `login`, `kind` (`bug` or `feature`), `severity`, optional
-fixing `pr` number, `reason`, `granted_by` (a roster maintainer login) and `granted_at` date:
+When a maintainer builds and lands a platform PR from a filed bug report or workflow feature request (owner decisions
+2026-12-14 and 2026-12-15, `points-11`, [ADR 0047](docs/adr/0047-platform-report-attribution-and-graded-credits.md)),
+they may record a public entry in [governance/bug-credits.yaml](governance/bug-credits.yaml). Credit is the
+maintainers' call. Filing an issue earns nothing by itself. A bug or feature credit is recorded only after the fixing
+PR is merged, never before.
 
-- **Amounts ([policy/points.yaml](policy/points.yaml) `bug_report_accepted`):** `blocker` 500 cp (5 pts), `major`
-  300 cp (3 pts), `feature` 200 cp (2 pts), `minor` 150 cp (1.5 pts), `cosmetic` 50 cp (0.5 pt).
-- **Settlement:** `objectPoints` emits ledger event `bug-report-accepted` on subject `ISSUE-<number>`, which the Task
-  API reconciles into the append-only ledger on `content.sync`.
-- **No tier shortcut:** `bug-report-accepted` is not in `ACCEPTED_EVENTS`, so review tier promotion (T2/T3) stays
-  strictly tied to accepted SHRINCS review outputs.
+**Who is credited.** Only the issue's original reporter. People who add a `+1` to it are not credited, and neither is
+anyone who files a duplicate. One reporter gets at most one credit for each issue.
+
+**How attribution works.** Every issue filed through `POST /api/v1/reports/bug` or MCP `report_bug` names its
+reporter. The first line of the body reads ``**Reported by:** [`<login>`](https://github.com/<login>) (GitHub ID
+`<id>`) · report `<BUG-id>` ``. It is never an @mention, so nobody is notified. The last line is a hidden marker,
+`<!-- shrincs-report: v1 report=<BUG-id> reporter_id=<id> login=<login> kind=<bug|feature> -->`. A `+1` comment on a
+duplicate carries the same kind of marker (`shrincs-report-plus-one: v1`) with the `+1`er's ID. The ID is the GitHub
+numeric user ID of the signed-in person, the same ID the Task API uses for `people.id`, so a later login change does not
+move the credit. An issue opened by hand through the issue forms has no trusted marker (anyone can type one); its
+GitHub author is the reporter, and the maintainer passes that person's ID and login to the grant helper.
+
+**The grade is the maintainer's.** The `severity` a reporter picks (`blocker`, `major`, `minor`, `cosmetic`) is their
+triage claim and pays nothing. The maintainer grades the issue by its impact on the review platform and the people who
+use it. A feature is graded by the size of the bottleneck it removes.
+
+| Grade | Bug or feature | Points |
+|---|---|---:|
+| `critical` | Wrong recorded outcomes, points, quorum or ledger; data loss; or the platform unusable for everyone | 3 pts (300 cp) |
+| `high` | A core workflow (sign-in, claim, submit, gate, merge queue, review) broken for many people with no workaround | 2 pts (200 cp) |
+| `medium` | A workflow broken with a workaround, or broken only for some people or task kinds | 1 pt (100 cp) |
+| `low` | Wrong or stale data, misleading docs or errors that cost real time, small workflow friction | 0.5 pt (50 cp) |
+| `info` | Cosmetic, wording, layout, nice-to-have | 0.25 pt (25 cp) |
+
+**A cap, so nobody files for points.** The points are small on purpose. On top of that, bug and feature credits pay at
+most 10 pts (1,000 cp, `bug_report_cap_30d`) per reporter in any rolling 30 days, counted by `granted_at`. Credits are
+paid in order of `granted_at`, then issue number; one that would cross the cap pays only what is left, and later ones
+in the window pay nothing. Security credits do not count toward the cap.
+
+**Platform security reports.** A security flaw in the platform goes to GitHub Private Vulnerability
+Reporting, never a public issue. An accepted report earns `security_report_accepted` points, 0.25 to 5 pts by grade
+(`info` 25, `low` 100, `medium` 200, `high` 300, `critical` 500 cp) and uncapped (rubric in
+[SECURITY.md](SECURITY.md#credit)). The entry has `kind: security` and names the GitHub advisory
+(`advisory: GHSA-xxxx-xxxx-xxxx`) instead of an issue. It is recorded only after the advisory is published, never
+before, so the ledger never leaks an open flaw.
+
+**Granting.** Only after the fix is public (bug or feature: the fixing PR is merged; security: the advisory is
+published), a maintainer runs the grant helper on their own machine and opens the result as a platform PR:
+
+```
+bun scripts/bug-credit/grant.ts --issue 1234 --severity medium --granted-by <maintainer-login> \
+  --reason "What the issue found and how it was fixed" --pr 1240 --dry-run
+bun scripts/bug-credit/grant.ts --advisory GHSA-xxxx-xxxx-xxxx --reporter <github-id> --login <login> \
+  --kind security --severity high --granted-by <maintainer-login> --reason "..."
+```
+
+For an issue, the helper reads the issue with a read-only `gh api` call, takes the reporter, login and kind from the
+marker (the last line of an issue the API's GitHub App filed), and appends the entry to `governance/bug-credits.yaml`.
+It refuses an issue with no trusted marker (unless `--reporter`, and ideally `--login`, are given), a second credit for
+the same issue and reporter, and an unknown grade. `--dry-run` prints the entry without writing it. Without a trusted
+marker, take the reporter from something you can check (the issue's GitHub author, or its `BUG-…` report ID in the
+API's `bug_reports` record), never from the visible "Reported by" line, which anyone filing by hand can type.
+
+**No backdating.** The helper always sets `granted_at` to the current UTC date; it has no option to choose another
+date. Entries in `governance/bug-credits.yaml` must be in non-decreasing `granted_at` order, so a new entry may not be
+dated before the last existing one (checker rule `bug-credit.order`). Because the 30-day cap counts by `granted_at`, a
+credit always lands in the window of the day it was granted.
+
+Each entry has `issue` (bug and feature; optional for security), `advisory` (security only), `reporter` (GitHub
+numeric ID), optional `login`, `kind` (`bug`, `feature` or `security`), `severity` (the grade), optional fixing `pr`,
+`reason`, `granted_by` (a roster maintainer login) and `granted_at`. Entries granted before 2026-12-15 keep their old
+grades (`blocker`, `major`, `feature`, `minor`, `cosmetic`) and amounts; no ledger entry changes.
+
+- **Settlement:** `objectPoints` emits ledger event `bug-report-accepted` on subject `ISSUE-<number>` for bugs and
+  features, and `security-report-accepted` on subject `GHSA-...` for security reports. The Task API reconciles both
+  into the append-only ledger on `content.sync`.
+- **No tier shortcut:** neither event is in `ACCEPTED_EVENTS`, so review tier promotion (T2/T3) stays strictly tied
+  to accepted SHRINCS review outputs.
 
 ## Implementers
 

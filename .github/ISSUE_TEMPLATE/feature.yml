@@ -1,5 +1,5 @@
 name: Platform workflow or feature request
-description: Workflow improvement or feature request for the site, Task API, MCP, checker or gate. File an issue, never a platform PR; proposals shipped by a maintainer PR earn bug-report-accepted points.
+description: Workflow improvement or feature request for the site, Task API, MCP, checker or gate. File an issue, never a platform PR; a maintainer may credit the original reporter of a shipped proposal with small, graded bug-report-accepted points (GOVERNANCE.md).
 title: "feature: <component>: <summary>"
 labels: ["kind:platform", "enhancement"]
 body:

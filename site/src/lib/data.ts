@@ -831,7 +831,7 @@ const leaseTaskById = new Map(snapshot.leases.map((l) => [l.id, l.task]));
 const subjectMissionCache = new Map<string, MissionBoardKey | null>();
 
 export function missionBoardOfSubject(subject: string): MissionBoardKey | null {
-  if (!subject || subject.startsWith("BREADTH-") || subject.startsWith("ISSUE-") || subject.startsWith("MIS-")) return null;
+  if (!subject || subject.startsWith("BREADTH-") || subject.startsWith("ISSUE-") || subject.startsWith("GHSA-") || subject.startsWith("MIS-")) return null;
   if (subjectMissionCache.has(subject)) return subjectMissionCache.get(subject)!;
   const resolvedId = subject.startsWith("LSE-") ? (leaseTaskById.get(subject) ?? subject) : subject;
   const n = nodeIndex.get(resolvedId);

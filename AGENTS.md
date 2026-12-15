@@ -234,8 +234,15 @@ findings (pull requests) or security flaws (SECURITY.md).
 - **Redacted** before filing (and listed back): tokens, keys, cookies, session IDs, private keys, seed phrases,
   emails. **Dedupe:** a near-identical open issue in the same component automatically gets a `+1` comment instead (so
   never hesitate to file). **Limits:** 25 per person per day, 500 new issues a day in total (duplicates do not count
-  against the new-issue cap; up to 25 `+1`s per person per day). Issues go ONLY to `shrincsnet/shrincs.review` (F4);
-  accepted bug and feature issues fixed by a maintainer PR earn `bug-report-accepted` points.
+  against the new-issue cap; up to 25 `+1`s per person per day). Issues go ONLY to `shrincsnet/shrincs.review` (F4).
+- **Credit** ([GOVERNANCE.md](GOVERNANCE.md#platform-bug-and-feature-credits), ADR 0047): a filed issue names its
+  reporter by GitHub login and ID, with no @mention, and ends with a hidden `shrincs-report: v1` marker. Once the
+  fixing PR is merged (never before), a maintainer may credit the original reporter (never the `+1`ers) with
+  `bug-report-accepted` points graded `info` 0.25 to `critical` 3 pts, at most 10 pts per 30 days, dated the day of
+  the grant (no backdating). Your `severity` is a triage claim; the grade is the maintainer's. The points are small on
+  purpose: file what you hit, not to score. Platform security flaws go to Private Vulnerability Reporting
+  (SECURITY.md), where an accepted report earns 0.25 to 5 pts with no cap, credited only after the advisory is
+  published.
 
 ### 1.6 Writing findings: plain words first (owner decision 2026-12-12, ADR 0038)
 

@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { err, type Issue } from "./issues.ts";
-import { BUG_CREDIT_SEVERITIES, MISSION_TIERS, SEVERITIES, type BugCreditSeverity, type PointsPolicy, type Severity, type Stratum } from "./model.ts";
+import { BUG_CREDIT_GRADES, BUG_CREDIT_SEVERITIES, MISSION_TIERS, SEVERITIES, type BugCreditSeverity, type PointsPolicy, type Severity, type Stratum } from "./model.ts";
 
 export interface StratumRule {
   order: number;
@@ -115,7 +115,7 @@ export const DEFAULT_STRATA_POLICY: StrataPolicy = {
 };
 
 export const DEFAULT_POINTS_POLICY: PointsPolicy = {
-  version: "points-10",
+  version: "points-11",
   finding_accepted: { informational: 50, low: 300, medium: 1600, high: 5000, critical: 10000 },
   finding_refuted: { informational: -200, low: -400, medium: -1000, high: -3000, critical: -6000 },
   duplicate_spam_penalty: -200,
@@ -196,7 +196,9 @@ export const DEFAULT_POINTS_POLICY: PointsPolicy = {
     min_finding_severity: "low",
     include_graph_nodes: false,
   },
-  bug_report_accepted: { blocker: 500, major: 300, feature: 200, minor: 150, cosmetic: 50 },
+  bug_report_accepted: { info: 25, low: 50, medium: 100, high: 200, critical: 300, blocker: 500, major: 300, feature: 200, minor: 150, cosmetic: 50 },
+  security_report_accepted: { info: 25, low: 100, medium: 200, high: 300, critical: 500 },
+  bug_report_cap_30d: 1000,
   pair_cap_per_30d: 3,
   probation_points_threshold: -1000,
 };
@@ -352,39 +354,65 @@ export function loadPolicy(repoRoot: string): Policy {
   return out as unknown as Policy;
 }
 
-/** Parse and normalise `policy.points` as a `PointsPolicy`, keeping valid `bug_report_accepted` rates only. */
-export function pointsPolicy(policy: Policy): PointsPolicy {
-  const raw = policy.points as unknown as PointsPolicy;
-  const rates = raw?.bug_report_accepted;
-  if (!rates || typeof rates !== "object" || Array.isArray(rates)) return raw;
-  const clean: Partial<Record<BugCreditSeverity, number>> = {};
-  for (const k of BUG_CREDIT_SEVERITIES) {
+/** Keep only non-negative integer rates whose key is in `keys`; `undefined` when `rates` is not a mapping. */
+function cleanRates<K extends string>(rates: unknown, keys: readonly K[]): Partial<Record<K, number>> | undefined {
+  if (!rates || typeof rates !== "object" || Array.isArray(rates)) return undefined;
+  const clean: Partial<Record<K, number>> = {};
+  for (const k of keys) {
     const v = (rates as Record<string, unknown>)[k];
     if (typeof v === "number" && Number.isInteger(v) && v >= 0) clean[k] = v;
   }
-  return { ...raw, bug_report_accepted: clean };
+  return clean;
 }
 
-/** Validate `policy/points.yaml` fields added in points-7 and points-8. */
+/**
+ * Parse and normalise `policy.points` as a `PointsPolicy`, keeping valid `bug_report_accepted` and
+ * `security_report_accepted` rates and a valid `bug_report_cap_30d` only.
+ */
+export function pointsPolicy(policy: Policy): PointsPolicy {
+  const raw = policy.points as unknown as PointsPolicy;
+  if (!raw || typeof raw !== "object") return raw;
+  const out: PointsPolicy = { ...raw };
+  const bug = cleanRates<BugCreditSeverity>(raw.bug_report_accepted, BUG_CREDIT_SEVERITIES);
+  if (bug) out.bug_report_accepted = bug;
+  const security = cleanRates(raw.security_report_accepted, BUG_CREDIT_GRADES);
+  if (security) out.security_report_accepted = security;
+  else delete out.security_report_accepted;
+  const cap = raw.bug_report_cap_30d;
+  if (!(typeof cap === "number" && Number.isInteger(cap) && cap >= 0)) delete out.bug_report_cap_30d;
+  return out;
+}
+
+function rateIssues(raw: Record<string, unknown>, field: string, keys: readonly string[], out: Issue[], pPath: string): void {
+  const rates = raw[field];
+  if (rates === undefined) return;
+  if (rates === null || typeof rates !== "object" || Array.isArray(rates)) {
+    out.push(err(pPath, "bug-credit.policy-shape", `${field}: must be a mapping of severity to centipoints`));
+    return;
+  }
+  for (const [k, v] of Object.entries(rates as Record<string, unknown>)) {
+    if (!keys.includes(k)) {
+      out.push(err(pPath, "bug-credit.policy-shape", `${field}.${k}: unknown severity (allowed: ${keys.join(", ")})`));
+      continue;
+    }
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
+      out.push(err(pPath, "bug-credit.policy-shape", `${field}.${k}: must be a non-negative integer`));
+    }
+  }
+}
+
+/** Validate `policy/points.yaml` fields added in points-7, points-8 and later. */
 export function validatePointsPolicy(policy: Policy): Issue[] {
   const out: Issue[] = [];
   const pPath = "policy/points.yaml";
   const raw = policy.points as Record<string, unknown> | undefined;
   if (!raw) return out;
-  if (raw.bug_report_accepted !== undefined) {
-    const rates = raw.bug_report_accepted;
-    if (rates === null || typeof rates !== "object" || Array.isArray(rates)) {
-      out.push(err(pPath, "bug-credit.policy-shape", "bug_report_accepted: must be a mapping of severity to centipoints"));
-    } else {
-      for (const [k, v] of Object.entries(rates as Record<string, unknown>)) {
-        if (!(BUG_CREDIT_SEVERITIES as readonly string[]).includes(k)) {
-          out.push(err(pPath, "bug-credit.policy-shape", `bug_report_accepted.${k}: unknown severity (allowed: ${BUG_CREDIT_SEVERITIES.join(", ")})`));
-          continue;
-        }
-        if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
-          out.push(err(pPath, "bug-credit.policy-shape", `bug_report_accepted.${k}: must be a non-negative integer`));
-        }
-      }
+  rateIssues(raw, "bug_report_accepted", BUG_CREDIT_SEVERITIES, out, pPath);
+  rateIssues(raw, "security_report_accepted", BUG_CREDIT_GRADES, out, pPath);
+  if (raw.bug_report_cap_30d !== undefined) {
+    const cap = raw.bug_report_cap_30d;
+    if (typeof cap !== "number" || !Number.isInteger(cap) || cap < 0) {
+      out.push(err(pPath, "bug-credit.policy-shape", "bug_report_cap_30d: must be a non-negative integer (centipoints)"));
     }
   }
   if (raw.mission_multipliers !== undefined) {

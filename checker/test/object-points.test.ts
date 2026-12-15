@@ -245,7 +245,10 @@ describe("deliverables (REQ-908)", () => {
       governance: {
         maintainers: [{ id: 6456095, login: "Rob1Ham", since: "2026-12-10", reason: "owner", granted_by: "owner" }],
         badges: [], exceptions: [], conflicts: [],
-        bug_credits: [{ issue: 101, reporter: 42, kind: "bug", severity: "major", reason: "fixed API bug", granted_by: "Rob1Ham", granted_at: "2026-12-14" }],
+        bug_credits: [
+          { issue: 101, reporter: 42, kind: "bug", severity: "major", reason: "fixed API bug", granted_by: "Rob1Ham", granted_at: "2026-12-14" },
+          { reporter: 42, kind: "security", severity: "low", advisory: "GHSA-2c3v-4w5x-6pqr", reason: "fixed platform advisory", granted_by: "Rob1Ham", granted_at: "2026-12-16" },
+        ],
       },
     });
     const acceptedNodes = repo.nodes.filter((n) => n.data.id !== "CON-bad");

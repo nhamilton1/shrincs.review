@@ -1,22 +1,35 @@
-# Platform bug and workflow feature report credits (owner decision 2026-12-14, GOVERNANCE.md "Platform bug and feature credits").
+# Platform bug, workflow feature and platform security report credits (owner decisions 2026-12-14 and 2026-12-15,
+# GOVERNANCE.md "Platform bug and feature credits").
 # Contributors and agents never open platform PRs directly; they file an issue (POST /api/v1/reports/bug, MCP report_bug,
-# or .github/ISSUE_TEMPLATE/{bug,feature}.yml). When a maintainer lands a platform PR built from the issue, they record a
-# grant here (CODEOWNERS /governance/**, policy/paths.yaml platform).
+# or .github/ISSUE_TEMPLATE/{bug,feature}.yml), or report a platform security flaw privately (SECURITY.md, GitHub
+# Private Vulnerability Reporting). When a maintainer agrees, they record a grant here only after the fix is public:
+# bug/feature once the fixing PR is merged, security once the GitHub advisory is published
+# (CODEOWNERS /governance/**, policy/paths.yaml platform). Only the issue's original reporter is credited; +1ers are not.
+# Append new entries at the end with scripts/bug-credit/grant.ts, which dates them today (UTC). No backdating.
 #
 # Each entry:
-#   issue       positive integer GitHub issue number in shrincsnet/shrincs.review
-#   reporter    positive integer GitHub numeric user ID of the reporter
+#   issue       positive integer GitHub issue number in shrincsnet/shrincs.review (required for bug/feature; optional
+#               for security, where a public issue may not exist)
+#   reporter    positive integer GitHub numeric user ID of the reporter (the Task API people.id)
 #   login       optional GitHub login of the reporter
-#   kind        "bug" | "feature"
-#   severity    "blocker" | "major" | "feature" | "minor" | "cosmetic" (amounts in policy/points.yaml bug_report_accepted)
+#   kind        "bug" | "feature" | "security"
+#   severity    the maintainer's grade: "info" | "low" | "medium" | "high" | "critical" (points-11). Legacy grades
+#               "blocker" | "major" | "feature" | "minor" | "cosmetic" stay valid only for bug/feature entries granted
+#               before 2026-12-15.
+#   advisory    GitHub advisory ID GHSA-xxxx-xxxx-xxxx; required when kind is security, not allowed otherwise
 #   pr          optional positive integer number of the fixing maintainer platform PR
-#   reason      non-empty summary of what the issue identified and how it was resolved
+#   reason      non-empty summary of what the report identified and how it was resolved
 #   granted_by  maintainer login (must appear in governance/maintainers.yaml)
-#   granted_at  UTC date YYYY-MM-DD
+#   granted_at  UTC date YYYY-MM-DD, the day the credit is granted
 #
-# Validated by `bun run validate` (rules bug-credit.*): no duplicate (issue, reporter) pairs.
-# Settled on import by `objectPoints` as ledger event `bug-report-accepted`, subject `ISSUE-<issue>` (not an accepted
-# output for tiers: ACCEPTED_EVENTS is unchanged).
+# Validated by `bun run validate` (rules bug-credit.*): no duplicate (issue, reporter) pairs for bug/feature or
+# (advisory, reporter) pairs for security; entries in non-decreasing granted_at order (bug-credit.order), so a new entry
+# may not be dated before the last existing one.
+# Settled on import by `objectPoints` (not accepted outputs for tiers: ACCEPTED_EVENTS is unchanged):
+#   bug/feature  ledger event `bug-report-accepted`, subject `ISSUE-<issue>`, policy/points.yaml bug_report_accepted,
+#                at most bug_report_cap_30d per reporter across entries granted in any rolling 30-day window
+#   security     ledger event `security-report-accepted`, subject the advisory ID, security_report_accepted
+#                (info 25, low 100, medium 200, high 300, critical 500 cp), uncapped
 bug_credits:
   - issue: 24522
     reporter: 261454507

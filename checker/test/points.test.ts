@@ -103,10 +103,10 @@ describe("finding points (§9.2)", () => {
   });
 });
 
-describe("mission-aligned & adversarial-audit hardened policy (points-10)", () => {
-  it("the repository policy is points-10: mission-tier multipliers, symmetric Core refutation downside, 1-tier/2-tier overclaim haircuts, deliverable caps, and sliding 30-day pair cap", () => {
+describe("mission-aligned & adversarial-audit hardened policy (points-10, graded report credits in points-11)", () => {
+  it("the repository policy is points-11: mission-tier multipliers, symmetric Core refutation downside, 1-tier/2-tier overclaim haircuts, deliverable caps, and sliding 30-day pair cap", () => {
     expect(real).toMatchObject({
-      version: "points-10",
+      version: "points-11",
       overclaim_one_tier_haircut: 0.85,
       overclaim_haircut: 0.7,
       scale_refutation_penalty_by_mission: true,
@@ -136,7 +136,9 @@ describe("mission-aligned & adversarial-audit hardened policy (points-10)", () =
         "auxiliary-apps": 0.75,
         "inventory-only": 0.35,
       },
-      bug_report_accepted: { blocker: 500, major: 300, feature: 200, minor: 150, cosmetic: 50 },
+      bug_report_accepted: { info: 25, low: 50, medium: 100, high: 200, critical: 300, blocker: 500, major: 300, feature: 200, minor: 150, cosmetic: 50 },
+      security_report_accepted: { info: 25, low: 100, medium: 200, high: 300, critical: 500 },
+      bug_report_cap_30d: 1000,
     });
     const [lo, hi] = real.deliverable_range;
     for (const v of [real.vectors_by_outcome!, real.adapter_by_outcome!]) expect(v >= lo && v <= hi).toBe(true);

@@ -377,19 +377,39 @@ export interface TierException {
   expires: string;
 }
 
-export const BUG_CREDIT_KINDS = ["bug", "feature"] as const;
+export const BUG_CREDIT_KINDS = ["bug", "feature", "security"] as const;
 export type BugCreditKind = (typeof BUG_CREDIT_KINDS)[number];
 
-export const BUG_CREDIT_SEVERITIES = ["blocker", "major", "feature", "minor", "cosmetic"] as const;
+/** The maintainer's credit grade (points-11). Security credits use these grades only. */
+export const BUG_CREDIT_GRADES = ["info", "low", "medium", "high", "critical"] as const;
+export type BugCreditGrade = (typeof BUG_CREDIT_GRADES)[number];
+
+/** Pre-points-11 grades: valid only on bug/feature entries granted before `BUG_CREDIT_LEGACY_CUTOFF`. */
+export const BUG_CREDIT_LEGACY_SEVERITIES = ["blocker", "major", "feature", "minor", "cosmetic"] as const;
+
+/** Legacy severities are accepted only when `granted_at` is strictly before this UTC date. */
+export const BUG_CREDIT_LEGACY_CUTOFF = "2026-12-15";
+
+/** Every key `bug_report_accepted` may carry: the grades plus the legacy severities. */
+export const BUG_CREDIT_SEVERITIES = [...BUG_CREDIT_GRADES, ...BUG_CREDIT_LEGACY_SEVERITIES] as const;
 export type BugCreditSeverity = (typeof BUG_CREDIT_SEVERITIES)[number];
 
-/** Maintainer-recorded platform bug or workflow feature report credit (governance/bug-credits.yaml). */
+/** GitHub security advisory ID, e.g. GHSA-xxxx-xxxx-xxxx (required on, and only on, `kind: security`). */
+export const GHSA_ID_RE = /^GHSA(-[23456789cfghjmpqrvwx]{4}){3}$/;
+
+/** GitHub login shape, as written into issue attribution lines and `shrincs-report` markers. */
+export const GITHUB_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+
+/** Maintainer-recorded platform bug, workflow feature or platform security report credit (governance/bug-credits.yaml). */
 export interface BugCreditEntry {
-  issue: number;
+  /** Required for bug/feature; optional for security (a public issue may not exist). */
+  issue?: number;
   reporter: number;
   login?: string;
   kind: BugCreditKind;
   severity: BugCreditSeverity;
+  /** GitHub advisory ID; required when kind is security, not allowed otherwise. */
+  advisory?: string;
   pr?: number;
   reason: string;
   granted_by: string;
@@ -535,6 +555,10 @@ export interface PointsPolicy {
   breadth_bonus?: BreadthBonusPolicy;
   /** Owner decision 2026-12-14 (points-7): credit to reporter of a platform bug or feature issue fixed by a maintainer PR. */
   bug_report_accepted?: Partial<Record<BugCreditSeverity, number>>;
+  /** Owner decision 2026-12-15 (points-11): credit for an accepted platform security report (GitHub advisory). Uncapped. */
+  security_report_accepted?: Partial<Record<BugCreditGrade, number>>;
+  /** Per-reporter cap on bug/feature credits granted within any rolling 30-day window (points-11). Absent = uncapped. */
+  bug_report_cap_30d?: number;
   pair_cap_per_30d: number;
   probation_points_threshold?: number;
 }

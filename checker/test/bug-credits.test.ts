@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 import {
   BUG_REPORT_ACCEPTED_EVENT,
   OBJECT_POINT_EVENTS,
+  SECURITY_REPORT_ACCEPTED_EVENT,
+  bugCreditPoints,
   loadGovernance,
   objectPoints,
   pointsPolicy,
@@ -46,7 +48,7 @@ const entry = (over: Record<string, unknown> = {}): Record<string, unknown> => (
 
 const rules = (g: GovernanceRoster) => validateBugCredits(g).map((i) => i.rule);
 
-describe("platform bug and feature credits (governance/bug-credits.yaml, points-7)", () => {
+describe("platform bug, feature and security credits (governance/bug-credits.yaml, points-7 / points-11)", () => {
   it("loads governance/bug-credits.yaml from the repo and defaults to [] when absent in synthetic checkouts", () => {
     const real = loadGovernance(ROOT);
     expect(Array.isArray(real.bug_credits)).toBe(true);
@@ -68,7 +70,7 @@ describe("platform bug and feature credits (governance/bug-credits.yaml, points-
     expect(validateGovernance(roster([entry({ login: undefined, pr: undefined })]))).toEqual([]);
 
     // Invalid severity / kind
-    expect(rules(roster([entry({ severity: "critical" })]))).toEqual(["bug-credit.severity"]);
+    expect(rules(roster([entry({ severity: "extreme" })]))).toEqual(["bug-credit.severity"]);
     expect(rules(roster([entry({ kind: "chore" })]))).toEqual(["bug-credit.kind"]);
 
     // Non-positive integers
@@ -90,6 +92,57 @@ describe("platform bug and feature credits (governance/bug-credits.yaml, points-
     expect(rules(roster([entry({ issue: 100, reporter: 1 }), entry({ issue: 101, reporter: 1 }), entry({ issue: 100, reporter: 2 })]))).toEqual([]);
   });
 
+  it("accepts the points-11 grades always and legacy severities only before 2026-12-15", () => {
+    for (const severity of ["info", "low", "medium", "high", "critical"]) {
+      expect(rules(roster([entry({ severity, granted_at: "2026-12-14" })]))).toEqual([]);
+      expect(rules(roster([entry({ severity, granted_at: "2026-12-15" })]))).toEqual([]);
+    }
+    for (const severity of ["blocker", "major", "feature", "minor", "cosmetic"]) {
+      expect(rules(roster([entry({ severity, granted_at: "2026-12-14" })]))).toEqual([]);
+      expect(rules(roster([entry({ severity, granted_at: "2026-12-15" })]))).toEqual(["bug-credit.severity"]);
+      expect(rules(roster([entry({ severity, granted_at: "2027-01-02" })]))).toEqual(["bug-credit.severity"]);
+    }
+  });
+
+  it("validates security credits: advisory required (GHSA format), issue optional, advisory only on security", () => {
+    const sec = (over: Record<string, unknown> = {}) =>
+      entry({ kind: "security", severity: "high", issue: undefined, pr: undefined, advisory: "GHSA-2c3v-4w5x-6pqr", granted_at: "2026-12-16", ...over });
+    expect(rules(roster([sec()]))).toEqual([]);
+    expect(rules(roster([sec({ issue: 24600 })]))).toEqual([]);
+    expect(rules(roster([sec({ advisory: undefined })]))).toEqual(["bug-credit.advisory"]);
+    expect(rules(roster([sec({ advisory: "GHSA-abcd-efgh-ijkl" })]))).toEqual(["bug-credit.advisory"]); // a, b, d, e, i, k, l not in the GHSA alphabet
+    expect(rules(roster([sec({ advisory: "ghsa-2c3v-4w5x-6pqr" })]))).toEqual(["bug-credit.advisory"]);
+    expect(rules(roster([sec({ advisory: "CVE-2026-0001" })]))).toEqual(["bug-credit.advisory"]);
+    expect(rules(roster([sec({ issue: 0 })]))).toEqual(["bug-credit.issue"]);
+    // Legacy grades never apply to security, even before the cutoff
+    expect(rules(roster([sec({ severity: "blocker", granted_at: "2026-12-14" })]))).toEqual(["bug-credit.severity"]);
+    // Bug/feature: issue required, advisory not allowed
+    expect(rules(roster([entry({ issue: undefined })]))).toEqual(["bug-credit.issue"]);
+    expect(rules(roster([entry({ advisory: "GHSA-2c3v-4w5x-6pqr" })]))).toEqual(["bug-credit.advisory"]);
+    // Dedupe on (advisory, reporter); other reporters on the same advisory, and a bug credit on the same issue, are separate
+    expect(rules(roster([sec(), sec({ reason: "again", issue: 7 })]))).toEqual(["bug-credit.duplicate"]);
+    expect(rules(roster([sec(), sec({ reporter: 4343 }), sec({ advisory: "GHSA-mmmm-qqqq-wwww" })]))).toEqual([]);
+    expect(rules(roster([entry(), sec({ issue: 24501 })]))).toEqual([]);
+  });
+
+  it("requires entries in non-decreasing granted_at order (bug-credit.order: no backdating)", () => {
+    const at = (granted_at: string, issue: number) => entry({ issue, severity: "low", granted_at });
+    // Same day and later days are fine
+    expect(rules(roster([at("2026-12-15", 1), at("2026-12-15", 2), at("2026-12-16", 3), at("2027-01-02", 4)]))).toEqual([]);
+    // A new entry dated before the last existing one is refused
+    expect(rules(roster([at("2026-12-16", 1), at("2026-12-15", 2)]))).toEqual(["bug-credit.order"]);
+    const [issue] = validateBugCredits(roster([at("2026-12-16", 1), at("2026-12-17", 2), at("2026-12-16", 3)]));
+    expect(issue?.message).toContain("bug_credits[2].granted_at");
+    expect(issue?.message).toContain("bug_credits[1].granted_at \"2026-12-17\"");
+    // Compared against the latest date so far, not only the previous entry
+    expect(rules(roster([at("2026-12-17", 1), at("2026-12-15", 2), at("2026-12-16", 3)]))).toEqual(["bug-credit.order", "bug-credit.order"]);
+    // An invalid date is reported as bug-credit.date only and does not reset the order
+    expect(rules(roster([at("2026-12-17", 1), at("bad", 2), at("2026-12-16", 3)]))).toEqual(["bug-credit.date", "bug-credit.order"]);
+    // Kinds share one order
+    const sec = entry({ kind: "security", severity: "high", issue: undefined, pr: undefined, advisory: "GHSA-2c3v-4w5x-6pqr", granted_at: "2026-12-15" });
+    expect(rules(roster([at("2026-12-16", 1), sec]))).toEqual(["bug-credit.order"]);
+  });
+
   it("validates bug_report_accepted shape on policy/points.yaml", () => {
     expect(validatePointsPolicy({ ...policy, points: { version: "points-test", bug_report_accepted: [] as never } }).map((i) => i.rule)).toEqual([
       "bug-credit.policy-shape",
@@ -98,6 +151,19 @@ describe("platform bug and feature credits (governance/bug-credits.yaml, points-
       "bug-credit.policy-shape",
     ]);
     expect(validatePointsPolicy({ ...policy, points: { version: "points-test", bug_report_accepted: { blocker: -10 } } }).map((i) => i.rule)).toEqual([
+      "bug-credit.policy-shape",
+    ]);
+    expect(validatePointsPolicy({ ...policy, points: { version: "points-test", bug_report_accepted: { info: 25, cosmetic: 50 } } })).toEqual([]);
+    expect(validatePointsPolicy({ ...policy, points: { version: "points-test", security_report_accepted: { blocker: 100 } as never } }).map((i) => i.rule)).toEqual([
+      "bug-credit.policy-shape",
+    ]);
+    expect(validatePointsPolicy({ ...policy, points: { version: "points-test", security_report_accepted: { high: 1.5 } } }).map((i) => i.rule)).toEqual([
+      "bug-credit.policy-shape",
+    ]);
+    expect(validatePointsPolicy({ ...policy, points: { version: "points-test", bug_report_cap_30d: -1 } as never }).map((i) => i.rule)).toEqual([
+      "bug-credit.policy-shape",
+    ]);
+    expect(validatePointsPolicy({ ...policy, points: { version: "points-test", bug_report_cap_30d: "10 pts" } as never }).map((i) => i.rule)).toEqual([
       "bug-credit.policy-shape",
     ]);
   });
@@ -115,11 +181,11 @@ describe("platform bug and feature credits (governance/bug-credits.yaml, points-
     const repo = emptyRepo({ governance: roster(credits) });
     const drafts = objectPoints(repo, ctx(), pp);
     expect(drafts).toEqual([
-      { person: 10, centipoints: 500, event: "bug-report-accepted", subject: "ISSUE-101", policy_version: "points-10" },
-      { person: 10, centipoints: 200, event: "bug-report-accepted", subject: "ISSUE-205", policy_version: "points-10" },
-      { person: 30, centipoints: 300, event: "bug-report-accepted", subject: "ISSUE-300", policy_version: "points-10" },
-      { person: 40, centipoints: 150, event: "bug-report-accepted", subject: "ISSUE-400", policy_version: "points-10" },
-      { person: 20, centipoints: 50, event: "bug-report-accepted", subject: "ISSUE-502", policy_version: "points-10" },
+      { person: 10, centipoints: 500, event: "bug-report-accepted", subject: "ISSUE-101", policy_version: "points-11" },
+      { person: 10, centipoints: 200, event: "bug-report-accepted", subject: "ISSUE-205", policy_version: "points-11" },
+      { person: 30, centipoints: 300, event: "bug-report-accepted", subject: "ISSUE-300", policy_version: "points-11" },
+      { person: 40, centipoints: 150, event: "bug-report-accepted", subject: "ISSUE-400", policy_version: "points-11" },
+      { person: 20, centipoints: 50, event: "bug-report-accepted", subject: "ISSUE-502", policy_version: "points-11" },
     ]);
 
     // Order-independent
@@ -139,9 +205,63 @@ describe("platform bug and feature credits (governance/bug-credits.yaml, points-
     );
     const delta = reconcileLedger(drafts, updated, pp.version);
     expect(delta).toEqual([
-      { person: 20, centipoints: -50, event: "reversal", subject: "ISSUE-502", policy_version: "points-10", note: "reversal-of:bug-report-accepted" },
-      { person: 40, centipoints: -150, event: "reconcile-adjust", subject: "ISSUE-400", policy_version: "points-10", note: "reversal-of:bug-report-accepted" },
-      { person: 40, centipoints: 300, event: "bug-report-accepted", subject: "ISSUE-400", policy_version: "points-10" },
+      { person: 20, centipoints: -50, event: "reversal", subject: "ISSUE-502", policy_version: "points-11", note: "reversal-of:bug-report-accepted" },
+      { person: 40, centipoints: -150, event: "reconcile-adjust", subject: "ISSUE-400", policy_version: "points-11", note: "reversal-of:bug-report-accepted" },
+      { person: 40, centipoints: 300, event: "bug-report-accepted", subject: "ISSUE-400", policy_version: "points-11" },
     ]);
+  });
+  it("pays security credits as security-report-accepted on the advisory subject, uncapped", () => {
+    expect(OBJECT_POINT_EVENTS).toContain(SECURITY_REPORT_ACCEPTED_EVENT);
+    const pp = pointsPolicy(policy);
+    const credits: BugCreditEntry[] = [
+      { reporter: 10, kind: "security", severity: "critical", advisory: "GHSA-2c3v-4w5x-6pqr", reason: "auth bypass", granted_by: "Rob1Ham", granted_at: "2026-12-16" },
+      { issue: 900, reporter: 10, kind: "security", severity: "info", advisory: "GHSA-mmmm-qqqq-wwww", reason: "hardening", granted_by: "Rob1Ham", granted_at: "2026-12-16" },
+      ...Array.from({ length: 6 }, (_, i): BugCreditEntry => ({ issue: 800 + i, reporter: 10, kind: "bug", severity: "critical", reason: "r", granted_by: "Rob1Ham", granted_at: "2026-12-16" })),
+    ];
+    const drafts = objectPoints(emptyRepo({ governance: roster(credits) }), ctx(), pp);
+    const security = drafts.filter((d) => d.event === SECURITY_REPORT_ACCEPTED_EVENT);
+    expect(security).toEqual([
+      { person: 10, centipoints: 500, event: "security-report-accepted", subject: "GHSA-2c3v-4w5x-6pqr", policy_version: "points-11" },
+      { person: 10, centipoints: 25, event: "security-report-accepted", subject: "GHSA-mmmm-qqqq-wwww", policy_version: "points-11" },
+    ]);
+    // Security does not use up the bug cap: 300 + 300 + 300 + 100, then nothing.
+    expect(drafts.filter((d) => d.event === BUG_REPORT_ACCEPTED_EVENT).map((d) => [d.subject, d.centipoints])).toEqual([
+      ["ISSUE-800", 300], ["ISSUE-801", 300], ["ISSUE-802", 300], ["ISSUE-803", 100],
+    ]);
+  });
+
+  it("caps bug/feature credits per reporter over any rolling 30-day window (inclusive), deterministically", () => {
+    const pp = pointsPolicy(policy);
+    expect(pp.bug_report_cap_30d).toBe(1000);
+    const c = (issue: number, granted_at: string, severity: BugCreditEntry["severity"] = "high", reporter = 10): BugCreditEntry =>
+      ({ issue, reporter, kind: "bug", severity, reason: "r", granted_by: "Rob1Ham", granted_at });
+    const credits = [
+      c(1, "2027-01-01"), c(2, "2027-01-05"), c(3, "2027-01-10"), c(4, "2027-01-15"), // 800 paid
+      c(5, "2027-01-20", "critical"), // 300 rate, 200 left -> 200
+      c(6, "2027-01-30", "info"), // 2027-01-01..01-30 is the 30-day window: capped -> 0
+      c(7, "2027-01-31", "medium"), // window 01-02..01-31: 1000 - 800 (2..5) = 200 left -> 100
+      c(8, "2027-02-04", "critical"), // window 01-06..02-04: 1000 - 700 = 300 -> 300
+      c(9, "2027-01-20", "info", 20), // other reporter, own cap
+    ];
+    const pay = (list: BugCreditEntry[]) => Object.fromEntries(bugCreditPoints(list, pp).map((d) => [`${d.person}:${d.subject}`, d.centipoints]));
+    expect(pay(credits)).toEqual({
+      "10:ISSUE-1": 200, "10:ISSUE-2": 200, "10:ISSUE-3": 200, "10:ISSUE-4": 200, "10:ISSUE-5": 200,
+      "10:ISSUE-7": 100, "10:ISSUE-8": 300, "20:ISSUE-9": 25,
+    });
+    // Order-independent; ties on granted_at break by issue number.
+    expect(bugCreditPoints([...credits].reverse(), pp)).toEqual(bugCreditPoints(credits, pp));
+    expect(pay([c(12, "2027-03-01", "critical"), c(11, "2027-03-01", "critical"), c(13, "2027-03-01", "critical"), c(14, "2027-03-01", "critical")]))
+      .toEqual({ "10:ISSUE-11": 300, "10:ISSUE-12": 300, "10:ISSUE-13": 300, "10:ISSUE-14": 100 });
+    // Absent cap = uncapped (synthetic policies without the key).
+    const uncapped: PointsPolicy = { ...pp, bug_report_cap_30d: undefined };
+    expect(bugCreditPoints(credits, uncapped).reduce((s, d) => s + d.centipoints, 0)).toBe(200 * 4 + 300 + 25 + 100 + 300 + 25);
+  });
+
+  it("keeps the shipped entry's legacy feature credit at 200 cp under points-11", () => {
+    const real = loadGovernance(ROOT);
+    const drafts = bugCreditPoints(real.bug_credits ?? [], pointsPolicy(policy));
+    expect(drafts.find((d) => d.subject === "ISSUE-24522")).toEqual({
+      person: 261454507, centipoints: 200, event: "bug-report-accepted", subject: "ISSUE-24522", policy_version: "points-11",
+    });
   });
 });

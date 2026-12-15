@@ -13,6 +13,7 @@ import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
 import { ApiError, iso, randomToken, utcDay } from "./util.ts";
 import { ISSUE_FILING_BUDGET_MS } from "./issuefiler.ts";
+import { GITHUB_LOGIN_RE } from "@shrincs/checker";
 
 export const BUG_KINDS = ["bug", "feature"] as const;
 export type BugKind = (typeof BUG_KINDS)[number];
@@ -296,6 +297,39 @@ export function formatBody(b: BugInput, facts: ServerFacts, removed: { field: st
   return parts.join("\n");
 }
 
+// ---- reporter attribution (bug credits) ---------------------------------------------------------------------
+/** The reporter as recorded in `people` (id = GitHub numeric user ID). `login` is null when no valid login is known. */
+export interface Reporter { id: number; login: string | null }
+
+/** Keep `login` only if it has GitHub's login shape; anything else is never linked or written into a marker. */
+export function reporterOf(id: number, login: string | null | undefined): Reporter {
+  return { id, login: login && GITHUB_LOGIN_RE.test(login) ? login : null };
+}
+
+/** The login written into markers and +1 comments: the validated login, or `u<id>`. */
+const markerLogin = (r: Reporter) => r.login ?? `u${r.id}`;
+
+/** First line of a filed issue body. Never an @mention. */
+export function attributionLine(r: Reporter, report: string): string {
+  const who = r.login ? `[\`${r.login}\`](https://github.com/${r.login})` : `\`u${r.id}\``;
+  return `**Reported by:** ${who} (GitHub ID \`${r.id}\`) · report \`${report}\``;
+}
+
+/** Last line of a filed issue body: machine-readable, invisible on GitHub. */
+export function reportMarker(r: Reporter, report: string, kind: BugKind): string {
+  return `<!-- shrincs-report: v1 report=${report} reporter_id=${r.id} login=${markerLogin(r)} kind=${kind} -->`;
+}
+
+/** Last line of a +1 comment. */
+export function plusOneMarker(r: Reporter, report: string): string {
+  return `<!-- shrincs-report-plus-one: v1 report=${report} reporter_id=${r.id} login=${markerLogin(r)} -->`;
+}
+
+/** Wrap a formatted body with the attribution line and the end marker (authenticated path only). */
+export function attributedBody(body: string, r: Reporter, report: string, kind: BugKind): string {
+  return [attributionLine(r, report), "", body, "", reportMarker(r, report, kind)].join("\n");
+}
+
 function serverFacts(ctx: Ctx, b: BugInput, reporter: string | null): ServerFacts {
   const proto = protocolInfo(ctx, "latest");
   // Never run audit DB lookups on unauthenticated preview calls (prevents full-table scan DoS via MCP report_bug).
@@ -533,12 +567,13 @@ function reserveComment(ctx: Ctx, id: string, person: number, day: string, issue
   });
 }
 
-function plusOneBody(login: string, clean: BugInput): string {
+export function plusOneBody(reporter: Reporter, report: string, clean: BugInput): string {
   const summaryLabel = clean.actual ? "**Actual:** " : "**Suggestion:** ";
   const summaryText = ((clean.actual ?? clean.suggestion ?? clean.steps ?? "") as string).slice(0, 800);
-  const details = [`+1 from \`${login}\` (${clean.severity}, ${clean.frequency ?? "frequency unknown"}).`, "", summaryLabel + text(summaryText)];
+  const details = [`+1 from \`${markerLogin(reporter)}\` (GitHub ID \`${reporter.id}\`) (${clean.severity}, ${clean.frequency ?? "frequency unknown"}).`, "", summaryLabel + text(summaryText)];
   if (clean.request_ids) details.push(`**Request IDs:** ${(clean.request_ids as string[]).join(", ")}`);
   if (clean.agent_model) details.push(`**Model:** ${text(clean.agent_model as string)}`);
+  details.push("", plusOneMarker(reporter, report));
   return details.join("\n");
 }
 
@@ -568,14 +603,15 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
   if (personRow?.suspended_reason) {
     return yield* Effect.fail(new ApiError("not-eligible", "suspended"));
   }
-  const login = personRow?.login || `u${person}`;
+  // A missing row never yields a linked `u<id>` login: that name could belong to someone else on GitHub.
+  const reporter = reporterOf(person, personRow?.login);
   const d = utcDay(ctx.now());
   return yield* Effect.scoped(Effect.gen(function* () {
     const kind = kindOf(clean);
     const title = issueTitle(clean);
-    const md = formatBody(clean, serverFacts(ctx, clean, login), removed);
-    const component = clean.component as string;
     const id = `BUG-${randomToken(8)}`;
+    const md = attributedBody(formatBody(clean, serverFacts(ctx, clean, markerLogin(reporter)), removed), reporter, id, kind);
+    const component = clean.component as string;
     const issues = yield* BugReportFiler;
     const limit = tx(ctx.db, () => {
       const counts = runSqlRead(
@@ -675,7 +711,7 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
       const allowed = yield* Effect.sync(() => reserveComment(ctx, id, person, d, match.url));
       if (!allowed) return { outcome: "plus-one" as const, issue: match, comment: null };
       writeDispatched = true;
-      const comment = (yield* issues.comment(match.number, plusOneBody(login, clean))).url;
+      const comment = (yield* issues.comment(match.number, plusOneBody(reporter, id, clean))).url;
       return { outcome: "plus-one" as const, issue: match, comment };
     });
 

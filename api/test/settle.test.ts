@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { all } from "../src/db.ts";
-import { loadRepo, type DecisionFrontMatter, type GraveyardFrontMatter, type RecordFile, type RepoContent, type ReviewFrontMatter } from "@shrincs/checker";
+import { loadRepo, type BugCreditEntry, type DecisionFrontMatter, type GraveyardFrontMatter, type RecordFile, type RepoContent, type ReviewFrontMatter } from "@shrincs/checker";
 import { ledgerEntries } from "../src/snapshot.ts";
 import { importRepo } from "../src/tasks.ts";
 import { AGENT, POLICY, REAL_ROOT, makeEnv } from "./helpers.ts";
@@ -46,6 +46,26 @@ describe("ledger settlement from derived outcomes (REQ-901–903)", () => {
     expect(importRepo(env.ctx, "r3", "system:import", full).ledger_posted).toBeGreaterThan(0);
     expect(sum()).toBeGreaterThan(0);
     expect(importRepo(env.ctx, "r4", "system:import", full).ledger_posted).toBe(0);
+  });
+});
+
+describe("bug credits cut to 0 by the 30-day cap (points-11)", () => {
+  it("are a reconcile-adjust, not a reversal, when an earlier credit takes the cap room", () => {
+    const env = makeEnv({ root: CONTENT });
+    const base = loadRepo(CONTENT);
+    const R = 7101;
+    const credit = (issue: number, severity: string) =>
+      ({ issue, reporter: R, kind: "bug", severity, reason: "r", granted_by: "maint", granted_at: "2026-12-20" }) as BugCreditEntry;
+    const at = (bug_credits: BugCreditEntry[]): RepoContent => ({ ...base, governance: { ...base.governance, bug_credits } });
+    const filler = [credit(10, "critical"), credit(11, "critical"), credit(12, "critical")]; // 900 of the 1,000 cp cap
+    importRepo(env.ctx, "b1", "system:import", at([...filler, credit(500, "high")]));
+    const rows = () => all<{ centipoints: number; event: string; subject: string }>(env.ctx.db, "SELECT centipoints, event, subject FROM ledger WHERE person = ? ORDER BY seq", R);
+    expect(rows().find((r) => r.subject === "ISSUE-500")).toMatchObject({ centipoints: 100, event: "bug-report-accepted" });
+    // Same day, lower issue number: #400 now sorts first and takes the 100 cp; #500 still stands but pays 0.
+    importRepo(env.ctx, "b2", "system:import", at([...filler, credit(500, "high"), credit(400, "critical")]));
+    const taken = rows().filter((r) => r.centipoints < 0);
+    expect(taken).toEqual([{ centipoints: -100, event: "reconcile-adjust", subject: "ISSUE-500" }]);
+    expect(rows().find((r) => r.subject === "ISSUE-400")).toMatchObject({ centipoints: 100, event: "bug-report-accepted" });
   });
 });
 
