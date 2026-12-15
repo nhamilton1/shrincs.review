@@ -8,7 +8,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { EXPECTED_CSP, errorShapeProblem, notFoundProblem } from "../smoke/checks.ts";
-import { parseArgs, renderHuman, runSmoke } from "../smoke/cli.ts";
+import * as Effect from "effect/Effect";
+import { parseArgs, renderHuman, runSmoke as runSmokeEffect, type SmokeArgs } from "../smoke/cli.ts";
+import { SmokeRuntime } from "../smoke/runtime.ts";
+
+const runSmoke = (a: SmokeArgs) => Effect.runPromise(runSmokeEffect(a).pipe(Effect.provide(SmokeRuntime.layer)));
 
 const repoRoot = resolve(import.meta.dirname, "../..");
 const tmp = mkdtempSync(join(tmpdir(), "smoke-test-"));

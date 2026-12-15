@@ -1,7 +1,9 @@
 // HTTP smoke checks against a deployed site + Task API (CloudFront in front of S3 and the API host), and the
-// HTTP-observable parts of the 03 §5 phase 1 / phase 2 exit criteria. Pure over an injectable `fetch`.
+// HTTP-observable parts of the 03 §5 phase 1 / phase 2 exit criteria. Pure over the SmokeRuntime `fetch`.
 import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { SmokeRuntime } from "./runtime.ts";
 
 /** 03 §2.3 A, exact (matching infra/modules/web-host/main.tf `site_csp`). */
 export const EXPECTED_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.coinbase.com https://mempool.space; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
@@ -22,7 +24,6 @@ export interface SmokeOptions {
   base: string;
   artifacts?: string;
   logPath?: string;
-  fetch?: typeof fetch;
   timeoutMs?: number;
 }
 
@@ -47,21 +48,29 @@ function smokeTransportFailure(reason: unknown): { error: string } {
   return { error: typeof detail === "string" || typeof detail === "number" ? `${error} (${detail})` : error };
 }
 
-function getter(o: SmokeOptions, get?: Get): Probe {
-  if (get) return (...args) => Effect.promise(() => get(...args));
-  const f = o.fetch ?? fetch;
-  return (path, init = {}) => Effect.suspend(() => {
+/** The transport failure a probe reports when its deadline passes (the message Bun's fetch gave on timeout). */
+const TIMEOUT_FAILURE = { error: "The operation timed out." };
+
+const getter = Effect.fnUntraced(function* (o: SmokeOptions, get?: Get) {
+  if (get) return ((...args) => Effect.promise(() => get(...args))) satisfies Probe;
+  const { fetch } = yield* SmokeRuntime.Service;
+  const deadline = Duration.millis(o.timeoutMs ?? 15_000);
+  const probe: Probe = (path, init = {}) => Effect.suspend(() => {
     const url = new URL(path, init.origin ?? o.base).toString();
-    // Keep the injected fetch contract and one deadline covering both headers and body.
+    // One deadline covering both headers and body; interruption aborts the request through tryPromise's signal.
     return Effect.tryPromise({
-      try: async () => {
-        const res = await f(url, { redirect: "follow", signal: AbortSignal.timeout(o.timeoutMs ?? 15_000), headers: { "user-agent": "shrincs-smoke/1" }, ...init });
+      try: async (signal) => {
+        const res = await fetch(url, { redirect: "follow", signal, headers: { "user-agent": "shrincs-smoke/1" }, ...init });
         return { res, body: await res.text() };
       },
       catch: smokeTransportFailure,
-    }).pipe(Effect.catch((failure) => Effect.succeed(failure)));
+    }).pipe(
+      Effect.timeoutOrElse({ duration: deadline, orElse: () => Effect.fail(TIMEOUT_FAILURE) }),
+      Effect.catch((failure) => Effect.succeed(failure)),
+    );
   });
-}
+  return probe;
+});
 
 export function hstsOk(v: string | null): boolean {
   const m = /max-age=(\d+)/i.exec(v ?? "");
@@ -88,11 +97,9 @@ export function errorShapeProblem(body: string): string | null {
 const pass = (name: string, detail: string): CheckResult => ({ name, ok: true, detail });
 const fail = (name: string, detail: string): CheckResult => ({ name, ok: false, detail });
 
-export async function staticChecks(o: SmokeOptions, get?: Get): Promise<CheckResult[]> {
-  return Effect.runPromise(staticProbes(o, getter(o, get)));
-}
+export const staticChecks = (o: SmokeOptions, get?: Get) => Effect.flatMap(getter(o, get), (probe) => staticProbes(o, probe));
 
-const staticProbes = Effect.fnUntraced(function* (o: SmokeOptions, get: Probe) {
+const staticProbes = Effect.fn("Smoke.staticProbes")(function* (o: SmokeOptions, get: Probe) {
   const https = new URL(o.base).protocol === "https:";
   const pages = yield* Effect.forEach(["/", ...KEY_PAGES], (path) => Effect.map(get(path), (r) => {
     if ("error" in r) return [fail(`GET ${path}`, r.error)];
@@ -124,7 +131,7 @@ export function notFoundProblem(status: number, contentType: string, body: strin
   return null;
 }
 
-const notFoundCheck = Effect.fnUntraced(function* (get: Probe) {
+const notFoundCheck = Effect.fn("Smoke.notFoundCheck")(function* (get: Probe) {
   const name = `GET ${UNKNOWN_SITE_PATH}`;
   const r = yield* get(UNKNOWN_SITE_PATH);
   if ("error" in r) return fail(name, r.error);
@@ -132,11 +139,9 @@ const notFoundCheck = Effect.fnUntraced(function* (get: Probe) {
   return problem ? fail(name, problem) : pass(name, "404 with the site's HTML 404 page");
 });
 
-export async function apiChecks(o: SmokeOptions, get?: Get): Promise<CheckResult[]> {
-  return Effect.runPromise(apiProbes(getter(o, get)));
-}
+export const apiChecks = (o: SmokeOptions, get?: Get) => Effect.flatMap(getter(o, get), apiProbes);
 
-const apiProbes = Effect.fnUntraced(function* (get: Probe) {
+const apiProbes = Effect.fn("Smoke.apiProbes")(function* (get: Probe) {
   const out: CheckResult[] = [];
   const h = yield* get("/healthz");
   out.push("error" in h ? fail("GET /healthz", h.error) : h.res.status === 200 ? pass("GET /healthz", "200") : fail("GET /healthz", `status ${h.res.status}`));
@@ -172,11 +177,9 @@ const apiProbes = Effect.fnUntraced(function* (get: Probe) {
 });
 
 /** ADR 0029: the read-only MCP server answers initialize and one tools/call, and refuses GET (stateless, no SSE). */
-export async function mcpChecks(o: SmokeOptions, get?: Get): Promise<CheckResult[]> {
-  return Effect.runPromise(mcpProbes(getter(o, get)));
-}
+export const mcpChecks = (o: SmokeOptions, get?: Get) => Effect.flatMap(getter(o, get), mcpProbes);
 
-const mcpProbes = Effect.fnUntraced(function* (get: Probe) {
+const mcpProbes = Effect.fn("Smoke.mcpProbes")(function* (get: Probe) {
   const out: CheckResult[] = [];
   const rpc = (id: number, method: string, params: unknown) => get(MCP_PATH, { method: "POST", headers: MCP_HEADERS, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) });
   const parse = (body: string): Record<string, unknown> | null => {
@@ -208,11 +211,9 @@ const mcpProbes = Effect.fnUntraced(function* (get: Probe) {
   return out;
 });
 
-export async function artifactChecks(o: SmokeOptions, get?: Get): Promise<CheckResult[]> {
-  return Effect.runPromise(artifactProbes(o, getter(o, get)));
-}
+export const artifactChecks = (o: SmokeOptions, get?: Get) => Effect.flatMap(getter(o, get), (probe) => artifactProbes(o, probe));
 
-const artifactProbes = Effect.fnUntraced(function* (o: SmokeOptions, get: Probe) {
+const artifactProbes = Effect.fn("Smoke.artifactProbes")(function* (o: SmokeOptions, get: Probe) {
   if (!o.artifacts || !o.logPath) return [];
   const r = yield* get(o.logPath, { origin: o.artifacts });
   const name = `artifacts ${o.logPath}`;
@@ -226,12 +227,13 @@ const artifactProbes = Effect.fnUntraced(function* (o: SmokeOptions, get: Probe)
   ];
 });
 
-export async function smoke(o: SmokeOptions): Promise<CheckResult[]> {
-  const get = getter(o);
-  return Effect.runPromise(Effect.all([
+export const smoke = Effect.fn("Smoke.smoke")(function* (o: SmokeOptions) {
+  const get = yield* getter(o);
+  const groups = yield* Effect.all([
     staticProbes(o, get), apiProbes(get), mcpProbes(get), artifactProbes(o, get),
-  ], { concurrency: 1 }).pipe(Effect.map((groups) => groups.flat())));
-}
+  ], { concurrency: 1 });
+  return groups.flat();
+});
 
 // ---- phase exit (03 §5) -------------------------------------------------------------------------------
 
@@ -281,26 +283,21 @@ export const POST_MAIN_MANUAL: ManualItem[] = [
 ];
 
 /** With `--finding FND-…`: the leased test PR's intake page renders (03 §5 phase 2: within 5 minutes of the PR). */
-export async function postMainChecks(o: SmokeOptions & { finding?: string }, get?: Get): Promise<CheckResult[]> {
-  const probe = getter(o, get);
+export const postMainChecks = Effect.fn("Smoke.postMainChecks")(function* (o: SmokeOptions & { finding?: string }, get?: Get) {
+  const probe = yield* getter(o, get);
   if (!o.finding) return [];
   const name = `intake page /findings/${o.finding}`;
-  return Effect.runPromise(Effect.map(probe(`/findings/${o.finding}`), (r) => {
-    if ("error" in r) return [fail(name, r.error)];
-    const noindex = /noindex/i.test(r.res.headers.get("x-robots-tag") ?? "") || /<meta name="robots" content="noindex/i.test(r.body);
-    return [r.res.status === 200 && noindex ? pass(name, "200 noindex") : fail(name, `status ${r.res.status}, noindex=${noindex}`)];
-  }));
-}
+  const r = yield* probe(`/findings/${o.finding}`);
+  if ("error" in r) return [fail(name, r.error)];
+  const noindex = /noindex/i.test(r.res.headers.get("x-robots-tag") ?? "") || /<meta name="robots" content="noindex/i.test(r.body);
+  return [r.res.status === 200 && noindex ? pass(name, "200 noindex") : fail(name, `status ${r.res.status}, noindex=${noindex}`)];
+});
 
 type PhaseOptions = SmokeOptions & { allowHttp?: boolean; deviceFlow?: boolean };
 
 /** Run only the selected phase's probes, including device start solely on explicit opt-in. */
-export function phaseChecks(phase: 1 | 2, o: PhaseOptions): Promise<CheckResult[]> {
-  return Effect.runPromise(phaseProbes(phase, o));
-}
-
-const phaseProbes = Effect.fnUntraced(function* (phase: 1 | 2, o: PhaseOptions) {
-  const get = getter(o);
+export const phaseChecks = Effect.fn("Smoke.phaseChecks")(function* (phase: 1 | 2, o: PhaseOptions) {
+  const get = yield* getter(o);
   const out: CheckResult[] = [];
   const https = new URL(o.base).protocol === "https:";
   out.push(https ? pass("base is https", o.base) : o.allowHttp ? pass("base is https", "skipped (--allow-http, test only)") : fail("base is https", `${o.base} is not https`));

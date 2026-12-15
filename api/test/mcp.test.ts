@@ -3,10 +3,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { isEnvelope } from "@shrincs/checker";
+import { Effect } from "effect";
 import { all, run } from "../src/db.ts";
 import { corpus } from "../src/mcp/corpus.ts";
 import { TOOLS } from "../src/mcp/tools.ts";
 import { mcpChecks } from "../../scripts/smoke/checks.ts";
+import { SmokeRuntime } from "../../scripts/smoke/runtime.ts";
 import { FIXTURE, REAL_ROOT, makeEnv, type TestEnv } from "./helpers.ts";
 
 const H = { accept: "application/json, text/event-stream", "content-type": "application/json", "mcp-protocol-version": "2025-06-18" };
@@ -348,7 +350,7 @@ describe("post-deploy smoke against the real app", () => {
   it("scripts/smoke mcpChecks pass against the API's MCP route", async () => {
     const env = makeEnv({ root: REAL_ROOT });
     const f = ((url: string, init?: RequestInit) => env.app.request(new URL(url).pathname, init)) as unknown as typeof fetch;
-    const r = await mcpChecks({ base: "https://shrincs.review", fetch: f });
+    const r = await Effect.runPromise(mcpChecks({ base: "https://shrincs.review" }).pipe(Effect.provide(SmokeRuntime.testLayer({ fetch: f }))));
     expect(r.filter((c) => !c.ok)).toEqual([]);
     expect(r.map((c) => c.name)).toEqual(["MCP initialize", "MCP tools/call status", "GET /api/v1/mcp"]);
   });

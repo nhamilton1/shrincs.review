@@ -4,7 +4,10 @@
 //   adds the checks that need `main` (docs/runbooks/creating-main.md).
 // Exit status: 0 when every check passes, 1 on any failure, 2 on bad usage.
 import { resolve } from "node:path";
+import * as Console from "effect/Console";
+import * as Effect from "effect/Effect";
 import { PHASE_MANUAL, POST_MAIN_MANUAL, phaseChecks, postMainChecks, smoke, type CheckResult, type ManualItem } from "./checks.ts";
+import { SmokeRuntime } from "./runtime.ts";
 
 export interface SmokeArgs {
   mode: "smoke" | "phase-exit";
@@ -80,18 +83,19 @@ export interface Report {
   notes: string[];
 }
 
-export async function runSmoke(a: SmokeArgs, f?: typeof fetch): Promise<Report> {
-  const opts = { base: a.base, artifacts: a.artifacts, logPath: a.logPath, fetch: f, timeoutMs: a.timeoutMs };
-  const results = a.mode === "phase-exit" ? await phaseChecks(a.phase as 1 | 2, { ...opts, allowHttp: a.allowHttp, deviceFlow: a.deviceFlow }) : await smoke(opts);
-  if (a.postMain) results.push(...(await postMainChecks({ ...opts, finding: a.finding })));
+export const runSmoke = Effect.fn("Smoke.runSmoke")(function* (a: SmokeArgs) {
+  const opts = { base: a.base, artifacts: a.artifacts, logPath: a.logPath, timeoutMs: a.timeoutMs };
+  const results: CheckResult[] = a.mode === "phase-exit" ? yield* phaseChecks(a.phase as 1 | 2, { ...opts, allowHttp: a.allowHttp, deviceFlow: a.deviceFlow }) : yield* smoke(opts);
+  if (a.postMain) results.push(...(yield* postMainChecks({ ...opts, finding: a.finding })));
   const failed = results.filter((r) => !r.ok).length;
   const notes: string[] = [];
   if (a.artifacts && !a.logPath) notes.push(`--artifacts ${a.artifacts} given without --log-path: the artifacts host was NOT checked (pass --log-path /logs/<job>/<file> of an existing log)`);
   if (a.logPath && !a.artifacts) notes.push("--log-path given without --artifacts: the artifacts host was NOT checked");
   if (a.postMain && !a.finding) notes.push("--post-main without --finding: the leased test PR's intake page was NOT checked (pass --finding FND-…)");
   const manual = a.mode === "phase-exit" ? [...PHASE_MANUAL[a.phase as 1 | 2], ...(a.postMain ? POST_MAIN_MANUAL : [])] : [];
-  return { mode: a.mode, base: a.base, phase: a.phase, postMain: a.postMain || undefined, ok: failed === 0, passed: results.length - failed, failed, results, manual, notes };
-}
+  const report: Report = { mode: a.mode, base: a.base, phase: a.phase, postMain: a.postMain || undefined, ok: failed === 0, passed: results.length - failed, failed, results, manual, notes };
+  return report;
+});
 
 export function renderHuman(r: Report): string {
   const lines = [`${r.mode === "phase-exit" ? `Phase ${r.phase} exit${r.postMain ? " (post-main)" : ""}` : "Smoke"} against ${r.base}`];
@@ -105,21 +109,22 @@ export function renderHuman(r: Report): string {
   return `${lines.join("\n")}\n`;
 }
 
-export async function main(argv: string[]): Promise<number> {
+export const main = Effect.fn("Smoke.main")(function* (argv: string[]) {
   let a: SmokeArgs;
   try {
     a = parseArgs(argv);
   } catch (e) {
-    console.error(`smoke: ${(e as Error).message}`);
+    yield* Console.error(`smoke: ${(e as Error).message}`);
     return 2;
   }
-  const r = await runSmoke(a);
-  process.stdout.write(a.json ? `${JSON.stringify(r, null, 2)}\n` : renderHuman(r));
+  const r = yield* runSmoke(a);
+  const { writeStdout } = yield* SmokeRuntime.Service;
+  writeStdout(a.json ? `${JSON.stringify(r, null, 2)}\n` : renderHuman(r));
   return r.ok ? 0 : 1;
-}
+});
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename)) {
-  main(process.argv.slice(2)).then((code) => process.exit(code), (e: unknown) => {
+  Effect.runPromise(main(process.argv.slice(2)).pipe(Effect.provide(SmokeRuntime.layer))).then((code) => process.exit(code), (e: unknown) => {
     console.error(`smoke: ${(e as Error).message}`);
     process.exit(1);
   });
