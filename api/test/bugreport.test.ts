@@ -98,6 +98,30 @@ describe("bug report validation and redaction", () => {
     expect(body).toContain("`https://github.com/bitcoin/bips/pull/2407`");
     expect(body).toContain("shrincsnet/shrincs.review#12");
   });
+  it("does not redact ordinary 12-24 word lowercase English prose as a seed phrase, but still redacts BIP-39 mnemonics (#37375)", () => {
+    const prose16 = "result came after the release and reversal was still true for the second check today here";
+    const prose12 = "the api call returned error status after the lease check failed again";
+    const prose15 = "the server did not return any error body with the status code from the api";
+    const bip39_12 = "abandon ability able about above absent absorb abstract absurd abuse access accident";
+    const bip39_24 = `${bip39_12} account accuse achieve acid acoustic acquire across act action actor actress actual`;
+    const { clean, removed } = redact(validateBug({
+      ...BUG,
+      steps: prose16,
+      expected: prose12,
+      actual: prose15,
+      environment: bip39_12,
+      workaround: bip39_24,
+    }));
+    expect(clean.steps).toBe(prose16);
+    expect(clean.expected).toBe(prose12);
+    expect(clean.actual).toBe(prose15);
+    expect(clean.environment).toBe("[removed: seed phrase]");
+    expect(clean.workaround).toBe("[removed: seed phrase]");
+    expect(removed.filter((r) => r.kind === "seed phrase")).toEqual([
+      { field: "environment", kind: "seed phrase", count: 1 },
+      { field: "workaround", kind: "seed phrase", count: 1 },
+    ]);
+  });
 });
 
 describe("POST /api/v1/reports/bug", () => {
@@ -212,6 +236,9 @@ describe("POST /api/v1/reports/bug", () => {
     expectRedactedCookie(j.body);
     expect(j.body).toContain("no state change recorded");
     expect(j.redacted).toContainEqual({ field: "actual", kind: "cookie or session", count: 1 });
+    expect(j.manual_selections).toEqual({ component: "leases", severity: "major", frequency: "always" });
+    expect(j.truncated_fields).toEqual([]);
+    expect(String(j.manual_note)).toMatch(/dropdowns ignore URL query parameters/i);
   });
   it("rate-limits per person per day", async () => {
     const { env, token } = await setup();
@@ -317,7 +344,10 @@ describe("MCP report_bug", () => {
       kind: "feature",
       title: "feature: api: Return open PR link directly from POST /api/v1/pulls",
       labels: ["kind:platform", "enhancement", "component:api"],
+      manual_selections: { component: "api" },
+      truncated_fields: [],
     });
+    expect(String(previewJson.manual_note)).toMatch(/dropdowns ignore URL query parameters/i);
     expect(String(previewJson.form_url)).toMatch(/^https:\/\/github\.com\/shrincsnet\/shrincs\.review\/issues\/new\?template=feature\.yml/);
     expect(String(previewJson.form_url)).toContain("component=api");
     expect(String(previewJson.form_url)).toContain("suggestion=Allow+fork-only");
@@ -346,5 +376,45 @@ describe("MCP report_bug", () => {
     expect(dup.status).toBe(200);
     expect(await dup.json()).toMatchObject({ filed: false, issue_number: 1 });
     expect(filer.comments[0]?.body).toContain("**Suggestion:** Same workflow bottleneck");
+  });
+
+  it("retains >600-char steps/actual when within the 3600-char URL budget and reports truncated_fields when over budget (#37084, #37251)", async () => {
+    const { env } = await setup();
+    const steps667 = "step ".repeat(133) + "end";
+    const actual844 = "act! ".repeat(168) + "done";
+    const fitsRes = await call(env, {
+      ...BUG,
+      frequency: undefined,
+      steps: steps667,
+      actual: actual844,
+    });
+    expect(fitsRes.data?.manual_selections).toEqual({ component: "leases", severity: "major" });
+    expect(fitsRes.data?.truncated_fields).toEqual([]);
+    expect(String(fitsRes.data?.manual_note)).toMatch(/dropdowns ignore URL query parameters/i);
+    expect(String(fitsRes.data?.manual_note)).not.toMatch(/shortened or omitted/i);
+    const fitsUrl = new URL(String(fitsRes.data?.form_url));
+    expect(fitsUrl.toString().length).toBeLessThanOrEqual(3600);
+    expect(fitsUrl.searchParams.get("steps")).toBe(steps667);
+    expect(fitsUrl.searchParams.get("actual")).toBe(actual844);
+
+    const steps1800 = "step-line ".repeat(180).trim();
+    const expected1200 = "exp-line ".repeat(140).trim();
+    const actual1800 = "act-line ".repeat(180).trim();
+    const workaround400 = "work-line ".repeat(45).trim();
+    const overRes = await call(env, {
+      ...BUG,
+      steps: steps1800,
+      expected: expected1200,
+      actual: actual1800,
+      workaround: workaround400,
+    });
+    const overUrl = String(overRes.data?.form_url);
+    expect(overUrl.length).toBeLessThanOrEqual(3600);
+    expect(overRes.data?.truncated_fields).toEqual(
+      expect.arrayContaining(["steps", "expected", "actual", "workaround"]),
+    );
+    expect(String(overRes.data?.manual_note)).toMatch(/copy the full text from body/i);
+    expect(String(overRes.data?.body)).toContain(steps1800);
+    expect(String(overRes.data?.body)).toContain(actual1800);
   });
 });

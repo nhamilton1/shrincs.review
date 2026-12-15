@@ -115,8 +115,35 @@ const REDACTIONS: [string, RegExp][] = [
   ["secrets object", /"secrets"\s*:\s*\{[^}]*\}/g],
   ["email address", /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g],
   ["long hex secret", /\b[0-9a-fA-F]{64,}\b(?![^\n]*(commit|sha|blob|hash|txid))/g],
-  ["seed phrase", /\b(?:[a-z]{3,8}\s+){11,23}[a-z]{3,8}\b/g],
 ];
+
+const VALID_SEED_WORD_COUNTS = new Set([12, 15, 18, 21, 24]);
+const SEED_PHRASE_CANDIDATE_RE = /\b[a-z]{3,8}(?:\s+[a-z]{3,8}){11,}\b/g;
+// Common lowercase English words (3-8 letters) that are not in the BIP-39 English wordlist.
+const NON_BIP39_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "but", "not", "into", "onto", "upon",
+  "after", "without", "within", "through", "against", "since", "unless", "while",
+  "whether", "although", "though", "however", "instead", "despite", "than",
+  "his", "her", "hers", "him", "its", "our", "ours", "your", "yours", "them", "their", "theirs",
+  "these", "those", "each", "every", "both", "most", "much", "many", "none",
+  "here", "perhaps", "quite", "neither", "less", "least",
+  "was", "were", "are", "has", "had", "been", "being", "does", "did", "done", "doing",
+  "would", "could", "should", "shall", "might", "must", "cannot",
+  "having", "getting", "making", "taking", "coming", "going", "saying", "using",
+  "calling", "sending", "working", "running", "missing", "failing",
+  "returned", "failed", "expected", "happened", "created", "updated", "deleted",
+  "removed", "changed", "matched", "started", "stopped", "checked", "passed",
+  "opened", "closed", "called", "looked", "seemed", "wanted", "needed", "tried",
+  "showed", "turned", "kept", "came", "went", "made", "said", "told", "gave",
+  "took", "seen", "known", "shown", "given", "taken", "written", "chosen", "spoken",
+  "lease", "leases", "task", "tasks", "server", "endpoint", "protocol", "release",
+  "bugs", "errors", "fields", "values", "issues", "reports", "records", "results",
+  "checks", "tests", "lines", "files", "links", "pages", "calls", "cases", "works",
+  "codes", "fixes", "passes", "opens", "reads", "sends", "writes", "uses", "shows",
+  "returns", "fails", "means", "seems", "wants", "needs", "looks", "makes", "takes",
+  "gives", "comes", "goes", "says", "tells", "keeps", "turns", "starts", "stops",
+  "runs", "gets", "sets", "puts", "adds", "cuts", "hits", "sits", "fits", "lets",
+]);
 
 export function redact(input: BugInput): { clean: BugInput; removed: { field: string; kind: string; count: number }[] } {
   const removed: { field: string; kind: string; count: number }[] = [];
@@ -127,6 +154,15 @@ export function redact(input: BugInput): { clean: BugInput; removed: { field: st
       t = t.replace(re, () => { n++; return `[removed: ${kind}]`; });
       if (n) removed.push({ field, kind, count: n });
     }
+    let seedCount = 0;
+    t = t.replace(SEED_PHRASE_CANDIDATE_RE, (match) => {
+      const words = match.split(/\s+/);
+      if (!VALID_SEED_WORD_COUNTS.has(words.length)) return match;
+      if (words.some((w) => NON_BIP39_STOPWORDS.has(w))) return match;
+      seedCount++;
+      return "[removed: seed phrase]";
+    });
+    if (seedCount) removed.push({ field, kind: "seed phrase", count: seedCount });
     return t;
   };
   const clean: BugInput = {};
@@ -376,43 +412,87 @@ function manualContextText(clean?: BugInput): string {
     Array.isArray(clean.urls) && clean.urls.length ? `URLs: ${clean.urls.join(", ")}` : "",
     clean.endpoint ? `Endpoint: ${clean.endpoint}` : "",
     clean.http_status ? `HTTP status: ${clean.http_status}` : "",
-    clean.error_body ? `Error body: ${String(clean.error_body).slice(0, 400)}` : "",
+    clean.error_body ? `Error body: ${String(clean.error_body)}` : "",
   ].filter(Boolean);
   return parts.join("\n");
 }
+
+const MAX_FORM_URL_LENGTH = 3600;
+const MIN_TRUNCATED_FIELD_CHARS = 40;
 
 function manualFiling(ctx: Ctx, title: string, component: string, kind: BugKind = "bug", clean?: BugInput) {
   const repo = ctx.config.contentRepo;
   const labels = issueLabels(component, kind);
   const safeTitle = title.replace(/[\r\n\0]/g, " ").trim();
   const template = kind === "feature" ? "feature.yml" : "bug.yml";
+  const baseUrl = `https://github.com/${repo}/issues/new`;
   const q = new URLSearchParams({ template, title: safeTitle, labels: labels.join(","), component });
-  if (clean) {
-    const cap = (v: unknown, max = 500) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : "");
-    const add = (k: string, v: string) => { if (v && q.toString().length + k.length + v.length < 3600) q.set(k, v); };
-    const agent = [cap(clean.agent_client, 80), cap(clean.agent_model, 80)].filter(Boolean).join(", ");
-    const context = cap(manualContextText(clean), 600);
-    if (kind === "feature") {
-      add("problem", cap(clean.steps ?? clean.actual, 600));
-      add("suggestion", cap(clean.suggestion, 600));
-      add("context", context);
-      add("agent", agent);
-      add("protocol_version_seen", cap(clean.protocol_version_seen, 20));
+  const truncated_fields: string[] = [];
+  const trimStr = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const fits = () => baseUrl.length + 1 + q.toString().length <= MAX_FORM_URL_LENGTH;
+  const add = (k: string, raw: unknown, max: number) => {
+    const full = trimStr(raw);
+    if (!full) return;
+    const candidate = full.slice(0, max);
+    q.set(k, candidate);
+    if (fits()) {
+      if (candidate.length < full.length) truncated_fields.push(k);
+      return;
+    }
+    let lo = 0;
+    let hi = candidate.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      q.set(k, candidate.slice(0, mid));
+      if (fits()) lo = mid;
+      else hi = mid - 1;
+    }
+    if (lo >= MIN_TRUNCATED_FIELD_CHARS) {
+      q.set(k, candidate.slice(0, lo));
     } else {
-      add("severity", cap(clean.severity, 20));
-      add("steps", cap(clean.steps, 600));
-      add("expected", cap(clean.expected, 400));
-      add("actual", cap(clean.actual, 600));
-      add("context", context);
-      add("agent", agent);
-      add("environment", cap(clean.environment, 300));
-      add("protocol_version_seen", cap(clean.protocol_version_seen, 20));
-      add("frequency", cap(clean.frequency, 20));
-      add("workaround", cap(clean.workaround, 300));
+      q.delete(k);
+    }
+    truncated_fields.push(k);
+  };
+  if (clean) {
+    const agent = [trimStr(clean.agent_client), trimStr(clean.agent_model)].filter(Boolean).join(", ");
+    const context = manualContextText(clean);
+    if (kind === "feature") {
+      add("protocol_version_seen", clean.protocol_version_seen, 20);
+      add("agent", agent, 210);
+      add("problem", clean.steps ?? clean.actual, 1500);
+      add("suggestion", clean.suggestion, 1500);
+      add("context", context, 800);
+    } else {
+      add("severity", clean.severity, 20);
+      add("frequency", clean.frequency, 20);
+      add("protocol_version_seen", clean.protocol_version_seen, 20);
+      add("agent", agent, 210);
+      add("steps", clean.steps, 1500);
+      add("expected", clean.expected, 1000);
+      add("actual", clean.actual, 1500);
+      add("context", context, 800);
+      add("environment", clean.environment, 500);
+      add("workaround", clean.workaround, 500);
     }
   }
-  const formUrl = `https://github.com/${repo}/issues/new?${q.toString()}`;
-  return { form_url: formUrl, labels };
+  const manual_selections: Record<string, string> = kind === "feature"
+    ? { component }
+    : {
+        component,
+        ...(trimStr(clean?.severity) ? { severity: trimStr(clean?.severity) } : {}),
+        ...(trimStr(clean?.frequency) ? { frequency: trimStr(clean?.frequency) } : {}),
+      };
+  const notes = [
+    "GitHub Issue Form dropdowns ignore URL query parameters; select the values in manual_selections by hand after opening form_url.",
+  ];
+  if (truncated_fields.length) {
+    notes.push(
+      `Some fields were shortened or omitted from form_url to fit the URL length budget (${truncated_fields.join(", ")}); copy the full text from body instead.`,
+    );
+  }
+  const formUrl = `${baseUrl}?${q.toString()}`;
+  return { form_url: formUrl, labels, manual_selections, truncated_fields, manual_note: notes.join(" ") };
 }
 
 /** Unauthenticated path (MCP without a bearer): validate and format only. Never files. */
