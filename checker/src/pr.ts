@@ -552,6 +552,13 @@ export function checkRecordTaskBinding(branch: BranchInfo | undefined, files: Pr
     const subjectTask: unknown = f.path.startsWith("graveyard/") && /^TASK-/.test(String(data.subject ?? "")) && !GENERATED_TASK_RE.test(branch.task)
       ? data.subject
       : undefined;
+    // There, a record whose `subject` names another task must say which task it answers: the API counts such a
+    // record for its `task` only, and with no `task` it would count for the subject, a task this branch has no lease on.
+    const foreignSubject = f.path.startsWith("graveyard/") && GENERATED_TASK_RE.test(branch.task)
+      && /^TASK-/.test(String(data.subject ?? "")) && String(data.subject) !== branch.task;
+    if (foreignSubject && (data.task === undefined || data.task === null || data.task === "")) {
+      out.push(err(f.path, "record.task-mismatch", `this record's subject names task ${String(data.subject)}, so it must also carry task: ${branch.task}, the task of this branch`));
+    }
     const named: unknown[] = [data.task, subjectTask].filter((v) => v !== undefined && v !== null && v !== "");
     for (const v of named) {
       if (String(v) !== branch.task) {

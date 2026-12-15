@@ -1145,7 +1145,13 @@ function answerIndex(repo: RepoContent): AnswerIndex {
     if (Array.isArray(authors)) idx.authorsOf.set(id, authors.filter((x): x is number => typeof x === "number"));
   };
   for (const g of repo.graveyard) {
-    add(g.data.id, g.data.subject, g.data.lease, g.data.authors);
+    // A record written under one task that names another task as its `subject` (a misalignment cross-check names
+    // the older task its graveyard record was about) answers only its own task. The gate cannot tie that `subject`
+    // to the branch, so counting it would let any holder of a generated task retire any open task.
+    const ownTask = typeof g.data.task === "string" && g.data.task.startsWith("TASK-") ? g.data.task : undefined;
+    const subject: unknown = g.data.subject;
+    const foreignSubject = ownTask !== undefined && typeof subject === "string" && subject.startsWith("TASK-") && subject !== ownTask;
+    add(g.data.id, foreignSubject ? undefined : subject, g.data.lease, g.data.authors);
     if (typeof g.data.task === "string" && g.data.task.startsWith("TASK-")) {
       put(idx.byTask, g.data.task, g.data.id);
       idx.taskOf.set(g.data.id, g.data.task);

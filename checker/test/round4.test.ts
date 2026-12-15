@@ -32,6 +32,12 @@ describe("checkRecordTaskBinding (pr.ts)", () => {
   it("on a generated-task branch, binds only task: a graveyard subject naming the older task passes", () => {
     expect(rules(generated, added(GRV), { [GRV]: md("id: GRV-000401\nsubject: TASK-000777\ntask: TASK-909001\n") })).toEqual([]);
   });
+  it("on a generated-task branch, refuses a graveyard subject naming another task when the record carries no task", () => {
+    expect(rules(generated, added(GRV), { [GRV]: md("id: GRV-000401\nsubject: TASK-000777\n") })).toEqual(["record.task-mismatch"]);
+  });
+  it("on a generated-task branch, a graveyard subject that is not a task needs no task field", () => {
+    expect(rules(generated, added(GRV), { [GRV]: md("id: GRV-000401\nsubject: COD-something\n") })).toEqual([]);
+  });
   it("ignores modified records", () => {
     const modified: PrFile[] = [{ path: FND, status: "modified", bytes: 100 }, { path: GRV, status: "modified", bytes: 100 }];
     expect(rules(branch, modified, { [FND]: md("id: FND-000401\ntask: TASK-000777\n"), [GRV]: md("id: GRV-000401\nsubject: TASK-000777\n") })).toEqual([]);

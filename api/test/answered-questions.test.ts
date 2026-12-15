@@ -198,6 +198,17 @@ describe("2. a question answered by a merged deliverable is not directed", () =>
     env.ctx.repo = { ...base, graveyard: [byHolder([ASKER + 99])] };
     expect(answerOf(env.ctx, row(env, "TASK-009851"))).toBeNull();
     expect(answeredOrPendingTaskIds(env.ctx).answered.has("TASK-009851")).toBe(false);
+    // A record written under another task that only names this one as its `subject` (a cross-check) answers its own
+    // task, not this one: the gate cannot tie that `subject` to the branch.
+    const crossCheck = (task?: string): RecordFile<GraveyardFrontMatter> => {
+      const g = grv(904, "TASK-009851");
+      return { ...g, data: { ...g.data, ...(task ? { task } : {}) } as GraveyardFrontMatter };
+    };
+    env.ctx.repo = { ...base, graveyard: [crossCheck("TASK-909001")] };
+    expect(answerOf(env.ctx, row(env, "TASK-009851"))).toBeNull();
+    expect(answeredOrPendingTaskIds(env.ctx).answered.has("TASK-009851")).toBe(false);
+    env.ctx.repo = { ...base, graveyard: [crossCheck()] };
+    expect(answerOf(env.ctx, row(env, "TASK-009851"))?.records).toEqual(["GRV-000904"]);
     const finding = (withdrawn: boolean): FindingBundle => ({
       dir: "findings/FND-000903", reviews: [], decisions: [], evidence: [],
       finding: { path: "findings/FND-000903/finding.md", body: "", data: { id: "FND-000903", task: "TASK-009851", lease } as never },
