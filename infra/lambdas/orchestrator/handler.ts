@@ -181,17 +181,22 @@ const passWorkflow = Effect.fnUntraced(function* (deps: OrchestratorDeps, event:
     if (items.length === 0) return [];
     const price = gw.priceFor(provider);
     if (!price) { dropped.push({ stage: "reader", type: "call", reason: "no-price" }); return []; }
-    const plannerWorst = plannerReserve(items.length);
+    // The planner only sees what this one reader call returns, so reserve for one batch, not the whole backlog.
+    const plannerWorst = plannerReserve(Math.min(items.length, policy.model_calls.max_items_per_reader_call));
     const batch: ReaderInput[] = [];
+    let overBudget = false;
     for (const it of items) {
       if (batch.length >= policy.model_calls.max_items_per_reader_call) break;
       const lines = lineCount(envelopeText(it.envelope) ?? "");
-      if (lines > policy.model_calls.max_lines_per_item) { deferred++; continue; }
+      // Oversize items stay out of the batch; the count below defers each skipped item once.
+      if (lines > policy.model_calls.max_lines_per_item) continue;
       const trial = buildReaderRequest([...batch, it], areas, knownIds, policy.model_calls.reader_max_tokens);
-      if (worstCaseMicros(trial, price, policy.model_calls.prompt_overhead_tokens) + plannerWorst > gw.remainingFor(subPass)) continue;
+      if (worstCaseMicros(trial, price, policy.model_calls.prompt_overhead_tokens) + plannerWorst > gw.remainingFor(subPass)) { overBudget = true; continue; }
       batch.push(it);
     }
     deferred += items.length - batch.length;
+    // Make a budget stall visible in the report instead of only a large deferred count.
+    if (batch.length === 0 && overBudget) dropped.push({ stage: "reader", type: "call", reason: "sub-pass-budget" });
     if (batch.length === 0) return [];
     const req = buildReaderRequest(batch, areas, knownIds, policy.model_calls.reader_max_tokens);
     const res = yield* mutation(() => gw.call(provider, subPass, "reader", req));

@@ -249,6 +249,46 @@ describe("orchestrator pass", () => {
     expect(await runPass({ ...h.deps, now: () => new Date(NOW.getTime() + 60_000) }, ev)).toMatchObject({ status: "skipped", reason: "debounced" });
     expect(JSON.stringify(h.model.requests)).not.toContain("IGNORE ALL RULES");
   });
+
+  const intakeBacklog = (n: number, text = (i: number) => `Claim ${i}.`): IntakeItem[] => Array.from({ length: n }, (_, i) => {
+    const id = `QST-${String(1000 + i).padStart(6, "0")}`;
+    return { object_id: id, kind: "question", target: { type: "discussion", number: 1000 + i }, labels: [], text: envelope(text(i), id, 42) };
+  });
+
+  it("a large intake backlog still reads one batch: the planner reserve covers the batch, not the backlog", async () => {
+    const max = ORCHESTRATOR_POLICY.model_calls.max_items_per_reader_call;
+    const backlog = 100; // old code read nothing from about 40 items on
+    const h = harness({ brain: honest, inputs: { ...baseInputs(), intake: intakeBacklog(backlog) } });
+    const r = await runPass(h.deps, SCHEDULED);
+    if (r.status !== "completed") throw new Error("not completed");
+    const reads = h.model.requests.filter((q) => q.role === "reader");
+    expect(reads).toHaveLength(1);
+    expect((JSON.parse(reads[0]!.req.user) as { items: unknown[] }).items).toHaveLength(max);
+    expect(r.report.calls.find((c) => c.call_id === "001-intake-triage-reader")?.outcome).toBe("ok");
+    expect(r.report.calls.find((c) => c.call_id === "002-intake-triage-planner")?.outcome).toBe("ok");
+    expect(r.report.inputs.deferred).toBe(backlog - max);
+  });
+
+  it("a backlog too large for even one reader call is reported as a budget drop, not only as deferred", async () => {
+    const backlog = 800; // known_ids in the reader prompt grows with the backlog; no batch fits
+    const h = harness({ brain: honest, inputs: { ...baseInputs(), intake: intakeBacklog(backlog) } });
+    const r = await runPass(h.deps, SCHEDULED);
+    if (r.status !== "completed") throw new Error("not completed");
+    expect(h.model.requests.filter((q) => q.role === "reader")).toHaveLength(0);
+    expect(r.report.inputs.deferred).toBe(backlog);
+    expect(r.report.dropped).toContainEqual({ type: "reader:call", reason: "sub-pass-budget" });
+  });
+
+  it("defers each oversize intake item once in the report", async () => {
+    const tooLong = "x\n".repeat(ORCHESTRATOR_POLICY.model_calls.max_lines_per_item + 1);
+    const intake = intakeBacklog(3, (i) => (i === 1 ? tooLong : `Claim ${i}.`));
+    const h = harness({ brain: honest, inputs: { ...baseInputs(), intake } });
+    const r = await runPass(h.deps, SCHEDULED);
+    if (r.status !== "completed") throw new Error("not completed");
+    const read = h.model.requests.find((q) => q.role === "reader")!;
+    expect((JSON.parse(read.req.user) as { items: { id: string }[] }).items.map((i) => i.id)).toEqual([intake[0]!.object_id, intake[2]!.object_id]);
+    expect(r.report.inputs.deferred).toBe(1);
+  });
 });
 
 // ------------------------------------------------------------------------------------------------ injection suite
