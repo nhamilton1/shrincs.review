@@ -1,7 +1,7 @@
-import { Effect, Layer, Schema } from "effect";
+import { Console, Effect, Layer, Schema } from "effect";
 import { HttpClientRequest, HttpClientResponse, HttpRouter, HttpServer, HttpServerRequest } from "effect/http";
 import { HttpApiBuilder, HttpApiClient, OpenApi } from "effect/http-api";
-import { expect, it, onTestFinished, vi } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import { run } from "../src/db.ts";
 import * as Accounts from "../src/http-accounts.ts";
 import { BoardApi } from "../src/http-board.ts";
@@ -12,7 +12,7 @@ import * as History from "../src/http-history.ts";
 import * as Leases from "../src/http-leases.ts";
 import { sqliteReadLayer } from "../src/sqlite-reads.ts";
 import { ApiError } from "../src/util.ts";
-import { makeEnv, POLICY } from "./helpers.ts";
+import { captureConsole, makeEnv, POLICY } from "./helpers.ts";
 
 it("documents the rate limit header and unavailable response on every read", () => {
   for (const spec of [
@@ -124,14 +124,15 @@ it("decodes new ContentSync classifications and partial migrated lease declarati
 });
 
 it("logs only static field paths on schema defects, masking record keys and input values", async () => {
-  const log = vi.spyOn(console, "error").mockImplementation(() => {});
-  onTestFinished(() => log.mockRestore());
+  const { console: sink, error: log } = captureConsole();
   const schema = Schema.Struct({ rates: Schema.Record(Schema.String, Schema.Struct({ version: Schema.Int })) });
   const routes = HttpRouter.add("GET", "/drift", Effect.sync(() => {
     Schema.asserts(schema, { rates: { "private-key": { version: "private-value" } } });
     throw new Error("expected schema failure");
   })).pipe(Layer.provide(taskMiddleware(() => {})));
-  const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
+  const { handler, dispose } = HttpRouter.toWebHandler(routes, {
+    disableLogger: true, middleware: Effect.provideService(Console.Console, sink),
+  });
   onTestFinished(dispose);
   const response = await handler(new Request("http://localhost/drift?private-query"));
   expect(response.status).toBe(503);
@@ -139,7 +140,7 @@ it("logs only static field paths on schema defects, masking record keys and inpu
   expect(await Effect.runPromise(Effect.flip(decode(clientResponse(response))))).toEqual({
     error: "unavailable", reason: "internal-error",
   });
-  expect(log.mock.calls).toEqual([["http.schema_mismatch", "$.rates[*].version", {
+  expect(log).toEqual([["http.schema_mismatch", "$.rates[*].version", {
     requestId: response.headers.get("x-request-id"), source: "defect", method: "GET", route: "/drift",
   }]]);
 });

@@ -15,7 +15,6 @@ import { openDb } from "../src/db.ts";
 import { HttpGitHubClient } from "../src/github.ts";
 import { ServerRuntime } from "../src/server-runtime.ts";
 import { serveApi } from "../src/server.ts";
-import * as Reads from "../src/sqlite-reads.ts";
 import { FIXTURE, REAL_ROOT } from "./helpers.ts";
 
 const environment = {
@@ -37,11 +36,11 @@ beforeAll(() => {
 it.effect("rejects a failed router build before workers or listen and disposes the app before SQLite", () =>
   Effect.gen(function* () {
     const failure = new Error("router SQL layer failed");
-    const reads = vi.spyOn(Reads, "sqliteReadLayer").mockReturnValue(Layer.effect(SqlClient.SqlClient, Effect.die(failure)));
+    const reads = () => Layer.effect(SqlClient.SqlClient, Effect.die(failure));
     const workers = vi.fn(startApiWorkers);
     const disposed = vi.fn();
     const startup = vi.fn<typeof createApp>((deps) => {
-      const result = createApp(deps);
+      const result = createApp({ ...deps, sqliteReadLayer: reads });
       const dispose = result.app.dispose;
       result.app.dispose = async () => {
         await dispose();
@@ -49,18 +48,14 @@ it.effect("rejects a failed router build before workers or listen and disposes t
       };
       return result;
     });
-    try {
-      const error = yield* Effect.flip(serveApi.pipe(
-        Effect.provide(ServerRuntime.testLayer({ createApp: startup, startApiWorkers: workers })),
-        Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord(environment)),
-      ));
-      expect(error).toMatchObject({ cause: failure });
-      expect(workers).not.toHaveBeenCalled();
-      expect(disposed).toHaveBeenCalledWith(true);
-      expect(startup.mock.calls[0]![0].db.isOpen).toBe(false);
-    } finally {
-      reads.mockRestore();
-    }
+    const error = yield* Effect.flip(serveApi.pipe(
+      Effect.provide(ServerRuntime.testLayer({ createApp: startup, startApiWorkers: workers })),
+      Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord(environment)),
+    ));
+    expect(error).toMatchObject({ cause: failure });
+    expect(workers).not.toHaveBeenCalled();
+    expect(disposed).toHaveBeenCalledWith(true);
+    expect(startup.mock.calls[0]![0].db.isOpen).toBe(false);
   }));
 
 it.effect("unwinds a SIGTERM during router startup without binding or starting workers", () =>

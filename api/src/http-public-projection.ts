@@ -1,4 +1,4 @@
-import { Result, Schema } from "effect";
+import { Console, Fiber, Result, Schema } from "effect";
 import { HttpServerResponse } from "effect/http";
 import type { HttpApiEndpoint } from "effect/http-api";
 import { schemaFailurePath } from "./http-schema-path.ts";
@@ -10,7 +10,9 @@ type ProjectionEndpoint = Pick<HttpApiEndpoint.Top, "path" | "success">;
 export function warnProjectionMismatch(path: string, field = "$") {
   if (warned.has(path)) return;
   warned.add(path);
-  console.warn("public_projection.schema_mismatch", path, field);
+  // Inside a fiber (route handlers) use its Console so tests can capture it; board.ts may call this outside Effect.
+  const sink = Fiber.getCurrent()?.getRef(Console.Console) ?? globalThis.console;
+  sink.warn("public_projection.schema_mismatch", path, field);
 }
 
 /** Check only already-public projections. Never log schema issues: they contain input values. */

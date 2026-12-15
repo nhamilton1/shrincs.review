@@ -1,11 +1,11 @@
 // Regression tests for HTTP boundary hardening: requestPath percent-escape synthesis,
 // SchemaIssue logging, typed failure headers, bounded per-route snapshotCache, and app.ready().
-import { Data, Effect, Layer, Schema } from "effect";
+import { Console, Data, Effect, Layer, Schema } from "effect";
 import { HttpRouter, HttpServer, HttpServerResponse } from "effect/http";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { CACHE_MAX_BYTES, SnapshotCache, cacheKey } from "../src/app.ts";
 import { requestPath, taskMiddleware } from "../src/http-boundary.ts";
-import { makeEnv } from "./helpers.ts";
+import { captureConsole, makeEnv } from "./helpers.ts";
 
 class CustomSqlError extends Data.TaggedError("CustomSqlError")<{ readonly message: string }> {}
 
@@ -109,23 +109,19 @@ describe("requestPath percent-escape synthesis hardening (C02)", () => {
 
 describe("error logging and typed-failure middleware coverage (C08, #4905225709)", () => {
   it("logs only the declared field path when Schema.asserts fails on a response", async () => {
-    const env = makeEnv();
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      (env.ctx.policy.rates as unknown as { version: unknown }).version = 123;
-      const res = await env.req("GET", "/api/v1/status");
-      expect(res.status).toBe(503);
-      expect(await res.json()).toEqual({ error: "unavailable", reason: "internal-error" });
-      expect(errorSpy.mock.calls).toEqual([["http.schema_mismatch", "$.limits.rates.version", {
-        requestId: res.headers.get("x-request-id"), source: "defect", method: "GET", route: "/api/v1/status",
-      }]]);
-    } finally {
-      errorSpy.mockRestore();
-    }
+    const { console, error } = captureConsole();
+    const env = makeEnv({ console });
+    (env.ctx.policy.rates as unknown as { version: unknown }).version = 123;
+    const res = await env.req("GET", "/api/v1/status");
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "unavailable", reason: "internal-error" });
+    expect(error).toEqual([["http.schema_mismatch", "$.limits.rates.version", {
+      requestId: res.headers.get("x-request-id"), source: "defect", method: "GET", route: "/api/v1/status",
+    }]]);
   });
 
   it("applies security headers to every non-interrupt typed failure escaping a route", async () => {
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { console: sink, error } = captureConsole();
     const rows = Schema.Array(Schema.Record(Schema.String, Schema.Struct({ id: Schema.Int })));
     const decodeFail = Schema.decodeUnknownEffect(rows)([{ "private-key": { id: "private-value" } }]);
     const routes = Layer.mergeAll(
@@ -135,7 +131,9 @@ describe("error logging and typed-failure middleware coverage (C08, #4905225709)
       Layer.provide(HttpServer.layerServices),
       Layer.provide(taskMiddleware(() => {})),
     );
-    const { handler, dispose, ready } = HttpRouter.toWebHandler(routes, { disableLogger: true });
+    const { handler, dispose, ready } = HttpRouter.toWebHandler(routes, {
+      disableLogger: true, middleware: Effect.provideService(Console.Console, sink),
+    });
     try {
       await ready();
       const ids = [];
@@ -150,7 +148,7 @@ describe("error logging and typed-failure middleware coverage (C08, #4905225709)
         expect(res.headers.get("referrer-policy")).toBe("no-referrer");
         expect(await res.json()).toEqual({ error: "unavailable", reason: "internal-error" });
       }
-      expect(errorSpy.mock.calls).toEqual([
+      expect(error).toEqual([
         ["http.unexpected_failure", {
           requestId: ids[0], source: "failure", method: "GET", route: "/api/v1/admin/sql-fail",
         }],
@@ -159,7 +157,6 @@ describe("error logging and typed-failure middleware coverage (C08, #4905225709)
         }],
       ]);
     } finally {
-      errorSpy.mockRestore();
       await dispose();
     }
   });

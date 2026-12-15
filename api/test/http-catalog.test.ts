@@ -1,7 +1,7 @@
 import { Cause, Effect, Exit, Layer } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { HttpApi, HttpApiClient, OpenApi } from "effect/http-api";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { run } from "../src/db.ts";
 import * as Accounts from "../src/http-accounts.ts";
 import { BoardApi } from "../src/http-board.ts";
@@ -12,7 +12,7 @@ import * as Leases from "../src/http-leases.ts";
 import { queueSnapshot } from "../src/internal.ts";
 import { statusObject } from "../src/snapshot.ts";
 import { taskPublic, taskRow } from "../src/tasks.ts";
-import { makeEnv, POLICY } from "./helpers.ts";
+import { captureConsole, makeEnv, POLICY } from "./helpers.ts";
 
 it("matches single-task state for merged slots and counts active leases outside the available queue", async () => {
   const env = makeEnv();
@@ -136,7 +136,8 @@ it("declares 429 (with Retry-After) and 503 across all 6 HttpApi contracts and d
     }
   }
 
-  const env = makeEnv();
+  const { console, error } = captureConsole();
+  const env = makeEnv({ console });
   const httpClient = HttpClient.make((req) =>
     Effect.promise(() => env.app.fetch(new Request(req.url, {
       method: req.method,
@@ -164,15 +165,11 @@ it("declares 429 (with Retry-After) and 503 across all 6 HttpApi contracts and d
 
   // Advance past the rate-limit window and trigger a 503 to confirm typed Unavailable decoding.
   env.clock.advance(60_000);
-  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-  try {
-    (env.ctx.policy.rates as unknown as { version: unknown }).version = 123;
-    const unavailableExit = await Effect.runPromiseExit(client.catalog.status());
-    expect(Exit.isFailure(unavailableExit)).toBe(true);
-    if (Exit.isFailure(unavailableExit)) {
-      expect(Cause.squash(unavailableExit.cause)).toEqual({ error: "unavailable", reason: "internal-error" });
-    }
-  } finally {
-    errorSpy.mockRestore();
+  (env.ctx.policy.rates as unknown as { version: unknown }).version = 123;
+  const unavailableExit = await Effect.runPromiseExit(client.catalog.status());
+  expect(Exit.isFailure(unavailableExit)).toBe(true);
+  if (Exit.isFailure(unavailableExit)) {
+    expect(Cause.squash(unavailableExit.cause)).toEqual({ error: "unavailable", reason: "internal-error" });
   }
+  expect(error.map(([message]) => message)).toEqual(["http.schema_mismatch"]);
 });

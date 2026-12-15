@@ -1,13 +1,13 @@
-import { Effect, Layer, Schema } from "effect";
+import { Console, Effect, Layer, Schema } from "effect";
 import { HttpRouter } from "effect/http";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { attemptSync, finishRequest, taskMiddleware } from "../src/http-boundary.ts";
 import { api as catalogApi } from "../src/http-catalog.ts";
 import { ApiError } from "../src/util.ts";
+import { captureConsole } from "./helpers.ts";
 
 function diagnosticFixture(typedFailure?: unknown) {
-  const log = vi.spyOn(console, "error").mockImplementation(() => {});
-  onTestFinished(() => log.mockRestore());
+  const { console: sink, error: log } = captureConsole();
   const failure = new Error("private message", { cause: { token: "private cause" } });
   const rows = Schema.Record(Schema.String, Schema.Struct({ version: Schema.Int }));
   const routes = Layer.mergeAll(
@@ -21,7 +21,9 @@ function diagnosticFixture(typedFailure?: unknown) {
     HttpRouter.add("POST", "/limited", attemptSync(() => { throw new ApiError("rate-limited", "busy", 17); })),
     HttpRouter.add("POST", "/interrupt", Effect.interrupt),
   ).pipe(Layer.provide(taskMiddleware(() => { throw failure; })));
-  const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
+  const { handler, dispose } = HttpRouter.toWebHandler(routes, {
+    disableLogger: true, middleware: Effect.provideService(Console.Console, sink),
+  });
   onTestFinished(dispose);
   const request = (path: string) => handler(new Request(`http://localhost${path}?private-query`, {
     method: "POST", body: "private body", headers: { "X-Request-Id": "req_abcdefghijkl", authorization: "private" },
@@ -40,14 +42,14 @@ it("correlates each unexpected failure once using only generated IDs and registe
   const responses = await Promise.all(cases.map(([path]) => request(path)));
   const ids = responses.map((response) => response.headers.get("x-request-id"));
   expect(new Set(ids).size).toBe(cases.length);
-  expect(log).toHaveBeenCalledTimes(cases.length);
+  expect(log).toHaveLength(cases.length);
   for (const [index, [, route, source]] of cases.entries()) {
     const response = responses[index]!;
     expect(response.status).toBe(503);
     expect(await response.json()).toEqual({ error: "unavailable", reason: "internal-error" });
     expect(ids[index]).toMatch(/^req_[A-Za-z0-9_-]{12}$/);
     expect(ids[index]).not.toBe("req_abcdefghijkl");
-    expect(log.mock.calls).toContainEqual(["http.unexpected_failure", {
+    expect(log).toContainEqual(["http.unexpected_failure", {
       requestId: ids[index], source, route, method: route ? "POST" : undefined,
     }]);
   }
@@ -57,7 +59,7 @@ it("keeps dynamic record keys and values out of correlated schema errors", async
   const { request, log } = diagnosticFixture();
   const response = await request("/schema/private");
   expect(response.status).toBe(503);
-  expect(log.mock.calls).toEqual([["http.schema_mismatch", "$[*].version", {
+  expect(log).toEqual([["http.schema_mismatch", "$[*].version", {
     requestId: response.headers.get("x-request-id"), source: "sync", method: "POST", route: "/schema/:id",
   }]]);
 });
@@ -73,11 +75,12 @@ it.each(["slots", "active", "fulfilled"])("warns once for the public task %s fie
     points_basis: "", targets: [], baseline: "R1", synthetic: false, subject: null, available_at: "", path: null,
   };
   const projection = { generated_at: "", tasks: [task, { ...task, id: "two", [field]: "private value" }] };
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-  onTestFinished(() => warn.mockRestore());
-  checkPublicProjection(endpoint, projection);
-  checkPublicProjection(endpoint, projection);
-  expect(warn.mock.calls).toEqual([["public_projection.schema_mismatch", "/api/v1/tasks", `$.tasks[*].${field}`]]);
+  const { console: sink, warn } = captureConsole();
+  Effect.runSync(Effect.provideService(Effect.sync(() => {
+    checkPublicProjection(endpoint, projection);
+    checkPublicProjection(endpoint, projection);
+  }), Console.Console, sink));
+  expect(warn).toEqual([["public_projection.schema_mismatch", "/api/v1/tasks", `$.tasks[*].${field}`]]);
 });
 
 const issueBrand = "~effect/SchemaIssue/Issue";
@@ -98,7 +101,7 @@ it.each([
   const response = await request("/typed/private");
   expect(response.status).toBe(503);
   expect(await response.json()).toEqual({ error: "unavailable", reason: "internal-error" });
-  expect(log.mock.calls).toEqual([["http.unexpected_failure", {
+  expect(log).toEqual([["http.unexpected_failure", {
     requestId: response.headers.get("x-request-id"), source: "failure", method: "POST", route: "/typed/:id",
   }]]);
 });
@@ -110,7 +113,7 @@ it("masks record keys even when allowlisted and suppresses arbitrary declared na
   const { request, log } = diagnosticFixture(result.failure);
   const response = await request("/typed/private");
   expect(response.status).toBe(503);
-  expect(log.mock.calls).toEqual([["http.schema_mismatch", "$[*][*]", {
+  expect(log).toEqual([["http.schema_mismatch", "$[*][*]", {
     requestId: response.headers.get("x-request-id"), source: "failure", method: "POST", route: "/typed/:id",
   }]]);
 });
@@ -125,5 +128,5 @@ it("keeps throttles, route misses and interruption quiet", async () => {
   const interrupted = await request("/interrupt");
   expect(interrupted.status).toBe(503);
   expect(await interrupted.text()).toBe("");
-  expect(log).not.toHaveBeenCalled();
+  expect(log).toEqual([]);
 });

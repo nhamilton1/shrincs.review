@@ -148,4 +148,4 @@ export const layer = (ctx: Ctx, requireAuth: (c: TaskRequest) => Auth) =>
       sessions,
       sessionsAlias: sessions,
     });
-  })).pipe(Layer.provide(taskReadLayer(ctx)), Layer.provide(sqliteReadLayer(ctx.db)));
+  })).pipe(Layer.provide(taskReadLayer(ctx)), Layer.provide((ctx.sqliteReadLayer ?? sqliteReadLayer)(ctx.db)));

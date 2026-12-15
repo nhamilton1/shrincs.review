@@ -1,10 +1,10 @@
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { run } from "../src/db.ts";
 import { queueSnapshot } from "../src/internal.ts";
 import { leasePublic, leaseRow } from "../src/leases.ts";
 import { followUpItems, snapshotLeases, statusObject } from "../src/snapshot.ts";
 import { allTasksPublic } from "../src/tasks.ts";
-import { makeEnv, POLICY } from "./helpers.ts";
+import { captureConsole, makeEnv, POLICY } from "./helpers.ts";
 
 async function cached(env: ReturnType<typeof makeEnv>, route: string) {
   const path = `/api/v1/${route}`;
@@ -22,18 +22,14 @@ async function cached(env: ReturnType<typeof makeEnv>, route: string) {
 it("serves policy drift across cache refreshes and warns once without logging values", async () => {
   const policy = structuredClone(POLICY);
   Object.assign(policy.leases.hoarding, { min_slots: "unknown", extra: "policy-marker" });
-  const env = makeEnv({ policy });
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-  try {
-    for (let i = 0; i < 2; i++) {
-      const expected = JSON.stringify(statusObject(env.ctx));
-      expect(await cached(env, "status")).toBe(expected);
-      env.clock.advance(15000);
-    }
-    expect(warn.mock.calls).toEqual([["public_projection.schema_mismatch", "/api/v1/status", "$.limits.leases.hoarding.min_slots"]]);
-  } finally {
-    warn.mockRestore();
+  const { console, warn } = captureConsole();
+  const env = makeEnv({ policy, console });
+  for (let i = 0; i < 2; i++) {
+    const expected = JSON.stringify(statusObject(env.ctx));
+    expect(await cached(env, "status")).toBe(expected);
+    env.clock.advance(15000);
   }
+  expect(warn).toEqual([["public_projection.schema_mismatch", "/api/v1/status", "$.limits.leases.hoarding.min_slots"]]);
 });
 
 it.each(["tasks", "tasks/TASK-000001", "queue", "board"])("keeps imported slot drift public on %s", async (route) => {

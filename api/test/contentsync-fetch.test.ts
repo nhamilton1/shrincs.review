@@ -9,15 +9,13 @@ const candidate = "b".repeat(40);
 const repo = "shrincsnet/shrincs.review";
 
 afterEach(() => {
-  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
 it("rejects a pre-aborted content request before acquiring credentials or starting HTTP", async () => {
   const token = vi.fn(async () => "unused");
   const requests = vi.fn<typeof fetch>();
-  vi.stubGlobal("fetch", requests);
-  const github = new GitHubContentFetcher(repo, token);
+  const github = new GitHubContentFetcher(repo, token, 30_000, requests);
   const signal = AbortSignal.abort(new Error("cancelled"));
   await expect(github.latest(signal)).rejects.toThrow("cancelled");
   await expect(github.commit(candidate, signal)).rejects.toThrow("cancelled");
@@ -44,9 +42,8 @@ it("refreshes the credential for each GET and leaves the tarball redirect to Fet
   const requests = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json({ sha: candidate, commit: { committer: null } }))
     .mockResolvedValueOnce(new Response(new Uint8Array([0, 255])));
-  vi.stubGlobal("fetch", requests);
   let token = 0;
-  const github = new GitHubContentFetcher(repo, async () => String(++token));
+  const github = new GitHubContentFetcher(repo, async () => String(++token), 30_000, requests);
   expect(await github.commit(candidate)).toEqual({ sha: candidate, date: "" });
   expect(await github.tarball(candidate)).toEqual(new Uint8Array([0, 255]));
   expect(requests.mock.calls.map(([url]) => String(url))).toEqual([
@@ -75,11 +72,11 @@ it("streams tarballs directly to disk via tarballToFile without buffering the fu
       controller.close();
     },
   });
-  vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(stream)));
+  const requests = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(stream));
   const dir = mkdtempSync(join(tmpdir(), "tarball-stream-"));
   try {
     const dest = join(dir, "out.tar.gz");
-    const github = new GitHubContentFetcher(repo);
+    const github = new GitHubContentFetcher(repo, null, 30_000, requests);
     await github.tarballToFile(candidate, dest);
     expect(new Uint8Array(readFileSync(dest))).toEqual(new Uint8Array([1, 2, 3, 4, 5, 6, 7]));
   } finally {
@@ -88,11 +85,11 @@ it("streams tarballs directly to disk via tarballToFile without buffering the fu
 });
 
 it("only treats a 304 as unchanged on main and rejects malformed commit metadata", async () => {
-  vi.stubGlobal("fetch", vi.fn<typeof fetch>()
+  const requests = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(new Response(null, { status: 304 }))
     .mockResolvedValueOnce(Response.json({ sha: [candidate] }))
-    .mockResolvedValueOnce(Response.json({ sha: candidate, commit: { committer: { date: 123 } } })));
-  const github = new GitHubContentFetcher(repo);
+    .mockResolvedValueOnce(Response.json({ sha: candidate, commit: { committer: { date: 123 } } }));
+  const github = new GitHubContentFetcher(repo, null, 30_000, requests);
   await expect(github.commit(candidate)).rejects.toThrow(`commits/${candidate}: HTTP 304`);
   await expect(github.latest()).rejects.toThrow("commits/main: no sha");
   await expect(github.latest()).rejects.toThrow("commits/main: no sha or invalid commit metadata");
@@ -104,8 +101,7 @@ it("distinguishes a missing comparison from an invalid or unavailable ancestry a
     .mockResolvedValueOnce(Response.json({ status: "ahead" }))
     .mockResolvedValueOnce(Response.json({ status: "unknown" }))
     .mockResolvedValueOnce(new Response("private body", { status: 403 }));
-  vi.stubGlobal("fetch", requests);
-  const github = new GitHubContentFetcher(repo);
+  const github = new GitHubContentFetcher(repo, null, 30_000, requests);
   expect(await github.contains(head, candidate)).toBe(false);
   expect(requests.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
   expect(await github.contains(head, candidate)).toBe(true);
@@ -123,10 +119,10 @@ it.each([
 ] as const)("keeps only safe transport diagnostics in the alert and audit row: %s", async (cause, diagnostic) => {
   const { ctx } = makeEnv();
   const token = "test-read-credential";
-  vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockRejectedValue(new TypeError(`fetch failed: Bearer ${token}`, { cause })));
+  const requests = vi.fn<typeof fetch>().mockRejectedValue(new TypeError(`fetch failed: Bearer ${token}`, { cause }));
   const lines: string[] = [];
   const sync = new ContentSync(ctx, {
-    stateDir: "", fetcher: new GitHubContentFetcher(repo, token), log: (line) => lines.push(line),
+    stateDir: "", fetcher: new GitHubContentFetcher(repo, token, 30_000, requests), log: (line) => lines.push(line),
   }, { sha: head });
   const error = `commits/main: Transport error${diagnostic ? `: ${diagnostic}` : ""}`;
   expect(await sync.sync()).toEqual({ status: "failed", sha: null, error });
@@ -139,8 +135,7 @@ it("aborts stalled headers and bodies at the request deadline, with four times a
   const requests = vi.fn<typeof fetch>()
     .mockImplementationOnce(() => new Promise(() => {}))
     .mockResolvedValueOnce(new Response(new ReadableStream()));
-  vi.stubGlobal("fetch", requests);
-  const github = new GitHubContentFetcher(repo, null, 100);
+  const github = new GitHubContentFetcher(repo, null, 100, requests);
   const lookup = expect(github.latest()).rejects.toThrow("timed out");
   await vi.advanceTimersByTimeAsync(100);
   expect(requests.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
@@ -196,10 +191,10 @@ it.each([
 ] as const)("keeps transport detail caller-only for a pushed commit: %s", async (cause, diagnostic) => {
   const { ctx } = makeEnv();
   const token = "test-read-credential";
-  vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockRejectedValue(new TypeError(`fetch failed: Bearer ${token}`, { cause })));
+  const requests = vi.fn<typeof fetch>().mockRejectedValue(new TypeError(`fetch failed: Bearer ${token}`, { cause }));
   const lines: string[] = [];
   const sync = new ContentSync(ctx, {
-    stateDir: "", fetcher: new GitHubContentFetcher(repo, token), log: (line) => lines.push(line),
+    stateDir: "", fetcher: new GitHubContentFetcher(repo, token, 30_000, requests), log: (line) => lines.push(line),
   }, { sha: head });
   const error = `commits/${candidate}: Transport error${diagnostic ? `: ${diagnostic}` : ""}`;
   expect(await sync.sync(candidate)).toEqual({ status: "failed", sha: candidate, error });
@@ -223,11 +218,11 @@ it("aborts credential acquisition and hides broker errors", async () => {
 it("preserves transport and decode error root causes without leaking auth headers", async () => {
   const token = "ghs_secret_do_not_log";
   const dnsErr = new TypeError("fetch failed", { cause: new Error("getaddrinfo ENOTFOUND api.github.com") });
-  vi.stubGlobal("fetch", vi.fn<typeof fetch>()
+  const requests = vi.fn<typeof fetch>()
     .mockRejectedValueOnce(new Error("connect ECONNREFUSED 10.0.0.1:3128"))
     .mockRejectedValueOnce(dnsErr)
-    .mockResolvedValueOnce(new Response("<html>bad gateway</html>", { status: 200, headers: { "Content-Type": "text/html" } })));
-  const github = new GitHubContentFetcher(repo, token);
+    .mockResolvedValueOnce(new Response("<html>bad gateway</html>", { status: 200, headers: { "Content-Type": "text/html" } }));
+  const github = new GitHubContentFetcher(repo, token, 30_000, requests);
   const err1 = await github.latest().catch((e: Error) => e.message);
   expect(err1).toContain("commits/main:");
   expect(err1).toBe("commits/main: Transport error: ECONNREFUSED");
@@ -246,16 +241,16 @@ it("preserves transport and decode error root causes without leaking auth header
 
 it("aborts an in-flight GitHubContentFetcher request immediately when the caller AbortSignal aborts", async () => {
   let fetchAborted = false;
-  vi.stubGlobal("fetch", vi.fn<typeof fetch>((_url, init) => new Promise<Response>((_resolve, reject) => {
+  const requests = vi.fn<typeof fetch>((_url, init) => new Promise<Response>((_resolve, reject) => {
     init?.signal?.addEventListener("abort", () => {
       fetchAborted = true;
       const err = new Error("aborted");
       err.name = "AbortError";
       reject(err);
     }, { once: true });
-  })));
+  }));
   const controller = new AbortController();
-  const github = new GitHubContentFetcher(repo, null, 30_000);
+  const github = new GitHubContentFetcher(repo, null, 30_000, requests);
   const req = github.tarball(candidate, controller.signal);
   await Promise.resolve();
   controller.abort();

@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { loadPolicy, loadRepo, type Policy, type RepoContent } from "@shrincs/checker";
+import type { Console } from "effect";
 import { afterAll, onTestFinished, TestRunner } from "vitest";
 import { createApp, type App } from "../src/app.ts";
 import type { AutoReviewRuntime } from "../src/autoreview.ts";
@@ -117,6 +118,20 @@ export interface TestEnv extends App {
   browserSignIn(id: number, login: string): Promise<{ cookie: string; csrf: string; token: string }>;
 }
 
+/**
+ * A Console that records error and warn calls (one array of arguments per call) instead of printing them. Pass it to
+ * makeEnv({ console }), or provide it as Console.Console (e.g. toWebHandler's middleware), in place of spying on console.
+ */
+export function captureConsole() {
+  const error: unknown[][] = [];
+  const warn: unknown[][] = [];
+  const console: Console.Console = Object.assign(Object.create(globalThis.console) as Console.Console, {
+    error: (...args: unknown[]) => { error.push(args); },
+    warn: (...args: unknown[]) => { warn.push(args); },
+  });
+  return { console, error, warn };
+}
+
 export const AGENT = { tool: "test-agent", model: "acme/model-1", autonomy: "supervised", operator_reviewed: true, protocol_version: "0.1.0" };
 
 function registerFixtureCleanup(cleanup: () => Promise<void>): void {
@@ -181,7 +196,7 @@ function getRealRepo(): RepoContent {
   return (cachedRealRepo = loadRepo(REAL_ROOT));
 }
 
-export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => number; config?: Partial<ApiConfig>; policy?: Policy; autoReview?: AutoReviewRuntime; sqliteDiagnostics?: SqliteDiagnostics.Interface } = {}): TestEnv {
+export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => number; config?: Partial<ApiConfig>; policy?: Policy; autoReview?: AutoReviewRuntime; sqliteDiagnostics?: SqliteDiagnostics.Interface; console?: Console.Console } = {}): TestEnv {
   const clock = new FakeClock();
   const gh = new FakeGitHub();
   const hmacKey = randomBytes(32).toString("hex");
@@ -223,6 +238,7 @@ export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => n
     policy: opts.policy ?? POLICY,
     ...(repoRoot === REAL_ROOT ? { repo: getRealRepo(), skipStartupImport } : {}),
     ...(opts.autoReview ? { autoReview: opts.autoReview } : {}),
+    ...(opts.console ? { console: opts.console } : {}),
   });
   const env: TestEnv = {
     ...app,

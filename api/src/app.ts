@@ -1,5 +1,5 @@
 // Task API (01 §6). createApp(deps) wires routes to the service modules.
-import { Deferred, Effect, Layer, Result } from "effect";
+import { Console, Deferred, Effect, Layer, Result } from "effect";
 import { FindMyWay, HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { SqlClient } from "effect/sql";
 import { HttpApiBuilder } from "effect/http-api";
@@ -311,7 +311,7 @@ export function createApp(deps: Deps): App {
         Effect.map((snapshot) => HttpServerResponse.jsonUnsafe(snapshot)),
       ));
     })),
-  ).pipe(Layer.provide(sqliteReadLayer(ctx.db)), Layer.provide(snapshotCache));
+  ).pipe(Layer.provide((deps.sqliteReadLayer ?? sqliteReadLayer)(ctx.db)), Layer.provide(snapshotCache));
   const accounts = HttpApiBuilder.layer(Accounts.api).pipe(Layer.provide(Accounts.layer(ctx, requireAuth)));
   const watch = taskHandler((c) => {
     publicRead(c);
@@ -422,6 +422,7 @@ export function createApp(deps: Deps): App {
   const { handler, ready, dispose } = HttpRouter.toWebHandler(routes, {
     disableLogger: true,
     routerConfig: { ...FindMyWay.strictConfig, decodeStaticPath: true, maxParamLength: Infinity },
+    ...(deps.console ? { middleware: Effect.provideService(Console.Console, deps.console) } : {}),
   });
   const app: App["app"] = {
     fetch: handler,

@@ -1,8 +1,8 @@
-import { Effect, Layer } from "effect";
+import { Console, Effect, Layer } from "effect";
 import { Headers, HttpRouter } from "effect/http";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { readBody, requestPath, taskMiddleware } from "../src/http-boundary.ts";
-import { makeEnv } from "./helpers.ts";
+import { captureConsole, makeEnv } from "./helpers.ts";
 
 it("counts bytes across a split UTF-8 sequence without normalizing signed JSON", async () => {
   const text = ' { "z": "🌱", "a": 1 }\r\n';
@@ -64,13 +64,14 @@ it("checks declared length before reporting an already-started shutdown", async 
 
 it("wraps unexpected typed failures in private JSON responses but leaves interrupts to Effect", async () => {
   const error = new Error("private storage detail");
-  const log = vi.spyOn(console, "error").mockImplementation(() => {});
-  onTestFinished(() => log.mockRestore());
+  const { console: sink, error: log } = captureConsole();
   const routes = Layer.merge(
     HttpRouter.add("GET", "/api/v1/me/fail", Effect.fail(error)),
     HttpRouter.add("GET", "/api/v1/me/interrupt", Effect.interrupt),
   ).pipe(Layer.provide(taskMiddleware(() => {})));
-  const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
+  const { handler, dispose } = HttpRouter.toWebHandler(routes, {
+    disableLogger: true, middleware: Effect.provideService(Console.Console, sink),
+  });
   onTestFinished(dispose);
 
   const failed = await handler(new Request("http://localhost/api/v1/me/fail"));
@@ -79,14 +80,14 @@ it("wraps unexpected typed failures in private JSON responses but leaves interru
   expect(failed.headers.get("x-request-id")).toMatch(/^req_/);
   expect(failed.headers.get("x-content-type-options")).toBe("nosniff");
   expect(failed.headers.get("cache-control")).toBe("no-store");
-  expect(log.mock.calls).toEqual([["http.unexpected_failure", {
+  expect(log).toEqual([["http.unexpected_failure", {
     requestId: failed.headers.get("x-request-id"), source: "failure", method: "GET", route: "/api/v1/me/fail",
   }]]);
 
   const interrupted = await handler(new Request("http://localhost/api/v1/me/interrupt"));
   expect(interrupted.status).toBe(503);
   expect(await interrupted.text()).toBe("");
-  expect(log).toHaveBeenCalledTimes(1);
+  expect(log).toHaveLength(1);
 });
 
 it("quotes only bare percent signs that would synthesize an escape", () => {

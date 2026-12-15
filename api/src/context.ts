@@ -1,5 +1,7 @@
 import type { MinisignKey } from "@shrincs/checker";
 import { loadGovernance, loadPolicy, type GovernanceRoster, type Policy, type RepoContent } from "@shrincs/checker";
+import type { Console, Layer } from "effect";
+import type { SqlClient } from "effect/sql";
 import type { Db } from "./db.ts";
 import type { GitHubClient } from "./github.ts";
 import type { IssueFiler } from "./bugreport.ts";
@@ -70,6 +72,10 @@ export interface Deps {
   shutdownSignal?: AbortSignal;
   /** Content sync from main (ADR 0031), wired by server.ts on the API host; absent in tests and dev. */
   contentSync?: { trigger(sha?: string): { scheduled: true; sha: string | null } };
+  /** SQL read layer for the snapshot and account routes (tests); defaults to sqliteReadLayer from sqlite-reads.ts. */
+  sqliteReadLayer?: (db: Db) => Layer.Layer<SqlClient.SqlClient>;
+  /** Console for HTTP diagnostics (tests capture them); defaults to the Effect default, globalThis.console. */
+  console?: Console.Console;
 }
 
 export interface Ctx extends Deps {
