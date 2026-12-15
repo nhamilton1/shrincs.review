@@ -27,6 +27,7 @@ import { liveStatusBytes } from "./live-status.ts";
 import { guardrailStats } from "./guardrail.ts";
 import { queueView } from "./questions.ts";
 import { personRow, syncException, throughput } from "./people.ts";
+import { McpRuntime } from "./mcp/runtime.ts";
 import { handleMcpEffect } from "./mcp/server.ts";
 import { parseScope, watchItems, watchRss } from "./implementers.ts";
 import { RateLimiter } from "./ratelimit.ts";
@@ -374,6 +375,7 @@ export function createApp(deps: Deps): App {
     return out;
   }).pipe(
     Effect.map((response) => HttpServerResponse.raw(response, { status: response.status })),
+    Effect.provideService(McpRuntime.Service, McpRuntime.live),
     // Join a started report_bug through its last SQLite write, even after a disconnect.
     Effect.uninterruptible,
   );

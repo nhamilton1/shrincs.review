@@ -1,20 +1,35 @@
-import { afterEach, expect, it, vi } from "@effect/vitest";
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { WebStandardStreamableHTTPServerTransport as Transport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { expect, it, vi } from "@effect/vitest";
 import { Effect, Logger } from "effect";
 import { all } from "../src/db.ts";
+import { McpRuntime } from "../src/mcp/runtime.ts";
 import { handleMcpEffect } from "../src/mcp/server.ts";
 import { makeEnv } from "./helpers.ts";
-
-afterEach(() => { vi.restoreAllMocks(); });
 
 it.effect("returns the committed question when transport close rejects and the cleanup logger throws", () => Effect.gen(function* () {
   const env = makeEnv();
   const person = 7_200_001;
   yield* Effect.promise(() => env.signIn(person, "observer", { ageDays: 10 }));
   const takeWrite = vi.fn();
-  const transportClose = vi.spyOn(Transport.prototype, "close").mockRejectedValueOnce(false);
-  const serverClose = vi.spyOn(Server.prototype, "close");
+  let origTransportClose!: () => Promise<void>;
+  const transportClose = vi.fn(async () => origTransportClose()).mockRejectedValueOnce(false);
+  const serverClose = vi.fn();
+  const runtime = McpRuntime.testLayer({
+    createServer: (...args) => {
+      const server = McpRuntime.live.createServer(...args);
+      const close = server.close.bind(server);
+      server.close = async () => {
+        serverClose();
+        await close();
+      };
+      return server;
+    },
+    createTransport: (...args) => {
+      const transport = McpRuntime.live.createTransport(...args);
+      origTransportClose = transport.close.bind(transport);
+      transport.close = transportClose;
+      return transport;
+    },
+  });
   const messages: unknown[] = [];
   const logger = Logger.make(({ message }) => {
     messages.push(message);
@@ -27,6 +42,7 @@ it.effect("returns the committed question when transport close rejects and the c
     jsonrpc: "2.0", id: 3, method: "tools/call",
     params: { name: "ask_question", arguments: { title: "Restoring a backup", question: "How is the counter restored after a crash?" } },
   }, { person, requestId: "req_cleanup", takeWrite }).pipe(
+    Effect.provide(runtime),
     Effect.provide(Logger.layer([logger])),
     Effect.exit,
   );

@@ -2,8 +2,8 @@
 // and ask_question (ADR 0041: anyone signed in can put a question to the swarm from their agent). Built on the
 // official TypeScript SDK's low-level Server and web-standard transport; one Server + transport per HTTP request
 // (no sessions).
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import type { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import {
   CallToolRequestSchema, ErrorCode, GetPromptRequestSchema, ListPromptsRequestSchema, ListResourcesRequestSchema, ListResourceTemplatesRequestSchema,
   ListToolsRequestSchema, McpError, ReadResourceRequestSchema,
@@ -18,6 +18,7 @@ import { BUG_LIMITS, bugJsonSchema, configuredFileBugEffect, previewBug } from "
 import { askQuestion, howToAsk, QUESTION_MAX, queueView, TITLE_MAX, WHY_MAX } from "../questions.ts";
 import { ApiError } from "../util.ts";
 import { corpus } from "./corpus.ts";
+import { McpRuntime } from "./runtime.ts";
 import { InvalidParams, MAX_RESULT_BYTES, MCP_SERVER_NAME, MCP_SERVER_VERSION, TOOLS, TooLarge, callTool, contextPack, validateArgs, type InputSchema } from "./tools.ts";
 
 const INSTRUCTIONS = [
@@ -350,11 +351,11 @@ function getPrompt(ctx: Ctx, name: string, args: Record<string, string> | undefi
   return { description: p.description, messages: [{ role: "user" as const, content: { type: "text" as const, text } }] };
 }
 
-function createMcpServer(): Server {
-  return new Server(
-    { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION, title: "shrincs.review — review context and bug reports" },
-    { capabilities: { tools: {}, resources: {}, prompts: {} }, instructions: INSTRUCTIONS },
-  );
+const MCP_SERVER_INFO = { name: MCP_SERVER_NAME, version: MCP_SERVER_VERSION, title: "shrincs.review — review context and bug reports" } as const;
+const MCP_SERVER_OPTIONS = { capabilities: { tools: {}, resources: {}, prompts: {} }, instructions: INSTRUCTIONS } as const;
+
+function createMcpServer(factory: McpRuntime.Interface["createServer"] = McpRuntime.live.createServer): Server {
+  return factory(MCP_SERVER_INFO, MCP_SERVER_OPTIONS);
 }
 
 function registerMcpHandlers(server: Server, ctx: Ctx, auth: McpAuth = { person: null, requestId: "mcp" }): Server {
@@ -414,11 +415,12 @@ function closeMcpResource(resource: Server | WebStandardStreamableHTTPServerTran
 
 /** Handle one size-checked MCP POST. JSON mode resolves with a self-contained Web response. */
 export const handleMcpEffect = Effect.fnUntraced(function* (ctx: Ctx, req: Request, parsedBody: unknown, auth?: McpAuth) {
-  const server = yield* Effect.acquireRelease(Effect.try({ try: createMcpServer, catch: mcpSdkError }), closeMcpResource);
+  const runtime = yield* McpRuntime.Service;
+  const server = yield* Effect.acquireRelease(Effect.try({ try: () => createMcpServer(runtime.createServer), catch: mcpSdkError }), closeMcpResource);
   yield* Effect.try({ try: () => registerMcpHandlers(server, ctx, auth), catch: mcpSdkError });
   const transport = yield* Effect.acquireRelease(
     Effect.try({
-      try: () => new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true }),
+      try: () => runtime.createTransport({ sessionIdGenerator: undefined, enableJsonResponse: true }),
       catch: mcpSdkError,
     }),
     // LIFO: transport.close fires the SDK's onclose, detaching it before server.close.
@@ -430,5 +432,5 @@ export const handleMcpEffect = Effect.fnUntraced(function* (ctx: Ctx, req: Reque
 
 /** Promise entry point for callers outside the request Effect. */
 export function handleMcp(ctx: Ctx, req: Request, parsedBody: unknown, auth?: McpAuth): Promise<Response> {
-  return Effect.runPromise(handleMcpEffect(ctx, req, parsedBody, auth));
+  return Effect.runPromise(handleMcpEffect(ctx, req, parsedBody, auth).pipe(Effect.provide(McpRuntime.layer)));
 }
