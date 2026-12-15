@@ -1,21 +1,17 @@
 // Content sync from main (ADR 0031): fetch, verify, import, swap; keep the last good content on any failure.
-import * as childProcess from "node:child_process";
+import { ChildProcess, spawnSync } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Effect } from "effect";
-import * as Checker from "@shrincs/checker";
+import { loadRepo } from "@shrincs/checker";
 import { startApiWorkers } from "../src/api-workers.ts";
 import { bootContentRoot, ContentSync, GitHubContentFetcher, type CommitInfo, type ContentFetcher } from "../src/contentsync.ts";
+import { ContentSyncRuntime } from "../src/contentsync-runtime.ts";
 import { taskRow } from "../src/tasks.ts";
 import { FIXTURE, REAL_ROOT, makeEnv } from "./helpers.ts";
-
-vi.mock("node:child_process", async (original) => {
-  const mod = await original<typeof childProcess>();
-  return { ...mod, spawn: vi.fn(mod.spawn) };
-});
 
 const SHA_A = "a".repeat(40);
 const SHA_B = "b".repeat(40);
@@ -28,7 +24,6 @@ const tmp = (): string => {
 };
 afterEach(() => {
   vi.useRealTimers();
-  vi.unstubAllGlobals();
   for (const d of tmps.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
@@ -49,7 +44,7 @@ function tarOf(tree: string, top: string): Uint8Array {
   const stage = tmp();
   cpSync(tree, join(stage, top), { recursive: true });
   const out = join(tmp(), "c.tar.gz");
-  const r = childProcess.spawnSync("tar", ["-czf", out, "-C", stage, top]);
+  const r = spawnSync("tar", ["-czf", out, "-C", stage, top]);
   expect(r.status).toBe(0);
   return readFileSync(out);
 }
@@ -74,7 +69,7 @@ class StubFetcher implements ContentFetcher {
   }
 }
 
-function setup(minGapMs = 0, throwOnLog = false) {
+function setup(minGapMs = 0, throwOnLog = false, runtime?: Partial<ContentSyncRuntime.Interface>) {
   const env = makeEnv();
   const stateDir = join(tmp(), "content");
   const f = new StubFetcher();
@@ -83,15 +78,23 @@ function setup(minGapMs = 0, throwOnLog = false) {
     lines.push(line);
     if (throwOnLog) throw new Error("injected logger failure");
   };
-  const sync = new ContentSync(env.ctx, { stateDir, fetcher: f, minGapMs, log }, { sha: SHA_A, date: "2026-12-10T16:00:00Z" });
+  const sync = new ContentSync(
+    env.ctx,
+    { stateDir, fetcher: f, minGapMs, log, ...(runtime ? { runtime: ContentSyncRuntime.make(runtime) } : {}) },
+    { sha: SHA_A, date: "2026-12-10T16:00:00Z" },
+  );
   env.ctx.contentSync = sync;
   return { env, stateDir, f, sync, lines };
 }
 
 describe("content sync (ADR 0031)", () => {
   it("reclaims only dead owners' extraction directories even on an unchanged poll", async () => {
-    const { sync, stateDir } = setup();
     const dead = process.pid + 1, live = process.pid + 2, denied = process.pid + 3;
+    const probe = vi.fn((pid: number) => {
+      if (pid === live) return;
+      throw Object.assign(new Error("probe"), { code: pid === denied ? "EPERM" : "ESRCH" });
+    });
+    const { sync, stateDir } = setup(0, false, { probePid: probe });
     const prefix = `.tmp-${SHA_B}-`;
     const stale = join(stateDir, `${prefix}${dead}`);
     mkdirSync(stale, { recursive: true });
@@ -107,19 +110,11 @@ describe("content sync (ADR 0031)", () => {
     symlinkSync(target, join(stateDir, link));
     const file = `.tmp-${SHA_C}-${dead}`;
     writeFileSync(join(stateDir, file), "keep");
-    const probe = vi.spyOn(process, "kill").mockImplementation((pid) => {
-      if (pid === live) return true;
-      throw Object.assign(new Error("probe"), { code: pid === denied ? "EPERM" : "ESRCH" });
-    });
-    try {
-      expect(await sync.sync()).toEqual({ status: "unchanged", sha: SHA_A });
-      expect(probe.mock.calls.sort()).toEqual([[dead, 0], [live, 0], [denied, 0]].sort());
-      expect(readdirSync(stateDir).sort()).toEqual([...keep, link, file].sort());
-      expect(readlinkSync(join(stateDir, link))).toBe(target);
-      expect(readFileSync(join(target, "keep"), "utf8")).toBe("untouched");
-    } finally {
-      probe.mockRestore();
-    }
+    expect(await sync.sync()).toEqual({ status: "unchanged", sha: SHA_A });
+    expect(probe.mock.calls.sort()).toEqual([[dead], [live], [denied]].sort());
+    expect(readdirSync(stateDir).sort()).toEqual([...keep, link, file].sort());
+    expect(readlinkSync(join(stateDir, link))).toBe(target);
+    expect(readFileSync(join(target, "keep"), "utf8")).toBe("untouched");
   });
 
   it("stop before dispatch drops queued and late zero-gap pushes without touching SQLite", async () => {
@@ -148,13 +143,13 @@ describe("content sync (ADR 0031)", () => {
     const { env, stateDir } = setup();
     let started!: (signal: AbortSignal) => void;
     const downloading = new Promise<AbortSignal>((resolve) => { started = resolve; });
-    vi.stubGlobal("fetch", vi.fn<typeof fetch>()
+    const fetchFn = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json({ sha: SHA_B }))
       .mockImplementationOnce(async (_, init) => {
         started(init!.signal!);
         return new Response(new ReadableStream());
-      }));
-    const sync = new ContentSync(env.ctx, { stateDir, fetcher: new GitHubContentFetcher("owner/repo") });
+      });
+    const sync = new ContentSync(env.ctx, { stateDir, fetcher: new GitHubContentFetcher("owner/repo", null, undefined, fetchFn) });
     const first = sync.sync();
     const signal = await Promise.race([downloading, first.then(() => { throw new Error("sync ended before download"); })]);
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -167,47 +162,44 @@ describe("content sync (ADR 0031)", () => {
   });
 
   it("kills tar and waits for close before removing the extraction directory", async () => {
-    const { sync, stateDir, f } = setup();
-    f.tars.set(SHA_B, new Uint8Array());
     let started!: () => void;
     const extracting = new Promise<void>((resolve) => { started = resolve; });
-    const child = Object.assign(new childProcess.ChildProcess(), { stderr: new PassThrough(), kill: vi.fn(() => true) });
-    const spawn = vi.mocked(childProcess.spawn).mockImplementationOnce(() => {
+    const child = Object.assign(new ChildProcess(), { stderr: new PassThrough(), kill: vi.fn(() => true) }) as unknown as ContentSyncRuntime.TarChildProcess;
+    const spawn = vi.fn<ContentSyncRuntime.Interface["spawn"]>(() => {
       started();
       return child;
     });
-    try {
-      const first = sync.sync(SHA_B);
-      await Promise.race([extracting, first.then(() => { throw new Error("sync ended before extraction"); })]);
-      sync.stop();
-      const finished = vi.fn();
-      const drained = sync.drain().then(finished);
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(child.kill).toHaveBeenCalledWith("SIGKILL");
-      expect(finished).not.toHaveBeenCalled();
-      expect(readdirSync(stateDir)).toEqual([expect.stringMatching(/^\.tmp-/)]);
-      child.emit("close", null, "SIGKILL");
-      await drained;
-      expect(await first).toMatchObject({ status: "failed", error: "content sync cancelled" });
-      expect(readdirSync(stateDir)).toEqual([]);
-    } finally {
-      spawn.mockRestore();
-    }
+    const { sync, stateDir, f } = setup(0, false, { spawn });
+    f.tars.set(SHA_B, new Uint8Array());
+    const first = sync.sync(SHA_B);
+    await Promise.race([extracting, first.then(() => { throw new Error("sync ended before extraction"); })]);
+    sync.stop();
+    const finished = vi.fn();
+    const drained = sync.drain().then(finished);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+    expect(finished).not.toHaveBeenCalled();
+    expect(readdirSync(stateDir)).toEqual([expect.stringMatching(/^\.tmp-/)]);
+    child.emit("close", null, "SIGKILL");
+    await drained;
+    expect(await first).toMatchObject({ status: "failed", error: "content sync cancelled" });
+    expect(readdirSync(stateDir)).toEqual([]);
   });
 
   it.each([true, false])("joins the cooperative reader without publishing after stop (cached: %s)", async (cached) => {
-    const { sync, env, f, stateDir } = setup();
-    const tree = contentTree("TASK-000912");
-    if (cached) cpSync(tree, join(stateDir, SHA_B), { recursive: true });
-    else f.tars.set(SHA_B, tarOf(tree, `owner-repo-${SHA_B.slice(0, 7)}`));
     let started!: () => void, release!: () => void;
     const reading = new Promise<void>((resolve) => { started = resolve; });
     const pending = new Promise<void>((resolve) => { release = resolve; });
-    const load = vi.spyOn(Checker, "loadRepoAsync").mockImplementationOnce(async (root) => {
-      started();
-      await pending;
-      return Checker.loadRepo(root);
+    const { sync, env, f, stateDir } = setup(0, false, {
+      loadRepoAsync: async (root) => {
+        started();
+        await pending;
+        return loadRepo(root);
+      },
     });
+    const tree = contentTree("TASK-000912");
+    if (cached) cpSync(tree, join(stateDir, SHA_B), { recursive: true });
+    else f.tars.set(SHA_B, tarOf(tree, `owner-repo-${SHA_B.slice(0, 7)}`));
     try {
       const first = sync.sync(SHA_B);
       await Promise.race([reading, first.then(() => { throw new Error("sync ended before loading"); })]);
@@ -224,7 +216,6 @@ describe("content sync (ADR 0031)", () => {
       expect(readdirSync(stateDir)).toEqual(cached ? [SHA_B] : []);
     } finally {
       release();
-      load.mockRestore();
     }
   });
 
@@ -244,18 +235,19 @@ describe("content sync (ADR 0031)", () => {
   });
 
   it("joins a cached reader on close without importing its late result", async () => {
-    const { sync, env, f, stateDir } = setup();
-    const cached = join(stateDir, SHA_B);
-    cpSync(contentTree("TASK-000912"), cached, { recursive: true });
-    f.head = { sha: SHA_B, date: "" };
     let started!: () => void, release!: () => void;
     const reading = new Promise<void>((resolve) => { started = resolve; });
     const pending = new Promise<void>((resolve) => { release = resolve; });
-    const load = vi.spyOn(Checker, "loadRepoAsync").mockImplementationOnce(async (root) => {
-      started();
-      await pending;
-      return Checker.loadRepo(root);
+    const { sync, env, f, stateDir } = setup(0, false, {
+      loadRepoAsync: async (root) => {
+        started();
+        await pending;
+        return loadRepo(root);
+      },
     });
+    const cached = join(stateDir, SHA_B);
+    cpSync(contentTree("TASK-000912"), cached, { recursive: true });
+    f.head = { sha: SHA_B, date: "" };
     try {
       const first = sync.sync();
       await reading;
@@ -270,7 +262,6 @@ describe("content sync (ADR 0031)", () => {
       expect(taskRow(env.ctx, "TASK-000912")).toBeFalsy();
     } finally {
       release();
-      load.mockRestore();
     }
   });
 
@@ -446,7 +437,7 @@ describe("content sync (ADR 0031)", () => {
     let compareFails = 1;
     let tarballFails = 1;
     const calls: string[] = [];
-    vi.stubGlobal("fetch", async (url: string | URL, init?: RequestInit): Promise<Response> => {
+    const fetchFn = (async (url: string | URL, init?: RequestInit): Promise<Response> => {
       const path = new URL(String(url)).pathname.replace("/repos/shrincsnet/shrincs.review/", "");
       const auth = new Headers(init?.headers).get("Authorization");
       if (auth !== "Bearer t") return new Response("", { status: 401 });
@@ -460,8 +451,8 @@ describe("content sync (ADR 0031)", () => {
       if (path === `compare/${SHA_B}...${SHA_A}`) return compareFails-- > 0 ? new Response("", { status: 502 }) : Response.json({ status: "diverged" });
       if (path === `tarball/${SHA_B}`) return tarballFails-- > 0 ? new Response("", { status: 502 }) : new Response(tgz);
       return new Response("", { status: 404 });
-    });
-    const sync = new ContentSync(env.ctx, { stateDir, fetcher: new GitHubContentFetcher("shrincsnet/shrincs.review", async () => "t"), log: () => {} }, { sha: SHA_A, date: "2026-12-10T16:00:00Z" });
+    }) as typeof fetch;
+    const sync = new ContentSync(env.ctx, { stateDir, fetcher: new GitHubContentFetcher("shrincsnet/shrincs.review", async () => "t", undefined, fetchFn), log: () => {} }, { sha: SHA_A, date: "2026-12-10T16:00:00Z" });
     expect((await sync.sync()).status).toBe("failed"); // the compare fails
     expect((await sync.sync()).status).toBe("failed"); // main again (no 304), then the tarball fails
     expect(taskRow(env.ctx, "TASK-000907")).toBeFalsy();
