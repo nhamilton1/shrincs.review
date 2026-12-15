@@ -139,17 +139,24 @@ export function parseAutoReviewOutput(text: string, kind: AutoReviewKind, citati
   if (kind === "object") severity = null;
   if (typeof o.confidence !== "number" || !Number.isFinite(o.confidence) || o.confidence < 0 || o.confidence > 1) return { ok: false, error: "confidence" };
   if (!Array.isArray(o.citations)) return { ok: false, error: "citations" };
-  const known = new Set(citations.map((c) => `${c.pin}\u0000${c.path}`));
-  const seenCit = new Set<string>();
+  // A record may cite one file at several line ranges, so the input can hold the same pin and path more than once.
+  // The output may list a pin and path at most as often as the input does (matching on line ranges would reject a
+  // model that writes "765-787" as "L765-L787").
+  const citationAllowance = new Map<string, number>();
+  for (const c of citations) {
+    const citKey = `${c.pin}\u0000${c.path}`;
+    citationAllowance.set(citKey, (citationAllowance.get(citKey) ?? 0) + 1);
+  }
   const cits: AutoReviewCitation[] = [];
   for (const c of o.citations as unknown[]) {
     if (typeof c !== "object" || c === null) return { ok: false, error: "citation" };
     const r = c as Record<string, unknown>;
     if (typeof r.pin !== "string" || typeof r.path !== "string" || !CITATION_CHECKS.includes(r.check as CitationCheck)) return { ok: false, error: "citation fields" };
     const citKey = `${r.pin}\u0000${r.path}`;
-    if (!known.has(citKey)) return { ok: false, error: `citation ${r.pin} ${r.path} was not in the input` };
-    if (seenCit.has(citKey)) return { ok: false, error: `duplicate citation ${r.pin} ${r.path}` };
-    seenCit.add(citKey);
+    const allowance = citationAllowance.get(citKey);
+    if (allowance === undefined) return { ok: false, error: `citation ${r.pin} ${r.path} was not in the input` };
+    if (allowance === 0) return { ok: false, error: `duplicate citation ${r.pin} ${r.path}` };
+    citationAllowance.set(citKey, allowance - 1);
     cits.push({ pin: r.pin, path: r.path, ...(typeof r.lines === "string" ? { lines: r.lines } : {}), check: r.check as CitationCheck, ...(typeof r.note === "string" ? { note: r.note.slice(0, 500) } : {}) });
   }
   // Every cited excerpt must be judged.

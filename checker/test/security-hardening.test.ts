@@ -161,6 +161,29 @@ describe("security hardening (checker)", () => {
     );
     expect(dupCit.ok).toBe(false);
 
+    // One file cited at two line ranges is two input citations; judging each once is not a duplicate.
+    const twoRanges = [
+      { pin: "PIN-R0-bip", path: "SHRINCS.md", lines: "765-787", repo: "SHRINCS/shrincs-bip", commit: COMMIT },
+      { pin: "PIN-R0-bip", path: "SHRINCS.md", lines: "919-928", repo: "SHRINCS/shrincs-bip", commit: COMMIT },
+    ];
+    const twoRangeOutput = (n: number) =>
+      parseAutoReviewOutput(
+        JSON.stringify({
+          verdict: "valid",
+          severity: "low",
+          confidence: 0.9,
+          citations: Array.from({ length: n }, (_, i) => ({ pin: "PIN-R0-bip", path: "SHRINCS.md", lines: `L${i}`, check: "supports" })),
+          duplicate_of: null,
+          reasoning: "Checked both excerpts.",
+        }),
+        "finding",
+        twoRanges,
+      );
+    const judgedTwice = twoRangeOutput(2);
+    expect(judgedTwice.ok).toBe(true);
+    expect(judgedTwice.ok && judgedTwice.value.citations).toHaveLength(2);
+    expect(twoRangeOutput(3)).toEqual({ ok: false, error: "duplicate citation PIN-R0-bip SHRINCS.md" });
+
     const nonDupWithId = parseAutoReviewOutput(
       JSON.stringify({
         verdict: "valid",
