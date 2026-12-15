@@ -210,7 +210,14 @@ it.effect("passes the review gate to startup import and closes SQLite when the i
     ));
     expect(Exit.isFailure(exit)).toBe(true);
     const deps = startup.mock.calls[0]![0];
-    expect(deps.autoReview).toEqual({ functionName: "reviewer", model: "model", maxInFlight: 4, invoke });
+    expect(deps.autoReview).toEqual({
+      functionName: "reviewer",
+      model: "model",
+      maxInFlight: 4,
+      invoke,
+      onResult: expect.any(Function),
+      scheduleResettle: expect.any(Function),
+    });
     expect(deps.db.isOpen).toBe(false);
   }));
 

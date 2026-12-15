@@ -73,8 +73,16 @@ export const serveApi = Effect.gen(function* () {
     `${config.siteOrigin}/auth/github/callback`, readCredential,
   );
   // Startup import settles findings. It must see the same review gate as later content syncs.
+  // Wire worker hook and content-sync handles up front so `ctx` is never mutated after `createApp`.
+  let reviewHooks: { onResult: () => void; scheduleResettle: (id: string) => void } | undefined;
+  let contentSync: ReturnType<typeof runtime.createContentSync> | undefined;
   const autoReview = settings.autoReview
-    ? { ...settings.autoReview, invoke: yield* Effect.tryPromise(() => runtime.asyncLambdaInvoker()) }
+    ? {
+      ...settings.autoReview,
+      invoke: yield* Effect.tryPromise(() => runtime.asyncLambdaInvoker()),
+      onResult: () => { reviewHooks?.onResult(); },
+      scheduleResettle: (id: string) => { reviewHooks?.scheduleResettle(id); },
+    }
     : undefined;
   const { app, sweep, ctx } = yield* Effect.acquireRelease(
     Effect.sync(() => runtime.createApp({
@@ -89,6 +97,7 @@ export const serveApi = Effect.gen(function* () {
         : undefined,
       issueFilerAbsence: settings.broker.issueFilerAbsence,
       bootSha: sync?.boot.sha ?? null,
+      contentSync: sync ? { trigger: (sha) => contentSync ? contentSync.trigger(sha) : { scheduled: true, sha: sha ?? null } } : undefined,
     })),
     ({ app }) => retained ? Effect.void : Effect.tryPromise(() => app.dispose()).pipe(
       Effect.timeout("1 second"),
@@ -102,13 +111,12 @@ export const serveApi = Effect.gen(function* () {
   yield* Effect.tryPromise(app.ready);
   // A signal during startup must unwind acquired resources without binding or polling.
   if (yield* Deferred.isDone(signal)) return yield* logShutdown;
-  const contentSync = sync ? runtime.createContentSync(ctx, {
+  contentSync = sync ? runtime.createContentSync(ctx, {
     clock: yield* Clock.Clock,
     stateDir: sync.stateDir,
     fetcher: runtime.createContentFetcher(config.contentRepo, readCredential),
     minGapMs: sync.minGapMs,
   }, sync.boot) : undefined;
-  if (contentSync) ctx.contentSync = contentSync;
   const pullReader = readCredential ? new GitHubPullReader(config.contentRepo, readCredential) : undefined;
   const pullsChecked: CheckedAt = new Map();
   let boundPort = port;
@@ -118,7 +126,7 @@ export const serveApi = Effect.gen(function* () {
     retainResources,
     // Keep idleTimeout above two sequential GitHub calls (2 × GITHUB_TIMEOUT_MS) so Bun doesn't drop sockets before 503.
     listen: (fetch, hooks) => {
-      if (ctx.autoReview) Object.assign(ctx.autoReview, hooks);
+      reviewHooks = hooks;
       const server = runtime.serve({
         port, hostname, maxRequestBodySize: 512 * 1024, idleTimeout: 30,
         fetch,

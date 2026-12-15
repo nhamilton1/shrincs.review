@@ -68,6 +68,8 @@ export interface Deps {
   autoReviewGate?: boolean;
   /** Optional shutdown signal aborted when the server begins draining so pre-write I/O unwinds before DB close. */
   shutdownSignal?: AbortSignal;
+  /** Content sync from main (ADR 0031), wired by server.ts on the API host; absent in tests and dev. */
+  contentSync?: { trigger(sha?: string): { scheduled: true; sha: string | null } };
 }
 
 export interface Ctx extends Deps {
@@ -79,8 +81,6 @@ export interface Ctx extends Deps {
   startedAt: Date;
   random: () => number;
   now(): Date;
-  /** Content sync from main (ADR 0031), set by server.ts on the API host; absent in tests and dev. */
-  contentSync?: { trigger(sha?: string): { scheduled: true; sha: string | null } };
 }
 
 export function makeCtx(deps: Deps): Ctx {
