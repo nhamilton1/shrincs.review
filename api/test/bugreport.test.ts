@@ -417,4 +417,66 @@ describe("MCP report_bug", () => {
     expect(String(overRes.data?.body)).toContain(steps1800);
     expect(String(overRes.data?.body)).toContain(actual1800);
   });
+
+  it("marks outcome_uncertain with check_url when failure happens after create or comment is dispatched, but not before (#37243)", async () => {
+    const { env } = await setup();
+
+    // 1. Failure during search (before any write dispatch): outcome is NOT uncertain and no check_url.
+    const searchFailFiler: IssueFiler = {
+      hasIssuesWrite: async () => true,
+      searchOpenBugs: async () => { throw new Error("search 502"); },
+      create: vi.fn(async () => ({ number: 1, url: "https://github.com/shrincsnet/shrincs.review/issues/1" })),
+      comment: vi.fn(async () => ({ url: "x#1" })),
+    };
+    const beforeWrite = await fileBug(env.ctx, 501, BUG, "req_search_fail", searchFailFiler);
+    expect(beforeWrite).toMatchObject({
+      filed: false,
+      reason: "issue-filer-unavailable",
+      operator_step: "the reporter broker or GitHub did not answer; file this report by hand",
+    });
+    expect(beforeWrite.outcome_uncertain).toBeUndefined();
+    expect(beforeWrite.check_url).toBeUndefined();
+
+    // 2. Failure after issues.create is dispatched: outcome_uncertain: true + check_url + warning in operator_step.
+    const createFailFiler: IssueFiler = {
+      hasIssuesWrite: async () => true,
+      searchOpenBugs: async () => [],
+      create: async () => { throw new Error("gateway timeout after POST"); },
+      comment: vi.fn(async () => ({ url: "x#1" })),
+    };
+    const afterCreate = await fileBug(env.ctx, 501, BUG, "req_create_fail", createFailFiler);
+    expect(afterCreate).toMatchObject({
+      filed: false,
+      reason: "issue-filer-unavailable",
+      outcome_uncertain: true,
+    });
+    const createCheckUrl = new URL(String(afterCreate.check_url));
+    expect(createCheckUrl.origin + createCheckUrl.pathname).toBe(`https://github.com/${env.ctx.config.contentRepo}/issues`);
+    expect(createCheckUrl.searchParams.get("q")).toContain("is:issue is:open");
+    expect(createCheckUrl.searchParams.get("q")).toContain(String(afterCreate.title));
+    expect(String(afterCreate.operator_step)).toContain(String(afterCreate.check_url));
+    expect(String(afterCreate.operator_step)).toMatch(/may have already succeeded/i);
+
+    // 3. Failure after issues.comment is dispatched on a duplicate: outcome_uncertain: true + check_url.
+    const commentFailFiler: IssueFiler = {
+      hasIssuesWrite: async () => true,
+      searchOpenBugs: async () => [{
+        number: 42,
+        url: `https://github.com/${env.ctx.config.contentRepo}/issues/42`,
+        title: String(afterCreate.title),
+        labels: ["bug", `component:${BUG.component}`],
+      }],
+      create: vi.fn(async () => ({ number: 99, url: "unused" })),
+      comment: async () => { throw new Error("gateway timeout after comment POST"); },
+    };
+    const afterComment = await fileBug(env.ctx, 501, BUG, "req_comment_fail", commentFailFiler);
+    expect(afterComment).toMatchObject({
+      filed: false,
+      reason: "issue-filer-unavailable",
+      outcome_uncertain: true,
+    });
+    expect(String(afterComment.check_url)).toBe(String(afterCreate.check_url));
+    expect(String(afterComment.operator_step)).toContain(String(afterComment.check_url));
+    expect(String(afterComment.operator_step)).toMatch(/may have already succeeded/i);
+  });
 });

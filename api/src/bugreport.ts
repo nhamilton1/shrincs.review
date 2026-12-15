@@ -420,6 +420,12 @@ function manualContextText(clean?: BugInput): string {
 const MAX_FORM_URL_LENGTH = 3600;
 const MIN_TRUNCATED_FIELD_CHARS = 40;
 
+function openIssuesSearchUrl(repo: string, title: string): string {
+  const safeTitle = title.replace(/[\r\n\0]/g, " ").trim();
+  const q = new URLSearchParams({ q: `is:issue is:open ${safeTitle}` });
+  return `https://github.com/${repo}/issues?${q.toString()}`;
+}
+
 function manualFiling(ctx: Ctx, title: string, component: string, kind: BugKind = "bug", clean?: BugInput) {
   const repo = ctx.config.contentRepo;
   const labels = issueLabels(component, kind);
@@ -647,25 +653,29 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
       if (!Number(updated.changes)) throw new Error("Bug report reservation missing");
       appendAudit(ctx.db, { at: now, actor: `u${person}`, op: `report.bug.${outcome}`, object: id, new_state: outcome, request_id: requestId, data: { kind, component, severity: clean.severity, issue, redacted: removed.length } });
     });
-    const manual = (reason: string, operator_step: string) => {
+    const manual = (reason: string, operator_step: string, extra: Record<string, unknown> = {}) => {
       record("manual", null);
-      return { report: id, filed: false, reason, operator_step, title, body: md, redacted: removed, ...manualFiling(ctx, title, component, kind, clean) };
+      return { report: id, filed: false, reason, operator_step, ...extra, title, body: md, redacted: removed, ...manualFiling(ctx, title, component, kind, clean) };
     };
     switch (issues.status) {
       case "disabled": return manual("issue-filer-disabled", "the operator turned the issue filer off (ISSUE_FILER=0); file this report by hand");
       case "unconfigured": return manual("issue-filer-unconfigured", "no reporter broker is configured (BROKER_REPORTER_FUNCTION_NAME); file this report by hand");
     }
 
+    let writeDispatched = false;
     const dispatch = Effect.gen(function* () {
       const match = yield* issues.findDuplicate(component, title, kind);
       if (!match) {
         const reserved = yield* reserveNewIssue;
         if (!reserved) return yield* Effect.fail(new FilingFailure({ reason: "bug-reports-global-per-day" }));
+        writeDispatched = true;
         const issue = yield* issues.create(component, title, md, kind);
         return { outcome: "filed" as const, issue };
       }
       const allowed = yield* Effect.sync(() => reserveComment(ctx, id, person, d, match.url));
-      const comment = allowed ? (yield* issues.comment(match.number, plusOneBody(login, clean))).url : null;
+      if (!allowed) return { outcome: "plus-one" as const, issue: match, comment: null };
+      writeDispatched = true;
+      const comment = (yield* issues.comment(match.number, plusOneBody(login, clean))).url;
       return { outcome: "plus-one" as const, issue: match, comment };
     });
 
@@ -678,9 +688,18 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
       const { reason } = result.failure;
       // Nothing was filed and nothing is recorded: the caller gets the same 429 as before and can retry tomorrow.
       if (reason === "bug-reports-global-per-day") return yield* Effect.fail(new ApiError("rate-limited", reason, 3600));
-      return reason === "github-app-lacks-issues-write"
-        ? manual(reason, `grant the shrincs.review GitHub App 'issues: write' on ${ctx.config.contentRepo}`)
-        : manual(reason, "the reporter broker or GitHub did not answer; file this report by hand");
+      if (reason === "github-app-lacks-issues-write") {
+        return manual(reason, `grant the shrincs.review GitHub App 'issues: write' on ${ctx.config.contentRepo}`);
+      }
+      if (writeDispatched) {
+        const check_url = openIssuesSearchUrl(ctx.config.contentRepo, title);
+        return manual(
+          reason,
+          `the bot request to GitHub was dispatched before failing or timing out and may have already succeeded; check ${check_url} before filing by hand to avoid duplicates`,
+          { outcome_uncertain: true, check_url },
+        );
+      }
+      return manual(reason, "the reporter broker or GitHub did not answer; file this report by hand");
     }
     const { outcome, issue } = result.success;
     // Retry only local settlement. Keep the reservation and return the known GitHub result on failure.

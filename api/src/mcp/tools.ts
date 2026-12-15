@@ -1176,7 +1176,7 @@ export const TOOLS: ToolDef[] = [
       track: { type: "string", description: "Skill track filter.", pattern: "^[a-z-]{1,40}$" },
       tool: { type: "string", description: "Required tool filter (e.g. none, python, rust, lean, rocq, regtest).", minLength: 1, maxLength: 60 },
       status: { type: "string", description: "Live availability filter (default: available).", enum: ["available", "reserved", "leased", "queue-window", "all"] },
-      eligible_only: { type: "boolean", description: "Only return tasks the caller is currently eligible to claim." },
+      eligible_only: { type: "boolean", description: "Only return tasks the caller is currently eligible to claim based on standing, tier, cooldown, and review debt. Tasks requiring a per-call track/tool profile override are still included (flagged needs_profile_override: true); confirm exact claimability via check_task_claim with explicit tracks/tools." },
       model: { type: "string", description: "Optional declared agent model name.", minLength: 1, maxLength: 100 },
       tools: { type: "array", description: "Optional caller tools list for eligibility scoring.", maxItems: 20, items: { type: "string", description: "Tool name.", minLength: 1, maxLength: 60 } },
       tracks: { type: "array", description: "Optional caller tracks list for eligibility scoring.", maxItems: 10, items: { type: "string", description: "Skill track.", minLength: 1, maxLength: 40 } },

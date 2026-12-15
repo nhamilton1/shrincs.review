@@ -67,6 +67,7 @@ import {
   LIVE_LEASE_SQL,
   UNBOUNDED,
   UNSOLICITED,
+  answeredDuplicateIndex,
   answeredOrPendingTaskIds,
   liveState,
   questionPickEmbargo,
@@ -536,6 +537,7 @@ interface LiveOverlay {
   reservationByTask: Map<string, LiveReservation>;
   answered: Set<string>;
   inReview: Set<string>;
+  answeredDupByKind: Map<string, TitleIndex<"answered">>;
   liveDupByKind: Map<string, TitleIndex<"in-progress">>;
 }
 
@@ -647,6 +649,9 @@ function buildLiveOverlay(ctx: Ctx, staticIdx: StaticOpenTaskIndex): LiveOverlay
     });
   }
 
+  // Build O(tokens) semantic duplicate index over answered strict tasks (cached per DB/answered set).
+  const answeredDupByKind = answeredDuplicateIndex(ctx, [...strictSet], answered);
+
   // Build O(tokens) live semantic sibling duplicate index over active, reserved, and in-review strict tasks.
   const liveDupByKind = new Map<string, TitleIndex<"in-progress">>();
   const busyIds = new Set<string>([...holdersByTask.keys(), ...reservationByTask.keys(), ...inReview]);
@@ -680,6 +685,7 @@ function buildLiveOverlay(ctx: Ctx, staticIdx: StaticOpenTaskIndex): LiveOverlay
     reservationByTask,
     answered,
     inReview,
+    answeredDupByKind,
     liveDupByKind,
   };
 }
@@ -949,11 +955,17 @@ function evaluateIndexedTask(
     } else if (activeCount > 0) {
       // Multi-slot non-exclusive task with at least one active holder: show as leased so default picker view avoids collision.
       availability = "leased";
-    } else if (isStrict && item.dup_texts.length > 0) {
-      const hit = live.liveDupByKind.get(item.kind)?.matchAny(item.dup_texts, item.id);
-      if (hit) {
-        availability = "leased";
-        duplicateOf = hit.id;
+    } else if (isStrict && !isSourcing(item.row) && !isMisalignmentTask(item.row) && item.dup_texts.length > 0) {
+      const ansHit = live.answeredDupByKind.get(item.kind)?.matchAny(item.dup_texts, item.id);
+      if (ansHit) {
+        availability = "done";
+        duplicateOf = ansHit.id;
+      } else {
+        const hit = live.liveDupByKind.get(item.kind)?.matchAny(item.dup_texts, item.id);
+        if (hit) {
+          availability = "leased";
+          duplicateOf = hit.id;
+        }
       }
     }
   }

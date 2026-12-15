@@ -619,4 +619,79 @@ describe("5. Open Tasks Map, Anti-Herd Search, Part 8 Envelopes, MCP Discovery &
     // Invalid return_to was sanitized to null, falling back to standard 200 JSON reply instead of redirecting off-origin!
     expect(evilCb.status).toBe(200);
   });
+
+  it("hides semantic duplicates of already-answered strict tasks from map and search matching checkTaskClaimability (#37935)", async () => {
+    const env = makeEnv({ policy: shippedSelectionPolicy({ questionDelayMin: 0 }) });
+    run(env.ctx.db, `DELETE FROM tasks WHERE id != 'unsolicited-finding'`);
+
+    seedOpenTask(env, "TASK-093101", {
+      title: "Verify FXMSS leaf counter monotonicity after crash recovery",
+      targets: ["SPC-state"],
+    });
+    seedOpenTask(env, "TASK-093102", {
+      title: "Verify FXMSS leaf counter monotonicity after crash recovery",
+      targets: ["SPC-state"],
+    });
+    seedOpenTask(env, "TASK-093103", {
+      title: "Audit P2MR witness v2 sighash commitment byte serialization",
+      targets: ["COD-net-node-p2mr"],
+    });
+
+    // Mark TASK-093101 as answered via a merged PR linked to its lease.
+    const now = iso(env.clock.now());
+    run(
+      env.ctx.db,
+      `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+       VALUES ('LSE-093101', 'TASK-093101', 1, 501, 'lead-research', '{}', ?, ?, '2099-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z', 'fulfilled', ?)`,
+      now,
+      now,
+      now,
+    );
+    run(
+      env.ctx.db,
+      `INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (93101, 501, 'merged', 'LSE-093101', ?)`,
+      now,
+    );
+    run(
+      env.ctx.db,
+      `INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, closing, finding_id, at)
+       VALUES ('LSE-093101', 93101, 'https://github.com/shrincsnet/shrincs.review/pull/93101', 'h', ?, 1, NULL, ?)`,
+      now,
+      now,
+    );
+
+    const claimability = (await (await env.req("GET", "/api/v1/tasks/TASK-093102/claimability")).json()) as any;
+    expect(claimability.availability).toBe("done");
+    expect(claimability.claimable).toBe(false);
+    expect(claimability.reasons).toContain("duplicate-answered: TASK-093101");
+
+    const mapBody = (await (await env.req("GET", "/api/v1/tasks/map")).json()) as any;
+    expect(mapBody.totals.available).toBe(1);
+
+    const searchAvail = (await (await env.req("GET", "/api/v1/tasks/search?status=available")).json()) as any;
+    expect(searchAvail.tasks.map((t: any) => t.id)).toEqual(["TASK-093103"]);
+
+    const searchAll = (await (await env.req("GET", "/api/v1/tasks/search?status=all")).json()) as any;
+    expect(searchAll.tasks.map((t: any) => t.id)).toEqual(["TASK-093103"]);
+
+    const mcpSearch = await mcpCall(env, "search_open_issues", { status: "all" });
+    expect(((mcpSearch.data?.tasks as any[]) ?? []).map((t) => t.id)).toEqual(["TASK-093103"]);
+  });
+
+  it("clarifies search_open_issues eligible_only semantics in MCP tool schema (#37805)", async () => {
+    const env = makeEnv();
+    const res = await env.req("POST", "/api/v1/mcp", {
+      key: null,
+      headers: MCP_HEADERS,
+      body: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { result: { tools: { name: string; inputSchema: { properties: Record<string, { description?: string }> } }[] } };
+    const tool = body.result.tools.find((t) => t.name === "search_open_issues");
+    const desc = tool?.inputSchema.properties.eligible_only?.description ?? "";
+    expect(desc).toMatch(/standing.*tier.*cooldown.*review debt/i);
+    expect(desc).toContain("needs_profile_override: true");
+    expect(desc).toContain("check_task_claim");
+    expect(desc).toMatch(/tracks.*tools/i);
+  });
 });
