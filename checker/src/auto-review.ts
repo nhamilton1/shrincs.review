@@ -156,7 +156,10 @@ export function parseAutoReviewOutput(text: string, kind: AutoReviewKind, citati
     if (typeof r.pin !== "string" || typeof r.path !== "string" || !CITATION_CHECKS.includes(r.check as CitationCheck)) return { ok: false, error: "citation fields" };
     const citKey = `${r.pin}\u0000${r.path}`;
     const allowance = citationAllowance.get(citKey);
-    if (allowance === undefined) return { ok: false, error: `citation ${r.pin} ${r.path} was not in the input` };
+    // A citation that was not in the input was never fetched, so it cannot be checked: drop it. Rejecting the whole
+    // output for it left findings with no designation at all (production 2026-12-13..15: findings with `pins: []`
+    // or more than 20 pins, where models cite files named in the record's text; panel "no votes").
+    if (allowance === undefined) continue;
     if (allowance === 0) {
       // Models often judge one file twice. Rejecting the whole output for that left hundreds of findings with no
       // designation at all (production 2026-12-13..15: "duplicate citation", panel "no votes"). Fold the extra
@@ -199,7 +202,7 @@ Method:
 
 Output: ONLY one JSON object, no prose, no code fence, exactly these keys:
 {"verdict":"valid|invalid|duplicate|needs-info|out-of-scope","severity":"informational|low|medium|high|critical"|null,"confidence":0..1,"citations":[{"pin":"...","path":"...","lines":"a-b","check":"supports|contradicts|not-found","note":"..."}],"duplicate_of":"FND-nnnnnn"|null,"reasoning":"at most 300 words","proof_related":true|false}
-Every citation listed in the input must appear once in "citations". severity is null for graph objects and for non-valid findings. Peer reviews use spellings such as "valid-narrower" or "duplicate-of"; NEVER use those in "verdict" — use "valid" (with the narrowed severity) or "duplicate" (with duplicate_of set).`;
+Every citation listed in the input must appear once in "citations"; list no others (files the record mentions but the input does not list are not citations). With no citations listed in the input, "citations" is []. severity is null for graph objects and for non-valid findings. Peer reviews use spellings such as "valid-narrower" or "duplicate-of"; NEVER use those in "verdict" — use "valid" (with the narrowed severity) or "duplicate" (with duplicate_of set).`;
 
 /** The user message. Record and neighbours stay inside their envelopes; excerpts are wrapped too (upstream text is data). */
 export function buildAutoReviewPrompt(job: AutoReviewJob, excerpts: CitationExcerpt[]): string {

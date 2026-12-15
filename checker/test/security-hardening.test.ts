@@ -211,6 +211,25 @@ describe("security hardening (checker)", () => {
     );
     expect(nonDupWithId.ok).toBe(false);
 
+    // A citation that was not in the input (never fetched, so never checked) is dropped, not fatal: findings with
+    // `pins: []` or more than 20 pins otherwise never got a designation. Every input citation must still be judged.
+    const unlisted = (inputCitations: Parameters<typeof parseAutoReviewOutput>[2], cited: { pin: string; path: string; check: string }[]) =>
+      parseAutoReviewOutput(
+        JSON.stringify({ verdict: "valid", severity: "low", confidence: 0.9, duplicate_of: null, reasoning: "Checked.", citations: cited }),
+        "finding",
+        inputCitations,
+      );
+    const noPins = unlisted([], [{ pin: "PIN-R4-net-node", path: "src/net.cpp", check: "supports" }]);
+    expect(noPins.ok && noPins.value.citations).toEqual([]);
+    const oneListed = [{ pin: "PIN-R0-bip", path: "SHRINCS.md", repo: "SHRINCS/shrincs-bip", commit: COMMIT }];
+    const extra = unlisted(oneListed, [
+      { pin: "PIN-R0-bip", path: "SHRINCS.md", check: "supports" },
+      { pin: "PIN-R0-bip", path: "impl/shrincs.py", check: "contradicts" },
+    ]);
+    expect(extra.ok && extra.value.citations.map((c) => c.path)).toEqual(["SHRINCS.md"]);
+    const onlyUnlisted = unlisted(oneListed, [{ pin: "PIN-R0-bip", path: "impl/shrincs.py", check: "supports" }]);
+    expect(onlyUnlisted).toEqual({ ok: false, error: "citation PIN-R0-bip SHRINCS.md not judged" });
+
     expect(renderMarkdown("[click](javascript:alert(1))")).not.toContain("javascript:");
 
     const protoObj = Object.create(null) as Record<string, unknown>;
