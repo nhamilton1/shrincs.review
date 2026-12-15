@@ -4,13 +4,15 @@ import { SqlClient } from "effect/sql";
 import { afterEach, expect, it, vi } from "vitest";
 import { tx } from "../src/db.ts";
 import { runSqlRead } from "../src/sqlite-reads.ts";
+import { fakeSqliteDiagnostics } from "./sqlite-diagnostics-fake.ts";
 
 afterEach(() => vi.restoreAllMocks());
 
 it("reports only bounded SQLite failure fields and attempts each read once across fresh layers", async () => {
   const db = new DatabaseSync(":memory:");
+  const diag = fakeSqliteDiagnostics(db);
   try {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warn = diag.warn;
     const failure = Object.assign(new Error("private /data/private.sqlite"), { errcode: 5 });
     const prepare = vi.spyOn(db, "prepare").mockImplementation(() => { throw failure; });
     const read = Effect.gen(function* () {
@@ -34,8 +36,9 @@ it("reports only bounded SQLite failure fields and attempts each read once acros
 
 it("keeps falsy causes when the warning sink throws", async () => {
   const db = new DatabaseSync(":memory:");
+  const diag = fakeSqliteDiagnostics(db);
   try {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => { throw new Error("sink failed"); });
+    const warn = diag.warn.mockImplementation(() => { throw new Error("sink failed"); });
     const prepare = vi.spyOn(db, "prepare");
     const throwingGetters = ["errcode", "errno", "code"].map((key) =>
       Object.defineProperty({}, key, { get() { throw new Error("private getter failure"); } })
@@ -58,10 +61,11 @@ it("keeps falsy causes when the warning sink throws", async () => {
 
 it("warns only on slow reads, limits repeats for a minute and returns rows even if logging fails", async () => {
   const db = new DatabaseSync(":memory:");
+  const diag = fakeSqliteDiagnostics(db);
   try {
     let now = 0;
-    vi.spyOn(performance, "now").mockImplementation(() => now);
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => { throw new Error("sink failed"); });
+    diag.nowMs.mockImplementation(() => now);
+    const warn = diag.warn.mockImplementation(() => { throw new Error("sink failed"); });
     db.exec("CREATE TABLE tasks(id INTEGER PRIMARY KEY); INSERT INTO tasks VALUES (1), (2)");
     let delay = 99;
     db.function("simulate_work", () => {
@@ -91,9 +95,10 @@ it("warns only on slow reads, limits repeats for a minute and returns rows even 
 
 it.each(["start", "finish"])("drops a broken %s clock sample without changing either read", async (phase) => {
   const db = new DatabaseSync(":memory:");
+  const diag = fakeSqliteDiagnostics(db);
   try {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const clock = vi.spyOn(performance, "now").mockReturnValue(200);
+    const warn = diag.warn;
+    const clock = diag.nowMs.mockReturnValue(200);
     const prepare = vi.spyOn(db, "prepare");
     const failure = new Error("driver failed");
     const breakClock = () => {
@@ -122,11 +127,12 @@ it.each(["start", "finish"])("drops a broken %s clock sample without changing ei
 
 it.each(["commit", "rollback"])("defers slow and failed reads past savepoint rollback and outer %s", async (outcome) => {
   const db = new DatabaseSync(":memory:");
+  const diag = fakeSqliteDiagnostics(db);
   try {
     let now = 0;
-    vi.spyOn(performance, "now").mockImplementation(() => now);
+    diag.nowMs.mockImplementation(() => now);
     const lockStates: boolean[] = [];
-    vi.spyOn(console, "warn").mockImplementation(() => {
+    diag.warn.mockImplementation(() => {
       lockStates.push(db.isTransaction);
       throw new Error("sink failed");
     });
@@ -169,10 +175,11 @@ it.each(["commit", "rollback"])("defers slow and failed reads past savepoint rol
 
 it("drops overflow without suppressing the next batch", async () => {
   const db = new DatabaseSync(":memory:");
+  const diag = fakeSqliteDiagnostics(db);
   try {
     let now = 0;
-    vi.spyOn(performance, "now").mockImplementation(() => now);
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    diag.nowMs.mockImplementation(() => now);
+    const warn = diag.warn;
     const failed = Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       return yield* Effect.flip(sql`SELECT * FROM missing`);

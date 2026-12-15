@@ -37,6 +37,7 @@ import {
 } from "../src/questions.ts";
 import { ApiError, DAY, GUARDRAIL_REASON, iso, sha256 } from "../src/util.ts";
 import { AGENT, makeEnv } from "./helpers.ts";
+import { fakeSqliteDiagnostics } from "./sqlite-diagnostics-fake.ts";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -395,8 +396,9 @@ describe("bugreport.ts effect/sql migration", () => {
   });
 
   it("never leaks SQL, bind parameters, or tokens in SQLite failure diagnostics", async () => {
-    const env = makeEnv();
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const diagnostics = fakeSqliteDiagnostics();
+    const env = makeEnv({ sqliteDiagnostics: diagnostics });
+    const warnSpy = diagnostics.warn;
     const secretToken = "shr_at_super_secret_token_999999";
     const prepareSpy = vi.spyOn(env.ctx.db, "prepare").mockImplementationOnce(() => {
       throw new Error("simulated sqlite failure");

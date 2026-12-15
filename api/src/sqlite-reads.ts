@@ -4,6 +4,7 @@ import { Effect, Layer, Schema, Stream } from "effect";
 import { Reactivity } from "effect/reactivity";
 import { SqlClient, type SqlConnection, SqlError, Statement } from "effect/sql";
 import type { Db } from "./db.ts";
+import { getSqliteDiagnostics, type SqliteDiagnostics } from "./sqlite-diagnostics.ts";
 
 /** Options for constructing a read-only Effect SQLite client. */
 export interface SqliteReadOptions {
@@ -104,13 +105,14 @@ const ALLOWLISTED_TABLES: ReadonlySet<string> = new Set([
 ]);
 
 type ReadFailureTag = SqlError.SqlErrorReason["_tag"];
-const pendingReadWarnings: Array<{ table: string; elapsed_ms: number; reason: ReadFailureTag | undefined }> = [];
+interface ReadWarningFields { table: string; elapsed_ms: number; reason: ReadFailureTag | undefined }
+const pendingReadWarnings: Array<{ readonly fields: ReadWarningFields; readonly sink: SqliteDiagnostics.Interface }> = [];
 // runSqlRead builds fresh layers. Share the cooldown across them without retaining closed databases.
 const readWarnings = new WeakMap<Db, Map<string, number>>();
 
-function readClockMs(): number {
+function readClockMs(diagnostics: SqliteDiagnostics.Interface): number {
   try {
-    const now = performance.now();
+    const now = diagnostics.nowMs();
     return Number.isFinite(now) && now >= 0 ? now : NaN;
   } catch {
     return NaN;
@@ -157,16 +159,23 @@ function extractAllowlistedReadTable(sql: string): string {
 
 // db.tx and its savepoints unwind synchronously before the microtask can write to stderr.
 function drainReadWarnings() {
-  for (const fields of pendingReadWarnings.splice(0)) {
+  for (const { fields, sink } of pendingReadWarnings.splice(0)) {
     try {
-      console.warn(fields.reason ? "sqlite.read_failed" : "sqlite.read_slow", fields);
+      sink.warn(fields.reason ? "sqlite.read_failed" : "sqlite.read_slow", fields);
     } catch {
       // A broken sink must not abort the batch or escape the microtask.
     }
   }
 }
 
-function queueReadWarning(db: Db, sql: string, started: number, now: number, reason?: ReadFailureTag) {
+function queueReadWarning(
+  db: Db,
+  sink: SqliteDiagnostics.Interface,
+  sql: string,
+  started: number,
+  now: number,
+  reason?: ReadFailureTag,
+) {
   try {
     if (!(now >= started) || pendingReadWarnings.length >= MAX_PENDING_READ_WARNINGS) return;
     // Best-effort attribution only. Never log SQL, bindings, rows, or the native error.
@@ -179,7 +188,7 @@ function queueReadWarning(db: Db, sql: string, started: number, now: number, rea
     }
     if (now < (warnings.get(key) ?? 0)) return;
     if (pendingReadWarnings.length === 0) queueMicrotask(drainReadWarnings);
-    pendingReadWarnings.push({ table, elapsed_ms: Math.round(now - started), reason });
+    pendingReadWarnings.push({ fields: { table, elapsed_ms: Math.round(now - started), reason }, sink });
     warnings.set(key, now + 60_000);
   } catch {
     // Diagnostics must never change a synchronous read or replace its failure.
@@ -245,9 +254,10 @@ function makeReadConnection(db: Db, maxCacheSize: number): {
       }
       let started = NaN;
       let usedCache = false;
+      const diagnostics = getSqliteDiagnostics(db);
       return Effect.try({
         try: () => {
-          started = readClockMs();
+          started = readClockMs(diagnostics);
           // Bypass statement cache when db.prepare is spied on or monkey-patched.
           const canCache = maxCacheSize > 0 && db.prepare === NATIVE_PREPARE;
           let stmt: StatementSync;
@@ -277,13 +287,13 @@ function makeReadConnection(db: Db, maxCacheSize: number): {
           }
           const rows = stmt.all(...params);
           const result = transformRows ? transformRows(rows) : rows;
-          const end = readClockMs();
-          if (end - started >= SLOW_READ_MS) queueReadWarning(db, sql, started, end);
+          const end = readClockMs(diagnostics);
+          if (end - started >= SLOW_READ_MS) queueReadWarning(db, diagnostics, sql, started, end);
           return result;
         },
         catch: (cause) => {
           if (usedCache) statementCache.delete(sql);
-          const end = readClockMs();
+          const end = readClockMs(diagnostics);
           let reason: SqlError.SqlErrorReason;
           try {
             reason = classifySqliteCause(cause);
@@ -291,7 +301,7 @@ function makeReadConnection(db: Db, maxCacheSize: number): {
             // Nonstandard driver errors can throw while reading code, errcode or errno.
             reason = new SqlError.UnknownError({ ...SQLITE_EXECUTE_ERROR_OPTS, cause });
           }
-          queueReadWarning(db, sql, started, end, reason._tag);
+          queueReadWarning(db, diagnostics, sql, started, end, reason._tag);
           return new SqlError.SqlError({ reason });
         },
       });

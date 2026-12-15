@@ -3,6 +3,7 @@ import { Cause, Context, Effect, Exit, Fiber, Layer, Semaphore, Stream } from "e
 import { Reactivity } from "effect/reactivity";
 import { SqlClient, type SqlConnection, SqlError, Statement } from "effect/sql";
 import type { Db } from "./db.ts";
+import { getSqliteDiagnostics, type SqliteDiagnostics } from "./sqlite-diagnostics.ts";
 
 /** Direction of a SQLite statement for deferred diagnostic attribution. */
 export type SqliteOperation = "read" | "write";
@@ -100,6 +101,7 @@ interface SqliteDiagnosticFields {
 interface PendingDiagnostic {
   readonly event: SqliteDiagnosticEvent;
   readonly fields: SqliteDiagnosticFields;
+  readonly sink: SqliteDiagnostics.Interface;
 }
 
 interface CachedStatement {
@@ -129,9 +131,9 @@ const syncTransactions = new WeakMap<Db, Array<{ readonly client: SqlClient.SqlC
 // Map any SqlClient created by this module to its cache stats reader.
 const clientStats = new WeakMap<SqlClient.SqlClient, () => SqliteClientCacheStats>();
 
-function readClockMs(): number {
+function readClockMs(diagnostics: SqliteDiagnostics.Interface): number {
   try {
-    const now = performance.now();
+    const now = diagnostics.nowMs();
     return Number.isFinite(now) && now >= 0 ? now : NaN;
   } catch {
     return NaN;
@@ -194,7 +196,7 @@ function diagnosticEventName(op: SqliteOperation, failed: boolean): SqliteDiagno
 function drainSqliteDiagnostics(): void {
   for (const entry of pendingDiagnostics.splice(0)) {
     try {
-      console.warn(entry.event, entry.fields);
+      entry.sink.warn(entry.event, entry.fields);
     } catch {
       // A broken sink must not abort the batch or escape the microtask.
     }
@@ -203,6 +205,7 @@ function drainSqliteDiagnostics(): void {
 
 function queueSqliteDiagnostic(
   db: Db,
+  sink: SqliteDiagnostics.Interface,
   sql: string,
   started: number,
   now: number,
@@ -225,7 +228,7 @@ function queueSqliteDiagnostic(
     const fields: SqliteDiagnosticFields = reason !== undefined
       ? { op, table, elapsed_ms: Math.round(now - started), reason }
       : { op, table, elapsed_ms: Math.round(now - started) };
-    pendingDiagnostics.push({ event: diagnosticEventName(op, reason !== undefined), fields });
+    pendingDiagnostics.push({ event: diagnosticEventName(op, reason !== undefined), fields, sink });
     cooldowns.set(key, now + cooldownMs);
   } catch {
     // Diagnostics must never alter a query result or mask its error.
@@ -361,25 +364,26 @@ function makeSqliteConnection(
   ): Effect.Effect<A, SqlError.SqlError> => {
     let started: number;
     let usedCache = false;
+    const diagnostics = getSqliteDiagnostics(db);
     const markCacheUsed = () => {
       usedCache = true;
     };
     return Effect.try({
       try: () => {
-        started = readClockMs();
+        started = readClockMs(diagnostics);
         const bound = normalizeBindParams(params, operation);
         const result = invoke(bound, markCacheUsed);
-        const end = readClockMs();
+        const end = readClockMs(diagnostics);
         if (end - started >= options.slowQueryMs) {
-          queueSqliteDiagnostic(db, sql, started, end, undefined, options.diagnosticCooldownMs);
+          queueSqliteDiagnostic(db, diagnostics, sql, started, end, undefined, options.diagnosticCooldownMs);
         }
         return result;
       },
       catch: (cause) => {
         if (usedCache) statementCache.delete(sql);
-        const end = readClockMs();
+        const end = readClockMs(diagnostics);
         if (SqlError.isSqlError(cause)) {
-          queueSqliteDiagnostic(db, sql, started, end, cause.reason._tag, options.diagnosticCooldownMs);
+          queueSqliteDiagnostic(db, diagnostics, sql, started, end, cause.reason._tag, options.diagnosticCooldownMs);
           return cause;
         }
         let reason: SqlError.SqlErrorReason;
@@ -389,7 +393,7 @@ function makeSqliteConnection(
           // Nonstandard driver errors can throw while reading code, errcode, or errno.
           reason = new SqlError.UnknownError({ message: "SQLite statement failed", operation, cause });
         }
-        queueSqliteDiagnostic(db, sql, started, end, reason._tag, options.diagnosticCooldownMs);
+        queueSqliteDiagnostic(db, diagnostics, sql, started, end, reason._tag, options.diagnosticCooldownMs);
         return new SqlError.SqlError({ reason });
       },
     });

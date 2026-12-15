@@ -41,6 +41,7 @@ import {
   windowStatus,
 } from "../src/window.ts";
 import { AGENT, FIXTURE, POLICY, makeEnv, type TestEnv } from "./helpers.ts";
+import { fakeSqliteDiagnostics } from "./sqlite-diagnostics-fake.ts";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -431,8 +432,8 @@ describe("replenish.ts effect/sql migration", () => {
     expect(taskRow(env.ctx, "TASK-830099")?.title).toBe("Restored sourcing");
 
     // Verify SQL error propagation & no SQL/params/secrets in deferred diagnostics.
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const brokenDb = openDb(":memory:");
+    const warn = fakeSqliteDiagnostics(brokenDb).warn;
     const secretLeaseId = "LSE-TOP-SECRET-TOKEN-99999";
     brokenDb.close();
     const brokenCtx = { ...env.ctx, db: brokenDb };

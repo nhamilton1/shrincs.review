@@ -33,6 +33,7 @@ import {
 } from "../src/tasks.ts";
 import { iso } from "../src/util.ts";
 import { makeEnv } from "./helpers.ts";
+import { fakeSqliteDiagnostics } from "./sqlite-diagnostics-fake.ts";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -267,12 +268,13 @@ describe("tasks.ts effect/sql migration", () => {
   });
 
   it("returns closedEscalations cleanly and logs no SQL or bind params on read failure", async () => {
-    const { ctx } = makeEnv();
+    const diagnostics = fakeSqliteDiagnostics();
+    const { ctx } = makeEnv({ sqliteDiagnostics: diagnostics });
     const { db } = ctx;
     expect(closedEscalations(ctx)).toEqual([]);
 
     const secretTaskId = "SECRET-TASK-TOKEN-99999";
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warnSpy = diagnostics.warn;
     const prepareSpy = vi.spyOn(db, "prepare").mockImplementationOnce(() => {
       throw new Error(`simulated failure mentioning ${secretTaskId}`);
     });

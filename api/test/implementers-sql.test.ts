@@ -14,6 +14,7 @@ import {
 } from "../src/implementers.ts";
 import { sqliteReadLayer } from "../src/sqlite-reads.ts";
 import { makeEnv } from "./helpers.ts";
+import { fakeSqliteDiagnostics } from "./sqlite-diagnostics-fake.ts";
 
 const IMPL_A = 7_000_101;
 const IMPL_B = 7_000_102;
@@ -219,7 +220,7 @@ describe("implementers effect/sql reads", () => {
   effectIt.effect("distinguishes empty results from SchemaError and SqlError without logging SQL or params", () =>
     Effect.gen(function* () {
       const db = openDb(":memory:");
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const warn = fakeSqliteDiagnostics(db).warn;
       const errLog = vi.spyOn(console, "error").mockImplementation(() => {});
       try {
         seedEntries(db);

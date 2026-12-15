@@ -28,6 +28,7 @@ import { all, get, openDb, run, type Db } from "../src/db.ts";
 import { importRepo } from "../src/tasks.ts";
 import { ApiError } from "../src/util.ts";
 import { FIXTURE, POLICY, makeEnv } from "./helpers.ts";
+import { fakeSqliteDiagnostics } from "./sqlite-diagnostics-fake.ts";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -474,7 +475,7 @@ describe("autoreview effect/sql: error identity, retryFailed, replayAutoReview, 
     expect(prepareSpy).not.toHaveBeenCalled();
 
     // Closed-db failure emits only allowlisted table/reason metadata, never SQL text or secret params
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warnSpy = fakeSqliteDiagnostics(db).warn;
     const secretParam = "SECRET_TOKEN_SHOULD_NEVER_LOG_12345";
     db.close();
     expect(() => designationRow(ctx, secretParam)).toThrow();

@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { appendAudit, verifyDbChain } from "../src/audit.ts";
 import { getMeta, openDb, tx, type Db } from "../src/db.ts";
 import { getSqliteClient, getSqliteClientCacheStats, makeSqliteClient, runSqlSync, sqliteClientLayer } from "../src/sqlite-client.ts";
+import { fakeSqliteDiagnostics } from "./sqlite-diagnostics-fake.ts";
 
 const tempDirs: string[] = [];
 const openDbs: Db[] = [];
@@ -498,7 +499,8 @@ describe("SQLite error classification and cause preservation", () => {
 
   it("preserves falsy causes and handles throwing getters on driver errors", async () => {
     const db = trackDb(openDb());
-    vi.spyOn(console, "warn").mockImplementation(() => { throw new Error("sink failed"); });
+    const diag = fakeSqliteDiagnostics(db);
+    diag.warn.mockImplementation(() => { throw new Error("sink failed"); });
     const prepare = vi.spyOn(db, "prepare");
     const throwingGetters = ["errcode", "errno", "code"].map((key) =>
       Object.defineProperty({}, key, { get() { throw new Error("private getter"); } }),
@@ -571,10 +573,11 @@ describe("prepared-statement cache", () => {
 describe("deferred slow/failed read+write diagnostics", () => {
   it("reports bounded allowlisted read+write slow and failure diagnostics without SQL or params", async () => {
     const db = trackDb(openDb());
+    const diag = fakeSqliteDiagnostics(db);
     await Promise.resolve();
     let now = 0;
-    vi.spyOn(performance, "now").mockImplementation(() => now);
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    diag.nowMs.mockImplementation(() => now);
+    const warn = diag.warn;
 
     db.function("slow_fn", () => {
       now += 120;
@@ -621,10 +624,11 @@ describe("deferred slow/failed read+write diagnostics", () => {
     "defers slow and failed read+write diagnostics outside the transaction stack on %s",
     async (outcome) => {
       const db = trackDb(openDb());
+      const diag = fakeSqliteDiagnostics(db);
       let now = 0;
-      vi.spyOn(performance, "now").mockImplementation(() => now);
+      diag.nowMs.mockImplementation(() => now);
       const lockStates: boolean[] = [];
-      vi.spyOn(console, "warn").mockImplementation(() => {
+      diag.warn.mockImplementation(() => {
         lockStates.push(db.isTransaction);
         throw new Error("sink failed");
       });
@@ -663,8 +667,9 @@ describe("deferred slow/failed read+write diagnostics", () => {
 
   it("also defers diagnostics outside legacy db.tx", async () => {
     const db = trackDb(openDb());
+    const diag = fakeSqliteDiagnostics(db);
     const lockStates: boolean[] = [];
-    vi.spyOn(console, "warn").mockImplementation(() => { lockStates.push(db.isTransaction); });
+    diag.warn.mockImplementation(() => { lockStates.push(db.isTransaction); });
 
     tx(db, () => {
       runSqlSync(
@@ -683,10 +688,11 @@ describe("deferred slow/failed read+write diagnostics", () => {
 
   it("enforces cooldown, bounded queue overflow without suppressing the next batch, and guarded clock", async () => {
     const db = trackDb(openDb());
+    const diag = fakeSqliteDiagnostics(db);
     await Promise.resolve();
     let now = 0;
-    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const clock = diag.nowMs.mockImplementation(() => now);
+    const warn = diag.warn;
 
     const failRead = Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -712,7 +718,7 @@ describe("deferred slow/failed read+write diagnostics", () => {
     await Promise.resolve();
     expect(warn).toHaveBeenCalledTimes(17);
 
-    // Guarded clock: throwing performance.now() drops diagnostic without changing result.
+    // Guarded clock: a throwing nowMs() drops diagnostic without changing result.
     warn.mockClear();
     clock.mockImplementation(() => { throw new Error("broken clock"); });
     const rows = runSqlSync(

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { openDb } from "../src/db.ts";
 import { healthz } from "../src/server.ts";
 import { getSqliteReadCacheStats, runSqlRead } from "../src/sqlite-reads.ts";
+import { fakeSqliteDiagnostics } from "./sqlite-diagnostics-fake.ts";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -24,15 +25,16 @@ const NEWLY_ALLOWLISTED_TABLES = [
 describe("sqlite-reads diagnostic table allowlist", () => {
   it("attributes every schema table created by openDb() by name instead of 'other'", async () => {
     const db = openDb(":memory:");
+    const diag = fakeSqliteDiagnostics(db);
     try {
       const schemaTables = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
         .all() as Array<{ name: string }>;
       expect(schemaTables).toHaveLength(43);
 
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const warn = diag.warn;
       let now = 1_000;
-      vi.spyOn(performance, "now").mockImplementation(() => now);
+      diag.nowMs.mockImplementation(() => now);
       const failure = new Error("synthetic read failure");
       vi.spyOn(db, "prepare").mockImplementation(() => { throw failure; });
 
@@ -58,10 +60,11 @@ describe("sqlite-reads diagnostic table allowlist", () => {
 
   it("attributes newly allowlisted tables on slow reads as well as failed reads", async () => {
     const db = openDb(":memory:");
+    const diag = fakeSqliteDiagnostics(db);
     try {
       let now = 1_000;
-      vi.spyOn(performance, "now").mockImplementation(() => now);
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      diag.nowMs.mockImplementation(() => now);
+      const warn = diag.warn;
       db.function("simulate_slow", () => {
         now += 150;
         return 1;
@@ -86,8 +89,9 @@ describe("sqlite-reads diagnostic table allowlist", () => {
 
   it("strips SQL comments, whitespace, string literals, and main/quoted qualifiers before FROM attribution", async () => {
     const db = new DatabaseSync(":memory:");
+    const diag = fakeSqliteDiagnostics(db);
     try {
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const warn = diag.warn;
       const failure = new Error("comment attribution failure");
       vi.spyOn(db, "prepare").mockImplementation(() => { throw failure; });
 
@@ -101,7 +105,7 @@ describe("sqlite-reads diagnostic table allowlist", () => {
       ];
 
       let now = 1_000;
-      vi.spyOn(performance, "now").mockImplementation(() => now);
+      diag.nowMs.mockImplementation(() => now);
       for (const [query] of cases) {
         const err = runSqlRead(
           db,
@@ -126,13 +130,14 @@ describe("sqlite-reads diagnostic table allowlist", () => {
 
   it("maps unknown or unlisted tables to 'other' without leaking table names or SQL", async () => {
     const db = new DatabaseSync(":memory:");
+    const diag = fakeSqliteDiagnostics(db);
     try {
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const warn = diag.warn;
       const failure = new Error("secret_db_error");
       vi.spyOn(db, "prepare").mockImplementation(() => { throw failure; });
 
       let now = 1_000;
-      vi.spyOn(performance, "now").mockImplementation(() => now);
+      diag.nowMs.mockImplementation(() => now);
       const queries = [
         "SELECT secret_col FROM private_custom_table WHERE token = 'secret-val'",
         "SELECT /* FROM sessions */ * FROM unlisted_shadow_table",
@@ -196,8 +201,9 @@ describe("server healthz() via runSqlRead", () => {
 
   it("returns 503 { ok: false } when the database is closed", async () => {
     const db = openDb(":memory:");
+    const diag = fakeSqliteDiagnostics(db);
     db.close();
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warn = diag.warn;
 
     const res = healthz(db);
     expect(res.status).toBe(503);
@@ -216,8 +222,8 @@ describe("server healthz() via runSqlRead", () => {
 
   it("returns 503 { ok: false } when the database probe throws without leaking error details", async () => {
     const db = openDb(":memory:");
+    fakeSqliteDiagnostics(db);
     try {
-      vi.spyOn(console, "warn").mockImplementation(() => {});
       const prepare = vi.spyOn(db, "prepare").mockImplementation(() => {
         throw new Error("private sqlite path /var/lib/secret.db");
       });

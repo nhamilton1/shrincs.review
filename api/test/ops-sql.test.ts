@@ -27,6 +27,7 @@ import {
 } from "../src/ops.ts";
 import { ApiError, HOUR, iso } from "../src/util.ts";
 import { AGENT, makeEnv, type TestEnv } from "./helpers.ts";
+import { fakeSqliteDiagnostics } from "./sqlite-diagnostics-fake.ts";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -404,7 +405,7 @@ describe("ops.ts effect/sql migration regressions", () => {
     expect(allAudit(env.ctx.db).filter((a) => a.object === "REV-ROLLBACK")).toHaveLength(0);
 
     // Verify diagnostic warnings never leak SQL text or bind parameter values on failure.
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warnSpy = fakeSqliteDiagnostics(env.ctx.db).warn;
     const secretSentinel = "SECRET_BIND_VALUE_SHOULD_NEVER_LOG";
     run(env.ctx.db, "DROP TABLE deliveries");
     expect(() => recordDelivery(env.ctx, secretSentinel)).toThrow();
