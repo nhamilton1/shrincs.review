@@ -147,7 +147,20 @@ describe("hygiene approvers port", () => {
     await person(env, 1202, "author2");
     const l = (await (await env.req("POST", "/api/v1/leases/claim", { token: t, body: { agent: AGENT, task: "unsolicited-finding" } })).json()) as { lease: { id: string } };
     await env.internal("/internal/events", { type: "pr.opened", pr: 32, author: 1202, lease: l.lease.id });
+    // The branch name alone no longer ties someone else's lease to the PR; a submission row does.
+    const at = env.clock.now().toISOString();
+    env.ctx.db.prepare("INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, at, closing) VALUES (?, 32, 'u', 'h', ?, ?, 0)").run(l.lease.id, at, at);
     const r = await port(env).approvers(32, [1201], { author: 1202, commits: [] });
     expect(r[0]?.involved).toBe(true);
+  });
+
+  it("a branch naming another holder's lease does not make that holder involved", async () => {
+    const env = makeEnv();
+    const t = await person(env, 1301, "holder");
+    await person(env, 1302, "author2");
+    const l = (await (await env.req("POST", "/api/v1/leases/claim", { token: t, body: { agent: AGENT, task: "unsolicited-finding" } })).json()) as { lease: { id: string } };
+    await env.internal("/internal/events", { type: "pr.opened", pr: 33, author: 1302, lease: l.lease.id });
+    const r = await port(env).approvers(33, [1301], { author: 1302, commits: [] });
+    expect(r[0]?.involved).toBe(false);
   });
 });

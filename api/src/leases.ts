@@ -2136,6 +2136,20 @@ export function release(ctx: Ctx, person: number, id: string, body: Record<strin
     if (typeof reason !== "string" || !allowed.includes(reason)) throw new ApiError("invalid-input", `reason must be one of ${allowed.join(",")}`);
     if (l.state === "released" && l.release_reason === reason) return { lease: leasePublic(ctx, l), replayed: true };
     if (l.state !== "active") throw new ApiError("invalid-input", `lease-${l.state}`);
+    // "submitted" exempts the release from the REQ-216 cooldown, the same-task cooldown and the slot penalty, so it
+    // needs a PR: a linked submission, or an open or merged PR the gate recorded under this lease (protocol 6.10).
+    if (reason === "submitted") {
+      const hasPr = runSqlRead(
+        ctx.db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM submissions WHERE lease = ${l.id}
+            UNION ALL SELECT 1 AS x FROM prs WHERE lease = ${l.id} AND author = ${l.holder} AND state IN ('open', 'merged') LIMIT 1`;
+          return rows.length > 0;
+        }),
+      );
+      if (!hasPr) throw new ApiError("invalid-input", "submitted-without-pr");
+    }
     const now = ctx.now();
     const nowIso = iso(now);
     runSqlSync(
@@ -2482,7 +2496,7 @@ export function linkSubmission(ctx: Ctx, actor: string, l: LeaseRow, body: Recor
     const now = ctx.now();
     const linkable = fresh.state === "active" || fresh.state === "fulfilled" || ((fresh.state === "expired" || (fresh.state === "released" && fresh.release_reason === "submitted")) && inGrace(ctx, fresh, now));
     if (!linkable) throw new ApiError("invalid-input", `lease-${fresh.state}-outside-grace`);
-    const { knownPr, otherLeaseSub, unverifiedFulfilled } = runSqlRead(
+    const { knownPr, otherLeaseSub, unverifiedFulfilled, unverifiedLinks } = runSqlRead(
       ctx.db,
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -2493,9 +2507,18 @@ export function linkSubmission(ctx: Ctx, actor: string, l: LeaseRow, body: Recor
           JOIN submissions s ON s.lease = l.id AND s.closing = 1
           LEFT JOIN prs p ON p.pr = s.pr
           WHERE l.holder = ${fresh.holder} AND l.state = 'fulfilled' AND l.id != ${fresh.id} AND p.pr IS NULL`;
-        return { knownPr: prRows[0] ?? null, otherLeaseSub: subRows[0] ?? null, unverifiedFulfilled: unvRows[0]?.n ?? 0 };
+        const linkRows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n
+          FROM submissions s JOIN leases l ON l.id = s.lease LEFT JOIN prs p ON p.pr = s.pr
+          WHERE l.holder = ${fresh.holder} AND p.pr IS NULL AND NOT (s.lease = ${fresh.id} AND s.pr = ${pr})`;
+        return {
+          knownPr: prRows[0] ?? null, otherLeaseSub: subRows[0] ?? null,
+          unverifiedFulfilled: unvRows[0]?.n ?? 0, unverifiedLinks: linkRows[0]?.n ?? 0,
+        };
       }),
     );
+    // Links to PR numbers GitHub does not have yet skip the author check, so bound them per holder whatever
+    // `closing` or the lease state: otherwise one holder could reserve a run of future PR numbers.
+    if (!knownPr && unverifiedLinks >= UNVERIFIED_LINKS_PER_HOLDER) throw new ApiError("limit-reached", "unverified-submissions");
     if (knownPr) {
       if (knownPr.author !== fresh.holder) throw new ApiError("not-eligible", "pr-author-mismatch");
       if (knownPr.state === "closed") throw new ApiError("invalid-input", "pr-closed");
@@ -2568,6 +2591,9 @@ export function linkSubmission(ctx: Ctx, actor: string, l: LeaseRow, body: Recor
 }
 
 // ---- reserve IDs ---------------------------------------------------------------------------------------
+
+/** Submissions one holder may have pointing at PR numbers GitHub has not reported yet. */
+const UNVERIFIED_LINKS_PER_HOLDER = 16;
 
 export const RESERVABLE = ["FND", "TASK", "LEAD", "PRF", "TVS", "ADP", "QST", "GRV"];
 

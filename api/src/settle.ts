@@ -75,8 +75,14 @@ function pointsLocked(ctx: Ctx): (subject: string) => number | null {
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      // Only an ID reserved under a lease of the matching kind carries its lock: a TVS/ADP/PRF ID reserved under
+      // some other fixed-points lease would otherwise skip the mission multiplier and the daily deliverable cap.
       return yield* sql<{ id: string; points_locked: number }>`
-        SELECT i.id, l.points_locked FROM lease_ids i JOIN leases l ON l.id = i.lease WHERE l.points_locked IS NOT NULL`;
+        SELECT i.id, l.points_locked FROM lease_ids i JOIN leases l ON l.id = i.lease
+        WHERE l.points_locked IS NOT NULL AND (
+          (i.prefix = 'TVS' AND l.kind = 'crosstest-vectors')
+          OR (i.prefix = 'ADP' AND l.kind = 'crosstest-adapter')
+          OR (i.prefix = 'PRF' AND l.kind IN ('proof-new', 'proof-recheck')))`;
     }),
   );
   for (const row of rows) {

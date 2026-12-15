@@ -196,6 +196,19 @@ export function releaseOnClose(ctx: Ctx, pr: number, ev: Record<string, unknown>
   if (!id) return { lease: null, released: false, reason: "no-linked-lease" };
   const l = leaseRow(ctx, id);
   if (!l) return { lease: id, released: false, reason: "not-found" };
+  // `ev.lease` comes from the closed PR's head branch name. Release only a lease this PR is really tied to: one
+  // with a submission for it, or the lease the gate recorded for a PR its holder wrote.
+  const leaseIdForCheck = l.id;
+  const tied = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ x: number }>`SELECT 1 AS x FROM submissions WHERE lease = ${leaseIdForCheck} AND pr = ${pr}
+        UNION ALL SELECT 1 AS x FROM prs WHERE pr = ${pr} AND lease = ${leaseIdForCheck} AND author = ${l.holder} LIMIT 1`;
+      return rows.length > 0;
+    }),
+  );
+  if (!tied) return { lease: id, released: false, reason: "lease-not-linked-to-pr" };
   if (l.state !== "active" && l.state !== "fulfilled") return { lease: id, released: false, reason: `lease-${l.state}` };
   if (l.state === "fulfilled") {
     const otherLive = runSqlRead(

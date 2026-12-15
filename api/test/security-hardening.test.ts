@@ -207,6 +207,38 @@ describe("security hardening (api)", () => {
     expect(body).toContain("https://github.\u200bcom/bitcoin/bips/pull/2407");
   });
 
+  it("SEC-R2-LEASE: a branch name cannot attach, release or squat another holder's lease or PR", async () => {
+    const env = makeEnv();
+    const alice = await env.signIn(7101, "alice");
+    const bob = await env.signIn(7102, "bob");
+    await env.req("PUT", "/api/v1/me/profile", { token: alice, body: CAP });
+    await env.req("PUT", "/api/v1/me/profile", { token: bob, body: CAP });
+    const leaseBob = ((await (await env.req("POST", "/api/v1/leases/claim", { token: bob, body: { agent: AGENT, task: "TASK-000001" } })).json()) as any).lease.id as string;
+    const leaseAlice = ((await (await env.req("POST", "/api/v1/leases/claim", { token: alice, body: { agent: AGENT, task: "TASK-000002" } })).json()) as any).lease.id as string;
+    const prLease = (pr: number) => (env.ctx.db.prepare("SELECT lease FROM prs WHERE pr = ?").get(pr) as { lease: string | null }).lease;
+    const leaseState = (id: string) => (env.ctx.db.prepare("SELECT state FROM leases WHERE id = ?").get(id) as { state: string }).state;
+
+    // Alice's fork PR on a branch naming Bob's lease: not recorded under it, and its stale close leaves it alone.
+    expect((await env.internal("/internal/events", { type: "pr.opened", pr: 700, author: 7101, lease: leaseBob })).status).toBe(200);
+    expect(prLease(700)).toBeNull();
+    const closed = (await (await env.internal("/internal/events", { type: "pr.closed", pr: 700, reason: "stale", lease: leaseBob, lease_release: "time-exhausted" })).json()) as any;
+    expect(closed.result.lease_release).toMatchObject({ released: false, reason: "lease-not-linked-to-pr" });
+    expect(leaseState(leaseBob)).toBe("active");
+
+    // "submitted" needs a PR behind it.
+    const fake = await env.req("POST", `/api/v1/leases/${leaseBob}/release`, { token: bob, body: { reason: "submitted" } });
+    expect(fake.status).toBe(400);
+    expect(await fake.json()).toMatchObject({ error: "invalid-input", reason: "submitted-without-pr" });
+
+    // Bob pre-links a PR number GitHub has not seen; once Alice opens it, Bob's link is void and Alice can link it.
+    expect((await env.req("POST", `/api/v1/leases/${leaseBob}/submissions`, { token: bob, body: { pr: 701, claim: "c", evidence: "e", closing: false } })).status).toBe(200);
+    expect((await env.internal("/internal/events", { type: "pr.opened", pr: 701, author: 7101, lease: leaseAlice })).status).toBe(200);
+    expect(prLease(701)).toBe(leaseAlice);
+    expect(env.ctx.db.prepare("SELECT COUNT(*) AS n FROM submissions WHERE pr = 701 AND lease = ?").get(leaseBob)).toEqual({ n: 0 });
+    expect((await env.req("POST", `/api/v1/leases/${leaseAlice}/submissions`, { token: alice, body: { pr: 701, claim: "c", evidence: "e" } })).status).toBe(200);
+    expect(leaseState(leaseAlice)).toBe("fulfilled");
+  });
+
   it("SEC-API-M02, M05 & L02: blocks orchestrator tokens on contributor mutations, rejects MCP JSON-RPC batch arrays, and freezes lease agent identity", async () => {
     const env = makeEnv();
     const cred = (await (await env.internal("/internal/orchestrator/credential", { run_id: "orch-sec-test" })).json()) as any;

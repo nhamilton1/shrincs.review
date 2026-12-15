@@ -45,9 +45,29 @@ function resolveLicense(attr: string, template: "A" | "B", pins: PinFrontMatter[
   const sha = /\b([0-9a-f]{7,64})\b/.exec(attr.replace(/`/g, " "))?.[1];
   const pin = sha ? pins.find((p) => typeof p.commit === "string" && p.commit.startsWith(sha)) : undefined;
   if (pin) return { license: String(pin.license), pin: pin.id };
-  const stated = /Licensed as stated in that document:\s*`?([^`.]+?)`?\s*(?:\.|$)/i.exec(attr)?.[1]?.trim();
+  const stated = statedLicense(attr);
   if (!stated || /no license/i.test(stated)) return { license: "none" };
   return { license: stated };
+}
+
+const STATED_PREFIX = /Licensed as stated in that document:/gi;
+const STATED_MAX = 512;
+
+/**
+ * Same result as `/Licensed as stated in that document:\s*`?([^`.]+?)`?\s*(?:\.|$)/i`, in linear time. That regex
+ * backtracks cubically on long runs of spaces, and contributor text reaches it through the MCP `validate_draft` tool.
+ */
+export function statedLicense(attr: string): string | undefined {
+  STATED_PREFIX.lastIndex = 0;
+  for (let m = STATED_PREFIX.exec(attr); m; m = STATED_PREFIX.exec(attr)) {
+    let rest = attr.slice(STATED_PREFIX.lastIndex, STATED_PREFIX.lastIndex + STATED_MAX).trimStart();
+    if (rest.startsWith("`")) rest = rest.slice(1);
+    const end = rest.search(/[`.]/);
+    const value = end < 0 ? rest : rest.slice(0, end);
+    const after = end < 0 ? "" : rest.slice(end);
+    if (value && /^`?\s*(?:\.|$)/.test(after)) return value.trim();
+  }
+  return undefined;
 }
 
 /** Class for a license. Licenses the policy does not list fall into the strictest class (ADR-1004). */

@@ -137,8 +137,11 @@ describe("reviewed-author-twice-in-30d follows the per-author cap (ADR 0032)", (
     expect((await involvement(env)).get(REVIEWER)).toMatchObject({ involved: true, reasons: expect.arrayContaining(["conflicts-register"]) });
     env.ctx.governance.conflicts.pop();
     // Holder of a lease linked to the PR.
+    // A branch name alone no longer ties another holder's lease to the PR (it is anyone's to choose), so link it
+    // the way a submission does.
     const lease = await claimUnsolicited(env, await contributor(env, REVIEWER, "ring-reviewer"));
     await env.internal("/internal/events", { type: "pr.opened", pr: 88, author: AUTHOR, lease });
+    env.ctx.db.prepare("INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, at, closing) VALUES (?, 88, 'u', 'h', ?, ?, 0)").run(lease, at, at);
     expect((await involvement(env)).get(REVIEWER)).toMatchObject({ involved: true, reasons: expect.arrayContaining(["lease-holder"]) });
     // The author.
     expect((await involvement(env, [AUTHOR])).get(AUTHOR)).toMatchObject({ involved: true, reasons: expect.arrayContaining(["author"]) });

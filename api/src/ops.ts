@@ -660,9 +660,13 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
     case "pr.synchronized": {
       const pr = num(ev.pr, "pr");
       const author = num(ev.author, "author");
-      const lease = typeof ev.lease === "string" ? ev.lease : null;
+      const named = typeof ev.lease === "string" ? ev.lease : null;
       const failing = ev.checks === "failing";
       return tx(ctx.db, () => {
+        // The lease comes from the head branch name, which anyone can choose. Record it only when the PR author
+        // holds it: otherwise a fork PR on `t/<task>/<someone else's lease>` would withhold that task and later let
+        // the sweeper's stale close release the victim's lease.
+        const lease = named && leaseRow(ctx, named)?.holder === author ? named : null;
         // A merged pull request stays merged: a gate run that started before the merge can post its event after
         // `pr.merged`, and that late event must not put the pull request back on the author's attention list, take
         // the task back to awaiting-outcome or reset its intake page (issues 16785, 17658, 20850). GitHub cannot
@@ -685,6 +689,10 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
             yield* sql`INSERT INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (${pr}, ${author}, 'open', ${failingSince}, ${lease}, ${now})
               ON CONFLICT(pr) DO UPDATE SET state = 'open', lease = excluded.lease, updated_at = excluded.updated_at,
               failing_since = CASE WHEN ${failingFlag} = 1 THEN COALESCE(prs.failing_since, excluded.updated_at) ELSE NULL END`;
+            // A holder may link a PR number before GitHub has it (linkSubmission skips the author check then). Once
+            // the PR exists, links from anyone but its author are void; dropping them lets the author link it.
+            yield* sql`DELETE FROM submissions WHERE pr = ${pr}
+              AND lease IN (SELECT id FROM leases WHERE holder != ${author})`;
           }),
         );
         const out: Record<string, unknown> = { pr, recorded: true };

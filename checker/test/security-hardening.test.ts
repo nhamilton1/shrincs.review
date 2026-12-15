@@ -9,6 +9,7 @@ import { checkLinks } from "../src/links.ts";
 import { lintNotifications } from "../src/lint-notify.ts";
 import type { CommonFrontMatter, FindingBundle, WebDigestFrontMatter } from "../src/model.ts";
 import { checkPaths, checkTreeEntries } from "../src/pr.ts";
+import { statedLicense } from "../src/lint-quotes.ts";
 import { renderMarkdown } from "../src/render.ts";
 import { validateRecord } from "../src/schema.ts";
 import { COMMIT, common, conRec, emptyRepo, findingData, pinRec, policy, rec, reviewRec } from "./fixtures.ts";
@@ -281,5 +282,26 @@ describe("security hardening (checker)", () => {
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
+  });
+it("SEC-R2-01: the stated-license parse is linear and matches the old regex", () => {
+    const old = (a: string) => /Licensed as stated in that document:\s*`?([^`.]+?)`?\s*(?:\.|$)/i.exec(a)?.[1]?.trim();
+    const cases = [
+      "Licensed as stated in that document: MIT.", "Licensed as stated in that document: `CC-BY-4.0`.",
+      "x. Licensed as stated in that document:   Apache-2.0  ", "Licensed as stated in that document: ``", "Licensed as stated in that document:",
+      "Licensed as stated in that document: a`b. Licensed as stated in that document: MIT.", "licensed AS stated in that document:\n BSD \n.",
+      "Licensed as stated in that document: no license.",
+    ];
+    for (const c of cases) expect(statedLicense(c)).toBe(old(c));
+    const t = performance.now();
+    statedLicense(`Licensed as stated in that document:${" ".repeat(50_000)}\`\``);
+    expect(performance.now() - t).toBeLessThan(200);
+  });
+
+  it("SEC-R2-02: a t/<task>/<lease> branch cannot write into a finding; only the finding's own branch can", () => {
+    const evidence = [{ path: "findings/FND-000042/evidence/injected.txt", status: "added" as const }];
+    expect(checkPaths("area-review", evidence, policy, { deliverable: true }).map((i) => i.rule)).toEqual(["paths.not-allowed"]);
+    expect(checkPaths("area-review", [{ path: "findings/FND-000042/finding.md", status: "added" }], policy, { deliverable: true }).map((i) => i.rule)).toEqual(["paths.not-allowed"]);
+    expect(checkPaths("area-review", [{ path: "findings/coverage/COV-x.md", status: "added" }], policy, { deliverable: true })).toEqual([]);
+    expect(checkPaths("area-review", evidence, policy, { finding: "FND-000042" })).toEqual([]);
   });
 });

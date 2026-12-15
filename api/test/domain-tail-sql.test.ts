@@ -350,7 +350,9 @@ describe("internal.ts effect/sql", () => {
        VALUES ('LSE-0002', 'TASK-1', 2, 20, 'area-review', '{}', ?, ?, ?, ?, 'released', 'abandoned', ?, ?)`,
       now, now, now, now, now, now,
     );
-    run(env.ctx.db, "INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (77, 10, 'open', 'LSE-0001', ?)", now);
+    // The gate records a lease on a PR only for its holder (holder 30 wrote PR 77); approverInvolvement still takes
+    // the author under review from its input.
+    run(env.ctx.db, "INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (77, 30, 'open', 'LSE-0001', ?)", now);
     run(env.ctx.db, "INSERT INTO review_history (reviewer, author, subject, at, source) VALUES (20, 10, 'FND-1', ?, 'pr')", now);
     run(env.ctx.db, "INSERT INTO review_history (reviewer, author, subject, at, source) VALUES (20, 10, 'FND-2', ?, 'pr')", now);
 

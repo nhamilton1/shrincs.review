@@ -407,6 +407,12 @@ function hasWord(lower: string, tok: string): boolean {
   return false;
 }
 
+/**
+ * Query tokens scored per entry. Each token is a full scan of every entry's text on the shared event loop, and the
+ * MCP tools are unauthenticated: 250 distinct 3-letter words in a `context_pack` question took 6.5 s per call.
+ */
+export const MAX_QUERY_TOKENS = 16;
+
 /** Score an entry against a query token set (title hits weigh 3, other text 1; exact ID match wins). */
 export function score(e: Entry, q: Set<string>, raw: string): number {
   if (raw && e.id.toLowerCase() === raw.toLowerCase()) return 1000;
@@ -414,7 +420,9 @@ export function score(e: Entry, q: Set<string>, raw: string): number {
   const lowerTitle = (e.text.title ?? "").toLowerCase();
   const lowerAll = `${e.id} ${Object.values(e.text).join("\n")}`.toLowerCase();
   let s = 0;
+  let n = 0;
   for (const t of q) {
+    if (++n > MAX_QUERY_TOKENS) break;
     if (lowerTitle && hasWord(lowerTitle, t)) s += 3;
     else if (hasWord(lowerAll, t)) s += 1;
   }

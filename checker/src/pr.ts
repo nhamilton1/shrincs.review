@@ -399,10 +399,17 @@ export function allowedGlobs(kind: string, policy: Policy): string[] | undefined
  */
 const ADD_ONLY_RECORD_PREFIXES = ["findings/", "reviews/", "decisions/"];
 
-export function checkPaths(kind: string, files: PrFile[], policy: Policy, ids: { finding?: string; review?: string } = {}): Issue[] {
+/** Globs for a finding's own files. Only a branch that names the finding (t/<task>/<lease>/<FND-id>, a/<FND-id>) may write them. */
+const FINDING_CONTENT_GLOBS = new Set(["findings/FND-*/finding.md", "findings/FND-*/evidence/**"]);
+
+export function checkPaths(
+  kind: string, files: PrFile[], policy: Policy, ids: { finding?: string; review?: string; deliverable?: boolean } = {},
+): Issue[] {
   const globs = allowedGlobs(kind, policy);
   if (!globs) return [err("files", "paths.kind", `no path rule for kind ${kind}`)];
-  const narrowed = globs.map((g) => {
+  // Without this, a t/<task>/<lease> branch could add files under any other contributor's finding.
+  const scoped = ids.deliverable && !ids.finding ? globs.filter((g) => !FINDING_CONTENT_GLOBS.has(g)) : globs;
+  const narrowed = scoped.map((g) => {
     let s = g;
     if (ids.finding) s = s.replaceAll("FND-*", ids.finding);
     if (ids.review) s = s.replaceAll("REV-*", ids.review);
@@ -560,7 +567,7 @@ export function checkPr(input: PrInput, policy: Policy): PrCheckResult {
   const paths = classifyPaths(files, policy);
   issues.push(...checkFileSizes(files, policy, { platformBrand: branch?.kind === "maintainer" && paths.platform.length > 0 }));
   const kind = branch && pathKind(branch, input.taskKind);
-  if (kind) issues.push(...checkPaths(kind, files, policy, { finding: branch?.finding, review: branch?.review }));
+  if (kind) issues.push(...checkPaths(kind, files, policy, { finding: branch?.finding, review: branch?.review, deliverable: branch?.kind === "deliverable" }));
   else if (branch && (branch.kind === "deliverable" || branch.kind === "finding" || branch.kind === "review") && !input.taskKind && !input.taskKindUnverified) {
     issues.push(err("files", "paths.kind", "task kind unknown; cannot apply path rules"));
   }
