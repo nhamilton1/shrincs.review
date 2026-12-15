@@ -1,6 +1,8 @@
 // Lambda entrypoint for `reaper` (Node 22, ESM; reserved concurrency 1). No GitHub access: check runs are closed by
 // async-invoking result-collector. The RunningVMs metric goes out as a CloudWatch Embedded Metric Format log line
 // (namespace Shrincs/Runners), so no CloudWatch SDK client or PutMetricData call is needed.
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
 import { DynamoTable } from "../lib/aws/dynamodb.ts";
 import { Ec2Compute } from "../lib/aws/ec2.ts";
 import { LambdaInvoker } from "../lib/aws/lambda.ts";
@@ -49,29 +51,86 @@ export interface ReaperPorts {
   emit?: (line: string) => void;
 }
 
-export function makeReaperHandler(env: Record<string, string | undefined>, ports: ReaperPorts) {
+/** Effect workflow for `makeReaperHandler`, using Effect `Clock` and `Effect.fn` port adapters. */
+export function makeReaperHandlerEffect(env: Record<string, string | undefined>, ports: ReaperPorts) {
   const config = configFromEnv(env);
   const e = readEnv(REQUIRED_ENV, [], env);
   const log = ports.logger ?? makeLogger({ fn: "reaper" });
-  const now = ports.now ?? (() => new Date());
   const emit = ports.emit ?? ((l: string) => console.log(l));
-  const deps: ReaperDeps = {
-    config,
-    jobs: new DynamoJobsTable(ports.table, e.JOBS_TABLE, now),
-    ec2: {
-      describeJobInstances: async () => (await ports.compute.describe({ tags: { "shrincs:role": "job" } })).map((i): Ec2Instance => ({
-        InstanceId: i.id, State: { Name: i.state as Ec2Instance["State"]["Name"] }, LaunchTime: (i.launchTime ?? new Date(0)).toISOString(),
-        Tags: Object.entries(i.tags).map(([Key, Value]) => ({ Key, Value })),
-      })),
-      terminateInstances: (ids) => ports.compute.terminate(ids),
-    },
-    sqs: { sendMessage: async (m) => void (await ports.queue.send(e.JOB_QUEUE_URL, m.MessageBody, { delaySeconds: m.DelaySeconds })) },
-    invokeCollector: (p) => ports.invoker.invokeAsync(e.COLLECTOR_FUNCTION_NAME, p),
-    putMetricData: async (m) => emit(emfLine(m, now())),
-    now,
-    log: (msg, data) => log.info(msg, data),
-  };
-  return makeHandler(deps);
+
+  const describeJobInstancesEffect = Effect.fn("reaper.ec2.describeJobInstances")(function* () {
+    const instances = yield* Effect.tryPromise({
+      try: () => ports.compute.describe({ tags: { "shrincs:role": "job" } }),
+      catch: (error) => error,
+    });
+    return instances.map((i): Ec2Instance => ({
+      InstanceId: i.id,
+      State: { Name: i.state as Ec2Instance["State"]["Name"] },
+      LaunchTime: (i.launchTime ?? new Date(0)).toISOString(),
+      Tags: Object.entries(i.tags).map(([Key, Value]) => ({ Key, Value })),
+    }));
+  });
+
+  const terminateInstancesEffect = Effect.fn("reaper.ec2.terminateInstances")(function* (ids: string[]) {
+    yield* Effect.tryPromise({
+      try: () => ports.compute.terminate(ids),
+      catch: (error) => error,
+    });
+  });
+
+  const sendMessageEffect = Effect.fn("reaper.sqs.sendMessage")(function* (m: { MessageBody: string; DelaySeconds: number }) {
+    yield* Effect.tryPromise({
+      try: () => ports.queue.send(e.JOB_QUEUE_URL, m.MessageBody, { delaySeconds: m.DelaySeconds }),
+      catch: (error) => error,
+    });
+  });
+
+  const invokeCollectorEffect = Effect.fn("reaper.lambda.invokeCollector")(function* (p: Record<string, unknown>) {
+    yield* Effect.tryPromise({
+      try: () => ports.invoker.invokeAsync(e.COLLECTOR_FUNCTION_NAME, p),
+      catch: (error) => error,
+    });
+  });
+
+  return Effect.fn("reaper.invoke")(function* (
+    event: EventBridgeEvent,
+  ): Effect.fn.Return<{ out: string[] }, unknown> {
+    return yield* Clock.clockWith((clock) => Effect.gen(function* () {
+      const invocationNow = ports.now ?? (() => new Date(clock.currentTimeMillisUnsafe()));
+      const putMetricDataEffect = Effect.fn("reaper.metrics.putMetricData")(function* (
+        m: { MetricName: string; Value: number; Unit: "Count" }[],
+      ) {
+        yield* Effect.try({
+          try: () => emit(emfLine(m, invocationNow())),
+          catch: (error) => error,
+        });
+      });
+
+      const deps: ReaperDeps = {
+        config,
+        jobs: new DynamoJobsTable(ports.table, e.JOBS_TABLE, invocationNow),
+        ec2: {
+          describeJobInstances: () => Effect.runPromise(describeJobInstancesEffect()),
+          terminateInstances: (ids) => Effect.runPromise(terminateInstancesEffect(ids)),
+        },
+        sqs: { sendMessage: (m) => Effect.runPromise(sendMessageEffect(m)) },
+        invokeCollector: (p) => Effect.runPromise(invokeCollectorEffect(p)),
+        putMetricData: (m) => Effect.runPromise(putMetricDataEffect(m)),
+        now: invocationNow,
+        log: (msg, data) => log.info(msg, data),
+      };
+
+      return yield* Effect.tryPromise({
+        try: () => makeHandler(deps)(event),
+        catch: (error) => error,
+      });
+    }));
+  });
+}
+
+export function makeReaperHandler(env: Record<string, string | undefined>, ports: ReaperPorts) {
+  const handleEffect = makeReaperHandlerEffect(env, ports);
+  return (event: EventBridgeEvent) => Effect.runPromise(handleEffect(event));
 }
 
 let cached: ReturnType<typeof makeReaperHandler> | undefined;
