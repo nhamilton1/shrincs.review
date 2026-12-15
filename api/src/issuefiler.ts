@@ -56,6 +56,11 @@ function brokerCredential(invoker: Invoker, functionName: string, now: () => num
   };
 }
 
+/** Shared stateless FetchHttpClient; per-request Fetch service and scope are supplied at each call. */
+const fetchClient = HttpClient.withScope(
+  Effect.runSync(Effect.provide(HttpClient.HttpClient, FetchHttpClient.layer)),
+);
+
 export class BrokerIssueFiler implements IssueFiler {
   private readonly credential: ReturnType<typeof brokerCredential>;
 
@@ -68,52 +73,100 @@ export class BrokerIssueFiler implements IssueFiler {
     this.credential = brokerCredential(invoker, functionName, opts.now, opts.timeoutMs);
   }
 
-  private gh<A>(schema: Schema.Decoder<A>, path: string, signal?: AbortSignal, body?: unknown): Promise<A> {
+  private runWithSignal<A, E>(effect: Effect.Effect<A, E>, signal?: AbortSignal): Promise<A> {
     if (signal?.aborted) return Promise.reject(signal.reason);
+    return Effect.runPromise(effect, { signal });
+  }
+
+  private ghEffect<A>(schema: Schema.Decoder<A>, path: string, body?: unknown) {
     const url = `${this.opts.apiBase ?? "https://api.github.com"}${path}`;
     const transport = this.opts.fetch;
     const method = body === undefined ? "GET" : "POST";
     return Effect.gen({ self: this }, function* () {
       const credential = yield* this.credential.get;
-      const client = HttpClient.withScope(yield* HttpClient.HttpClient);
-      const headers = { Authorization: `Bearer ${credential.token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "shrincs-review-api" };
-      const res = yield* (method === "GET" ? client.get(url, { headers }) :
-        client.post(url, { headers, body: HttpBody.raw(JSON.stringify(body), { contentType: "application/json" }) }));
+      const headers = {
+        Authorization: `Bearer ${credential.token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "shrincs-review-api",
+      };
+      const res = yield* (method === "GET"
+        ? fetchClient.get(url, { headers })
+        : fetchClient.post(url, { headers, body: HttpBody.raw(JSON.stringify(body), { contentType: "application/json" }) }));
       if (res.status === 401) this.credential.invalidate(credential);
-      if (res.status < 200 || res.status >= 300) return yield* Effect.fail(new Error(`github: ${method} ${path.split("?")[0]} -> ${res.status}`));
+      if (res.status < 200 || res.status >= 300) {
+        return yield* Effect.fail(new Error(`github: ${method} ${path.split("?")[0]} -> ${res.status}`));
+      }
       return yield* HttpClientResponse.schemaBodyJson(schema)(res);
     }).pipe(
       Effect.scoped,
       Effect.timeout(this.opts.timeoutMs ?? ISSUE_FILER_TIMEOUT_MS),
-      Effect.provide(FetchHttpClient.layer),
       Effect.provideService(FetchHttpClient.Fetch, transport ? (url, init) => transport(String(url), init) : fetch),
       Effect.provideService(HttpClient.TracerPropagationEnabled, false),
-      (request) => Effect.runPromise(request, { signal }),
     );
   }
 
-  async hasIssuesWrite(signal?: AbortSignal): Promise<boolean> {
-    signal?.throwIfAborted();
-    return (await Effect.runPromise(this.credential.get, { signal })).permissions.issues === "write";
+  /** Checks whether the broker installation token grants `issues: write`. */
+  hasIssuesWriteEffect() {
+    return Effect.map(this.credential.get, (credential) => credential.permissions.issues === "write");
   }
 
-  async searchOpenIssues(label: "bug" | "enhancement" = "bug", signal?: AbortSignal) {
-    const rows = await this.gh(OpenIssues, `/repos/${this.repo}/issues?state=open&labels=${encodeURIComponent(label)}&per_page=100`, signal);
-    return rows.filter((i) => !i.pull_request).map((i) => ({ number: i.number, url: i.html_url, title: i.title, labels: i.labels.map((l) => (typeof l === "string" ? l : (l.name ?? ""))) }));
+  /** Lists open repository issues matching the requested label, excluding pull requests. */
+  searchOpenIssuesEffect(label: "bug" | "enhancement" = "bug") {
+    return this.ghEffect(
+      OpenIssues,
+      `/repos/${this.repo}/issues?state=open&labels=${encodeURIComponent(label)}&per_page=100`,
+    ).pipe(
+      Effect.map((rows) =>
+        rows
+          .filter((i) => !i.pull_request)
+          .map((i) => ({
+            number: i.number,
+            url: i.html_url,
+            title: i.title,
+            labels: i.labels.map((l) => (typeof l === "string" ? l : (l.name ?? ""))),
+          })),
+      ),
+    );
   }
 
-  async searchOpenBugs(signal?: AbortSignal) {
-    return this.searchOpenIssues("bug", signal);
+  /** Lists open repository issues labelled `bug`, excluding pull requests. */
+  searchOpenBugsEffect() {
+    return this.searchOpenIssuesEffect("bug");
   }
 
-  async create(title: string, body: string, labels: string[], signal?: AbortSignal) {
-    const r = await this.gh(IssueResponse, `/repos/${this.repo}/issues`, signal, { title, body, labels });
-    return { number: r.number, url: r.html_url };
+  /** Creates a GitHub issue in the configured repository. */
+  createEffect(title: string, body: string, labels: string[]) {
+    return this.ghEffect(IssueResponse, `/repos/${this.repo}/issues`, { title, body, labels }).pipe(
+      Effect.map((r) => ({ number: r.number, url: r.html_url })),
+    );
   }
 
-  async comment(issue: number, body: string, signal?: AbortSignal) {
-    const r = await this.gh(CommentResponse, `/repos/${this.repo}/issues/${issue}/comments`, signal, { body });
-    return { url: r.html_url };
+  /** Posts a comment on an existing GitHub issue in the configured repository. */
+  commentEffect(issue: number, body: string) {
+    return this.ghEffect(CommentResponse, `/repos/${this.repo}/issues/${issue}/comments`, { body }).pipe(
+      Effect.map((r) => ({ url: r.html_url })),
+    );
+  }
+
+  hasIssuesWrite(signal?: AbortSignal): Promise<boolean> {
+    return this.runWithSignal(this.hasIssuesWriteEffect(), signal);
+  }
+
+  searchOpenIssues(label: "bug" | "enhancement" = "bug", signal?: AbortSignal) {
+    return this.runWithSignal(this.searchOpenIssuesEffect(label), signal);
+  }
+
+  searchOpenBugs(signal?: AbortSignal) {
+    return this.runWithSignal(this.searchOpenBugsEffect(), signal);
+  }
+
+  create(title: string, body: string, labels: string[], signal?: AbortSignal) {
+    return this.runWithSignal(this.createEffect(title, body, labels), signal);
+  }
+
+  comment(issue: number, body: string, signal?: AbortSignal) {
+    return this.runWithSignal(this.commentEffect(issue, body), signal);
   }
 }
 

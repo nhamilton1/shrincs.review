@@ -211,6 +211,11 @@ export interface IssueFiler {
   searchOpenIssues?(label: "bug" | "enhancement", signal?: AbortSignal): Promise<{ number: number; url: string; title: string; labels: string[] }[]>;
   create(title: string, body: string, labels: string[], signal?: AbortSignal): Promise<{ number: number; url: string }>;
   comment(issue: number, body: string, signal?: AbortSignal): Promise<{ url: string }>;
+  hasIssuesWriteEffect?(): Effect.Effect<boolean, unknown>;
+  searchOpenBugsEffect?(): Effect.Effect<{ number: number; url: string; title: string; labels: string[] }[], unknown>;
+  searchOpenIssuesEffect?(label: "bug" | "enhancement"): Effect.Effect<{ number: number; url: string; title: string; labels: string[] }[], unknown>;
+  createEffect?(title: string, body: string, labels: string[]): Effect.Effect<{ number: number; url: string }, unknown>;
+  commentEffect?(issue: number, body: string): Effect.Effect<{ url: string }, unknown>;
 }
 
 /** Why no filer is wired: ISSUE_FILER=0 (`disabled`) or no broker configured (`unconfigured`). */
@@ -244,26 +249,45 @@ export function makeBugReportFiler(filer: IssueFiler | undefined, opts: FilingOp
   if (!filer) return { status: opts.absence ?? "unconfigured" } as const;
   const invoke = <A>(call: (signal: AbortSignal) => Promise<A>) =>
     Effect.tryPromise({ try: (signal) => call(signal), catch: unavailable });
+  const runEffect = <A>(call: () => Effect.Effect<A, unknown>) =>
+    Effect.try({ try: call, catch: unavailable }).pipe(Effect.flatMap(Effect.mapError(unavailable)));
   return {
     status: "configured" as const,
     budgetMs: opts.budgetMs ?? ISSUE_FILING_BUDGET_MS,
     findDuplicate: Effect.fn("BugReport.findDuplicate")(function* (component: string, title: string, kind: BugKind = "bug") {
-      if (!(yield* invoke((signal) => filer.hasIssuesWrite(signal)))) {
+      const canWrite = yield* (filer.hasIssuesWriteEffect
+        ? runEffect(() => filer.hasIssuesWriteEffect!())
+        : invoke((signal) => filer.hasIssuesWrite(signal)));
+      if (!canWrite) {
         return yield* new FilingFailure({ reason: "github-app-lacks-issues-write" });
       }
       const primaryLabel = kind === "feature" ? "enhancement" : "bug";
-      const open = yield* invoke((signal) =>
-        kind === "feature" && filer.searchOpenIssues
-          ? filer.searchOpenIssues("enhancement", signal)
-          : filer.searchOpenBugs(signal));
+      const open = yield* (kind === "feature"
+        ? (filer.searchOpenIssuesEffect
+          ? runEffect(() => filer.searchOpenIssuesEffect!("enhancement"))
+          : filer.searchOpenIssues
+            ? invoke((signal) => filer.searchOpenIssues!("enhancement", signal))
+            : filer.searchOpenBugsEffect
+              ? runEffect(() => filer.searchOpenBugsEffect!())
+              : invoke((signal) => filer.searchOpenBugs(signal)))
+        : (filer.searchOpenBugsEffect
+          ? runEffect(() => filer.searchOpenBugsEffect!())
+          : invoke((signal) => filer.searchOpenBugs(signal))));
       return yield* Effect.try({
         try: () => open.find((i) => i.labels.includes(primaryLabel) && i.labels.includes(`component:${component}`) && similar(i.title, title)),
         catch: unavailable,
       });
     }),
-    create: (component: string, title: string, body: string, kind: BugKind = "bug") =>
-      invoke((signal) => filer.create(title, body, issueLabels(component, kind), signal)),
-    comment: (issue: number, body: string) => invoke((signal) => filer.comment(issue, body, signal)),
+    create: (component: string, title: string, body: string, kind: BugKind = "bug") => {
+      const labels = issueLabels(component, kind);
+      return filer.createEffect
+        ? runEffect(() => filer.createEffect!(title, body, labels))
+        : invoke((signal) => filer.create(title, body, labels, signal));
+    },
+    comment: (issue: number, body: string) =>
+      filer.commentEffect
+        ? runEffect(() => filer.commentEffect!(issue, body))
+        : invoke((signal) => filer.comment(issue, body, signal)),
   };
 }
 
