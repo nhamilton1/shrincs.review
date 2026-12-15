@@ -134,7 +134,7 @@ const alt = "A signature scheme drawn as three procedures joined by four pieces 
         <tr role="row">
           <th role="rowheader" scope="row"><span class="fc-sq fc-sq--secret" aria-hidden="true"></span>{data.sk.name}</th>
           <td role="cell" data-th="In Bitcoin"><span>held by whoever may spend the coins</span></td>
-          <td role="cell" data-th="In SHRINCS"><span><span class="fc-num">{SK_BYTES} bytes</span>, plus a counter kept beside it</span></td>
+          <td role="cell" data-th="In SHRINCS"><span><span class="fc-num">{SK_BYTES} bytes</span>, plus a counter kept beside it for stateful signing only (stateless signing uses no counter)</span></td>
         </tr>
         <tr role="row">
           <th role="rowheader" scope="row"><span class="fc-sq" aria-hidden="true"></span>{data.pk.name}</th>

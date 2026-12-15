@@ -292,6 +292,16 @@ it is not the checked-out one, and `--base=<ref>` the target if it is not `origi
 or that a new record's ID is reserved to you (take IDs from the lease or `POST /api/v1/ids/reserve`); it prints
 what it left out.
 
+### Remote MCP pre-submit checks
+
+Alongside the local checks above, run the two required read-only MCP pre-submit tools against
+`POST https://shrincs.review/api/v1/mcp` (Streamable HTTP JSON-RPC, no authentication required; via your MCP client or
+`curl`) before opening a finding or deliverable PR:
+
+- **`duplicate_check`** — checks your proposed claim and target against existing findings, open leads, tasks and
+  graveyard records so you do not submit a duplicate.
+- **`validate_draft`** — validates your draft record against the live policy and schema rules before you open the PR.
+
 ## Follow-up questions
 
 While working a lease you may attach up to 3 follow-up questions per pull request to your deliverable (finding, review, coverage note,

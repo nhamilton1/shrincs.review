@@ -126,3 +126,15 @@ describe("the four components keep to the page's rules", () => {
     expect(css.match(avoided)?.[0]).toBeUndefined();
   });
 });
+
+describe("FigAnatomy.astro counter qualification", () => {
+  it("qualifies that the counter kept beside the secret key is for stateful signing only and not stateless signing", () => {
+    const src = read("FigAnatomy.astro");
+    const table = src.slice(src.indexOf('<table class="fan-table"'));
+    const skRow = table.slice(table.indexOf("{data.sk.name}"), table.indexOf("{data.pk.name}"));
+    expect(skRow).toContain("{SK_BYTES} bytes");
+    expect(skRow).toMatch(/stateful/i);
+    expect(skRow).toMatch(/stateless/i);
+    expect(skRow).toMatch(/counter/i);
+  });
+});
