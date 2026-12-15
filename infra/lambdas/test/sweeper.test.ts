@@ -199,6 +199,40 @@ describe("sweeper", () => {
     expect(logged).toEqual([["sweeper.check_runs_truncated", { pr: 2, head_sha: sha(2), pages: MAX_CHECK_RUN_PAGES, runs: 100 * MAX_CHECK_RUN_PAGES }]]);
   });
 
+  it("counts the age from the current failing streak, not from an earlier run that passed or only waited", async () => {
+    const now = Date.parse("2026-12-10T12:00:00Z");
+    const waiting = { summary: "```\nstatus: failure\nreasons: approval-required\nerrors: 0\nflags: 0\n```" };
+    const at = (n: number, id: number, conclusion: string, daysAgo: number, output?: { summary: string }) => ({ ...gate(n, conclusion, daysAgo, now), id, ...(output ? { output } : {}) });
+    const { deps, w } = setup({
+      discussions: [],
+      pulls: [
+        // Passed 10 days ago, red for the last hour: new failing work, left alone.
+        pull(1, "p/first", [], { checks: [at(1, 10, "success", 10), at(1, 11, "failure", 1 / 24)] }),
+        // Passed 10 days ago, red for 4 days: warned, not closed.
+        pull(2, "p/second", [], { checks: [at(2, 20, "success", 10), at(2, 21, "failure", 4), at(2, 22, "failure", 1 / 24)] }),
+        // Waited on approvals for 10 days, red on its own for an hour: left alone.
+        pull(3, "p/third", [], { checks: [at(3, 30, "failure", 10, waiting), at(3, 31, "failure", 1 / 24)] }),
+        // Red 12 days ago, passed 9 days ago, red again for 5 days: only the current streak counts, warned.
+        pull(4, "p/fourth", [], { checks: [at(4, 40, "failure", 12), at(4, 41, "success", 9), at(4, 42, "failure", 5), at(4, 43, "failure", 0.5)] }),
+      ],
+    }, { pageSize: 10 });
+    const r = await new Sweeper(deps).run();
+    expect(r.closed).toEqual([]);
+    expect(r.warned).toEqual([2, 4]);
+    expect(w.pulls.map((p) => p.labels.map((l) => l.name).includes("hygiene:stale-warning"))).toEqual([false, true, false, true]);
+  });
+
+  it("never closes as stale on a truncated run listing, but still warns", async () => {
+    const now = Date.parse("2026-12-10T12:00:00Z");
+    const { deps, w } = setup({ discussions: [], pulls: [pull(1, "p/first")] });
+    deps.log = () => {};
+    deps.github.listCheckRunsForRef = async (_ref, q) => Array.from({ length: 100 }, (_, i) => ({ ...gate(1, "failure", 9, now), id: 10_000 - (q.page - 1) * 100 - i }));
+    const r = await new Sweeper(deps).run();
+    expect(r.closed).toEqual([]);
+    expect(r.warned).toEqual([1]);
+    expect(w.pulls[0]!.closed).toBeUndefined();
+  });
+
   it("rechecks the deadline before closing and resumes from the same page", async () => {
     const now = Date.parse("2026-12-10T12:00:00Z");
     const { deps, w, state, calls } = setup({ discussions: [], pulls: [

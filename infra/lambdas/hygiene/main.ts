@@ -226,6 +226,9 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
           ? yield* reconcileQueueGateEffect(gh, event, loadDeps, checkpoint)
           : yield* loadDepsEffect().pipe(
               // Run as a Promise, as before, with the handler's Effect log events (e.g. `hygiene.comment_failed`) on `log`.
+              // The Promise boundary is kept on purpose: runPromise rejects with a squashed defect too, which
+              // `catch: e => e` turns into a failure that the Effect.catch below logs as hygiene.failed. Yielding the
+              // effect directly would let defects bypass that handler.
               Effect.flatMap((deps) => Effect.tryPromise({
                 try: () => Effect.runPromise(handleHygieneEffect(event, deps).pipe(Effect.provide(effectLogs))),
                 catch: (e) => e,

@@ -52,6 +52,16 @@ export function findingLabels(o: FindingOutcome): string[] {
   return l;
 }
 
+/**
+ * A completed gate run that failed for the PR's own work. A gate that fails only while it waits on approvals or
+ * open-PR quota is not broken work: it never makes a PR stale (issue 1131, tiers-5).
+ */
+function failsOnItsOwn(r: SweepCheckRun): boolean {
+  if (r.status !== "completed" || r.conclusion !== "failure") return false;
+  const reasons = /^reasons: (.*)$/m.exec(r.output?.summary ?? "")?.[1]?.split(", ").filter(Boolean) ?? [];
+  return !(reasons.length > 0 && reasons.every((x) => waitsOnOthers([x]) || x === "limit-open-prs"));
+}
+
 const FND_TITLE = /^(FND-\d{6,})\b/;
 
 export interface SweepResult {
@@ -177,30 +187,37 @@ export class Sweeper {
     const kind = KIND_LABEL[branchInfo?.kind ?? "deliverable"];
     if (kind) desired.push(kind);
 
-    // Staleness (§7.5): failing binding check and no push since the first gate run on this head. Every run is read,
-    // not only the latest: hygiene posts a new run on each re-evaluation, including the one this sweeper's own
+    // Staleness (§7.5): the binding check has failed, with no push, for N days. Every run on the head is read, not
+    // only the latest: hygiene posts a new run on each re-evaluation, including the one this sweeper's own
     // stale-warning label triggers, so the latest run alone would restart the clock and the close would never come.
     const listed: SweepCheckRun[] = [];
+    let truncated = false;
     for (let page = 1; ; page++) {
       const batch = yield* this.gh(() => this.d.github.listCheckRunsForRef(p.head.sha, { check_name: c.gateCheckName, per_page: CHECK_RUN_PAGE_SIZE, page }));
       listed.push(...batch);
       if (batch.length < CHECK_RUN_PAGE_SIZE) break;
       if (page >= MAX_CHECK_RUN_PAGES) {
-        // Bounded: the age then counts from the oldest run read, so it can only come out too young (no early close).
+        // GitHub does not document the order of `filter=all`, so the newest run may be among those not read: the
+        // PR may then be warned but is never closed as stale on this listing.
+        truncated = true;
         this.d.log("sweeper.check_runs_truncated", { pr: p.number, head_sha: p.head.sha, pages: page, runs: listed.length });
         break;
       }
     }
-    const runs = listed.filter((r) => r.head_sha === p.head.sha && r.app?.slug === c.gateAppSlug);
-    const newest = [...runs].sort((a, b) => b.id - a.id)[0];
-    // A gate that fails only while it waits on approvals or open-PR quota is not broken work: never close as stale (issue 1131, tiers-5).
-    const reasons = /^reasons: (.*)$/m.exec(newest?.output?.summary ?? "")?.[1]?.split(", ").filter(Boolean) ?? [];
-    const onlyWaitingOrCap = reasons.length > 0 && reasons.every((r) => waitsOnOthers([r]) || r === "limit-open-prs");
-    const failing = newest?.status === "completed" && newest.conclusion === "failure" && !onlyWaitingOrCap;
-    const since = Math.min(...runs.map((r) => Date.parse(r.started_at)).filter(Number.isFinite));
+    const runs = listed.filter((r) => r.head_sha === p.head.sha && r.app?.slug === c.gateAppSlug).sort((a, b) => b.id - a.id);
+    // The age is that of the current failing streak: the newest runs back to the last one that passed, was still
+    // running, or failed only while waiting on others. A gate that passed for days and has just turned red is new
+    // failing work, not stale work, and goes through the warning first.
+    const streak: SweepCheckRun[] = [];
+    for (const r of runs) {
+      if (!failsOnItsOwn(r)) break;
+      streak.push(r);
+    }
+    const failing = streak.length > 0;
+    const since = Math.min(...streak.map((r) => Date.parse(r.started_at)).filter(Number.isFinite));
     const age = failing && Number.isFinite(since) ? now - since : 0;
     let close: string | undefined;
-    if (!isMaintainerOrDraft && failing && age >= c.staleCloseDays * DAY_MS) close = "stale";
+    if (!isMaintainerOrDraft && failing && !truncated && age >= c.staleCloseDays * DAY_MS) close = "stale";
     else if (!isMaintainerOrDraft && failing && age >= c.staleWarnDays * DAY_MS) desired.push(STALE);
 
     // Merge conflicts (§7.5): attention, then close after N days.
