@@ -10,13 +10,29 @@ import { CachedSecretStore } from "../lib/aws/secrets.ts";
 import { BrokerTokenSource } from "../lib/broker-client.ts";
 import { DEFAULT_REPO, intEnv, makeLogger, readEnv, type Logger } from "../lib/env.ts";
 import { BaseBranchMissingError, GitHubClient } from "../lib/github.ts";
+import { HttpPortFailure, runHttpClient } from "../lib/http-attempt.ts";
 import type { FetchLike, FunctionInvoker, SecretStore, TokenSource } from "../lib/ports.ts";
 import { TaskApiClient } from "../lib/task-api.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
-import { HeadFileCache, HeadTrees, PeopleCache, StepTimes, TreeValidation, TrustedConfigLoader, makeGithubPort, makeTaskApiPort, validateMergeTree, type SnapshotPerson } from "./adapters.ts";
+import {
+  HeadFileCache,
+  HeadTrees,
+  PeopleCache,
+  StepTimes,
+  TreeValidation,
+  TrustedConfigLoader,
+  makeGithubPort,
+  makeTaskApiPort,
+  validateMergeTreeEffect,
+  type SnapshotPerson,
+} from "./adapters.ts";
 import { handleHygiene, PR_REEVALUATE, REVIEW_REEVALUATE, type HygieneDeps, type HygieneResult } from "./handler.ts";
 import type { QueueCheckpoint } from "./queue-attempt.ts";
-import { reconcileQueueEligibility, requireNativeQueueCi, reconcileQueueGate } from "./queue-gate.ts";
+import {
+  reconcileQueueEligibilityEffect,
+  reconcileQueueGateEffect,
+  requireNativeQueueCiEffect,
+} from "./queue-gate.ts";
 import { isQueueTip } from "./queue-identity.ts";
 import { isTrainVerdictRequest, trainVerdict, trainVerdictPrs, TRAIN_VERDICT_KIND, type TrainVerdictRequest, type TrainVerdictResult } from "./train-verdict.ts";
 
@@ -45,9 +61,19 @@ interface SqsEvent {
   Records: { messageId: string; body: string; eventSource?: string }[];
 }
 
-const isSqs = (e: unknown): e is SqsEvent => !!e && typeof e === "object" && Array.isArray((e as SqsEvent).Records);
+export type HygieneEvent = NormalizedEvent | SqsEvent | TrainVerdictRequest;
+export type HygieneHandlerOutput = HygieneResult | TrainVerdictResult | { batchItemFailures: { itemIdentifier: string }[] };
 
-export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
+const isSqs = (e: unknown): e is SqsEvent => !!e && typeof e === "object" && Array.isArray((e as SqsEvent).Records);
+const defaultTrustedLoad = TrustedConfigLoader.prototype.load;
+const defaultPeopleCacheGet = PeopleCache.prototype.get;
+
+/**
+ * Effect-native hygiene Lambda handler factory. Dispatches directly to `TrustedConfigLoader.loadEffect`,
+ * `PeopleCache.getEffect`, `validateMergeTreeEffect`, `requireNativeQueueCiEffect`, and `reconcileQueueGateEffect`
+ * with scoped `HeadTrees` cleanup on success, failure, and interruption.
+ */
+export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts): (event: HygieneEvent) => Effect.Effect<HygieneHandlerOutput, unknown> {
   const verifyCi = cfg.VERIFY_MERGE_GROUP_CI === "true";
   if (cfg.VERIFY_MERGE_GROUP_CI !== undefined && !verifyCi && cfg.VERIFY_MERGE_GROUP_CI !== "false") {
     throw new Error("hygiene: invalid VERIFY_MERGE_GROUP_CI");
@@ -78,30 +104,48 @@ export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
   // 01 REQ-762: hygiene owns 55% of 5,000/h; one invocation may use at most this many calls.
   const budget = intEnv(cfg.GITHUB_CALL_BUDGET, 120, 10, 2000);
 
+  const loadTrustedEffect = (gh: GitHubClient) =>
+    trustedLoader.load === defaultTrustedLoad
+      ? trustedLoader.loadEffect(gh)
+      : Effect.tryPromise({ try: () => trustedLoader.load(gh), catch: (e) => e });
+
+  const readPeopleEffect = (waits: readonly number[]) =>
+    people.get === defaultPeopleCacheGet
+      ? people.getEffect(api, timedSleep, waits)
+      : Effect.tryPromise({ try: () => people.get(api, timedSleep, waits), catch: (e) => e });
+
   // Merge-train verdict (ADR 5098): a synchronous invoke from the train host's role (the only other principal the
   // function's resource policy allows). The merge-group evaluation without writing anything.
-  async function verdict(req: TrainVerdictRequest): Promise<TrainVerdictResult> {
-    if (req.repo !== cfg.CONTENT_REPO || typeof req.delivery !== "string") throw new Error("train.verdict: wrong repository");
-    const prs = trainVerdictPrs(req);
-    const steps = times = new StepTimes();
-    const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
-    const trees = new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles);
-    // Evaluated as a merge group (head files always read, no open-PR count), never as a queue tip.
-    const ev: NormalizedEvent = {
-      kind: TRAIN_VERDICT_KIND, delivery: req.delivery.replace(/[^A-Za-z0-9-]/g, "-").slice(0, 80), repo: cfg.CONTENT_REPO,
-      sender: { id: null, login: null }, merge_group: { head_sha: prs[0]!.head_sha, head_ref: "refs/heads/merge-train" },
-    };
-    try {
-      const trusted = await trustedLoader.load(gh);
-      const res = await trainVerdict({
-        policy: trusted.policy,
-        orchestratorBotUserId: cfg.ORCHESTRATOR_BOT_USER_ID,
-        isQueueTip: async () => false,
-        github: makeGithubPort(gh, trees, trusted, ev),
-        api: makeTaskApiPort(api, gh, people, trusted, ev, timedSleep),
-        validateTree: async () => [],
-        repoUrl: `https://github.com/${cfg.CONTENT_REPO}`,
-      }, prs);
+  const verdictEffect = Effect.fn("hygiene.trainVerdict")(
+    function* (req: TrainVerdictRequest) {
+      if (req.repo !== cfg.CONTENT_REPO || typeof req.delivery !== "string") {
+        return yield* Effect.fail(new Error("train.verdict: wrong repository"));
+      }
+      const prs = yield* Effect.try({ try: () => trainVerdictPrs(req), catch: (e) => e });
+      const steps = times = new StepTimes();
+      const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
+      const trees = yield* Effect.acquireRelease(
+        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles)),
+        (t) => Effect.sync(() => t.cleanup()),
+      );
+      // Evaluated as a merge group (head files always read, no open-PR count), never as a queue tip.
+      const ev: NormalizedEvent = {
+        kind: TRAIN_VERDICT_KIND, delivery: req.delivery.replace(/[^A-Za-z0-9-]/g, "-").slice(0, 80), repo: cfg.CONTENT_REPO,
+        sender: { id: null, login: null }, merge_group: { head_sha: prs[0]!.head_sha, head_ref: "refs/heads/merge-train" },
+      };
+      const trusted = yield* loadTrustedEffect(gh);
+      const res = yield* Effect.tryPromise({
+        try: () => trainVerdict({
+          policy: trusted.policy,
+          orchestratorBotUserId: cfg.ORCHESTRATOR_BOT_USER_ID,
+          isQueueTip: async () => false,
+          github: makeGithubPort(gh, trees, trusted, ev),
+          api: makeTaskApiPort(api, gh, people, trusted, ev, timedSleep),
+          validateTree: async () => [],
+          repoUrl: `https://github.com/${cfg.CONTENT_REPO}`,
+        }, prs),
+        catch: (e) => e,
+      });
       log.info("hygiene.train-verdict", {
         delivery: ev.delivery, prs: prs.length,
         passed: res.verdicts.filter((v) => v.conclusion === "success").length,
@@ -110,18 +154,88 @@ export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
         github_calls: gh.used, step_ms: steps.report(),
       });
       return res;
-    } finally {
-      trees.cleanup();
-    }
-  }
+    },
+    Effect.scoped,
+  );
 
-  return async (event: NormalizedEvent | SqsEvent | TrainVerdictRequest): Promise<HygieneResult | TrainVerdictResult | { batchItemFailures: { itemIdentifier: string }[] }> => {
+  const runNormalizedEventEffect = Effect.fn("hygiene.handleNormalizedEvent")(
+    function* (event: NormalizedEvent) {
+      const steps = times = new StepTimes();
+      const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
+      const trees = yield* Effect.acquireRelease(
+        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles)),
+        (t) => Effect.sync(() => t.cleanup()),
+      );
+      return yield* Effect.gen(function* () {
+        if (event.merge_group && event.kind !== "merge_group.checks_requested") return { evaluated: [], closed: [], intake: [] };
+        if (event.workflow_run && !checkpoint) return { evaluated: [], closed: [], intake: [] };
+        if (event.merge_group && !verifyCi) yield* requireNativeQueueCiEffect(gh);
+        // Queue notifications must fence older attempts even when policy is unavailable.
+        const loadDepsEffect = Effect.fn("hygiene.loadDeps")(function* (): Effect.fn.Return<HygieneDeps, unknown> {
+          const trusted = yield* loadTrustedEffect(gh);
+          return {
+            policy: trusted.policy,
+            orchestratorBotUserId: cfg.ORCHESTRATOR_BOT_USER_ID,
+            isQueueTip: (sha: string) => isQueueTip(gh, sha),
+            reconcileQueueEligibility: checkpoint
+              ? (pr, revoke) => runHttpClient(reconcileQueueEligibilityEffect(gh, pr, checkpoint, revoke))
+              : undefined,
+            github: makeGithubPort(gh, trees, trusted, event),
+            api: makeTaskApiPort(api, gh, people, trusted, event, timedSleep),
+            validateTree: (pr, paths, groupSha, authorTiers) => runHttpClient(Effect.gen(function* () {
+              // Snapshot tiers for every person (cached), then the author's live tier on top (issue 2890).
+              const tiers = new Map<number, Tier>();
+              const snapshot = yield* readPeopleEffect([]).pipe(
+                Effect.catch(() => Effect.succeed(new Map<number, SnapshotPerson>())),
+              );
+              for (const [id, p] of snapshot) tiers.set(id, p.tier);
+              if (authorTiers) for (const [id, t] of authorTiers) tiers.set(id, t);
+              return yield* validateMergeTreeEffect(gh, trees, trusted, pr, paths, {
+                groupSha,
+                sleep: timedSleep,
+                tiers: tiers.size > 0 ? tiers : undefined,
+                memo: treeValidation,
+              });
+            })),
+            repoUrl: `https://github.com/${cfg.CONTENT_REPO}`,
+          };
+        });
+        const loadDeps = () => runHttpClient(loadDepsEffect());
+        const res = checkpoint && (event.merge_group || event.workflow_run)
+          ? yield* reconcileQueueGateEffect(gh, event, loadDeps, checkpoint)
+          : yield* loadDepsEffect().pipe(
+              Effect.flatMap((deps) => Effect.tryPromise({ try: () => handleHygiene(event, deps), catch: (e) => e })),
+            );
+        log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, github_calls: gh.used, step_ms: steps.report(), record_cache: { ...treeValidation.records.stats }, rate_limit: gh.rateLimit, calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
+        return res;
+      }).pipe(
+        Effect.catch((raw): Effect.Effect<HygieneResult, unknown> => {
+          const e = raw instanceof HttpPortFailure ? raw.cause : raw;
+          if (e instanceof BaseBranchMissingError) {
+            // No trusted policy/roster to evaluate against until main exists. Expected before the first push; finishing
+            // cleanly avoids a FunctionError and two async retries per event. Nothing is labelled or closed.
+            log.warn("hygiene.base-missing", { delivery: event.delivery, kind: event.kind, pr: event.pr?.number ?? null, branch: e.branch, status: e.status, github_calls: gh.used });
+            return Effect.succeed({ evaluated: [], closed: [], intake: [], skipped: "base-missing" });
+          }
+          log.error("hygiene.failed", { delivery: event.delivery, kind: event.kind, error: e, github_calls: gh.used, step_ms: steps.report(), calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
+          return Effect.fail(raw); // async invoke: Lambda retries, then the reconciler's sweep catches up (REQ-741)
+        }),
+      );
+    },
+    Effect.scoped,
+  );
+
+  return Effect.fn("hygiene.handleEvent")(function* (
+    event: HygieneEvent,
+  ): Effect.fn.Return<HygieneHandlerOutput, unknown> {
     if (isSqs(event)) {
       log.warn("hygiene.sqs-ignored", { records: event.Records.length });
       return { batchItemFailures: [] };
     }
-    if (isTrainVerdictRequest(event)) return verdict(event);
-    if (!event || typeof event.kind !== "string" || typeof event.delivery !== "string") throw new Error("hygiene: not a normalized event");
+    if (isTrainVerdictRequest(event)) return yield* verdictEffect(event);
+    if (!event || typeof event.kind !== "string" || typeof event.delivery !== "string") {
+      return yield* Effect.fail(new Error("hygiene: not a normalized event"));
+    }
     if (event.repo !== null && event.repo !== cfg.CONTENT_REPO) {
       log.info("hygiene.other-repo", { delivery: event.delivery });
       return { evaluated: [], closed: [], intake: [] };
@@ -138,56 +252,18 @@ export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
       && event.kind !== "pull_request.closed" && !PR_REEVALUATE.test(event.kind)) {
       return { evaluated: [], closed: [], intake: [] };
     }
-    const steps = times = new StepTimes();
-    const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
-    const trees = new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles);
-    try {
-      if (event.merge_group && event.kind !== "merge_group.checks_requested") return { evaluated: [], closed: [], intake: [] };
-      if (event.workflow_run && !checkpoint) return { evaluated: [], closed: [], intake: [] };
-      if (event.merge_group && !verifyCi) await requireNativeQueueCi(gh);
-      // Queue notifications must fence older attempts even when policy is unavailable.
-      const loadDeps = async (): Promise<HygieneDeps> => {
-        const trusted = await trustedLoader.load(gh);
-        return {
-          policy: trusted.policy,
-          orchestratorBotUserId: cfg.ORCHESTRATOR_BOT_USER_ID,
-          isQueueTip: (sha: string) => isQueueTip(gh, sha),
-          reconcileQueueEligibility: checkpoint ? (pr, revoke) => reconcileQueueEligibility(gh, pr, checkpoint, revoke) : undefined,
-          github: makeGithubPort(gh, trees, trusted, event),
-          api: makeTaskApiPort(api, gh, people, trusted, event, timedSleep),
-          validateTree: async (pr, paths, groupSha, authorTiers) => {
-            // Snapshot tiers for every person (cached), then the author's live tier on top (issue 2890).
-            const tiers = new Map<number, Tier>();
-            for (const [id, p] of await people.get(api, timedSleep, []).catch(() => new Map<number, SnapshotPerson>())) tiers.set(id, p.tier);
-            if (authorTiers) for (const [id, t] of authorTiers) tiers.set(id, t);
-            return validateMergeTree(gh, trees, trusted, pr, paths, { groupSha, sleep: timedSleep, tiers: tiers.size > 0 ? tiers : undefined, memo: treeValidation });
-          },
-          repoUrl: `https://github.com/${cfg.CONTENT_REPO}`,
-        };
-      };
-      const res = checkpoint && (event.merge_group || event.workflow_run)
-        ? await reconcileQueueGate(gh, event, loadDeps, checkpoint)
-        : await handleHygiene(event, await loadDeps());
-      log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, github_calls: gh.used, step_ms: steps.report(), record_cache: { ...treeValidation.records.stats }, rate_limit: gh.rateLimit, calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
-      return res;
-    } catch (e) {
-      if (e instanceof BaseBranchMissingError) {
-        // No trusted policy/roster to evaluate against until main exists. Expected before the first push; finishing
-        // cleanly avoids a FunctionError and two async retries per event. Nothing is labelled or closed.
-        log.warn("hygiene.base-missing", { delivery: event.delivery, kind: event.kind, pr: event.pr?.number ?? null, branch: e.branch, status: e.status, github_calls: gh.used });
-        return { evaluated: [], closed: [], intake: [], skipped: "base-missing" };
-      }
-      log.error("hygiene.failed",{ delivery: event.delivery, kind: event.kind, error: e, github_calls: gh.used, step_ms: steps.report(), calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
-      throw e; // async invoke: Lambda retries, then the reconciler's sweep catches up (REQ-741)
-    } finally {
-      trees.cleanup();
-    }
-  };
+    return yield* runNormalizedEventEffect(event);
+  });
+}
+
+export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
+  const handleEventEffect = makeHygieneHandlerEffect(cfg, ports);
+  return (event: HygieneEvent): Promise<HygieneHandlerOutput> => runHttpClient(handleEventEffect(event));
 }
 
 let cached: ReturnType<typeof makeHygieneHandler> | undefined;
 
-export async function handler(event: NormalizedEvent | SqsEvent | TrainVerdictRequest) {
+export async function handler(event: HygieneEvent) {
   cached ??= makeHygieneHandler(configFromEnv(), { secrets: new CachedSecretStore(), invoker: new LambdaInvoker() });
   return cached(event);
 }
