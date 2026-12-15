@@ -241,7 +241,16 @@ export function tierException(ctx: Ctx, id: number): TierException | undefined {
 /** Entry-bar keys stored in tier_inputs by entryBar(), as written there. */
 const ENTRY_KEYS = new Set(["account_age_days", "contributions", "distinct_months", "window_days", "entry_bar_met"]);
 
-function applyTierRefresh(
+interface ComputedTierRefresh {
+  prior: string;
+  tier: Tier;
+  inputs: Record<string, unknown>;
+  nextInputs: string;
+  needsWrite: boolean;
+  exceptionAudit: Parameters<typeof appendAudit>[1] | null;
+}
+
+function computeTierRefresh(
   ctx: Ctx,
   p: PersonRow,
   now: Date,
@@ -250,7 +259,7 @@ function applyTierRefresh(
   entryInputs: Record<string, number | string | boolean> | undefined,
   requestId: string,
   skipUnchangedWrite: boolean,
-): { prior: string; tier: Tier; inputs: Record<string, unknown> } {
+): ComputedTierRefresh {
   const stored = parseJson<Record<string, unknown>>(p.tier_inputs, {});
   const entry = entryInputs ?? reevaluateEntry(ctx, p, Object.fromEntries(Object.entries(stored).filter(([k]) => ENTRY_KEYS.has(k))), now);
   const computed = computeTier(ctx, entry.entry_bar_met === true, proj);
@@ -259,27 +268,20 @@ function applyTierRefresh(
   const exception = ex ? { tier: ex.tier, issue: ex.issue, expires: ex.expires, granted_by: ex.granted_by } : false;
   const inputs = { ...entry, ...proj, computed_tier: computed, exception };
   const nextInputs = JSON.stringify(inputs);
-  if (!skipUnchangedWrite || p.tier !== tier || p.tier_inputs !== nextInputs || p.tier_checked_at === null) {
-    runSqlSync(
-      ctx.db,
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        yield* sql`UPDATE people SET tier = ${tier}, tier_inputs = ${nextInputs}, tier_checked_at = ${nowIso}, updated_at = ${nowIso} WHERE id = ${p.id}`;
-      }),
-    );
-  }
+  const needsWrite = !skipUnchangedWrite || p.tier !== tier || p.tier_inputs !== nextInputs || p.tier_checked_at === null;
   const before = stored.exception && typeof stored.exception === "object" ? (stored.exception as { tier: string; issue: number; expires: string }) : null;
   const key = (e: { tier: string; issue: number; expires: string } | null) => (e ? `${e.tier}|${e.issue}|${e.expires}` : "");
+  let exceptionAudit: Parameters<typeof appendAudit>[1] | null = null;
   if (key(before) !== key(ex ?? null)) {
     const op = !before ? "applied" : !ex ? "expired" : "changed";
-    appendAudit(ctx.db, {
+    exceptionAudit = {
       at: nowIso, actor: "system:tiers", op: `person.tier-exception.${op}`, object: `u${p.id}`,
       prior_state: before ? before.tier : null, new_state: ex ? ex.tier : computed,
       reason: ex ? `exception issue #${ex.issue}, expires ${ex.expires}` : `exception issue #${before?.issue} expired ${before?.expires}; computed tier applies`,
       request_id: requestId, data: { exception: ex ?? null, prior_exception: before, computed_tier: computed },
-    });
+    };
   }
-  return { prior: p.tier, tier, inputs };
+  return { prior: p.tier, tier, inputs, nextInputs, needsWrite, exceptionAudit };
 }
 
 /**
@@ -289,7 +291,19 @@ function applyTierRefresh(
 export function refreshTier(ctx: Ctx, id: number, entryInputs?: Record<string, number | string | boolean>, requestId = "system"): { prior: string; tier: Tier; inputs: Record<string, unknown> } {
   const p = requirePerson(ctx, id);
   const now = ctx.now();
-  return applyTierRefresh(ctx, p, now, iso(now), projectInputs(ctx, id, now), entryInputs, requestId, false);
+  const nowIso = iso(now);
+  const r = computeTierRefresh(ctx, p, now, nowIso, projectInputs(ctx, id, now), entryInputs, requestId, false);
+  if (r.needsWrite) {
+    runSqlSync(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE people SET tier = ${r.tier}, tier_inputs = ${r.nextInputs}, tier_checked_at = ${nowIso}, updated_at = ${nowIso} WHERE id = ${p.id}`;
+      }),
+    );
+  }
+  if (r.exceptionAudit) appendAudit(ctx.db, r.exceptionAudit);
+  return { prior: r.prior, tier: r.tier, inputs: r.inputs };
 }
 
 const EMPTY_LEDGER: readonly LedgerInputRow[] = [];
@@ -327,14 +341,34 @@ export function refreshAllTiers(ctx: Ctx, requestId: string): number {
   const now = ctx.now();
   const nowIso = iso(now);
   const since30 = iso(new Date(now.getTime() - 30 * DAY));
+  const updates: { id: number; tier: Tier; nextInputs: string }[] = [];
+  const audits: Parameters<typeof appendAudit>[1][] = [];
   let changed = 0;
   for (const p of people) {
     const proj = computeProjectInputs(ledgerByPerson.get(p.id) ?? EMPTY_LEDGER, reviewsByPerson.get(p.id) ?? EMPTY_REVIEWS, since30);
-    const t = applyTierRefresh(ctx, p, now, nowIso, proj, undefined, requestId, true);
+    const t = computeTierRefresh(ctx, p, now, nowIso, proj, undefined, requestId, true);
+    if (t.needsWrite) updates.push({ id: p.id, tier: t.tier, nextInputs: t.nextInputs });
+    if (t.exceptionAudit) audits.push(t.exceptionAudit);
     if (t.prior !== t.tier) {
       changed++;
-      appendAudit(ctx.db, { at: nowIso, actor: "system:tier", op: "person.tier", object: `u${p.id}`, prior_state: t.prior, new_state: t.tier, reason: "import", request_id: requestId, data: { inputs: t.inputs } });
+      audits.push({ at: nowIso, actor: "system:tier", op: "person.tier", object: `u${p.id}`, prior_state: t.prior, new_state: t.tier, reason: "import", request_id: requestId, data: { inputs: t.inputs } });
     }
+  }
+  if (updates.length > 0 || audits.length > 0) {
+    tx(ctx.db, () => {
+      if (updates.length > 0) {
+        runSqlSync(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            for (const u of updates) {
+              yield* sql`UPDATE people SET tier = ${u.tier}, tier_inputs = ${u.nextInputs}, tier_checked_at = ${nowIso}, updated_at = ${nowIso} WHERE id = ${u.id}`;
+            }
+          }),
+        );
+      }
+      for (const a of audits) appendAudit(ctx.db, a);
+    });
   }
   return changed;
 }
