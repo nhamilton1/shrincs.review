@@ -423,6 +423,13 @@ describe("hygiene re-evaluates on review events", () => {
     expect(await run(42, 3104223)).toBe(false); // a contributor's platform PR, approved by a new maintainer
   });
 
+  it("fails closed: when the approvers lookup fails (e.g. the people read), no approval counts", async () => {
+    const { deps, calls } = platformPr(true);
+    deps.api.approvers = async () => { throw new Error("people snapshot unavailable"); };
+    expect((await handleHygiene(review("submitted", "approved"), deps)).evaluated).toEqual([5]);
+    expect(reasons(calls.checks[0])).toContain("platform-approval-required");
+  });
+
   it("dismissing the approval re-evaluates too (the reason comes back)", async () => {
     const { deps, calls } = platformPr(false);
     await handleHygiene(review("dismissed", "dismissed"), deps);

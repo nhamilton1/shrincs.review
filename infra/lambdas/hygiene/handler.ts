@@ -172,6 +172,8 @@ const verifyReview = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetai
 });
 
 const TEXT = /\.(?:md|ya?ml|json|txt|lean|v|toml|csv)$/;
+/** Head and base file reads in flight at once: the same GitHub calls as reading one at a time, sooner. */
+const FILE_READ_CONCURRENCY = 4;
 
 /**
  * Evaluate the current PR head without writing checks, labels or intake events. Path rules use the PR's own diff;
@@ -206,12 +208,12 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
     }
   }
   const changed = files.filter((f) => f.status !== "removed");
+  // Same reads as one at a time, a few in flight; records are built in file order afterwards.
+  const headTexts = yield* Effect.forEach(changed.filter((f) => TEXT.test(f.path)), (f) =>
+    Effect.map(port(() => gh.readFile(pr.head_sha, f.path)), (t) => [f.path, t] as const),
+  { concurrency: FILE_READ_CONCURRENCY });
   const contents: Record<string, string> = {};
-  for (const f of changed) {
-    if (!TEXT.test(f.path)) continue;
-    const t = yield* port(() => gh.readFile(pr.head_sha, f.path));
-    if (t !== undefined) contents[f.path] = t;
-  }
+  for (const [path, t] of headTexts) if (t !== undefined) contents[path] = t;
   let baseContents: Record<string, string> | undefined;
   const parsedBranch = parseBranch(pr.head_ref);
   if (!maintainer && gh.readBaseFile) {
@@ -223,11 +225,11 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
       if (f.status === "modified" && f.path.endsWith(".md") && !f.path.startsWith("people/")) basePaths.add(f.path);
     }
     if (basePaths.size > 0) {
+      const baseTexts = yield* Effect.forEach([...basePaths], (bp) =>
+        Effect.map(port(() => gh.readBaseFile!(number, bp)), (bt) => [bp, bt] as const),
+      { concurrency: FILE_READ_CONCURRENCY });
       baseContents = {};
-      for (const bp of basePaths) {
-        const bt = yield* port(() => gh.readBaseFile!(number, bp));
-        if (bt !== undefined) baseContents[bp] = bt;
-      }
+      for (const [bp, bt] of baseTexts) if (bt !== undefined) baseContents[bp] = bt;
     }
   }
   // After the contents: a review PR may name its lease only in the review record it adds.

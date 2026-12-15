@@ -904,6 +904,26 @@ describe("hygiene main", () => {
     expect(() => configFromEnv({ ...env, READ_BROKER_FUNCTION_NAME: "" })).not.toThrow();
   });
 
+  it("logs hygiene.people_read_failed when tree validation falls back to default tiers", async () => {
+    const gh = github({});
+    const api = taskApi(true);
+    const peopleDown = (r: FakeRequest) =>
+      r.url.origin === API && (r.url.pathname === "/internal/people" || r.url.pathname === "/api/v1/snapshot")
+        ? jsonResponse({ error: "unavailable" }, 503)
+        : api.route(r);
+    const warned: Record<string, unknown>[] = [];
+    const logger = { ...quiet, warn(msg: string, fields: Record<string, unknown>) { warned.push({ msg, ...fields }); } };
+    const broker = new FakeInvoker({ "shrincs-review-broker-hygiene": () => ({ token: "ghs_hygiene", expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: {} }) });
+    const h = makeHygieneHandler(configFromEnv(env),
+      { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: broker, fetch: fakeFetch(gh.route, peopleDown), sleep: async () => {}, scratchDir: mkdtempSync(join(tmpdir(), "hyg-")), logger });
+    // The gate still runs (the stricter default applies); the fallback is no longer silent.
+    expect(await h(prEvent())).toMatchObject({ evaluated: [5] });
+    expect(gh.checks).toHaveLength(1);
+    expect(warned.filter((l) => l.msg === "hygiene.people_read_failed")).toEqual([
+      expect.objectContaining({ delivery: "4f6c1d7e-0000-1111-2222-333344445555", kind: "pull_request.opened", pr: 5, step: "validate_tree", fallback: "default-tier", error: expect.stringMatching(/503/) }),
+    ]);
+  });
+
   it("evaluates a leased finding PR end to end: trusted policy from main, head tarball, check run, labels, signed intake", async () => {
     const s = setup();
     const r = await s.h(prEvent());

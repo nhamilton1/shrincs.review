@@ -94,6 +94,33 @@ describe("hygiene approvers port", () => {
     await expect(broken.approvers(31, [1102], { author: 1101, commits: [] })).rejects.toThrow(/401/);
   });
 
+  it("fails closed when the people read fails: a co-author named only by login is never dropped", async () => {
+    // The fake API marks exactly the co-authors it is sent as involved, as the real one does.
+    const sent: number[][] = [];
+    const api = {
+      approverInvolvement: async (q: { approvers: number[]; co_authors: number[] }) => {
+        sent.push(q.co_authors);
+        return { approvers: q.approvers.map((user_id) => ({ user_id, tier: "T3", involved: q.co_authors.includes(user_id) })) };
+      },
+    } as unknown as TaskApiClient;
+    const trusted = { sha: "x", policy, governance: { maintainers: [], badges: [], exceptions: [], conflicts: [] } } as unknown as TrustedConfig;
+    const portWith = (people: PeopleCache) => makeTaskApiPort(api, { repo: "shrincsnet/shrincs.review" } as GitHubClient, people, trusted, { delivery: "d-2" } as NormalizedEvent);
+    // 1003 co-authored the PR; the trailer has no noreply ID, so only the people snapshot resolves the login.
+    const commits = [{ message: trailers("Co-authored-by: t3b <t3b@example.org>\n") }];
+
+    const up = new PeopleCache();
+    up.get = async () => new Map<number, SnapshotPerson>([[1002, { id: 1002, login: "t3a", tier: "T3" }], [1003, { id: 1003, login: "t3b", tier: "T3" }]]);
+    const resolved = await portWith(up).approvers(30, [1002, 1003], { author: 1001, commits });
+    expect(resolved.map((a) => [a.user_id, a.involved])).toEqual([[1002, false], [1003, true]]);
+    expect(evaluateGate(taskPr(resolved.map((a) => ({ ...a, maintainer: false }))), policy).reasons).toContain("approval-required");
+
+    // The read fails: the port must fail too (the handler then counts no approval), never answer with 1003 uninvolved.
+    const down = new PeopleCache();
+    down.get = async () => { throw new Error("people snapshot unavailable"); };
+    await expect(portWith(down).approvers(30, [1002, 1003], { author: 1001, commits })).rejects.toThrow(/people snapshot unavailable/);
+    expect(sent).toEqual([[1003]]);
+  });
+
   it("holders of the lease linked to the PR are involved", async () => {
     const env = makeEnv();
     const t = await person(env, 1201, "holder");

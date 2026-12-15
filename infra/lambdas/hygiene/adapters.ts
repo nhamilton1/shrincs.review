@@ -989,7 +989,9 @@ export function makeTaskApiPort(api: TaskApiClient, gh: GitHubClient, people: Pe
       const all = yield* readPeopleEffect();
       return ids.map((id) => ({ user_id: id, tier: all.get(id)?.tier ?? "T0", involved: !maintainers.has(id) }));
     }
-    const snapshot = yield* readPeopleEffect().pipe(Effect.catch(() => Effect.succeed(new Map<number, SnapshotPerson>())));
+    // No fallback to an empty snapshot: co-authors named only by login would go unresolved and an approver who
+    // co-authored the PR would count as uninvolved. A failed read propagates and the handler counts nothing.
+    const snapshot = yield* readPeopleEffect();
     const co = coAuthorIds(subject.commits, snapshot);
     // REQ-813 / ADR 5014: tier + involvement from the Task API. Errors propagate; the handler then counts nothing.
     const r = yield* port(() => api.approverInvolvement({ pr, author: subject.author, approvers: ids, co_authors: co.filter((id) => id !== subject.author) }));

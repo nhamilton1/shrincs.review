@@ -4,6 +4,8 @@
 // SQS records reaching this function are logged and acknowledged.
 import type { Tier } from "../../../checker/src/model.ts";
 import * as Effect from "effect/Effect";
+import * as EffectLogger from "effect/Logger";
+import * as References from "effect/References";
 import { LambdaInvoker } from "../lib/aws/lambda.ts";
 import { S3ObjectStore } from "../lib/aws/s3.ts";
 import { CachedSecretStore } from "../lib/aws/secrets.ts";
@@ -81,6 +83,15 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
   if (verifyCi && !cfg.QUEUE_CI_BUCKET) throw new Error("hygiene: missing QUEUE_CI_BUCKET");
   const checkpoint = verifyCi ? { bucket: cfg.QUEUE_CI_BUCKET!, store: ports.queueStore ?? new S3ObjectStore() } : undefined;
   const log = ports.logger ?? makeLogger({ fn: "hygiene" });
+  // Effect log events go to the same JSON lines as `log` (message as `msg`, annotations as fields).
+  const effectLogs = EffectLogger.layer([EffectLogger.make(({ logLevel, message, fiber }) => {
+    const msg = (Array.isArray(message) ? message : [message]).map(String).join(" ");
+    const fields = fiber.getRef(References.CurrentLogAnnotations);
+    if (logLevel === "Fatal" || logLevel === "Error") log.error(msg, fields);
+    else if (logLevel === "Warn") log.warn(msg, fields);
+    else if (logLevel === "Info") log.info(msg, fields);
+    else log.debug(msg, fields);
+  })]);
   const tokens = ports.tokens ?? new BrokerTokenSource(ports.invoker, cfg.BROKER_FUNCTION_NAME);
   // Reads go through a second broker when one is configured (another App's installation, so another hourly limit).
   // Check runs, comments and every other write stay on `tokens`: Ruleset M accepts `shrincs-gate` only from that App.
@@ -185,8 +196,18 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
             validateTree: (pr, paths, groupSha, authorTiers) => runHttpClient(Effect.gen(function* () {
               // Snapshot tiers for every person (cached), then the author's live tier on top (issue 2890).
               const tiers = new Map<number, Tier>();
+              // Without the snapshot everyone but the author gets the stricter T1 default (fails closed), visibly.
               const snapshot = yield* readPeopleEffect([]).pipe(
-                Effect.catch(() => Effect.succeed(new Map<number, SnapshotPerson>())),
+                Effect.catch((error) =>
+                  Effect.logWarning("hygiene.people_read_failed").pipe(
+                    Effect.annotateLogs({
+                      delivery: event.delivery, kind: event.kind, pr: pr.number, step: "validate_tree",
+                      fallback: "default-tier", error: error instanceof Error ? error.message : String(error),
+                    }),
+                    Effect.provide(effectLogs),
+                    Effect.as(new Map<number, SnapshotPerson>()),
+                  ),
+                ),
               );
               for (const [id, p] of snapshot) tiers.set(id, p.tier);
               if (authorTiers) for (const [id, t] of authorTiers) tiers.set(id, t);
