@@ -721,6 +721,45 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(r.candidates).toBe(0);
   });
 
+  it("remembers when the last complete scan started, but not a held cycle's or a scan cut short by the budget floor", async () => {
+    setup([1]);
+    const startMs = Date.parse("2026-12-15T12:00:00Z");
+    let rate: RateLimit | undefined;
+    let morePages = false;
+    const ghLayer = fakeGitHubLayer(() => [pull(1)], {
+      get lastRate() {
+        return rate;
+      },
+      graphql: (query) =>
+        query.includes("pullRequests(states: OPEN")
+          ? { repository: { pullRequests: { pageInfo: { hasNextPage: morePages, endCursor: "c" }, nodes: [pull(1)] } } }
+          : { repository: { mergeQueue: null } },
+    });
+    const layer = makeTrainLayer(cfg("dry-run", { minGraphqlRemaining: 3000 }), ghLayer).pipe(Layer.merge(TestClock.layer()));
+    const seen = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const seen: number[] = [yield* t.lastScanAt()];
+        yield* TestClock.setTime(startMs);
+        rate = { cost: 1, remaining: 2000, resetAt: "2999-01-01T00:00:00Z" };
+        yield* t.cycle(); // held: no scan
+        seen.push(yield* t.lastScanAt());
+        rate = { cost: 1, remaining: 2000, resetAt: "2000-01-01T00:00:00Z" };
+        morePages = true;
+        yield* t.cycle(); // the scan stops at the floor after one page
+        seen.push(yield* t.lastScanAt());
+        rate = undefined;
+        morePages = false;
+        yield* TestClock.setTime(startMs + 60_000);
+        yield* t.cycle();
+        seen.push(yield* t.lastScanAt());
+        return seen;
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(seen).toEqual([0, 0, 0, startMs + 60_000]);
+  });
+
   it("refuses live mode without the hygiene verdict", async () => {
     setup([]);
     const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => []), { verdict: null });

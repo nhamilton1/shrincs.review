@@ -239,26 +239,45 @@ export function prsFromEvents(
   return [...out].filter((x) => Number.isSafeInteger(x) && x > 0);
 }
 
-/** Receives per drain: about 100 messages a pass, roughly 11k an hour against the 2–4.7k sent. */
+/** Fresh messages per drain: what this many full receives hold (100), so the refreshes cost what they did. */
 export const MAX_RECEIVES = 10;
+/** Receives per drain in any case: up to 1,000 messages, the stale ones deleted unread. */
+export const MAX_STALE_RECEIVES = 100;
 /** Stop receiving after this long, well inside the queue's 60 s visibility timeout. */
 const DRAIN_BUDGET_MS = 30_000;
+/** Slack for GitHub serving a change a little after its webhook: a message this close to the scan stays fresh. */
+export const STALE_MARGIN_MS = 60_000;
 
 /**
- * Drain the events queue: receive until a short batch, MAX_RECEIVES or the time budget, refresh each named PR once,
- * then delete. Deleting only after the refresh keeps delivery at least once: a failed refresh leaves the messages.
+ * Drain the events queue. A message sent before `scannedFromMs` (the start of the last complete scan, less
+ * STALE_MARGIN_MS) is stale: that scan already read its PR, so it is deleted unread. The rest are fresh: each named PR
+ * is refreshed once, then those messages are deleted, so a failed refresh leaves them on the queue (at least once).
+ * Receiving stops at a short batch, the time budget, MAX_RECEIVES * 10 fresh messages or MAX_STALE_RECEIVES receives.
+ * Only fresh messages cost GraphQL, so a stale backlog drains up to 1,000 a pass for no more than before.
  */
-export const drainEvents = Effect.fn("TrainHost.drainEvents")(function* (url: string, firstWaitSeconds: number) {
+export const drainEvents = Effect.fn("TrainHost.drainEvents")(function* (
+  url: string,
+  firstWaitSeconds: number,
+  scannedFromMs: number,
+) {
   const aws = yield* TrainAws.Service;
   const train = yield* Train.Service;
   const startMs = yield* Clock.currentTimeMillis;
+  const cutoffMs = scannedFromMs - STALE_MARGIN_MS;
+  // A message without SentTimestamp gives NaN, which is never below the cutoff: it counts as fresh.
+  const isStale = (m: SqsMessage) => Number(m.Attributes?.SentTimestamp) < cutoffMs;
+  const stale: SqsMessage[] = [];
   const msgs: SqsMessage[] = [];
-  for (let i = 0; i < MAX_RECEIVES; i++) {
+  for (let i = 0; i < MAX_STALE_RECEIVES; i++) {
     const got = (yield* aws.sqsReceive(url, i === 0 ? firstWaitSeconds : 0)).Messages ?? [];
-    msgs.push(...got);
+    const fresh = got.filter((m) => !isStale(m));
+    stale.push(...got.filter(isStale));
+    msgs.push(...fresh);
     if (got.length < 10 || (yield* Clock.currentTimeMillis) - startMs >= DRAIN_BUDGET_MS) break;
+    if (msgs.length >= MAX_RECEIVES * 10) break;
   }
-  if (!msgs.length) return;
+  if (!stale.length && !msgs.length) return;
+  if (stale.length) yield* aws.sqsDelete(url, stale.map((m) => m.ReceiptHandle));
   const headCache = new Map<string, number | undefined>();
   const bodies = msgs.map((m) => m.Body);
   for (const b of bodies) {
@@ -272,9 +291,10 @@ export const drainEvents = Effect.fn("TrainHost.drainEvents")(function* (url: st
   }
   const prs = prsFromEvents(bodies, (sha) => headCache.get(sha));
   if (prs.length) yield* train.refresh(prs);
-  yield* aws.sqsDelete(url, msgs.map((m) => m.ReceiptHandle));
+  if (msgs.length) yield* aws.sqsDelete(url, msgs.map((m) => m.ReceiptHandle));
+  const received = stale.length + msgs.length;
   yield* Effect.logInfo("train.events").pipe(
-    Effect.annotateLogs({ received: msgs.length, prs: prs.length, deleted: msgs.length }),
+    Effect.annotateLogs({ received, stale: stale.length, fresh: msgs.length, prs: prs.length, deleted: received }),
   );
 });
 
@@ -468,6 +488,7 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
       const onePass = Effect.gen(function* () {
         const locked = yield* state.lock(me);
         if (!locked) {
+          yield* Effect.logInfo("train.lock-wait");
           yield* state.status({ mode: cfg.mode, waiting: "lock held by another writer" });
           yield* Effect.sleep(Duration.seconds(30));
           return;
@@ -522,7 +543,7 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
 
         // Pushed or a full batch waiting: go again at once. Otherwise wait for a wake-up (long poll, 20 s).
         const busy = (r.pushed && !r.pushed.dryRun) || r.candidates >= train.config.maxBatch;
-        yield* drainEvents(cfg.eventsQueueUrl, busy ? 0 : 20);
+        yield* drainEvents(cfg.eventsQueueUrl, busy ? 0 : 20, yield* train.lastScanAt());
       }).pipe(
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),

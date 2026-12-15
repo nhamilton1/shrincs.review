@@ -105,6 +105,26 @@ describe("TrainAws.layer (ADR 5098)", () => {
     );
   });
 
+  it("asks SQS for each message's SentTimestamp and keeps it", async () => {
+    const sent: unknown[] = [];
+    const fakeFetch: TrainFetch = async (_url, init) => {
+      sent.push(JSON.parse(String(init.body)));
+      return {
+        status: 200,
+        text: async () => JSON.stringify({ Messages: [{ MessageId: "m", ReceiptHandle: "rh", Body: "{}", Attributes: { SentTimestamp: "1765800000000" } }] }),
+      };
+    };
+    const layer = TrainAws.layer({ region: "us-east-1", env: staticEnv, fetch: fakeFetch });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const aws = yield* TrainAws.Service;
+        return yield* aws.sqsReceive("q", 0);
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(sent).toEqual([{ QueueUrl: "q", WaitTimeSeconds: 0, MaxNumberOfMessages: 10, MessageSystemAttributeNames: ["SentTimestamp"] }]);
+    expect(r.Messages?.[0]?.Attributes?.SentTimestamp).toBe("1765800000000");
+  });
+
   it("deletes SQS messages in batches of 10 and logs, but does not fail on, Failed entries", async () => {
     const batches: number[] = [];
     const fakeFetch: TrainFetch = async (_url, init) => {

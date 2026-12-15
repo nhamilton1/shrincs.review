@@ -101,6 +101,7 @@ export const SqsMessage = Schema.Struct({
   MessageId: Schema.String,
   ReceiptHandle: Schema.String,
   Body: Schema.String,
+  Attributes: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
 });
 export interface SqsMessage extends Schema.Schema.Type<typeof SqsMessage> {}
 
@@ -282,7 +283,12 @@ export const layer = (options: AwsOptions) =>
           `sqs.${options.region}.amazonaws.com`,
           "AmazonSQS.ReceiveMessage",
           "1.0",
-          { QueueUrl: queueUrl, WaitTimeSeconds: waitSeconds, MaxNumberOfMessages: max },
+          {
+            QueueUrl: queueUrl,
+            WaitTimeSeconds: waitSeconds,
+            MaxNumberOfMessages: max,
+            MessageSystemAttributeNames: ["SentTimestamp"],
+          },
         );
         return yield* decodeSqsReceive(raw).pipe(
           Effect.mapError((cause) => new AwsDecodeError({ target: "AmazonSQS.ReceiveMessage", cause })),

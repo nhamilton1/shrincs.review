@@ -11,6 +11,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as References from "effect/References";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -26,8 +27,10 @@ import {
   LOCK_RENEW_EVERY,
   LockLost,
   MAX_RECEIVES,
+  MAX_STALE_RECEIVES,
   prsFromEvents,
   readHostConfig,
+  STALE_MARGIN_MS,
   withLockHeartbeat,
 } from "../src/host.ts";
 import { CAUSE_SUMMARY_MAX, causeSummary, flatJsonLogger } from "../src/log.ts";
@@ -288,37 +291,91 @@ describe("host helpers (ADR 5098)", () => {
   });
 
   describe("draining the events queue", () => {
-    const msg = (id: string, pr: number) => ({ MessageId: id, ReceiptHandle: `rh-${id}`, Body: JSON.stringify({ pr: { number: pr } }) });
-    const batch = (tag: string, prs: readonly number[]) => prs.map((n, i) => msg(`${tag}${i}`, n));
+    // The last complete scan started at SCAN; a message sent more than STALE_MARGIN_MS before it is stale.
+    const SCAN = 1_000_000_000;
+    const OLD = SCAN - STALE_MARGIN_MS - 1;
+    const NEW = SCAN - STALE_MARGIN_MS;
+    const msg = (id: string, pr: number, sentMs?: number) => ({
+      MessageId: id,
+      ReceiptHandle: `rh-${id}`,
+      Body: JSON.stringify({ pr: { number: pr } }),
+      ...(sentMs === undefined ? {} : { Attributes: { SentTimestamp: String(sentMs) } }),
+    });
+    const batch = (tag: string, prs: readonly number[], sentMs?: number) => prs.map((n, i) => msg(`${tag}${i}`, n, sentMs));
     const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
 
     const run = (opts: {
       readonly receive: (call: number) => Effect.Effect<readonly ReturnType<typeof msg>[]>;
       readonly refreshFails?: boolean;
+      readonly scannedFromMs?: number;
     }) => {
       const waits: number[] = [];
       const deletes: string[][] = [];
       const refreshes: number[][] = [];
+      const order: string[] = [];
+      const logs: Record<string, unknown>[] = [];
+      const capture = Logger.make(({ message, fiber }) => {
+        const text = Array.isArray(message) ? message.join(" ") : String(message);
+        if (text === "train.events") logs.push({ ...fiber.getRef(References.CurrentLogAnnotations) });
+      });
       const aws = TrainAws.testLayer({
         sqsReceive: (_url, wait = 20) =>
           Effect.gen(function* () {
             waits.push(wait);
             return { Messages: yield* opts.receive(waits.length - 1) };
           }),
-        sqsDelete: (_url, receipts) => Effect.sync(() => void deletes.push([...receipts])),
+        sqsDelete: (_url, receipts) => Effect.sync(() => void (deletes.push([...receipts]), order.push("delete"))),
       });
       const train = Layer.succeed(Train.Service, {
         refresh: (numbers: readonly number[]) =>
           opts.refreshFails
             ? Effect.fail(new GitHubGraphQLError({ message: "boom" }))
-            : Effect.sync(() => (refreshes.push([...numbers]), new Map())),
+            : Effect.sync(() => (refreshes.push([...numbers]), order.push("refresh"), new Map())),
         numberForHead: () => Effect.succeed(Option.none()),
       } as unknown as Train.Interface);
       const exit = Effect.runPromiseExit(
-        drainEvents("q", 20).pipe(Effect.provide(Layer.mergeAll(aws, train, TestClock.layer()))),
+        drainEvents("q", 20, opts.scannedFromMs ?? 0).pipe(
+          Effect.provide(Layer.mergeAll(aws, train, TestClock.layer(), Logger.layer([capture]))),
+        ),
       );
-      return exit.then((exit) => ({ exit, waits, deletes, refreshes }));
+      return exit.then((exit) => ({ exit, waits, deletes, refreshes, order, logs }));
     };
+
+    it("deletes stale messages without refreshing their PRs, and refreshes the fresh ones before deleting them", async () => {
+      const batches = [[...batch("old", [1, 2, 3], OLD), ...batch("new", [4, 5], NEW), msg("unstamped", 6)]];
+      const r = await run({ receive: (i) => Effect.succeed(batches[i] ?? []), scannedFromMs: SCAN });
+      expect(Exit.isSuccess(r.exit)).toBe(true);
+      expect(r.refreshes.map((p) => [...p].sort((a, b) => a - b))).toEqual([[4, 5, 6]]);
+      expect(r.deletes).toEqual([["rh-old0", "rh-old1", "rh-old2"], ["rh-new0", "rh-new1", "rh-unstamped"]]);
+      expect(r.order).toEqual(["delete", "refresh", "delete"]);
+      expect(r.logs).toEqual([{ received: 6, stale: 3, fresh: 3, prs: 3, deleted: 6 }]);
+    });
+
+    it("keeps receiving past MAX_RECEIVES while every batch is full and stale, up to MAX_STALE_RECEIVES", async () => {
+      const r = await run({ receive: (i) => Effect.succeed(batch(`r${i}-`, range(1, 10), OLD)), scannedFromMs: SCAN });
+      expect(Exit.isSuccess(r.exit)).toBe(true);
+      expect(r.waits.length).toBe(MAX_STALE_RECEIVES);
+      expect(r.refreshes).toEqual([]);
+      expect(r.deletes.flat().length).toBe(MAX_STALE_RECEIVES * 10);
+    });
+
+    it("in a mixed backlog keeps receiving full batches until it holds MAX_RECEIVES * 10 fresh messages", async () => {
+      // Each batch: 7 stale, 3 fresh (PRs 3i+1..3i+3). 100 fresh are in hand after the 34th receive.
+      const r = await run({
+        receive: (i) => Effect.succeed([...batch(`o${i}-`, range(1, 7), OLD), ...batch(`n${i}-`, range(3 * i + 1, 3 * i + 3), NEW)]),
+        scannedFromMs: SCAN,
+      });
+      expect(r.waits.length).toBe(34);
+      expect(r.refreshes.flat().length).toBe(102);
+      expect(r.deletes.flat().length).toBe(340);
+    });
+
+    it("stops at a short batch of fresh messages", async () => {
+      const batches = [batch("a", range(1, 10), OLD), batch("b", [7, 8], NEW), batch("c", range(1, 10), OLD)];
+      const r = await run({ receive: (i) => Effect.succeed(batches[i] ?? []), scannedFromMs: SCAN });
+      expect(r.waits).toEqual([20, 0]);
+      expect(r.refreshes).toEqual([[7, 8]]);
+    });
 
     it("receives until a short batch, refreshes each PR once, then deletes every receipt", async () => {
       const batches = [batch("a", range(1, 10)), batch("b", range(5, 14)), batch("c", [1, 2, 3])];

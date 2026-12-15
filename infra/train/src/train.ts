@@ -169,6 +169,8 @@ export interface Interface {
   readonly refresh: (numbers: readonly number[]) => Effect.Effect<ReadonlyMap<number, GqlPull>, GitHubError>;
   readonly park: (n: number, why: string, transient?: boolean) => Effect.Effect<void>;
   readonly numberForHead: (sha: string) => Effect.Effect<Option.Option<number>>;
+  /** When the last scan that read every page it needed started (epoch ms), or 0 before one has. */
+  readonly lastScanAt: () => Effect.Effect<number>;
   readonly skipCounts: () => Effect.Effect<Record<string, number>>;
   readonly verdicts: () => Effect.Effect<ReadonlyArray<readonly [number, Verdict]>>;
   readonly eligibleCount: () => Effect.Effect<number>;
@@ -205,6 +207,7 @@ interface TrainInternalState {
   scanCheckpoint: string;
   lastFullScan: number;
   lastWaitingRefresh: number;
+  lastScanAt: number;
   readonly parked: Map<number, ParkedEntry>;
   /** PRs the checks refused, with the head and gate they had: offered again after every PR not tried yet. */
   readonly refused: Map<number, string>;
@@ -279,6 +282,7 @@ export const layer = Layer.effect(
       scanCheckpoint: "",
       lastFullScan: 0,
       lastWaitingRefresh: 0,
+      lastScanAt: 0,
       parked: loadParkedMap(cfg.parkFile),
       refused: new Map(),
       pushed: new Map(),
@@ -382,6 +386,7 @@ export const layer = Layer.effect(
         if (cfg.scanPageDelayMs) yield* Effect.sleep(Duration.millis(cfg.scanPageDelayMs));
       }
       if (newest) st.scanCheckpoint = newest;
+      st.lastScanAt = scanNowMs;
       return seen;
     });
 
@@ -878,6 +883,10 @@ export const layer = Layer.effect(
       return Option.fromNullishOr(st.heads.get(sha));
     });
 
+    const lastScanAt = Effect.fnUntraced(function* () {
+      return (yield* Ref.get(stRef)).lastScanAt;
+    });
+
     const skipCounts = Effect.fnUntraced(function* () {
       const st = yield* Ref.get(stRef);
       const c: Record<string, number> = {};
@@ -902,6 +911,7 @@ export const layer = Layer.effect(
       refresh,
       park,
       numberForHead,
+      lastScanAt,
       skipCounts,
       verdicts,
       eligibleCount,
