@@ -312,6 +312,10 @@ const MIGRATIONS: string[] = [
   // (objects, rows from before v21): such designations apply as before.
   `ALTER TABLE auto_review_jobs ADD COLUMN finding_hash TEXT;
    ALTER TABLE designations ADD COLUMN finding_hash TEXT;`,
+  // v22: partial covering index for linkedAccounts() (`SELECT DISTINCT reviewer, author ... WHERE violation = 1`),
+  // which runs on every settlement and derivation. Without it the planner walks the UNIQUE autoindex for DISTINCT and
+  // fetches every table row to test `violation`. Violations are rare, so the index stays small.
+  `CREATE INDEX IF NOT EXISTS review_history_violation ON review_history(reviewer, author) WHERE violation = 1;`,
 ];
 
 export function openDb(path = ":memory:"): Db {
