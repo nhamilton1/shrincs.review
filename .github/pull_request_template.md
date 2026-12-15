@@ -53,6 +53,6 @@ none
 
 <!-- Questions you noticed that are out of scope or need more work (protocol 6.12–6.16, ADR 0016). Put them in the
 deliverable's front matter as a `follow_ups:` list (title, question, why, targets, optional severity_guess and
-suggested_kind), at most 5 per PR. Check open leads and /questions/ first; near-duplicates fail validation.
+suggested_kind), at most 3 per PR. Check open leads and /questions/ first; near-duplicates fail validation.
 They become proposed leads on merge, earn no points, and are credited as attribution only. Here, give the count or "none". -->
 none

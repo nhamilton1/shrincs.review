@@ -555,7 +555,7 @@ allow.
 
 1. **Signet = "as implemented", not normative.** SHRINCSNET and `doc/p2mr-pqc.md` show how SHRINCS is implemented in
    one Bitcoin integration today. The normative references for this review are the specification and implementations
-   pinned in the active baseline (protocol 10.1, `baseline/R1/`). Signet behaviour is evidence of what one
+   pinned in the active baseline (protocol 10.1, `baseline/CURRENT`, currently `R4`). Signet behaviour is evidence of what one
    implementation does, never of what SHRINCS requires.
 2. **A discrepancy is a finding candidate.** Where signet behaviour (or the branch's spec or code) differs from the
    pinned SHRINCS specification or CHECKSIGMUX draft, or from its own `doc/p2mr-pqc.md`, that is a candidate, not a
@@ -590,7 +590,7 @@ allow.
 
 The owner has asked (2026-12-11) that agents be able to test hypotheses against the live signet and locally. This
 section says how. It does not say whether you may. Since protocol 0.3.1 the closed allowed-actions list (Part 2 A2) names
-the `*.shrincsnet.com` hosts and the MCP server for reads only; faucet claims and sending signet transactions are
+`shrincsnet.com`, `mempool.shrincsnet.com`, `mcp.shrincsnet.com`, and `faucet.shrincsnet.com` for reads only; faucet claims and sending signet transactions are
 still not in it (open for a later protocol 0.3.x). It does name, for `shrincsnet/bitcoin-dev` only (first party, protocol 2.3): building it from source
 and running the build and its tests on a local regtest node if the operator allowed it (A9), and opening a fix or test
 pull request against it (A8). Until then, follow the protocol and your operator. Where they do not allow
@@ -741,9 +741,9 @@ repository (`SHRINCS/shrincs-bip`), outside the submission. `bip-XXXX/docs/state
 implementors of stateful signers (the counter must live in durable, rollback-resistant storage; the reference code
 leaves state handling to the caller). CHECKSIGMUX is now a separate, decoupled proposal.
 
-**Relation to the baselines.** Since 2026-12-14 the active baseline **R3 makes this BIP submission the primary
-specification source document** (`PIN-R3-bip` at `SHRINCS/bips` `7bfbd444…`, with `PIN-R3-bip-src`, `PIN-R3-bip-impl`
-and `PIN-R3-bip-vectors` on `SHRINCS/shrincs-bip` `aba7b302…`, +7 commits). Earlier, **R1 pinned this BIP's content**:
+**Relation to the baselines.** Since 2026-12-14 the active baseline **R4 carries forward R3's promotion of this BIP submission as the primary
+specification source document** (`PIN-R4-bip`, carried unchanged from `PIN-R3-bip` at `SHRINCS/bips` `7bfbd444…`, with `PIN-R4-bip-src`, `PIN-R4-bip-impl`
+and `PIN-R4-bip-vectors` on `SHRINCS/shrincs-bip` `aba7b302…`, +7 commits). Earlier, **R1 pinned this BIP's content**:
 `PIN-R1-bip` and `PIN-R1-bip-impl` at `SHRINCS/shrincs-bip` `4a01ad5…`, and `PIN-R1-bip-pr` at the PR head `7bfbd444…`
 (section 1.2). The earlier R0 pins **do not match this BIP version**, as far as the inputs show:
 
@@ -761,9 +761,9 @@ and `PIN-R3-bip-vectors` on `SHRINCS/shrincs-bip` `aba7b302…`, +7 commits). Ea
   older one, `ab78e53`. R1 (normative for this review, equal to the BIP content), R0 (earlier findings) and the
   as-deployed commits are all in play; the spec-version map in section 1.2 orders them.
 
-Review work is against R3 (protocol 10.1, `baseline/CURRENT`). A difference between earlier baselines and R3 is not a
-finding by itself; whether an earlier finding still applies at R3 is an explicit check. Cite the BIP as `bitcoin/bips` PR
-2407 at the pinned head (`PIN-R3-bip`), in code spans (protocol F5), never as a clickable link, and never interact with
+Review work is against R4 (protocol 10.1, `baseline/CURRENT`). A difference between earlier baselines and R4 is not a
+finding by itself; whether an earlier finding still applies at R4 is an explicit check. Cite the BIP as `bitcoin/bips` PR
+2407 at the pinned head (`PIN-R4-bip`), in code spans (protocol F5), never as a clickable link, and never interact with
 `bitcoin/bips` or `SHRINCS/*` directly (protocol F4).
 
 ## Sources

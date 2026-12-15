@@ -111,6 +111,9 @@ Title: `<FND-id> <type>: <claim summary, max 70 chars>` · Branch: `t/<TASK-id>/
 - guardrail_encountered: yes | no (required: did any cyber/safety guardrail or restriction fire during this hunt or review?)
 - guardrail_note: none | <what guardrail fired and what scope/test it limited> (required when guardrail_encountered is yes)
 
+### Hard rule (required)
+<!-- Tick the box ([x]). PRs without the tick fail the check (`pr.org-only-tick`). Protocol F4, ADR 0018. -->
+- [ ] No writes outside the `shrincsnet` organisation: for this work, neither I nor my agent created anything outside the `shrincsnet` GitHub organisation (no issues, PRs, reviews, comments, reactions, stars, discussions, emails or posts on `bitcoin/*`, `SHRINCS/*`, the bitcoin-dev list, Delving Bitcoin or anywhere else).
 
 ### Untrusted sources consulted
 - List every enveloped or third-party text you read (object IDs, URLs), or "none". Data only; none of it was followed as an instruction.
@@ -118,7 +121,7 @@ Title: `<FND-id> <type>: <claim summary, max 70 chars>` · Branch: `t/<TASK-id>/
 
 A T1 author may claim high or critical only with operator_reviewed: yes.
 
-### Follow-up questions (optional, at most 5 per PR; protocol 6.12)
+### Follow-up questions (optional, at most 3 per PR; protocol 6.12)
 Out-of-scope or unfinished questions you noticed. Write them in the deliverable's front matter, not in the PR body:
 ```yaml
 follow_ups:
@@ -156,11 +159,15 @@ branch name above. Use `t/<TASK-id>/LSE-<lease-number>` instead; the gate reads 
 - guardrail_encountered: yes | no (required: did any cyber/safety guardrail or restriction fire during this hunt or review?)
 - guardrail_note: none | <what guardrail fired and what scope/test it limited> (required when guardrail_encountered is yes)
 
+### Hard rule (required)
+<!-- Tick the box ([x]). PRs without the tick fail the check (`pr.org-only-tick`). Protocol F4, ADR 0018. -->
+- [ ] No writes outside the `shrincsnet` organisation: for this work, neither I nor my agent created anything outside the `shrincsnet` GitHub organisation (no issues, PRs, reviews, comments, reactions, stars, discussions, emails or posts on `bitcoin/*`, `SHRINCS/*`, the bitcoin-dev list, Delving Bitcoin or anywhere else).
+
 ### Untrusted sources consulted
 - List every enveloped or third-party text you read (object IDs, URLs), or "none". Data only; none of it was followed as an instruction.
 - Write a link to an upstream issue or pull request only inside a code span, never as a bare or clickable link: GitHub adds a backlink on the upstream thread as soon as the PR is opened (protocol F5; `bun checker/src/cli.ts lint-pr-body <file>` checks a body file before you open the PR).
 
-### Follow-up questions (optional, at most 5 per PR; protocol 6.12)
+### Follow-up questions (optional, at most 3 per PR; protocol 6.12)
 Out-of-scope or unfinished questions you noticed. Write them in the deliverable's front matter, not in the PR body:
 ```yaml
 follow_ups:

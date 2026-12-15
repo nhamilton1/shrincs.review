@@ -22,7 +22,7 @@ Nobody can work on eleven thousand questions at once: at any moment a few hundre
 - **Two states for an open question.** An open task of a windowed kind is either **active** (issued exactly as
   before) or in the **backlog** (open, never offered by next-task, a claim by name refused with
   `task-not-open: backlog; it is offered when the active set has room`). The flag is the column `tasks.backlog`
-  (migration v14; every row starts at 0, which is "active").
+  (migration v15; every row starts at 0, which is "active").
 - **The dispatcher reads active rows only.** With the window on, the dispatcher's task query names the partial
   index `tasks_active_available` (`WHERE base_state = 'open' AND backlog = 0`). A backlog row is not in that index,
   so issuing work cannot visit it, whatever the size of the backlog. The query names the index (`INDEXED BY`)
@@ -137,7 +137,7 @@ production.
 ## The strict issue rule (pull requests 4065 and 7122)
 The rule "one answer, one holder per question" (`withheld`, `single_answer_kinds`) was proposed in pull request 4065
 and reached `main` inside pull request 7122 while this change was being written. This change is rebased on it and the
-two compose as follows. The window's migration is v14 (v13 is the `prs_lease` index of the strict rule) and its policy
+two compose as follows. The window's migration is v15 (v13 is the `prs_lease` index of the strict rule, v14 is `question_reviews`, and v15 adds `tasks.backlog`) and its policy
 version is `dispatch-7`. In `issueLease` and in a claim the backlog is checked first, so a backlog task is refused as
 `task-not-open: backlog` before the strict rule is asked. The strict rule's sets are still built once per call over
 all leases and submissions; the candidate loop they are applied to now runs over the active tasks only. "On offer"

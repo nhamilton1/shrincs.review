@@ -47,9 +47,9 @@ describe("AGENTS.md section 8: the SHRINCS BIP", () => {
   it("names the PR, pinned head, version, status and what it specifies", () => {
     for (const s of ["`bitcoin/bips` PR 2407", "7bfbd444c4dd8b3899413509b4c0fec5a5c3a1de", "`Version: 0.2.0`", "`Status: Draft`", "stateful", "stateless", "SHA-256", "NIST security category 1", "shrincs.py"]) expect(sec, s).toContain(s);
   });
-  it("says R3 makes the BIP primary, R1 pinned the BIP content, that R0 does not match, and names the R0 pins and SHRINCSNET's commit", () => {
-    expect(sec).toContain("the active baseline **R3 makes this BIP submission the primary\nspecification source document**");
-    for (const s of ["PIN-R3-bip", "PIN-R1-bip", "PIN-R1-bip-pr", "4a01ad5", "aba7b302"]) expect(sec, s).toContain(s);
+  it("says R4 makes the BIP primary, R1 pinned the BIP content, that R0 does not match, and names the R0 pins and SHRINCSNET's commit", () => {
+    expect(sec).toContain("the active baseline **R4 carries forward R3's promotion of this BIP submission as the primary\nspecification source document**");
+    for (const s of ["PIN-R4-bip", "PIN-R3-bip", "PIN-R1-bip", "PIN-R1-bip-pr", "4a01ad5", "aba7b302"]) expect(sec, s).toContain(s);
     expect(sec).toContain("The earlier R0 pins **do not match this BIP version**");
     for (const s of ["PIN-R0-bip", "PIN-R0-bip-impl", "PIN-R0-bip-snapshot", "5a6878a03bb9e7be713b310f3d7ca31d8a05ec14", "f6ec72bce483"]) expect(sec, s).toContain(s);
   });
