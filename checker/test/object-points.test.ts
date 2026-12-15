@@ -234,6 +234,7 @@ describe("deliverables (REQ-908)", () => {
         conRec("a"),
         node("graph/code/COD-flockroot-a.md", "COD-flockroot-a", "code-location"),
         conRec("bad"),
+        node("proofs/registry/PRF-000001.md", "PRF-000001", "proof"),
         node("crosstest/vectors/TVS-000001.md", "TVS-000001", "test-vector-set"),
         node("crosstest/adapters/ADP-impl-flockroot/ADP-impl-flockroot.md", "ADP-impl-flockroot", "adapter"),
         node("explainer/modules/EXP-01-a.md", "EXP-01-a", "explainer"),
@@ -256,7 +257,44 @@ describe("deliverables (REQ-908)", () => {
       objReview("CON-bad", 10, "valid"),
     ];
     const realPp = policy.points as unknown as PointsPolicy;
-    const events = new Set(allObjectPoints(repo, ctx(), realPp, { pointsLocked: () => 400 }).map((e) => e.event));
+    const desCtx = withDesignations({ "PRF-000001": valid("2026-12-01T10:00:00.000Z", { prover_verified: true }) });
+    const events = new Set(allObjectPoints(repo, desCtx, realPp, { pointsLocked: () => 400 }).map((e) => e.event));
     expect([...events].sort()).toEqual([...OBJECT_POINT_EVENTS].sort());
+  });
+
+  it("settles proof-accepted for REQ-908 accepted PRF-* proofs (issue #36048)", () => {
+    const prf = node("proofs/registry/PRF-000001.md", "PRF-000001", "proof", { authors: [10, 11] });
+    const des = withDesignations({ "PRF-000001": valid("2026-12-02T10:00:00.000Z", { prover_verified: true }) });
+
+    // Reviews alone without prover_verified or decision earn nothing; prover_verified with <2 reviews earns nothing.
+    expect(objectPoints(emptyRepo({ nodes: [prf], reviews: two("PRF-000001") }), ctx(), pp, { pointsLocked: () => 1200 })).toEqual([]);
+    expect(objectPoints(emptyRepo({ nodes: [prf], reviews: [objReview("PRF-000001", 8)] }), des, pp, { pointsLocked: () => 1200 })).toEqual([]);
+
+    // prover_verified + statement_check_quorum (2) pays locked points split across authors.
+    const lockedPaid = objectPoints(emptyRepo({ nodes: [prf], reviews: two("PRF-000001", "2026-12-03") }), des, pp, { pointsLocked: () => 1200 });
+    expect(of(lockedPaid)).toEqual([
+      [10, "proof-accepted", "PRF-000001", 600],
+      [11, "proof-accepted", "PRF-000001", 600],
+    ]);
+
+    // Without a lock (by-outcome), pays deliverable_range[0] (300 in pp) split across authors.
+    const unlockedPaid = objectPoints(emptyRepo({ nodes: [prf], reviews: two("PRF-000001", "2026-12-03") }), des, pp, { pointsLocked: () => null });
+    expect(of(unlockedPaid)).toEqual([
+      [10, "proof-accepted", "PRF-000001", 150],
+      [11, "proof-accepted", "PRF-000001", 150],
+    ]);
+
+    // Accepting maintainer decision pays even without prover_verified designation; rejected decision blocks payout.
+    const acceptedDec = decisionRec("PRF-000001", { outcome: "accepted", created: "2026-12-04" });
+    expect(of(objectPoints(emptyRepo({ nodes: [prf], decisions: [acceptedDec] }), ctx(), pp, { pointsLocked: () => 800 }))).toEqual([
+      [10, "proof-accepted", "PRF-000001", 400],
+      [11, "proof-accepted", "PRF-000001", 400],
+    ]);
+    const rejectedDec = decisionRec("PRF-000001", { outcome: "rejected", created: "2026-12-04" });
+    expect(objectPoints(emptyRepo({ nodes: [prf], reviews: two("PRF-000001"), decisions: [rejectedDec] }), des, pp, { pointsLocked: () => 800 })).toEqual([]);
+
+    // Deprecated proof earns nothing.
+    const depPrf = node("proofs/registry/PRF-000002.md", "PRF-000002", "proof", { deprecated: true });
+    expect(objectPoints(emptyRepo({ nodes: [depPrf], decisions: [decisionRec("PRF-000002", { outcome: "accepted" })] }), ctx(), pp, { pointsLocked: () => 800 })).toEqual([]);
   });
 });
