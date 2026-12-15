@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import { parseFrontMatter } from "../../../checker/src/frontmatter.ts";
+import { BUG_CREDITS_PATH } from "../../../checker/src/governance.ts";
 import type { Issue } from "../../../checker/src/issues.ts";
 import type { Policy } from "../../../checker/src/policy.ts";
 import { parseBranch, parsePrForm, type CommitInput, type PrFile } from "../../../checker/src/pr.ts";
@@ -297,6 +298,10 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
       for (const [bp, bt] of baseTexts) if (bt !== undefined) baseContents[bp] = bt;
     }
   }
+  // ADR 0047 (no backdating): the gate compares a changed governance/bug-credits.yaml with the base copy, for every author.
+  const bugCreditsBase = gh.readBaseFile && files.some((f) => f.path === BUG_CREDITS_PATH && f.status === "modified")
+    ? yield* port(() => gh.readBaseFile!(number, BUG_CREDITS_PATH))
+    : undefined;
   // An amendment is allowed once, before review (ADR-1002): count what the finding already has on the base branch.
   let amendmentBase: GateInput["amendmentBase"];
   if (!maintainer && parsedBranch?.kind === "amendment" && parsedBranch.finding && gh.listBaseDir) {
@@ -343,7 +348,7 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
     event,
     pr: { number, head_sha: pr.head_sha, branch: pr.head_ref, title: pr.title, body, author_id: pr.author_id, author_login: pr.author_login, draft: pr.draft },
     commits, files, filesIncomplete: pr.changed_files === undefined || files.length < pr.changed_files,
-    contents, ...(baseContents ? { baseContents } : {}), ...(amendmentBase ? { amendmentBase } : {}), form: parsePrForm(body), author: { ...author, maintainer, unverified: authorUnverified || heldIdsUnverified }, lease,
+    contents, ...(baseContents ? { baseContents } : {}), ...(bugCreditsBase !== undefined ? { bugCreditsBase } : {}), ...(amendmentBase ? { amendmentBase } : {}), form: parsePrForm(body), author: { ...author, maintainer, unverified: authorUnverified || heldIdsUnverified }, lease,
     ...(holderReservedIds !== undefined ? { holder_reserved_ids: holderReservedIds } : {}),
     approvals, treeIssues,
     sameRepository: pr.sameRepository,

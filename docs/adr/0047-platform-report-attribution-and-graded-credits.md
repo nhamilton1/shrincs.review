@@ -49,9 +49,10 @@ vulnerabilities.
 3. **A cap.** Bug and feature credits pay at most `bug_report_cap_30d` (1,000 cp, 10 pts) per reporter in any rolling
    30-day window, counted by `granted_at`, both ends included. Entries are paid in order of (`granted_at`, issue); each
    pays the smaller of its grade's amount and what is left. The result does not depend on file order.
-4. **Only the original reporter.** One credit per (issue, reporter). People who `+1` an issue, and people who file a
-   duplicate, are not credited. The rule is in the docs and in the maintainer's hands; the validator enforces only the
-   one-credit-per-pair part.
+4. **Only the original reporter.** One credit per issue and one per advisory, whoever the reporter, and an issue
+   credited as a bug or feature is not credited again as security (or the other way round). People who `+1` an issue,
+   and people who file a duplicate, are not credited. The validator enforces the one-credit rule
+   (`bug-credit.duplicate`); who the original reporter is stays the maintainer's call.
 5. **A security bonus.** A new entry kind, `security`, credits an accepted Private Vulnerability Report. It names the
    advisory (`advisory: GHSA-xxxx-xxxx-xxxx`); `issue` is optional, since there may be no public issue. It pays
    `security_report_accepted` (`info` 25, `low` 100, `medium` 200, `high` 300, `critical` 500 cp, i.e. 0.25 to 5 pts;
@@ -64,7 +65,10 @@ vulnerabilities.
 7. **No backdating** (maintainer decision 2026-12-15). The grant helper always sets `granted_at` to the current UTC
    date and has no option to choose another. Entries in `governance/bug-credits.yaml` must be in non-decreasing
    `granted_at` order; the validator rejects a new entry dated before the last existing one (rule `bug-credit.order`).
-   Since the 30-day cap counts by `granted_at`, a credit cannot be moved into an older, emptier window.
+   The order rule alone cannot see the calendar, so `shrincs-gate` also compares a changed file with the base branch:
+   a new entry must be dated between 7 days before the gate's clock and its UTC day, and use a points-11 grade
+   (`bug-credit.backdated`); an entry already on the base keeps its `granted_at` (`bug-credit.redated`). Since the
+   30-day cap counts by `granted_at`, a credit cannot be moved into an older, emptier window.
 8. **No tier shortcut.** Neither event is in `ACCEPTED_EVENTS`. Tier promotion stays tied to accepted SHRINCS review
    outputs.
 9. **A grant helper.** `bun scripts/bug-credit/grant.ts` reads the issue with a read-only `gh api` call, parses the

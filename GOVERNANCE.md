@@ -160,7 +160,7 @@ maintainers' call. Filing an issue earns nothing by itself. A bug or feature cre
 PR is merged, never before.
 
 **Who is credited.** Only the issue's original reporter. People who add a `+1` to it are not credited, and neither is
-anyone who files a duplicate. One reporter gets at most one credit for each issue.
+anyone who files a duplicate. Each issue, and each advisory, earns at most one credit, under one kind.
 
 **How attribution works.** Every issue filed through `POST /api/v1/reports/bug` or MCP `report_bug` names its
 reporter. The first line of the body reads ``**Reported by:** [`<login>`](https://github.com/<login>) (GitHub ID
@@ -214,8 +214,10 @@ API's `bug_reports` record), never from the visible "Reported by" line, which an
 
 **No backdating.** The helper always sets `granted_at` to the current UTC date; it has no option to choose another
 date. Entries in `governance/bug-credits.yaml` must be in non-decreasing `granted_at` order, so a new entry may not be
-dated before the last existing one (checker rule `bug-credit.order`). Because the 30-day cap counts by `granted_at`, a
-credit always lands in the window of the day it was granted.
+dated before the last existing one (checker rule `bug-credit.order`). `shrincs-gate` also checks a pull request that
+changes the file against the base branch: a new entry is dated no later than today (UTC) and no more than 7 days
+before, and uses a current grade (`bug-credit.backdated`); an existing entry keeps its date (`bug-credit.redated`).
+Because the 30-day cap counts by `granted_at`, a credit always lands in the window of the day it was granted.
 
 Each entry has `issue` (bug and feature; optional for security), `advisory` (security only), `reporter` (GitHub
 numeric ID), optional `login`, `kind` (`bug`, `feature` or `security`), `severity` (the grade), optional fixing `pr`,

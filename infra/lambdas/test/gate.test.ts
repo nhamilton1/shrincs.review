@@ -197,6 +197,32 @@ describe("shrincs-gate", () => {
     expect(d.reasons).toEqual(["no-form"]);
     expect(d.close).toBeNull();
   });
+  it("fails a platform PR that backdates or re-dates a bug credit (ADR 0047), for maintainers too", () => {
+    const credit = (issue: number, severity: string, day: string) =>
+      `  - issue: ${issue}\n    reporter: 4242\n    kind: bug\n    severity: ${severity}\n    reason: "fixed"\n    granted_by: Rob1Ham\n    granted_at: "${day}"\n`;
+    const old = credit(24522, "feature", "2026-12-14");
+    const pr = (head: string) => base({
+      now: "2026-12-20T09:00:00Z",
+      pr: { ...base().pr, branch: "m/credit", title: "governance: credit a reporter", body: "Credit." },
+      commits: [{ sha: "c".repeat(40), message: "governance: credit a reporter\n\nbody\n\nAgent: x/y\nTask: none\nSigned-off-by: A <a@b>\n" }],
+      files: [{ path: "governance/bug-credits.yaml", status: "modified", bytes: 1000 }],
+      contents: { "governance/bug-credits.yaml": `bug_credits:\n${head}` },
+      bugCreditsBase: `bug_credits:\n${old}`,
+      author: { tier: "T3", open_prs: 1, maintainer: true },
+      lease: { status: "none" },
+      approvals: [{ user_id: 1, tier: "T3", maintainer: true, involved: false }],
+    });
+    const rules = (head: string) => evaluateGate(pr(head), policy).issues.map((i) => i.rule).filter((r) => r.startsWith("bug-credit."));
+    expect(rules(old + credit(30000, "medium", "2026-12-20"))).toEqual([]);
+    expect(rules(old + credit(30000, "blocker", "2026-12-14"))).toEqual(["bug-credit.backdated"]);
+    expect(rules(old + credit(30000, "low", "2099-01-01"))).toEqual(["bug-credit.backdated"]);
+    expect(rules(credit(24522, "feature", "2026-12-19"))).toEqual(["bug-credit.redated"]);
+    const failed = evaluateGate(pr(old + credit(30000, "low", "2099-01-01")), policy);
+    expect(failed.conclusion).toBe("failure");
+    expect(failed.reasons).toContain("schema");
+    // Without the base text (not read) the rule is skipped rather than guessed
+    expect(evaluateGate({ ...pr(credit(24522, "feature", "2026-12-19")), bugCreditsBase: undefined }, policy).issues.map((i) => i.rule)).not.toContain("bug-credit.redated");
+  });
   it("fails missing trailers", () => {
     const d = evaluateGate(base({ commits: [{ sha: "c".repeat(40), message: "x\n\nAgent: a/b\n" }] }), policy);
     expect(d.conclusion).toBe("failure");

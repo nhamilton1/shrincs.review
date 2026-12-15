@@ -6,6 +6,7 @@ import { parseFrontMatter } from "../../../checker/src/frontmatter.ts";
 import { SEQ_ID } from "../../../checker/src/ids.ts";
 import { checkFindingMissionScope } from "../../../checker/src/finding-scope.ts";
 import { checkFollowUpCap, checkFollowUpCreated } from "../../../checker/src/follow-ups.ts";
+import { BUG_CREDITS_PATH, checkBugCreditChanges } from "../../../checker/src/governance.ts";
 import { lintContent } from "../../../checker/src/lint-content.ts";
 import type { Issue } from "../../../checker/src/issues.ts";
 import type { Policy } from "../../../checker/src/policy.ts";
@@ -52,6 +53,11 @@ export interface GateInput {
   contents: Record<string, string>;
   /** Optional base-branch text of target/modified record files, for author-ownership and immutability checks. */
   baseContents?: Record<string, string>;
+  /**
+   * Base-branch text of governance/bug-credits.yaml when the PR modifies it, read for every author (ADR 0047). Kept
+   * apart from `baseContents`, whose presence turns on the non-maintainer ownership checks.
+   */
+  bugCreditsBase?: string;
   /** For an `a/<FND>` amendment: what the finding already has on the base branch (absent: not checked). */
   amendmentBase?: { reviews: number; decisions: number; withdrawn: boolean };
   form?: PrForm;
@@ -453,6 +459,18 @@ function reasonFor(rule: string): ReasonCode {
   return "schema";
 }
 
+/**
+ * ADR 0047 (no backdating): when the PR changes governance/bug-credits.yaml, compare it with the base branch's copy.
+ * A new file is compared with an empty list; a modified file whose base text was not read is not checked here.
+ */
+function bugCreditChanges(input: GateInput): Issue[] {
+  const f = input.files.find((x) => x.path === BUG_CREDITS_PATH);
+  if (!f || f.status === "removed") return [];
+  const base = f.status === "added" ? "" : input.bugCreditsBase;
+  if (base === undefined) return [];
+  return checkBugCreditChanges(base, input.contents[BUG_CREDITS_PATH], input.now ?? new Date().toISOString());
+}
+
 export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   const reasons = new Set<ReasonCode>();
   const add = new Set<string>();
@@ -481,6 +499,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     ...checkFollowUpCap(input.contents, policy),
     ...checkFollowUpCreated(input.contents, input.files, input.now ?? new Date().toISOString()),
     ...checkFindingMissionScope(input.contents, input.files, policy, { branch: r.branch }),
+    ...bugCreditChanges(input),
     ...input.treeIssues,
   ].filter((i) => i.level === "error");
   for (const e of errors) reasons.add(reasonFor(e.rule));

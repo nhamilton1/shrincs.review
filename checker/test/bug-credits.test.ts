@@ -7,6 +7,7 @@ import {
   OBJECT_POINT_EVENTS,
   SECURITY_REPORT_ACCEPTED_EVENT,
   bugCreditPoints,
+  checkBugCreditChanges,
   loadGovernance,
   objectPoints,
   pointsPolicy,
@@ -87,9 +88,11 @@ describe("platform bug, feature and security credits (governance/bug-credits.yam
     expect(rules(roster([entry({ granted_at: "2026-12-14T12:00:00Z" })]))).toEqual(["bug-credit.date"]);
     expect(rules(roster([entry({ bonus: 999 })]))).toEqual(["bug-credit.unknown-field"]);
 
-    // Duplicate (issue, reporter) rejected; distinct issues or co-reporters on same issue allowed
+    // One credit per issue: a second entry is rejected whoever the reporter (only the original reporter is credited)
     expect(rules(roster([entry(), entry({ reason: "second time" })]))).toEqual(["bug-credit.duplicate"]);
-    expect(rules(roster([entry({ issue: 100, reporter: 1 }), entry({ issue: 101, reporter: 1 }), entry({ issue: 100, reporter: 2 })]))).toEqual([]);
+    expect(rules(roster([entry({ issue: 100, reporter: 1 }), entry({ issue: 101, reporter: 1 })]))).toEqual([]);
+    expect(rules(roster([entry({ issue: 100, reporter: 1 }), entry({ issue: 100, reporter: 2 })]))).toEqual(["bug-credit.duplicate"]);
+    expect(rules(roster([entry({ issue: 100, kind: "bug" }), entry({ issue: 100, kind: "feature" })]))).toEqual(["bug-credit.duplicate"]);
   });
 
   it("accepts the points-11 grades always and legacy severities only before 2026-12-15", () => {
@@ -119,10 +122,14 @@ describe("platform bug, feature and security credits (governance/bug-credits.yam
     // Bug/feature: issue required, advisory not allowed
     expect(rules(roster([entry({ issue: undefined })]))).toEqual(["bug-credit.issue"]);
     expect(rules(roster([entry({ advisory: "GHSA-2c3v-4w5x-6pqr" })]))).toEqual(["bug-credit.advisory"]);
-    // Dedupe on (advisory, reporter); other reporters on the same advisory, and a bug credit on the same issue, are separate
+    // One credit per advisory (first reporter only), and an issue credited as a bug or feature is not credited again
+    // as security (or the other way round)
     expect(rules(roster([sec(), sec({ reason: "again", issue: 7 })]))).toEqual(["bug-credit.duplicate"]);
-    expect(rules(roster([sec(), sec({ reporter: 4343 }), sec({ advisory: "GHSA-mmmm-qqqq-wwww" })]))).toEqual([]);
-    expect(rules(roster([entry(), sec({ issue: 24501 })]))).toEqual([]);
+    expect(rules(roster([sec(), sec({ reporter: 4343 })]))).toEqual(["bug-credit.duplicate"]);
+    expect(rules(roster([sec(), sec({ advisory: "GHSA-mmmm-qqqq-wwww" })]))).toEqual([]);
+    expect(rules(roster([entry(), sec({ issue: 24501 })]))).toEqual(["bug-credit.duplicate"]);
+    expect(rules(roster([sec({ issue: 24501, granted_at: "2026-12-15" }), entry({ severity: "low", granted_at: "2026-12-15" })]))).toEqual(["bug-credit.duplicate"]);
+    expect(rules(roster([entry(), sec({ issue: 24502 })]))).toEqual([]);
   });
 
   it("requires entries in non-decreasing granted_at order (bug-credit.order: no backdating)", () => {
@@ -262,6 +269,51 @@ describe("platform bug, feature and security credits (governance/bug-credits.yam
     const drafts = bugCreditPoints(real.bug_credits ?? [], pointsPolicy(policy));
     expect(drafts.find((d) => d.subject === "ISSUE-24522")).toEqual({
       person: 261454507, centipoints: 200, event: "bug-report-accepted", subject: "ISSUE-24522", policy_version: "points-11",
+    });
+  });
+
+  describe("checkBugCreditChanges (gate: no backdating against the base branch)", () => {
+    const item = (o: { issue?: number; advisory?: string; kind?: string; severity?: string; granted_at: string }) => [
+      ...(o.issue !== undefined ? [`  - issue: ${o.issue}`] : []),
+      `${o.issue !== undefined ? "    " : "  - "}reporter: 4242`,
+      `    kind: ${o.kind ?? "bug"}`,
+      `    severity: ${o.severity ?? "low"}`,
+      ...(o.advisory !== undefined ? [`    advisory: ${o.advisory}`] : []),
+      `    reason: "fixed"`,
+      `    granted_by: Rob1Ham`,
+      `    granted_at: "${o.granted_at}"`,
+    ].join("\n");
+    const file = (...items: string[]) => `bug_credits:\n${items.join("\n")}\n`;
+    const legacy = item({ issue: 24522, kind: "feature", severity: "feature", granted_at: "2026-12-14" });
+    const base = file(legacy);
+    const now = "2026-12-20T09:00:00Z";
+    const rulesOf = (head: string, b: string | undefined = base) => checkBugCreditChanges(b, head, now).map((i) => i.rule);
+
+    it("accepts the base unchanged and a new entry dated within the window", () => {
+      expect(rulesOf(base)).toEqual([]);
+      expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2026-12-20" })))).toEqual([]);
+      expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2026-12-13" })))).toEqual([]);
+      expect(rulesOf(file(legacy, item({ kind: "security", advisory: "GHSA-2c3v-4w5x-6pqr", severity: "high", granted_at: "2026-12-19" })))).toEqual([]);
+    });
+    it("refuses a new entry dated in the future or before the window", () => {
+      expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2026-12-21" })))).toEqual(["bug-credit.backdated"]);
+      expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2099-01-01" })))).toEqual(["bug-credit.backdated"]);
+      expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2026-12-12" })))).toEqual(["bug-credit.backdated"]);
+    });
+    it("refuses a legacy grade on a new entry, whatever its date", () => {
+      expect(rulesOf(file(legacy, item({ issue: 30000, severity: "blocker", granted_at: "2026-12-20" })))).toEqual(["bug-credit.backdated"]);
+      // The legacy entry already on the base keeps its legacy grade
+      expect(rulesOf(file(legacy, item({ issue: 30000, severity: "blocker", granted_at: "2026-12-14" })))).toEqual(["bug-credit.backdated"]);
+      expect(rulesOf(file(legacy, item({ issue: 30000, severity: "blocker", granted_at: "2026-12-01" })))).toEqual(["bug-credit.backdated", "bug-credit.backdated"]);
+    });
+    it("refuses re-dating an entry already on the base, and accepts other corrections to it", () => {
+      expect(rulesOf(file(item({ issue: 24522, kind: "feature", severity: "feature", granted_at: "2026-12-19" })))).toEqual(["bug-credit.redated"]);
+      expect(rulesOf(file(item({ issue: 24522, kind: "feature", severity: "feature", granted_at: "2026-12-14" }).replace("fixed", "fixed in 24469")))).toEqual([]);
+    });
+    it("compares a new file with an empty list and skips text that does not parse", () => {
+      expect(checkBugCreditChanges(undefined, file(legacy), now).map((i) => i.rule)).toEqual(["bug-credit.backdated"]);
+      expect(rulesOf("bug_credits: [", base)).toEqual([]);
+      expect(rulesOf(file(legacy), "bug_credits: [")).toEqual([]);
     });
   });
 });

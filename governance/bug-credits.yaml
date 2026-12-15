@@ -22,9 +22,11 @@
 #   granted_by  maintainer login (must appear in governance/maintainers.yaml)
 #   granted_at  UTC date YYYY-MM-DD, the day the credit is granted
 #
-# Validated by `bun run validate` (rules bug-credit.*): no duplicate (issue, reporter) pairs for bug/feature or
-# (advisory, reporter) pairs for security; entries in non-decreasing granted_at order (bug-credit.order), so a new entry
-# may not be dated before the last existing one.
+# Validated by `bun run validate` (rules bug-credit.*): one credit per issue and one per advisory, whoever the reporter,
+# and no issue credited under two kinds (bug-credit.duplicate); entries in non-decreasing granted_at order
+# (bug-credit.order), so a new entry may not be dated before the last existing one. shrincs-gate also compares a changed
+# file with the base branch: new entries dated within 7 days before today (UTC) and not after, with a points-11 grade
+# (bug-credit.backdated); existing entries keep their granted_at (bug-credit.redated).
 # Settled on import by `objectPoints` (not accepted outputs for tiers: ACCEPTED_EVENTS is unchanged):
 #   bug/feature  ledger event `bug-report-accepted`, subject `ISSUE-<issue>`, policy/points.yaml bug_report_accepted,
 #                at most bug_report_cap_30d per reporter across entries granted in any rolling 30-day window
