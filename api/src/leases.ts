@@ -1930,7 +1930,8 @@ export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
         guidance:
           "Consult the Knowledge Web before and during your analysis: inspect prior specification discrepancies, verified null-result invariants, and follow-up lineage on your targets via MCP (topic_synthesis, context_pack, lineage_tree, duplicate_check) or /atlas/ so you build on established work and avoid duplicates.",
         recommended_mcp_calls: [
-          ...(targets[0] ? [{ tool: "topic_synthesis", args: { target: targets[0] } }, { tool: "context_pack", args: { target: targets[0] } }] : [{ tool: "atlas_map", args: {} }]),
+          ...(targets[0] ? [{ tool: "context_pack", args: { target: targets[0] } }] : []),
+          { tool: "atlas_map", args: {} },
           { tool: "lineage_tree", args: { id: targets[0] ?? t.id } },
         ],
       };
@@ -2518,7 +2519,7 @@ export function linkSubmission(ctx: Ctx, actor: string, l: LeaseRow, body: Recor
     );
     // Links to PR numbers GitHub does not have yet skip the author check, so bound them per holder whatever
     // `closing` or the lease state: otherwise one holder could reserve a run of future PR numbers.
-    if (!knownPr && unverifiedLinks >= UNVERIFIED_LINKS_PER_HOLDER) throw new ApiError("limit-reached", "unverified-submissions");
+    if (!knownPr && unverifiedLinks >= UNVERIFIED_LINKS_PER_HOLDER) throw new ApiError("limit-reached", "unverified-submissions", 180);
     if (knownPr) {
       if (knownPr.author !== fresh.holder) throw new ApiError("not-eligible", "pr-author-mismatch");
       if (knownPr.state === "closed") throw new ApiError("invalid-input", "pr-closed");
@@ -2540,7 +2541,7 @@ export function linkSubmission(ctx: Ctx, actor: string, l: LeaseRow, body: Recor
     const multi = fresh.kind === "area-review" || fresh.kind === "lead-research";
     const closing = typeof body.closing === "boolean" ? body.closing : !(multi && findingId);
     if (closing && !knownPr && (fresh.state === "active" || fresh.state === "expired") && unverifiedFulfilled >= UNVERIFIED_SUBMISSIONS_CAP) {
-      throw new ApiError("limit-reached", "unverified-submissions");
+      throw new ApiError("limit-reached", "unverified-submissions", 180);
     }
     const hash = claimHash(claim, targets, evidence, pr);
     const prev = runSqlRead(

@@ -152,6 +152,7 @@ function buildStatic(ctx: Ctx, repo: RepoContent): StaticCorpus {
       text: { title: str(d.title), summary: str(d.summary), claim: str(d.claim), body: b.finding.body },
       facts: {
         finding_type: d.finding_type, claimed_severity: d.claimed_severity, verified_severity: null, task: d.task,
+        lease: typeof d.lease === "string" && d.lease ? d.lease : null,
         review_round: 1, reviews: b.reviews.map((r) => r.data.id), decisions: b.decisions.map((x) => x.data.id),
         evidence: b.evidence, withdrawn: !!b.withdrawal, duplicate_of: null, designation: null,
       },
@@ -202,7 +203,7 @@ function buildStatic(ctx: Ctx, repo: RepoContent): StaticCorpus {
       id: String(d.id), kind: "graveyard", type: "graveyard", path: g.path, ...common(d), targets: [str(d.subject), ...strs(d.targets)].filter(Boolean),
       state: str(d.kind) || null,
       text: { title: str(d.title), summary: str(d.summary), what_was_tried: str(d.what_was_tried), where_it_broke: str(d.where_it_broke), reusable_parts: str(d.reusable_parts), body: g.body },
-      facts: { graveyard_kind: d.kind, reason_code: d.reason_code, subject: d.subject },
+      facts: { graveyard_kind: d.kind, reason_code: d.reason_code, subject: d.subject, lease: typeof d.lease === "string" && d.lease ? d.lease : null },
     }));
   }
   for (const cv of repo.coverage) {

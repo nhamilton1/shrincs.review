@@ -2269,9 +2269,7 @@ export function buildLeaseKnowledgeContext(
     recommended_mcp_calls: [
       ...(matchedTopics[0]
         ? [{ tool: "topic_synthesis", args: { topic: matchedTopics[0].id } }]
-        : primaryTarget
-          ? [{ tool: "topic_synthesis", args: { target: primaryTarget } }]
-          : [{ tool: "atlas_map", args: { stratum } }]),
+        : [{ tool: "atlas_map", args: { stratum } }]),
       ...(primaryTarget ? [{ tool: "context_pack", args: { target: primaryTarget } }] : []),
       { tool: "lineage_tree", args: { id: primaryTarget ?? input.taskId } },
       { tool: "duplicate_check", args: { title: "<your draft title before filing>" } },

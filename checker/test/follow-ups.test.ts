@@ -138,9 +138,18 @@ describe("follow-up validator rules", () => {
   it("targets must be known nodes", () => {
     expect(rules(repoWith([fu(1, { targets: ["SPC-nope"] })]))).toContain("follow-up.target-unknown");
   });
-  it("is refused on records that are not deliverables", () => {
+  it("is refused on records that are not deliverables when non-empty, but allowed when empty or on web-digest/web-topic (#37259, #37542)", () => {
     const t = rec("tasks/TASK-000001.md", { ...common("TASK-000001", "task"), follow_ups: [fu(1)] });
     expect(rules(repoWith([], { tasks: [t as never] }))).toContain("follow-up.not-allowed");
+
+    const tEmpty = rec("tasks/TASK-000002.md", { ...common("TASK-000002", "task"), follow_ups: [] });
+    expect(rules(repoWith([], { tasks: [tEmpty as never] }))).not.toContain("follow-up.not-allowed");
+
+    const dig = rec("web/digests/DIG-000001.md", { ...common("DIG-000001", "web-digest"), follow_ups: [fu(1)] });
+    const top = rec("web/topics/TOP-example.md", { ...common("TOP-example", "web-topic"), follow_ups: [fu(2)] });
+    const repoWeb = repoWith([], { nodes: [spcRec("root"), dig as never, top as never] });
+    expect(rules(repoWeb)).not.toContain("follow-up.not-allowed");
+    expect(deriveFollowUps(repoWeb).map((d) => d.source)).toEqual(["DIG-000001", "TOP-example"]);
   });
   it("dedupes against findings, open leads, tasks and earlier follow-ups (normalised + token Jaccard)", () => {
     expect(normaliseText("  Counter-Overflow, in the STATEFUL path! ")).toBe("counter overflow in the stateful path");

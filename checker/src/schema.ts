@@ -172,6 +172,7 @@ const REVIEW: Record<string, FieldSpec> = {
   subject: req(TARGET_ID),
   subject_blob_sha: req(HEX),
   review_round: req(int(1)),
+  task: opt(ids("TASK")),
   lease: req(ids("LSE")),
   verdict: req(oneOf(VERDICTS)),
   duplicate_of: opt(ids("FND")),

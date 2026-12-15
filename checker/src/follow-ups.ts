@@ -21,7 +21,7 @@ import { resolveThroughput, throughputGrant } from "./throughput.ts";
 
 /** Record kinds that may carry `follow_ups:` (the deliverables of area-review, lead-research, refute-attempt, review, graph-curation). */
 export const FOLLOW_UP_KINDS: readonly RecordKind[] = [
-  "finding", "review", "coverage", "graveyard", "concept", "spec-section", "code-location", "implementation",
+  "finding", "review", "coverage", "graveyard", "concept", "spec-section", "code-location", "implementation", "web-digest", "web-topic",
 ];
 
 export interface FollowUpPolicy {
@@ -625,7 +625,9 @@ export function validateFollowUps(
   const out: Issue[] = [];
   for (const c of all) {
     if (!FOLLOW_UP_KINDS.includes(c.kind)) {
-      out.push(err(c.rec.path, "follow-up.not-allowed", `follow_ups: not allowed on ${c.kind} records (only ${FOLLOW_UP_KINDS.join(", ")})`));
+      if (c.follow_ups.length > 0) {
+        out.push(err(c.rec.path, "follow-up.not-allowed", `follow_ups: not allowed on ${c.kind} records (only ${FOLLOW_UP_KINDS.join(", ")})`));
+      }
       continue;
     }
     if (c.follow_ups.length > p.per_pr) out.push(err(c.rec.path, "follow-up.cap", `follow_ups: at most ${p.per_pr} per deliverable (has ${c.follow_ups.length})`));

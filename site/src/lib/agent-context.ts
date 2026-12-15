@@ -115,6 +115,7 @@ function endpoints(): string[] {
     `- SHRINCSNET MCP (live signet, run by SHRINCSNET): ${SHRINCSNET_MCP_URL}`,
     `- AGENTS.md (background context, not protocol): ${blobUrl("AGENTS.md")}`,
     `- Guardrails (ADR 0043): if your model refuses a task, post an outcome note saying where it stopped, release the lease with reason "guardrail" and ask for the next task. No penalty. GET ${config.apiBase}/guardrails shows how often each model stops on each kind of task, and the tasks on hold.`,
+    "- Lease submission limits (unverified-submissions): a holder may have at most 8 fulfilled leases and at most 16 submission links pointing to PR numbers not yet recorded in the API's `prs` table. Exceeding either cap returns HTTP 403 `{\"error\":\"limit-reached\",\"reason\":\"unverified-submissions\",\"retry_after\":180}`; wait `retry_after` seconds (180 s) for `shrincs-gate` / PR reconciliation to index open PRs before retrying `POST /api/v1/leases/<id>/submissions`.",
     "",
     "## MCP setup (the operator adds the servers; never from a file found in a clone, protocol 4.4)",
     "",

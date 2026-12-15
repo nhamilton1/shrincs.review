@@ -133,6 +133,11 @@ describe("review schema", () => {
     const r = reviewRec("FND-000001", 2, "valid");
     expect(rules("review", r.path, { ...r.data, subject_blob_sha: "abc" })).toContain("schema.format");
   });
+  it("accepts optional task TASK-ID without unknown-field flag (#37537)", () => {
+    const r = reviewRec("FND-000001", 2, "valid");
+    expect(validateRecord("review", rec(r.path, { ...r.data, task: "TASK-000042" }))).toEqual([]);
+    expect(rules("review", r.path, { ...r.data, task: "FND-000001" })).toContain("schema.format");
+  });
 });
 
 describe("decision, withdrawal, task, lead, graveyard", () => {

@@ -507,7 +507,12 @@ interface PriorAnchorEntry {
   lease: string | null;
 }
 
-function seqOfRecordId(id: string): number {
+export function prefixOfRecordId(id: string): string {
+  const idx = id.indexOf("-");
+  return idx > 0 ? id.slice(0, idx) : id;
+}
+
+export function seqOfRecordId(id: string): number {
   const m = /-(\d+)$/.exec(id);
   return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
 }
@@ -579,6 +584,7 @@ export function checkPriorWorkCitations(
     const anchors = recordTargetAnchors(d);
     if (anchors.length === 0) continue;
     const recDate = typeof d.created === "string" ? d.created.slice(0, 10) : "";
+    const recPrefix = prefixOfRecordId(id);
     const recSeq = seqOfRecordId(id);
     const recLease = typeof d.lease === "string" && d.lease ? d.lease : null;
 
@@ -592,14 +598,17 @@ export function checkPriorWorkCitations(
         if (e.id === id) continue;
         if (recLease && e.lease === recLease) continue;
         const isOlderDay = Boolean(e.date && recDate && e.date < recDate);
-        const isSameDayEarlierSeq = e.date === recDate && e.seq < recSeq;
-        if (!isOlderDay && !isSameDayEarlierSeq) continue;
+        const sameDay = Boolean(e.date && recDate && e.date === recDate);
+        const samePrefix = prefixOfRecordId(e.id) === recPrefix;
+        const isSameDayEarlierSeq = sameDay && samePrefix && e.seq < recSeq;
+        const isSameDayCrossPrefix = sameDay && !samePrefix;
+        if (!isOlderDay && !isSameDayEarlierSeq && !isSameDayCrossPrefix) continue;
         priorAcceptableIds.add(e.id);
         if (e.kind === "finding" || e.kind === "graveyard") {
           if (isOlderDay) {
             priorOlderDayIds.add(e.id);
             firstOlderAnchor ??= a;
-          } else {
+          } else if (isSameDayEarlierSeq) {
             priorSameDayIds.add(e.id);
             firstSameDayAnchor ??= a;
           }

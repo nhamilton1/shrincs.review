@@ -4,7 +4,7 @@ import { subjectView } from "../implementers.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  STRATA, buildPinMap, checkNodePinCitations, checkPlainWriting, envelope, extractMentionedPriorIds, followUpPolicy, jaccard, lineageTree as buildLineageTree, lintContent, lintQuotes, neutralizeForContext, newBoundary, nodeKindOf, normaliseText, parseFrontMatter, recordTargetAnchors, requiresPriorWorkCitation, tokens, validateRecord,
+  STRATA, buildPinMap, checkNodePinCitations, checkPlainWriting, envelope, extractMentionedPriorIds, followUpPolicy, jaccard, lineageTree as buildLineageTree, lintContent, lintQuotes, neutralizeForContext, newBoundary, nodeKindOf, normaliseText, parseFrontMatter, prefixOfRecordId, recordTargetAnchors, requiresGuardrailDisclosure, requiresPriorWorkCitation, seqOfRecordId, tokens, validateRecord,
   type Issue, type LineageTreeNode, type PinFrontMatter, type PinRef, type QuotesPolicy, type RecordKind, type Stratum, type TopicCluster,
 } from "@shrincs/checker";
 import { Effect } from "effect";
@@ -707,6 +707,19 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
   if (parsed) {
     const rec = { path, data: parsed.data, body: parsed.body };
     issues.push(...validateRecord(kind, rec));
+    if (kind !== "person" && kind !== "withdrawal") {
+      const ag = parsed.data.agent && typeof parsed.data.agent === "object" && !Array.isArray(parsed.data.agent)
+        ? (parsed.data.agent as Record<string, unknown>)
+        : undefined;
+      if (ag && requiresGuardrailDisclosure(ag, parsed.data.created) && typeof ag.guardrail_encountered !== "boolean") {
+        issues.push({
+          path,
+          rule: "agent.guardrail_encountered.required",
+          message: "agent.guardrail_encountered (true | false) is required from protocol 0.3.5 / 2026-12-15",
+          level: "error",
+        });
+      }
+    }
     if (kind === "finding") {
       const created = typeof parsed.data.created === "string"
         ? parsed.data.created
@@ -762,36 +775,58 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
         : undefined;
       if (requiresPriorWorkCitation(ag, parsed.data.created)) {
         const draftId = typeof parsed.data.id === "string" ? parsed.data.id : "";
+        const draftDate = typeof parsed.data.created === "string"
+          ? parsed.data.created.slice(0, 10)
+          : parsed.data.created instanceof Date
+            ? parsed.data.created.toISOString().slice(0, 10)
+            : "";
+        const draftLease = typeof parsed.data.lease === "string" && parsed.data.lease ? parsed.data.lease : null;
+        const draftPrefix = prefixOfRecordId(draftId);
+        const draftSeq = seqOfRecordId(draftId);
         const anchors = recordTargetAnchors(parsed.data);
-        const priorTriggerIds = new Set<string>();
+        const priorOlderDayIds = new Set<string>();
+        const priorSameDayIds = new Set<string>();
         const priorAcceptableIds = new Set<string>();
-        let firstAnchor: string | null = null;
+        let firstOlderAnchor: string | null = null;
+        let firstSameDayAnchor: string | null = null;
         for (const anch of anchors) {
           for (const rel of related(c, anch)) {
             if (rel.id === draftId) continue;
-            if (rel.kind === "finding" && rel.state !== "withdrawn") {
-              priorTriggerIds.add(rel.id);
-              priorAcceptableIds.add(rel.id);
-              firstAnchor ??= anch;
-            } else if (rel.kind === "graveyard") {
-              priorTriggerIds.add(rel.id);
-              priorAcceptableIds.add(rel.id);
-              firstAnchor ??= anch;
-            } else if (rel.kind === "coverage") {
-              priorAcceptableIds.add(rel.id);
+            if (rel.kind !== "finding" && rel.kind !== "graveyard" && rel.kind !== "coverage") continue;
+            if (rel.kind === "finding" && (rel.state === "withdrawn" || rel.facts.withdrawn === true)) continue;
+            const relLease = typeof rel.facts.lease === "string" && rel.facts.lease ? rel.facts.lease : null;
+            if (draftLease && relLease === draftLease) continue;
+            const relDate = rel.created ? rel.created.slice(0, 10) : "";
+            const isOlderDay = Boolean(relDate && draftDate && relDate < draftDate);
+            const sameDay = Boolean(relDate && draftDate && relDate === draftDate);
+            const samePrefix = prefixOfRecordId(rel.id) === draftPrefix;
+            const isSameDayEarlierSeq = sameDay && samePrefix && seqOfRecordId(rel.id) < draftSeq;
+            const isSameDayCrossPrefix = sameDay && !samePrefix;
+            if (!isOlderDay && !isSameDayEarlierSeq && !isSameDayCrossPrefix) continue;
+            priorAcceptableIds.add(rel.id);
+            if (rel.kind === "finding" || rel.kind === "graveyard") {
+              if (isOlderDay) {
+                priorOlderDayIds.add(rel.id);
+                firstOlderAnchor ??= anch;
+              } else if (isSameDayEarlierSeq) {
+                priorSameDayIds.add(rel.id);
+                firstSameDayAnchor ??= anch;
+              }
             }
           }
         }
-        if (priorTriggerIds.size > 0) {
+        if (priorOlderDayIds.size > 0 || priorSameDayIds.size > 0) {
           const mentioned = extractMentionedPriorIds(parsed.data, parsed.body);
           if (!mentioned.some((m) => m !== draftId && priorAcceptableIds.has(m))) {
-            const examples = [...priorTriggerIds].slice(0, 5);
+            const strictOlder = priorOlderDayIds.size > 0;
+            const examples = [...(strictOlder ? priorOlderDayIds : priorSameDayIds)].slice(0, 5);
+            const anchor = (strictOlder ? firstOlderAnchor : firstSameDayAnchor) ?? anchors[0];
             const where = kind === "finding" ? "front-matter links (type cites or refines) or prior_art" : "front-matter links (type cites or refines) or the graveyard summary/body";
             issues.push({
               path,
               rule: "prior-work.citation-required",
-              message: `target ${firstAnchor} already has prior swarm records (${examples.join(", ")}); cite at least one in ${where} and state how your check extends or differs from it`,
-              level: "error",
+              message: `target ${anchor} already has prior swarm records (${examples.join(", ")}); cite at least one in ${where} and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)`,
+              level: strictOlder ? "error" : "flag",
             });
           }
         }
@@ -911,7 +946,14 @@ function topicSynthesisTool(ctx: Ctx, a: Record<string, unknown>, boundary: stri
     if (matches.length === 0) {
       matches = [...c.atlas.topics.values()].filter((t) => t.finding_ids.includes(targetArg) || t.hold_ids.includes(targetArg) || t.open_task_ids.includes(targetArg));
     }
-    if (matches.length === 0) throw new InvalidParams(`target: no topic covers ${targetArg}`);
+    if (matches.length === 0) {
+      return {
+        covered: false,
+        target: targetArg,
+        message: `No Knowledge Atlas topic currently covers ${targetArg}. Use context_pack for target records or atlas_map to browse covered topics.`,
+        suggested_tools: ["context_pack", "atlas_map"],
+      };
+    }
   } else if (queryArg) {
     const q = tokens(queryArg);
     if (q.size === 0) throw new InvalidParams("query: needs at least one word of three or more characters");

@@ -193,6 +193,7 @@ export interface ReviewFrontMatter extends CommonFrontMatter {
   subject: string;
   subject_blob_sha: string;
   review_round: number;
+  task?: string;
   lease: string;
   verdict: VerdictKind;
   duplicate_of?: string; // FND-id when verdict is duplicate-of

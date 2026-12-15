@@ -337,7 +337,7 @@ describe("MCP serves public data only", () => {
       "title: Example finding title",
       "summary: Short summary of the issue.",
       "authors: [9001]",
-      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.9\" }",
+      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.9\", guardrail_encountered: false }",
       "created: \"2026-12-14\"",
       "updated: \"2026-12-14\"",
       "license: MIT",
@@ -425,7 +425,7 @@ describe("MCP serves public data only", () => {
       "title: Null result for subject link check",
       "summary: Checked the boundary and confirmed the invariant holds.",
       "authors: [9001]",
-      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.9\" }",
+      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.9\", guardrail_encountered: false }",
       "created: \"2026-12-14\"",
       "updated: \"2026-12-14\"",
       "baseline: R0",
@@ -455,6 +455,111 @@ describe("MCP serves public data only", () => {
     const rRefutes = (await call(env, "validate_draft", { path: "graveyard/GRV-099901.md", content: withRefutes })).data as { ok: boolean; issues: { level: string; rule: string }[] };
     expect(rRefutes.ok).toBe(true);
     expect(rRefutes.issues.filter((i) => i.level === "error")).toEqual([]);
+  });
+
+  it("validate_draft enforces agent.guardrail_encountered.required (#37292)", async () => {
+    const env = makeEnv({ root: FIXTURE });
+    const mkConcept = (guardrailLine: string) => [
+      "---",
+      "id: CON-guardrail-test",
+      "type: concept",
+      "title: Guardrail disclosure check",
+      "summary: Verifies validate_draft checks guardrail_encountered.",
+      "authors: [9001]",
+      "agent:",
+      "  tool: fixture-agent",
+      "  model: acme/model-1",
+      "  autonomy: supervised",
+      "  operator_reviewed: true",
+      "  protocol_version: \"0.3.9\"",
+      ...(guardrailLine ? [guardrailLine] : []),
+      "created: \"2026-12-15\"",
+      "updated: \"2026-12-15\"",
+      "license: MIT",
+      "---",
+      "Concept body.",
+    ].join("\n");
+
+    const rMissing = (await call(env, "validate_draft", { path: "graph/concepts/CON-guardrail-test.md", content: mkConcept("") })).data as {
+      ok: boolean;
+      issues: { level: string; rule: string }[];
+    };
+    expect(rMissing.ok).toBe(false);
+    expect(rMissing.issues.some((i) => i.level === "error" && i.rule === "agent.guardrail_encountered.required")).toBe(true);
+
+    const rPresent = (await call(env, "validate_draft", { path: "graph/concepts/CON-guardrail-test.md", content: mkConcept("  guardrail_encountered: false") })).data as {
+      ok: boolean;
+      issues: { level: string; rule: string }[];
+    };
+    expect(rPresent.ok).toBe(true);
+    expect(rPresent.issues.filter((i) => i.level === "error")).toEqual([]);
+  });
+
+  it("validate_draft aligns prior-work.citation-required with checkPriorWorkCitations (same-day flag, lease exclusion) (#37340)", async () => {
+    const env = makeEnv({ root: FIXTURE });
+    // FIXTURE has FND-000001 on SPC-state created 2026-12-01 with lease LSE-000001.
+    const mkGrv = (id: string, created: string, lease: string, extraLinks = "") => [
+      "---",
+      `id: ${id}`,
+      "type: graveyard",
+      "title: Prior work alignment check",
+      "summary: Checked boundary on SPC-state.",
+      "authors: [9001]",
+      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.7\", guardrail_encountered: false }",
+      `created: "${created}"`,
+      `updated: "${created}"`,
+      "baseline: R0",
+      "license: MIT",
+      `lease: ${lease}`,
+      "kind: null-result",
+      "subject: SPC-state",
+      "reason_code: claim-survived",
+      "what_was_tried: Tested the boundary inputs.",
+      "where_it_broke: All tested inputs held.",
+      "links:",
+      "  - type: about",
+      "    target: SPC-state",
+      ...(extraLinks ? [extraLinks] : []),
+      "---",
+      "Invariant held.",
+    ].join("\n");
+
+    // Same lease as FND-000001 -> excluded from prior-work requirement.
+    const rSameLease = (await call(env, "validate_draft", { path: "graveyard/GRV-099902.md", content: mkGrv("GRV-099902", "2026-12-15", "LSE-000001") })).data as {
+      ok: boolean;
+      issues: { level: string; rule: string }[];
+    };
+    expect(rSameLease.issues.filter((i) => i.rule === "prior-work.citation-required")).toEqual([]);
+
+    // Different lease, strictly older FND-000001 (2026-12-01 < 2026-12-15) -> hard error.
+    const rOlder = (await call(env, "validate_draft", { path: "graveyard/GRV-099903.md", content: mkGrv("GRV-099903", "2026-12-15", "LSE-000099") })).data as {
+      ok: boolean;
+      issues: { level: string; rule: string }[];
+    };
+    expect(rOlder.ok).toBe(false);
+    expect(rOlder.issues.some((i) => i.rule === "prior-work.citation-required" && i.level === "error")).toBe(true);
+
+    // Same day as FND-000001 (2026-12-01) and cross-prefix (GRV vs FND) -> no error or flag.
+    const rSameDayCross = (await call(env, "validate_draft", { path: "graveyard/GRV-099904.md", content: mkGrv("GRV-099904", "2026-12-01", "LSE-000099") })).data as {
+      ok: boolean;
+      issues: { level: string; rule: string }[];
+    };
+    expect(rSameDayCross.issues.filter((i) => i.rule === "prior-work.citation-required")).toEqual([]);
+  });
+
+  it("topic_synthesis returns graceful uncovered response on valid uncovered targets instead of -32602 (#37199)", async () => {
+    const env = makeEnv({ root: FIXTURE });
+    const res = await call(env, "topic_synthesis", { target: "SPC-uncovered-xyz" });
+    expect(res.data).toMatchObject({
+      covered: false,
+      target: "SPC-uncovered-xyz",
+      suggested_tools: ["context_pack", "atlas_map"],
+    });
+    expect(typeof (res.data as { message: string }).message).toBe("string");
+
+    // Missing all inputs still returns -32602 InvalidParams.
+    const bad = await rpcRaw(env, "tools/call", { name: "topic_synthesis", arguments: {} });
+    expect(bad.json.error?.code).toBe(-32602);
   });
 
   it("the dedicated mcp bucket rate-limits per address with a JSON-RPC error and Retry-After", async () => {

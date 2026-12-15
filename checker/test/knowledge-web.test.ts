@@ -306,6 +306,18 @@ describe("Graveyard upgrade guardrail amnesty & Merkle staleness", () => {
     expect((kctx.prior_breaks as unknown[]).length).toBe(1);
     expect((kctx.prior_holds as unknown[]).length).toBe(1);
     expect(kctx.total_holds).toBe(1);
+
+    // Uncovered target must fall back to atlas_map instead of blind topic_synthesis (#37199).
+    const uncoveredCtx = buildLeaseKnowledgeContext(atlas, {
+      taskId: "TASK-000099",
+      targets: ["SPC-uncovered-target"],
+      pins: ["PIN-R1-bip"],
+      siteOrigin: "https://shrincs.review",
+    }, "BND");
+    const calls = uncoveredCtx.recommended_mcp_calls as { tool: string; args: Record<string, unknown> }[];
+    expect(calls.some((c) => c.tool === "topic_synthesis")).toBe(false);
+    expect(calls[0]).toEqual({ tool: "atlas_map", args: { stratum: "core-protocol" } });
+    expect(calls.some((c) => c.tool === "context_pack" && c.args.target === "SPC-uncovered-target")).toBe(true);
   });
 
   it("sorts cluster hold_ids newest-first, caps lease prior_holds at the 5 newest, and exposes accurate total_holds", () => {

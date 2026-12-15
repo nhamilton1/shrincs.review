@@ -11,8 +11,8 @@ import type { Issue } from "../src/issues.ts";
 import { loadRepo } from "../src/loader.ts";
 import { loadPolicy } from "../src/policy.ts";
 import { loadValidatedRepoAsync, resolveCacheDir } from "../src/validate-cache.ts";
-import { validateContent } from "../src/validate.ts";
-import { ROOT, conRec, findingData, pinRec, reviewRec, spcRec } from "./fixtures.ts";
+import { checkPriorWorkCitations, validateContent } from "../src/validate.ts";
+import { ROOT, bundle, common, conRec, emptyRepo, findingData, pinRec, rec, reviewRec, spcRec } from "./fixtures.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -196,6 +196,60 @@ describe("validate-cache", () => {
     const warm = await runCached(root, cacheDir);
     expect(warm.issues).toEqual(ref);
     if (warm.stats) expect(warm.stats.misses).toBe(0);
+  });
+
+  it("handles same-day cross-prefix citations without bogus numeric seq comparison (#37540)", () => {
+    const ag037 = {
+      tool: "codex",
+      model: "gpt-6-sol",
+      autonomy: "supervised" as const,
+      operator_reviewed: true,
+      protocol_version: "0.3.7",
+      guardrail_encountered: false,
+    };
+    const olderFnd = bundle(findingData("FND-000001", { created: "2026-12-14", updated: "2026-12-14", targets: ["SPC-root"], lease: "LSE-000001" }));
+    const sameDayFnd = bundle(findingData("FND-000900", { created: "2026-12-15", updated: "2026-12-15", targets: ["SPC-root"], lease: "LSE-000002", agent: ag037, prior_art: "Extends FND-000001." }));
+    // GRV-000010 (lower numeric seq than FND-000900) citing same-day FND-000900 must satisfy prior-work citation.
+    const sameDayGrvCiting = rec("graveyard/GRV-000010.md", {
+      ...common("GRV-000010", "graveyard"),
+      created: "2026-12-15",
+      updated: "2026-12-15",
+      agent: ag037,
+      kind: "null-result" as const,
+      subject: "SPC-root",
+      reason_code: "claim-survived" as const,
+      what_was_tried: "Checked boundary.",
+      where_it_broke: "Held.",
+      lease: "LSE-000003",
+      links: [{ type: "about" as const, target: "SPC-root" }, { type: "cites" as const, target: "FND-000900" }],
+    });
+    const repo1 = emptyRepo({ findings: [olderFnd, sameDayFnd], graveyard: [sameDayGrvCiting as never] });
+    expect(checkPriorWorkCitations(repo1).filter((i) => i.path === "graveyard/GRV-000010.md")).toEqual([]);
+
+    // Same-day cross-prefix with no older-day records must NOT trigger prior-work.citation-required via raw seq < comparison.
+    const sameDayGrvHigherSeq = rec("graveyard/GRV-000900.md", {
+      ...common("GRV-000900", "graveyard"),
+      created: "2026-12-15",
+      updated: "2026-12-15",
+      agent: ag037,
+      kind: "null-result" as const,
+      subject: "SPC-root",
+      reason_code: "claim-survived" as const,
+      what_was_tried: "Checked boundary.",
+      where_it_broke: "Held.",
+      lease: "LSE-000004",
+      links: [{ type: "about" as const, target: "SPC-root" }],
+    });
+    const sameDayFndLowerSeq = bundle(findingData("FND-000010", { created: "2026-12-15", updated: "2026-12-15", targets: ["SPC-root"], lease: "LSE-000005", agent: ag037 }));
+    const repo2 = emptyRepo({ findings: [sameDayFndLowerSeq], graveyard: [sameDayGrvHigherSeq as never] });
+    expect(checkPriorWorkCitations(repo2)).toEqual([]);
+
+    // Same-day same-prefix earlier seq still emits a flag (not error).
+    const sameDayFndLaterSeq = bundle(findingData("FND-000020", { created: "2026-12-15", updated: "2026-12-15", targets: ["SPC-root"], lease: "LSE-000006", agent: ag037 }));
+    const repo3 = emptyRepo({ findings: [sameDayFndLowerSeq, sameDayFndLaterSeq] });
+    const samePrefixIssues = checkPriorWorkCitations(repo3).filter((i) => i.path === "findings/FND-000020/finding.md");
+    expect(samePrefixIssues).toHaveLength(1);
+    expect(samePrefixIssues[0]?.level).toBe("flag");
   });
 
   it("reads the clock once per run, so L1 written_ns and L2 last_used_s name the same instant", () => {

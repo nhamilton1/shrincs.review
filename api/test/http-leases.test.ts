@@ -208,11 +208,11 @@ it("issue #36585: verifies an unknown PR via pullReader when hitting the unverif
   const claim = await (await env.req("POST", "/api/v1/leases/claim", { token, body: { agent: AGENT, task: "TASK-000002" } })).json() as { lease: { id: string } };
   const leaseId = claim.lease.id;
 
-  // When GitHub is unavailable, gracefully fall back to unverified-submissions cap (403).
+  // When GitHub is unavailable, gracefully fall back to unverified-submissions cap (403) with retry_after: 180 (#37534).
   responses.set(9001, Effect.fail(new PullReadUnavailable({ reason: "HTTP 503" })));
   const unavailableRes = await env.req("POST", `/api/v1/leases/${leaseId}/submissions`, { token, body: { pr: 9001, closing: true } });
   expect(unavailableRes.status).toBe(403);
-  expect(await unavailableRes.json()).toMatchObject({ error: "limit-reached", reason: "unverified-submissions" });
+  expect(await unavailableRes.json()).toMatchObject({ error: "limit-reached", reason: "unverified-submissions", retry_after: 180 });
 
   // When GitHub confirms the PR is open and authored by the holder, backfill `prs` and allow the submission.
   responses.set(9002, Effect.succeed({ state: "open", merged: false, merged_at: null, author_id: holder }));
