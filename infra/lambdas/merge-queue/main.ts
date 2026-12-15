@@ -1,6 +1,9 @@
 // Lambda entrypoint for `merge-queue` (Node 22, ESM). GitHub calls use an installation
 // token from `broker-merge` (contents:write, pull_requests:write). The platform path list is read from
 // `policy/paths.yaml` at the base branch and cached for five minutes per warm worker.
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import { parse as parseYaml } from "yaml";
 import { isPlatformPath } from "../../../checker/src/pr.ts";
 import type { Policy } from "../../../checker/src/policy.ts";
@@ -9,6 +12,7 @@ import { S3ObjectStore } from "../lib/aws/s3.ts";
 import { BrokerTokenSource } from "../lib/broker-client.ts";
 import { DEFAULT_REPO, makeLogger, readEnv, type Logger } from "../lib/env.ts";
 import { GitHubClient, GitHubError, RateLimitedError } from "../lib/github.ts";
+import { retryDelay, runHttpClient } from "../lib/http-attempt.ts";
 import type { FetchLike, FunctionInvoker, ObjectStore, TokenSource } from "../lib/ports.ts";
 import { MergeQueue, type MergeQueueEvent, type MergeQueueResult } from "./handler.ts";
 import type { CheckRun, MergeQueueConfig, MergeQueueGithubPort, OpenPull, PullDetail, PullSummary, QueueGroup, ScanCursorState } from "./ports.ts";
@@ -16,6 +20,21 @@ import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 
 export const REQUIRED_ENV = ["AWS_REGION", "CONTENT_REPO", "BROKER_FUNCTION_NAME"] as const; // broker-merge
 export const SCAN_CURSOR_KEY = "merge-queue/scan-cursor.json";
+export const DIRECT_MERGE_RETRY_DELAYS_MS: readonly number[] = [250, 500, 900, 1500, 2200];
+export const DIRECT_MERGE_RETRY_JITTER_MS = 200;
+export const POLICY_CACHE_MS = 5 * 60_000;
+export const MAX_CORE_DEFER_MS = 3_600_000;
+export const MAX_CHECK_RUN_PAGES = 10;
+
+const DIRECT_MERGE_TRANSIENT_RACE_RE = /base branch was modified|merge already in progress/i;
+
+class DirectMergeTransientRace {
+  readonly _tag = "MergeQueue.DirectMergeTransientRace";
+  constructor(
+    readonly status: number,
+    readonly message: string,
+  ) {}
+}
 
 export function configFromEnv(env: Record<string, string | undefined>): MergeQueueConfig {
   const missing = REQUIRED_ENV.filter((k) => !env[k]);
@@ -129,35 +148,146 @@ function ciMergeGroupRuns(n: OpenPullNode): OpenPull["ciMergeGroupRuns"] {
   return suites.nodes.flatMap((s) => s.ciRuns!.nodes.map((r) => ({ status: r.status.toLowerCase(), conclusion: r.conclusion?.toLowerCase() ?? null })));
 }
 
+export interface MergePullRequestEffectOptions {
+  readonly gh: GitHubClient;
+  readonly repo: string;
+  readonly pullNumber: number;
+  readonly expectedHeadOid: string;
+  readonly warn?: (msg: string, data?: Record<string, unknown>) => void;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly delays?: readonly number[];
+  readonly jitterMs?: number;
+  readonly random?: () => number;
+}
+
+/**
+ * Effect workflow for `githubPort(...).mergePullRequest`: retries transient 405/409
+ * base-branch/merge-in-progress races using `Schedule` and Effect `Clock` (or injected `sleep`),
+ * preserving exact GitHub wire behavior and error identity.
+ */
+export function mergePullRequestEffect(
+  options: MergePullRequestEffectOptions,
+): Effect.Effect<"merged" | "conflict" | "unprocessable", unknown> {
+  const {
+    gh,
+    repo,
+    pullNumber,
+    expectedHeadOid,
+    warn = () => {},
+    sleep,
+    delays = DIRECT_MERGE_RETRY_DELAYS_MS,
+    jitterMs = DIRECT_MERGE_RETRY_JITTER_MS,
+    random = Math.random,
+  } = options;
+
+  const attempt = Effect.tryPromise({
+    try: () => gh.request<{ merged?: boolean; message?: string }>(
+      "PUT",
+      `/repos/${repo}/pulls/${pullNumber}/merge`,
+      {
+        body: { merge_method: "squash", sha: expectedHeadOid },
+        allow: [405, 409, 422],
+      },
+    ),
+    catch: (e) => e,
+  }).pipe(
+    Effect.flatMap((res) => {
+      if (res.status === 200 && res.data?.merged) return Effect.succeed("merged" as const);
+      const msg = typeof res.data?.message === "string" ? res.data.message : "";
+      const transientRace = (res.status === 405 || res.status === 409)
+        && DIRECT_MERGE_TRANSIENT_RACE_RE.test(msg);
+      if (transientRace) return Effect.fail(new DirectMergeTransientRace(res.status, msg));
+      warn("merge-queue.direct-merge-rejected", { pr: pullNumber, status: res.status, message: msg.slice(0, 200) });
+      return Effect.succeed(res.status === 409 ? "conflict" as const : "unprocessable" as const);
+    }),
+  );
+
+  const policy = Schedule.recurs(delays.length).pipe(
+    Schedule.while(({ input, output }) =>
+      input instanceof DirectMergeTransientRace && delays[output] !== undefined,
+    ),
+    Schedule.tap(({ output }) =>
+      retryDelay(delays[output]! + Math.floor(random() * jitterMs), sleep),
+    ),
+  );
+
+  return attempt.pipe(
+    Effect.retry(policy),
+    Effect.catchIf(
+      (e): e is DirectMergeTransientRace => e instanceof DirectMergeTransientRace,
+      (e) => Effect.sync(() => {
+        warn("merge-queue.direct-merge-rejected", { pr: pullNumber, status: e.status, message: e.message.slice(0, 200) });
+        return "conflict" as const;
+      }),
+    ),
+  );
+}
+
+/** Effect workflow for paginated check-run reads (up to `MAX_CHECK_RUN_PAGES` pages of 100). */
+export const listCheckRunsForRefEffect = Effect.fnUntraced(function* (
+  gh: GitHubClient,
+  repo: string,
+  ref: string,
+  q: { check_name?: string },
+): Effect.fn.Return<CheckRun[], unknown> {
+  const runs: CheckRun[] = [];
+  let total = 0;
+  for (let page = 1; page <= MAX_CHECK_RUN_PAGES; page++) {
+    const res = yield* Effect.tryPromise({
+      try: () => gh.request<{ total_count?: number; check_runs: CheckRun[] }>(
+        "GET",
+        `/repos/${repo}/commits/${ref}/check-runs`,
+        { query: { check_name: q.check_name, per_page: 100, page } },
+      ),
+      catch: (e) => e,
+    });
+    const batch = res.data.check_runs ?? [];
+    total = Math.max(total, res.data.total_count ?? batch.length);
+    runs.push(...batch);
+    if (batch.length < 100 || runs.length >= total) break;
+  }
+  if (total > runs.length) {
+    return yield* Effect.fail(new Error(`merge-queue: check-runs truncated (${runs.length}/${total})`));
+  }
+  return runs;
+});
+
 /** MergeQueueGithubPort over the shared GitHubClient. */
 export function githubPort(
   gh: GitHubClient,
   repo: string,
   warn: (msg: string, data?: Record<string, unknown>) => void = () => {},
-  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
+  sleep?: (ms: number) => Promise<void>,
 ): MergeQueueGithubPort {
   const [owner, name] = repo.split("/");
   // Reading checks through GraphQL may need a permission the token lacks. Without them the listing still names
   // every open PR, and the handler reads each gate over REST as before.
   let withGate = true;
   return {
-    listOpenPulls: async (q) => {
+    listOpenPulls: (q) => runHttpClient(Effect.gen(function* () {
       type Page = { repository: { pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: OpenPullNode[] } } | null };
       const ciGate = Boolean(q.ciMergeGroupCheck);
       const maxWithChecks = ciGate ? 20 : 50;
-      const read = (gateEnabled = withGate) => gh.graphql<Page>(openPullsQuery(gateEnabled, ciGate, Boolean(q.recordFiles)), {
-        owner, name, base: q.base, first: gateEnabled ? Math.min(q.first, maxWithChecks) : q.first, after: q.after ?? null,
-        ...(gateEnabled ? { gate: q.gateCheckName, ...(ciGate ? { ciGate: q.ciMergeGroupCheck } : {}) } : {}),
+      const read = (gateEnabled = withGate) => Effect.tryPromise({
+        try: () => gh.graphql<Page>(openPullsQuery(gateEnabled, ciGate, Boolean(q.recordFiles)), {
+          owner, name, base: q.base, first: gateEnabled ? Math.min(q.first, maxWithChecks) : q.first, after: q.after ?? null,
+          ...(gateEnabled ? { gate: q.gateCheckName, ...(ciGate ? { ciGate: q.ciMergeGroupCheck } : {}) } : {}),
+        }),
+        catch: (e) => e,
       });
-      const page = await read().catch((e: unknown) => {
-        if (!withGate || !(e instanceof GitHubError) || e.status !== 200) throw e;
-        // A transient GraphQL resource ceiling falls back for this page only; permission refusals latch `withGate = false`.
-        const resourceLimit = typeof e.detail === "string" && e.detail.includes("RESOURCE_LIMITS_EXCEEDED");
-        if (!resourceLimit) withGate = false;
-        warn("merge-queue.listing-without-gate", { detail: e.detail });
-        return read(false);
-      });
-      if (!page.repository) throw new Error(`merge-queue: repository ${repo} not found`);
+      const page = yield* read().pipe(
+        Effect.catchIf(
+          (e): e is GitHubError => withGate && e instanceof GitHubError && e.status === 200,
+          (e) => {
+            // A transient GraphQL resource ceiling falls back for this page only; permission refusals latch `withGate = false`.
+            const resourceLimit = typeof e.detail === "string" && e.detail.includes("RESOURCE_LIMITS_EXCEEDED");
+            if (!resourceLimit) withGate = false;
+            warn("merge-queue.listing-without-gate", { detail: e.detail });
+            return read(false);
+          },
+        ),
+      );
+      if (!page.repository) return yield* Effect.fail(new Error(`merge-queue: repository ${repo} not found`));
       const { pageInfo, nodes } = page.repository.pullRequests;
       return {
         pulls: nodes.map((n) => ({
@@ -171,30 +301,14 @@ export function githubPort(
         })),
         next: pageInfo.hasNextPage && pageInfo.endCursor ? pageInfo.endCursor : undefined,
       };
-    },
+    })),
     listOpenPullNumbers: async (sha) => (await gh.listCommitPulls(sha)).filter((p) => p.state === "open").map((p) => p.number),
     getPull: async (n) => {
       const p = (await gh.getPr(n)) as unknown as RawPull;
       return { ...summary(p), state: p.state ?? "open", mergeable: p.mergeable ?? null, mergeable_state: p.mergeable_state ?? "unknown", changed_files: p.changed_files };
     },
     listPullFiles: async (n) => (await gh.listPrFiles(n)).map((f) => ({ filename: f.filename, previous_filename: f.previous_filename, status: f.status })),
-    listCheckRunsForRef: async (ref, q) => {
-      const runs: CheckRun[] = [];
-      let total = 0;
-      for (let page = 1; page <= 10; page++) {
-        const res = await gh.request<{ total_count?: number; check_runs: CheckRun[] }>(
-          "GET",
-          `/repos/${repo}/commits/${ref}/check-runs`,
-          { query: { check_name: q.check_name, per_page: 100, page } },
-        );
-        const batch = res.data.check_runs ?? [];
-        total = Math.max(total, res.data.total_count ?? batch.length);
-        runs.push(...batch);
-        if (batch.length < 100 || runs.length >= total) break;
-      }
-      if (total > runs.length) throw new Error(`merge-queue: check-runs truncated (${runs.length}/${total})`);
-      return runs;
-    },
+    listCheckRunsForRef: (ref, q) => runHttpClient(listCheckRunsForRefEffect(gh, repo, ref, q)),
     getQueueHistory: async (id) => {
       const query = `query($id: ID!) { node(id: $id) { ... on PullRequest {
         mergeQueueEntry { state }
@@ -226,40 +340,26 @@ export function githubPort(
       }
       return groups;
     },
-    enqueuePullRequest: async (i) => {
-      try {
-        const entry = await gh.enqueuePullRequest(i.pullRequestId, i.expectedHeadOid);
-        if (!entry.state) throw new Error("merge-queue: enqueuePullRequest returned no queue entry");
-        return "enqueued";
-      } catch (e) {
-        if (e instanceof GitHubError && e.status === 200 && e.graphqlType === "UNPROCESSABLE") return "unprocessable";
-        throw e;
-      }
-    },
-    mergePullRequest: async (i) => {
-      const delays = [250, 500, 900, 1500, 2200];
-      for (let attempt = 0; ; attempt++) {
-        const res = await gh.request<{ merged?: boolean; message?: string }>(
-          "PUT",
-          `/repos/${repo}/pulls/${i.pullNumber}/merge`,
-          {
-            body: { merge_method: "squash", sha: i.expectedHeadOid },
-            allow: [405, 409, 422],
-          },
-        );
-        if (res.status === 200 && res.data?.merged) return "merged";
-        const msg = typeof res.data?.message === "string" ? res.data.message : "";
-        const transientRace = (res.status === 405 || res.status === 409)
-          && /base branch was modified|merge already in progress/i.test(msg);
-        if (transientRace && attempt < delays.length) {
-          await sleep(delays[attempt]! + Math.floor(Math.random() * 200));
-          continue;
-        }
-        warn("merge-queue.direct-merge-rejected", { pr: i.pullNumber, status: res.status, message: msg.slice(0, 200) });
-        if (res.status === 409 || transientRace) return "conflict";
-        return "unprocessable";
-      }
-    },
+    enqueuePullRequest: (i) => runHttpClient(Effect.tryPromise({
+      try: () => gh.enqueuePullRequest(i.pullRequestId, i.expectedHeadOid),
+      catch: (e) => e,
+    }).pipe(
+      Effect.flatMap((entry) => entry.state
+        ? Effect.succeed("enqueued" as const)
+        : Effect.fail(new Error("merge-queue: enqueuePullRequest returned no queue entry"))),
+      Effect.catchIf(
+        (e): e is GitHubError => e instanceof GitHubError && e.status === 200 && e.graphqlType === "UNPROCESSABLE",
+        () => Effect.succeed("unprocessable" as const),
+      ),
+    )),
+    mergePullRequest: (i) => runHttpClient(mergePullRequestEffect({
+      gh,
+      repo,
+      pullNumber: i.pullNumber,
+      expectedHeadOid: i.expectedHeadOid,
+      warn,
+      sleep,
+    })),
   };
 }
 
@@ -297,7 +397,8 @@ export interface MergeQueuePorts {
   logger?: Logger;
 }
 
-export function makeMergeQueueHandler(env: Record<string, string | undefined>, ports: MergeQueuePorts) {
+/** Effect workflow for `makeMergeQueueHandler`, using Effect `Clock` for policy TTL and core rate-limit deferral. */
+export function makeMergeQueueHandlerEffect(env: Record<string, string | undefined>, ports: MergeQueuePorts) {
   const e = readEnv(REQUIRED_ENV, ["GITHUB_API_BASE"] as const, { ...env, CONTENT_REPO: env.CONTENT_REPO ?? DEFAULT_REPO });
   const config = configFromEnv({ ...env, CONTENT_REPO: e.CONTENT_REPO });
   const log = ports.logger ?? makeLogger({ fn: "merge-queue" });
@@ -317,80 +418,126 @@ export function makeMergeQueueHandler(env: Record<string, string | undefined>, p
       nextScanCursor = cursor;
     },
     ...(cursorBucket && cursorStore ? {
-      load: async (): Promise<ScanCursorState | undefined> => {
-        try {
-          const raw = await cursorStore.get(cursorBucket, SCAN_CURSOR_KEY);
-          if (!raw) return undefined;
-          const parsed = JSON.parse(raw.toString("utf8")) as { cursor?: unknown; cycle?: unknown };
-          const cursor = typeof parsed?.cursor === "string" && parsed.cursor.length > 0 ? parsed.cursor : undefined;
-          const cycle = typeof parsed?.cycle === "number" && Number.isSafeInteger(parsed.cycle) && parsed.cycle >= 0 ? parsed.cycle : 0;
-          nextScanCursor = cursor;
-          scanCursor.cycle = cycle;
-          return { ...(cursor !== undefined ? { cursor } : {}), cycle };
-        } catch (err) {
+      load: (): Promise<ScanCursorState | undefined> => Effect.runPromise(Effect.gen(function* () {
+        const raw = yield* Effect.tryPromise({
+          try: () => cursorStore.get(cursorBucket, SCAN_CURSOR_KEY),
+          catch: (err) => err,
+        });
+        if (!raw) return undefined;
+        const parsed = yield* Effect.try({
+          try: () => JSON.parse(raw.toString("utf8")) as { cursor?: unknown; cycle?: unknown },
+          catch: (err) => err,
+        });
+        const cursor = typeof parsed?.cursor === "string" && parsed.cursor.length > 0 ? parsed.cursor : undefined;
+        const cycle = typeof parsed?.cycle === "number" && Number.isSafeInteger(parsed.cycle) && parsed.cycle >= 0 ? parsed.cycle : 0;
+        nextScanCursor = cursor;
+        scanCursor.cycle = cycle;
+        return { ...(cursor !== undefined ? { cursor } : {}), cycle };
+      }).pipe(
+        Effect.catch((err) => Effect.sync(() => {
           log.warn("merge-queue.scan-cursor-load-failed", { error: err instanceof Error ? err.message.slice(0, 200) : String(err) });
           return undefined;
-        }
-      },
-      save: async (state: ScanCursorState): Promise<void> => {
-        try {
-          await cursorStore.put(cursorBucket, SCAN_CURSOR_KEY, JSON.stringify(state), { contentType: "application/json" });
-        } catch (err) {
+        })),
+      )),
+      save: (state: ScanCursorState): Promise<void> => Effect.runPromise(Effect.tryPromise({
+        try: () => cursorStore.put(cursorBucket, SCAN_CURSOR_KEY, JSON.stringify(state), { contentType: "application/json" }),
+        catch: (err) => err,
+      }).pipe(
+        Effect.catch((err) => Effect.sync(() => {
           log.warn("merge-queue.scan-cursor-save-failed", { error: err instanceof Error ? err.message.slice(0, 200) : String(err) });
-        }
-      },
+        })),
+      )),
     } : {}),
   };
   let cachedPolicy: { at: number; globs: string[] } | undefined;
-  const POLICY_CACHE_MS = 5 * 60_000;
-  const run = async (event: MergeQueueEvent, gh: GitHubClient) => {
-    let globs: string[];
-    const now = Date.now();
+  const loadPlatformGlobs = Effect.fnUntraced(function* (gh: GitHubClient) {
+    const now = yield* Clock.currentTimeMillis;
     if (cachedPolicy && now - cachedPolicy.at < POLICY_CACHE_MS) {
-      globs = cachedPolicy.globs;
-    } else {
-      const text = await gh.getFileContent(config.baseRef, "policy/paths.yaml");
-      // A missing policy file (or base) reads as undefined; one extra call tells "no main yet" apart (ADR 5062).
-      if (text === undefined && !(await gh.branchExists(config.baseRef))) {
-        log.warn("merge-queue.base-missing", { branch: config.baseRef, github_calls: gh.used });
-        return { enqueued: [], skipped: {}, calls: gh.used, truncated: false, base_missing: true } satisfies MergeQueueResult;
-      }
-      const platform = (text ? (parseYaml(text) as { platform?: unknown }).platform : undefined);
-      // Fail closed: without a readable platform list every path counts as platform, so nothing is enqueued.
-      globs = Array.isArray(platform) && platform.every((g) => typeof g === "string") ? (platform as string[]) : ["**"];
-      if (text !== undefined) cachedPolicy = { at: now, globs };
+      return { baseMissing: false as const, globs: cachedPolicy.globs };
     }
-    const policy = { paths: { platform: globs } } as unknown as Policy;
-    return new MergeQueue({ config, github: githubPort(gh, e.CONTENT_REPO, (m, d) => log.warn(m, d), ports.sleep), isPlatformPath: (p) => isPlatformPath(p, policy), log: (m, d) => log.info(m, d), sleep: ports.sleep, requestGroupGate, requestPrGate, scanCursor }).run(event ?? {});
-  };
+    const text = yield* Effect.tryPromise({
+      try: () => gh.getFileContent(config.baseRef, "policy/paths.yaml"),
+      catch: (err) => err,
+    });
+    // A missing policy file (or base) reads as undefined; one extra call tells "no main yet" apart (ADR 5062).
+    if (text === undefined) {
+      const exists = yield* Effect.tryPromise({
+        try: () => gh.branchExists(config.baseRef),
+        catch: (err) => err,
+      });
+      if (!exists) {
+        log.warn("merge-queue.base-missing", { branch: config.baseRef, github_calls: gh.used });
+        return { baseMissing: true as const };
+      }
+    }
+    const platform = yield* Effect.try({
+      try: () => (text ? (parseYaml(text) as { platform?: unknown }).platform : undefined),
+      catch: (err) => err,
+    });
+    // Fail closed: without a readable platform list every path counts as platform, so nothing is enqueued.
+    const globs = Array.isArray(platform) && platform.every((g) => typeof g === "string") ? (platform as string[]) : ["**"];
+    if (text !== undefined) cachedPolicy = { at: now, globs };
+    return { baseMissing: false as const, globs };
+  });
+  const run = Effect.fnUntraced(function* (event: MergeQueueEvent, gh: GitHubClient): Effect.fn.Return<MergeQueueResult, unknown> {
+    const loaded = yield* loadPlatformGlobs(gh);
+    if (loaded.baseMissing) {
+      return { enqueued: [], skipped: {}, calls: gh.used, truncated: false, base_missing: true } satisfies MergeQueueResult;
+    }
+    const policy = { paths: { platform: loaded.globs } } as unknown as Policy;
+    const queue = new MergeQueue({
+      config,
+      github: githubPort(gh, e.CONTENT_REPO, (m, d) => log.warn(m, d), ports.sleep),
+      isPlatformPath: (p) => isPlatformPath(p, policy),
+      log: (m, d) => log.info(m, d),
+      sleep: ports.sleep,
+      requestGroupGate,
+      requestPrGate,
+      scanCursor,
+    });
+    return yield* Effect.tryPromise({
+      try: () => queue.run(event ?? {}),
+      catch: (err) => err,
+    });
+  });
   // Every admission needs REST reads. Coalesce webhook hints into the existing scheduled
   // scan only on confirmed core exhaustion. Never suppress the scan or its GraphQL gate backstop.
   let coreResetAt = 0;
-  return async (event: MergeQueueEvent): Promise<MergeQueueResult> => {
+  return Effect.fnUntraced(function* (event: MergeQueueEvent): Effect.fn.Return<MergeQueueResult, unknown> {
     const failedOrForeignGate = event?.kind === "check_run.completed" &&
       (event.check?.conclusion !== "success" || event.check.app_slug !== config.gateAppSlug);
     if ((event?.repo && event.repo !== e.CONTENT_REPO) || event?.kind === "merge_group.destroyed" || failedOrForeignGate) {
       return { enqueued: [], skipped: {}, calls: 0, truncated: false };
     }
-    if (event?.kind && Date.now() < coreResetAt) {
+    const now = yield* Clock.currentTimeMillis;
+    if (event?.kind && now < coreResetAt) {
       log.info("merge-queue.deferred", { kind: event.kind, reset_at_ms: coreResetAt, github_calls: 0 });
       return { enqueued: [], skipped: {}, calls: 0, truncated: true };
     }
     // The policy read and slack for retries; the handler enforces maxApiCalls itself.
     const gh = new GitHubClient({ tokens, repo: e.CONTENT_REPO, baseUrl: e.GITHUB_API_BASE, fetch: ports.fetch, sleep: ports.sleep, budget: config.maxApiCalls + 10 });
-    let r: MergeQueueResult;
-    try {
-      r = await run(event, gh);
-    } catch (error) {
-      if (error instanceof RateLimitedError && error.exhaustedResource === "core" && Number.isFinite(error.waitMs)) {
-        coreResetAt = Date.now() + Math.min(error.waitMs, 3_600_000);
-        log.warn("merge-queue.core-exhausted", { reset_at_ms: coreResetAt, github_calls: gh.used });
-      }
-      throw error;
-    }
+    const r = yield* run(event, gh).pipe(
+      Effect.tapError((error) => {
+        if (error instanceof RateLimitedError && error.exhaustedResource === "core" && Number.isFinite(error.waitMs)) {
+          return Clock.currentTimeMillis.pipe(
+            Effect.tap((failedAt) => Effect.sync(() => {
+              coreResetAt = failedAt + Math.min(error.waitMs, MAX_CORE_DEFER_MS);
+              log.warn("merge-queue.core-exhausted", { reset_at_ms: coreResetAt, github_calls: gh.used });
+            })),
+            Effect.asVoid,
+          );
+        }
+        return Effect.void;
+      }),
+    );
     log.info("merge-queue.done", { enqueued: r.enqueued, ...(r.merged?.length ? { merged: r.merged } : {}), skipped: r.skipped, calls: r.calls, truncated: r.truncated, github_calls: gh.used });
     return r;
-  };
+  });
+}
+
+export function makeMergeQueueHandler(env: Record<string, string | undefined>, ports: MergeQueuePorts) {
+  const handleEffect = makeMergeQueueHandlerEffect(env, ports);
+  return (event: MergeQueueEvent): Promise<MergeQueueResult> => runHttpClient(handleEffect(event));
 }
 
 let cached: ReturnType<typeof makeMergeQueueHandler> | undefined;
