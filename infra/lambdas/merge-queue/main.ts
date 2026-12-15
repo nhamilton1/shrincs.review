@@ -495,10 +495,7 @@ export function makeMergeQueueHandlerEffect(env: Record<string, string | undefin
       requestPrGate,
       scanCursor,
     });
-    return yield* Effect.tryPromise({
-      try: () => queue.run(event ?? {}),
-      catch: (err) => err,
-    });
+    return yield* queue.runEffect(event ?? {});
   });
   // Every admission needs REST reads. Coalesce webhook hints into the existing scheduled
   // scan only on confirmed core exhaustion. Never suppress the scan or its GraphQL gate backstop.

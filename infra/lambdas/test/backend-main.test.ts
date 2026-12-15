@@ -4,14 +4,18 @@ import { gzipSync, zstdCompressSync } from "node:zlib";
 import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import * as Effect from "effect/Effect";
+import { TestClock } from "effect/testing";
+import { describe, expect, it } from "vitest";
 import { verifyInternal } from "../../../checker/src/internal-hmac.ts";
 import { silentLogger } from "../lib/env.ts";
+import { runHttpClient } from "../lib/http-attempt.ts";
 import { FakeCompute, FakeInvoker, FakeKmsSigner, MemoryObjectStore, MemoryQueue, MemoryTable, StaticSecrets, fakeFetch, jsonResponse, type FakeRequest } from "../lib/fakes.ts";
 import { makeDispatcherHandler } from "../dispatcher/main.ts";
 import { makeCollectorHandler } from "../result-collector/main.ts";
 import { makeReaperHandler } from "../reaper/main.ts";
-import { makeMergeQueueHandler, SCAN_CURSOR_KEY } from "../merge-queue/main.ts";
+import { makeMergeQueueHandler, makeMergeQueueHandlerEffect, SCAN_CURSOR_KEY } from "../merge-queue/main.ts";
+import type { MergeQueueEvent } from "../merge-queue/handler.ts";
 import { makeReconcilerHandler } from "../reconciler/main.ts";
 import { brokerFromEnv } from "../broker/main.ts";
 import { RESYNC_LABEL, RESYNC_SCOPE } from "../broker/core.ts";
@@ -181,30 +185,36 @@ function openPullsPage(pulls: { number: number; node_id: string; head: { sha: st
   return { data: { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: "c1" }, nodes } } } };
 }
 
+/** The merge-queue handler with its Effect Clock (a TestClock) read through `clock.now` (epoch ms) on every call. */
+function mergeQueueAt(env: Parameters<typeof makeMergeQueueHandlerEffect>[0], ports: Parameters<typeof makeMergeQueueHandlerEffect>[1], now: number) {
+  const handle = makeMergeQueueHandlerEffect(env, ports);
+  const clock = { now };
+  const h = (ev: MergeQueueEvent) => runHttpClient(Effect.gen(function* () {
+    yield* TestClock.setTime(clock.now);
+    return yield* handle(ev);
+  }).pipe(Effect.provide(TestClock.layer())));
+  return Object.assign(h, { clock });
+}
+
 describe("merge-queue main", () => {
   it.each(["core", "graphql", "unknown"])("defers webhook hints only for exhausted REST core quota (%s)", async (resource) => {
-    const clock = vi.spyOn(Date, "now").mockReturnValue(NOW.getTime());
-    try {
-      const f = fakeFetch(gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () =>
-        jsonResponse({ message: "rate limited" }, 403, {
-          "x-ratelimit-resource": resource, "x-ratelimit-remaining": "0", "retry-after": "60",
-        })));
-      const h = makeMergeQueueHandler({ ...base, BROKER_FUNCTION_NAME: "broker-merge" },
-        { invoker: new FakeInvoker({ "broker-merge": brokerToken }), fetch: f, logger: silentLogger });
-      const hint = { kind: "pull_request.labeled", pr: { number: 42 } };
-      await expect(h(hint)).rejects.toMatchObject({ name: "RateLimitedError" });
-      if (resource === "core") {
-        expect(await h(hint)).toMatchObject({ truncated: true, calls: 0, enqueued: [] });
-        expect(f.requests).toHaveLength(1);
-        await expect(h({ source: "aws.events" })).rejects.toMatchObject({ name: "RateLimitedError" });
-        expect(f.requests).toHaveLength(2);
-        clock.mockReturnValue(NOW.getTime() + 60_001);
-      }
-      await expect(h(hint)).rejects.toMatchObject({ name: "RateLimitedError" });
-      expect(f.requests).toHaveLength(resource === "core" ? 3 : 2);
-    } finally {
-      clock.mockRestore();
+    const f = fakeFetch(gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () =>
+      jsonResponse({ message: "rate limited" }, 403, {
+        "x-ratelimit-resource": resource, "x-ratelimit-remaining": "0", "retry-after": "60",
+      })));
+    const h = mergeQueueAt({ ...base, BROKER_FUNCTION_NAME: "broker-merge" },
+      { invoker: new FakeInvoker({ "broker-merge": brokerToken }), fetch: f, logger: silentLogger }, NOW.getTime());
+    const hint = { kind: "pull_request.labeled", pr: { number: 42 } };
+    await expect(h(hint)).rejects.toMatchObject({ name: "RateLimitedError" });
+    if (resource === "core") {
+      expect(await h(hint)).toMatchObject({ truncated: true, calls: 0, enqueued: [] });
+      expect(f.requests).toHaveLength(1);
+      await expect(h({ source: "aws.events" })).rejects.toMatchObject({ name: "RateLimitedError" });
+      expect(f.requests).toHaveLength(2);
+      h.clock.now = NOW.getTime() + 60_001;
     }
+    await expect(h(hint)).rejects.toMatchObject({ name: "RateLimitedError" });
+    expect(f.requests).toHaveLength(resource === "core" ? 3 : 2);
   });
 
   it("ignores failed gates, foreign repositories and destroyed groups before any reads", async () => {
@@ -288,26 +298,22 @@ describe("merge-queue main", () => {
     );
     const invoker = new FakeInvoker({ "broker-merge": brokerToken });
     const env = { AWS_REGION: "us-east-1", CONTENT_REPO: REPO, BROKER_FUNCTION_NAME: "broker-merge", GITHUB_API_BASE: GH };
-    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-12T23:43:00Z"));
-    try {
-      const h = makeMergeQueueHandler({ ...env, HYGIENE_FUNCTION_NAME: "hygiene-fn" }, { invoker, fetch: f, sleep: async () => {}, logger: silentLogger });
-      expect(await h({})).toMatchObject({ enqueued: [], gate_requested: [1, 5] });
-      expect(seen).toEqual([{ owner: REPO.split("/")[0], name: REPO.split("/")[1], base: "main", gate: "shrincs-gate", first: 3 }]);
-      expect(invoker.calls.filter((c) => c.async)).toEqual([1, 5].map((n) => ({
-        name: "hygiene-fn", async: true,
-        payload: {
-          kind: "merge_group.checks_requested", delivery: `merge-queue-gate-${`${n + 1}`.repeat(40)}`, repo: REPO, sender: { id: null, login: null },
-          merge_group: { head_sha: `${n + 1}`.repeat(40), head_ref: `refs/heads/gh-readonly-queue/main/pr-${n}-${`${n}`.repeat(40)}`, base_sha: `${n}`.repeat(40), base_ref: "refs/heads/main" },
-        },
-      })));
-      // A webhook-driven run does not look, and without the variable the scan does not either.
-      await h({ kind: "pull_request.labeled", pr: { number: 99 } }).catch(() => {});
-      const plain = makeMergeQueueHandler(env, { invoker, fetch: f, sleep: async () => {}, logger: silentLogger });
-      expect((await plain({})).gate_requested).toBeUndefined();
-      expect(seen).toHaveLength(1);
-    } finally {
-      clock.mockRestore();
-    }
+    const at = Date.parse("2026-12-12T23:43:00Z");
+    const h = mergeQueueAt({ ...env, HYGIENE_FUNCTION_NAME: "hygiene-fn" }, { invoker, fetch: f, sleep: async () => {}, logger: silentLogger }, at);
+    expect(await h({})).toMatchObject({ enqueued: [], gate_requested: [1, 5] });
+    expect(seen).toEqual([{ owner: REPO.split("/")[0], name: REPO.split("/")[1], base: "main", gate: "shrincs-gate", first: 3 }]);
+    expect(invoker.calls.filter((c) => c.async)).toEqual([1, 5].map((n) => ({
+      name: "hygiene-fn", async: true,
+      payload: {
+        kind: "merge_group.checks_requested", delivery: `merge-queue-gate-${`${n + 1}`.repeat(40)}`, repo: REPO, sender: { id: null, login: null },
+        merge_group: { head_sha: `${n + 1}`.repeat(40), head_ref: `refs/heads/gh-readonly-queue/main/pr-${n}-${`${n}`.repeat(40)}`, base_sha: `${n}`.repeat(40), base_ref: "refs/heads/main" },
+      },
+    })));
+    // A webhook-driven run does not look, and without the variable the scan does not either.
+    await h({ kind: "pull_request.labeled", pr: { number: 99 } }).catch(() => {});
+    const plain = mergeQueueAt(env, { invoker, fetch: f, sleep: async () => {}, logger: silentLogger }, at);
+    expect((await plain({})).gate_requested).toBeUndefined();
+    expect(seen).toHaveLength(1);
   });
 
   it.each([

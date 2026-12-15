@@ -1,9 +1,11 @@
 import { readFileSync } from "node:fs";
+import * as Effect from "effect/Effect";
+import { TestClock } from "effect/testing";
 import { describe, expect, it, vi } from "vitest";
 import { BudgetExhaustedError, RateLimitedError } from "../lib/github.ts";
 import { isPlatformPath } from "../../../checker/src/pr.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
-import { CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, GITHUB_QUEUE_CAPACITY, MAX_SCAN_CONSECUTIVE_UNPROCESSABLE, MAX_SCAN_PAGES, MERGEABLE_WAITS_MS, MergeQueue, PR_GATE_BACKSTOP_MAX, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, isDirectMergeRecordFiles, latestGreenAt, makeHandler, pendingChecks, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
+import { CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, GITHUB_QUEUE_CAPACITY, MAX_SCAN_CONSECUTIVE_UNPROCESSABLE, MAX_SCAN_PAGES, MERGEABLE_WAITS_MS, MergeQueue, type MergeQueueEvent, PR_GATE_BACKSTOP_MAX, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, isDirectMergeRecordFiles, latestGreenAt, makeHandler, pendingChecks, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
 import { REQUIRED_ENV, configFromEnv, groupGateEvent, openPullsQuery } from "../merge-queue/main.ts";
 import type { CheckRun, MergeQueueDeps, PullDetail, QueueGroup } from "../merge-queue/ports.ts";
 
@@ -28,6 +30,14 @@ function pr(n: number, over: Partial<FakePr> = {}): FakePr {
     checks: [{ id: 10 + n, name: "shrincs-gate", head_sha: sha(n), status: "completed", conclusion: "success", app: { slug: "shrincs-review-bot" } }],
     ...over,
   };
+}
+
+/** One admission pass with the Effect Clock (a TestClock) set to `now` (epoch ms). */
+function runAt(mq: MergeQueue, now: number, ev?: MergeQueueEvent) {
+  return Effect.runPromise(Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    return yield* mq.runEffect(ev);
+  }).pipe(Effect.provide(TestClock.layer())));
 }
 
 function setup(prs: FakePr[], over: Partial<MergeQueueDeps["config"]> = {}) {
@@ -124,25 +134,20 @@ describe("merge-queue", () => {
     const { mq } = setup([p]);
     const removed = (p.removed = ["2026-12-12T12:01:00Z"]);
     p.checks[0]!.completed_at = "2026-12-12T12:00:00Z";
-    const clock = vi.spyOn(Date, "now");
-    try {
-      clock.mockReturnValue(Date.parse("2026-12-12T12:02:00Z"));
-      expect((await mq.run()).skipped).toEqual({ 1: "queue-cooldown" });
-      // The wait is 15 minutes of real time, however often the scan runs.
-      expect(QUEUE_RETRY_COOLDOWN_MS).toBe(15 * 60_000);
-      clock.mockReturnValue(Date.parse("2026-12-12T12:15:59Z"));
-      expect((await mq.run({ source: "aws.events", time: "2026-12-12T12:15:59Z" })).skipped).toEqual({ 1: "queue-cooldown" });
-      clock.mockReturnValue(Date.parse("2026-12-12T12:16:00Z"));
-      expect((await mq.run()).enqueued).toEqual([1]);
-      removed.push("2026-12-12T12:17:00Z");
-      p.queued = false;
-      clock.mockReturnValue(Date.parse("2026-12-12T13:00:00Z"));
-      expect((await mq.run()).skipped).toEqual({ 1: "queue-retry-limit" });
-      p.checks.push({ ...p.checks[0]!, id: 99, completed_at: "2026-12-12T12:59:00Z" });
-      expect((await mq.run()).enqueued).toEqual([1]);
-    } finally {
-      clock.mockRestore();
-    }
+    let now = Date.parse("2026-12-12T12:02:00Z");
+    expect((await runAt(mq, now)).skipped).toEqual({ 1: "queue-cooldown" });
+    // The wait is 15 minutes of real time, however often the scan runs.
+    expect(QUEUE_RETRY_COOLDOWN_MS).toBe(15 * 60_000);
+    now = Date.parse("2026-12-12T12:15:59Z");
+    expect((await runAt(mq, now, { source: "aws.events", time: "2026-12-12T12:15:59Z" })).skipped).toEqual({ 1: "queue-cooldown" });
+    now = Date.parse("2026-12-12T12:16:00Z");
+    expect((await runAt(mq, now)).enqueued).toEqual([1]);
+    removed.push("2026-12-12T12:17:00Z");
+    p.queued = false;
+    now = Date.parse("2026-12-12T13:00:00Z");
+    expect((await runAt(mq, now)).skipped).toEqual({ 1: "queue-retry-limit" });
+    p.checks.push({ ...p.checks[0]!, id: 99, completed_at: "2026-12-12T12:59:00Z" });
+    expect((await runAt(mq, now)).enqueued).toEqual([1]);
   });
 
   it("targets check and review webhooks without rescanning unrelated PRs or reviving a destroyed group", async () => {
@@ -648,28 +653,24 @@ describe("merge-queue", () => {
       if (p.number === 2) throw new Error("transient lambda error");
       requested.push(p.number);
     };
-    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-12T18:00:00Z"));
-    try {
-      const r1 = await mq.run({ time: "2026-12-12T18:00:00Z" });
-      // PR 18 is within the 5-minute grace period; PR 2 failed transiently without aborting the scan.
-      expect(r1.pr_gate_requested).toHaveLength(16);
-      expect(r1.pr_gate_requested).not.toContain(18);
-      expect(r1.pr_gate_requested).not.toContain(2);
-      expect(requested).toEqual(r1.pr_gate_requested);
-      // Fallback path: even when GraphQL listing lacks gateRuns, consider() still recovers up to 30 per scan.
-      requested.length = 0;
-      const origWithoutGate = deps.github.listOpenPulls.bind(deps.github);
-      deps.github.listOpenPulls = async (q) => {
-        const r = await origWithoutGate(q);
-        return { ...r, pulls: r.pulls.map((p) => ({ ...p, gateRuns: undefined })) };
-      };
-      const r2 = await mq.run({ time: "2026-12-12T18:05:00Z" });
-      expect(r2.pr_gate_requested?.length).toBeGreaterThan(0);
-      expect(r2.pr_gate_requested?.length).toBeLessThanOrEqual(PR_GATE_BACKSTOP_MAX);
-      expect(r2.pr_gate_requested).not.toContain(18);
-    } finally {
-      clock.mockRestore();
-    }
+    const now = Date.parse("2026-12-12T18:00:00Z");
+    const r1 = await runAt(mq, now, { time: "2026-12-12T18:00:00Z" });
+    // PR 18 is within the 5-minute grace period; PR 2 failed transiently without aborting the scan.
+    expect(r1.pr_gate_requested).toHaveLength(16);
+    expect(r1.pr_gate_requested).not.toContain(18);
+    expect(r1.pr_gate_requested).not.toContain(2);
+    expect(requested).toEqual(r1.pr_gate_requested);
+    // Fallback path: even when GraphQL listing lacks gateRuns, consider() still recovers up to 30 per scan.
+    requested.length = 0;
+    const origWithoutGate = deps.github.listOpenPulls.bind(deps.github);
+    deps.github.listOpenPulls = async (q) => {
+      const r = await origWithoutGate(q);
+      return { ...r, pulls: r.pulls.map((p) => ({ ...p, gateRuns: undefined })) };
+    };
+    const r2 = await runAt(mq, now, { time: "2026-12-12T18:05:00Z" });
+    expect(r2.pr_gate_requested?.length).toBeGreaterThan(0);
+    expect(r2.pr_gate_requested?.length).toBeLessThanOrEqual(PR_GATE_BACKSTOP_MAX);
+    expect(r2.pr_gate_requested).not.toContain(18);
   });
 
   it("caps scan pagination at MAX_SCAN_PAGES, resumes from cursor, and degrades cleanly on secondary rate limit", async () => {
@@ -712,19 +713,14 @@ describe("merge-queue", () => {
     p.checks[0]!.completed_at = "2026-12-12T12:00:00Z";
     p.checks.push(ciRun(1, { id: 501, conclusion: "success", completed_at: "2026-12-12T12:05:00Z" }));
     const { mq, listing } = setup([p]);
-    const clock = vi.spyOn(Date, "now");
-    try {
-      clock.mockReturnValue(Date.parse("2026-12-12T18:00:00Z"));
-      expect((await mq.run()).skipped).toEqual({ 1: "queue-removed-manually" });
-      expect((await mq.run({ kind: "pull_request.labeled", pr: { number: 1 } })).skipped).toEqual({ 1: "queue-removed-manually" });
-      listing.gate = false;
-      expect((await mq.run()).skipped).toEqual({ 1: "queue-removed-manually" });
-      listing.gate = true;
-      p.checks.push({ ...p.checks[0]!, id: 99, completed_at: "2026-12-12T17:59:00Z" });
-      expect((await mq.run()).enqueued).toEqual([1]);
-    } finally {
-      clock.mockRestore();
-    }
+    const now = Date.parse("2026-12-12T18:00:00Z");
+    expect((await runAt(mq, now)).skipped).toEqual({ 1: "queue-removed-manually" });
+    expect((await runAt(mq, now, { kind: "pull_request.labeled", pr: { number: 1 } })).skipped).toEqual({ 1: "queue-removed-manually" });
+    listing.gate = false;
+    expect((await runAt(mq, now)).skipped).toEqual({ 1: "queue-removed-manually" });
+    listing.gate = true;
+    p.checks.push({ ...p.checks[0]!, id: 99, completed_at: "2026-12-12T17:59:00Z" });
+    expect((await runAt(mq, now)).enqueued).toEqual([1]);
   });
 
   it.each(["failed_checks", "FAILED_CHECKS", null])("retries once with diagnostic logging after a green eviction (%j), stops after two, and unlocks when head checks turn green", async (reason) => {
@@ -737,34 +733,29 @@ describe("merge-queue", () => {
     );
     const { mq, deps } = setup([p]);
     const log = vi.spyOn(deps, "log");
-    const clock = vi.spyOn(Date, "now");
-    try {
-      // Immediately after eviction: cooldown hold + structured diagnostic.
-      clock.mockReturnValue(Date.parse("2026-12-12T12:25:00Z"));
-      expect((await mq.run({ pr: { number: 1 } })).skipped).toEqual({ 1: "queue-cooldown" });
-      expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({ pr: 1, head_sha: sha(1), action: "queue-cooldown", removal_count: 1 }));
+    // Immediately after eviction: cooldown hold + structured diagnostic.
+    let now = Date.parse("2026-12-12T12:25:00Z");
+    expect((await runAt(mq, now, { pr: { number: 1 } })).skipped).toEqual({ 1: "queue-cooldown" });
+    expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({ pr: 1, head_sha: sha(1), action: "queue-cooldown", removal_count: 1 }));
 
-      // After 15m cooldown: cleanly re-enrolls once and logs re-enqueued diagnostic.
-      clock.mockReturnValue(Date.parse("2026-12-12T12:35:00Z"));
-      expect((await mq.run()).enqueued).toEqual([1]);
-      expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({ pr: 1, head_sha: sha(1), action: "re-enqueued", removal_count: 1 }));
+    // After 15m cooldown: cleanly re-enrolls once and logs re-enqueued diagnostic.
+    now = Date.parse("2026-12-12T12:35:00Z");
+    expect((await runAt(mq, now)).enqueued).toEqual([1]);
+    expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({ pr: 1, head_sha: sha(1), action: "re-enqueued", removal_count: 1 }));
 
-      // Evicted a second time with no newer green check: bounded retry stops thrashing.
-      p.queued = false;
-      p.removed!.push("2026-12-12T12:54:00Z");
-      p.removedFor!.push(reason);
-      clock.mockReturnValue(Date.parse("2026-12-12T18:00:00Z"));
-      const expectedHold = reason ? "queue-failed-checks" : "queue-retry-limit";
-      expect((await mq.run({ pr: { number: 1 } })).skipped).toEqual({ 1: expectedHold });
-      expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({ pr: 1, action: expectedHold, removal_count: 2 }));
+    // Evicted a second time with no newer green check: bounded retry stops thrashing.
+    p.queued = false;
+    p.removed!.push("2026-12-12T12:54:00Z");
+    p.removedFor!.push(reason);
+    now = Date.parse("2026-12-12T18:00:00Z");
+    const expectedHold = reason ? "queue-failed-checks" : "queue-retry-limit";
+    expect((await runAt(mq, now, { pr: { number: 1 } })).skipped).toEqual({ 1: expectedHold });
+    expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({ pr: 1, action: expectedHold, removal_count: 2 }));
 
-      // Once a check on the current head SHA turns green after the removals, lockout clears immediately (no fresh gate needed).
-      p.checks.push(ciRun(1, { id: 900, name: "check", conclusion: "success", completed_at: "2026-12-12T13:00:00Z" }));
-      const suite = { kind: "check_suite.completed", check: { head_sha: sha(1), pull_requests: [1], conclusion: "success", app_slug: "github-actions" } };
-      expect((await mq.run(suite)).enqueued).toEqual([1]);
-    } finally {
-      clock.mockRestore();
-    }
+    // Once a check on the current head SHA turns green after the removals, lockout clears immediately (no fresh gate needed).
+    p.checks.push(ciRun(1, { id: 900, name: "check", conclusion: "success", completed_at: "2026-12-12T13:00:00Z" }));
+    const suite = { kind: "check_suite.completed", check: { head_sha: sha(1), pull_requests: [1], conclusion: "success", app_slug: "github-actions" } };
+    expect((await runAt(mq, now, suite)).enqueued).toEqual([1]);
   });
 
   it("surfaces exact mergeability state in merge-queue.evicted-green when an evicted green PR is dirty on retry", async () => {
@@ -772,39 +763,31 @@ describe("merge-queue", () => {
     p.checks[0]!.completed_at = "2026-12-12T12:00:00Z";
     const { mq, deps } = setup([p]);
     const log = vi.spyOn(deps, "log");
-    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-12T12:40:00Z"));
-    try {
-      expect((await mq.run({ pr: { number: 1 } })).skipped).toEqual({ 1: "not-mergeable" });
-      expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({
-        pr: 1, head_sha: sha(1), action: "not-mergeable", mergeable: false, mergeable_state: "dirty", reasons: ["failed_checks"],
-      }));
-    } finally {
-      clock.mockRestore();
-    }
+    const now = Date.parse("2026-12-12T12:40:00Z");
+    expect((await runAt(mq, now, { pr: { number: 1 } })).skipped).toEqual({ 1: "not-mergeable" });
+    expect(log).toHaveBeenCalledWith("merge-queue.evicted-green", expect.objectContaining({
+      pr: 1, head_sha: sha(1), action: "not-mergeable", mergeable: false, mergeable_state: "dirty", reasons: ["failed_checks"],
+    }));
   });
 
   it("removalHold: manual blocks immediately; failed_checks allows one cooldown retry and unlocks when head checks turn green", () => {
-    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-12T13:00:00Z"));
-    try {
-      const at = (hhmm: string, reason?: string | null) => ({ at: `2026-12-12T${hhmm}:00Z`, reason });
-      const passed = Date.parse("2026-12-12T12:00:00Z");
-      expect(removalHold([at("11:00", "failed_checks")], passed)).toBeUndefined();
-      expect(removalHold([at("12:01", "merge_conflict")], passed)).toBeUndefined();
-      expect(removalHold([at("12:50", "merge_conflict")], passed)).toBe("queue-cooldown");
-      expect(removalHold([at("12:50", "failed_checks")], passed)).toBe("queue-cooldown");
-      expect(removalHold([at("12:01", "failed_checks")], passed)).toBeUndefined(); // 1st failed_checks past cooldown retries once
-      expect(removalHold([at("12:01", null), at("12:20")], passed)).toBe("queue-retry-limit");
-      expect(removalHold([at("12:01", "merge_conflict"), at("12:20", "failed_checks")], passed)).toBe("queue-failed-checks");
-      expect(removalHold([at("12:01", "manual"), at("12:20", "failed_checks")], passed)).toBe("queue-removed-manually");
-      expect(removalHold([at("11:00", "failed_checks"), at("12:20", "manual")], passed)).toBe("queue-removed-manually");
-      // Newer green check on the same head clears failed_checks removals, but not manual removals.
-      const green = Date.parse("2026-12-12T12:30:00Z");
-      expect(removalHold([at("12:01", "failed_checks"), at("12:20", "failed_checks")], passed, green)).toBeUndefined();
-      expect(removalHold([at("12:20", "manual")], passed, green)).toBe("queue-removed-manually");
-      expect(latestGreenAt([pr(1).checks[0]!, ciRun(1, { conclusion: "success", completed_at: "2026-12-12T12:30:00Z" })], sha(1), { ...pr(1).checks[0]!, completed_at: "2026-12-12T12:00:00Z" }, "shrincs-gate")).toBe(green);
-    } finally {
-      clock.mockRestore();
-    }
+    const now = Date.parse("2026-12-12T13:00:00Z");
+    const at = (hhmm: string, reason?: string | null) => ({ at: `2026-12-12T${hhmm}:00Z`, reason });
+    const passed = Date.parse("2026-12-12T12:00:00Z");
+    expect(removalHold([at("11:00", "failed_checks")], now, passed)).toBeUndefined();
+    expect(removalHold([at("12:01", "merge_conflict")], now, passed)).toBeUndefined();
+    expect(removalHold([at("12:50", "merge_conflict")], now, passed)).toBe("queue-cooldown");
+    expect(removalHold([at("12:50", "failed_checks")], now, passed)).toBe("queue-cooldown");
+    expect(removalHold([at("12:01", "failed_checks")], now, passed)).toBeUndefined(); // 1st failed_checks past cooldown retries once
+    expect(removalHold([at("12:01", null), at("12:20")], now, passed)).toBe("queue-retry-limit");
+    expect(removalHold([at("12:01", "merge_conflict"), at("12:20", "failed_checks")], now, passed)).toBe("queue-failed-checks");
+    expect(removalHold([at("12:01", "manual"), at("12:20", "failed_checks")], now, passed)).toBe("queue-removed-manually");
+    expect(removalHold([at("11:00", "failed_checks"), at("12:20", "manual")], now, passed)).toBe("queue-removed-manually");
+    // Newer green check on the same head clears failed_checks removals, but not manual removals.
+    const green = Date.parse("2026-12-12T12:30:00Z");
+    expect(removalHold([at("12:01", "failed_checks"), at("12:20", "failed_checks")], now, passed, green)).toBeUndefined();
+    expect(removalHold([at("12:20", "manual")], now, passed, green)).toBe("queue-removed-manually");
+    expect(latestGreenAt([pr(1).checks[0]!, ciRun(1, { conclusion: "success", completed_at: "2026-12-12T12:30:00Z" })], sha(1), { ...pr(1).checks[0]!, completed_at: "2026-12-12T12:00:00Z" }, "shrincs-gate")).toBe(green);
   });
 
   describe("gate backstop for merge groups", () => {
@@ -826,19 +809,12 @@ describe("merge-queue", () => {
       };
       return { ...s, asked, listed, log: vi.spyOn(s.deps, "log") };
     }
-    const at = async <T>(f: () => Promise<T>): Promise<T> => {
-      const clock = vi.spyOn(Date, "now").mockReturnValue(NOW);
-      try {
-        return await f();
-      } finally {
-        clock.mockRestore();
-      }
-    };
+    const at = (mq: MergeQueue, ev?: MergeQueueEvent) => runAt(mq, NOW, ev);
 
     it("a scan asks hygiene again for a head group that still has no gate after the grace period", async () => {
       const stuck = group(1297, 14 * 60_000, false);
       const { mq, asked, listed, log } = backstop([stuck, group(1298, 14 * 60_000, true), group(1300, GATE_BACKSTOP_GRACE_MS - 1, false), group(1301, 14 * 60_000, undefined)]);
-      const r = await at(() => mq.run({ source: "aws.events", time: "2026-12-12T23:45:00Z" }));
+      const r = await at(mq, { source: "aws.events", time: "2026-12-12T23:45:00Z" });
       expect(asked).toEqual([stuck]);
       expect(r.gate_requested).toEqual([1297]);
       expect(r.enqueued).toEqual([1]);
@@ -851,7 +827,7 @@ describe("merge-queue", () => {
     it("recovers the head even if the candidate scan exhausts its API budget", async () => {
       const { mq, deps, asked } = backstop([group(1297, 14 * 60_000, false)]);
       deps.config.maxApiCalls = 1;
-      const result = await at(() => mq.run({ source: "aws.events" }));
+      const result = await at(mq, { source: "aws.events" });
       expect(result.truncated).toBe(true);
       expect(result.calls).toBe(1);
       expect(asked.map(g => g.number)).toEqual([1297]);
@@ -859,7 +835,7 @@ describe("merge-queue", () => {
 
     it("asks at exactly the grace period, and for every head group that lacks a gate", async () => {
       const { mq, asked } = backstop([group(1, GATE_BACKSTOP_GRACE_MS, false), group(2, 60 * 60_000, false)]);
-      expect((await at(() => mq.run())).gate_requested).toEqual([1, 2]);
+      expect((await at(mq)).gate_requested).toEqual([1, 2]);
       expect(asked.map((g) => g.number)).toEqual([1, 2]);
     });
 
@@ -870,7 +846,7 @@ describe("merge-queue", () => {
         { kind: "pull_request_review.submitted", review: { pr: 1 } },
         { kind: "check_run.completed", check: { head_sha: sha(1), pull_requests: [1] } },
       ]) {
-        expect((await at(() => mq.run(ev))).gate_requested).toBeUndefined();
+        expect((await at(mq, ev)).gate_requested).toBeUndefined();
       }
       expect(asked).toEqual([]);
       expect(listed).toEqual([]);
@@ -881,19 +857,19 @@ describe("merge-queue", () => {
       const calls = (await plain.mq.run()).calls;
       const { mq, deps, asked } = backstop([group(1297, 14 * 60_000, false)]);
       delete deps.requestGroupGate;
-      const r = await at(() => mq.run());
+      const r = await at(mq);
       expect(r.gate_requested).toBeUndefined();
       expect(r.calls).toBe(calls);
       expect(asked).toEqual([]);
       const none = backstop([group(1297, 14 * 60_000, false)]);
       delete none.deps.github.listQueueGroups;
-      expect((await at(() => none.mq.run())).gate_requested).toBeUndefined();
+      expect((await at(none.mq)).gate_requested).toBeUndefined();
       expect(none.asked).toEqual([]);
     });
 
     it("never fails the scan: an unreadable queue or a failed request is logged and the PRs are still queued", async () => {
       const unreadable = backstop(new Error("Resource not accessible by integration"));
-      const r = await at(() => unreadable.mq.run());
+      const r = await at(unreadable.mq);
       expect(r.enqueued).toEqual([1]);
       expect(r.gate_requested).toBeUndefined();
       expect(unreadable.log).toHaveBeenCalledWith("merge-queue.gate-backstop-unavailable", { error: "Resource not accessible by integration" });
@@ -901,7 +877,7 @@ describe("merge-queue", () => {
       const flaky = backstop([group(1, 14 * 60_000, false), group(2, 14 * 60_000, false)], async (g) => {
         if (g.number === 1) throw new Error("TooManyRequestsException");
       });
-      const r2 = await at(() => flaky.mq.run());
+      const r2 = await at(flaky.mq);
       expect(r2.enqueued).toEqual([1]);
       expect(r2.gate_requested).toEqual([2]);
       expect(flaky.log).toHaveBeenCalledWith("merge-queue.group-gate-request-failed", { pr: 1, group_sha: sha(701), error: "TooManyRequestsException" });
@@ -954,16 +930,12 @@ describe("merge-queue", () => {
   });
 
   it("maxQueueRemovals = 5 protects innocent batch bystanders across up to 4 evictions before locking out on the 5th", async () => {
-    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-12T18:00:00Z"));
-    try {
-      const passed = Date.parse("2026-12-12T12:00:00Z");
-      const evictions = ["12:15", "12:45", "13:15", "13:45"].map((t) => ({ at: `2026-12-12T${t}:00Z`, reason: "failed_checks" }));
-      expect(removalHold(evictions, passed, passed, 5)).toBeUndefined();
-      evictions.push({ at: "2026-12-12T14:15:00Z", reason: "failed_checks" });
-      expect(removalHold(evictions, passed, passed, 5)).toBe("queue-failed-checks");
-    } finally {
-      clock.mockRestore();
-    }
+    const now = Date.parse("2026-12-12T18:00:00Z");
+    const passed = Date.parse("2026-12-12T12:00:00Z");
+    const evictions = ["12:15", "12:45", "13:15", "13:45"].map((t) => ({ at: `2026-12-12T${t}:00Z`, reason: "failed_checks" }));
+    expect(removalHold(evictions, now, passed, passed, 5)).toBeUndefined();
+    evictions.push({ at: "2026-12-12T14:15:00Z", reason: "failed_checks" });
+    expect(removalHold(evictions, now, passed, passed, 5)).toBe("queue-failed-checks");
   });
 
   it("stops scan admission and preserves scanCursor when GitHub's 1,000-entry merge queue is full", async () => {

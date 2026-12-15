@@ -1,9 +1,11 @@
 import { setImmediate } from "node:timers/promises";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
+import { TestClock } from "effect/testing";
 import { describe, expect, it, vi } from "vitest";
 import {
   markRevocationPublished, pendingQueueCorrections, queueRevocationStatus, recordQueueAttempt, reserveQueueAttempt,
-  revokeQueueEntry, setQueueCorrection, withQueueAttempt, type QueueAttempt,
+  reserveQueueAttemptEffect, revokeQueueEntry, setQueueCorrection, withQueueAttempt, type QueueAttempt,
 } from "../hygiene/queue-attempt.ts";
 import { mergeCiWorkflow } from "../hygiene/merge-group-ci.ts";
 import { reconcileQueueGate } from "../hygiene/queue-gate.ts";
@@ -306,21 +308,20 @@ describe("queue attempt high-water mark", () => {
 
   it("allows only one replacement at expiry and fences the expired owner's release", async () => {
     const cp = checkpoint();
-    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
-    try {
-      const old = await reserveQueueAttempt(cp, sha, first);
-      now.mockReturnValue(360_999);
-      await expect(reserveQueueAttempt(cp, sha, first)).rejects.toThrow("already being verified");
-      now.mockReturnValue(361_000);
-      expect(await old!.current()).toBe(false);
-      const results = await Promise.allSettled([reserveQueueAttempt(cp, sha, first), reserveQueueAttempt(cp, sha, first)]);
-      expect(results.filter(r => r.status === "rejected")).toHaveLength(1);
-      await old!.release();
-      const winner = results.find(r => r.status === "fulfilled");
-      expect(await winner?.value?.current()).toBe(true);
-    } finally {
-      now.mockRestore();
-    }
+    await Effect.runPromise(Effect.gen(function* () {
+      yield* TestClock.setTime(1_000);
+      const old = yield* reserveQueueAttemptEffect(cp, sha, first);
+      yield* TestClock.setTime(360_999);
+      const early = yield* Effect.flip(reserveQueueAttemptEffect(cp, sha, first));
+      expect(early).toMatchObject({ message: expect.stringContaining("already being verified") });
+      yield* TestClock.setTime(361_000);
+      expect(yield* Effect.promise(() => old!.current())).toBe(false);
+      const results = yield* Effect.all([reserveQueueAttemptEffect(cp, sha, first), reserveQueueAttemptEffect(cp, sha, first)].map(Effect.result), { concurrency: 2 });
+      expect(results.filter(Result.isFailure)).toHaveLength(1);
+      yield* Effect.promise(() => old!.release());
+      const winner = results.find(Result.isSuccess);
+      expect(yield* Effect.promise(async () => winner?.success?.current())).toBe(true);
+    }).pipe(Effect.provide(TestClock.layer())));
   });
 
   it.each([{ ...rerun, id: next.id }, { ...next, id: first.id }])("rejects conflicting run identity %j", async conflict => {

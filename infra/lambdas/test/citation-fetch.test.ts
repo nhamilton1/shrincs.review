@@ -1,29 +1,18 @@
-import type { AutoReviewJob } from "@shrincs/checker";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { AutoReviewerDeps } from "../auto-reviewer/handler.ts";
-import { handler } from "../auto-reviewer/main.ts";
+import { type CitationFetch, fetchCappedText } from "../auto-reviewer/main.ts";
 
-vi.mock("../auto-reviewer/handler.ts", () => ({
-  handle: async (_job: AutoReviewJob, deps: AutoReviewerDeps) => ({ text: await deps.fetchText("https://example.invalid/file") }),
-}));
-
-const job = { model: "us.anthropic.claude-opus-5-5" } as AutoReviewJob;
-const fetchFile = vi.fn<typeof fetch>();
+const fetchFile = vi.fn<CitationFetch>();
+const fetchText = () => fetchCappedText("https://example.invalid/file", fetchFile);
 const cap = 2 * 1024 * 1024;
 
 beforeEach(() => {
-  vi.stubEnv("AUTO_REVIEW", "1");
-  vi.stubEnv("AWS_REGION", "us-east-1");
-  vi.stubEnv("TASK_API_BASE", "https://example.invalid");
-  vi.stubEnv("INTERNAL_HMAC_SECRET_ARN", "test");
-  vi.stubGlobal("fetch", fetchFile.mockReset());
+  fetchFile.mockReset();
   vi.useFakeTimers();
 });
 
 afterEach(() => {
   vi.useRealTimers();
-  vi.unstubAllGlobals();
-  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
 });
 
 it.each([404, 403])("discards HTTP %i without reading or waiting for cancellation", async (status) => {
@@ -31,8 +20,8 @@ it.each([404, 403])("discards HTTP %i without reading or waiting for cancellatio
   const pull = vi.fn();
   const body = new ReadableStream<Uint8Array>({ cancel, pull }, { highWaterMark: 0 });
   fetchFile.mockResolvedValueOnce(new Response(body, { status }));
-  if (status === 404) await expect(handler(job)).resolves.toEqual({ text: null });
-  else await expect(handler(job)).rejects.toMatchObject({ status, message: "HTTP 403" });
+  if (status === 404) await expect(fetchText()).resolves.toBe(null);
+  else await expect(fetchText()).rejects.toMatchObject({ status, message: "HTTP 403" });
   expect(pull).not.toHaveBeenCalled();
   expect(cancel).toHaveBeenCalledOnce();
   expect(body.locked).toBe(false);
@@ -42,7 +31,7 @@ it("keeps a 404 miss when cancel throws synchronously", async () => {
   const response = new Response("missing", { status: 404 });
   const cancel = vi.spyOn(response.body!, "cancel").mockImplementation(() => { throw false; });
   fetchFile.mockResolvedValueOnce(response);
-  await expect(handler(job)).resolves.toEqual({ text: null });
+  await expect(fetchText()).resolves.toBe(null);
   expect(cancel).toHaveBeenCalledOnce();
 });
 
@@ -59,7 +48,7 @@ it.each(["throws", "rejects"])("cancels each discarded response before retry eve
     });
     return response;
   });
-  const result = expect(handler(job)).rejects.toMatchObject({ status: 503, message: "HTTP 503" });
+  const result = expect(fetchText()).rejects.toMatchObject({ status: 503, message: "HTTP 503" });
   await Promise.all([result, vi.runAllTimersAsync()]);
   expect(events).toEqual(["fetch 429", "cancel 429", "fetch 503", "cancel 503", "fetch 503", "cancel 503"]);
 });
@@ -78,7 +67,7 @@ it("cancels before retrying a throwing citation header accessor and returns the 
     vi.spyOn(response.body!, "cancel").mockImplementation(async () => { events.push(`cancel ${attempt}`); });
     return response;
   });
-  const result = expect(handler(job)).resolves.toEqual({ text: "source" });
+  const result = expect(fetchText()).resolves.toBe("source");
   await Promise.all([result, vi.runAllTimersAsync()]);
   expect(events).toEqual(["fetch 1", "cancel 1", "fetch 2", "cancel 2"]);
 });
@@ -95,7 +84,7 @@ it.each(["declared", "streamed"])("cancels and unlocks all three %s oversize bod
     bodies.push(body);
     return new Response(body, { headers: { "content-length": kind === "declared" ? String(cap + 1) : "1" } });
   });
-  const result = expect(handler(job)).rejects.toThrow(`response exceeds ${cap} bytes`);
+  const result = expect(fetchText()).rejects.toThrow(`response exceeds ${cap} bytes`);
   await vi.runAllTimersAsync();
   await result;
   expect(pull).toHaveBeenCalledTimes(kind === "declared" ? 0 : 3);
@@ -113,7 +102,7 @@ it("unlocks after decoding a split UTF-8 character at the exact byte cap", async
     },
   });
   fetchFile.mockResolvedValueOnce(new Response(body, { headers: { "content-length": String(cap) } }));
-  await expect(handler(job)).resolves.toEqual({ text: `${"a".repeat(cap - 3)}€` });
+  await expect(fetchText()).resolves.toEqual(`${"a".repeat(cap - 3)}€`);
   expect(body.locked).toBe(false);
 });
 
@@ -121,7 +110,7 @@ it("unlocks on read failure without replacing the rejection", async () => {
   const failure = Object.assign(new Error("read failed"), { status: 400 });
   const body = new ReadableStream<Uint8Array>({ pull: (controller) => controller.error(failure) });
   fetchFile.mockResolvedValueOnce(new Response(body));
-  await expect(handler(job)).rejects.toBe(failure);
+  await expect(fetchText()).rejects.toBe(failure);
   expect(body.locked).toBe(false);
 });
 
@@ -134,7 +123,7 @@ it("returns the text and still cancels when releaseLock throws", async () => {
   vi.spyOn(body, "getReader").mockReturnValue(reader);
   const cancel = vi.spyOn(body, "cancel");
   fetchFile.mockResolvedValueOnce(response);
-  await expect(handler(job)).resolves.toEqual({ text: "source" });
+  await expect(fetchText()).resolves.toBe("source");
   expect(body.locked).toBe(false);
   expect(cancel).toHaveBeenCalledOnce();
 });
@@ -148,13 +137,13 @@ it.each(["getter", "comparison"])("preserves a read failure when status %s throw
   };
   const body = new ReadableStream<Uint8Array>({ pull: (controller) => controller.error(failure) });
   fetchFile.mockResolvedValueOnce(new Response(body));
-  await expect(handler(job)).rejects.toBe(failure);
+  await expect(fetchText()).rejects.toBe(failure);
   expect(fetchFile).toHaveBeenCalledOnce();
   expect(body.locked).toBe(false);
 });
 
 it.each([null, undefined])("preserves a nullish rejection (%s) without retrying", async (failure) => {
   fetchFile.mockRejectedValue(failure);
-  await expect(handler(job)).rejects.toBe(failure);
+  await expect(fetchText()).rejects.toBe(failure);
   expect(fetchFile).toHaveBeenCalledOnce();
 });

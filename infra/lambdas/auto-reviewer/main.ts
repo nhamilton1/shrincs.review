@@ -5,7 +5,9 @@
 import { BedrockRuntimeClient, ConverseCommand } from "@aws-sdk/client-bedrock-runtime";
 import { SecretsManagerClient } from "@aws-sdk/client-secrets-manager";
 import { autoReviewDeliveryKey, type AutoReviewJob } from "@shrincs/checker";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Random from "effect/Random";
 import * as Schedule from "effect/Schedule";
 import { CachedSecretStore } from "../lib/aws/secrets.ts";
 import { TaskApiClient } from "../lib/task-api.ts";
@@ -60,18 +62,25 @@ export function panelModels(env: Record<string, string | undefined>, jobModel: s
 }
 
 const MAX_FETCH_BYTES = 2 * 1024 * 1024; // 2 MiB cap to prevent 512 MiB Lambda OOM DoS
+/** Deadline for one citation fetch attempt, body included; each retry gets a fresh one. */
+export const CITATION_FETCH_TIMEOUT = Duration.seconds(15);
 
-const fetchCappedTextOnce = Effect.fnUntraced(function* (url: string) {
+/** The slice of `fetch` the citation fetcher uses; tests pass a fake. */
+export type CitationFetch = (url: string, init: RequestInit) => Promise<Response>;
+
+const fetchCappedTextOnce = Effect.fnUntraced(function* (url: string, fetchImpl: CitationFetch) {
   // Scope closes in reverse order: unlock the reader, then cancel even an unread
   // response. Start cancellation before backoff without waiting for the peer.
   const r = yield* Effect.acquireRelease(
     Effect.tryPromise({
-      try: () => fetch(url, { redirect: "error", signal: AbortSignal.timeout(15_000) }),
+      try: (signal) => fetchImpl(url, { redirect: "error", signal }),
       catch: (error) => error,
     }),
     (response) => Effect.ignore(Effect.try(() => {
       void response.body?.cancel().catch(() => {});
     })),
+    // The deadline below must be able to interrupt (and so abort) a hung request.
+    { interruptible: true },
   );
   const citation = yield* Effect.try({
     try: () => {
@@ -95,7 +104,11 @@ const fetchCappedTextOnce = Effect.fnUntraced(function* (url: string) {
     (reader) => Effect.ignore(Effect.try(() => reader.releaseLock())),
   );
   return yield* Effect.tryPromise({ try: () => readCitationText(reader), catch: (error) => error });
-}, Effect.scoped);
+}, Effect.scoped, Effect.timeoutOrElse({
+  duration: CITATION_FETCH_TIMEOUT,
+  // Same failure AbortSignal.timeout gave: no status (so it is retried) and the same review note.
+  orElse: () => Effect.fail(new DOMException("The operation was aborted due to timeout", "TimeoutError")),
+}));
 
 async function readCitationText(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string> {
   const chunks: Uint8Array[] = [];
@@ -122,14 +135,17 @@ const citationFetchRetry = Schedule.exponential(250).pipe(
       return false;
     }
   }),
-  Schedule.addDelay(() => Effect.sync(() => Math.floor(Math.random() * 150))),
+  // Additive jitter: a whole number of milliseconds in [0, 150).
+  Schedule.addDelay(() => Random.nextIntBetween(0, 150, { halfOpen: true })),
 );
 
-function fetchCappedText(url: string): Promise<string | null> {
-  return fetchCappedTextOnce(url).pipe(
-    Effect.retry(citationFetchRetry),
-    Effect.runPromise,
-  );
+/** Fetch a citation (capped at MAX_FETCH_BYTES), retrying 429, 5xx and statusless failures twice. */
+export const fetchCitation = Effect.fn("AutoReviewer.fetchCitation")(function* (url: string, fetchImpl: CitationFetch = fetch) {
+  return yield* fetchCappedTextOnce(url, fetchImpl).pipe(Effect.retry(citationFetchRetry));
+});
+
+export function fetchCappedText(url: string, fetchImpl: CitationFetch = fetch): Promise<string | null> {
+  return Effect.runPromise(fetchCitation(url, fetchImpl));
 }
 
 export const TASK_API_TIMEOUT_MS = 25_000;
@@ -167,7 +183,7 @@ export async function handler(job: AutoReviewJob): Promise<Record<string, unknow
   }));
   return handle(job, {
     panel,
-    fetchText: fetchCappedText,
+    fetchText: (url) => fetchCappedText(url),
     report: async (ev) => {
       await api.postEvent(ev, autoReviewDeliveryKey(job));
     },

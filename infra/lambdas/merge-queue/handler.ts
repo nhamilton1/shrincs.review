@@ -7,6 +7,7 @@
 // mergeable. It never approves, merges directly, pushes or touches rulesets; the rulesets still decide what can
 // merge. Idempotent: PRs already in the queue are skipped, and the enqueue is pinned to the head SHA that was
 // checked (`expectedHeadOid`).
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
@@ -140,9 +141,11 @@ function otherChecks(runs: CheckRun[], sha: string, gateCheckName: string, ignor
  *   queue timeout) is evaluated against `Math.max(passedAt, greenAt)` so checks turning green on the current head SHA
  *   clear the hold immediately; otherwise allow one delayed retry after `QUEUE_RETRY_COOLDOWN_MS` and stop at two
  *   removals (`queue-failed-checks` / `queue-retry-limit`) to avoid infinite thrash.
+ * `now` (epoch ms) comes from the caller's Effect `Clock`.
  */
 export function removalHold(
   removed: QueueRemoval[],
+  now: number,
   passedAt: number,
   greenAt = passedAt,
   maxRemovals = 2,
@@ -163,7 +166,7 @@ export function removalHold(
     return removals.some((r) => r.reason === "failed_checks") ? "queue-failed-checks" : "queue-retry-limit";
   }
   const latest = removals[removals.length - 1]!;
-  if (Date.now() - latest.at < QUEUE_RETRY_COOLDOWN_MS) return "queue-cooldown";
+  if (now - latest.at < QUEUE_RETRY_COOLDOWN_MS) return "queue-cooldown";
   return undefined;
 }
 
@@ -217,7 +220,7 @@ export class MergeQueue {
    * Why the listing alone rules a PR out, if it does. It may only leave out what consider() would skip too: every
    * rule here is one of consider()'s, read from older data, and a PR that passes is still decided by consider().
    */
-  private screen(p: OpenPull): Skip | undefined {
+  private screen(p: OpenPull, now: number): Skip | undefined {
     const c = this.d.config;
     if (p.draft) return "draft";
     if (p.base.ref !== c.baseRef) return "base";
@@ -232,7 +235,7 @@ export class MergeQueue {
       if (!c.directMergeRecords) {
         // The real gate is one of the passing runs, so it passed no later than the latest of them.
         const passedAt = Math.max(...green.map((r) => Date.parse(r.completed_at ?? "") || 0));
-        const hold = removalHold(p.removed, passedAt, passedAt, c.maxQueueRemovals ?? 2);
+        const hold = removalHold(p.removed, now, passedAt, passedAt, c.maxQueueRemovals ?? 2);
         // Do not screen out `queue-failed-checks` here: the listing only carries `gateRuns`, so a non-gate check
         // (like CI) may have turned green after the eviction — let consider() evaluate `latestGreenAt` against all checks.
         if (hold && hold !== "queue-failed-checks") {
@@ -307,9 +310,9 @@ export class MergeQueue {
     this.hasPendingCursor = true;
     if (after !== undefined) res.truncated = true;
     const missingGate: OpenPull[] = [];
-    const now = Date.now();
+    const now = yield* Clock.currentTimeMillis;
     const candidates = open.filter((p) => {
-      const why = this.screen(p);
+      const why = this.screen(p, now);
       if (why) {
         res.skipped[p.number] = why;
         if (why === "gate-missing" && (!p.updated_at || now - Date.parse(p.updated_at) >= 5 * 60_000)) {
@@ -385,7 +388,12 @@ export class MergeQueue {
     return yield* this.scan(ev.source === "aws.events" ? ev.time : undefined, res);
   });
 
-  async run(ev: MergeQueueEvent = {}): Promise<MergeQueueResult> {
+  run(ev: MergeQueueEvent = {}): Promise<MergeQueueResult> {
+    return Effect.runPromise(this.runEffect(ev));
+  }
+
+  /** One admission pass; reads time from the Effect `Clock`, so callers and tests control it. */
+  readonly runEffect = Effect.fn("MergeQueue.run")({ self: this }, function* (ev: MergeQueueEvent = {}): Effect.fn.Return<MergeQueueResult, unknown> {
     this.calls = 0;
     this.attempts = 0;
     this.prGatesRequested = 0;
@@ -396,7 +404,7 @@ export class MergeQueue {
     this.hasPendingCursor = false;
     this.isScan = !ev.kind && !ev.check && !ev.pr && !ev.review;
     this.unknown = [];
-    const startedAt = Date.now();
+    const startedAt = yield* Clock.currentTimeMillis;
     const res: MergeQueueResult = { enqueued: [], skipped: {}, calls: 0, truncated: false };
     const stopFullQueue = () => {
       res.truncated = true;
@@ -414,7 +422,7 @@ export class MergeQueue {
       }
       // Resolve webhook targets one at a time so hitting the cap never fetches the next PR.
       for (const candidate of new Set(candidates)) {
-        if (Date.now() - startedAt >= MAX_RUN_DURATION_MS) {
+        if ((yield* Clock.currentTimeMillis) - startedAt >= MAX_RUN_DURATION_MS) {
           res.truncated = true;
           return;
         }
@@ -448,10 +456,10 @@ export class MergeQueue {
         stopFullQueue();
         return;
       }
-      if (Date.now() - startedAt < MAX_RUN_DURATION_MS) yield* this.secondLook(res);
+      if ((yield* Clock.currentTimeMillis) - startedAt < MAX_RUN_DURATION_MS) yield* this.secondLook(res);
       else if (this.unknown.length) res.truncated = true;
     });
-    await Effect.runPromise(admission.pipe(
+    yield* admission.pipe(
       Effect.catchIf(
         (e) => e instanceof BudgetExhaustedError,
         () => Effect.sync(() => { res.truncated = true; }),
@@ -464,20 +472,25 @@ export class MergeQueue {
           if (this.isScan && this.hasPendingCursor && this.attempts === 0) this.pendingNextCursor = this.startCursor;
         }),
       ),
-    ));
+    );
     if (this.hasPendingCursor && this.d.scanCursor) {
-      this.d.scanCursor.set(this.pendingNextCursor);
-      if (this.d.scanCursor.save) {
-        const cur = this.d.scanCursor.get();
-        await this.d.scanCursor.save({
-          ...(cur !== undefined ? { cursor: cur } : {}),
-          cycle: this.d.scanCursor.cycle ?? 0,
-        }).catch(() => {});
+      const scanCursor = this.d.scanCursor;
+      scanCursor.set(this.pendingNextCursor);
+      const save = scanCursor.save;
+      if (save) {
+        const cur = scanCursor.get();
+        yield* Effect.ignore(Effect.tryPromise({
+          try: () => save({
+            ...(cur !== undefined ? { cursor: cur } : {}),
+            cycle: scanCursor.cycle ?? 0,
+          }),
+          catch: (e) => e,
+        }));
       }
     }
     res.calls = this.calls;
     return res;
-  }
+  });
 
   private readonly gateBackstop = Effect.fnUntraced({ self: this }, function* (res: MergeQueueResult) {
     const { config: c, github } = this.d;
@@ -491,7 +504,7 @@ export class MergeQueue {
       this.d.log("merge-queue.gate-backstop-unavailable", { error: e instanceof Error ? e.message.slice(0, 200) : String(e) });
       return;
     }
-    const now = Date.now();
+    const now = yield* Clock.currentTimeMillis;
     if (typeof groups.success.totalCount === "number") this.queueDepth = groups.success.totalCount;
     for (const g of groups.success) {
       const age = now - Date.parse(g.created_at);
@@ -550,7 +563,7 @@ export class MergeQueue {
 
   private readonly requestMissingPrGate = Effect.fnUntraced({ self: this }, function* (p: PullSummary & { updated_at?: string }, res: MergeQueueResult) {
     if (!this.d.requestPrGate || this.prGatesRequested >= PR_GATE_BACKSTOP_MAX) return;
-    if (p.updated_at && Date.now() - Date.parse(p.updated_at) < 5 * 60_000) return;
+    if (p.updated_at && (yield* Clock.currentTimeMillis) - Date.parse(p.updated_at) < 5 * 60_000) return;
     this.prGatesRequested++;
     const requested = yield* Effect.result(Effect.tryPromise({ try: () => this.d.requestPrGate!(p as OpenPull), catch: (e) => e }));
     if (Result.isSuccess(requested)) {
@@ -618,7 +631,7 @@ export class MergeQueue {
     if (history) {
       // A stale green gate must not keep re-enqueuing an ejected PR forever, nor permanently lock out a PR whose
       // head checks are green after a transient/predecessor queue eviction.
-      const hold = removalHold(history.removed, gateAt, greenAt, c.maxQueueRemovals ?? 2);
+      const hold = removalHold(history.removed, yield* Clock.currentTimeMillis, gateAt, greenAt, c.maxQueueRemovals ?? 2);
       if (hold) {
         this.d.log("merge-queue.evicted-green", {
           pr: p.number, head_sha: sha, action: hold,

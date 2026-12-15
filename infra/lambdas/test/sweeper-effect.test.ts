@@ -1,5 +1,5 @@
 // Effect-level tests for sweeper archive scoped cleanup, port adapters, Clock deadline, and handler orchestration.
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -24,12 +24,8 @@ import {
   loadMainArchiveEffect,
   makeSweeperHandler,
   makeSweeperHandlerEffect,
+  type ScratchFs,
 } from "../sweeper/main.ts";
-
-vi.mock("node:fs", async (original) => {
-  const fs = await original<typeof import("node:fs")>();
-  return { ...fs, rmSync: vi.fn(fs.rmSync) };
-});
 
 const REPO = "shrincsnet/shrincs.review";
 const GH = "https://github.test";
@@ -51,11 +47,13 @@ function runWithTestClock<A, E>(effect: Effect.Effect<A, E>) {
 
 function makeScratchDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "sweeper-effect-"));
-  onTestFinished(() => {
-    vi.mocked(rmSync).mockReset();
-    rmSync(dir, { recursive: true, force: true });
-  });
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+/** Real node:fs calls behind a spy, passed to the loader instead of mocking the module. */
+function spyFs() {
+  return { mkdirSync, rmSync: vi.fn<ScratchFs["rmSync"]>(rmSync) };
 }
 
 function makeGh(fetchFn: ReturnType<typeof fakeFetch>, maxRetries = 0) {
@@ -113,9 +111,10 @@ describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
       const scratchDir = makeScratchDir();
       const f = fakeFetch(() => new Response("not-gzip", { status: 200 }));
       const gh = makeGh(f);
-      vi.mocked(rmSync).mockImplementationOnce(() => { throw cleanupErr; });
+      const fs = spyFs();
+      fs.rmSync.mockImplementationOnce(() => { throw cleanupErr; });
 
-      const exit = await Effect.runPromiseExit(loadMainArchiveEffect(gh, SHA, scratchDir));
+      const exit = await Effect.runPromiseExit(loadMainArchiveEffect(gh, SHA, scratchDir, fs));
       expect(Exit.isFailure(exit)).toBe(true);
       if (Exit.isFailure(exit)) {
         expect(Cause.squash(exit.cause)).toBe(cleanupErr);
@@ -141,14 +140,14 @@ describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
       fetch: fetchFn,
       maxRetries: 0,
     });
-    const realRmSync = rmSync;
-    vi.mocked(rmSync).mockImplementationOnce((path, options) => {
+    const fs = spyFs();
+    fs.rmSync.mockImplementationOnce((path, options) => {
       events.push("rmSync");
-      realRmSync(path, options);
+      rmSync(path, options);
     });
 
     await runWithTestClock(Effect.gen(function* () {
-      const fiber = yield* Effect.forkChild(loadMainArchiveEffect(gh, SHA, scratchDir));
+      const fiber = yield* Effect.forkChild(loadMainArchiveEffect(gh, SHA, scratchDir, fs));
       yield* started.await;
       expect(readdirSync(scratchDir)).toEqual([expect.stringMatching(`^sweeper-${SHA}-`)]);
 
@@ -213,14 +212,14 @@ describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
 
     const gh = makeGh(fakeFetch());
     const downloadSpy = vi.spyOn(gh, "downloadArchiveEffect").mockReturnValue(Effect.succeed({ body, length: tarball.length }));
-    const realRmSync = rmSync;
-    vi.mocked(rmSync).mockImplementationOnce((path, options) => {
+    const fs = spyFs();
+    fs.rmSync.mockImplementationOnce((path, options) => {
       events.push("rmSync");
-      realRmSync(path, options);
+      rmSync(path, options);
     });
 
     await runWithTestClock(Effect.gen(function* () {
-      const fiber = yield* Effect.forkChild(loadMainArchiveEffect(gh, SHA, scratchDir));
+      const fiber = yield* Effect.forkChild(loadMainArchiveEffect(gh, SHA, scratchDir, fs));
       yield* pullingSecond.await;
       expect(downloadSpy).toHaveBeenCalledWith(SHA);
       expect(readdirSync(scratchDir)).toEqual([expect.stringMatching(`^sweeper-${SHA}-`)]);

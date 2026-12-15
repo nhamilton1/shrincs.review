@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -6,12 +6,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { silentLogger } from "../lib/env.ts";
 import { FakeInvoker, MemoryObjectStore, StaticSecrets, fakeFetch, jsonResponse } from "../lib/fakes.ts";
 import { writeTar } from "../result-collector/result.ts";
-import { makeSweeperHandler } from "../sweeper/main.ts";
-
-vi.mock("node:fs", async (original) => {
-  const fs = await original<typeof import("node:fs")>();
-  return { ...fs, rmSync: vi.fn(fs.rmSync) };
-});
+import { makeSweeperHandler, type ScratchFs } from "../sweeper/main.ts";
 
 const sha = "a".repeat(40);
 const repo = "shrincsnet/shrincs.review";
@@ -20,10 +15,8 @@ const archive = `/repos/${repo}/tarball/${sha}`;
 
 function sweepWith(response: Response) {
   const scratchDir = mkdtempSync(join(tmpdir(), "sweeper-main-"));
-  onTestFinished(() => {
-    vi.mocked(rmSync).mockReset();
-    rmSync(scratchDir, { recursive: true, force: true });
-  });
+  onTestFinished(() => rmSync(scratchDir, { recursive: true, force: true }));
+  const fs = { mkdirSync, rmSync: vi.fn<ScratchFs["rmSync"]>(rmSync) };
   const fetch = fakeFetch(({ url }) => {
     if (url.pathname === ref) return jsonResponse({ object: { sha } });
     if (url.pathname === archive) {
@@ -37,11 +30,11 @@ function sweepWith(response: Response) {
     INTERNAL_HMAC_SECRET_ARN: "unused", BROKER_FUNCTION_NAME: "unused", CHECKPOINT_BUCKET: "audit",
     GITHUB_API_BASE: "https://github.test",
   }, {
-    scratchDir, fetch, logger: silentLogger, sleep: async () => {},
+    scratchDir, fs, fetch, logger: silentLogger, sleep: async () => {},
     tokens: { token: async () => "fake" }, secrets: new StaticSecrets({}),
     invoker: new FakeInvoker(), store: new MemoryObjectStore(),
   });
-  return { scratchDir, fetch, run };
+  return { scratchDir, fs, fetch, run };
 }
 
 it.each([
@@ -56,8 +49,8 @@ it.each([
 });
 
 it("rejects with the exact cleanup error even when extraction also failed", async () => {
-  const { run } = sweepWith(new Response("not gzip"));
+  const { fs, run } = sweepWith(new Response("not gzip"));
   const failure = new Error("cannot remove scratch directory");
-  vi.mocked(rmSync).mockImplementationOnce(() => { throw failure; });
+  fs.rmSync.mockImplementationOnce(() => { throw failure; });
   await expect(run()).rejects.toBe(failure);
 });
