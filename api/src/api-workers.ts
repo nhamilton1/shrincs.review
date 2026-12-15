@@ -63,7 +63,7 @@ function monitor(stage: WorkerStage, task: Effect.Effect<unknown, Cause.UnknownE
 }
 
 /** Start API workers and the listener in one scope. On close, stop ticks before draining the listener and active jobs. */
-export const startApiWorkers = Effect.fn("startApiWorkers")(function* (jobs: ApiWorkers) {
+export const startApiWorkers = Effect.fn("ApiWorkers.start")(function* (jobs: ApiWorkers) {
   const { contentSync, dispatch, resettle, exportData } = jobs;
 
   // One consumer serializes dispatch; results and ticks share one pending rerun.

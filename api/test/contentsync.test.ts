@@ -5,7 +5,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Effect } from "effect";
+import { type Clock, Effect, Exit, Scope } from "effect";
+import { TestClock } from "effect/testing";
 import { loadRepo } from "@shrincs/checker";
 import { startApiWorkers } from "../src/api-workers.ts";
 import { bootContentRoot, ContentSync, GitHubContentFetcher, type CommitInfo, type ContentFetcher } from "../src/contentsync.ts";
@@ -22,8 +23,23 @@ const tmp = (): string => {
   tmps.push(d);
   return d;
 };
+const clockScopes: Scope.Closeable[] = [];
+/** A TestClock outside any test fiber: ContentSync reads it directly and forks its gap timer under it. */
+function testClock(): TestClock.TestClock {
+  const scope = Scope.makeUnsafe();
+  clockScopes.push(scope);
+  return Effect.runSync(TestClock.make().pipe(Scope.provide(scope)));
+}
+/** Advance the TestClock, waking due gap timers, then let the sync each one starts settle. */
+async function adjust(clock: TestClock.TestClock, millis: number): Promise<void> {
+  await Effect.runPromise(clock.adjust(millis));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+/** Armed gap timers are pending TestClock sleeps. */
+const armedTimers = (clock: TestClock.TestClock): number => clock.stateUnsafe().sleeps.length;
 afterEach(() => {
   vi.useRealTimers();
+  for (const scope of clockScopes.splice(0)) Effect.runSync(Scope.close(scope, Exit.void));
   for (const d of tmps.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
@@ -69,7 +85,7 @@ class StubFetcher implements ContentFetcher {
   }
 }
 
-function setup(minGapMs = 0, throwOnLog = false, runtime?: Partial<ContentSyncRuntime.Interface>) {
+function setup(minGapMs = 0, throwOnLog = false, runtime?: Partial<ContentSyncRuntime.Interface>, clock?: Clock.Clock) {
   const env = makeEnv();
   const stateDir = join(tmp(), "content");
   const f = new StubFetcher();
@@ -80,7 +96,7 @@ function setup(minGapMs = 0, throwOnLog = false, runtime?: Partial<ContentSyncRu
   };
   const sync = new ContentSync(
     env.ctx,
-    { stateDir, fetcher: f, minGapMs, log, ...(runtime ? { runtime: ContentSyncRuntime.make(runtime) } : {}) },
+    { stateDir, fetcher: f, minGapMs, log, ...(runtime ? { runtime: ContentSyncRuntime.make(runtime) } : {}), ...(clock ? { clock } : {}) },
     { sha: SHA_A, date: "2026-12-10T16:00:00Z" },
   );
   env.ctx.contentSync = sync;
@@ -516,18 +532,18 @@ describe("content sync (ADR 0031)", () => {
   });
 
   it("minGapMs: triggers inside the gap collapse into one later run of the latest main", async () => {
-    const { sync, f } = setup(300);
-    vi.useFakeTimers();
+    const clock = testClock();
+    const { sync, f } = setup(300, false, undefined, clock);
     const latest = vi.spyOn(f, "latest");
     const first = sync.sync();
     sync.trigger(SHA_B);
     await first;
     for (let i = 0; i < 20; i++) sync.trigger(SHA_C);
-    await vi.advanceTimersByTimeAsync(299);
+    await adjust(clock, 299);
     expect(f.calls).toBe(1);
-    await vi.advanceTimersByTimeAsync(1);
+    await adjust(clock, 1);
+    await vi.waitFor(() => expect(f.calls).toBe(2));
     expect(latest).toHaveBeenCalledTimes(2);
-    expect(f.calls).toBe(2);
   });
 
   it("shutdown cancels a held import before a slow HTTP stop and ignores delayed pushes during it", async () => {
@@ -550,32 +566,32 @@ describe("content sync (ADR 0031)", () => {
   });
 
   it("a direct sync supersedes the armed gap timer", async () => {
-    const { sync, f } = setup(300);
-    vi.useFakeTimers();
+    const clock = testClock();
+    const { sync, f } = setup(300, false, undefined, clock);
     await sync.sync();
     sync.trigger(SHA_B);
-    await vi.advanceTimersByTimeAsync(250);
+    await adjust(clock, 250);
     await sync.sync();
-    expect(vi.getTimerCount()).toBe(0);
-    await vi.advanceTimersByTimeAsync(300);
+    expect(armedTimers(clock)).toBe(0);
+    await adjust(clock, 300);
     expect(f.calls).toBe(2);
   });
 
   it("drain cancels a held latest-main lookup", async () => {
-    const { sync, f } = setup(300_000);
-    vi.useFakeTimers();
+    const clock = testClock();
+    const { sync, f } = setup(300_000, false, undefined, clock);
     await sync.sync();
     sync.trigger(SHA_B);
-    expect(vi.getTimerCount()).toBe(1);
+    expect(armedTimers(clock)).toBe(1);
     await sync.drain();
-    expect(vi.getTimerCount()).toBe(0);
-    await vi.advanceTimersByTimeAsync(300_000);
+    expect(armedTimers(clock)).toBe(0);
+    await adjust(clock, 300_000);
     expect(f.calls).toBe(1);
   });
 
   it("drain waits for an active sync without letting its queued push re-arm the timer", async () => {
-    const { sync, f } = setup(300_000);
-    vi.useFakeTimers();
+    const clock = testClock();
+    const { sync, f } = setup(300_000, false, undefined, clock);
     let finish!: () => void;
     const pending = new Promise<null>((resolve) => { finish = () => resolve(null); });
     let entered!: () => void;
@@ -590,12 +606,12 @@ describe("content sync (ADR 0031)", () => {
     sync.trigger(SHA_B);
     const drained = vi.fn();
     const done = sync.drain().then(drained);
-    await vi.advanceTimersByTimeAsync(1);
+    await adjust(clock, 1);
     expect(drained).not.toHaveBeenCalled();
     finish();
     await done;
-    expect(vi.getTimerCount()).toBe(0);
-    await vi.advanceTimersByTimeAsync(300_000);
+    expect(armedTimers(clock)).toBe(0);
+    await adjust(clock, 300_000);
     expect(latest).toHaveBeenCalledOnce();
     expect(commit).not.toHaveBeenCalled();
   });
@@ -631,28 +647,28 @@ describe("content sync (ADR 0031)", () => {
     await zero.sync.drain();
     expect(zero.f.calls).toBe(0);
 
-    const gapped = setup(300);
-    vi.useFakeTimers();
+    const clock = testClock();
+    const gapped = setup(300, false, undefined, clock);
     await gapped.sync.sync();
     expect(gapped.f.calls).toBe(1);
     gapped.sync.stop();
     gapped.sync.trigger(SHA_B);
-    expect(vi.getTimerCount()).toBe(0);
-    await vi.advanceTimersByTimeAsync(1_000);
+    expect(armedTimers(clock)).toBe(0);
+    await adjust(clock, 1_000);
     expect(gapped.f.calls).toBe(1);
   });
 
   it("sync clears any armed minGapMs timer so no premature follow-up fires", async () => {
-    const { sync, f } = setup(300);
-    vi.useFakeTimers();
+    const clock = testClock();
+    const { sync, f } = setup(300, false, undefined, clock);
     await sync.sync();
     sync.trigger(SHA_B); // arms 300ms timer
-    expect(vi.getTimerCount()).toBe(1);
-    await vi.advanceTimersByTimeAsync(200);
+    expect(armedTimers(clock)).toBe(1);
+    await adjust(clock, 200);
     await sync.sync(); // direct sync must clear the armed timer
-    expect(vi.getTimerCount()).toBe(0);
+    expect(armedTimers(clock)).toBe(0);
     expect(f.calls).toBe(2);
-    await vi.advanceTimersByTimeAsync(500);
+    await adjust(clock, 500);
     expect(f.calls).toBe(2);
   });
 

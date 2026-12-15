@@ -317,7 +317,7 @@ function collectAuthors(set: Set<number>, ids: unknown): void {
   }
 }
 
-const computeRepoSitrep = Effect.fnUntraced(function* (ctx: Ctx) {
+const computeRepoSitrep = Effect.fn("LiveStatus.computeRepoSitrep")(function* (ctx: Ctx) {
   const repo = ctx.repo;
   const emptySev = { critical: 0, high: 0, medium: 0, low: 0, informational: 0, unrated: 0 };
   if (!repo) {
@@ -555,7 +555,7 @@ function singleLineTitle(raw: string, maxLen = 140): string {
   return first.length > maxLen ? `${first.slice(0, maxLen - 1)}…` : first;
 }
 
-const readLiveStatus = Effect.fnUntraced(function* (ctx: Ctx) {
+const readLiveStatus = Effect.fn("LiveStatus.read")(function* (ctx: Ctx) {
   const sql = yield* SqlClient.SqlClient;
   const now = ctx.now();
   const nowMs = now.getTime();

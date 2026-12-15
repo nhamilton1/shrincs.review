@@ -317,7 +317,7 @@ function reviewQueuePrompt(ctx: Ctx) {
   return { description: REVIEW_QUEUE_PROMPT.description, messages: [{ role: "user" as const, content: { type: "text" as const, text } }] };
 }
 
-const callReportBugEffect = Effect.fnUntraced(function* (ctx: Ctx, args: unknown, auth: McpAuth) {
+const callReportBugEffect = Effect.fn("McpServer.callReportBug")(function* (ctx: Ctx, args: unknown, auth: McpAuth) {
   const a = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
   if (auth.person === null) return yield* Effect.try({ try: () => previewBug(ctx, a), catch: (e) => e });
   yield* Effect.try({ try: () => auth.takeWrite?.(), catch: (e) => e });
@@ -414,7 +414,7 @@ function closeMcpResource(resource: Server | WebStandardStreamableHTTPServerTran
 }
 
 /** Handle one size-checked MCP POST. JSON mode resolves with a self-contained Web response. */
-export const handleMcpEffect = Effect.fnUntraced(function* (ctx: Ctx, req: Request, parsedBody: unknown, auth?: McpAuth) {
+export const handleMcpEffect = Effect.fn("McpServer.handle")(function* (ctx: Ctx, req: Request, parsedBody: unknown, auth?: McpAuth) {
   const runtime = yield* McpRuntime.Service;
   const server = yield* Effect.acquireRelease(Effect.try({ try: () => createMcpServer(runtime.createServer), catch: mcpSdkError }), closeMcpResource);
   yield* Effect.try({ try: () => registerMcpHandlers(server, ctx, auth), catch: mcpSdkError });

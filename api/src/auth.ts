@@ -191,7 +191,7 @@ const awaitAbortSignal = (signal: AbortSignal): Effect.Effect<never, ApiError> =
   });
 
 /** Run a native GitHub Effect directly under request/shutdown cancellation without a Promise round-trip. */
-export const runGitHubEffect = Effect.fnUntraced(function* <A>(
+export const runGitHubEffect = Effect.fn("Auth.runGitHub")(function* <A>(
   cancellation: AuthCancellation | undefined,
   effect: Effect.Effect<A, ApiError>,
 ) {
@@ -209,7 +209,7 @@ export const runGitHubEffect = Effect.fnUntraced(function* <A>(
 });
 
 /** Race only the transport. A late result must never own a SQLite continuation. */
-export const githubRequestEffect = Effect.fnUntraced(function* <A>(
+export const githubRequestEffect = Effect.fn("Auth.githubRequest")(function* <A>(
   cancellation: AuthCancellation | undefined, request: (signal: AbortSignal) => Promise<A>,
 ) {
   const transport = Effect.tryPromise({
@@ -233,7 +233,7 @@ export function awaitGitHub<A>(cancellation: AuthCancellation | undefined, reque
 }
 
 /** Store the device flow and its redacted audit entry together. */
-export const deviceStartEffect = Effect.fnUntraced(function* (ctx: Ctx, requestId: string, cancellation?: AuthCancellation) {
+export const deviceStartEffect = Effect.fn("Auth.deviceStart")(function* (ctx: Ctx, requestId: string, cancellation?: AuthCancellation) {
   const d = hasNativeGitHubEffect(ctx.github, "startDeviceFlow")
     ? yield* runGitHubEffect(cancellation, ctx.github.startDeviceFlowEffect!())
     : yield* githubRequestEffect(cancellation, (signal) => ctx.github.startDeviceFlow(signal));
@@ -265,7 +265,7 @@ export function deviceStart(...args: Parameters<typeof deviceStartEffect>): Prom
 const activeDevicePolls = new Set<string>();
 
 /** Perform one client-driven poll; GitHub's slow_down changes the next interval. */
-export const devicePollEffect = Effect.fnUntraced(function* (ctx: Ctx, pollToken: string, requestId: string, cancellation?: AuthCancellation) {
+export const devicePollEffect = Effect.fn("Auth.devicePoll")(function* (ctx: Ctx, pollToken: string, requestId: string, cancellation?: AuthCancellation) {
   if (cancellation?.signal.aborted || cancellation?.shutdown.aborted) {
     return yield* Effect.fail(new ApiError("unavailable", "request-aborted"));
   }
@@ -373,7 +373,7 @@ export function devicePoll(...args: Parameters<typeof devicePollEffect>): Promis
 }
 
 /** Exchange a GitHub user token for a project session. The GitHub token goes out of scope here (discarded). */
-export const signInEffect = Effect.fnUntraced(function* (ctx: Ctx, githubToken: string, channel: Channel, requestId: string, pollHash?: string, cancellation?: AuthCancellation) {
+export const signInEffect = Effect.fn("Auth.signIn")(function* (ctx: Ctx, githubToken: string, channel: Channel, requestId: string, pollHash?: string, cancellation?: AuthCancellation) {
   const now = ctx.now();
   const from = new Date(now.getTime() - 365 * DAY);
   const viewer = hasNativeGitHubEffect(ctx.github, "fetchViewer")
@@ -575,7 +575,7 @@ export function revokeSession(ctx: Ctx, person: number, sessionId: string, reque
 }
 
 /** Recheck tier, at most once per identity per UTC day (REQ-211). Re-queries public GitHub data by login. */
-export const recheckTierEffect = Effect.fnUntraced(function* (ctx: Ctx, person: number, requestId: string, cancellation?: AuthCancellation) {
+export const recheckTierEffect = Effect.fn("Auth.recheckTier")(function* (ctx: Ctx, person: number, requestId: string, cancellation?: AuthCancellation) {
   const p = personRow(ctx, person);
   if (!p) return yield* Effect.fail(new ApiError("unauthenticated"));
   const now = ctx.now();
