@@ -18,7 +18,14 @@ import {
   VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, classifySplitBucket, computePersonVelocity, computeWorkSplit, resolveRootEntry,
   type WorkSplit,
 } from "./leaderboard-telemetry.ts";
-export { VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, type WorkSplit };
+import {
+  deriveProofStatus,
+  type ProofDesignationLike, type ProofDisplayStatus, type ProofStatusInput,
+} from "./proof-status.ts";
+export {
+  VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, type WorkSplit,
+  deriveProofStatus, type ProofDesignationLike, type ProofDisplayStatus, type ProofStatusInput,
+};
 
 // ---------------------------------------------------------------- raw inputs
 
@@ -635,6 +642,22 @@ export function nodeStatus(id: string): NodeStatus | null {
   }
   nodeStatusCache.set(id, status);
   return status;
+}
+
+/**
+ * Proof display status for `PRF-*` nodes (REQ-908, issue #38151): separates statement-review quorum from formal
+ * prover verification so pages do not show an unqualified `Status: accepted` while prover verification is pending.
+ */
+export function proofStatus(id: string): ProofDisplayStatus | null {
+  const n = nodeIndex.get(id);
+  if (!n || n.type !== "proof") return null;
+  return deriveProofStatus({
+    id,
+    type: n.type,
+    nodeStatus: nodeStatus(id),
+    designation: designationFor(id),
+    decisions: decisionsBySubject.get(id) ?? [],
+  });
 }
 
 // ---------------------------------------------------------------- tasks / board

@@ -14,7 +14,7 @@ import Time from "./Time.astro";
 import FollowUpList from "./FollowUpList.astro";
 import PinTable, { type PinRow } from "./PinTable.astro";
 import AutoReviewSection from "./AutoReviewSection.astro";
-import { designationFor, followUpsOf, hrefFor, isPersonField, nodeStatus, taskById, type NodeEntry } from "../lib/data.ts";
+import { designationFor, followUpsOf, hrefFor, isPersonField, nodeStatus, proofStatus, taskById, type NodeEntry } from "../lib/data.ts";
 import { blobUrl, discussionSearchUrl, historyUrl } from "../lib/config.ts";
 import { plural } from "../lib/format.ts";
 import { fieldLabel, fitHeadings, isTimestamp } from "../lib/work.ts";
@@ -22,6 +22,7 @@ import { fieldLabel, fitHeadings, isTimestamp } from "../lib/work.ts";
 interface Props { node: NodeEntry; /** Front-matter keys the page shows itself, left out of the facts. */ skip?: string[] }
 const { node, skip = [] } = Astro.props;
 const status = nodeStatus(node.id);
+const proof = proofStatus(node.id);
 const canonical = hrefFor(node.id);
 const here = Astro.url.pathname.replace(/\/?$/, "/");
 // The graph-node view of a record that has a main page elsewhere (a finding, a lead) points to it.
@@ -57,7 +58,14 @@ const updated = typeof node.data.updated === "string" ? node.data.updated : "";
   </header>
 
   <dl class="record-fields" data-record-fields>
-    {status && <div><dt>Status</dt><dd><StateLabel state={status} prefix="Status" /></dd></div>}
+    {proof?.splitHeader ? (
+      <>
+        <div><dt>Statement reviews</dt><dd><StateLabel state={proof.statementReviews} prefix="Statement reviews" /></dd></div>
+        <div><dt>Prover verification</dt><dd><StateLabel state={proof.proverVerification} prefix="Prover verification" /></dd></div>
+      </>
+    ) : (
+      status && <div><dt>Status</dt><dd><StateLabel state={status} prefix="Status" /></dd></div>
+    )}
     {task && <div><dt>Task state</dt><dd><StateLabel state={task.state} prefix="Task state" /></dd></div>}
     {task && <div><dt>Slots</dt><dd>{task.active} of {task.slots} leased, {task.fulfilled} fulfilled</dd></div>}
     <slot name="fields" />
