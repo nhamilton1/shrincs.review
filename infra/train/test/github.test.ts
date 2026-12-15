@@ -9,7 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "@effect/vitest";
 import { rateLimitWaitMs, TrainGitHub } from "../src/github.ts";
 import { TrainTokenSource } from "../src/token-source.ts";
 
@@ -25,7 +25,7 @@ describe("GitHub client rate limits", () => {
     expect(rateLimitWaitMs(h({}), 0)).toBe(60_000);
   });
 
-  it("retries the same request after a 403 and a 429, then succeeds", async () => {
+  it.effect("retries the same request after a 403 and a 429, then succeeds", () => Effect.gen(function* () {
     const bodies: string[] = [];
     const seen: string[] = [];
     const waits: number[] = [];
@@ -47,7 +47,7 @@ describe("GitHub client rate limits", () => {
       }),
     }).pipe(Layer.provide(TrainTokenSource.envLayer(Redacted.make("t"))));
 
-    const program = Effect.gen(function* () {
+    const { res, stats } = yield* Effect.gen(function* () {
       const gh = yield* TrainGitHub.Service;
       const fiber = yield* Effect.forkChild(gh.graphql<{ ok: boolean }>("query", { after: "cursor-7" }));
       yield* TestClock.adjust(Duration.seconds(60));
@@ -55,25 +55,23 @@ describe("GitHub client rate limits", () => {
       const res = yield* Fiber.join(fiber);
       const stats = yield* gh.stats();
       return { res, stats };
-    }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), ghLayer)));
-
-    const { res, stats } = await Effect.runPromise(program);
+    }).pipe(Effect.provide(ghLayer));
     expect(res).toMatchObject({ ok: true });
     expect(new Set(bodies).size).toBe(1); // the same request three times: the scan keeps its cursor
     expect(waits).toEqual([60_000, 60_000]);
     expect(seen).toEqual(["403:You have exceeded a secondary rate limit.", "429:"]);
     expect(stats.spent).toBe(12);
     expect(stats.rateLimitWaits).toBe(2);
-  });
+  }));
 
-  it("gives up after 8 rate-limit waits with GitHub's message in the error", async () => {
+  it.effect("gives up after 8 rate-limit waits with GitHub's message in the error", () => Effect.gen(function* () {
     const fetchImpl = (async () => new Response(JSON.stringify({ message: "secondary rate limit" }), { status: 403 })) as unknown as typeof fetch;
     const ghLayer = TrainGitHub.layer({
       fetchImpl,
       onRateLimit: () => Effect.void,
     }).pipe(Layer.provide(TrainTokenSource.envLayer(Redacted.make("t"))));
 
-    const program = Effect.gen(function* () {
+    const { exit, stats } = yield* Effect.gen(function* () {
       const gh = yield* TrainGitHub.Service;
       const fiber = yield* Effect.forkChild(Effect.exit(gh.graphql("q", {})));
       for (let i = 0; i < 8; i++) {
@@ -82,9 +80,7 @@ describe("GitHub client rate limits", () => {
       const exit = yield* Fiber.join(fiber);
       const stats = yield* gh.stats();
       return { exit, stats };
-    }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), ghLayer)));
-
-    const { exit, stats } = await Effect.runPromise(program);
+    }).pipe(Effect.provide(ghLayer));
     expect(Exit.isFailure(exit)).toBe(true);
     if (Exit.isFailure(exit)) {
       const err = Cause.findError(exit.cause);
@@ -98,7 +94,7 @@ describe("GitHub client rate limits", () => {
       }
     }
     expect(stats.rateLimitWaits).toBe(8);
-  });
+  }));
 
   it("does not retry non-rate-limit 403 permission errors", async () => {
     let calls = 0;
@@ -206,7 +202,7 @@ describe("GitHub client rate limits", () => {
     });
   });
 
-  it("retries once on 401 after invalidating the token and backs off on 502", async () => {
+  it.effect("retries once on 401 after invalidating the token and backs off on 502", () => Effect.gen(function* () {
     let invalidations = 0;
     const answers = [
       new Response("{}", { status: 401 }),
@@ -223,15 +219,13 @@ describe("GitHub client rate limits", () => {
     );
     const ghLayer = TrainGitHub.layer({ fetchImpl }).pipe(Layer.provide(tokenLayer));
 
-    const res = await Effect.runPromise(
-      Effect.gen(function* () {
-        const gh = yield* TrainGitHub.Service;
-        const fiber = yield* Effect.forkChild(gh.graphql<{ ok: boolean }>("q", {}));
-        yield* TestClock.adjust(Duration.seconds(2));
-        return yield* Fiber.join(fiber);
-      }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), ghLayer))),
-    );
+    const res = yield* Effect.gen(function* () {
+      const gh = yield* TrainGitHub.Service;
+      const fiber = yield* Effect.forkChild(gh.graphql<{ ok: boolean }>("q", {}));
+      yield* TestClock.adjust(Duration.seconds(2));
+      return yield* Fiber.join(fiber);
+    }).pipe(Effect.provide(ghLayer));
     expect(res).toEqual({ ok: true });
     expect(invalidations).toBe(1);
-  });
+  }));
 });

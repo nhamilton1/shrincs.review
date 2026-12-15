@@ -4,7 +4,8 @@ import { spawn, type ChildProcessByStdio, type SpawnOptionsWithStdioTuple, type 
 import { open, rm } from "node:fs/promises";
 import type { Readable } from "node:stream";
 import { loadRepoAsync } from "@shrincs/checker";
-import { Context, Layer } from "effect";
+import { Context } from "effect";
+import { overridable } from "./overridable.ts";
 
 export type TarChildProcess = ChildProcessByStdio<null, null, Readable>;
 
@@ -32,12 +33,6 @@ export const live: Interface = Service.of({
   loadRepoAsync,
 });
 
-export const make = (overrides: Partial<Interface> = {}): Interface =>
-  Service.of({ ...live, ...overrides });
-
-export const layer = Layer.succeed(Service, live);
-
-export const testLayer = (overrides: Partial<Interface> = {}) =>
-  Layer.succeed(Service, make(overrides));
+export const { make, layer, testLayer } = overridable(Service, live);
 
 export * as ContentSyncRuntime from "./contentsync-runtime.ts";

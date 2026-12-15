@@ -1,5 +1,5 @@
 // Runtime boundary for `serveApi` (`server.ts`): isolates process/IO wiring so tests provide a layer instead of spying.
-import { Context, Layer } from "effect";
+import { Context } from "effect";
 import { startApiWorkers } from "./api-workers.ts";
 import { createApp } from "./app.ts";
 import { asyncLambdaInvoker } from "./autoreview.ts";
@@ -7,6 +7,7 @@ import { ContentSync, GitHubContentFetcher, type ContentFetcher } from "./conten
 import { openDb } from "./db.ts";
 import { HttpGitHubClient, type GitHubClient } from "./github.ts";
 import { lambdaInvoker } from "./issuefiler.ts";
+import { overridable } from "./overridable.ts";
 
 export interface ServeOptions {
   readonly port: number;
@@ -49,10 +50,7 @@ export const live: Interface = Service.of({
   serve: (options) => Bun.serve(options),
 });
 
-export const layer = Layer.succeed(Service, live);
-
-export const testLayer = (overrides: Partial<Interface> = {}) =>
-  Layer.succeed(Service, Service.of({ ...live, ...overrides }));
+export const { layer, testLayer } = overridable(Service, live);
 
 export * as ServerRuntime from "./server-runtime.ts";
 

@@ -2,8 +2,9 @@
 // Statements run inside synchronous node:sqlite transactions, and the default clients are cached per Db at module
 // level, so the boundary is registered per Db (setSqliteDiagnostics) rather than read from an Effect context.
 // Tests register a fake instead of spying on performance.now and console.warn.
-import { Context, Layer } from "effect";
+import { Context } from "effect";
 import type { Db } from "./db.ts";
+import { overridable } from "./overridable.ts";
 
 export interface Interface {
   /** Monotonic milliseconds, sampled synchronously around each statement. */
@@ -22,13 +23,7 @@ export const live: Interface = Service.of({
   warn: (event, fields) => { console.warn(event, fields); },
 });
 
-export const make = (overrides: Partial<Interface> = {}): Interface =>
-  Service.of({ ...live, ...overrides });
-
-export const layer = Layer.succeed(Service, live);
-
-export const testLayer = (overrides: Partial<Interface> = {}) =>
-  Layer.succeed(Service, make(overrides));
+export const { make, layer, testLayer } = overridable(Service, live);
 
 const registered = new WeakMap<Db, Interface>();
 
