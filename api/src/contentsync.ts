@@ -8,7 +8,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { open, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadPolicy, loadRepoAsync, type RepoContent } from "@shrincs/checker";
-import { Cause, Clock, Effect, Exit, type Fiber, Latch, Schema, Stream } from "effect";
+import { Cause, Clock, Effect, Exit, Fiber, Latch, Schema, Stream } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
@@ -37,6 +37,12 @@ export interface ContentFetcher {
   tarballToFile?(sha: string, dest: string, signal?: AbortSignal): Promise<void>;
   /** True when `sha` is already contained in `head` (the same commit or an ancestor of it). Optional. */
   contains?(head: string, sha: string, signal?: AbortSignal): Promise<boolean>;
+  /** Native Effect variants used directly by `ContentSync` when present, avoiding Promise round-trips. Optional. */
+  latestEffect?(): Effect.Effect<CommitInfo | null, Error>;
+  commitEffect?(sha: string): Effect.Effect<CommitInfo, Error>;
+  tarballEffect?(sha: string): Effect.Effect<Uint8Array, Error>;
+  tarballToFileEffect?(sha: string, dest: string): Effect.Effect<void, Error>;
+  containsEffect?(head: string, sha: string): Effect.Effect<boolean, Error>;
   /**
    * Called after every sync. `ok` is true when the commit `latest()` returned (if any) was imported or deliberately
    * skipped. A fetcher with a conditional main lookup keeps that response's ETag only then, and forgets its ETag when
@@ -44,6 +50,14 @@ export interface ContentFetcher {
    */
   settle?(ok: boolean): void;
 }
+
+/**
+ * Credential for public content reads: a fixed token, or a function that returns a current one
+ * (optionally exposing `invalidate(token)` so an HTTP 401 drops a stale cached token).
+ */
+export type ContentReadCredential =
+  | string
+  | (((signal: AbortSignal) => Promise<string>) & { invalidate?: (token: string) => void });
 
 const decodeComparison = HttpClientResponse.schemaBodyJson(Schema.Struct({
   status: Schema.Literals(["ahead", "identical", "behind", "diverged"]),
@@ -106,6 +120,12 @@ const writeTarballChunk = Effect.fnUntraced(function* (file: FileHandle, chunk: 
   }
 });
 
+// Stateless FetchHttpClient shared across all content-sync requests; per-request Fetch,
+// RequestInit, TracerPropagationEnabled and Scope are supplied on each fiber.
+const fetchClient = HttpClient.withScope(
+  Effect.runSync(Effect.provide(HttpClient.HttpClient, FetchHttpClient.layer)),
+);
+
 /** GitHub REST, unauthenticated or with a read-only token; ETag on the main lookup so the timer costs no rate limit. */
 export class GitHubContentFetcher implements ContentFetcher {
   /** ETag of the last main lookup whose commit was dealt with; sent as If-None-Match. */
@@ -117,17 +137,23 @@ export class GitHubContentFetcher implements ContentFetcher {
    * anonymous, and GitHub allows 60 of those an hour per address: on 2026-12-13 a busy merge queue used them up and
    * every sync failed with HTTP 403.
    */
-  constructor(private readonly repo: string, private readonly token: string | ((signal: AbortSignal) => Promise<string>) | null = null, private readonly timeoutMs = 30_000) {}
-  private get<A>(
+  constructor(
+    private readonly repo: string,
+    private readonly token: ContentReadCredential | null = null,
+    private readonly timeoutMs = 30_000,
+    private readonly fetchFn?: typeof fetch,
+  ) {}
+
+  private getEffect<A>(
     path: string,
     read: (response: HttpClientResponse.HttpClientResponse) => Effect.Effect<A, Error>,
-    { etag, timeoutMs = this.timeoutMs, signal }: { etag?: string | null; timeoutMs?: number; signal?: AbortSignal } = {},
-  ): Promise<A> {
-    if (signal?.aborted) return Promise.reject(signal.reason);
+    { etag, timeoutMs = this.timeoutMs }: { etag?: string | null; timeoutMs?: number } = {},
+  ): Effect.Effect<A, Error> {
     const credential = this.token;
+    const fetchFn = this.fetchFn;
     const url = `https://api.github.com/repos/${this.repo}/${path}`;
     // Bound the entire body read and release unread responses (including compare 404) immediately.
-    return Effect.gen(function* () {
+    const request = Effect.gen(function* () {
       const token = typeof credential === "function" ? yield* Effect.tryPromise({
         try: (signal) => credential(signal),
         catch: () => new Error("GitHub read credential unavailable"),
@@ -138,59 +164,94 @@ export class GitHubContentFetcher implements ContentFetcher {
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(etag ? { "If-None-Match": etag } : {}),
       };
-      const client = HttpClient.withScope(yield* HttpClient.HttpClient);
-      const response = yield* client.get(url, { headers });
+      const response = yield* fetchClient.get(url, { headers });
+      if (response.status === 401 && token && typeof credential === "function" && typeof credential.invalidate === "function") {
+        try {
+          credential.invalidate(token);
+        } catch {
+          // Best-effort credential invalidation must never mask the HTTP 401 error or leak details.
+        }
+      }
       return yield* read(response);
     }).pipe(
       Effect.scoped,
       Effect.timeout(timeoutMs),
-      Effect.provide(FetchHttpClient.layer),
       Effect.provideService(HttpClient.TracerPropagationEnabled, false),
       // Let Fetch handle the cross-origin redirect to codeload and strip authorization.
       Effect.provideService(FetchHttpClient.RequestInit, { redirect: "follow" }),
       Effect.mapError((error) => new Error(`${path}: ${formatFetchError(error)}`)),
-      (request) => Effect.runPromise(request, { signal }).catch((error: unknown) => {
+    );
+    return fetchFn ? Effect.provideService(request, FetchHttpClient.Fetch, fetchFn) : request;
+  }
+
+  private runPromise<A>(path: string, effect: Effect.Effect<A, Error>, signal?: AbortSignal): Promise<A> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    return Effect.runPromise(effect, { signal }).then(
+      (value) => {
+        if (signal?.aborted) throw new Error(`${path}: aborted`);
+        return value;
+      },
+      (error: unknown) => {
         if (signal?.aborted) throw new Error(`${path}: aborted`);
         throw error;
-      }),
+      },
     );
   }
+
   /** True when `sha` is already contained in `head` (`head` is the same commit or a descendant). */
-  contains(head: string, sha: string, signal?: AbortSignal): Promise<boolean> {
-    return this.get(`compare/${sha}...${head}`, HttpClientResponse.matchStatus({
+  containsEffect(head: string, sha: string): Effect.Effect<boolean, Error> {
+    return this.getEffect(`compare/${sha}...${head}`, HttpClientResponse.matchStatus({
       // A release cut from an unreachable commit cannot be shown to contain `sha`.
       404: () => Effect.succeed(false),
       "2xx": (res) => decodeComparison(res).pipe(Effect.map(({ status }) => status === "ahead" || status === "identical")),
       orElse: unexpectedStatus,
-    }), { signal });
+    }));
   }
-  async latest(signal?: AbortSignal): Promise<CommitInfo | null> {
-    const latest = await this.get("commits/main", HttpClientResponse.matchStatus({
-      304: () => Effect.succeed(null),
-      "2xx": (res) => Effect.map(readCommit(res), (info) => ({ info, etag: res.headers.etag ?? null })),
-      orElse: unexpectedStatus,
-    }), { etag: this.etag, signal });
-    signal?.throwIfAborted();
-    if (!latest) return null;
-    this.pendingEtag = latest.etag;
-    return latest.info;
+  contains(head: string, sha: string, signal?: AbortSignal): Promise<boolean> {
+    return this.runPromise(`compare/${sha}...${head}`, this.containsEffect(head, sha), signal);
   }
+
+  latestEffect(): Effect.Effect<CommitInfo | null, Error> {
+    return Effect.gen({ self: this }, function* () {
+      const latest = yield* this.getEffect("commits/main", HttpClientResponse.matchStatus({
+        304: () => Effect.succeed(null),
+        "2xx": (res) => Effect.map(readCommit(res), (info) => ({ info, etag: res.headers.etag ?? null })),
+        orElse: unexpectedStatus,
+      }), { etag: this.etag });
+      if (!latest) return null;
+      this.pendingEtag = latest.etag;
+      return latest.info;
+    });
+  }
+  latest(signal?: AbortSignal): Promise<CommitInfo | null> {
+    return this.runPromise("commits/main", this.latestEffect(), signal);
+  }
+
   settle(ok: boolean): void {
     if (!ok) this.etag = null;
     else if (this.pendingEtag !== undefined) this.etag = this.pendingEtag;
     this.pendingEtag = undefined;
   }
-  commit(sha: string, signal?: AbortSignal): Promise<CommitInfo> {
-    return this.get(`commits/${sha}`, HttpClientResponse.matchStatus({ "2xx": readCommit, orElse: unexpectedStatus }), { signal });
+
+  commitEffect(sha: string): Effect.Effect<CommitInfo, Error> {
+    return this.getEffect(`commits/${sha}`, HttpClientResponse.matchStatus({ "2xx": readCommit, orElse: unexpectedStatus }));
   }
-  tarball(sha: string, signal?: AbortSignal): Promise<Uint8Array> {
-    return this.get(`tarball/${sha}`, HttpClientResponse.matchStatus({
+  commit(sha: string, signal?: AbortSignal): Promise<CommitInfo> {
+    return this.runPromise(`commits/${sha}`, this.commitEffect(sha), signal);
+  }
+
+  tarballEffect(sha: string): Effect.Effect<Uint8Array, Error> {
+    return this.getEffect(`tarball/${sha}`, HttpClientResponse.matchStatus({
       "2xx": (res) => Effect.map(res.arrayBuffer, (buffer) => new Uint8Array(buffer)),
       orElse: unexpectedStatus,
-    }), { timeoutMs: 4 * this.timeoutMs, signal });
+    }), { timeoutMs: 4 * this.timeoutMs });
   }
-  tarballToFile(sha: string, dest: string, signal?: AbortSignal): Promise<void> {
-    return this.get(`tarball/${sha}`, HttpClientResponse.matchStatus({
+  tarball(sha: string, signal?: AbortSignal): Promise<Uint8Array> {
+    return this.runPromise(`tarball/${sha}`, this.tarballEffect(sha), signal);
+  }
+
+  tarballToFileEffect(sha: string, dest: string): Effect.Effect<void, Error> {
+    return this.getEffect(`tarball/${sha}`, HttpClientResponse.matchStatus({
       "2xx": (res) =>
         Effect.acquireUseRelease(
           Effect.tryPromise({ try: () => open(dest, "w"), catch: () => new Error("tarball file open failed") }),
@@ -205,8 +266,29 @@ export class GitHubContentFetcher implements ContentFetcher {
           ),
         ),
       orElse: unexpectedStatus,
-    }), { timeoutMs: 4 * this.timeoutMs, signal });
+    }), { timeoutMs: 4 * this.timeoutMs });
   }
+  tarballToFile(sha: string, dest: string, signal?: AbortSignal): Promise<void> {
+    return this.runPromise(`tarball/${sha}`, this.tarballToFileEffect(sha, dest), signal);
+  }
+}
+
+const defaultLatestAdapter = GitHubContentFetcher.prototype.latest;
+const defaultCommitAdapter = GitHubContentFetcher.prototype.commit;
+const defaultContainsAdapter = GitHubContentFetcher.prototype.contains;
+const defaultTarballAdapter = GitHubContentFetcher.prototype.tarball;
+const defaultTarballToFileAdapter = GitHubContentFetcher.prototype.tarballToFile;
+
+function hasDirectEffect<K extends keyof ContentFetcher>(
+  fetcher: ContentFetcher,
+  promiseMethod: K,
+  defaultAdapter: unknown,
+  effectMethod: unknown,
+): boolean {
+  if (typeof effectMethod !== "function") return false;
+  // Preserve spies or subclass overrides installed on GitHubContentFetcher's Promise adapters.
+  if (fetcher instanceof GitHubContentFetcher && fetcher[promiseMethod] !== defaultAdapter) return false;
+  return true;
 }
 
 export interface SyncState extends CommitInfo {
@@ -393,6 +475,25 @@ export class ContentSync {
     });
   }
 
+  private fetchEffect<A, E, R>(effect: Effect.Effect<A, E, R>, onFinally?: () => Promise<void>): Effect.Effect<A, E, R> {
+    return Effect.gen({ self: this }, function* () {
+      this.fetchIdle.closeUnsafe();
+      const fiber = yield* Effect.forkDetach(
+        effect.pipe(
+          Effect.ensuring(
+            Effect.promise(async () => {
+              try { if (onFinally) await onFinally(); }
+              finally { this.fetchIdle.openUnsafe(); }
+            }),
+          ),
+        ),
+      );
+      return yield* Fiber.join(fiber).pipe(
+        Effect.onInterrupt(() => Effect.asVoid(Effect.forkDetach(Fiber.interrupt(fiber)))),
+      );
+    });
+  }
+
   /** Run one sync now; never throws. */
   sync(sha?: string): Promise<SyncOutcome> {
     this.clearTimer();
@@ -404,7 +505,10 @@ export class ContentSync {
     this.running = Promise.resolve().then(async (): Promise<SyncOutcome> => {
       // close() may have run since publication. A pre-aborted runtime can still evaluate a
       // synchronous prefix, so do not enter it (or call any injected fetcher) in that case.
-      const exit = signal.aborted ? undefined : await Effect.runPromiseExit(this.attempt(sha), { signal });
+      const exit = signal.aborted ? undefined : await Effect.runPromiseExit(
+        this.attempt(sha).pipe(Effect.provideService(Clock.Clock, this.clock)),
+        { signal },
+      );
       const result: SyncOutcome = !exit || signal.aborted ? { status: "failed", sha: sha ?? null, error: "content sync cancelled" }
         : Exit.isSuccess(exit) ? exit.value : {
         status: "failed", sha: sha ?? null, error: Cause.pretty(exit.cause).slice(0, 500),
@@ -433,7 +537,13 @@ export class ContentSync {
         Effect.uninterruptible,
         Effect.catch(() => Effect.sync(() => this.log(JSON.stringify({ msg: "content-sync.cleanup_failed" })))),
       );
-      const target = yield* this.fetchContent((signal) => sha ? fetcher.commit(sha, signal) : fetcher.latest(signal));
+      const target = sha
+        ? hasDirectEffect(fetcher, "commit", defaultCommitAdapter, fetcher.commitEffect)
+          ? yield* fetcher.commitEffect!(sha)
+          : yield* this.fetchContent((signal) => fetcher.commit(sha, signal))
+        : hasDirectEffect(fetcher, "latest", defaultLatestAdapter, fetcher.latestEffect)
+          ? yield* fetcher.latestEffect!()
+          : yield* this.fetchContent((signal) => fetcher.latest(signal));
       if (!target) return { status: "unchanged", sha: this.currentSha };
       candidate = target.sha;
       if (!isCommitSha(target.sha)) return yield* Effect.fail(new Error("invalid commit sha"));
@@ -447,8 +557,10 @@ export class ContentSync {
       // answer `contains` keeps the date rule.
       stage = "compare";
       const current = this.currentSha;
-      const older = current && fetcher.contains
-        ? yield* this.fetchContent((signal) => fetcher.contains!(current, target.sha, signal))
+      const older = current && (fetcher.containsEffect || fetcher.contains)
+        ? hasDirectEffect(fetcher, "contains", defaultContainsAdapter, fetcher.containsEffect)
+          ? yield* fetcher.containsEffect!(current, target.sha)
+          : yield* this.fetchContent((signal) => fetcher.contains!(current, target.sha, signal))
         : Boolean(this.currentDate && target.date && Date.parse(target.date) < Date.parse(this.currentDate));
       if (older) {
         this.log(JSON.stringify({ msg: "content-sync.older", sha: target.sha, current: this.currentSha }));
@@ -553,7 +665,13 @@ export class ContentSync {
     );
     const file = join(tmp, "content.tar.gz");
     const out = join(tmp, "x");
-    if (fetcher.tarballToFile) {
+    if (hasDirectEffect(fetcher, "tarballToFile", defaultTarballToFileAdapter, fetcher.tarballToFileEffect)) {
+      writing = true;
+      yield* this.fetchEffect(fetcher.tarballToFileEffect!(sha, file), async () => {
+        writing = false;
+        if (released) await removeWorkspace(tmp);
+      });
+    } else if (fetcher.tarballToFile) {
       // Whichever finishes last owns removal. Keep it inside fetchContent's idle barrier.
       yield* this.fetchContent(async (signal) => {
         writing = true;
@@ -563,6 +681,9 @@ export class ContentSync {
           if (released) await removeWorkspace(tmp);
         }
       });
+    } else if (hasDirectEffect(fetcher, "tarball", defaultTarballAdapter, fetcher.tarballEffect)) {
+      const tgz = yield* fetcher.tarballEffect!(sha);
+      yield* Effect.uninterruptible(Effect.tryPromise(() => writeFile(file, tgz)));
     } else {
       const tgz = yield* this.fetchContent((signal) => fetcher.tarball(sha, signal));
       yield* Effect.uninterruptible(Effect.tryPromise(() => writeFile(file, tgz)));
