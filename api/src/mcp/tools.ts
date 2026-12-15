@@ -4,8 +4,8 @@ import { subjectView } from "../implementers.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  STRATA, envelope, extractMentionedPriorIds, followUpPolicy, jaccard, lineageTree as buildLineageTree, lintContent, lintQuotes, neutralizeForContext, newBoundary, nodeKindOf, normaliseText, parseFrontMatter, recordTargetAnchors, requiresPriorWorkCitation, tokens, validateRecord,
-  type Issue, type LineageTreeNode, type PinFrontMatter, type QuotesPolicy, type RecordKind, type Stratum, type TopicCluster,
+  STRATA, buildPinMap, checkNodePinCitations, checkPlainWriting, envelope, extractMentionedPriorIds, followUpPolicy, jaccard, lineageTree as buildLineageTree, lintContent, lintQuotes, neutralizeForContext, newBoundary, nodeKindOf, normaliseText, parseFrontMatter, recordTargetAnchors, requiresPriorWorkCitation, tokens, validateRecord,
+  type Issue, type LineageTreeNode, type PinFrontMatter, type PinRef, type QuotesPolicy, type RecordKind, type Stratum, type TopicCluster,
 } from "@shrincs/checker";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
@@ -707,14 +707,54 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
   if (parsed) {
     const rec = { path, data: parsed.data, body: parsed.body };
     issues.push(...validateRecord(kind, rec));
+    if (kind === "finding") {
+      const created = typeof parsed.data.created === "string"
+        ? parsed.data.created
+        : parsed.data.created instanceof Date
+          ? parsed.data.created.toISOString().slice(0, 10)
+          : String(parsed.data.created ?? "");
+      const title = typeof parsed.data.title === "string" ? parsed.data.title : "";
+      issues.push(...checkPlainWriting(path, created, title, parsed.body));
+    }
     issues.push(...lintContent(parsed.body, path, ctx.policy.contentLint));
     const c = corpus(ctx);
-    const pins = [...c.entries.values()].filter((e) => e.kind === "pin").map((e) => ({ id: e.id, ...e.facts, paths: Object.fromEntries((e.facts.paths as string[]).map((p) => [p, ""])) }) as unknown as PinFrontMatter);
+    const pins: PinFrontMatter[] = ctx.repo
+      ? ctx.repo.pins.map((p) => p.data)
+      : [...c.entries.values()]
+          .filter((e) => e.kind === "pin")
+          .map((e) => ({
+            id: e.id,
+            ...e.facts,
+            paths: Object.fromEntries((e.facts.paths as string[]).map((p) => [p, "unverified"])),
+          }) as unknown as PinFrontMatter);
     issues.push(...lintQuotes(parsed.body, path, pins, ctx.policy.quotes as unknown as QuotesPolicy));
-    const links = Array.isArray(parsed.data.links) ? (parsed.data.links as { target?: unknown }[]) : [];
-    const refs = [...links.map((l) => l.target), ...(Array.isArray(parsed.data.targets) ? parsed.data.targets : []), ...(Array.isArray(parsed.data.pins) ? (parsed.data.pins as { pin?: unknown }[]).map((p) => p.pin) : [])];
+    if (kind !== "baseline-pin" && kind !== "person" && kind !== "withdrawal" && Array.isArray(parsed.data.pins) && parsed.data.pins.length > 0) {
+      const pinMap = buildPinMap(pins);
+      const baseline = typeof parsed.data.baseline === "string" ? parsed.data.baseline : undefined;
+      const pinRefs = parsed.data.pins.filter((p): p is PinRef => Boolean(p) && typeof p === "object");
+      issues.push(...checkNodePinCitations(path, baseline, pinRefs, pinMap));
+    }
+    const links = Array.isArray(parsed.data.links) ? (parsed.data.links as { type?: unknown; target?: unknown }[]) : [];
+    const refs = [...links.map((l) => l?.target), ...(Array.isArray(parsed.data.targets) ? parsed.data.targets : []), ...(Array.isArray(parsed.data.pins) ? (parsed.data.pins as { pin?: unknown }[]).map((p) => p?.pin) : [])];
     for (const r of refs) {
       if (typeof r === "string" && /^[A-Z]+-/.test(r) && !c.entries.has(r) && !r.startsWith("LSE-")) issues.push({ path, rule: "link.unknown-target", message: `${r} is not a merged record (it may be new in your PR)`, level: "flag" });
+    }
+    if (kind === "graveyard") {
+      const subject = typeof parsed.data.subject === "string" ? parsed.data.subject : "";
+      if (subject.length > 0) {
+        const hasSubjectLink = links.some(
+          (l) => Boolean(l) && typeof l === "object" && (l.type === "about" || l.type === "refutes") && l.target === subject,
+        );
+        if (!hasSubjectLink) {
+          const id = typeof parsed.data.id === "string" && parsed.data.id ? parsed.data.id : path;
+          issues.push({
+            path,
+            rule: "link.required",
+            message: `graveyard ${id} must have a refutes or about link to its subject (§11.4)`,
+            level: "error",
+          });
+        }
+      }
     }
     if (kind === "finding" || kind === "graveyard") {
       const ag = parsed.data.agent && typeof parsed.data.agent === "object" && !Array.isArray(parsed.data.agent)
@@ -763,7 +803,7 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
     ok: !issues.some((i) => i.level === "error"),
     errors: issues.filter((i) => i.level === "error").length,
     issues: issues.slice(0, 200).map((i) => ({ level: i.level, rule: i.rule, message: i.message })),
-    note: "Single-record checks only (schema, front matter, content and quote lints, link targets). The PR gate also runs repo-wide rules (links, cycles, follow-up caps, paths per task kind): bun run validate locally (protocol 6.8).",
+    note: "Single-record checks only (schema, front matter, plain writing, pin citations, content and quote lints, link targets, required graveyard subject link). The PR gate also runs repo-wide rules (links, cycles, follow-up caps, paths per task kind): bun run validate locally (protocol 6.8).",
   };
 }
 
@@ -1210,7 +1250,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: "validate_draft", title: "Validate a draft record",
-    description: "Runs the checker's schema, front-matter, content-lint and quote-lint rules on a pasted draft record and returns the issues. No side effects: nothing is stored.",
+    description: "Runs the checker's schema, front-matter, plain-writing, pin-citation, content-lint, quote-lint and single-record link rules on a pasted draft record and returns the issues. No side effects: nothing is stored.",
     inputSchema: obj({
       path: { type: "string", description: "Repo-relative path the record would have, e.g. findings/FND-000123/finding.md.", minLength: 1, maxLength: 200, pattern: "^[A-Za-z0-9._/-]+\\.md$" },
       content: { type: "string", description: `The whole file: --- front matter --- then the body (at most ${DRAFT_MAX_BYTES} bytes).`, minLength: 1, maxLength: DRAFT_MAX_BYTES },

@@ -318,13 +318,143 @@ describe("MCP serves public data only", () => {
     expect(r.issues.some((i) => i.rule.startsWith("schema."))).toBe(true);
     const malformed = (await call(env, "validate_draft", { path: "leads/LEAD-000124.md", content: "no front matter" })).data as { issues: { rule: string }[] };
     expect(malformed.issues[0]?.rule).toBe("frontmatter.malformed");
-    const ok = (await call(env, "validate_draft", { path: "findings/FND-000004/finding.md", content: readFileSync(join(REAL_ROOT, "findings/FND-000004/finding.md"), "utf8") })).data as { kind: string; ok: boolean; issues: { rule: string; level: string }[] };
+    const realEnv = makeEnv({ root: REAL_ROOT });
+    const ok = (await call(realEnv, "validate_draft", { path: "findings/FND-000004/finding.md", content: readFileSync(join(REAL_ROOT, "findings/FND-000004/finding.md"), "utf8") })).data as { kind: string; ok: boolean; issues: { rule: string; level: string }[] };
     expect(ok.kind).toBe("finding");
     expect(ok.issues.filter((i) => i.level === "error")).toEqual([]);
     expect((await call(env, "validate_draft", { path: "README.md", content: draft })).error?.code).toBe(-32602);
     expect(counts()).toEqual(before);
     expect(corpus(env.ctx).entries.size).toBe(repoBefore);
     expect(existsSync(join(FIXTURE, "leads", "LEAD-000123.md"))).toBe(false);
+  });
+
+  it("validate_draft catches finding plain-writing errors (headings and word count)", async () => {
+    const env = makeEnv({ root: FIXTURE });
+    const header = [
+      "---",
+      "id: FND-099901",
+      "type: finding",
+      "title: Example finding title",
+      "summary: Short summary of the issue.",
+      "authors: [9001]",
+      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.9\" }",
+      "created: \"2026-12-14\"",
+      "updated: \"2026-12-14\"",
+      "license: MIT",
+      "finding_type: docs",
+      "claim: Under a specific input, the specification text disagrees with the code.",
+      "targets: [SPC-example]",
+      "baseline: R0",
+      "claimed_severity: informational",
+      "severity_argument: Clarity discrepancy only.",
+      "assumptions: [none]",
+      "evidence: Reading of the spec.",
+      "finder_confidence: 0.8",
+      "prior_art: Checked prior records.",
+      "task: TASK-000001",
+      "lease: LSE-000001",
+      "links:",
+      "  - type: about",
+      "    target: SPC-example",
+      "---",
+    ].join("\n");
+
+    const missingHeadings = `${header}\n\n## Details\n\nJust a write-up without the five plain-writing sections.\n`;
+    const rMissing = (await call(env, "validate_draft", { path: "findings/FND-099901/finding.md", content: missingHeadings })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rMissing.ok).toBe(false);
+    expect(rMissing.issues.some((i) => i.level === "error" && i.rule === "finding.plain-sections")).toBe(true);
+
+    const tooShort = [
+      header,
+      "",
+      "## What the text says",
+      "Line ten says yes.",
+      "## The issue",
+      "Line twenty says no.",
+      "## Does it matter",
+      "Readers get confused.",
+      "## What would fix it",
+      "Make both lines agree.",
+      "## Words I introduce",
+      "None.",
+    ].join("\n");
+    const rShort = (await call(env, "validate_draft", { path: "findings/FND-099901/finding.md", content: tooShort })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rShort.ok).toBe(false);
+    expect(rShort.issues.some((i) => i.level === "error" && i.rule === "finding.plain-length")).toBe(true);
+
+    const validPlain = [
+      header,
+      "",
+      "## What the text says",
+      "Section three of the specification states that the signing helper rejects every empty context buffer and returns an explicit error code to the caller before computing any hash digest.",
+      "## The issue",
+      "In the reference script, the helper accepts an empty context buffer without raising an error and proceeds straight into the hash loop, producing a signature that differs from the documented rule.",
+      "## Does it matter",
+      "Implementers reading only the text will reject signatures that the reference script accepts, causing avoidable interoperability failures across independent verifiers.",
+      "## What would fix it",
+      "Align the specification wording and the reference script so both enforce the exact same rule for empty context inputs.",
+      "## Words I introduce",
+      "None.",
+    ].join("\n");
+    const rValid = (await call(env, "validate_draft", { path: "findings/FND-099901/finding.md", content: validPlain })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rValid.ok).toBe(true);
+    expect(rValid.issues.filter((i) => i.level === "error")).toEqual([]);
+  });
+
+  it("validate_draft checks pin citations without false blob mismatches on valid pins", async () => {
+    const env = makeEnv({ root: REAL_ROOT });
+    const base = readFileSync(join(REAL_ROOT, "findings/FND-000004/finding.md"), "utf8");
+
+    const rValid = (await call(env, "validate_draft", { path: "findings/FND-000004/finding.md", content: base })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rValid.ok).toBe(true);
+    expect(rValid.issues.filter((i) => i.level === "error")).toEqual([]);
+    expect(rValid.issues.some((i) => i.rule === "pin.blob-mismatch")).toBe(false);
+
+    const unknownPath = base.replace('path: "impl/shrincs.py"', 'path: "impl/does-not-exist.py"');
+    const rUnknown = (await call(env, "validate_draft", { path: "findings/FND-000004/finding.md", content: unknownPath })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rUnknown.ok).toBe(false);
+    expect(rUnknown.issues.some((i) => i.level === "error" && i.rule === "pin.path-unknown")).toBe(true);
+  });
+
+  it("validate_draft enforces graveyard link.required for subject", async () => {
+    const env = makeEnv({ root: FIXTURE });
+    const mkGraveyard = (linksBlock: string) => [
+      "---",
+      "id: GRV-099901",
+      "type: graveyard",
+      "title: Null result for subject link check",
+      "summary: Checked the boundary and confirmed the invariant holds.",
+      "authors: [9001]",
+      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.9\" }",
+      "created: \"2026-12-14\"",
+      "updated: \"2026-12-14\"",
+      "baseline: R0",
+      "license: MIT",
+      "lease: LSE-000001",
+      "kind: null-result",
+      "subject: SPC-example",
+      "reason_code: claim-survived",
+      "what_was_tried: Tested the boundary inputs against the specification rule.",
+      "where_it_broke: All tested inputs satisfied the invariant.",
+      linksBlock,
+      "---",
+      "Checked the invariant; it holds.",
+    ].join("\n");
+
+    const missing = mkGraveyard("links:\n  - type: cites\n    target: SPC-example");
+    const rMissing = (await call(env, "validate_draft", { path: "graveyard/GRV-099901.md", content: missing })).data as { ok: boolean; issues: { level: string; rule: string; message: string }[] };
+    expect(rMissing.ok).toBe(false);
+    expect(rMissing.issues.some((i) => i.level === "error" && i.rule === "link.required" && i.message.includes("graveyard GRV-099901 must have a refutes or about link to its subject"))).toBe(true);
+
+    const withAbout = mkGraveyard("links:\n  - type: about\n    target: SPC-example");
+    const rAbout = (await call(env, "validate_draft", { path: "graveyard/GRV-099901.md", content: withAbout })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rAbout.ok).toBe(true);
+    expect(rAbout.issues.filter((i) => i.level === "error")).toEqual([]);
+
+    const withRefutes = mkGraveyard("links:\n  - type: refutes\n    target: SPC-example");
+    const rRefutes = (await call(env, "validate_draft", { path: "graveyard/GRV-099901.md", content: withRefutes })).data as { ok: boolean; issues: { level: string; rule: string }[] };
+    expect(rRefutes.ok).toBe(true);
+    expect(rRefutes.issues.filter((i) => i.level === "error")).toEqual([]);
   });
 
   it("the dedicated mcp bucket rate-limits per address with a JSON-RPC error and Retry-After", async () => {
