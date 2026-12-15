@@ -326,11 +326,13 @@ function makeReadConnection(db: Db, maxCacheSize: number): {
   };
 }
 
+const SQLITE_COMPILER = Statement.makeCompilerSqlite();
+
 function makeReadClientEffect(db: Db, maxCacheSize: number) {
   const { connection, getStats } = makeReadConnection(db, maxCacheSize);
   const clientEffect = SqlClient.make({
     driver: "node:sqlite",
-    compiler: Statement.makeCompilerSqlite(),
+    compiler: SQLITE_COMPILER,
     acquirer: Effect.succeed(connection),
     borrower: (f) => f(connection),
     transactionAcquirer: Effect.fail(unsupported),

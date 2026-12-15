@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { loadPolicy, loadRepo, type Policy, type RepoContent } from "@shrincs/checker";
 import { signInternal } from "@shrincs/checker/internal-hmac";
 import type { Console } from "effect";
@@ -10,7 +11,7 @@ import { isRealRepoCacheReady, readReadyRealRepoCache, type ReadyRealRepoCache }
 import { createApp, type App } from "../src/app.ts";
 import type { AutoReviewRuntime } from "../src/autoreview.ts";
 import { defaultConfig, type ApiConfig } from "../src/context.ts";
-import { openDb } from "../src/db.ts";
+import { openDb, type Db } from "../src/db.ts";
 import { setSqliteDiagnostics, type SqliteDiagnostics } from "../src/sqlite-diagnostics.ts";
 import type { DeviceFlowPoll, DeviceFlowStart, GitHubClient, Viewer } from "../src/github.ts";
 import type { PullReader } from "../src/pr-reconcile.ts";
@@ -155,8 +156,65 @@ function registerFixtureCleanup(cleanup: () => Promise<void>): void {
 /** Vitest releases the fixture automatically. Standalone callers await env.app.dispose() before closing env.ctx.db. */
 const CONTENT_FIXTURE = resolve(REAL_ROOT, "tests", "fixtures", "content");
 let cachedRealRepo: RepoContent | undefined;
+let cachedRealRepoSqliteBytes: Uint8Array | undefined;
 let cachedFixtureRepo: RepoContent | undefined;
 let cachedContentFixtureRepo: RepoContent | undefined;
+let cachedEmptyMigratedSnapshot: Uint8Array | undefined;
+const cachedSeededSnapshots = new Map<string, Uint8Array>();
+
+interface SerializableDb extends DatabaseSync {
+  serialize(): Uint8Array;
+  deserialize(buffer: Uint8Array): void;
+}
+
+const SUPPORTS_SQLITE_SNAPSHOT =
+  typeof (DatabaseSync.prototype as Partial<SerializableDb>).serialize === "function" &&
+  typeof (DatabaseSync.prototype as Partial<SerializableDb>).deserialize === "function";
+
+function openFromSnapshot(snapshot: Uint8Array): Db {
+  const db = new DatabaseSync(":memory:") as SerializableDb;
+  db.deserialize(snapshot);
+  db.exec("PRAGMA busy_timeout = 5000;");
+  return db;
+}
+
+function getEmptyMigratedSnapshot(): Uint8Array {
+  if (cachedEmptyMigratedSnapshot) return cachedEmptyMigratedSnapshot;
+  const db = openDb(":memory:") as SerializableDb;
+  try {
+    cachedEmptyMigratedSnapshot = db.serialize();
+    return cachedEmptyMigratedSnapshot;
+  } finally {
+    db.close();
+  }
+}
+
+function getSeededFixtureSnapshot(root: string, repo: RepoContent): Uint8Array {
+  const existing = cachedSeededSnapshots.get(root);
+  if (existing) return existing;
+  const db = openFromSnapshot(getEmptyMigratedSnapshot()) as SerializableDb;
+  try {
+    // Seed with the exact default makeEnv() parameters (FakeClock, POLICY, random: () => 0).
+    // createApp() defers HttpRouter.toWebHandler() until first HTTP request, so no router is built here.
+    createApp({
+      db,
+      clock: new FakeClock(),
+      github: new FakeGitHub(),
+      repoRoot: root,
+      config: defaultConfig({ adminHttpControls: true }),
+      secrets: { internalHmacKey: "0".repeat(64), addressHashKey: "0".repeat(32), botRequestKey: "0".repeat(32) },
+      random: () => 0,
+      policy: structuredClone(POLICY),
+      repo: structuredClone(repo),
+      lazyRouter: true,
+    });
+    const snap = db.serialize();
+    cachedSeededSnapshots.set(root, snap);
+    return snap;
+  } finally {
+    db.close();
+  }
+}
 
 function getFixtureRepo(root: string): RepoContent | undefined {
   if (root === FIXTURE) {
@@ -193,19 +251,37 @@ export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => n
   const gh = new FakeGitHub();
   const hmacKey = randomBytes(32).toString("hex");
   const repoRoot = opts.root ?? FIXTURE;
+  const fixtureRepo = repoRoot === REAL_ROOT ? undefined : getFixtureRepo(repoRoot);
+  const canUseDefaultSeed = !opts.dbPath && !opts.policy && !opts.autoReview && !opts.random && !opts.sqliteDiagnostics;
   let clonedSqlitePath: string | undefined;
   let skipStartupImport = false;
-  if (repoRoot === REAL_ROOT && !opts.dbPath && !opts.policy && !opts.autoReview) {
+  let db: Db;
+
+  if (repoRoot === REAL_ROOT && canUseDefaultSeed) {
     const cache = resolveRealRepoCache();
     if (cache) {
-      const cloneDir = process.env.SHRINCS_VITEST_RUN_TMP_DIR ?? tmpdir();
-      mkdirSync(cloneDir, { recursive: true });
-      clonedSqlitePath = join(cloneDir, `clone-${process.pid}-${randomUUID()}.sqlite`);
-      copyFileSync(cache.sqlitePath, clonedSqlitePath);
+      if (SUPPORTS_SQLITE_SNAPSHOT) {
+        cachedRealRepoSqliteBytes ??= new Uint8Array(readFileSync(cache.sqlitePath));
+        db = openFromSnapshot(cachedRealRepoSqliteBytes);
+      } else {
+        const cloneDir = process.env.SHRINCS_VITEST_RUN_TMP_DIR ?? tmpdir();
+        mkdirSync(cloneDir, { recursive: true });
+        clonedSqlitePath = join(cloneDir, `clone-${process.pid}-${randomUUID()}.sqlite`);
+        copyFileSync(cache.sqlitePath, clonedSqlitePath);
+        db = openDb(clonedSqlitePath);
+      }
       skipStartupImport = true;
+    } else {
+      db = SUPPORTS_SQLITE_SNAPSHOT ? openFromSnapshot(getEmptyMigratedSnapshot()) : openDb(":memory:");
     }
+  } else if (fixtureRepo && canUseDefaultSeed && SUPPORTS_SQLITE_SNAPSHOT) {
+    db = openFromSnapshot(getSeededFixtureSnapshot(repoRoot, fixtureRepo));
+    skipStartupImport = true;
+  } else if (!opts.dbPath && SUPPORTS_SQLITE_SNAPSHOT) {
+    db = openFromSnapshot(getEmptyMigratedSnapshot());
+  } else {
+    db = openDb(opts.dbPath ?? ":memory:");
   }
-  const db = openDb(clonedSqlitePath ?? opts.dbPath ?? ":memory:");
   if (opts.sqliteDiagnostics) setSqliteDiagnostics(db, opts.sqliteDiagnostics);
   let app: App | undefined;
   registerFixtureCleanup(async () => {
@@ -232,13 +308,13 @@ export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => n
     policy: opts.policy ?? structuredClone(POLICY),
     ...(repoRoot === REAL_ROOT
       ? { repo: getRealRepo(), skipStartupImport }
-      : (() => {
-          const fixtureRepo = getFixtureRepo(repoRoot);
-          return fixtureRepo ? { repo: fixtureRepo } : {};
-        })()),
+      : fixtureRepo
+        ? { repo: fixtureRepo, skipStartupImport }
+        : {}),
     ...(opts.autoReview ? { autoReview: opts.autoReview } : {}),
     ...(opts.pullReader ? { pullReader: opts.pullReader } : {}),
     ...(opts.console ? { console: opts.console } : {}),
+    lazyRouter: true,
   });
   const env: TestEnv = {
     ...app,

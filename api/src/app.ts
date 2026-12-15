@@ -299,239 +299,260 @@ export function createApp(deps: Deps): App {
   })).layer;
 
   const shutdown = new AbortController();
-  const env = { ctx, limiter, getRates, nowMs, addrKey, unauthCall, requireAuth, personLimit };
-  const writes = Layer.mergeAll(
-    SessionWrites.layer(env), LeaseWrites.layer(env), CommunityWrites.layer(ctx), AdminWrites.layer(env), missionLayer(env),
-  ).pipe(Layer.provide(mutationLayer(env)));
-
-  // ---- public reads ----------------------------------------------------------------------------
-  const board = HttpApiBuilder.layer(BoardApi).pipe(
-    Layer.provide(HttpApiBuilder.group(BoardApi, "board", (handlers) => Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const read = readPublicBoard(ctx).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
-      return handlers.handle("read", () => read);
-    }))),
-  );
-  const snapshots = Layer.mergeAll(
-    board,
-    HttpApiBuilder.layer(Catalog.api).pipe(Layer.provide(Catalog.layer(ctx))),
-    HttpApiBuilder.layer(Community.api).pipe(Layer.provide(Community.layer(ctx))),
-    HttpApiBuilder.layer(History.api).pipe(Layer.provide(History.layer(ctx))),
-    HttpApiBuilder.layer(Leases.api).pipe(Layer.provide(Leases.layer(ctx, (c) => unauthCall(c, "internal")))),
-    HttpRouter.add("GET", "/api/v1/questions/queue", Effect.sync(() => HttpServerResponse.jsonUnsafe({ generated_at: iso(ctx.now()), ...queueView(ctx) }))),
-    HttpRouter.add("GET", "/api/v1/guardrails", Effect.sync(() => HttpServerResponse.jsonUnsafe({ generated_at: iso(ctx.now()), ...guardrailStats(ctx) }))),
-    misalignmentPublicReads(ctx),
-    HttpRouter.use((router) => Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      return yield* router.add("GET", "/api/v1/snapshot", readSnapshot(ctx).pipe(
-        Effect.provideService(SqlClient.SqlClient, sql),
-        Effect.orDie,
-        Effect.map((snapshot) => HttpServerResponse.jsonUnsafe(snapshot)),
-      ));
-    })),
-  ).pipe(Layer.provide((deps.sqliteReadLayer ?? sqliteReadLayer)(ctx.db)), Layer.provide(snapshotCache));
-  const accounts = HttpApiBuilder.layer(Accounts.api).pipe(Layer.provide(Accounts.layer(ctx, requireAuth)));
-  const watch = taskHandler((c) => {
-    publicRead(c);
-    const scope = parseScope(c.query.get("scope") ?? undefined);
-    const items = watchItems(ctx, scope);
-    if (c.query.get("format") === "rss") {
-      return new Response(watchRss(ctx.config.siteOrigin, scope, items), { headers: { "Content-Type": "application/rss+xml; charset=utf-8", "Cache-Control": "public, max-age=60" } });
-    }
-    return jsonResponse({ generated_at: iso(ctx.now()), scope, items }, { headers: { "Cache-Control": "public, max-age=60" } });
-  });
-
-  // ---- MCP (ADRs 0029, 0041): public reads and bearer-only questions and bug filing ----------------
-  function rpcError(status: number, code: number, message: string, retryAfter?: number) {
-    const headers = new Headers({ "Cache-Control": "no-store" });
-    if (retryAfter !== undefined) headers.set("Retry-After", String(retryAfter));
-    if (status === 405) headers.set("Allow", "POST");
-    const data = retryAfter === undefined ? undefined : { retry_after: retryAfter };
-    return jsonResponse({ jsonrpc: "2.0", id: null, error: { code, message, data } }, { status, headers });
+  interface WebHandler {
+    readonly handler: (request: Request) => Promise<Response>;
+    readonly ready: () => Promise<void>;
+    readonly dispose: () => Promise<void>;
   }
-  const mcp = Effect.gen(function* () {
-    const c = yield* CurrentRequest;
-    const body = yield* attemptSync(() => {
-      // The shared public-read bucket and a dedicated per-address MCP bucket (policy/rates.yaml mcp_*).
-      // Schnitzel's authenticated bearer bypasses both per-IP buckets for swarm throughput.
-      if (!isSchnitzelBearer(c.headers.authorization)) {
-        publicRead(c);
-        const perMin = getRates().mcp_calls_per_minute_per_address ?? 60;
-        ipLimiter.take(`mcp:${addrKey(c)}`, getRates().mcp_burst ?? 20, perMin / 60_000, nowMs(), "mcp-calls-per-address");
-      }
-    }).pipe(
-      Effect.andThen(() => readBody(c, getRates().mcp_body_limit_bytes ?? 131_072)),
-      Effect.result,
+  let webHandler: WebHandler | undefined;
+
+  function ensureWebHandler(): WebHandler {
+    if (webHandler) return webHandler;
+    const env = { ctx, limiter, getRates, nowMs, addrKey, unauthCall, requireAuth, personLimit };
+    const writes = Layer.mergeAll(
+      SessionWrites.layer(env), LeaseWrites.layer(env), CommunityWrites.layer(ctx), AdminWrites.layer(env), missionLayer(env),
+    ).pipe(Layer.provide(mutationLayer(env)));
+
+    // ---- public reads ----------------------------------------------------------------------------
+    const board = HttpApiBuilder.layer(BoardApi).pipe(
+      Layer.provide(HttpApiBuilder.group(BoardApi, "board", (handlers) => Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const read = readPublicBoard(ctx).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
+        return handlers.handle("read", () => read);
+      }))),
     );
-    if (Result.isFailure(body)) {
-      const e = body.failure;
-      return rpcError(e.httpStatus, -32000, e.message, e.retryAfter);
+    const snapshots = Layer.mergeAll(
+      board,
+      HttpApiBuilder.layer(Catalog.api).pipe(Layer.provide(Catalog.layer(ctx))),
+      HttpApiBuilder.layer(Community.api).pipe(Layer.provide(Community.layer(ctx))),
+      HttpApiBuilder.layer(History.api).pipe(Layer.provide(History.layer(ctx))),
+      HttpApiBuilder.layer(Leases.api).pipe(Layer.provide(Leases.layer(ctx, (c) => unauthCall(c, "internal")))),
+      HttpRouter.add("GET", "/api/v1/questions/queue", Effect.sync(() => HttpServerResponse.jsonUnsafe({ generated_at: iso(ctx.now()), ...queueView(ctx) }))),
+      HttpRouter.add("GET", "/api/v1/guardrails", Effect.sync(() => HttpServerResponse.jsonUnsafe({ generated_at: iso(ctx.now()), ...guardrailStats(ctx) }))),
+      misalignmentPublicReads(ctx),
+      HttpRouter.use((router) => Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* router.add("GET", "/api/v1/snapshot", readSnapshot(ctx).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.orDie,
+          Effect.map((snapshot) => HttpServerResponse.jsonUnsafe(snapshot)),
+        ));
+      })),
+    ).pipe(Layer.provide((deps.sqliteReadLayer ?? sqliteReadLayer)(ctx.db)), Layer.provide(snapshotCache));
+    const accounts = HttpApiBuilder.layer(Accounts.api).pipe(Layer.provide(Accounts.layer(ctx, requireAuth)));
+    const watch = taskHandler((c) => {
+      publicRead(c);
+      const scope = parseScope(c.query.get("scope") ?? undefined);
+      const items = watchItems(ctx, scope);
+      if (c.query.get("format") === "rss") {
+        return new Response(watchRss(ctx.config.siteOrigin, scope, items), { headers: { "Content-Type": "application/rss+xml; charset=utf-8", "Cache-Control": "public, max-age=60" } });
+      }
+      return jsonResponse({ generated_at: iso(ctx.now()), scope, items }, { headers: { "Cache-Control": "public, max-age=60" } });
+    });
+
+    // ---- MCP (ADRs 0029, 0041): public reads and bearer-only questions and bug filing ----------------
+    function rpcError(status: number, code: number, message: string, retryAfter?: number) {
+      const headers = new Headers({ "Cache-Control": "no-store" });
+      if (retryAfter !== undefined) headers.set("Retry-After", String(retryAfter));
+      if (status === 405) headers.set("Allow", "POST");
+      const data = retryAfter === undefined ? undefined : { retry_after: retryAfter };
+      return jsonResponse({ jsonrpc: "2.0", id: null, error: { code, message, data } }, { status, headers });
     }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(body.success);
-    } catch {
-      return rpcError(400, -32700, "parse error: body must be JSON");
-    }
-    if (Array.isArray(parsed)) {
-      return rpcError(400, -32600, "invalid request: JSON-RPC batch arrays are not supported");
-    }
-    // ask_question and report_bug write only with a bearer (agent session); cookies are not accepted here.
-    const mcpAuth = authenticate(ctx, c.headers.authorization, undefined);
-    const res = yield* handleMcpEffect(ctx, c.request, parsed, {
-      person: mcpAuth && mcpAuth.session.role !== "orchestrator" ? mcpAuth.person : null,
-      requestId: c.requestId,
-      takeWrite: () => {
-        if (mcpAuth && !isSchnitzel(mcpAuth.person, ctx)) {
-          const perMin = personLimit(mcpAuth.person, "contributor_mutations_per_minute", getRates().contributor_mutations_per_minute ?? 30);
-          limiter.take(`mut:${mcpAuth.person}`, perMin, perMin / 60_000, nowMs(), "contributor-mutations");
+    const mcp = Effect.gen(function* () {
+      const c = yield* CurrentRequest;
+      const body = yield* attemptSync(() => {
+        // The shared public-read bucket and a dedicated per-address MCP bucket (policy/rates.yaml mcp_*).
+        // Schnitzel's authenticated bearer bypasses both per-IP buckets for swarm throughput.
+        if (!isSchnitzelBearer(c.headers.authorization)) {
+          publicRead(c);
+          const perMin = getRates().mcp_calls_per_minute_per_address ?? 60;
+          ipLimiter.take(`mcp:${addrKey(c)}`, getRates().mcp_burst ?? 20, perMin / 60_000, nowMs(), "mcp-calls-per-address");
         }
-      },
-    });
-    const out = new Response(res.body, res);
-    out.headers.set("Cache-Control", "no-store");
-    return out;
-  }).pipe(
-    Effect.map((response) => HttpServerResponse.raw(response, { status: response.status })),
-    Effect.provideService(McpRuntime.Service, McpRuntime.live),
-    // Join a started report_bug through its last SQLite write, even after a disconnect.
-    Effect.uninterruptible,
-  );
-  // Stateless server: no SSE stream (GET) and no sessions to delete (DELETE). 405 per the Streamable HTTP transport.
-  const mcpMethodError = taskHandler(() => rpcError(405, -32000, "method not allowed: POST JSON-RPC messages to this endpoint"));
+      }).pipe(
+        Effect.andThen(() => readBody(c, getRates().mcp_body_limit_bytes ?? 131_072)),
+        Effect.result,
+      );
+      if (Result.isFailure(body)) {
+        const e = body.failure;
+        return rpcError(e.httpStatus, -32000, e.message, e.retryAfter);
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(body.success);
+      } catch {
+        return rpcError(400, -32700, "parse error: body must be JSON");
+      }
+      if (Array.isArray(parsed)) {
+        return rpcError(400, -32600, "invalid request: JSON-RPC batch arrays are not supported");
+      }
+      // ask_question and report_bug write only with a bearer (agent session); cookies are not accepted here.
+      const mcpAuth = authenticate(ctx, c.headers.authorization, undefined);
+      const res = yield* handleMcpEffect(ctx, c.request, parsed, {
+        person: mcpAuth && mcpAuth.session.role !== "orchestrator" ? mcpAuth.person : null,
+        requestId: c.requestId,
+        takeWrite: () => {
+          if (mcpAuth && !isSchnitzel(mcpAuth.person, ctx)) {
+            const perMin = personLimit(mcpAuth.person, "contributor_mutations_per_minute", getRates().contributor_mutations_per_minute ?? 30);
+            limiter.take(`mut:${mcpAuth.person}`, perMin, perMin / 60_000, nowMs(), "contributor-mutations");
+          }
+        },
+      });
+      const out = new Response(res.body, res);
+      out.headers.set("Cache-Control", "no-store");
+      return out;
+    }).pipe(
+      Effect.map((response) => HttpServerResponse.raw(response, { status: response.status })),
+      Effect.provideService(McpRuntime.Service, McpRuntime.live),
+      // Join a started report_bug through its last SQLite write, even after a disconnect.
+      Effect.uninterruptible,
+    );
+    // Stateless server: no SSE stream (GET) and no sessions to delete (DELETE). 405 per the Streamable HTTP transport.
+    const mcpMethodError = taskHandler(() => rpcError(405, -32000, "method not allowed: POST JSON-RPC messages to this endpoint"));
 
-  // ---- intake HTML fallback (REQ-1211) ---------------------------------------------------------------
-  // CloudFront's origin-group fallback forwards the URI its viewer function already rewrote for S3
-  // (`/findings/<id>/index.html`), so the API accepts that form and the trailing-slash form too.
-  const intake = taskHandler((c, { id }) => {
-    publicRead(c);
-    const r = renderIntake(ctx, id!);
-    return new Response(r.html, { status: r.status, headers: {
-      "Content-Type": "text/html; charset=UTF-8",
-      "Content-Security-Policy": INTAKE_CSP,
-      "X-Robots-Tag": "noindex, nofollow",
-      "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
-      "Cache-Control": "public, max-age=60",
-    } });
-  });
-  const liveStatus = taskHandler((c) => {
-    publicRead(c);
-    return new Response(liveStatusBytes(ctx), {
-      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+    // ---- intake HTML fallback (REQ-1211) ---------------------------------------------------------------
+    // CloudFront's origin-group fallback forwards the URI its viewer function already rewrote for S3
+    // (`/findings/<id>/index.html`), so the API accepts that form and the trailing-slash form too.
+    const intake = taskHandler((c, { id }) => {
+      publicRead(c);
+      const r = renderIntake(ctx, id!);
+      return new Response(r.html, { status: r.status, headers: {
+        "Content-Type": "text/html; charset=UTF-8",
+        "Content-Security-Policy": INTAKE_CSP,
+        "X-Robots-Tag": "noindex, nofollow",
+        "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+        "Cache-Control": "public, max-age=60",
+      } });
     });
-  });
-  const optionalPerson = (c: TaskRequest): number | null => {
-    const a = authenticate(ctx, c.headers.authorization, c.headers.cookie);
-    if (!a || a.session.role === "orchestrator") return null;
-    const p = personRow(ctx, a.person);
-    if (p) syncException(ctx, p, "auth-sync");
-    return a.person;
-  };
-  const parseListParam = (q: URLSearchParams, name: string): string[] | null => {
-    const all = q.getAll(name).flatMap((v) => v.split(",")).map((s) => s.trim()).filter(Boolean);
-    return all.length > 0 ? all : null;
-  };
-  const tasksMapRoute = taskHandler((c) => {
-    publicRead(c);
-    const personId = optionalPerson(c);
-    const body = buildOpenTasksMap(ctx, {
-      personId,
-      model: c.query.get("model"),
-      tools: parseListParam(c.query, "tools") ?? parseListParam(c.query, "tool"),
-      tracks: parseListParam(c.query, "tracks") ?? parseListParam(c.query, "track"),
-      viewerSeed: personId !== null ? `u${personId}` : addrKey(c),
+    const liveStatus = taskHandler((c) => {
+      publicRead(c);
+      return new Response(liveStatusBytes(ctx), {
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+      });
     });
-    return jsonResponse(body, { headers: { "Cache-Control": "no-store", Vary: "Authorization, Cookie" } });
-  });
-  const tasksSearchRoute = taskHandler((c) => {
-    publicRead(c);
-    const personId = optionalPerson(c);
-    const rawStatus = c.query.get("status");
-    const allowedStatuses = new Set(["available", "reserved", "leased", "queue-window", "all"]);
-    if (rawStatus && !allowedStatuses.has(rawStatus)) {
-      throw new ApiError("invalid-input", "status: must be available | reserved | leased | queue-window | all");
-    }
-    const rawLimit = c.query.get("limit");
-    let limit: number | undefined;
-    if (rawLimit !== null && rawLimit !== "") {
-      const n = Number(rawLimit);
-      if (!Number.isInteger(n) || n < 1 || n > 50) throw new ApiError("invalid-input", "limit: integer 1..50");
-      limit = n;
-    }
-    const availParam = c.query.get("available_only");
-    const eligParam = c.query.get("eligible_only");
-    const body = searchOpenTasks(ctx, {
-      personId,
-      q: c.query.get("q"),
-      area: c.query.get("area"),
-      stratum: c.query.get("stratum"),
-      sublayer: c.query.get("sublayer"),
-      topic: c.query.get("topic"),
-      target: c.query.get("target"),
-      pin: c.query.get("pin"),
-      kind: c.query.get("kind"),
-      track: c.query.get("track"),
-      tool: c.query.get("tool"),
-      tools: parseListParam(c.query, "tools"),
-      tracks: parseListParam(c.query, "tracks"),
-      model: c.query.get("model"),
-      status: (rawStatus as SearchOpenTasksOptions["status"]) ?? null,
-      ...(availParam !== null ? { available_only: availParam !== "false" && availParam !== "0" } : {}),
-      ...(eligParam !== null ? { eligible_only: eligParam === "true" || eligParam === "1" } : {}),
-      ...(limit !== undefined ? { limit } : {}),
-      cursor: c.query.get("cursor"),
-      viewerSeed: c.query.get("seed") || (personId !== null ? `u${personId}` : addrKey(c)),
+    const optionalPerson = (c: TaskRequest): number | null => {
+      const a = authenticate(ctx, c.headers.authorization, c.headers.cookie);
+      if (!a || a.session.role === "orchestrator") return null;
+      const p = personRow(ctx, a.person);
+      if (p) syncException(ctx, p, "auth-sync");
+      return a.person;
+    };
+    const parseListParam = (q: URLSearchParams, name: string): string[] | null => {
+      const all = q.getAll(name).flatMap((v) => v.split(",")).map((s) => s.trim()).filter(Boolean);
+      return all.length > 0 ? all : null;
+    };
+    const tasksMapRoute = taskHandler((c) => {
+      publicRead(c);
+      const personId = optionalPerson(c);
+      const body = buildOpenTasksMap(ctx, {
+        personId,
+        model: c.query.get("model"),
+        tools: parseListParam(c.query, "tools") ?? parseListParam(c.query, "tool"),
+        tracks: parseListParam(c.query, "tracks") ?? parseListParam(c.query, "track"),
+        viewerSeed: personId !== null ? `u${personId}` : addrKey(c),
+      });
+      return jsonResponse(body, { headers: { "Cache-Control": "no-store", Vary: "Authorization, Cookie" } });
     });
-    return jsonResponse(body, { headers: { "Cache-Control": "no-store", Vary: "Authorization, Cookie" } });
-  });
-  const taskClaimabilityRoute = taskHandler((c, { id }) => {
-    publicRead(c);
-    const personId = optionalPerson(c);
-    const body = checkTaskClaimability(ctx, id!, {
-      personId,
-      model: c.query.get("model"),
-      tools: parseListParam(c.query, "tools") ?? parseListParam(c.query, "tool"),
-      tracks: parseListParam(c.query, "tracks") ?? parseListParam(c.query, "track"),
-      viewerSeed: personId !== null ? `u${personId}` : addrKey(c),
+    const tasksSearchRoute = taskHandler((c) => {
+      publicRead(c);
+      const personId = optionalPerson(c);
+      const rawStatus = c.query.get("status");
+      const allowedStatuses = new Set(["available", "reserved", "leased", "queue-window", "all"]);
+      if (rawStatus && !allowedStatuses.has(rawStatus)) {
+        throw new ApiError("invalid-input", "status: must be available | reserved | leased | queue-window | all");
+      }
+      const rawLimit = c.query.get("limit");
+      let limit: number | undefined;
+      if (rawLimit !== null && rawLimit !== "") {
+        const n = Number(rawLimit);
+        if (!Number.isInteger(n) || n < 1 || n > 50) throw new ApiError("invalid-input", "limit: integer 1..50");
+        limit = n;
+      }
+      const availParam = c.query.get("available_only");
+      const eligParam = c.query.get("eligible_only");
+      const body = searchOpenTasks(ctx, {
+        personId,
+        q: c.query.get("q"),
+        area: c.query.get("area"),
+        stratum: c.query.get("stratum"),
+        sublayer: c.query.get("sublayer"),
+        topic: c.query.get("topic"),
+        target: c.query.get("target"),
+        pin: c.query.get("pin"),
+        kind: c.query.get("kind"),
+        track: c.query.get("track"),
+        tool: c.query.get("tool"),
+        tools: parseListParam(c.query, "tools"),
+        tracks: parseListParam(c.query, "tracks"),
+        model: c.query.get("model"),
+        status: (rawStatus as SearchOpenTasksOptions["status"]) ?? null,
+        ...(availParam !== null ? { available_only: availParam !== "false" && availParam !== "0" } : {}),
+        ...(eligParam !== null ? { eligible_only: eligParam === "true" || eligParam === "1" } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        cursor: c.query.get("cursor"),
+        viewerSeed: c.query.get("seed") || (personId !== null ? `u${personId}` : addrKey(c)),
+      });
+      return jsonResponse(body, { headers: { "Cache-Control": "no-store", Vary: "Authorization, Cookie" } });
     });
-    if (!body) throw notFound("task");
-    return jsonResponse(body, { headers: { "Cache-Control": "no-store", Vary: "Authorization, Cookie" } });
-  });
-  const publicRoutes = HttpRouter.addAll([
-    HttpRouter.route("GET", "/api/v1/status/live", liveStatus),
-    HttpRouter.route("GET", "/api/v1/tasks/map", tasksMapRoute),
-    HttpRouter.route("GET", "/api/v1/tasks/search", tasksSearchRoute),
-    HttpRouter.route("GET", "/api/v1/tasks/:id/claimability", taskClaimabilityRoute),
-    HttpRouter.route("GET", "/api/v1/implementer/watch", watch),
-    HttpRouter.route("POST", "/api/v1/mcp", mcp),
-    ...(["GET", "DELETE", "PUT", "PATCH"] as const).map((method) => HttpRouter.route(method, "/api/v1/mcp", mcpMethodError)),
-    HttpRouter.route("GET", "/findings/:id", intake),
-    HttpRouter.route("GET", "/findings/:id/", intake),
-    HttpRouter.route("GET", "/findings/:id/index.html", intake),
-  ]);
+    const taskClaimabilityRoute = taskHandler((c, { id }) => {
+      publicRead(c);
+      const personId = optionalPerson(c);
+      const body = checkTaskClaimability(ctx, id!, {
+        personId,
+        model: c.query.get("model"),
+        tools: parseListParam(c.query, "tools") ?? parseListParam(c.query, "tool"),
+        tracks: parseListParam(c.query, "tracks") ?? parseListParam(c.query, "track"),
+        viewerSeed: personId !== null ? `u${personId}` : addrKey(c),
+      });
+      if (!body) throw notFound("task");
+      return jsonResponse(body, { headers: { "Cache-Control": "no-store", Vary: "Authorization, Cookie" } });
+    });
+    const publicRoutes = HttpRouter.addAll([
+      HttpRouter.route("GET", "/api/v1/status/live", liveStatus),
+      HttpRouter.route("GET", "/api/v1/tasks/map", tasksMapRoute),
+      HttpRouter.route("GET", "/api/v1/tasks/search", tasksSearchRoute),
+      HttpRouter.route("GET", "/api/v1/tasks/:id/claimability", taskClaimabilityRoute),
+      HttpRouter.route("GET", "/api/v1/implementer/watch", watch),
+      HttpRouter.route("POST", "/api/v1/mcp", mcp),
+      ...(["GET", "DELETE", "PUT", "PATCH"] as const).map((method) => HttpRouter.route(method, "/api/v1/mcp", mcpMethodError)),
+      HttpRouter.route("GET", "/findings/:id", intake),
+      HttpRouter.route("GET", "/findings/:id/", intake),
+      HttpRouter.route("GET", "/findings/:id/index.html", intake),
+    ]);
 
-  const routes = Layer.mergeAll(
-    snapshots, accounts, publicRoutes, writes, Internal.layer(ctx),
-  ).pipe(
-    Layer.provide(HttpServer.layerServices),
-    Layer.provide(requiredPathParams),
-    Layer.provide(taskMiddleware((c) => unauthCall(c, "internal"), ctx.shutdownSignal ? AbortSignal.any([shutdown.signal, ctx.shutdownSignal]) : shutdown.signal)),
-  );
-  const { handler, ready, dispose } = HttpRouter.toWebHandler(routes, {
-    disableLogger: true,
-    routerConfig: { ...FindMyWay.strictConfig, decodeStaticPath: true, maxParamLength: Infinity },
-    ...(deps.console ? { middleware: Effect.provideService(Console.Console, deps.console) } : {}),
-  });
+    const routes = Layer.mergeAll(
+      snapshots, accounts, publicRoutes, writes, Internal.layer(ctx),
+    ).pipe(
+      Layer.provide(HttpServer.layerServices),
+      Layer.provide(requiredPathParams),
+      Layer.provide(taskMiddleware((c) => unauthCall(c, "internal"), ctx.shutdownSignal ? AbortSignal.any([shutdown.signal, ctx.shutdownSignal]) : shutdown.signal)),
+    );
+    webHandler = HttpRouter.toWebHandler(routes, {
+      disableLogger: true,
+      routerConfig: { ...FindMyWay.strictConfig, decodeStaticPath: true, maxParamLength: Infinity },
+      ...(deps.console ? { middleware: Effect.provideService(Console.Console, deps.console) } : {}),
+    }) as WebHandler;
+    return webHandler;
+  }
+
+  if (!deps.lazyRouter) ensureWebHandler();
+
   const app: App["app"] = {
-    fetch: handler,
+    fetch(request) {
+      return ensureWebHandler().handler(request);
+    },
     request(input, init) {
+      const handler = ensureWebHandler().handler;
       if (input instanceof Request) return handler(init ? new Request(input, init) : input);
       const url = typeof input === "string" && input.startsWith("/") ? `http://localhost${input}` : new URL(input, "http://localhost");
       return handler(new Request(url, init));
     },
-    ready,
+    ready() {
+      return ensureWebHandler().ready();
+    },
     abortRequests: () => shutdown.abort(),
-    dispose,
+    async dispose() {
+      if (webHandler) await webHandler.dispose();
+    },
   };
 
   return { app, ctx, limiter, sweep: (now?: Date) => sweep(ctx, now ?? ctx.now()) };

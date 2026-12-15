@@ -79,6 +79,8 @@ export interface Deps {
   pullReader?: PullReader;
   /** Console for HTTP diagnostics (tests capture them); defaults to the Effect default, globalThis.console. */
   console?: Console.Console;
+  /** Defer HttpRouter.toWebHandler() compilation until first HTTP request or ready() (tests). */
+  lazyRouter?: boolean;
 }
 
 export interface Ctx extends Deps {
