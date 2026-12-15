@@ -873,6 +873,21 @@ export interface WebFreshness {
 
 const SEV_ORDER: Record<Severity, number> = { informational: 0, low: 1, medium: 2, high: 3, critical: 4 };
 
+function isActiveHold(r: LiveRecordFact | undefined): r is LiveRecordFact {
+  return !!r && r.kind === "graveyard" && !r.amnesty_promoted_to && r.state !== "superseded-by-finding" && r.state !== "rejected";
+}
+
+function compareHoldFactsNewestFirst(
+  a: LiveRecordFact | undefined,
+  b: LiveRecordFact | undefined,
+  idA: string,
+  idB: string,
+): number {
+  const ca = a?.created ?? "";
+  const cb = b?.created ?? "";
+  return cb.localeCompare(ca) || idB.localeCompare(idA);
+}
+
 export interface LiveRecordFact {
   id: string;
   kind: string;
@@ -1773,6 +1788,7 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
       const sb = rb.state === "accepted" ? 2 : IN_REVIEW_STATES.has(rb.state) ? 1 : 0;
       return sb - sa || (SEV_ORDER[rb.severity ?? "informational"] - SEV_ORDER[ra.severity ?? "informational"]) || a.localeCompare(b);
     });
+    holdIds.sort((a, b) => compareHoldFactsNewestFirst(records.get(a), records.get(b), a, b));
 
     const taskIds = [...taskIdsSet];
 
@@ -2125,9 +2141,20 @@ export function buildLeaseKnowledgeContext(
     .slice(0, 4);
 
   const priorBreaks: Record<string, unknown>[] = [];
-  const priorHolds: Record<string, unknown>[] = [];
   const seenBreak = new Set<string>();
-  const seenHold = new Set<string>();
+  const lookupTargetSet = new Set(lookupTargets);
+  const candidateHoldIds = new Set<string>();
+  const directHoldIds = new Set<string>();
+
+  if (lookupTargetSet.size > 0) {
+    for (const r of atlas.records.values()) {
+      if (!isActiveHold(r)) continue;
+      if (r.targets.some((t) => lookupTargetSet.has(t))) {
+        candidateHoldIds.add(r.id);
+        directHoldIds.add(r.id);
+      }
+    }
+  }
 
   for (const top of matchedTopics) {
     for (const fid of top.finding_ids) {
@@ -2152,19 +2179,33 @@ export function buildLeaseKnowledgeContext(
       });
     }
     for (const gid of top.hold_ids) {
-      if (priorHolds.length >= 5 || seenHold.has(gid)) continue;
       const g = atlas.records.get(gid);
-      if (!g) continue;
-      seenHold.add(gid);
-      priorHolds.push({
-        id: g.id,
-        state: g.state,
-        ...(g.pin_hint ? { pin_hint: g.pin_hint } : {}),
-        title: envelope(neutralizeForContext(g.title), g.id, g.authors[0] ?? null, boundary) as Envelope,
-        ...(g.summary ? { summary: envelope(neutralizeForContext(g.summary.slice(0, 320)), `${g.id}#summary`, g.authors[0] ?? null, boundary) as Envelope } : {}),
-        ...(g.boundary_tested ? { boundary_tested: envelope(neutralizeForContext(g.boundary_tested.slice(0, 240)), `${g.id}#boundary`, g.authors[0] ?? null, boundary) as Envelope } : {}),
-      });
+      if (!isActiveHold(g)) continue;
+      candidateHoldIds.add(gid);
+      if (g.targets.some((t) => lookupTargetSet.has(t))) {
+        directHoldIds.add(gid);
+      }
     }
+  }
+
+  const sortedHoldIds = [...candidateHoldIds].sort((a, b) => {
+    const da = directHoldIds.has(a) ? 1 : 0;
+    const db = directHoldIds.has(b) ? 1 : 0;
+    return db - da || compareHoldFactsNewestFirst(atlas.records.get(a), atlas.records.get(b), a, b);
+  });
+
+  const totalHolds = sortedHoldIds.length;
+  const priorHolds: Record<string, unknown>[] = [];
+  for (const gid of sortedHoldIds.slice(0, 5)) {
+    const g = atlas.records.get(gid)!;
+    priorHolds.push({
+      id: g.id,
+      state: g.state,
+      ...(g.pin_hint ? { pin_hint: g.pin_hint } : {}),
+      title: envelope(neutralizeForContext(g.title), g.id, g.authors[0] ?? null, boundary) as Envelope,
+      ...(g.summary ? { summary: envelope(neutralizeForContext(g.summary.slice(0, 320)), `${g.id}#summary`, g.authors[0] ?? null, boundary) as Envelope } : {}),
+      ...(g.boundary_tested ? { boundary_tested: envelope(neutralizeForContext(g.boundary_tested.slice(0, 240)), `${g.id}#boundary`, g.authors[0] ?? null, boundary) as Envelope } : {}),
+    });
   }
 
   // 1-hop curated Knowledge Graph neighborhood (`SPC-*`, `COD-*`, `CON-*`, `IMP-*`, `PRF-*`) for the task's targets.
@@ -2223,6 +2264,7 @@ export function buildLeaseKnowledgeContext(
     })),
     prior_breaks: priorBreaks,
     prior_holds: priorHolds,
+    total_holds: totalHolds,
     upstream_lineage: upstream,
     recommended_mcp_calls: [
       ...(matchedTopics[0]

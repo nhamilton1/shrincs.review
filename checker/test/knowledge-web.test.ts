@@ -305,5 +305,131 @@ describe("Graveyard upgrade guardrail amnesty & Merkle staleness", () => {
     expect(kctx.stratum).toBe("core-protocol");
     expect((kctx.prior_breaks as unknown[]).length).toBe(1);
     expect((kctx.prior_holds as unknown[]).length).toBe(1);
+    expect(kctx.total_holds).toBe(1);
+  });
+
+  it("sorts cluster hold_ids newest-first, caps lease prior_holds at the 5 newest, and exposes accurate total_holds", () => {
+    const holds = [
+      makeGraveyard("GRV-025732", { subject: "SPC-fxmss", created: "2026-12-10" }),
+      makeGraveyard("GRV-025734", { subject: "SPC-fxmss", created: "2026-12-11" }),
+      makeGraveyard("GRV-025738", { subject: "SPC-fxmss", created: "2026-12-12" }),
+      makeGraveyard("GRV-025741", { subject: "SPC-fxmss", created: "2026-12-13" }),
+      makeGraveyard("GRV-026187", { subject: "SPC-fxmss", created: "2026-12-15T09:59:00Z" }),
+      makeGraveyard("GRV-026196", { subject: "SPC-fxmss", created: "2026-12-15T09:59:00Z" }),
+      makeGraveyard("GRV-028417", { subject: "SPC-fxmss", created: "2026-12-15T15:01:00Z" }),
+      // Promoted/superseded hold must be excluded from active holds and total_holds
+      makeGraveyard("GRV-029000", { subject: "SPC-fxmss", created: "2026-12-16", promoted_to_finding: "FND-000001" }),
+    ];
+    const repo = minimalRepo({ findings: [makeBundle("FND-000001", { targets: ["SPC-fxmss"] })], graveyard: holds });
+    const atlas = buildKnowledgeAtlas(repo, { policy });
+
+    const topicId = atlas.topicsByTarget.get("SPC-fxmss")?.[0];
+    expect(topicId).toBeDefined();
+    const topic = atlas.topics.get(topicId!)!;
+    // buildClusterStats sorts hold_ids newest-first (created desc, then ID desc)
+    expect(topic.hold_ids).toEqual([
+      "GRV-028417",
+      "GRV-026196",
+      "GRV-026187",
+      "GRV-025741",
+      "GRV-025738",
+      "GRV-025734",
+      "GRV-025732",
+    ]);
+
+    const kctx = buildLeaseKnowledgeContext(atlas, {
+      taskId: "TASK-910246",
+      targets: ["SPC-fxmss"],
+      pins: ["PIN-R1-bip"],
+      siteOrigin: "https://shrincs.review",
+    }, "BND");
+    const priorHolds = kctx.prior_holds as { id: string }[];
+    expect(priorHolds.map((h) => h.id)).toEqual([
+      "GRV-028417",
+      "GRV-026196",
+      "GRV-026187",
+      "GRV-025741",
+      "GRV-025738",
+    ]);
+    expect(priorHolds.map((h) => h.id)).not.toContain("GRV-025734");
+    expect(priorHolds.map((h) => h.id)).not.toContain("GRV-025732");
+    expect(kctx.total_holds).toBe(7);
+  });
+
+  it("surfaces multi-target GRV-* holds on secondary targets and ranks direct matches ahead of general topic holds", () => {
+    const spcSecondary = spcRec("wots", {
+      id: "SPC-wots",
+      baseline: "R1",
+      pins: [{ pin: "PIN-R1-bip", path: "SHRINCS.md", blob: BLOB, lines: "31-60" }],
+      links: [{ type: "part-of", target: "PIN-R1-bip" }],
+    });
+    // Multi-target GRV whose primaryTarget is COD-net-node-p2mr-witness (core-consensus),
+    // with a secondary about link to SPC-wots (core-protocol) — not in any SPC-wots topic.
+    const crossBucketGrv = makeGraveyard("GRV-026187", {
+      subject: "COD-net-node-p2mr-witness",
+      pins: [{ pin: "PIN-R1-net-node", path: "src/script/interpreter.cpp", blob: BLOB, lines: "10-20" }],
+      links: [{ type: "about", target: "SPC-wots" }],
+      created: "2026-12-14",
+    });
+    // General hold only on SPC-fxmss, with a newer created date
+    const generalOnlyGrv = makeGraveyard("GRV-028999", {
+      subject: "SPC-fxmss",
+      created: "2026-12-15",
+    });
+
+    // 1. Cross-bucket multi-target GRV: primaryTarget buckets it in core-consensus (not in SPC-wots matchedTopics),
+    //    yet it must still appear in prior_holds when a lease targets its secondary target SPC-wots.
+    const repoDet = minimalRepo({
+      nodes: [...minimalRepo().nodes, spcSecondary],
+      graveyard: [crossBucketGrv, generalOnlyGrv],
+    });
+    const atlasDet = buildKnowledgeAtlas(repoDet, { policy });
+    expect(atlasDet.topicsByTarget.get("SPC-wots") ?? []).toEqual([]);
+    const kctxDet = buildLeaseKnowledgeContext(atlasDet, {
+      taskId: "TASK-910247",
+      targets: ["SPC-wots"],
+      pins: ["PIN-R1-bip"],
+      siteOrigin: "https://shrincs.review",
+    }, "BND");
+    expect((kctxDet.prior_holds as { id: string }[]).map((h) => h.id)).toEqual(["GRV-026187"]);
+    expect(kctxDet.total_holds).toBe(1);
+
+    // 2. Shared authored TOP-* spanning both SPC-fxmss and SPC-wots: direct lookupTargets match (GRV-026188)
+    //    must rank ahead of general topic hold (GRV-028999) even though GRV-028999 is newer.
+    const sameStratumMultiGrv = makeGraveyard("GRV-026188", {
+      subject: "SPC-fxmss",
+      links: [{ type: "about", target: "SPC-wots" }],
+      created: "2026-12-14",
+    });
+    const topShared = rec<WebTopicFrontMatter>(
+      "web/topics/TOP-core-protocol-shared.md",
+      {
+        ...(common("TOP-core-protocol-shared", "web-topic") as unknown as CommonFrontMatter),
+        type: "web-topic",
+        stratum: "core-protocol",
+        targets: ["SPC-fxmss", "SPC-wots"],
+        themes: ["fxmss-wots"],
+        inputs_merkle_root: "0".repeat(64),
+        records: [
+          { id: "GRV-026188", sha256: recordContentSha256(sameStratumMultiGrv), state: "accepted" },
+          { id: "GRV-028999", sha256: recordContentSha256(generalOnlyGrv), state: "accepted" },
+        ],
+        links: [{ type: "about", target: "SPC-wots" }],
+      },
+      "## Scope\nShared topic.\n\n## What holds\n- [GRV-026188]\n- [GRV-028999]\n",
+    );
+    const repoAuthored = minimalRepo({
+      nodes: [...minimalRepo().nodes, spcSecondary, topShared as never],
+      graveyard: [sameStratumMultiGrv, generalOnlyGrv],
+    });
+    const atlasAuthored = buildKnowledgeAtlas(repoAuthored, { policy });
+    const kctxAuthored = buildLeaseKnowledgeContext(atlasAuthored, {
+      taskId: "TASK-910248",
+      targets: ["SPC-wots"],
+      pins: ["PIN-R1-bip"],
+      siteOrigin: "https://shrincs.review",
+    }, "BND");
+    expect((kctxAuthored.prior_holds as { id: string }[]).map((h) => h.id)).toEqual(["GRV-026188", "GRV-028999"]);
+    expect(kctxAuthored.total_holds).toBe(2);
   });
 });
