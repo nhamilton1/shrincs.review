@@ -1,26 +1,25 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { run } from "../src/db.ts";
 import { buildSnapshot, exportData } from "../src/snapshot.ts";
-import { makeEnv } from "./helpers.ts";
+import { captureConsole, makeEnv } from "./helpers.ts";
 
-it("diagnoses a stored text priority only when the public catalog selects that task", async ({ onTestFinished }) => {
-  const env = makeEnv();
+it("diagnoses a stored text priority only when the public catalog selects that task", async () => {
+  const { console, warn } = captureConsole();
+  const env = makeEnv({ console });
   run(env.ctx.db, "UPDATE tasks SET priority = 'high' WHERE id = 'TASK-000001'");
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-  onTestFinished(() => { warn.mockRestore(); });
 
   const filtered = await env.req("GET", "/api/v1/tasks?kind=graph-curation");
   expect(filtered.status).toBe(200);
   expect(await filtered.json()).toMatchObject({ tasks: [{ id: "TASK-000002", priority: 1 }] });
-  expect(warn).not.toHaveBeenCalled();
+  expect(warn).toEqual([]);
 
   const selected = await env.req("GET", "/api/v1/tasks?kind=area-review");
   expect(selected.status).toBe(200);
   expect(await selected.json()).toMatchObject({ tasks: [{ id: "TASK-000001", priority: "high" }] });
-  expect(warn.mock.calls).toEqual([["public_projection.schema_mismatch", "/api/v1/tasks", "$.tasks[0].priority"]]);
+  expect(warn).toEqual([["public_projection.schema_mismatch", "/api/v1/tasks", "$.tasks[0].priority"]]);
 });
 
 it.for([0, 1])("preserves snapshot and export priority behavior for synthetic=%i", async (synthetic, { onTestFinished }) => {

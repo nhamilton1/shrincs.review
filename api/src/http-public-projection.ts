@@ -3,21 +3,35 @@ import { HttpServerResponse } from "effect/http";
 import type { HttpApiEndpoint } from "effect/http-api";
 import { schemaFailurePath } from "./http-schema-path.ts";
 
-const warned = new Set<string>();
 type ProjectionEndpoint = Pick<HttpApiEndpoint.Top, "path" | "success">;
+
+// Warn once per route per sink. In production the sink is always globalThis.console, so this is once per process;
+// a test that passes its own Console (captureConsole) gets its own set and does not depend on test-file order.
+const warnedBySink = new WeakMap<Console.Console, Set<string>>();
+
+// Inside a fiber (route handlers) use its Console so tests can capture it; board.ts may call this outside Effect.
+function currentSink(): Console.Console {
+  return Fiber.getCurrent()?.getRef(Console.Console) ?? globalThis.console;
+}
+
+function warnedPaths(sink: Console.Console) {
+  let warned = warnedBySink.get(sink);
+  if (!warned) warnedBySink.set(sink, warned = new Set());
+  return warned;
+}
 
 /** Only static route templates belong here, never request URLs, values or schema issues. */
 export function warnProjectionMismatch(path: string, field = "$") {
+  const sink = currentSink();
+  const warned = warnedPaths(sink);
   if (warned.has(path)) return;
   warned.add(path);
-  // Inside a fiber (route handlers) use its Console so tests can capture it; board.ts may call this outside Effect.
-  const sink = Fiber.getCurrent()?.getRef(Console.Console) ?? globalThis.console;
   sink.warn("public_projection.schema_mismatch", path, field);
 }
 
 /** Check only already-public projections. Never log schema issues: they contain input values. */
 export function checkPublicProjection(endpoint: ProjectionEndpoint, value: object) {
-  if (warned.has(endpoint.path)) return;
+  if (warnedPaths(currentSink()).has(endpoint.path)) return;
   for (const schema of endpoint.success) {
     if (Schema.is(schema)(value)) return;
   }

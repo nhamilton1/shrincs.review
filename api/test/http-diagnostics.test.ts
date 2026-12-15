@@ -1,8 +1,9 @@
 import { Console, Effect, Layer, Schema } from "effect";
 import { HttpRouter } from "effect/http";
-import { expect, it, onTestFinished, vi } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import { attemptSync, finishRequest, taskMiddleware } from "../src/http-boundary.ts";
 import { api as catalogApi } from "../src/http-catalog.ts";
+import { checkPublicProjection } from "../src/http-public-projection.ts";
 import { ApiError } from "../src/util.ts";
 import { captureConsole } from "./helpers.ts";
 
@@ -65,10 +66,8 @@ it("keeps dynamic record keys and values out of correlated schema errors", async
   }]]);
 });
 
-it.each(["slots", "active", "fulfilled"])("warns once for the public task %s field without exposing the row index", async (field) => {
-  // Each case needs a fresh once-per-route warning set.
-  vi.resetModules();
-  const { checkPublicProjection } = await import("../src/http-public-projection.ts");
+it.each(["slots", "active", "fulfilled"])("warns once for the public task %s field without exposing the row index", (field) => {
+  // The once-per-route warning set is per sink, so each case's fresh captureConsole starts empty.
   const endpoint = catalogApi.groups.catalog.endpoints.tasks;
   const task = {
     id: "one", kind: "area-review", title: "Review", state: "open", slots: 1, active: 0, fulfilled: 0,
