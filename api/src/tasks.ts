@@ -1,7 +1,14 @@
 // Task import from the repo (REQ-301) and synthesis of review slots / unsolicited-finding (REQ-301, REQ-591).
 import { designationLookup, enqueueFromImport } from "./autoreview.ts";
 import { enrollGraveyardMission, isMisalignmentTask, settleMisalignmentRepoDeliverables } from "./graveyard-mission.ts";
-import { guardrailHeldTaskIds, isGuardrailHeld } from "./guardrail.ts";
+import {
+  GUARDRAIL_REASON,
+  guardrailPolicy,
+  heldTaskIdsFromReleases,
+  isGuardrailHeld,
+  type GuardrailPolicy,
+  type GuardrailReleaseHolderRow,
+} from "./guardrail.ts";
 import { linkedAccountNotCounted } from "./linked-accounts.ts";
 import { settleLedger } from "./settle.ts";
 import {
@@ -2062,7 +2069,7 @@ const readOccupancy = Effect.fn("Tasks.occupancy")(function* (now: string, id?: 
   });
 });
 
-const readCatalogWithheldSets = Effect.fn("Tasks.catalogWithheld")(function* (ctx: Ctx) {
+const readCatalogWithheldSets = Effect.fn("Tasks.catalogWithheld")(function* (ctx: Ctx, guardrailPol?: GuardrailPolicy) {
   const sql = yield* SqlClient.SqlClient;
   const answered = new Set<string>();
   const inReview = new Set<string>();
@@ -2077,6 +2084,13 @@ const readCatalogWithheldSets = Effect.fn("Tasks.catalogWithheld")(function* (ct
   const leaseUnion = needLeases
     ? sql`UNION ALL SELECT 'lease' AS tag, task, id AS extra FROM leases WHERE id IN (SELECT value FROM json_each(${leaseIdsJson}))`
     : sql.literal("");
+  const needGuardrail = Boolean(guardrailPol && guardrailPol.hold_after_releases > 0);
+  const guardrailUnion = needGuardrail
+    ? sql`UNION ALL SELECT 'guardrail' AS tag, l.task AS task,
+        json_object('holder', l.holder, 'agent', l.agent, 'probation_started', p.probation_started, 'suspended_reason', p.suspended_reason) AS extra
+        FROM leases l LEFT JOIN people p ON p.id = l.holder
+        WHERE l.state = 'released' AND l.release_reason = ${GUARDRAIL_REASON}`
+    : sql.literal("");
   const rows = yield* decodeWithheldRows(yield* sql`
     SELECT 'held' AS tag, task, '' AS extra FROM leases WHERE state = 'active'
     UNION ALL
@@ -2088,7 +2102,9 @@ const readCatalogWithheldSets = Effect.fn("Tasks.catalogWithheld")(function* (ct
     UNION ALL
     SELECT CASE WHEN p.state = 'merged' THEN 'answered' ELSE 'pending' END AS tag, l.task AS task, '' AS extra
       FROM prs p JOIN leases l ON l.id = p.lease WHERE p.state IN ('open', 'merged')
-    ${leaseUnion}`);
+    ${leaseUnion}
+    ${guardrailUnion}`);
+  const guardrailReleases: GuardrailReleaseHolderRow[] = [];
   for (const r of rows) {
     if (r.tag === "held") held.add(r.task);
     else if (r.tag === "answered") answered.add(r.task);
@@ -2100,9 +2116,13 @@ const readCatalogWithheldSets = Effect.fn("Tasks.catalogWithheld")(function* (ct
         const explicit = idx.taskOf.get(rec);
         if (!explicit || explicit === r.task) { answered.add(r.task); break; }
       }
+    } else if (r.tag === "guardrail") {
+      const parsed = parseJson<Omit<GuardrailReleaseHolderRow, "task"> | null>(r.extra, null);
+      if (parsed) guardrailReleases.push({ task: r.task, ...parsed });
     }
   }
-  return { answered, inReview, held };
+  const guardrailHeld = guardrailPol ? heldTaskIdsFromReleases(guardrailPol, guardrailReleases) : new Set<string>();
+  return { answered, inReview, held, guardrailHeld };
 });
 
 /** Bound the public snapshot at the SQL query; exports include the whole backlog. */
@@ -2119,10 +2139,31 @@ export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, i
   if (!tasks.length) return [];
   const occupancy = yield* readOccupancy(iso(ctx.now()), id);
   const strictList = id === undefined ? singleAnswerKinds(ctx) : [];
-  const strict = id === undefined && strictList.length > 0
-    ? { strictSet: new Set(strictList), sets: yield* readCatalogWithheldSets(ctx) }
-    : null;
-  const guardrailHeld = id === undefined ? guardrailHeldTaskIds(ctx) : undefined;
+  const pol = id === undefined ? guardrailPolicy(ctx) : null;
+  let strict: { strictSet: ReadonlySet<string>; sets: { answered: Set<string>; inReview: Set<string>; held: Set<string> } } | null = null;
+  let guardrailHeld: Set<string> | undefined;
+  if (id === undefined && pol) {
+    if (strictList.length > 0) {
+      const sets = yield* readCatalogWithheldSets(ctx, pol);
+      strict = { strictSet: new Set(strictList), sets };
+      guardrailHeld = sets.guardrailHeld;
+    } else {
+      guardrailHeld = new Set<string>();
+      if (pol.hold_after_releases > 0) {
+        const releaseRows = yield* sql<GuardrailReleaseHolderRow>`
+          SELECT l.task, l.holder, l.agent, p.probation_started, p.suspended_reason
+          FROM leases l
+          LEFT JOIN people p ON p.id = l.holder
+          WHERE l.state = 'released' AND l.release_reason = ${GUARDRAIL_REASON}`;
+        for (const tid of heldTaskIdsFromReleases(pol, releaseRows)) guardrailHeld.add(tid);
+      }
+    }
+    if (pol.heldFrom) {
+      for (const t of tasks) {
+        if (isMisalignmentTask(t)) guardrailHeld.add(t.id);
+      }
+    }
+  }
   return tasks.map((t) => taskPublic(ctx, t, occupancy(t.id), strict, guardrailHeld));
 });
 

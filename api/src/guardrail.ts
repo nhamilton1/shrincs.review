@@ -57,7 +57,7 @@ export function heldFromAgent(ctx: Ctx, agent: Pick<AgentDeclaration, "model" | 
   return [agent.model, ...(agent.subagents ?? []).map((s) => s.model)].some((m) => typeof m === "string" && re.test(m));
 }
 
-interface GuardrailReleaseHolderRow {
+export interface GuardrailReleaseHolderRow {
   task: string;
   holder: number;
   agent: string | null;
@@ -65,7 +65,7 @@ interface GuardrailReleaseHolderRow {
   suspended_reason: string | null;
 }
 
-function releaseQualifiesForHold(pol: GuardrailPolicy, r: GuardrailReleaseHolderRow): boolean {
+export function releaseQualifiesForHold(pol: GuardrailPolicy, r: GuardrailReleaseHolderRow): boolean {
   if (r.probation_started || r.suspended_reason) return false;
   if (!pol.heldFrom) return true;
   const parsed = parseJson<Pick<AgentDeclaration, "model" | "subagents"> | null>(r.agent, null);
@@ -73,6 +73,28 @@ function releaseQualifiesForHold(pol: GuardrailPolicy, r: GuardrailReleaseHolder
   return [parsed.model, ...(parsed.subagents ?? []).map((s) => s?.model)].some(
     (m) => typeof m === "string" && pol.heldFrom!.test(m),
   );
+}
+
+export function heldTaskIdsFromReleases(
+  pol: GuardrailPolicy,
+  rows: Iterable<GuardrailReleaseHolderRow>,
+): Set<string> {
+  const out = new Set<string>();
+  if (pol.hold_after_releases <= 0) return out;
+  const byTask = new Map<string, Set<number>>();
+  for (const r of rows) {
+    if (!releaseQualifiesForHold(pol, r)) continue;
+    let holders = byTask.get(r.task);
+    if (!holders) {
+      holders = new Set();
+      byTask.set(r.task, holders);
+    }
+    holders.add(r.holder);
+  }
+  for (const [taskId, holders] of byTask) {
+    if (holders.size >= pol.hold_after_releases) out.add(taskId);
+  }
+  return out;
 }
 
 /**
@@ -98,19 +120,7 @@ export function guardrailHeldTaskIds(ctx: Ctx): Set<string> {
           FROM leases l
           LEFT JOIN people p ON p.id = l.holder
           WHERE l.state = 'released' AND l.release_reason = ${GUARDRAIL_REASON}`;
-        const byTask = new Map<string, Set<number>>();
-        for (const r of releaseRows) {
-          if (!releaseQualifiesForHold(pol, r)) continue;
-          let holders = byTask.get(r.task);
-          if (!holders) {
-            holders = new Set();
-            byTask.set(r.task, holders);
-          }
-          holders.add(r.holder);
-        }
-        for (const [taskId, holders] of byTask) {
-          if (holders.size >= pol.hold_after_releases) out.add(taskId);
-        }
+        for (const taskId of heldTaskIdsFromReleases(pol, releaseRows)) out.add(taskId);
       }
       return out;
     }),
