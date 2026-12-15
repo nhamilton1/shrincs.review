@@ -17,7 +17,7 @@ const strings = Schema.Array(Schema.String);
 const Task = Schema.Struct({
   id: Schema.String, kind: Schema.String, title: Schema.String, state: Schema.String,
   backlog: Schema.optionalKey(Schema.Literal(true)),
-  withheld: Schema.optionalKey(Schema.Literals(["answered", "answer-in-review", "in-progress"])),
+  withheld: Schema.optionalKey(Schema.Literals(["answered", "answer-in-review", "in-progress", "guardrail-held"])),
   slots: Schema.Int, active: Schema.Int, fulfilled: Schema.Int,
   holders: Schema.Array(Schema.Struct({ id: Schema.Int, login: Schema.String, lease: Schema.String })),
   flagged: Schema.Boolean, skill_track: Schema.String, min_tier: Schema.String, tools_needed: strings,

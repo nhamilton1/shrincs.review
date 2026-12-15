@@ -16,6 +16,7 @@ import {
   sessionByAccess,
 } from "../src/auth.ts";
 import { BUG_LIMITS, fileBug, previewBug, type IssueFiler } from "../src/bugreport.ts";
+import { setControl } from "../src/controls.ts";
 import { all, get, run, tx, type Db } from "../src/db.ts";
 import {
   isImplementerId,
@@ -261,6 +262,51 @@ describe("people.ts effect/sql migration", () => {
     run(env.ctx.db, "INSERT INTO implementer_accepted (person, scope, at) VALUES (602, '[\"bip\"]', ?)", endedAt);
     expect(isImplementerId(env.ctx, 602)).toBe(true);
     expect(publicImplementer(env.ctx, 602)?.source).toBe("accepted");
+  });
+
+  it("excludes already-reported releases from hoarding penalty (#37697) and scales max_picked_leases under penalty (#38015)", async () => {
+    const env = makeEnv();
+    const endedAt = iso(env.ctx.now());
+    const taskId = get<{ id: string }>(env.ctx.db, "SELECT id FROM tasks WHERE base_state = 'open' AND kind = 'area-review' LIMIT 1")!.id;
+    const threshold = env.ctx.policy.leases.hoarding.non_submitted_releases_per_7d;
+
+    // #37697: already-reported releases above threshold must NOT trigger hoarding penalty or cut self-pick allowance.
+    seedPerson(env.ctx.db, 603, "erin", { tier: "T1" });
+    for (let i = 0; i <= threshold + 2; i++) {
+      seedLeaseRow(env.ctx.db, `LSE-ar-${i}`, taskId, 603, "released", "already-reported", endedAt);
+    }
+    const erinLimits = limits(env.ctx, requirePerson(env.ctx, 603));
+    expect(erinLimits.lease_penalty).toBe(false);
+    expect(erinLimits.leases).toBe(12);
+    expect(erinLimits.max_picked_leases).toBe(6);
+
+    // #38015: under hoarding penalty, max_picked_leases scales from penalized leases (11 -> 5), not forced to 0.
+    seedPerson(env.ctx.db, 604, "frank", { tier: "T1" });
+    for (let i = 0; i <= threshold; i++) {
+      seedLeaseRow(env.ctx.db, `LSE-pen-${i}`, taskId, 604, "released", "abandoned", endedAt);
+    }
+    const frankLimits = limits(env.ctx, requirePerson(env.ctx, 604));
+    expect(frankLimits.lease_penalty).toBe(true);
+    expect(frankLimits.leases).toBe(11);
+    expect(frankLimits.max_picked_leases).toBe(5);
+
+    // #38015: when penalized allowance drops to 1 lease, max_picked_leases is 0 and claim returns the accurate message.
+    const tok = await env.signIn(605, "grace");
+    expect((await env.req("PUT", "/api/v1/me/profile", { token: tok, body: { capability: { tracks: ["cryptography", "engineering", "general"], tools: ["python"] } } })).status).toBe(200);
+    for (let i = 0; i <= threshold; i++) {
+      seedLeaseRow(env.ctx.db, `LSE-pen1-${i}`, taskId, 605, "released", "abandoned", endedAt);
+    }
+    setControl(env.ctx, "cap:person:605", { leases: 2 }, "test", "admin");
+    const graceLimits = limits(env.ctx, requirePerson(env.ctx, 605));
+    expect(graceLimits.lease_penalty).toBe(true);
+    expect(graceLimits.leases).toBe(1);
+    expect(graceLimits.max_picked_leases).toBe(0);
+
+    const refused = await env.req("POST", "/api/v1/leases/claim", { token: tok, body: { task: taskId, agent: AGENT } });
+    expect(refused.status).toBe(403);
+    const body = (await refused.json()) as { error: string; reason: string };
+    expect(body.error).toBe("limit-reached");
+    expect(body.reason).toBe("picked-leases: self-picking is unavailable under your current 1-lease allowance; use POST /api/v1/leases/next");
   });
 });
 

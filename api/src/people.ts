@@ -572,9 +572,9 @@ export function limits(ctx: Ctx, p: PersonRow): Limits {
   const h = ctx.policy.leases.hoarding;
   const since = iso(new Date(ctx.now().getTime() - h.slot_penalty_days * DAY));
   // Releases the sweep made (`system_release_reasons`: no-progress) are not the holder's choice and do not count (issue 356).
-  // Nor does a guardrail release (ADR 0043): the holder's model refused the work.
+  // Nor do guardrail releases (ADR 0043) or `already-reported` releases (Protocol §5.7).
   const system = ctx.policy.leases.system_release_reasons ?? [];
-  const excludedReasons = ["submitted", GUARDRAIL_REASON, ...system];
+  const excludedReasons = ["submitted", "already-reported", GUARDRAIL_REASON, ...system];
   const { expiries, releases } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
@@ -595,11 +595,11 @@ export function limits(ctx: Ctx, p: PersonRow): Limits {
   if (penalty && leases > 0) leases = Math.max(h.min_slots, leases - 1);
   const pickFractionRaw = Number((ctx.policy.leases as { pick_lease_fraction?: unknown }).pick_lease_fraction ?? 0.5);
   const pickFraction = Number.isFinite(pickFractionRaw) && pickFractionRaw > 0 && pickFractionRaw <= 1 ? pickFractionRaw : 0.5;
-  const max_picked_leases = penalty || leases <= 0
+  const max_picked_leases = leases <= 0
     ? 0
     : isMaintainer(ctx, p.id) || isSchnitzel(p.id, ctx)
       ? leases
-      : Math.min(leases, Math.max(2, Math.floor(leases * pickFraction)));
+      : Math.min(leases, Math.max(penalty ? 0 : 2, Math.floor(leases * pickFraction)));
   return {
     leases,
     max_picked_leases,

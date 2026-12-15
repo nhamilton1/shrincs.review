@@ -1,6 +1,7 @@
 // Task import from the repo (REQ-301) and synthesis of review slots / unsolicited-finding (REQ-301, REQ-591).
 import { designationLookup, enqueueFromImport } from "./autoreview.ts";
 import { enrollGraveyardMission, isMisalignmentTask, settleMisalignmentRepoDeliverables } from "./graveyard-mission.ts";
+import { guardrailHeldTaskIds, isGuardrailHeld } from "./guardrail.ts";
 import { linkedAccountNotCounted } from "./linked-accounts.ts";
 import { settleLedger } from "./settle.ts";
 import {
@@ -1955,14 +1956,17 @@ function taskOccupancy(ctx: Ctx, t: Pick<typeof PublicCatalogRow.Type, keyof typ
   };
 }
 
+export type PublicWithheld = Withheld | "guardrail-held";
+
 export function taskPublic(
   ctx: Ctx,
   t: typeof PublicCatalogRow.Type,
   pre?: Occupancy,
   strict?: { strictSet: ReadonlySet<string>; sets: { answered: Set<string>; inReview: Set<string>; held: Set<string> } } | null,
+  guardrailHeld?: ReadonlySet<string>,
 ) {
   const { state, ...occupancy } = taskOccupancy(ctx, t, pre);
-  let withheldReason: Withheld | null = null;
+  let withheldReason: PublicWithheld | null = null;
   if (state === "open" && !isMisalignmentTask(t)) {
     if (strict) {
       if (strict.strictSet.has(t.kind)) {
@@ -1977,6 +1981,9 @@ export function taskPublic(
     } else {
       withheldReason = withheld(ctx, t);
     }
+  }
+  if (state === "open" && !withheldReason && (guardrailHeld ? guardrailHeld.has(t.id) : isGuardrailHeld(ctx, t.id))) {
+    withheldReason = "guardrail-held";
   }
   return {
     id: t.id,
@@ -2115,7 +2122,8 @@ export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, i
   const strict = id === undefined && strictList.length > 0
     ? { strictSet: new Set(strictList), sets: yield* readCatalogWithheldSets(ctx) }
     : null;
-  return tasks.map((t) => taskPublic(ctx, t, occupancy(t.id), strict));
+  const guardrailHeld = id === undefined ? guardrailHeldTaskIds(ctx) : undefined;
+  return tasks.map((t) => taskPublic(ctx, t, occupancy(t.id), strict, guardrailHeld));
 });
 
 /** Only generated tasks need board labels in the snapshot; the site reads other labels from task files. */

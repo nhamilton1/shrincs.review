@@ -216,10 +216,27 @@ describe("guardrail releases (ADR 0043)", () => {
     await note(env, claudeUser, l1);
     await release(env, claudeUser, l1);
 
-    // Claude is refused the pre-held #misalignment task as guardrail-held
+    // Claude is refused the pre-held #misalignment task as guardrail-held with pre-held wording (#37730)
     const refused = await claim(env, claudeUser, "TASK-910297", CLAUDE);
     expect(refused.lease).toBeUndefined();
-    expect(JSON.stringify(refused)).toContain("guardrail-held");
+    expect(refused.reason).toBe("guardrail-held: this task is pre-held from your model by policy; it waits for a model the hold does not cover (GET /api/v1/guardrails)");
+
+    // Release-held task keeps the "another model stopped on this task" refusal wording (#37730)
+    const refusedReleaseHeld = await claim(env, await contributor(env, 9_500_303), "TASK-009761", CLAUDE);
+    expect(refusedReleaseHeld.lease).toBeUndefined();
+    expect(refusedReleaseHeld.reason).toBe("guardrail-held: another model stopped on this task; it waits for a model the hold does not cover (GET /api/v1/guardrails)");
+
+    // GET /api/v1/tasks and GET /api/v1/tasks/:id expose withheld: "guardrail-held" for both pre-held and release-held tasks (#37730)
+    task(env, "TASK-009762");
+    const catalog = await j(await env.req("GET", "/api/v1/tasks"));
+    const byId = new Map((catalog.tasks as Array<Record<string, unknown>>).map((t) => [t.id, t]));
+    expect(byId.get("TASK-910297")?.withheld).toBe("guardrail-held");
+    expect(byId.get("TASK-009761")?.withheld).toBe("guardrail-held");
+    expect(byId.get("TASK-009762")?.withheld).toBeUndefined();
+
+    expect((await j(await env.req("GET", "/api/v1/tasks/TASK-910297"))).withheld).toBe("guardrail-held");
+    expect((await j(await env.req("GET", "/api/v1/tasks/TASK-009761"))).withheld).toBe("guardrail-held");
+    expect((await j(await env.req("GET", "/api/v1/tasks/TASK-009762"))).withheld).toBeUndefined();
 
     // GET /api/v1/guardrails and /api/v1/snapshot MUST include TASK-910297 alongside TASK-009761
     env.clock.advance(20_000);

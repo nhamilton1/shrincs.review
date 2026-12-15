@@ -715,6 +715,12 @@ export function withheldError(why: Withheld): ApiError {
   return new ApiError(category, `${text} (policy/dispatch.yaml single_answer_kinds)`);
 }
 
+function guardrailHeldRefusal(task: Pick<TaskRow, "synthetic" | "subject">): string {
+  return isMisalignmentTask(task)
+    ? "guardrail-held: this task is pre-held from your model by policy; it waits for a model the hold does not cover (GET /api/v1/guardrails)"
+    : "guardrail-held: another model stopped on this task; it waits for a model the hold does not cover (GET /api/v1/guardrails)";
+}
+
 interface DuplicateWithheld {
   kind: "duplicate-answered" | "duplicate-in-progress";
   otherId: string;
@@ -1375,7 +1381,9 @@ function checkSelfPickQuotasAndCooldowns(
   if (activePicked + otherPendingReservations >= lim.max_picked_leases) {
     throw new ApiError(
       "limit-reached",
-      `picked-leases: at most ${lim.max_picked_leases} concurrent self-picked leases (half of your ${lim.leases}-lease allowance); use POST /api/v1/leases/next for remaining slots`,
+      lim.max_picked_leases === 0
+        ? `picked-leases: self-picking is unavailable under your current ${lim.leases}-lease allowance; use POST /api/v1/leases/next`
+        : `picked-leases: at most ${lim.max_picked_leases} concurrent self-picked leases (half of your ${lim.leases}-lease allowance); use POST /api/v1/leases/next for remaining slots`,
     );
   }
 
@@ -1521,7 +1529,7 @@ export function reserveTask(ctx: Ctx, person: number, body: Record<string, unkno
     const why = fresh.base_state === "open" ? withheld(ctx, fresh, { excludeReservationHolder: p.id, nowIso }) : null;
     if (why) throw withheldError(why);
     if (agent && heldFromAgent(ctx, agent) && isGuardrailHeld(ctx, fresh.id)) {
-      throw new ApiError("not-eligible", "guardrail-held: another model stopped on this task; it waits for a model the hold does not cover (GET /api/v1/guardrails)");
+      throw new ApiError("not-eligible", guardrailHeldRefusal(fresh));
     }
     if (fresh.base_state === "open") {
       const dup = duplicateWithheld(ctx, fresh);
@@ -1645,7 +1653,7 @@ export function confirmReservation(ctx: Ctx, person: number, body: Record<string
     const why = fresh.base_state === "open" ? withheld(ctx, fresh, { excludeReservationHolder: p.id, nowIso }) : null;
     if (why) throw withheldError(why);
     if (heldFromAgent(ctx, agent) && isGuardrailHeld(ctx, fresh.id)) {
-      throw new ApiError("not-eligible", "guardrail-held: another model stopped on this task; it waits for a model the hold does not cover (GET /api/v1/guardrails)");
+      throw new ApiError("not-eligible", guardrailHeldRefusal(fresh));
     }
     if (fresh.base_state === "open") {
       const dup = duplicateWithheld(ctx, fresh);
@@ -1729,7 +1737,7 @@ export function claimTask(ctx: Ctx, person: number, body: Record<string, unknown
     const why = fresh.base_state === "open" ? withheld(ctx, fresh, { excludeReservationHolder: p.id, nowIso }) : null;
     if (why) throw withheldError(why);
     // ADR 0043: a task on hold after guardrail releases is not issued to the models the hold covers, by name either.
-    if (heldFromAgent(ctx, agent) && isGuardrailHeld(ctx, fresh.id)) throw new ApiError("not-eligible", "guardrail-held: another model stopped on this task; it waits for a model the hold does not cover (GET /api/v1/guardrails)");
+    if (heldFromAgent(ctx, agent) && isGuardrailHeld(ctx, fresh.id)) throw new ApiError("not-eligible", guardrailHeldRefusal(fresh));
     if (fresh.base_state === "open") {
       const dup = duplicateWithheld(ctx, fresh);
       if (dup) throw duplicateError(dup);
