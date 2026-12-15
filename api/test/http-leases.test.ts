@@ -128,7 +128,7 @@ it("returns typed 401 and 429 (with Retry-After) from standalone HttpApiBuilder.
     const request = yield* HttpServerRequest.toWeb(incoming);
     const url = new URL(request.url);
     return yield* Effect.provideService(next, CurrentRequest, {
-      request, headers: incoming.headers, path: url.pathname, query: url.searchParams, requestId: "req_standalone",
+      request, headers: incoming.headers, path: url.pathname, rawPathWithQuery: `${url.pathname}${url.search}`, query: url.searchParams, requestId: "req_standalone",
     });
   }), { global: true });
   const routes = HttpApiBuilder.layer(api).pipe(

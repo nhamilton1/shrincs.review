@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import * as Context from "effect/Context";
@@ -7,7 +7,7 @@ import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import { parseFrontMatter } from "./frontmatter.ts";
 import { err, type Issue } from "./issues.ts";
-import { governancePaths, isAdapterRecord, nameMatches, parseGovernance, repoPath } from "./loader.ts";
+import { governancePaths, isAdapterRecord, isContainedPath, nameMatches, parseGovernance, repoPath, safeWalk } from "./loader.ts";
 import { nodeKindOf, type RecordKind } from "./schema.ts";
 import type {
   CommonFrontMatter,
@@ -25,21 +25,6 @@ import type {
   WithdrawalFrontMatter,
 } from "./model.ts";
 
-function walkFast(dir: string, pred: (p: string) => boolean, out: string[] = []): string[] {
-  if (!existsSync(dir)) return out;
-  const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  for (const ent of entries) {
-    const p = join(dir, ent.name);
-    if (ent.isDirectory()) walkFast(p, pred, out);
-    else if (ent.isFile() && pred(p)) out.push(p);
-    else if (ent.isSymbolicLink()) {
-      if (statSync(p).isDirectory()) walkFast(p, pred, out);
-      else if (pred(p)) out.push(p);
-    }
-  }
-  return out;
-}
-
 const checked = <A>(run: () => A) => Effect.try({ try: run, catch: (cause) => cause as Error });
 
 /** Discovery is sorted; content reads are interruptible. */
@@ -49,7 +34,7 @@ export class CheckoutFiles extends Context.Service<
     read: (path: string) => Effect.Effect<string, Error>;
     exists: (path: string) => Effect.Effect<boolean>;
     list: (dir: string) => Effect.Effect<string[], Error>;
-    walk: (dir: string, pred: (path: string) => boolean) => Effect.Effect<string[], Error>;
+    walk: (dir: string, pred: (path: string) => boolean, root?: string) => Effect.Effect<string[], Error>;
   }
 >()("@checker/CheckoutFiles") {}
 
@@ -57,7 +42,7 @@ export class CheckoutFiles extends Context.Service<
 export const checkoutLayer = Layer.succeed(CheckoutFiles, {
   exists: (path) => Effect.sync(() => existsSync(path)),
   list: (dir) => checked(() => existsSync(dir) ? readdirSync(dir).sort() : []),
-  walk: (dir, pred) => checked(() => walkFast(dir, pred)),
+  walk: (dir, pred, root) => checked(() => safeWalk(dir, pred, root ?? dir)),
   read: (path) =>
     Effect.tryPromise({
       try: (signal) => readFile(path, { encoding: "utf8", signal }),
@@ -117,27 +102,42 @@ export const loadCheckout = Effect.fn("Checker.loadCheckout")(function* (
     }
     return out;
   }
+  let rootReal: string | undefined;
+  const isSafeDiskPath = (p: string): boolean => {
+    if (!existsSync(p)) return true; // allow virtual/fake CheckoutFiles layers in tests
+    if (rootReal === undefined) {
+      try {
+        rootReal = realpathSync(root);
+      } catch {
+        rootReal = "";
+      }
+    }
+    return isContainedPath(p, rootReal);
+  };
   function* records<F>(dir: string, re: RegExp, kindOf: RecordKind | ((path: string) => RecordKind | undefined)) {
-    return yield* batch<F>(yield* files.walk(join(root, dir), nameMatches(re)), kindOf);
+    return yield* batch<F>(yield* files.walk(join(root, dir), nameMatches(re), root), kindOf);
   }
   function* findings() {
     const base = join(root, "findings");
+    if (!isSafeDiskPath(base)) return [];
     const out: FindingBundle[] = [];
     for (const name of yield* files.list(base)) {
       if (!/^FND-\d{6,}$/.test(name)) continue;
       const dir = join(base, name);
+      if (!isSafeDiskPath(dir)) continue;
       const path = join(dir, "finding.md");
-      if (!(yield* files.exists(path))) continue;
+      if (!isSafeDiskPath(path) || !(yield* files.exists(path))) continue;
       const [finding] = yield* batch<FindingFrontMatter>([path], "finding");
       if (!finding) continue;
       const withdrawal = join(dir, "withdrawal.md");
+      const hasWithdrawal = isSafeDiskPath(withdrawal) && (yield* files.exists(withdrawal));
       out.push({
         dir: repoPath(root, dir),
         finding,
         reviews: yield* records<ReviewFrontMatter>(join("findings", name, "reviews"), /^REV-\d+\.md$/, "review"),
         decisions: yield* records<DecisionFrontMatter>(join("findings", name, "decisions"), /^DEC-\d+\.md$/, "decision"),
-        withdrawal: (yield* files.exists(withdrawal)) ? (yield* batch<WithdrawalFrontMatter>([withdrawal], "withdrawal"))[0] : undefined,
-        evidence: (yield* files.walk(join(dir, "evidence"), () => true)).map((p) => repoPath(root, p)),
+        withdrawal: hasWithdrawal ? (yield* batch<WithdrawalFrontMatter>([withdrawal], "withdrawal"))[0] : undefined,
+        evidence: (yield* files.walk(join(dir, "evidence"), () => true, root)).map((p) => repoPath(root, p)),
       });
     }
     return out;
@@ -146,7 +146,7 @@ export const loadCheckout = Effect.fn("Checker.loadCheckout")(function* (
     const paths = governancePaths(root);
     const present: string[] = [];
     for (const path of Object.values(paths)) {
-      if (yield* files.exists(path)) present.push(path);
+      if (isSafeDiskPath(path) && (yield* files.exists(path))) present.push(path);
     }
     const reads = yield* readBatch(present);
     const byPath = new Map(present.map((path, i) => [path, reads[i]!]));
@@ -156,10 +156,10 @@ export const loadCheckout = Effect.fn("Checker.loadCheckout")(function* (
     }, issues));
   }
   const current = join(root, "baseline", "CURRENT");
-  const baselineCurrent = (yield* files.exists(current)) ? (yield* files.read(current)).trim() : "R0";
+  const baselineCurrent = isSafeDiskPath(current) && (yield* files.exists(current)) ? (yield* files.read(current)).trim() : "R0";
   // The importer historically checks strict adapters first. CLI errors follow loadRepo's graph-first order.
   function* readAdapters() {
-    return yield* batch<CommonFrontMatter>(yield* files.walk(join(root, "crosstest/adapters"), isAdapterRecord), nodeKindOf, true);
+    return yield* batch<CommonFrontMatter>(yield* files.walk(join(root, "crosstest/adapters"), isAdapterRecord, root), nodeKindOf, true);
   }
   const adapters = order === "import" ? yield* readAdapters() : undefined;
   const nodes = [
@@ -195,7 +195,7 @@ export const loadCheckout = Effect.fn("Checker.loadCheckout")(function* (
 export const loadPinData = Effect.fn("Checker.loadPinData")(function* (root: string) {
   const files = yield* CheckoutFiles;
   const out: PinFrontMatter[] = [];
-  for (const abs of yield* files.walk(join(root, "baseline"), nameMatches(PIN_FILE))) {
+  for (const abs of yield* files.walk(join(root, "baseline"), nameMatches(PIN_FILE), root)) {
     const read = yield* Effect.result(files.read(abs));
     if (Result.isFailure(read)) continue;
     try {

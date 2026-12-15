@@ -142,20 +142,93 @@ export interface ServerFacts { reported_at: string; protocol_version: string; pr
 
 const fence = (s: string) => `\`\`\`\n${s.replace(/```/g, "ˋˋˋ")}\n\`\`\``;
 // Never notify anyone or create cross-repo backlinks outside shrincsnet from a filed GitHub issue (protocol F4, F5).
+const EXTERNAL_GH_URL_ONLY_RE = /\b(https?:\/\/(?:www\.)?github\.com\/(?!shrincsnet\/)[^/\s]+\/[^/\s]+\/(?:issues|pull|pulls|discussions|commit|commits)(?:\/[^\s<>)\]`]*)?)/gi;
+
+function neutralizeExternalUrlsInSegment(seg: string, prevEndedWithBacktick: boolean): string {
+  // If the non-code segment itself contains an unmatched backtick (e.g. escaped \` or mismatched ``),
+  // wrapping in `...` could pair with it in GFM; break the host with a zero-width space instead.
+  if (seg.includes("`")) {
+    return seg.replace(EXTERNAL_GH_URL_ONLY_RE, (url) => url.replace(/(github\.)(com\/)/i, "$1\u200b$2"));
+  }
+  return seg.replace(EXTERNAL_GH_URL_ONLY_RE, (url, _g1, offset: number) => {
+    const prefix = offset === 0 && prevEndedWithBacktick ? " " : "";
+    return `${prefix}\`${url}\``;
+  });
+}
+
+/** CommonMark §6.1 single-line code-span scanner: leaves valid code spans verbatim and neutralizes external GitHub URLs everywhere else. */
+function neutralizeExternalUrlsLine(line: string): string {
+  if (!line.includes("github.com") && !line.includes("GITHUB.COM") && !/github\.com/i.test(line)) return line;
+  let out = "";
+  let segStart = 0;
+  let prevEndedWithBacktick = false;
+  let i = 0;
+  const n = line.length;
+  while (i < n) {
+    if (line[i] === "`") {
+      // Count preceding backslashes: an odd number escapes the first backtick.
+      let bs = 0;
+      for (let k = i - 1; k >= 0 && line[k] === "\\"; k--) bs++;
+      if (bs % 2 === 1) {
+        i++;
+        continue;
+      }
+      let runEnd = i;
+      while (runEnd < n && line[runEnd] === "`") runEnd++;
+      const runLen = runEnd - i;
+      // Find matching closing run of exact length `runLen` on the same line.
+      let closeStart = -1;
+      let j = runEnd;
+      while (j < n) {
+        if (line[j] === "`") {
+          let cEnd = j;
+          while (cEnd < n && line[cEnd] === "`") cEnd++;
+          if (cEnd - j === runLen) {
+            closeStart = j;
+            break;
+          }
+          j = cEnd;
+        } else {
+          j++;
+        }
+      }
+      if (closeStart >= 0) {
+        if (i > segStart) out += neutralizeExternalUrlsInSegment(line.slice(segStart, i), prevEndedWithBacktick);
+        out += line.slice(i, closeStart + runLen);
+        segStart = closeStart + runLen;
+        prevEndedWithBacktick = true;
+        i = segStart;
+        continue;
+      }
+      i = runEnd;
+      continue;
+    }
+    i++;
+  }
+  if (segStart < n) out += neutralizeExternalUrlsInSegment(line.slice(segStart), prevEndedWithBacktick);
+  return out;
+}
+
 const text = (s: string) =>
   s
     .replace(/@(?=[A-Za-z0-9-])/g, "@\u200b")
     .replace(/\b(?!shrincsnet\/)([A-Za-z0-9][\w.-]*\/[\w.-]+)#(\d+)\b/gi, "$1#\u200b$2")
-    .replace(
-      /(?<!`)\b(https?:\/\/(?:www\.)?github\.com\/(?!shrincsnet\/)[^/\s]+\/[^/\s]+\/(?:issues|pull|pulls|discussions|commit|commits)(?:\/[^\s<>)\]`]*)?)/gi,
-      "`$1`",
-    );
+    .split("\n")
+    .map(neutralizeExternalUrlsLine)
+    .join("\n");
+
+const neutralizeTitle = (s: string) =>
+  s
+    .replace(/@(?=[A-Za-z0-9-])/g, "@\u200b")
+    .replace(/\b(?!shrincsnet\/)([A-Za-z0-9][\w.-]*\/[\w.-]+)#(\d+)\b/gi, "$1#\u200b$2")
+    .replace(/\b(https?:\/\/(?:www\.)?github\.)(com\/(?!shrincsnet\/))/gi, "$1\u200b$2");
 
 const kindOf = (b: BugInput): BugKind => b.kind === "feature" ? "feature" : "bug";
 
 export function issueTitle(b: BugInput): string {
   const kind = kindOf(b);
-  return `${kind}: ${b.component}: ${(b.title as string).replace(/^(?:bug|feature):\s*/i, "").trim()}`;
+  const raw = (b.title as string).replace(/^(?:bug|feature):\s*/i, "").trim();
+  return `${kind}: ${b.component}: ${neutralizeTitle(raw)}`;
 }
 
 export function formatBody(b: BugInput, facts: ServerFacts, removed: { field: string; kind: string; count: number }[]): string {
@@ -411,8 +484,7 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
   }
   const login = personRow?.login || `u${person}`;
   const d = utcDay(ctx.now());
-  let releaseNewIssue = (): void => {};
-  return yield* Effect.gen(function* () {
+  return yield* Effect.scoped(Effect.gen(function* () {
     const kind = kindOf(clean);
     const title = issueTitle(clean);
     const md = formatBody(clean, serverFacts(ctx, clean, login), removed);
@@ -448,39 +520,41 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
      * never refused by this limit, so a problem many people hit at once can still be reported after the day's
      * new-issue slots are used.
      */
-    const reserveNewIssue = (): boolean => tx(ctx.db, () => {
-      const byDay = newIssuesByDay(ctx.db);
-      const committed = Number(runSqlRead(
-        ctx.db,
-        Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
-          const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n
-            FROM bug_reports WHERE day = ${d} AND outcome IN ('filed','manual')`;
-          return rows[0]?.n ?? 0;
-        }),
-      ));
-      const active = byDay.get(d) ?? 0;
-      if (committed + active >= BUG_LIMITS.globalPerDay) {
-        runSqlSync(
+    const reserveNewIssue = Effect.acquireRelease(
+      Effect.sync(() => tx(ctx.db, () => {
+        const byDay = newIssuesByDay(ctx.db);
+        const committed = Number(runSqlRead(
           ctx.db,
           Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
-            yield* sql`DELETE FROM bug_reports WHERE id = ${id} AND outcome = 'pending'`;
+            const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n
+              FROM bug_reports WHERE day = ${d} AND outcome IN ('filed','manual')`;
+            return rows[0]?.n ?? 0;
           }),
-        );
-        return false;
-      }
-      byDay.set(d, active + 1);
-      let released = false;
-      releaseNewIssue = () => {
-        if (released) return;
-        released = true;
-        const next = (byDay.get(d) ?? 1) - 1;
-        if (next > 0) byDay.set(d, next);
-        else byDay.delete(d);
-      };
-      return true;
-    });
+        ));
+        const active = byDay.get(d) ?? 0;
+        if (committed + active >= BUG_LIMITS.globalPerDay) {
+          runSqlSync(
+            ctx.db,
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`DELETE FROM bug_reports WHERE id = ${id} AND outcome = 'pending'`;
+            }),
+          );
+          return false;
+        }
+        byDay.set(d, active + 1);
+        return true;
+      })),
+      (reserved) => reserved
+        ? Effect.sync(() => {
+            const byDay = newIssuesByDay(ctx.db);
+            const next = (byDay.get(d) ?? 1) - 1;
+            if (next > 0) byDay.set(d, next);
+            else byDay.delete(d);
+          })
+        : Effect.void,
+    );
     const record = (outcome: "manual" | "filed" | "plus-one", issue: string | null) => tx(ctx.db, () => {
       const now = iso(ctx.now());
       const updated = runSqlSync(
@@ -505,12 +579,12 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
     const dispatch = Effect.gen(function* () {
       const match = yield* issues.findDuplicate(component, title, kind);
       if (!match) {
-        const reserved = yield* Effect.try({ try: reserveNewIssue, catch: unavailable });
+        const reserved = yield* reserveNewIssue;
         if (!reserved) return yield* Effect.fail(new FilingFailure({ reason: "bug-reports-global-per-day" }));
         const issue = yield* issues.create(component, title, md, kind);
         return { outcome: "filed" as const, issue };
       }
-      const allowed = yield* Effect.try({ try: () => reserveComment(ctx, id, person, d, match.url), catch: unavailable });
+      const allowed = yield* Effect.sync(() => reserveComment(ctx, id, person, d, match.url));
       const comment = allowed ? (yield* issues.comment(match.number, plusOneBody(login, clean))).url : null;
       return { outcome: "plus-one" as const, issue: match, comment };
     });
@@ -539,7 +613,7 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
     }
     const { comment } = result.success;
     return { report: id, filed: false, duplicate_of: issue.url, issue_number: issue.number, comment_url: comment, comment_skipped: comment ? null : `rate-limited: one +1 per issue per day, at most ${BUG_LIMITS.plusOnePerPersonPerDay} a day`, redacted: removed };
-  }).pipe(Effect.ensuring(Effect.sync(() => releaseNewIssue())));
+  }));
 }, Effect.uninterruptible);
 
 function provideBugReportFiler(filer: IssueFiler | undefined, opts: FilingOptions) {

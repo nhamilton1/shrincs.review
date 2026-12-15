@@ -1,5 +1,5 @@
 import { AUTONOMY } from "@shrincs/checker";
-import { HEADER_DELIVERY, HEADER_SIGNATURE, HEADER_TIMESTAMP } from "@shrincs/checker/internal-hmac";
+import { HEADER_DELIVERY, HEADER_SIGNATURE, HEADER_SIGNATURE_V2, HEADER_TIMESTAMP, INTERNAL_VERIFY_FAILURE_REASONS } from "@shrincs/checker/internal-hmac";
 import { Effect, Layer, Schema, Struct } from "effect";
 import { HttpServerResponse } from "effect/http";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
@@ -48,7 +48,7 @@ const MissingLease = Schema.Struct({
 }).pipe(HttpApiSchema.status(404));
 const InvalidSignature = Schema.Struct({
   error: Schema.Literal("unauthenticated"),
-  reason: Schema.Literals(["missing-signature-headers", "malformed-signature-headers", "bad-signature", "outside-replay-window"]),
+  reason: Schema.Literals(INTERNAL_VERIFY_FAILURE_REASONS),
 }).pipe(HttpApiSchema.status(401));
 const isGraceError = Schema.is(Schema.Union([InvalidSignature, ...readErrors]));
 
@@ -61,6 +61,7 @@ export const api = HttpApi.make("LeasesApi").add(
         [HEADER_TIMESTAMP]: Schema.optionalKey(Schema.String),
         [HEADER_DELIVERY]: Schema.optionalKey(Schema.String),
         [HEADER_SIGNATURE]: Schema.optionalKey(Schema.String),
+        [HEADER_SIGNATURE_V2]: Schema.optionalKey(Schema.String),
       },
       success: [PublicList, GraceList], error: [InvalidSignature, ...readErrors],
     }),
@@ -83,8 +84,11 @@ export const layer = (ctx: Ctx, limitInternal: (c: TaskRequest) => void) =>
             try: () => {
               limitInternal(c);
               verifyHmac(ctx, {
-                timestamp: headers[HEADER_TIMESTAMP], delivery: headers[HEADER_DELIVERY], signature: headers[HEADER_SIGNATURE],
-              }, "", { dedupe: false });
+                timestamp: headers[HEADER_TIMESTAMP],
+                delivery: headers[HEADER_DELIVERY],
+                signature: headers[HEADER_SIGNATURE],
+                signatureV2: headers[HEADER_SIGNATURE_V2],
+              }, "", { dedupe: false, req: { method: c.request.method, pathWithQuery: c.rawPathWithQuery } });
             },
             catch: (cause) => cause,
           }).pipe(Effect.catch((cause) => {

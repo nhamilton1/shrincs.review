@@ -35,7 +35,7 @@ it("encodes lease authorization and throttle failures without the global defect 
   const request = new Request(`http://localhost${grace}`);
   const current = HttpRouter.middleware<{ provides: TaskRequest }>()((next) =>
     Effect.provideService(next, CurrentRequest, {
-      request, path: "/api/v1/leases", query: new URL(request.url).searchParams,
+      request, path: "/api/v1/leases", rawPathWithQuery: grace, query: new URL(request.url).searchParams,
       headers: HttpServerRequest.fromWeb(request).headers, requestId: "fixture",
     })).layer;
   let limited = false;

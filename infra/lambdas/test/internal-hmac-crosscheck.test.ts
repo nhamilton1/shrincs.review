@@ -20,7 +20,7 @@ describe("internal HMAC: one implementation shared by callers and the API", () =
     const env = makeEnv();
     const raw = JSON.stringify(ev);
     const ts = String(Math.floor(env.clock.now().getTime() / 1000));
-    const res = await post(env, { ...ingestSign(env.hmacKey, ts, "gh-delivery-1", raw) }, raw);
+    const res = await post(env, { ...ingestSign(env.hmacKey, ts, "gh-delivery-1", raw, { method: "POST", pathWithQuery: "/internal/events" }) }, raw);
     expect(res.status).toBe(200);
   });
 
@@ -35,7 +35,8 @@ describe("internal HMAC: one implementation shared by callers and the API", () =
     // A hand-signed dotted ID: valid MAC, but the API must still reject it as malformed.
     const { createHmac } = await import("node:crypto");
     const sig = `sha256=${createHmac("sha256", env.hmacKey).update(`${ts}.a.b.${raw}`).digest("hex")}`;
-    const res = await post(env, { "x-shrincs-timestamp": ts, "x-shrincs-delivery": "a.b", "x-shrincs-signature-256": sig }, raw);
+    const sigV2 = `sha256=${createHmac("sha256", env.hmacKey).update(`POST\n/internal/events\n${ts}.a.b.${raw}`).digest("hex")}`;
+    const res = await post(env, { "x-shrincs-timestamp": ts, "x-shrincs-delivery": "a.b", "x-shrincs-signature-256": sig, "x-shrincs-signature-v2-256": sigV2 }, raw);
     expect(res.status).toBe(401);
     expect(await res.json()).toMatchObject({ reason: "malformed-signature-headers" });
   });

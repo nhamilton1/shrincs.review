@@ -11,6 +11,7 @@ export interface TaskRequest {
   readonly cancellation?: AuthCancellation;
   readonly headers: HttpServerRequest.HttpServerRequest["headers"];
   readonly path: string;
+  readonly rawPathWithQuery: string;
   readonly query: URLSearchParams;
   readonly requestId: string;
 }
@@ -253,7 +254,15 @@ export function taskMiddleware(limitInternal: (request: TaskRequest) => void, sh
       const path = requestPath(url.pathname);
       const encoded = routingPath(url.pathname);
       const cancellation = { shutdown, signal: AbortSignal.any([request.signal, shutdown]) };
-      const current = { request, path, cancellation, headers: incoming.headers, query: url.searchParams, requestId: `req_${randomToken(9)}` };
+      const current = {
+        request,
+        path,
+        rawPathWithQuery: `${url.pathname}${url.search}`,
+        cancellation,
+        headers: incoming.headers,
+        query: url.searchParams,
+        requestId: `req_${randomToken(9)}`,
+      };
       const handle = Effect.try({
         try: () => {
           if (path === "/internal" || path.startsWith("/internal/")) limitInternal(current);

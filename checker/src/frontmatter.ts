@@ -36,6 +36,31 @@ function keysEqual(s: string, a0: number, a1: number, b0: number, b1: number): b
   return true;
 }
 
+/**
+ * Only plain ASCII identifier keys (`[A-Za-z_][A-Za-z0-9_-]*`) that cannot be canonicalized by YAML 1.2 core schema
+ * (booleans, nulls, numbers) or split by whitespace/tabs/nested sequence dashes are accepted for the Bun native path.
+ */
+function isSafePlainKey(s: string, start: number, end: number): boolean {
+  const len = end - start;
+  if (len <= 0) return false;
+  const c0 = s.charCodeAt(start);
+  if (!((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 === 95)) return false; // [A-Za-z_]
+  for (let i = start + 1; i < end; i++) {
+    const ch = s.charCodeAt(i);
+    if (!((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch === 95 || ch === 45)) {
+      return false; // [A-Za-z0-9_-]
+    }
+  }
+  if (len === 4) {
+    const sub = s.slice(start, end);
+    if (sub === "true" || sub === "True" || sub === "TRUE" || sub === "null" || sub === "Null" || sub === "NULL") return false;
+  } else if (len === 5) {
+    const sub = s.slice(start, end);
+    if (sub === "false" || sub === "False" || sub === "FALSE") return false;
+  }
+  return true;
+}
+
 function isBlockScalarIndicator(s: string, start: number, end: number): boolean {
   const len = end - start;
   if (len !== 1 && len !== 2) return false;
@@ -89,6 +114,7 @@ function isSafeValueSpan(s: string, start: number, end: number): boolean {
  * verified-unique keys and no anchors, aliases, tags, or flow mappings; everything else falls back to `yaml`.
  */
 function isSafeForBunYaml(yamlText: string): boolean {
+  if (yamlText.includes("\r")) return false;
   const len = yamlText.length;
   let slotCount = 0; // number of (indent, k0, k1) triples currently on the active mapping stack
   let blockScalarIndent = -1;
@@ -122,13 +148,10 @@ function isSafeForBunYaml(yamlText: string): boolean {
       while (q < lineEnd && (yamlText.charCodeAt(q) === 32 || yamlText.charCodeAt(q) === 9)) q++;
       if (q < lineEnd) {
         const c0 = yamlText.charCodeAt(q);
-        if (c0 === 33 || c0 === 91 || c0 === 123 || c0 === 38 || c0 === 42) return false; // ! [ { & *
+        if (c0 === 33 || c0 === 45 || c0 === 91 || c0 === 123 || c0 === 38 || c0 === 42) return false; // ! - [ { & *
         const colon = yamlText.indexOf(":", q);
         if (colon > q && colon < lineEnd && (colon + 1 === lineEnd || yamlText.charCodeAt(colon + 1) === 32)) {
-          for (let k = q; k < colon; k++) {
-            const ch = yamlText.charCodeAt(k);
-            if (ch === 34 || ch === 39 || ch === 91 || ch === 123 || ch === 38 || ch === 42) return false;
-          }
+          if (!isSafePlainKey(yamlText, q, colon)) return false;
           const itemIndent = q - curLineStart;
           let v0 = colon + 1;
           while (v0 < lineEnd && (yamlText.charCodeAt(v0) === 32 || yamlText.charCodeAt(v0) === 9)) v0++;
@@ -154,10 +177,7 @@ function isSafeForBunYaml(yamlText: string): boolean {
     const colon = yamlText.indexOf(":", p);
     if (colon <= p || colon >= lineEnd) return false;
     if (colon + 1 < lineEnd && yamlText.charCodeAt(colon + 1) !== 32) return false;
-    for (let k = p; k < colon; k++) {
-      const ch = yamlText.charCodeAt(k);
-      if (ch === 34 || ch === 39 || ch === 32) return false;
-    }
+    if (!isSafePlainKey(yamlText, p, colon)) return false;
 
     // Pop any deeper mappings
     while (slotCount > 0 && keySlots[(slotCount - 1) * 3]! > indent) slotCount--;
@@ -185,7 +205,7 @@ function isSafeForBunYaml(yamlText: string): boolean {
 
 /** Parse a Markdown file with a leading `---` YAML block. Throws FrontMatterError when malformed. */
 export function parseFrontMatter(text: string, path = "<input>"): Parsed {
-  const normalized = text.includes("\r") ? text.replace(/\r\n/g, "\n") : text;
+  const normalized = text.includes("\r") ? text.replace(/\r\n?/g, "\n") : text;
   if (!normalized.startsWith("---\n")) throw new FrontMatterError(path, "missing front matter");
   const end = normalized.indexOf("\n---", 4);
   if (end < 0) throw new FrontMatterError(path, "unterminated front matter");

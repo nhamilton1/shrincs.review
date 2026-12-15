@@ -72,14 +72,23 @@ export function signInternalNow(
   return signInternal(secret, ts, opts.delivery ?? randomUUID(), body, opts.req);
 }
 
+export const INTERNAL_VERIFY_FAILURE_REASONS = [
+  "missing-signature-headers",
+  "malformed-signature-headers",
+  "bad-signature",
+  "outside-replay-window",
+] as const;
+
+export type InternalVerifyFailureReason = (typeof INTERNAL_VERIFY_FAILURE_REASONS)[number];
+
 export type InternalVerifyResult =
   | { ok: true; delivery: string; timestamp: number }
-  | { ok: false; reason: "missing-signature-headers" | "malformed-signature-headers" | "bad-signature" | "outside-replay-window" };
+  | { ok: false; reason: InternalVerifyFailureReason };
 
 /**
  * Verify headers + body. Constant-time compare; the replay window is checked after the signature.
- * When `h.signatureV2` is present and `req` is provided, binds the signature to the exact HTTP method and path+query
- * to prevent cross-endpoint GET/POST replay within the 300s window, while accepting v1-only signatures from older Lambdas.
+ * When `req` is provided, requires `h.signatureV2` and binds the signature to the exact HTTP method and path+query
+ * to prevent cross-endpoint GET/POST replay and header-stripping downgrade attacks within the 300s window.
  */
 export function verifyInternal(
   secret: string | Buffer,
@@ -94,13 +103,14 @@ export function verifyInternal(
   req?: InternalRequestBinding,
 ): InternalVerifyResult {
   if (!h.timestamp || !h.delivery || !h.signature) return { ok: false, reason: "missing-signature-headers" };
+  if (req && !h.signatureV2) return { ok: false, reason: "missing-signature-headers" };
   if (!TIMESTAMP_RE.test(h.timestamp) || !DELIVERY_ID_RE.test(h.delivery)) return { ok: false, reason: "malformed-signature-headers" };
   const expected = Buffer.from(internalSignature(secret, h.timestamp, h.delivery, body), "utf8");
   const given = Buffer.from(h.signature, "utf8");
   if (expected.length !== given.length || !timingSafeEqual(expected, given)) return { ok: false, reason: "bad-signature" };
-  if (h.signatureV2 && req) {
+  if (req) {
     const expectedV2 = Buffer.from(internalSignatureV2(secret, req.method, req.pathWithQuery, h.timestamp, h.delivery, body), "utf8");
-    const givenV2 = Buffer.from(h.signatureV2, "utf8");
+    const givenV2 = Buffer.from(h.signatureV2!, "utf8");
     if (expectedV2.length !== givenV2.length || !timingSafeEqual(expectedV2, givenV2)) return { ok: false, reason: "bad-signature" };
   }
   const ts = Number(h.timestamp);

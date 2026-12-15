@@ -127,7 +127,7 @@ describe("validate-cache", () => {
     const cacheDir = mkdtempSync(join(tmpdir(), "vcache-sym-"));
     dirs.push(cacheDir);
     const { root } = makeCheckout();
-    const target = join(cacheDir, "external-con.md");
+    const target = join(root, "tmp-sym-target.md");
     writeFileSync(target, `---\n${stringify(conRec("sym").data)}---\nClean.\n`);
     symlinkSync(target, join(root, "graph/concepts/CON-sym.md"));
 

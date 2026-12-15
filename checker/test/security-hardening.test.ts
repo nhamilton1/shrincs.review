@@ -211,5 +211,75 @@ describe("security hardening (checker)", () => {
         { method: "GET", pathWithQuery: "/internal/leases/reassignable" },
       ),
     ).toEqual({ ok: false, reason: "bad-signature" });
+    expect(
+      verifyInternal(
+        "secret",
+        { timestamp: hdrs["x-shrincs-timestamp"], delivery: hdrs["x-shrincs-delivery"], signature: hdrs["x-shrincs-signature-256"] },
+        "",
+        now,
+        { method: "GET", pathWithQuery: "/internal/people" },
+      ),
+    ).toEqual({ ok: false, reason: "missing-signature-headers" });
+  });
+
+  it("SEC-FM-01: rejects bare CR (\\r) and YAML 1.2 duplicate-key / alias bypasses", () => {
+    expect(() => parseFrontMatter("---\na: 1 #\ra: 2\n---\nbody\n", "cr-comment.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\na: 1\ra: 2\n---\nbody\n", "cr-dup.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\n# comment\rx: &a [1, 2]\ry: [*a, *a]\n---\nbody\n", "cr-alias.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\na: 1\na\t: 2\n---\nbody\n", "tab-key.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\nx:\n  - a : 1\n    a: 2\n---\nbody\n", "seq-space-key.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\nx:\n  - - a: 1\n      a: 2\n---\nbody\n", "nested-seq-key.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\n1: a\n01: b\n---\nbody\n", "num-dup.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\ntrue: a\nTrue: b\n---\nbody\n", "bool-dup.md")).toThrow(FrontMatterError);
+    expect(() => parseFrontMatter("---\nnull: a\n~: b\n---\nbody\n", "null-dup.md")).toThrow(FrontMatterError);
+  });
+
+  it("SEC-SYM-01: filesystem walkers ignore escaping, cyclic, and dangling symlinks across loadRepo, loadCheckout, and validate-cache", async () => {
+    const { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { loadRepo, loadRepoAsync } = await import("../src/loader.ts");
+    const { loadValidatedRepoAsync } = await import("../src/validate-cache.ts");
+    const base = mkdtempSync(join(tmpdir(), "shrincs-sym-sec-"));
+    try {
+      const root = join(base, "repo");
+      const outside = join(base, "outside");
+      mkdirSync(join(root, "graph/concepts"), { recursive: true });
+      mkdirSync(join(root, "baseline"), { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      const secretFile = join(outside, "CON-secret.md");
+      writeFileSync(secretFile, "---\nid: CON-secret\ntype: concept\ntitle: Secret\n---\nSecret.\n");
+      const secretCurrent = join(outside, "CURRENT");
+      writeFileSync(secretCurrent, "R99\n");
+      const secretFinding = join(outside, "finding.md");
+      writeFileSync(secretFinding, "---\nid: FND-000001\ntype: finding\ntitle: Secret\n---\nSecret.\n");
+      mkdirSync(join(root, "findings/FND-000001"), { recursive: true });
+      // Escaping file symlink, escaping dir symlink, escaping starting dir, escaping direct reads, cyclic dir symlinks, and dangling symlink
+      symlinkSync(secretFile, join(root, "graph/concepts/CON-secret.md"));
+      symlinkSync(outside, join(root, "graph/concepts/escape-dir"));
+      symlinkSync(outside, join(root, "tasks"));
+      symlinkSync(secretFinding, join(root, "findings/FND-000001/finding.md"));
+      symlinkSync(secretCurrent, join(root, "baseline/CURRENT"));
+      symlinkSync(".", join(root, "graph/concepts/loop-self"));
+      symlinkSync("..", join(root, "graph/concepts/loop-parent"));
+      symlinkSync(join(root, "graph/concepts/does-not-exist.md"), join(root, "graph/concepts/CON-dangling.md"));
+
+      const syncRepo = loadRepo(root, []);
+      expect(syncRepo.nodes.map((n) => n.path)).toEqual([]);
+      expect(syncRepo.findings).toEqual([]);
+      expect(syncRepo.baselineCurrent).toBe("R0");
+
+      const asyncRepo = await loadRepoAsync(root, []);
+      expect(asyncRepo.nodes.map((n) => n.path)).toEqual([]);
+      expect(asyncRepo.findings).toEqual([]);
+      expect(asyncRepo.baselineCurrent).toBe("R0");
+
+      const cached = await loadValidatedRepoAsync(root, policy, [], { env: { SHRINCS_VALIDATE_CACHE: "0" } });
+      expect(cached.repo.nodes.map((n) => n.path)).toEqual([]);
+      expect(cached.repo.findings).toEqual([]);
+      expect(cached.repo.baselineCurrent).toBe("R0");
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });

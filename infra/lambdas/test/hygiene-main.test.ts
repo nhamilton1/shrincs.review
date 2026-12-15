@@ -30,10 +30,10 @@ const HEAD = "b".repeat(40);
 const MERGE = "e".repeat(40);
 
 // ---- tiny ustar writer for tests
-function header(name: string, size: number, type = "0"): Buffer {
+function header(name: string, size: number, type = "0", mode = 0o644): Buffer {
   const h = Buffer.alloc(512);
   h.write(name, 0, 100, "utf8");
-  h.write("0000644\0", 100, "ascii");
+  h.write(mode.toString(8).padStart(7, "0") + "\0", 100, "ascii");
   h.write("0000000\0", 108, "ascii");
   h.write("0000000\0", 116, "ascii");
   h.write(size.toString(8).padStart(11, "0") + "\0", 124, "ascii");
@@ -47,9 +47,9 @@ function header(name: string, size: number, type = "0"): Buffer {
   h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii");
   return h;
 }
-function entry(name: string, data: Buffer | string, type = "0"): Buffer {
+function entry(name: string, data: Buffer | string, type = "0", mode = 0o644): Buffer {
   const d = Buffer.from(data);
-  return Buffer.concat([header(name, d.length, type), d, Buffer.alloc((512 - (d.length % 512)) % 512)]);
+  return Buffer.concat([header(name, d.length, type, mode), d, Buffer.alloc((512 - (d.length % 512)) % 512)]);
 }
 function pax(path: string): Buffer {
   const rec = (n: number) => `${n} path=${path}\n`;
@@ -67,7 +67,8 @@ describe("tar extractor", () => {
     const bytes = tgz(entry("repo/a/file", "from-tar"), entry("repo/link", "", "2"));
     const downloadArchive = vi.fn(async () => ({ body: new Response(new Uint8Array(bytes)).body }));
     const getHeadFile = vi.fn(async (_sha: string, path: string) => (path === "a/file" ? Buffer.from("from-api") : undefined));
-    const gh = { downloadArchive, getHeadFile } as unknown as GitHubClient;
+    const getHeadFileMode = vi.fn(async (_sha: string, path: string) => (path === "a/file" ? ("100644" as const) : undefined));
+    const gh = { downloadArchive, getHeadFile, getHeadFileMode } as unknown as GitHubClient;
     const steps1 = new StepTimes();
     const t1 = new HeadTrees(gh, undefined, undefined, steps1, cache);
     try {
@@ -99,9 +100,84 @@ describe("tar extractor", () => {
       t3.cleanup();
     }
     for (const err of [new RateLimitedError(60_000, "core"), new BudgetExhaustedError(120)]) {
-      const failing = new HeadTrees({ downloadArchive, getHeadFile: vi.fn(async () => { throw err; }) } as unknown as GitHubClient);
+      const failing = new HeadTrees({
+        downloadArchive,
+        getHeadFile: vi.fn(async () => { throw err; }),
+        getHeadFileMode: vi.fn(async () => "100644" as const),
+      } as unknown as GitHubClient);
       await expect(failing.prepareHead(HEAD, new Set(["a/file"]))).rejects.toBe(err);
       expect(downloadArchive).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("SEC-HYG-01: preserves executable (100755) mode across Contents API fast-path, tarball fallback, and warm HeadFileCache hits", async () => {
+    const cache = new HeadFileCache();
+    const downloadArchive = vi.fn(async () => ({ body: new Response(new Uint8Array(tgz(entry("repo/a/exec.sh", "#!/bin/sh\n", "0", 0o755)))).body }));
+    const getHeadFile = vi.fn(async () => Buffer.from("#!/bin/sh\n"));
+    const getHeadFileMode = vi.fn(async () => "100755" as const);
+    const gh = { downloadArchive, getHeadFile, getHeadFileMode } as unknown as GitHubClient;
+
+    // Cold Contents API fast-path preserves 100755:
+    const t1 = new HeadTrees(gh, undefined, undefined, undefined, cache);
+    try {
+      await t1.prepareHead(HEAD, new Set(["a/exec.sh"]));
+      expect(await t1.isExecutable(HEAD, "a/exec.sh")).toBe(true);
+      expect(downloadArchive).not.toHaveBeenCalled();
+    } finally {
+      t1.cleanup();
+    }
+
+    // Warm HeadFileCache hit still reports 100755:
+    const t2 = new HeadTrees(gh, undefined, undefined, undefined, cache);
+    try {
+      await t2.prepareHead(HEAD, new Set(["a/exec.sh"]));
+      expect(await t2.isExecutable(HEAD, "a/exec.sh")).toBe(true);
+      expect(getHeadFile).toHaveBeenCalledTimes(1);
+      expect(downloadArchive).not.toHaveBeenCalled();
+    } finally {
+      t2.cleanup();
+    }
+
+    // When getHeadFileMode returns undefined (cannot verify mode), falls back to tarball and caches executable bit:
+    const cache2 = new HeadFileCache();
+    const HEAD2 = "b".repeat(40);
+    const ghFallback = {
+      downloadArchive,
+      getHeadFile: vi.fn(async () => Buffer.from("#!/bin/sh\n")),
+      getHeadFileMode: vi.fn(async () => undefined),
+    } as unknown as GitHubClient;
+    const t3 = new HeadTrees(ghFallback, undefined, undefined, undefined, cache2);
+    try {
+      await t3.prepareHead(HEAD2, new Set(["a/exec.sh"]));
+      expect(downloadArchive).toHaveBeenCalledTimes(1);
+      expect(await t3.isExecutable(HEAD2, "a/exec.sh")).toBe(true);
+    } finally {
+      t3.cleanup();
+    }
+      const t4 = new HeadTrees(ghFallback, undefined, undefined, undefined, cache2);
+    try {
+      await t4.prepareHead(HEAD2, new Set(["a/exec.sh"]));
+      expect(downloadArchive).toHaveBeenCalledTimes(1);
+      expect(await t4.isExecutable(HEAD2, "a/exec.sh")).toBe(true);
+    } finally {
+      t4.cleanup();
+    }
+
+    // Transient failure in prepareHead or root does not poison the HeadTrees cache for a retry:
+    let calls = 0;
+    const flakyGh = {
+      downloadArchive: vi.fn(async () => {
+        if (++calls === 1) throw new RateLimitedError(60_000, "core");
+        return { body: new Response(new Uint8Array(tgz(entry("repo/a/file", "recovered")))).body };
+      }),
+    } as unknown as GitHubClient;
+    const flaky = new HeadTrees(flakyGh);
+    try {
+      await expect(flaky.prepareHead(HEAD, new Set(["a/file"]))).rejects.toBeInstanceOf(RateLimitedError);
+      await flaky.prepareHead(HEAD, new Set(["a/file"]));
+      expect(readFileSync((await flaky.file(HEAD, "a/file"))!.abs, "utf8")).toBe("recovered");
+    } finally {
+      flaky.cleanup();
     }
   });
 
@@ -1029,8 +1105,17 @@ None.
       const s = setup(true, { extra: [own] });
       const raw = Buffer.from(own.data, "utf8");
       const sha = createHash("sha1").update(`blob ${raw.length}\0`).update(raw).digest("hex");
-      const headApi = (r: FakeRequest) => (r.url.pathname === `/repos/${REPO}/contents/${own.name}` && r.url.searchParams.get("ref") === HEAD
-        ? jsonResponse({ type: "file", encoding: "base64", path: own.name, size: raw.length, sha, content: raw.toString("base64") }) : undefined);
+      const slash = own.name.lastIndexOf("/");
+      const treePath = `/repos/${REPO}/git/trees/${encodeURIComponent(`${HEAD}:${own.name.slice(0, slash)}`)}`;
+      const headApi = (r: FakeRequest) => {
+        if (r.url.pathname === `/repos/${REPO}/contents/${own.name}` && r.url.searchParams.get("ref") === HEAD) {
+          return jsonResponse({ type: "file", encoding: "base64", path: own.name, size: raw.length, sha, content: raw.toString("base64") });
+        }
+        if (r.url.pathname === treePath) {
+          return jsonResponse({ truncated: false, tree: [{ path: own.name.slice(slash + 1), mode: "100644", type: "blob", sha }] });
+        }
+        return undefined;
+      };
       const f = fakeFetch(headApi, s.gh.route, s.api.route);
       const h = makeHygieneHandler(configFromEnv(env), { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: new FakeInvoker(), tokens: new StaticTokenSource("ghs_hygiene"), fetch: f, sleep: async () => {}, scratchDir: s.scratchDir, logger: quiet });
       await h(prEvent());
@@ -1041,8 +1126,17 @@ None.
       const s = setup(true, { extra: [own], mergeable: [{ mergeable: null, merge_commit_sha: null }, { mergeable: true, merge_commit_sha: MERGE }] });
       const raw = Buffer.from(own.data, "utf8");
       const sha = createHash("sha1").update(`blob ${raw.length}\0`).update(raw).digest("hex");
-      const headApi = (r: FakeRequest) => (r.url.pathname === `/repos/${REPO}/contents/${own.name}` && r.url.searchParams.get("ref") === HEAD
-        ? jsonResponse({ type: "file", encoding: "base64", path: own.name, size: raw.length, sha, content: raw.toString("base64") }) : undefined);
+      const slash = own.name.lastIndexOf("/");
+      const treePath = `/repos/${REPO}/git/trees/${encodeURIComponent(`${HEAD}:${own.name.slice(0, slash)}`)}`;
+      const headApi = (r: FakeRequest) => {
+        if (r.url.pathname === `/repos/${REPO}/contents/${own.name}` && r.url.searchParams.get("ref") === HEAD) {
+          return jsonResponse({ type: "file", encoding: "base64", path: own.name, size: raw.length, sha, content: raw.toString("base64") });
+        }
+        if (r.url.pathname === treePath) {
+          return jsonResponse({ truncated: false, tree: [{ path: own.name.slice(slash + 1), mode: "100644", type: "blob", sha }] });
+        }
+        return undefined;
+      };
       const f = fakeFetch(headApi, s.gh.route, s.api.route);
       const h = makeHygieneHandler(configFromEnv(env), { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: new FakeInvoker(), tokens: new StaticTokenSource("ghs_hygiene"), fetch: f, sleep: async () => {}, scratchDir: s.scratchDir, logger: quiet });
       await h(prEvent());

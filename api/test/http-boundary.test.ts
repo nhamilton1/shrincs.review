@@ -18,7 +18,7 @@ it("counts bytes across a split UTF-8 sequence without normalizing signed JSON",
     });
     const init: RequestInit = { method: "POST", body, duplex: "half" };
     const request = new Request("http://localhost/internal", init);
-    return readBody({ request, headers: Headers.empty, requestId: "test", path: "/internal", query: new URLSearchParams() }, limit);
+    return readBody({ request, headers: Headers.empty, requestId: "test", path: "/internal", rawPathWithQuery: "/internal", query: new URLSearchParams() }, limit);
   };
   expect(await Effect.runPromise(read(bytes.length))).toBe(text);
   expect(await Effect.runPromise(Effect.flip(read(bytes.length - 1)))).toMatchObject({ httpStatus: 413 });
@@ -35,7 +35,7 @@ it("rejects oversized decoded JSON before starting a GitHub device flow", async 
 
 it("counts a replacement character emitted only when the decoder flushes", async () => {
   const request = new Request("http://localhost/internal", { method: "POST", body: Uint8Array.of(0xe2) });
-  const read = readBody({ request, headers: Headers.empty, requestId: "test", path: "/internal", query: new URLSearchParams() }, 2);
+  const read = readBody({ request, headers: Headers.empty, requestId: "test", path: "/internal", rawPathWithQuery: "/internal", query: new URLSearchParams() }, 2);
   expect(await Effect.runPromise(Effect.flip(read))).toMatchObject({ httpStatus: 413 });
 });
 

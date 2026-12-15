@@ -10,9 +10,33 @@ import { createHash } from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import { httpAttempt, HttpPortFailure, retryDelay, runHttpClient } from "./http-attempt.ts";
 import type { FetchLike, Sleep, TokenSource } from "./ports.ts";
+
+const HeadFilePayload = Schema.Struct({
+  type: Schema.Literal("file"),
+  encoding: Schema.Literal("base64"),
+  path: Schema.String,
+  size: Schema.Number,
+  sha: Schema.String,
+  content: Schema.String,
+});
+const decodeHeadFilePayload = Schema.decodeUnknownOption(HeadFilePayload);
+
+const GitTreeResponseSchema = Schema.Struct({
+  truncated: Schema.optionalKey(Schema.Boolean),
+  tree: Schema.Array(Schema.Struct({
+    path: Schema.optionalKey(Schema.String),
+    mode: Schema.optionalKey(Schema.String),
+    type: Schema.optionalKey(Schema.String),
+  })),
+});
+const decodeGitTreeResponse = Schema.decodeUnknownOption(GitTreeResponseSchema);
+
+export type HeadFileMode = "100644" | "100755";
 
 export const API_VERSION = "2022-11-28";
 /**
@@ -630,23 +654,69 @@ export class GitHubClient {
     if (isJsonBody(r.headers.get("content-type") ?? "")) return undefined;
     return r.data;
   }
+  private readonly runGetHeadFile = Effect.fn("GitHubClient.getHeadFile")(
+    { self: this },
+    function* (this: GitHubClient, ref: string, path: string, maxBytes = 64 * 1024): Effect.fn.Return<Buffer | undefined, GitHubRequestError> {
+      const enc = path.split("/").map(encodeURIComponent).join("/");
+      const r = yield* this.requestEffect<unknown>("GET", this.r(`/contents/${enc}`), { query: { ref }, allow: [404] });
+      if (r.status === 404) return undefined;
+      const decoded = decodeHeadFilePayload(r.data);
+      if (Option.isNone(decoded)) return undefined;
+      const d = decoded.value;
+      if (d.path !== path || !Number.isInteger(d.size) || d.size < 0 || d.size > maxBytes) return undefined;
+      if (!/^[0-9a-f]{40}$/.test(d.sha)) return undefined;
+      const bytes = Buffer.from(d.content, "base64");
+      if (bytes.length !== d.size) return undefined;
+      const blobSha = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+      return blobSha === d.sha ? bytes : undefined;
+    },
+  );
+
+  getHeadFileEffect(ref: string, path: string, maxBytes = 64 * 1024): Effect.Effect<Buffer | undefined, GitHubRequestError> {
+    return this.runGetHeadFile(ref, path, maxBytes);
+  }
+
   /**
    * Small regular file bytes at a ref via the Contents API, verified against its Git blob SHA-1.
    * Returns undefined for symlinks, submodules, directories, files over `maxBytes`, 404s, or mismatched hashes so
    * callers can fall back to the full tarball.
    */
-  async getHeadFile(ref: string, path: string, maxBytes = 64 * 1024): Promise<Buffer | undefined> {
-    const enc = path.split("/").map(encodeURIComponent).join("/");
-    const r = await this.request<unknown>("GET", this.r(`/contents/${enc}`), { query: { ref }, allow: [404] });
-    if (r.status === 404 || !r.data || typeof r.data !== "object" || Array.isArray(r.data)) return undefined;
-    const d = r.data as Record<string, unknown>;
-    if (d.type !== "file" || d.encoding !== "base64" || d.path !== path) return undefined;
-    if (typeof d.size !== "number" || !Number.isInteger(d.size) || d.size < 0 || d.size > maxBytes) return undefined;
-    if (typeof d.sha !== "string" || !/^[0-9a-f]{40}$/.test(d.sha) || typeof d.content !== "string") return undefined;
-    const bytes = Buffer.from(d.content, "base64");
-    if (bytes.length !== d.size) return undefined;
-    const blobSha = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
-    return blobSha === d.sha ? bytes : undefined;
+  getHeadFile(ref: string, path: string, maxBytes = 64 * 1024): Promise<Buffer | undefined> {
+    return runHttpClient(this.getHeadFileEffect(ref, path, maxBytes));
+  }
+
+  private readonly runGetHeadFileMode = Effect.fn("GitHubClient.getHeadFileMode")(
+    { self: this },
+    function* (this: GitHubClient, ref: string, path: string): Effect.fn.Return<HeadFileMode | undefined, GitHubRequestError> {
+      const slash = path.lastIndexOf("/");
+      const dir = slash >= 0 ? path.slice(0, slash) : "";
+      const name = slash >= 0 ? path.slice(slash + 1) : path;
+      const treeSpec = dir ? `${ref}:${dir}` : ref;
+      const r = yield* this.requestEffect<unknown>(
+        "GET",
+        this.r(`/git/trees/${encodeURIComponent(treeSpec)}`),
+        { allow: [404, 422] },
+      );
+      if (r.status !== 200) return undefined;
+      const decoded = decodeGitTreeResponse(r.data);
+      if (Option.isNone(decoded) || decoded.value.truncated) return undefined;
+      const entry = decoded.value.tree.find((e) => e.path === name && e.type === "blob");
+      if (!entry) return undefined;
+      return entry.mode === "100644" || entry.mode === "100755" ? entry.mode : undefined;
+    },
+  );
+
+  getHeadFileModeEffect(ref: string, path: string): Effect.Effect<HeadFileMode | undefined, GitHubRequestError> {
+    return this.runGetHeadFileMode(ref, path);
+  }
+
+  /**
+   * Git blob mode (`"100644"` or `"100755"`) for a single file at `ref` via its non-recursive parent Git tree.
+   * Returns undefined for symlinks (`120000`), submodules (`160000`), truncated trees, or missing paths so callers
+   * fall back to the full tarball instead of assuming non-executable mode.
+   */
+  getHeadFileMode(ref: string, path: string): Promise<HeadFileMode | undefined> {
+    return runHttpClient(this.getHeadFileModeEffect(ref, path));
   }
   /** Directory listing at a ref, including blob IDs when supplied by GitHub. */
   async listDir(ref: string, path: string): Promise<{ name: string; path: string; type: string; size: number; sha?: string }[]> {

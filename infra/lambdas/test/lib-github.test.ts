@@ -381,6 +381,34 @@ describe("GitHubClient", () => {
     expect(f.requests.every((r) => r.headers.authorization === "Bearer ghs_reader")).toBe(true);
   });
 
+  it("getHeadFileMode returns 100644/100755 for blobs and undefined for symlinks, submodules, truncated trees, or missing files", async () => {
+    const ref = "a".repeat(40);
+    const { gh } = client([(r) => {
+      const m = new RegExp(`^/repos/${REPO}/git/trees/(.+)$`).exec(r.url.pathname);
+      if (!m) return undefined;
+      const spec = decodeURIComponent(m[1]!);
+      if (spec === `${ref}:sub/dir`) {
+        return jsonResponse({
+          truncated: false,
+          tree: [
+            { path: "regular.md", mode: "100644", type: "blob" },
+            { path: "run.sh", mode: "100755", type: "blob" },
+            { path: "link", mode: "120000", type: "blob" },
+            { path: "mod", mode: "160000", type: "commit" },
+          ],
+        });
+      }
+      if (spec === `${ref}:trunc`) return jsonResponse({ truncated: true, tree: [{ path: "a.md", mode: "100644", type: "blob" }] });
+      return jsonResponse({ message: "Not Found" }, 404);
+    }]);
+    expect(await gh.getHeadFileMode(ref, "sub/dir/regular.md")).toBe("100644");
+    expect(await gh.getHeadFileMode(ref, "sub/dir/run.sh")).toBe("100755");
+    expect(await gh.getHeadFileMode(ref, "sub/dir/link")).toBeUndefined();
+    expect(await gh.getHeadFileMode(ref, "sub/dir/mod")).toBeUndefined();
+    expect(await gh.getHeadFileMode(ref, "sub/dir/missing.md")).toBeUndefined();
+    expect(await gh.getHeadFileMode(ref, "trunc/a.md")).toBeUndefined();
+  });
+
   it("enqueues through GraphQL and surfaces GraphQL errors", async () => {
     let fail = false;
     const { gh, f } = client([(r) => {

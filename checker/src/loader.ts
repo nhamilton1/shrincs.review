@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join, relative } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, join, relative, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { parseFrontMatter } from "./frontmatter.ts";
 import { err, type Issue } from "./issues.ts";
@@ -11,16 +11,96 @@ import type {
   WithdrawalFrontMatter,
 } from "./model.ts";
 
-function walk(dir: string, pred: (p: string) => boolean, out: string[] = []): string[] {
-  if (!existsSync(dir)) return out;
-  // Directory entries carry their type: one stat per symlink instead of one per file (~23,000 per tree).
-  const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  for (const ent of entries) {
-    const p = join(dir, ent.name);
-    if (ent.isSymbolicLink() ? statSync(p).isDirectory() : ent.isDirectory()) walk(p, pred, out);
-    else if (pred(p)) out.push(p);
+/** True when `path` exists and its realpath stays within `rootReal`. */
+export function isContainedPath(path: string, rootReal: string): boolean {
+  if (!rootReal) return false;
+  try {
+    const real = realpathSync(path);
+    return real === rootReal || real.startsWith(`${rootReal}${sep}`);
+  } catch {
+    return false;
   }
+}
+
+/** Resolve a symlink only when its real target exists and stays within `rootReal`. */
+export function resolveContainedSymlink(path: string, rootReal: string): { real: string; isDir: boolean; dirKey?: string } | undefined {
+  if (!rootReal) return undefined;
+  try {
+    const real = realpathSync(path);
+    if (real !== rootReal && !real.startsWith(`${rootReal}${sep}`)) return undefined;
+    const st = statSync(real);
+    return st.isDirectory() ? { real, isDir: true, dirKey: `${st.dev}:${st.ino}` } : { real, isDir: false };
+  } catch {
+    return undefined;
+  }
+}
+
+export function safeWalk(dir: string, pred: (p: string) => boolean, root = dir, out: string[] = []): string[] {
+  if (!existsSync(dir)) return out;
+  let rootReal: string | undefined;
+  let visitedDirs: Set<string> | undefined;
+  const getRootReal = () => {
+    if (rootReal === undefined) {
+      try {
+        rootReal = realpathSync(root);
+      } catch {
+        rootReal = "";
+      }
+    }
+    return rootReal;
+  };
+  if (!isContainedPath(dir, getRootReal())) return out;
+  const visit = (cur: string) => {
+    // Directory entries carry their type: zero stat calls for regular files/dirs (~23,000 per tree).
+    const entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const ent of entries) {
+      const p = join(cur, ent.name);
+      if (ent.isDirectory()) {
+        if (visitedDirs) {
+          try {
+            const st = statSync(p);
+            const key = `${st.dev}:${st.ino}`;
+            if (visitedDirs.has(key)) continue;
+            visitedDirs.add(key);
+          } catch {
+            continue;
+          }
+        }
+        visit(p);
+      } else if (ent.isFile()) {
+        if (pred(p)) out.push(p);
+      } else if (ent.isSymbolicLink()) {
+        const rr = getRootReal();
+        if (!rr) continue;
+        const resolved = resolveContainedSymlink(p, rr);
+        if (!resolved) continue;
+        if (resolved.isDir) {
+          if (!visitedDirs) {
+            visitedDirs = new Set();
+            try {
+              const stRoot = statSync(rr);
+              visitedDirs.add(`${stRoot.dev}:${stRoot.ino}`);
+              const stCur = statSync(cur);
+              visitedDirs.add(`${stCur.dev}:${stCur.ino}`);
+            } catch {
+              // ignore
+            }
+          }
+          if (resolved.dirKey && visitedDirs.has(resolved.dirKey)) continue;
+          if (resolved.dirKey) visitedDirs.add(resolved.dirKey);
+          visit(p);
+        } else if (pred(p)) {
+          out.push(p);
+        }
+      }
+    }
+  };
+  visit(dir);
   return out;
+}
+
+function walk(dir: string, pred: (p: string) => boolean, root = dir): string[] {
+  return safeWalk(dir, pred, root);
 }
 
 /** Repo paths in records and issues always use "/", whatever the platform's separator is (Windows: "\\"). */
@@ -55,6 +135,29 @@ const diskCheckout: RecordCheckout = {
   walk, list: (dir) => readdirSync(dir), exists: existsSync, read: (p) => readFileSync(p, "utf8"),
 };
 
+function diskCheckoutFor(root: string): RecordCheckout {
+  let rootReal: string | undefined;
+  const getRootReal = () => {
+    if (rootReal === undefined) {
+      try {
+        rootReal = realpathSync(root);
+      } catch {
+        rootReal = "";
+      }
+    }
+    return rootReal;
+  };
+  return {
+    walk: (dir, pred) => safeWalk(dir, pred, root),
+    list: (dir) => isContainedPath(dir, getRootReal()) ? readdirSync(dir) : [],
+    exists: (p) => existsSync(p) && isContainedPath(p, getRootReal()),
+    read: (p) => {
+      if (!isContainedPath(p, getRootReal())) throw Object.assign(new Error(`ENOENT: path escapes checkout root: ${p}`), { code: "ENOENT" });
+      return readFileSync(p, "utf8");
+    },
+  };
+}
+
 export function readRecord<F>(root: string, abs: string, cache?: RecordCache, files = diskCheckout): RecordFile<F> {
   const rel = repoPath(root, abs);
   const text = files.read(abs);
@@ -72,7 +175,7 @@ const PIN_FILE = /^PIN-R\d+-.+\.md$/;
 /** Read only the front matter of baseline pin files, skipping malformed ones (reported by loadRepo). */
 export function loadPinDataSync(root: string): PinFrontMatter[] {
   const out: PinFrontMatter[] = [];
-  for (const abs of walk(join(root, "baseline"), nameMatches(PIN_FILE))) {
+  for (const abs of walk(join(root, "baseline"), nameMatches(PIN_FILE), root)) {
     try {
       const rel = repoPath(root, abs);
       out.push(parseFrontMatter(readFileSync(abs, "utf8"), rel).data as unknown as PinFrontMatter);
@@ -167,29 +270,31 @@ export function parseGovernance(
 
 /** Synchronous adapter for callers that do not load the Effect runtime. */
 export function loadGovernance(root: string, issues?: Issue[], files = diskCheckout): GovernanceRoster {
-  return parseGovernance(governancePaths(root), (path) => files.exists(path) ? files.read(path) : undefined, issues);
+  const effectiveFiles = files === diskCheckout ? diskCheckoutFor(root) : files;
+  return parseGovernance(governancePaths(root), (path) => effectiveFiles.exists(path) ? effectiveFiles.read(path) : undefined, issues);
 }
 
 export function loadFindings(root: string, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook, files = diskCheckout): FindingBundle[] {
-  const records = recordReader(root, files, issues, cache, onRecord);
+  const effectiveFiles = files === diskCheckout ? diskCheckoutFor(root) : files;
+  const records = recordReader(root, effectiveFiles, issues, cache, onRecord);
   const base = join(root, "findings");
-  if (!files.exists(base)) return [];
+  if (!effectiveFiles.exists(base)) return [];
   const out: FindingBundle[] = [];
-  for (const name of files.list(base).sort()) {
+  for (const name of effectiveFiles.list(base).sort()) {
     if (!/^FND-\d{6,}$/.test(name)) continue;
     const dir = join(base, name);
     const findingPath = join(dir, "finding.md");
-    if (!files.exists(findingPath)) continue;
+    if (!effectiveFiles.exists(findingPath)) continue;
     const withdrawalPath = join(dir, "withdrawal.md");
-    const findingRec = tryRead<FindingFrontMatter>(root, findingPath, issues, cache, onRecord, "finding", files)[0];
+    const findingRec = tryRead<FindingFrontMatter>(root, findingPath, issues, cache, onRecord, "finding", effectiveFiles)[0];
     if (!findingRec) continue;
     out.push({
       dir: repoPath(root, dir),
       finding: findingRec,
       reviews: records<ReviewFrontMatter>(relative(root, join(dir, "reviews")), /^REV-\d+\.md$/, "review"),
       decisions: records<DecisionFrontMatter>(relative(root, join(dir, "decisions")), /^DEC-\d+\.md$/, "decision"),
-      withdrawal: files.exists(withdrawalPath) ? tryRead<WithdrawalFrontMatter>(root, withdrawalPath, issues, cache, onRecord, "withdrawal", files)[0] : undefined,
-      evidence: files.walk(join(dir, "evidence"), () => true).map((p) => repoPath(root, p)),
+      withdrawal: effectiveFiles.exists(withdrawalPath) ? tryRead<WithdrawalFrontMatter>(root, withdrawalPath, issues, cache, onRecord, "withdrawal", effectiveFiles)[0] : undefined,
+      evidence: effectiveFiles.walk(join(dir, "evidence"), () => true).map((p) => repoPath(root, p)),
     });
   }
   return out;
@@ -201,10 +306,11 @@ export function loadFindings(root: string, issues?: Issue[], cache?: RecordCache
  * whose text was parsed before (by this cache) are not parsed again, and the records returned are shared and frozen.
  */
 export function loadRepo(root: string, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook, files = diskCheckout): RepoContent {
-  if (!cache) return loadRepoWith(root, files, issues, undefined, onRecord);
+  const effectiveFiles = files === diskCheckout ? diskCheckoutFor(root) : files;
+  if (!cache) return loadRepoWith(root, effectiveFiles, issues, undefined, onRecord);
   cache.beginLoad();
   try {
-    return loadRepoWith(root, files, issues, cache, onRecord);
+    return loadRepoWith(root, effectiveFiles, issues, cache, onRecord);
   } finally {
     cache.endLoad();
   }

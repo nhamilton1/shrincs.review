@@ -10,7 +10,6 @@ import { dirname, join, normalize, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
@@ -21,7 +20,7 @@ import { RecordCache } from "../../../checker/src/record-cache.ts";
 import { err, type Issue } from "../../../checker/src/issues.ts";
 import type { GovernanceRoster, Tier } from "../../../checker/src/model.ts";
 import type { CommitInput, PrFile } from "../../../checker/src/pr.ts";
-import { BudgetExhaustedError, RateLimitedError, effectivePrAuthor, type GitHubClient, type GhPull } from "../lib/github.ts";
+import { BudgetExhaustedError, GitHubClient, RateLimitedError, effectivePrAuthor, type GhPull } from "../lib/github.ts";
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
 import { retryDelay, runHttpClient } from "../lib/http-attempt.ts";
 import type { Sleep } from "../lib/ports.ts";
@@ -184,25 +183,45 @@ export class StepTimes {
 
 /** Per handler, at most 128 × 64 KiB. Only complete, single regular-file selections from immutable PR heads. */
 export class HeadFileCache {
-  private readonly entries = new Map<string, { path: string; bytes: Buffer }>();
+  private readonly entries = new Map<string, { path: string; bytes: Buffer; executable: boolean }>();
 
   get(sha: string, path: string): Buffer | undefined {
     const file = this.entries.get(sha);
     return file?.path === path ? file.bytes : undefined;
   }
 
-  remember(sha: string, path: string, abs: string): void {
+  getEntry(sha: string, path: string): { bytes: Buffer; executable: boolean } | undefined {
+    const file = this.entries.get(sha);
+    return file?.path === path ? { bytes: file.bytes, executable: file.executable } : undefined;
+  }
+
+  remember(sha: string, path: string, abs: string, executable = false): void {
     if (!existsSync(abs)) return;
     const st = statSync(abs);
     if (!st.isFile() || st.size > 64 * 1024) return;
-    this.rememberBytes(sha, path, readFileSync(abs));
+    this.rememberBytes(sha, path, readFileSync(abs), executable);
   }
 
-  rememberBytes(sha: string, path: string, bytes: Buffer): void {
+  rememberBytes(sha: string, path: string, bytes: Buffer, executable = false): void {
     if (bytes.length > 64 * 1024) return;
-    this.entries.set(sha, { path, bytes });
+    this.entries.set(sha, { path, bytes, executable });
     if (this.entries.size > 128) this.entries.delete(this.entries.keys().next().value!);
   }
+}
+
+const defaultGetHeadFile = GitHubClient.prototype.getHeadFile;
+const defaultGetHeadFileMode = GitHubClient.prototype.getHeadFileMode;
+const HEAD_FILE_MISS = Symbol("HeadFileMiss");
+
+function writeSingleHeadFile(targetDir: string, single: string, bytes: Buffer): Effect.Effect<void, unknown> {
+  return Effect.try({
+    try: () => {
+      const abs = join(targetDir, single);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, bytes);
+    },
+    catch: (e) => e,
+  });
 }
 
 export class HeadTrees {
@@ -212,112 +231,115 @@ export class HeadTrees {
   private readonly specials = new Map<string, Set<string>>();
   /** Per head SHA: regular file paths carrying executable mode bits (`0o111`) in the archive. */
   private readonly executables = new Map<string, Set<string>>();
-  private readonly runExtract = Effect.fn("hygiene.headTrees.extract")(function* (
-    trees: HeadTrees,
-    sha: string,
-    paths?: ReadonlySet<string>,
-    dir?: string,
-    checkout?: ArchiveCheckout,
-  ): Effect.fn.Return<string, unknown> {
-    const targetDir = dir ?? join(trees.scratch, `tree-${sha}-${randomUUID()}`);
-    return yield* Effect.gen(function* () {
-      yield* Effect.try({ try: () => mkdirSync(targetDir, { recursive: true }), catch: (e) => e });
-      const t = trees.times;
-      const single = paths?.size === 1 ? paths.values().next().value : undefined;
-      const eligibleSingle = single && single.length <= 512 && /^[a-f0-9]{40}$/.test(sha)
-        && safeRelative(`repo/${single}`) === single;
-      if (eligibleSingle && trees.headFiles) {
-        const bytes = trees.headFiles.get(sha, single);
-        if (bytes) {
+  private readonly runExtract = Effect.fn("hygiene.headTrees.extract")(
+    { self: this },
+    function* (
+      this: HeadTrees,
+      sha: string,
+      paths?: ReadonlySet<string>,
+      dir?: string,
+      checkout?: ArchiveCheckout,
+    ): Effect.fn.Return<string, unknown> {
+      const targetDir = dir ?? join(this.scratch, `tree-${sha}-${randomUUID()}`);
+      return yield* Effect.gen({ self: this }, function* () {
+        yield* Effect.try({ try: () => mkdirSync(targetDir, { recursive: true }), catch: (e) => e });
+        const t = this.times;
+        const single = paths?.size === 1 ? paths.values().next().value : undefined;
+        const eligibleSingle = single && single.length <= 512 && /^[a-f0-9]{40}$/.test(sha)
+          && safeRelative(`repo/${single}`) === single;
+        if (eligibleSingle && this.headFiles) {
+          const cached = this.headFiles.getEntry(sha, single);
+          if (cached) {
+            yield* writeSingleHeadFile(targetDir, single, cached.bytes);
+            this.specials.set(sha, new Set());
+            this.executables.set(sha, cached.executable ? new Set([single]) : new Set());
+            t?.count("head_file_cached");
+            return targetDir;
+          }
+        }
+        if (eligibleSingle && typeof this.gh.getHeadFile === "function" && typeof this.gh.getHeadFileMode === "function") {
+          const isTransient = (error: unknown) =>
+            error !== HEAD_FILE_MISS && !(error instanceof RateLimitedError || error instanceof BudgetExhaustedError);
+          const fetchHeadFile = this.gh.getHeadFile === defaultGetHeadFile && typeof this.gh.getHeadFileEffect === "function"
+            ? this.gh.getHeadFileEffect(sha, single)
+            : port(() => this.gh.getHeadFile(sha, single));
+          const fetchHeadFileMode = this.gh.getHeadFileMode === defaultGetHeadFileMode && typeof this.gh.getHeadFileModeEffect === "function"
+            ? this.gh.getHeadFileModeEffect(sha, single)
+            : port(() => this.gh.getHeadFileMode(sha, single));
+          const headFileStep = fetchHeadFile.pipe(
+            Effect.catchIf(isTransient, () => Effect.succeed(undefined)),
+            Effect.filterOrFail((b): b is Buffer => b !== undefined, () => HEAD_FILE_MISS),
+          );
+          const headModeStep = fetchHeadFileMode.pipe(
+            Effect.catchIf(isTransient, () => Effect.succeed(undefined)),
+            Effect.filterOrFail((m): m is "100644" | "100755" => m !== undefined, () => HEAD_FILE_MISS),
+          );
+          const combined = Effect.all([headFileStep, headModeStep], { concurrency: 2 });
+          const pair = yield* (t ? t.timeEffect("head_file", combined) : combined).pipe(
+            Effect.catchIf((e) => e === HEAD_FILE_MISS, () => Effect.succeed(undefined)),
+          );
+          if (pair) {
+            const [bytes, mode] = pair;
+            const executable = mode === "100755";
+            yield* writeSingleHeadFile(targetDir, single, bytes);
+            this.specials.set(sha, new Set());
+            this.executables.set(sha, executable ? new Set([single]) : new Set());
+            this.headFiles?.rememberBytes(sha, single, bytes, executable);
+            t?.count("head_file_api");
+            return targetDir;
+          }
+        }
+        t?.count("archives");
+        const download = port(() => this.gh.downloadArchive(sha));
+        const a = yield* (t ? t.timeEffect("archive", download) : download);
+        // Includes streamed transfer and decompression even when we only write changed files.
+        const unpack = port(() => extractTarGz(a.body, targetDir, this.limits, paths, checkout?.add.bind(checkout)));
+        const r = yield* (t ? t.timeEffect(paths ? "extract_head" : "extract", unpack) : unpack);
+        this.specials.set(sha, new Set(r.special));
+        this.executables.set(sha, new Set(r.executable ?? []));
+        if (eligibleSingle && this.headFiles && r.files === 1 && !r.special.includes(single)) {
+          const executable = r.executable?.includes(single) ?? false;
           yield* Effect.try({
-            try: () => {
-              const abs = join(targetDir, single);
-              mkdirSync(dirname(abs), { recursive: true });
-              writeFileSync(abs, bytes);
-            },
+            try: () => this.headFiles!.remember(sha, single, join(targetDir, single), executable),
             catch: (e) => e,
           });
-          t?.count("head_file_cached");
-          return targetDir;
         }
-      }
-      if (eligibleSingle && typeof trees.gh.getHeadFile === "function") {
-        const fetchHeadFile = port(() => trees.gh.getHeadFile(sha, single));
-        const timedHeadFile = t ? t.timeEffect("head_file", fetchHeadFile) : fetchHeadFile;
-        const bytes = yield* timedHeadFile.pipe(
-          Effect.catchIf(
-            (error) => !(error instanceof RateLimitedError || error instanceof BudgetExhaustedError),
-            () => Effect.succeed(undefined),
-          ),
-        );
-        if (bytes) {
-          yield* Effect.try({
-            try: () => {
-              const abs = join(targetDir, single);
-              mkdirSync(dirname(abs), { recursive: true });
-              writeFileSync(abs, bytes);
-            },
-            catch: (e) => e,
-          });
-          trees.specials.set(sha, new Set());
-          trees.executables.set(sha, new Set());
-          trees.headFiles?.rememberBytes(sha, single, bytes);
-          t?.count("head_file_api");
-          return targetDir;
-        }
-      }
-      t?.count("archives");
-      const download = port(() => trees.gh.downloadArchive(sha));
-      const a = yield* (t ? t.timeEffect("archive", download) : download);
-      // Includes streamed transfer and decompression even when we only write changed files.
-      const unpack = port(() => extractTarGz(a.body, targetDir, trees.limits, paths, checkout?.add.bind(checkout)));
-      const r = yield* (t ? t.timeEffect(paths ? "extract_head" : "extract", unpack) : unpack);
-      trees.specials.set(sha, new Set(r.special));
-      trees.executables.set(sha, new Set(r.executable ?? []));
-      if (eligibleSingle && trees.headFiles && r.files === 1 && !r.special.includes(single)) {
-        yield* Effect.try({
-          try: () => trees.headFiles!.remember(sha, single, join(targetDir, single)),
-          catch: (e) => e,
-        });
-      }
-      return targetDir;
-    }).pipe(
-      Effect.onExit((exit) =>
-        Exit.isFailure(exit)
-          ? Effect.sync(() => rmSync(targetDir, { recursive: true, force: true }))
-          : Effect.void,
-      ),
-    );
-  });
+        return targetDir;
+      }).pipe(
+        Effect.onError(() => Effect.sync(() => rmSync(targetDir, { recursive: true, force: true }))),
+      );
+    },
+  );
 
   private readonly runLoadValidationRepo = Effect.fn("hygiene.headTrees.loadValidationRepo")(
+    { self: this },
     function* (
-      trees: HeadTrees,
+      this: HeadTrees,
       sha: string,
       issues: Issue[],
       cache?: RecordCache,
     ): Effect.fn.Return<ReturnType<typeof loadRepo>, unknown, Scope.Scope> {
-      const existing = trees.roots.get(sha);
+      const existing = this.roots.get(sha);
       if (existing) {
         const dir = yield* port(() => existing);
         const load = () => loadRepo(dir, issues, cache, undefined, undefined);
         return yield* Effect.try({
-          try: () => (trees.times ? trees.times.timeSync("load", load) : load()),
+          try: () => (this.times ? this.times.timeSync("load", load) : load()),
           catch: (e) => e,
         });
       }
       const { dir, checkout } = yield* Effect.acquireRelease(
         Effect.sync(() => {
-          const targetDir = join(trees.scratch, `validation-${randomUUID()}`);
+          const targetDir = join(this.scratch, `validation-${randomUUID()}`);
           return { dir: targetDir, checkout: new ArchiveCheckout(targetDir) };
         }),
         ({ dir: targetDir }) => Effect.sync(() => rmSync(targetDir, { recursive: true, force: true })),
       );
-      yield* trees.extractEffect(sha, undefined, dir, checkout);
-      trees.times?.count(checkout.source ? "tree_memory" : "tree_spill");
+      yield* this.extractEffect(sha, undefined, dir, checkout);
+      this.times?.count(checkout.source ? "tree_memory" : "tree_spill");
       const load = () => loadRepo(dir, issues, cache, undefined, checkout.source);
       return yield* Effect.try({
-        try: () => (trees.times ? trees.times.timeSync("load", load) : load()),
+        try: () => (this.times ? this.times.timeSync("load", load) : load()),
         catch: (e) => e,
       });
     },
@@ -333,12 +355,12 @@ export class HeadTrees {
   ) {}
 
   private extractEffect(sha: string, paths?: ReadonlySet<string>, dir?: string, checkout?: ArchiveCheckout): Effect.Effect<string, unknown> {
-    return this.runExtract(this, sha, paths, dir, checkout);
+    return this.runExtract(sha, paths, dir, checkout);
   }
 
   /** Effect workflow that loads a validation repo for `sha` with scoped scratch-directory cleanup. */
   loadValidationRepoEffect(sha: string, issues: Issue[], cache?: RecordCache): Effect.Effect<ReturnType<typeof loadRepo>, unknown> {
-    return this.runLoadValidationRepo(this, sha, issues, cache);
+    return this.runLoadValidationRepo(sha, issues, cache);
   }
 
   /** A complete head already on disk (e.g. a conflict) needs no second download. */
@@ -349,7 +371,13 @@ export class HeadTrees {
   /** Only full roots can serve merged-tree validation, even for an already inspected PR head. */
   root(sha: string): Promise<string> {
     let p = this.roots.get(sha);
-    if (!p) this.roots.set(sha, (p = Effect.runPromise(this.extractEffect(sha))));
+    if (!p) {
+      p = Effect.runPromise(this.extractEffect(sha));
+      this.roots.set(sha, p);
+      void p.catch(() => {
+        if (this.roots.get(sha) === p) this.roots.delete(sha);
+      });
+    }
     return p;
   }
 
@@ -358,7 +386,12 @@ export class HeadTrees {
     if (!paths.size || this.roots.has(sha) || this.heads.has(sha)) return;
     const root = Effect.runPromise(this.extractEffect(sha, paths));
     this.heads.set(sha, { paths, root });
-    await root;
+    try {
+      await root;
+    } catch (e) {
+      if (this.heads.get(sha)?.root === root) this.heads.delete(sha);
+      throw e;
+    }
   }
 
   async file(sha: string, path: string): Promise<{ abs: string; size: number } | undefined> {
@@ -675,7 +708,10 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
     const baseSha = p.base?.sha;
     if (!baseSha) return undefined;
     if (typeof gh.getHeadFile === "function") {
-      const bytes = yield* port(() => gh.getHeadFile(baseSha, path)).pipe(
+      const fetchBase = gh.getHeadFile === defaultGetHeadFile && typeof gh.getHeadFileEffect === "function"
+        ? gh.getHeadFileEffect(baseSha, path)
+        : port(() => gh.getHeadFile(baseSha, path));
+      const bytes = yield* fetchBase.pipe(
         Effect.catchIf(
           (error) => !(error instanceof RateLimitedError || error instanceof BudgetExhaustedError),
           () => Effect.succeed(undefined),

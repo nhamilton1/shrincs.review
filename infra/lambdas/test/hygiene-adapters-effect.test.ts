@@ -250,6 +250,7 @@ describe("HeadTrees & validateHeadTreeEffect", () => {
       const downloadArchive = vi.fn();
       const trees = new HeadTrees({
         getHeadFile: async () => { throw fatal; },
+        getHeadFileMode: async () => "100644" as const,
         downloadArchive,
       } as unknown as GitHubClient, scratch);
       await expect(trees.prepareHead(HEAD, new Set(["findings/FND-000001/finding.md"]))).rejects.toBe(fatal);
@@ -260,6 +261,7 @@ describe("HeadTrees & validateHeadTreeEffect", () => {
     const downloadArchive = vi.fn(async () => ({ body: makeTarGz({ "findings/FND-000001/finding.md": "ok\n" }) }));
     const fallbackTrees = new HeadTrees({
       getHeadFile: async () => { throw new Error("transient 404"); },
+      getHeadFileMode: async () => "100644" as const,
       downloadArchive,
     } as unknown as GitHubClient, scratch);
     await fallbackTrees.prepareHead(HEAD, new Set(["findings/FND-000001/finding.md"]));

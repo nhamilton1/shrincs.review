@@ -81,9 +81,10 @@ describe("security hardening (api)", () => {
 
     // Lease is now revoked AND verifyLease reports valid: false
     const ts = String(Math.floor(env.clock.now().getTime() / 1000));
-    const verifyRes = await env.app.request(`/internal/leases/verify?lease=${leaseId}&holder=6201`, {
+    const verifyPath = `/internal/leases/verify?lease=${leaseId}&holder=6201`;
+    const verifyRes = await env.app.request(verifyPath, {
       method: "GET",
-      headers: { ...signInternal(env.hmacKey, ts, "v-susp-1", "") },
+      headers: { ...signInternal(env.hmacKey, ts, "v-susp-1", "", { method: "GET", pathWithQuery: verifyPath }) },
     });
     expect(await verifyRes.json()).toMatchObject({ valid: false });
 
@@ -111,6 +112,55 @@ describe("security hardening (api)", () => {
     // Replayed onto /internal/leases/reassignable -> 401 bad-signature:
     const replayRes = await env.app.request("/internal/leases/reassignable", { method: "GET", headers: signedForPeople });
     expect(replayRes.status).toBe(401);
+
+    // Stripping x-shrincs-signature-v2-256 cannot downgrade to v1 on /internal/* or /api/v1/leases?include_grace=1:
+    const { "x-shrincs-signature-v2-256": _stripped, ...v1Only } = signedForPeople;
+    const downgradeInternal = await env.app.request("/internal/leases/reassignable", { method: "GET", headers: v1Only });
+    expect(downgradeInternal.status).toBe(401);
+    expect(await downgradeInternal.json()).toMatchObject({ error: "unauthenticated", reason: "missing-signature-headers" });
+
+    const replayGrace = await env.app.request("/api/v1/leases?include_grace=1", { method: "GET", headers: signedForPeople });
+    expect(replayGrace.status).toBe(401);
+    const downgradeGrace = await env.app.request("/api/v1/leases?include_grace=1", { method: "GET", headers: v1Only });
+    expect(downgradeGrace.status).toBe(401);
+    expect(await downgradeGrace.json()).toMatchObject({ error: "unauthenticated", reason: "missing-signature-headers" });
+
+    // Properly v2-bound request to /api/v1/leases?include_grace=1 succeeds:
+    const signedForGrace = signInternal(env.hmacKey, ts, "v2-bind-grace", "", { method: "GET", pathWithQuery: "/api/v1/leases?include_grace=1" });
+    const okGrace = await env.app.request("/api/v1/leases?include_grace=1", { method: "GET", headers: signedForGrace });
+    expect(okGrace.status).toBe(200);
+  });
+
+  it("SEC-BUG-01: neutralizes F4/F5 cross-repo backlinks and @mentions in bug report titles and adjacent-backtick body URLs", async () => {
+    const { formatBody, issueTitle, validateBug } = await import("../src/bugreport.ts");
+    const bug = validateBug({
+      title: "Check bitcoin/bips#2407 and @alice and https://github.com/bitcoin/bips/pull/2407",
+      component: "api",
+      severity: "minor",
+      steps: "Adjacent backtick `x`https://github.com/bitcoin/bips/pull/2407 and already-quoted `https://github.com/SHRINCS/shrincs-bip/issues/1`",
+      expected: "Escaped \\` https://github.com/bitcoin/bips/pull/2407 ` and mismatched ` https://github.com/bitcoin/bips/pull/2407 ``",
+      actual: "See `code`https://github.com/bitcoin/bitcoin/issues/123",
+    });
+    const title = issueTitle(bug);
+    expect(title).not.toContain("bitcoin/bips#2407");
+    expect(title).toContain("bitcoin/bips#\u200b2407");
+    expect(title).toContain("@\u200balice");
+    expect(title).not.toContain("https://github.com/bitcoin/bips");
+
+    const body = formatBody(bug, {
+      reported_at: "2026-12-15T00:00:00Z",
+      protocol_version: "0.3.7",
+      protocol_sha256: "a".repeat(64),
+      release: "test",
+      reporter: "bob",
+      requests: [],
+    }, []);
+    expect(body).toContain("`x` `https://github.com/bitcoin/bips/pull/2407`");
+    expect(body).toContain("`https://github.com/SHRINCS/shrincs-bip/issues/1`");
+    expect(body).toContain("`code` `https://github.com/bitcoin/bitcoin/issues/123`");
+    expect(body).not.toContain("\\` https://github.com/bitcoin/bips/pull/2407 `");
+    expect(body).not.toContain("mismatched ` https://github.com/bitcoin/bips/pull/2407 ``");
+    expect(body).toContain("https://github.\u200bcom/bitcoin/bips/pull/2407");
   });
 
   it("SEC-API-M02, M05 & L02: blocks orchestrator tokens on contributor mutations, rejects MCP JSON-RPC batch arrays, and freezes lease agent identity", async () => {

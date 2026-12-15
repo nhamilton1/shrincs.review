@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { loadPolicy, loadRepo, type Policy, type RepoContent } from "@shrincs/checker";
+import { signInternal } from "@shrincs/checker/internal-hmac";
 import type { Console } from "effect";
 import { afterAll, onTestFinished, TestRunner } from "vitest";
 import { createApp, type App } from "../src/app.ts";
@@ -269,14 +270,15 @@ export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => n
       return r.access_token;
     },
     async internal(path, body, o = {}) {
+      const method = o.method ?? "POST";
       const raw = body === undefined ? "" : JSON.stringify(body);
       const ts = String(o.ts ?? Math.floor(clock.now().getTime() / 1000));
       const delivery = o.delivery ?? randomUUID();
-      const sig = `sha256=${hmacHex(o.key ?? hmacKey, `${ts}.${delivery}.${raw}`)}`;
+      const hdrs = signInternal(o.key ?? hmacKey, ts, delivery, raw, { method, pathWithQuery: path });
       return app.app.request(path, {
-        method: o.method ?? "POST",
-        headers: { "x-shrincs-timestamp": ts, "x-shrincs-delivery": delivery, "x-shrincs-signature-256": sig, "content-type": "application/json" },
-        body: (o.method ?? "POST") === "GET" ? undefined : raw,
+        method,
+        headers: { ...hdrs, "content-type": "application/json" },
+        body: method === "GET" ? undefined : raw,
       });
     },
     async browserSignIn(id, login) {

@@ -86,9 +86,8 @@ export const api = HttpApi.make("InternalApi").add(HttpApiGroup.make("internal")
 ));
 
 function makeInternal(ctx: Ctx) {
-  const verify = (c: TaskRequest, raw: string) => {
-    const reqUrl = new URL(c.request.url);
-    return verifyHmac(
+  const verify = (c: TaskRequest, raw: string) =>
+    verifyHmac(
       ctx,
       {
         timestamp: c.headers[HEADER_TIMESTAMP],
@@ -97,9 +96,8 @@ function makeInternal(ctx: Ctx) {
         signatureV2: c.headers[HEADER_SIGNATURE_V2],
       },
       raw,
-      { dedupe: false, req: { method: c.request.method, pathWithQuery: `${reqUrl.pathname}${reqUrl.search}` } },
+      { dedupe: false, req: { method: c.request.method, pathWithQuery: c.rawPathWithQuery } },
     );
-  };
   const signedBody = Effect.fnUntraced(function* (limit: number) {
     const c = yield* CurrentRequest;
     const raw = yield* readBody(c, limit);
@@ -117,6 +115,7 @@ function makeInternal(ctx: Ctx) {
   const decodeRun = Schema.decodeUnknownEffect(runInput);
   const hasQuotaIdentity = Schema.is(quotaIdentity);
   const checkReceipt = checkedOutput(receipt);
+  const checkPeople = checkedOutput(peopleList);
   const checkQuota = checkedOutput(quota);
   const checkInvolvement = checkedOutput(involvement);
   const checkVerification = checkedOutput(verification);
@@ -173,7 +172,7 @@ function makeInternal(ctx: Ctx) {
             return yield* sql<PersonRow>`SELECT * FROM people ORDER BY id`;
           }),
         );
-        return { people: rows.map((p) => publicPerson(ctx, p)) };
+        return checkPeople({ people: rows.map((p) => publicPerson(ctx, p)) });
       });
     }),
     reassignable: Effect.gen(function* () {

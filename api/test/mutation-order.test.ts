@@ -42,7 +42,9 @@ it("checks the signature before JSON and consumes a credential delivery only aft
   const env = makeEnv();
   const ts = String(env.clock.now().getTime() / 1000);
   const send = (body: string, signed = body) => env.app.request("/internal/orchestrator/credential", {
-    method: "POST", headers: { ...signInternal(env.hmacKey, ts, "credential-order", signed) }, body,
+    method: "POST",
+    headers: { ...signInternal(env.hmacKey, ts, "credential-order", signed, { method: "POST", pathWithQuery: "/internal/orchestrator/credential" }) },
+    body,
   });
   expect((await send("[", "{}")).status).toBe(401);
   expect((await send("[")).status).toBe(400);
