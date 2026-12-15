@@ -5,7 +5,7 @@ import type { FindingFrontMatter, FindingOutcome, PointsPolicy, RecordFile } fro
 import { describe, expect, it, onTestFinished } from "vitest";
 import { all, run } from "../src/db.ts";
 import { MISALIGNMENT_FINDING_ORIGIN_EVENT, misalignmentFindingOriginCredit } from "../src/graveyard-mission.ts";
-import { SCHNITZEL_ID, preloadEarnedActivity, throughputOf } from "../src/throughput.ts";
+import { LEASE_HAS_HOLDER_PR_SQL, SCHNITZEL_ID, preloadEarnedActivity, throughputOf } from "../src/throughput.ts";
 import { HOUR, iso } from "../src/util.ts";
 import { AGENT, FIXTURE, makeEnv, type TestEnv } from "./helpers.ts";
 
@@ -262,5 +262,17 @@ describe("round 4: high-clip velocity counts only fulfilled leases backed by ope
 
   it("still climbs on fulfilled leases backed by the holder's merged PRs", () => {
     expect(profiles("merged")).toEqual({ direct: "earned-proven", preloaded: "earned-proven" });
+  });
+
+  it("looks a lease's PRs up from the lease, never from every PR of the holder", () => {
+    const plan = all<{ detail: string }>(makeEnv().ctx.db, `EXPLAIN QUERY PLAN SELECT 1 FROM leases l WHERE ${LEASE_HAS_HOLDER_PR_SQL}`)
+      .map((r) => r.detail)
+      .filter((d) => /^(SEARCH|SCAN) [ps]\b/.test(d));
+    expect(plan).toEqual([
+      "SEARCH p USING INDEX prs_lease (lease=?)",
+      "SEARCH s USING COVERING INDEX sqlite_autoindex_submissions_1 (lease=?)",
+      // Newer SQLite builds print the inner lookup as "SEARCH p EXISTS USING ...".
+      expect.stringMatching(/^SEARCH p (EXISTS )?USING INTEGER PRIMARY KEY \(rowid=\?\)$/),
+    ]);
   });
 });

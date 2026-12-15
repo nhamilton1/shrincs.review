@@ -91,6 +91,19 @@ export interface PreloadedEarnedActivity {
 const preloadedEarnedByCtx = new WeakMap<Ctx, Map<number, PreloadedEarnedActivity>>();
 
 /**
+ * True for lease `l` when a PR its holder authored is tied to it (the PR's own lease, or a submission on the lease)
+ * and is still open or merged. Both lookups start from the lease: `prs_lease`, then the lease's submissions and each
+ * one's PR by primary key. The inner EXISTS fixes that order. Written as a join, SQLite started from every PR of the
+ * holder instead (440 ms a snapshot build on production data against 40 ms). One EXISTS with an OR inside took 4 s a
+ * build and pinned the API on 2026-12-15.
+ */
+export const LEASE_HAS_HOLDER_PR_SQL = `(
+  EXISTS (SELECT 1 FROM prs p WHERE p.lease = l.id AND p.author = l.holder AND p.state IN ('open', 'merged'))
+  OR EXISTS (SELECT 1 FROM submissions s WHERE s.lease = l.id AND EXISTS (
+    SELECT 1 FROM prs p WHERE p.pr = s.pr AND p.author = l.holder AND p.state IN ('open', 'merged')))
+)`;
+
+/**
  * Bulk-preload PR and lease velocity counters across all contributors in 2 aggregate queries for `readSnapshot` / `exportData`,
  * avoiding 2*N per-person queries when projecting hundreds of contributor profiles in one snapshot.
  */
@@ -128,11 +141,8 @@ export function preloadEarnedActivity(ctx: Ctx): void {
         active_healthy: number;
       }>`SELECT
           l.holder AS holder,
-          COALESCE(SUM(CASE WHEN l.state = 'fulfilled' AND l.ended_at >= ${sinceWindow} AND (
-            EXISTS (SELECT 1 FROM prs p WHERE p.lease = l.id AND p.author = l.holder AND p.state IN ('open', 'merged'))
-            OR EXISTS (SELECT 1 FROM submissions s JOIN prs p ON p.pr = s.pr
-                       WHERE s.lease = l.id AND p.author = l.holder AND p.state IN ('open', 'merged'))
-          ) THEN 1 ELSE 0 END), 0) AS fulfilled_window,
+          COALESCE(SUM(CASE WHEN l.state = 'fulfilled' AND l.ended_at >= ${sinceWindow} AND ${sql.literal(LEASE_HAS_HOLDER_PR_SQL)}
+            THEN 1 ELSE 0 END), 0) AS fulfilled_window,
           COALESCE(SUM(CASE WHEN l.state = 'active' AND l.expires_at > ${nowIso} AND l.hard_deadline > ${nowIso} THEN 1 ELSE 0 END), 0) AS active_healthy
         FROM leases l WHERE l.state IN ('active', 'fulfilled') GROUP BY l.holder`;
       const out = new Map<number, PreloadedEarnedActivity>();
@@ -295,16 +305,10 @@ function earnedThroughputOf(
         // A lease's state is set by its holder, so a fulfilled lease is velocity only when a PR the holder authored is
         // tied to it (the PR's own lease, or a submission on the lease) and is still open or merged. PRs closed unmerged,
         // and submissions naming PR numbers the gate never recorded, do not count.
-        // Two lookups that start from the lease (prs_lease, then the submissions key and the prs primary key). One
-        // EXISTS over the holder's PRs with an OR inside walked every PR of the holder for every lease: 219 ms a
-        // call for a busy holder on production data, on every request, against 22 ms this way.
         const leaseRows = yield* sql<{ fulfilled_window: number; active_healthy: number }>`
           SELECT
-            COALESCE(SUM(CASE WHEN l.state = 'fulfilled' AND l.ended_at >= ${sinceWindow} AND (
-              EXISTS (SELECT 1 FROM prs p WHERE p.lease = l.id AND p.author = l.holder AND p.state IN ('open', 'merged'))
-              OR EXISTS (SELECT 1 FROM submissions s JOIN prs p ON p.pr = s.pr
-                         WHERE s.lease = l.id AND p.author = l.holder AND p.state IN ('open', 'merged'))
-            ) THEN 1 ELSE 0 END), 0) AS fulfilled_window,
+            COALESCE(SUM(CASE WHEN l.state = 'fulfilled' AND l.ended_at >= ${sinceWindow} AND ${sql.literal(LEASE_HAS_HOLDER_PR_SQL)}
+              THEN 1 ELSE 0 END), 0) AS fulfilled_window,
             COALESCE(SUM(CASE WHEN l.state = 'active' AND l.expires_at > ${nowIso} AND l.hard_deadline > ${nowIso} THEN 1 ELSE 0 END), 0) AS active_healthy
           FROM leases l WHERE l.holder = ${id} AND l.state IN ('active', 'fulfilled')`;
         const pr = prRows[0] ?? { open_clean: 0, open_failing: 0, merged_total: 0, merged_window: 0, closed_window: 0 };
