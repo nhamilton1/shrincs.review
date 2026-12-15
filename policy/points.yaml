@@ -1,7 +1,7 @@
 # All values in centipoints (1 pt = 100 cp). 01 §9.2.
 # points-11 (2026-12-15): graded platform report credits (owner decision 2026-12-15, governance/bug-credits.yaml):
 # bug/feature credits graded info/low/medium/high/critical at 25/50/100/200/300 cp (legacy blocker..cosmetic grades kept
-# for entries granted before 2026-12-15), capped at bug_report_cap_30d per reporter in any rolling 30-day window; new
+# for entries granted before 2026-12-15), capped at bug_report_cap_7d per reporter in any rolling 7-day window; new
 # uncapped security_report_accepted (event security-report-accepted, subject the GHSA advisory ID) at 25..500 cp
 # (info 25, low 100, medium 200, high 300, critical 500; maintainer decision 2026-12-15). Credits are recorded only after
 # the fix is public: bug/feature once the fixing PR is merged, security once the advisory is published; never backdated.
@@ -138,11 +138,11 @@ breadth_bonus:
 
 # Platform bug, workflow feature & platform security report credits (governance/bug-credits.yaml, points-11).
 # bug_report_accepted: maintainer grade info..critical; blocker/major/feature/minor/cosmetic are legacy grades, valid only
-# for entries granted before 2026-12-15. bug_report_cap_30d: per-reporter cap (cp) on bug/feature credits granted within
-# any rolling 30-day window. security_report_accepted: GitHub advisory credits (kind security), uncapped.
+# for entries granted before 2026-12-15. bug_report_cap_7d: per-reporter cap (cp) on bug/feature credits granted within
+# any rolling 7-day window (owner decision 2026-12-15). security_report_accepted: GitHub advisory credits (kind security), uncapped.
 bug_report_accepted: { info: 25, low: 50, medium: 100, high: 200, critical: 300, blocker: 500, major: 300, feature: 200, minor: 150, cosmetic: 50 }
 security_report_accepted: { info: 25, low: 100, medium: 200, high: 300, critical: 500 }
-bug_report_cap_30d: 1000
+bug_report_cap_7d: 1000
 
 pair_cap_per_30d: 3
 probation_points_threshold: -1000

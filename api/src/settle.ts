@@ -202,7 +202,7 @@ export function desiredLedger(ctx: Ctx, repo: RepoContent): LedgerDraft[] {
 
 /**
  * The (person, event, subject) keys whose outcome stands, whatever the caps now pay: the desired ledger with the
- * daily caps, the pair cap and the bug-report 30-day cap lifted. A take-back of one of these keys is an amount
+ * daily caps, the pair cap and the bug-report 7-day cap lifted. A take-back of one of these keys is an amount
  * change, not a reversal.
  */
 export function standingKeys(ctx: Ctx, repo: RepoContent): Set<string> {
@@ -214,7 +214,7 @@ export function standingKeys(ctx: Ctx, repo: RepoContent): Set<string> {
     failed_refutation_daily_cap: Number.MAX_SAFE_INTEGER,
     deliverable_daily_cap: Number.MAX_SAFE_INTEGER,
     pair_cap_per_30d: Number.MAX_SAFE_INTEGER,
-    bug_report_cap_30d: undefined,
+    bug_report_cap_7d: undefined,
     duplicate_free_count_30d: 0,
     misalignment_origin_bonus: Math.max(pp.misalignment_origin_bonus ?? 0, DEFAULT_MISALIGNMENT_ORIGIN_BONUS),
     breadth_bonus: pp.breadth_bonus

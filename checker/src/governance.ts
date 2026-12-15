@@ -196,8 +196,11 @@ export function validateBugCredits(g: GovernanceRoster): Issue[] {
 
 export const BUG_CREDITS_PATH = "governance/bug-credits.yaml";
 
-/** How many days before the gate's clock a new bug credit may be dated: time for review and the merge queue. */
-export const BUG_CREDIT_DATE_SLACK_DAYS = 7;
+/**
+ * How many days before the gate's clock a new bug credit may be dated: time for review and the merge queue. Kept well
+ * under the 7-day cap window so a credit cannot be dated into an emptier window.
+ */
+export const BUG_CREDIT_DATE_SLACK_DAYS = 2;
 
 /** Parsed `bug_credits` list of a bug-credits.yaml text; undefined when the text is absent or does not parse. */
 function creditList(text: string | undefined): Record<string, unknown>[] | undefined {

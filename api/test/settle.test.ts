@@ -49,7 +49,7 @@ describe("ledger settlement from derived outcomes (REQ-901–903)", () => {
   });
 });
 
-describe("bug credits cut to 0 by the 30-day cap (points-11)", () => {
+describe("bug credits cut to 0 by the 7-day cap (points-11)", () => {
   it("are a reconcile-adjust, not a reversal, when an earlier credit takes the cap room", () => {
     const env = makeEnv({ root: CONTENT });
     const base = loadRepo(CONTENT);

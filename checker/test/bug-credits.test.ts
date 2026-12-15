@@ -167,10 +167,10 @@ describe("platform bug, feature and security credits (governance/bug-credits.yam
     expect(validatePointsPolicy({ ...policy, points: { version: "points-test", security_report_accepted: { high: 1.5 } } }).map((i) => i.rule)).toEqual([
       "bug-credit.policy-shape",
     ]);
-    expect(validatePointsPolicy({ ...policy, points: { version: "points-test", bug_report_cap_30d: -1 } as never }).map((i) => i.rule)).toEqual([
+    expect(validatePointsPolicy({ ...policy, points: { version: "points-test", bug_report_cap_7d: -1 } as never }).map((i) => i.rule)).toEqual([
       "bug-credit.policy-shape",
     ]);
-    expect(validatePointsPolicy({ ...policy, points: { version: "points-test", bug_report_cap_30d: "10 pts" } as never }).map((i) => i.rule)).toEqual([
+    expect(validatePointsPolicy({ ...policy, points: { version: "points-test", bug_report_cap_7d: "10 pts" } as never }).map((i) => i.rule)).toEqual([
       "bug-credit.policy-shape",
     ]);
   });
@@ -237,31 +237,32 @@ describe("platform bug, feature and security credits (governance/bug-credits.yam
     ]);
   });
 
-  it("caps bug/feature credits per reporter over any rolling 30-day window (inclusive), deterministically", () => {
+  it("caps bug/feature credits per reporter over any rolling 7-day window (inclusive), deterministically", () => {
     const pp = pointsPolicy(policy);
-    expect(pp.bug_report_cap_30d).toBe(1000);
+    expect(pp.bug_report_cap_7d).toBe(1000);
     const c = (issue: number, granted_at: string, severity: BugCreditEntry["severity"] = "high", reporter = 10): BugCreditEntry =>
       ({ issue, reporter, kind: "bug", severity, reason: "r", granted_by: "Rob1Ham", granted_at });
     const credits = [
-      c(1, "2027-01-01"), c(2, "2027-01-05"), c(3, "2027-01-10"), c(4, "2027-01-15"), // 800 paid
-      c(5, "2027-01-20", "critical"), // 300 rate, 200 left -> 200
-      c(6, "2027-01-30", "info"), // 2027-01-01..01-30 is the 30-day window: capped -> 0
-      c(7, "2027-01-31", "medium"), // window 01-02..01-31: 1000 - 800 (2..5) = 200 left -> 100
-      c(8, "2027-02-04", "critical"), // window 01-06..02-04: 1000 - 700 = 300 -> 300
-      c(9, "2027-01-20", "info", 20), // other reporter, own cap
+      c(1, "2027-01-01"), c(2, "2027-01-02"), c(3, "2027-01-03"), c(4, "2027-01-04"), // 800 paid
+      c(5, "2027-01-05", "critical"), // 300 rate, 200 left -> 200
+      c(6, "2027-01-07", "info"), // 2027-01-01..01-07 is the 7-day window: capped -> 0
+      c(7, "2027-01-08", "medium"), // window 01-02..01-08: 1000 - 800 (2..5) = 200 left -> 100
+      c(8, "2027-01-12", "critical"), // window 01-06..01-12: 1000 - 100 (7) = 900 -> 300
+      c(9, "2027-01-05", "info", 20), // other reporter, own cap
+      c(10, "2027-01-20", "critical"), // a fresh week: window 01-14..01-20 is empty -> 300
     ];
     const pay = (list: BugCreditEntry[]) => Object.fromEntries(bugCreditPoints(list, pp).map((d) => [`${d.person}:${d.subject}`, d.centipoints]));
     expect(pay(credits)).toEqual({
       "10:ISSUE-1": 200, "10:ISSUE-2": 200, "10:ISSUE-3": 200, "10:ISSUE-4": 200, "10:ISSUE-5": 200,
-      "10:ISSUE-7": 100, "10:ISSUE-8": 300, "20:ISSUE-9": 25,
+      "10:ISSUE-7": 100, "10:ISSUE-8": 300, "20:ISSUE-9": 25, "10:ISSUE-10": 300,
     });
     // Order-independent; ties on granted_at break by issue number.
     expect(bugCreditPoints([...credits].reverse(), pp)).toEqual(bugCreditPoints(credits, pp));
     expect(pay([c(12, "2027-03-01", "critical"), c(11, "2027-03-01", "critical"), c(13, "2027-03-01", "critical"), c(14, "2027-03-01", "critical")]))
       .toEqual({ "10:ISSUE-11": 300, "10:ISSUE-12": 300, "10:ISSUE-13": 300, "10:ISSUE-14": 100 });
     // Absent cap = uncapped (synthetic policies without the key).
-    const uncapped: PointsPolicy = { ...pp, bug_report_cap_30d: undefined };
-    expect(bugCreditPoints(credits, uncapped).reduce((s, d) => s + d.centipoints, 0)).toBe(200 * 4 + 300 + 25 + 100 + 300 + 25);
+    const uncapped: PointsPolicy = { ...pp, bug_report_cap_7d: undefined };
+    expect(bugCreditPoints(credits, uncapped).reduce((s, d) => s + d.centipoints, 0)).toBe(200 * 4 + 300 + 25 + 100 + 300 + 25 + 300);
   });
 
   it("keeps the shipped entry's legacy feature credit at 200 cp under points-11", () => {
@@ -292,18 +293,18 @@ describe("platform bug, feature and security credits (governance/bug-credits.yam
     it("accepts the base unchanged and a new entry dated within the window", () => {
       expect(rulesOf(base)).toEqual([]);
       expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2026-12-20" })))).toEqual([]);
-      expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2026-12-13" })))).toEqual([]);
+      expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2026-12-18" })))).toEqual([]);
       expect(rulesOf(file(legacy, item({ kind: "security", advisory: "GHSA-2c3v-4w5x-6pqr", severity: "high", granted_at: "2026-12-19" })))).toEqual([]);
     });
     it("refuses a new entry dated in the future or before the window", () => {
       expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2026-12-21" })))).toEqual(["bug-credit.backdated"]);
       expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2099-01-01" })))).toEqual(["bug-credit.backdated"]);
-      expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2026-12-12" })))).toEqual(["bug-credit.backdated"]);
+      expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2026-12-17" })))).toEqual(["bug-credit.backdated"]);
     });
     it("refuses a legacy grade on a new entry, whatever its date", () => {
       expect(rulesOf(file(legacy, item({ issue: 30000, severity: "blocker", granted_at: "2026-12-20" })))).toEqual(["bug-credit.backdated"]);
       // The legacy entry already on the base keeps its legacy grade
-      expect(rulesOf(file(legacy, item({ issue: 30000, severity: "blocker", granted_at: "2026-12-14" })))).toEqual(["bug-credit.backdated"]);
+      expect(rulesOf(file(legacy, item({ issue: 30000, severity: "blocker", granted_at: "2026-12-19" })))).toEqual(["bug-credit.backdated"]);
       expect(rulesOf(file(legacy, item({ issue: 30000, severity: "blocker", granted_at: "2026-12-01" })))).toEqual(["bug-credit.backdated", "bug-credit.backdated"]);
     });
     it("refuses re-dating an entry already on the base, and accepts other corrections to it", () => {
@@ -311,7 +312,7 @@ describe("platform bug, feature and security credits (governance/bug-credits.yam
       expect(rulesOf(file(item({ issue: 24522, kind: "feature", severity: "feature", granted_at: "2026-12-14" }).replace("fixed", "fixed in 24469")))).toEqual([]);
     });
     it("compares a new file with an empty list and skips text that does not parse", () => {
-      expect(checkBugCreditChanges(undefined, file(legacy), now).map((i) => i.rule)).toEqual(["bug-credit.backdated"]);
+      expect(checkBugCreditChanges(undefined, file(legacy), now).map((i) => i.rule)).toEqual(["bug-credit.backdated", "bug-credit.backdated"]);
       expect(rulesOf("bug_credits: [", base)).toEqual([]);
       expect(rulesOf(file(legacy), "bug_credits: [")).toEqual([]);
     });

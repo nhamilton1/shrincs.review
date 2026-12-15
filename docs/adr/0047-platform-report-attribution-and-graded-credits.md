@@ -46,10 +46,11 @@ vulnerabilities.
    | `low` | Wrong or stale data, misleading docs or errors that cost real time, small workflow friction | 50 |
    | `info` | Cosmetic, wording, layout, nice-to-have | 25 |
 
-3. **A cap.** Bug and feature credits pay at most `bug_report_cap_30d` (1,000 cp, 10 pts) per reporter in any rolling
-   30-day window, counted by `granted_at`, both ends included. Entries are paid in order of (`granted_at`, issue); each
+3. **A cap.** Bug and feature credits pay at most `bug_report_cap_7d` (1,000 cp, 10 pts) per reporter in any rolling
+   7-day window (owner decision 2026-12-15), counted by `granted_at`, both ends included. Entries are paid in order of (`granted_at`, issue); each
    pays the smaller of its grade's amount and what is left. The result does not depend on file order.
-4. **Only the original reporter.** One credit per issue and one per advisory, whoever the reporter, and an issue
+4. **Only the original reporter** (owner decision 2026-12-15: no co-reporters). One credit per issue and one per
+   advisory, whoever the reporter, and an issue
    credited as a bug or feature is not credited again as security (or the other way round). People who `+1` an issue,
    and people who file a duplicate, are not credited. The validator enforces the one-credit rule
    (`bug-credit.duplicate`); who the original reporter is stays the maintainer's call.
@@ -66,9 +67,10 @@ vulnerabilities.
    date and has no option to choose another. Entries in `governance/bug-credits.yaml` must be in non-decreasing
    `granted_at` order; the validator rejects a new entry dated before the last existing one (rule `bug-credit.order`).
    The order rule alone cannot see the calendar, so `shrincs-gate` also compares a changed file with the base branch:
-   a new entry must be dated between 7 days before the gate's clock and its UTC day, and use a points-11 grade
+   a new entry must be dated between 2 days before the gate's clock and its UTC day, and use a points-11 grade
    (`bug-credit.backdated`); an entry already on the base keeps its `granted_at` (`bug-credit.redated`). Since the
-   30-day cap counts by `granted_at`, a credit cannot be moved into an older, emptier window.
+   7-day cap counts by `granted_at`, a credit cannot be moved into an older, emptier window; the 2-day allowance is
+   for review and merge-queue time and is kept well under the window.
 8. **No tier shortcut.** Neither event is in `ACCEPTED_EVENTS`. Tier promotion stays tied to accepted SHRINCS review
    outputs.
 9. **A grant helper.** `bun scripts/bug-credit/grant.ts` reads the issue with a read-only `gh api` call, parses the
@@ -93,7 +95,7 @@ vulnerabilities.
   reporter instead.
 - **@mention the reporter.** Mentions notify people and can reach accounts outside the organisation. A plain link to
   the profile is enough.
-- **A per-issue cap only, or a daily cap.** A rolling 30-day cap in points is easy to read, bounds what a reporter can
+- **A per-issue cap only, or a daily cap.** A rolling 7-day cap in points is easy to read, bounds what a reporter can
   earn from many small issues, and still lets one serious report pay in full.
 - **Fold security into `bug-report-accepted`.** Security reports would then share the cap and the small amounts.
   A separate event keeps them visible in the ledger and lets them pay more.
@@ -104,7 +106,7 @@ vulnerabilities.
 - Maintainers can credit a reporter in one command, and anyone can check the entry against the issue.
 - The issue body now holds the reporter's GitHub login and ID in public. Both are already public on GitHub, and the
   login was already in the server-added details of authenticated reports.
-- A reporter who files many small, real problems is paid for the first 10 pts in a 30-day window and not after. The
+- A reporter who files many small, real problems is paid for the first 10 pts in any 7-day window and not after. The
   issues are still welcome and still fixed.
 - The marker is in the issue body, which a maintainer with write access could edit. The grant PR is reviewed like any
   platform PR, and the issue's edit history is public.

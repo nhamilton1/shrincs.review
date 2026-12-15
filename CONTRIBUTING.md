@@ -206,7 +206,7 @@ formal task requests use a proposal PR (`p/<short-slug>`); appeals, conflict rep
 bottleneck feature suggestions use the issue forms or `POST /api/v1/reports/bug` / MCP `report_bug` (`kind: "bug" |
 "feature"`, `suggestion`; contributors never open platform PRs; each filed issue names its reporter by GitHub ID, and
 an issue fixed by a maintainer PR may earn its original reporter small `bug-report-accepted` points, graded by the
-maintainer, capped at 10 pts per 30 days and recorded only after the fixing PR is merged,
+maintainer, capped at 10 pts per 7 days and recorded only after the fixing PR is merged,
 [GOVERNANCE.md](GOVERNANCE.md#platform-bug-and-feature-credits)); platform security flaws go to
 [SECURITY.md](SECURITY.md#credit), where an accepted report earns 0.25 to 5 pts, uncapped, recorded only after the
 advisory is published.

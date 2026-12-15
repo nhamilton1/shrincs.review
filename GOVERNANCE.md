@@ -184,7 +184,7 @@ use it. A feature is graded by the size of the bottleneck it removes.
 | `info` | Cosmetic, wording, layout, nice-to-have | 0.25 pt (25 cp) |
 
 **A cap, so nobody files for points.** The points are small on purpose. On top of that, bug and feature credits pay at
-most 10 pts (1,000 cp, `bug_report_cap_30d`) per reporter in any rolling 30 days, counted by `granted_at`. Credits are
+most 10 pts (1,000 cp, `bug_report_cap_7d`) per reporter in any rolling 7 days, counted by `granted_at`. Credits are
 paid in order of `granted_at`, then issue number; one that would cross the cap pays only what is left, and later ones
 in the window pay nothing. Security credits do not count toward the cap.
 
@@ -215,9 +215,9 @@ API's `bug_reports` record), never from the visible "Reported by" line, which an
 **No backdating.** The helper always sets `granted_at` to the current UTC date; it has no option to choose another
 date. Entries in `governance/bug-credits.yaml` must be in non-decreasing `granted_at` order, so a new entry may not be
 dated before the last existing one (checker rule `bug-credit.order`). `shrincs-gate` also checks a pull request that
-changes the file against the base branch: a new entry is dated no later than today (UTC) and no more than 7 days
+changes the file against the base branch: a new entry is dated no later than today (UTC) and no more than 2 days
 before, and uses a current grade (`bug-credit.backdated`); an existing entry keeps its date (`bug-credit.redated`).
-Because the 30-day cap counts by `granted_at`, a credit always lands in the window of the day it was granted.
+Because the 7-day cap counts by `granted_at`, a credit always lands in the window of the day it was granted.
 
 Each entry has `issue` (bug and feature; optional for security), `advisory` (security only), `reporter` (GitHub
 numeric ID), optional `login`, `kind` (`bug`, `feature` or `security`), `severity` (the grade), optional fixing `pr`,

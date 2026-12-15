@@ -17,7 +17,7 @@ credit by impact on the platform and its contributors (`policy/points.yaml`, `po
 (200 cp), `medium` 1 pt (100 cp), `low` 0.5 pt (50 cp), `info` 0.25 pt (25 cp).
 
 A feature is graded by the size of the bottleneck it removes. Bug and feature credits are capped at 10 pts (1,000 cp)
-per reporter in any rolling 30 days. `bug-report-accepted` awards points in the public ledger without counting toward
+per reporter in any rolling 7 days. `bug-report-accepted` awards points in the public ledger without counting toward
 review tier promotion (`ACCEPTED_EVENTS` remains strictly tied to accepted SHRINCS review outputs).
 
 > **Security flaws in shrincs.review infrastructure** go to GitHub private vulnerability reporting

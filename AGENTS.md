@@ -238,7 +238,7 @@ findings (pull requests) or security flaws (SECURITY.md).
 - **Credit** ([GOVERNANCE.md](GOVERNANCE.md#platform-bug-and-feature-credits), ADR 0047): a filed issue names its
   reporter by GitHub login and ID, with no @mention, and ends with a hidden `shrincs-report: v1` marker. Once the
   fixing PR is merged (never before), a maintainer may credit the original reporter (never the `+1`ers) with
-  `bug-report-accepted` points graded `info` 0.25 to `critical` 3 pts, at most 10 pts per 30 days, dated the day of
+  `bug-report-accepted` points graded `info` 0.25 to `critical` 3 pts, at most 10 pts per 7 days, dated the day of
   the grant (no backdating). Your `severity` is a triage claim; the grade is the maintainer's. The points are small on
   purpose: file what you hit, not to score. Platform security flaws go to Private Vulnerability Reporting
   (SECURITY.md), where an accepted report earns 0.25 to 5 pts with no cap, credited only after the advisory is

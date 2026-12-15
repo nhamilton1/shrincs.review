@@ -557,8 +557,8 @@ export interface PointsPolicy {
   bug_report_accepted?: Partial<Record<BugCreditSeverity, number>>;
   /** Owner decision 2026-12-15 (points-11): credit for an accepted platform security report (GitHub advisory). Uncapped. */
   security_report_accepted?: Partial<Record<BugCreditGrade, number>>;
-  /** Per-reporter cap on bug/feature credits granted within any rolling 30-day window (points-11). Absent = uncapped. */
-  bug_report_cap_30d?: number;
+  /** Per-reporter cap on bug/feature credits granted within any rolling 7-day window (points-11, owner decision 2026-12-15). Absent = uncapped. */
+  bug_report_cap_7d?: number;
   pair_cap_per_30d: number;
   probation_points_threshold?: number;
 }

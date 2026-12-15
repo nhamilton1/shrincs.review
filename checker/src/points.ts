@@ -1180,19 +1180,22 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
 
 const DAY_MS = 86_400_000;
 
+/** Length of the rolling window of `bug_report_cap_7d`, in days, both ends included (owner decision 2026-12-15). */
+export const BUG_REPORT_CAP_WINDOW_DAYS = 7;
+
 /**
  * Ledger drafts for governance/bug-credits.yaml (points-11). Bug/feature credits pay `bug_report_accepted[severity]`
  * as `bug-report-accepted` on `ISSUE-<issue>`; security credits pay `security_report_accepted[severity]` as
- * `security-report-accepted` on the advisory ID. Per reporter, bug/feature credits granted within any rolling 30-day
- * window (granted_at, 30 days inclusive) total at most `bug_report_cap_30d`: entries are processed in
+ * `security-report-accepted` on the advisory ID. Per reporter, bug/feature credits granted within any rolling 7-day
+ * window (granted_at, `BUG_REPORT_CAP_WINDOW_DAYS` days inclusive) total at most `bug_report_cap_7d`: entries are processed in
  * (granted_at, issue, reporter) order and each pays min(rate, cap - paid in its trailing window). Security credits are
  * uncapped and do not count toward the cap. Malformed entries (rejected by `validateBugCredits`) pay nothing.
  */
 export function bugCreditPoints(credits: readonly BugCreditEntry[], pp: PointsPolicy): LedgerDraft[] {
   const bugRates = pp.bug_report_accepted;
   const securityRates = pp.security_report_accepted;
-  const cap = typeof pp.bug_report_cap_30d === "number" && Number.isInteger(pp.bug_report_cap_30d) && pp.bug_report_cap_30d >= 0
-    ? pp.bug_report_cap_30d
+  const cap = typeof pp.bug_report_cap_7d === "number" && Number.isInteger(pp.bug_report_cap_7d) && pp.bug_report_cap_7d >= 0
+    ? pp.bug_report_cap_7d
     : undefined;
   const dayMs = (c: BugCreditEntry) => (typeof c.granted_at === "string" && /^\d{4}-\d{2}-\d{2}$/.test(c.granted_at) ? Date.parse(`${c.granted_at}T00:00:00Z`) : Number.NaN);
   const validPerson = (c: BugCreditEntry) => Number.isInteger(c.reporter) && c.reporter >= 1;
@@ -1222,7 +1225,7 @@ export function bugCreditPoints(credits: readonly BugCreditEntry[], pp: PointsPo
     // Entries come in granted_at order, so everything already paid is at or before `at`.
     const at = dayMs(c);
     const history = paidByReporter.get(c.reporter) ?? [];
-    const used = history.reduce((sum, h) => (h.at >= at - 29 * DAY_MS ? sum + h.cp : sum), 0);
+    const used = history.reduce((sum, h) => (h.at >= at - (BUG_REPORT_CAP_WINDOW_DAYS - 1) * DAY_MS ? sum + h.cp : sum), 0);
     const pay = cap === undefined ? rate : Math.max(0, Math.min(rate, cap - used));
     if (pay <= 0) continue;
     history.push({ at, cp: pay });

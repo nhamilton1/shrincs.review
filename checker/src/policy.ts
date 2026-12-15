@@ -198,7 +198,7 @@ export const DEFAULT_POINTS_POLICY: PointsPolicy = {
   },
   bug_report_accepted: { info: 25, low: 50, medium: 100, high: 200, critical: 300, blocker: 500, major: 300, feature: 200, minor: 150, cosmetic: 50 },
   security_report_accepted: { info: 25, low: 100, medium: 200, high: 300, critical: 500 },
-  bug_report_cap_30d: 1000,
+  bug_report_cap_7d: 1000,
   pair_cap_per_30d: 3,
   probation_points_threshold: -1000,
 };
@@ -367,7 +367,7 @@ function cleanRates<K extends string>(rates: unknown, keys: readonly K[]): Parti
 
 /**
  * Parse and normalise `policy.points` as a `PointsPolicy`, keeping valid `bug_report_accepted` and
- * `security_report_accepted` rates and a valid `bug_report_cap_30d` only.
+ * `security_report_accepted` rates and a valid `bug_report_cap_7d` only.
  */
 export function pointsPolicy(policy: Policy): PointsPolicy {
   const raw = policy.points as unknown as PointsPolicy;
@@ -378,8 +378,8 @@ export function pointsPolicy(policy: Policy): PointsPolicy {
   const security = cleanRates(raw.security_report_accepted, BUG_CREDIT_GRADES);
   if (security) out.security_report_accepted = security;
   else delete out.security_report_accepted;
-  const cap = raw.bug_report_cap_30d;
-  if (!(typeof cap === "number" && Number.isInteger(cap) && cap >= 0)) delete out.bug_report_cap_30d;
+  const cap = raw.bug_report_cap_7d;
+  if (!(typeof cap === "number" && Number.isInteger(cap) && cap >= 0)) delete out.bug_report_cap_7d;
   return out;
 }
 
@@ -409,10 +409,10 @@ export function validatePointsPolicy(policy: Policy): Issue[] {
   if (!raw) return out;
   rateIssues(raw, "bug_report_accepted", BUG_CREDIT_SEVERITIES, out, pPath);
   rateIssues(raw, "security_report_accepted", BUG_CREDIT_GRADES, out, pPath);
-  if (raw.bug_report_cap_30d !== undefined) {
-    const cap = raw.bug_report_cap_30d;
+  if (raw.bug_report_cap_7d !== undefined) {
+    const cap = raw.bug_report_cap_7d;
     if (typeof cap !== "number" || !Number.isInteger(cap) || cap < 0) {
-      out.push(err(pPath, "bug-credit.policy-shape", "bug_report_cap_30d: must be a non-negative integer (centipoints)"));
+      out.push(err(pPath, "bug-credit.policy-shape", "bug_report_cap_7d: must be a non-negative integer (centipoints)"));
     }
   }
   if (raw.mission_multipliers !== undefined) {

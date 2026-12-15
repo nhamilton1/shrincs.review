@@ -214,7 +214,8 @@ describe("shrincs-gate", () => {
     });
     const rules = (head: string) => evaluateGate(pr(head), policy).issues.map((i) => i.rule).filter((r) => r.startsWith("bug-credit."));
     expect(rules(old + credit(30000, "medium", "2026-12-20"))).toEqual([]);
-    expect(rules(old + credit(30000, "blocker", "2026-12-14"))).toEqual(["bug-credit.backdated"]);
+    expect(rules(old + credit(30000, "blocker", "2026-12-19"))).toEqual(["bug-credit.backdated"]);
+    expect(rules(old + credit(30000, "low", "2026-12-17"))).toEqual(["bug-credit.backdated"]);
     expect(rules(old + credit(30000, "low", "2099-01-01"))).toEqual(["bug-credit.backdated"]);
     expect(rules(credit(24522, "feature", "2026-12-19"))).toEqual(["bug-credit.redated"]);
     const failed = evaluateGate(pr(old + credit(30000, "low", "2099-01-01")), policy);

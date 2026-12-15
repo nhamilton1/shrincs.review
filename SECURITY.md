@@ -41,7 +41,7 @@ A maintainer grades the report by its impact on the platform:
   and the GitHub advisory is published, a maintainer adds an entry with `kind: security` and the advisory ID
   (`GHSA-...`) to [governance/bug-credits.yaml](governance/bug-credits.yaml), dated the day it is granted (no
   backdating). It settles as ledger event `security-report-accepted` on that advisory ID.
-- **No cap.** Security credits are not limited by the 30-day cap on bug and feature credits.
+- **No cap.** Security credits are not limited by the 7-day cap on bug and feature credits.
 - **Stay in scope.** Testing must follow the protocol and [AGENTS.md](AGENTS.md#hard-rules): no denial of service, no
   reading or changing other people's data beyond what proves the flaw, and no secrets in the report itself. A report
   that needed any of these to prove its point can be graded down or refused.
