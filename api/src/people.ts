@@ -39,6 +39,7 @@ export const ACCEPTED_EVENTS = new Set([
   "finding-accepted", "review-matched", "refutation-correct", "failed-refutation-accepted",
   "proof-accepted", "proof-recheck-accepted", "vectors-accepted", "adapter-accepted", "model-accepted",
   "explainer-approved", "graph-accepted", "answer-accepted",
+  "web-digest-accepted", "web-topic-accepted",
 ]);
 
 export function personRow(ctx: Ctx, id: number): PersonRow | undefined {

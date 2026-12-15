@@ -7,8 +7,8 @@
 // The first run after a release that widens the rules is the backfill: everything already accepted on `main` is
 // "new" to the ledger and is posted once, with daily caps applied on each record's own acceptance day.
 import {
-  FOLLOW_UP_SUBJECT_PREFIX, OBJECT_POINT_EVENTS, deriveFinding, isReversalEvent, objectPoints, pointsForOutcomes, reconcileLedger, splitHalfEven,
-  type FindingBundle, type FindingOutcome, type LedgerDraft, type PointsHistory, type PointsPolicy, type RepoContent,
+  FOLLOW_UP_SUBJECT_PREFIX, OBJECT_POINT_EVENTS, deriveFinding, designationRequiresConfirmation, hasUnverifiedExecutionCaveat, isReversalEvent, objectPoints, pointsForOutcomes, reconcileLedger, splitHalfEven,
+  type Designation, type FindingBundle, type FindingOutcome, type LedgerDraft, type PointsHistory, type PointsPolicy, type RepoContent, type Severity,
 } from "@shrincs/checker";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
@@ -103,22 +103,96 @@ export function acceptedSince(ctx: Ctx): Map<string, string> {
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       return yield* sql<{ object: string; op: string; at: string; data: string | null }>`
-        SELECT object, op, at, data FROM audit WHERE op IN ('auto-review.designate', 'auto-review.prover-verified', 'auto-review.clear') ORDER BY seq`;
+        SELECT object, op, at, data FROM audit WHERE op IN ('auto-review.designate', 'auto-review.prover-verified', 'auto-review.confirm', 'auto-review.clear') ORDER BY seq`;
     }),
   );
-  const cur = new Map<string, { valid: boolean; advisory: boolean; since?: string }>();
+  const claimedSeverityById = new Map<string, Severity>();
+  for (const b of ctx.repo?.findings ?? []) {
+    const id = b.finding.data.id;
+    const sev = b.finding.data.claimed_severity;
+    if (typeof id === "string" && typeof sev === "string") {
+      claimedSeverityById.set(id, sev as Severity);
+    }
+  }
+  interface TrackedAcceptance {
+    valid: boolean;
+    advisory: boolean;
+    needsConfirm: boolean;
+    confirmed: boolean;
+    verdict: string;
+    severity: Severity | null;
+    effect: Designation["effect"];
+    since?: string;
+  }
+  const cur = new Map<string, TrackedAcceptance>();
   for (const r of rows) {
     if (r.op === "auto-review.clear") {
       cur.delete(r.object);
       continue;
     }
     const d = (r.data ? JSON.parse(r.data) : {}) as Record<string, unknown>;
-    const at = typeof d.at === "string" ? d.at : r.at;
     const prev = cur.get(r.object);
-    const next = r.op === "auto-review.designate" ? { valid: d.verdict === "valid", advisory: d.proof_related === true } : { valid: prev?.valid === true, advisory: false };
-    cur.set(r.object, { ...next, ...(next.valid && !next.advisory ? { since: prev?.since ?? at } : {}) });
+    let next: Omit<TrackedAcceptance, "since">;
+    let at: string;
+    if (r.op === "auto-review.designate") {
+      at = typeof d.at === "string" ? d.at : r.at;
+      const verdict = typeof d.verdict === "string" ? d.verdict : "";
+      const severity = (typeof d.severity === "string" ? d.severity : null) as Severity | null;
+      const effect: Designation["effect"] = d.effect === "provisional" ? "provisional" : "decides";
+      const needsConfirm = designationRequiresConfirmation(
+        {
+          object: r.object,
+          verdict: (verdict || "needs-info") as Designation["verdict"],
+          severity,
+          effect,
+          confidence: typeof d.confidence === "number" ? d.confidence : undefined,
+          unverified_execution: typeof d.reasoning === "string" ? hasUnverifiedExecutionCaveat(d.reasoning) : false,
+        },
+        claimedSeverityById.get(r.object),
+      );
+      const sameConfirmationKey =
+        prev !== undefined && prev.verdict === verdict && prev.severity === severity && prev.effect === effect;
+      next = {
+        valid: verdict === "valid",
+        advisory: d.proof_related === true,
+        needsConfirm,
+        confirmed: sameConfirmationKey ? prev.confirmed : false,
+        verdict,
+        severity,
+        effect,
+      };
+    } else if (r.op === "auto-review.confirm") {
+      at = typeof d.confirmed_at === "string" ? d.confirmed_at : typeof d.at === "string" ? d.at : r.at;
+      next = {
+        valid: prev?.valid === true,
+        advisory: prev?.advisory === true,
+        needsConfirm: prev?.needsConfirm === true,
+        confirmed: true,
+        verdict: prev?.verdict ?? "",
+        severity: prev?.severity ?? null,
+        effect: prev?.effect ?? "decides",
+      };
+    } else {
+      // auto-review.prover-verified
+      at = typeof d.at === "string" ? d.at : r.at;
+      next = {
+        valid: prev?.valid === true,
+        advisory: false,
+        needsConfirm: prev?.needsConfirm === true,
+        confirmed: prev?.confirmed === true,
+        verdict: prev?.verdict ?? "",
+        severity: prev?.severity ?? null,
+        effect: prev?.effect ?? "decides",
+      };
+    }
+    const eligible = next.valid && !next.advisory && (!next.needsConfirm || next.confirmed);
+    cur.set(r.object, { ...next, ...(eligible ? { since: prev?.since ?? at } : {}) });
   }
-  return new Map([...cur.entries()].filter((e): e is [string, { valid: boolean; advisory: boolean; since: string }] => e[1].since !== undefined).map(([k, v]) => [k, v.since]));
+  return new Map(
+    [...cur.entries()]
+      .filter((e): e is [string, TrackedAcceptance & { since: string }] => e[1].since !== undefined)
+      .map(([k, v]) => [k, v.since]),
+  );
 }
 
 /** Everything the published rules assign right now, for the given repo content. Pure read: posts nothing. */

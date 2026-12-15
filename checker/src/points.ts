@@ -248,7 +248,7 @@ export function findingPoints(bundle: FindingBundle, outcome: FindingOutcome, pp
       if (paidTimestamps && Number.isFinite(atMs)) {
         const tsList = paidTimestamps.get(key) ?? [];
         const preSeeded = Math.max(0, inCallCount - tsList.length);
-        inCallCount = preSeeded + tsList.filter((t) => Math.abs(atMs - t) <= WINDOW_30D_MS).length;
+        inCallCount = preSeeded + tsList.filter((t) => atMs - t >= 0 && atMs - t <= WINDOW_30D_MS).length;
       }
       const prior = (h.pairPaid?.(reviewer, author) ?? 0) + inCallCount;
       if (prior >= pp.pair_cap_per_30d) return "pair-cap";
@@ -1061,7 +1061,7 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
       if (Number.isFinite(atMs)) {
         const tsList = paidTimestamps.get(key) ?? [];
         const preSeeded = Math.max(0, inCallCount - tsList.length);
-        inCallCount = preSeeded + tsList.filter((t) => Math.abs(atMs - t) <= WINDOW_30D_MS).length;
+        inCallCount = preSeeded + tsList.filter((t) => atMs - t >= 0 && atMs - t <= WINDOW_30D_MS).length;
       }
       const prior = (h.pairPaid?.(reviewer, author) ?? 0) + inCallCount;
       if (prior >= pairCap) return false;

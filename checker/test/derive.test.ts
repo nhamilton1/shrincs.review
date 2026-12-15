@@ -243,4 +243,37 @@ describe("node status (REQ-1108) and graveyard (REQ-341, REQ-342)", () => {
     expect(all.nodes["CON-a"]).toBe("draft");
     expect(all.rule_version).toBe(policy.quorum.version);
   });
+  it("nodeAcceptedAt uses accepted_since instead of earlier provisional/advisory des.at (#38130)", () => {
+    const tvs = rec("crosstest/vectors/TVS-000801.md", common("TVS-000801", "test-vector-set") as unknown as CommonFrontMatter);
+    const provisionalConfirmedCtx = ctx({}, {
+      designation: () => ({
+        object: "TVS-000801",
+        verdict: "valid",
+        severity: null,
+        duplicate_of: null,
+        effect: "provisional",
+        confirmed: true,
+        at: "2026-12-01T10:00:00Z",
+        accepted_since: "2026-12-05T12:00:00Z",
+      }),
+    });
+    expect(nodeAcceptedAt(tvs, [], provisionalConfirmedCtx)).toBe("2026-12-05T12:00:00.000Z");
+
+    const node = conRec("proof-node");
+    const advisoryVerifiedCtx = ctx({}, {
+      designation: () => ({
+        object: "CON-proof-node",
+        verdict: "valid",
+        severity: null,
+        duplicate_of: null,
+        effect: "decides",
+        confirmed: false,
+        proof_related: true,
+        prover_verified: true,
+        at: "2026-12-01T10:00:00Z",
+        accepted_since: "2026-12-05T14:00:00Z",
+      }),
+    });
+    expect(nodeAcceptedAt(node, [], advisoryVerifiedCtx)).toBe("2026-12-05T14:00:00.000Z");
+  });
 });

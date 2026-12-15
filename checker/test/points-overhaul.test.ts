@@ -553,4 +553,59 @@ describe("mission-aligned points overhaul & cash-prize hardening (points-9, stra
     expect(sameDayOut.state).toBe("refuted");
     expect(sameDayOut.designation?.overturned).toBe(true);
   });
+
+  it("uses a trailing 30-day pair-cap window so future-dated paidTimestamps do not retroactively cap earlier reviews (#38126)", () => {
+    // 1. findingPoints: 3 future-dated payouts (Dec 20, 21, 22) in paidTimestamps must NOT cap an earlier Dec 10 review.
+    const fEarly = findingData("FND-000990", { authors: [1], created: "2026-12-10" });
+    const rEarly = reviewRec("FND-000990", 2, "valid");
+    rEarly.data.created = "2026-12-10";
+    const rOther = reviewRec("FND-000990", 3, "valid");
+    rOther.data.created = "2026-12-10";
+    const bEarly = bundle(fEarly, [rEarly, rOther]);
+    const futureTs = [Date.parse("2026-12-20"), Date.parse("2026-12-21"), Date.parse("2026-12-22")];
+    const findingOut = findingPoints(
+      bEarly,
+      deriveFinding(bEarly, ctx()),
+      pp,
+      {
+        ctx: ctx(),
+        paidTimestamps: new Map([["2|1", [...futureTs]]]),
+      },
+      new Map([["2|1", 3]]),
+    );
+    expect(findingOut.filter((d) => d.person === 2 && d.event === "review-matched").map((d) => d.subject)).toEqual(["FND-000990"]);
+
+    // Trailing 30-day payouts (Dec 1, 2, 3) DO still cap the Dec 10 review.
+    const pastTs = [Date.parse("2026-12-01"), Date.parse("2026-12-02"), Date.parse("2026-12-03")];
+    const findingCapped = findingPoints(
+      bEarly,
+      deriveFinding(bEarly, ctx()),
+      pp,
+      {
+        ctx: ctx(),
+        paidTimestamps: new Map([["2|1", [...pastTs]]]),
+      },
+      new Map([["2|1", 3]]),
+    );
+    expect(findingCapped.filter((d) => d.person === 2 && d.event === "review-matched")).toEqual([]);
+
+    // 2. objectPoints: 3 future-dated payouts in paidTimestamps must NOT cap an earlier Dec 10 object review.
+    const tvs = rec(
+      "crosstest/vectors/TVS-000991.md",
+      common("TVS-000991", "test-vector-set", { authors: [1], created: "2026-12-10", targets: ["SPC-fxmss"] }) as unknown as CommonFrontMatter,
+    );
+    const revs = [objReview("TVS-000991", 8, "valid", "2026-12-10"), objReview("TVS-000991", 9, "valid", "2026-12-10")];
+    const objOut = objectPoints(emptyRepo({ nodes: [tvs], reviews: revs }), ctx(), pp, {
+      paidInCall: new Map([["8|1", 3]]),
+      paidTimestamps: new Map([["8|1", [...futureTs]]]),
+    });
+    expect(objOut.filter((d) => d.person === 8 && d.event === OBJECT_REVIEW_MATCHED_EVENT).map((d) => d.subject)).toEqual(["TVS-000991"]);
+
+    // Trailing 30-day payouts DO still cap the Dec 10 object review.
+    const objCapped = objectPoints(emptyRepo({ nodes: [tvs], reviews: revs }), ctx(), pp, {
+      paidInCall: new Map([["8|1", 3]]),
+      paidTimestamps: new Map([["8|1", [...pastTs]]]),
+    });
+    expect(objCapped.filter((d) => d.person === 8 && d.event === OBJECT_REVIEW_MATCHED_EVENT)).toEqual([]);
+  });
 });

@@ -252,6 +252,78 @@ describe("re-designation after an edit", () => {
     appendAudit(env.ctx.db, { at: "2026-12-11T12:00:00.000Z", actor: "operator:test", op: "auto-review.prover-verified", object: "CON-z", new_state: "prover-verified", request_id: "t", data: { at: "2026-12-11T12:00:00.000Z" } });
     expect(Object.fromEntries(acceptedSince(env.ctx))).toEqual({ "CON-x": "2026-12-11T10:00:00.000Z", "CON-y": "2026-12-10T10:00:00.000Z", "CON-z": "2026-12-11T12:00:00.000Z" });
   });
+
+  it("does not date provisional or advisory designations until auto-review.confirm / auto-review.prover-verified (#38130)", () => {
+    const env = makeEnv({ root: CONTENT, policy: CAPPED });
+    // Day 1: provisional deliverable designation (effect: "provisional", confidence: 0.6).
+    record(env.ctx, "TVS-000810", "2026-12-01T10:00:00.000Z", "valid", { effect: "provisional", confidence: 0.6 });
+    // Day 1: advisory + provisional designation.
+    record(env.ctx, "TVS-000811", "2026-12-01T10:00:00.000Z", "valid", { effect: "provisional", proof_related: true, confidence: 0.6 });
+    // Neither is accepted yet on Day 1.
+    expect(acceptedSince(env.ctx).has("TVS-000810")).toBe(false);
+    expect(acceptedSince(env.ctx).has("TVS-000811")).toBe(false);
+
+    // Day 3: prover-verified clears advisory on TVS-000811, but it still requires confirmation.
+    appendAudit(env.ctx.db, {
+      at: "2026-12-03T12:00:00.000Z",
+      actor: "operator:test",
+      op: "auto-review.prover-verified",
+      object: "TVS-000811",
+      new_state: "prover-verified",
+      request_id: "t",
+      data: { by: "operator:test", at: "2026-12-03T12:00:00.000Z", evidence: "ok" },
+    });
+    expect(acceptedSince(env.ctx).has("TVS-000811")).toBe(false);
+
+    // Day 5: maintainer confirms both -> acceptedSince is Day 5, not Day 1.
+    appendAudit(env.ctx.db, {
+      at: "2026-12-05T15:00:00.000Z",
+      actor: "operator:test",
+      op: "auto-review.confirm",
+      object: "TVS-000810",
+      prior_state: "provisional",
+      new_state: "confirmed",
+      request_id: "t",
+      data: { confirmed_by: "operator:test", confirmed_at: "2026-12-05T15:00:00.000Z" },
+    });
+    appendAudit(env.ctx.db, {
+      at: "2026-12-05T16:00:00.000Z",
+      actor: "operator:test",
+      op: "auto-review.confirm",
+      object: "TVS-000811",
+      prior_state: "provisional",
+      new_state: "confirmed",
+      request_id: "t",
+      data: { confirmed_by: "operator:test", confirmed_at: "2026-12-05T16:00:00.000Z" },
+    });
+    expect(acceptedSince(env.ctx).get("TVS-000810")).toBe("2026-12-05T15:00:00.000Z");
+    expect(acceptedSince(env.ctx).get("TVS-000811")).toBe("2026-12-05T16:00:00.000Z");
+
+    // End-to-end daily cap check: Day 1 is already at the graph daily cap; an advisory node designated on Day 1
+    // and prover-verified on Day 5 must settle on Day 5's fresh cap, not Day 1's exhausted cap.
+    const day1Nodes = Array.from({ length: 8 }, (_, i) => con(`cap${i}`, [A], 5));
+    day1Nodes.forEach((n, i) => record(env.ctx, n.data.id, `2026-12-01T10:0${i}:00.000Z`));
+    const delayed = con("delayed", [A], 5);
+    record(env.ctx, delayed.data.id, "2026-12-01T11:00:00.000Z", "valid", { proof_related: true });
+    run(env.ctx.db, "UPDATE designations SET proof_related = 1 WHERE object = ?", delayed.data.id);
+    const repo = withObjects({ nodes: [...day1Nodes, delayed] });
+    importRepo(env.ctx, "r-day1", "system:import", repo);
+    expect(total(env.ctx, A)).toBe(pp.graph_daily_cap);
+
+    // Day 5: prover-verified -> settles on Day 5 and pays in full (150 cp) instead of being capped on Day 1.
+    run(env.ctx.db, "UPDATE designations SET prover_verified_by = 'operator:test', prover_verified_at = '2026-12-05T12:00:00.000Z', prover_evidence = 'ok' WHERE object = ?", delayed.data.id);
+    appendAudit(env.ctx.db, {
+      at: "2026-12-05T12:00:00.000Z",
+      actor: "operator:test",
+      op: "auto-review.prover-verified",
+      object: delayed.data.id,
+      new_state: "prover-verified",
+      request_id: "t",
+      data: { by: "operator:test", at: "2026-12-05T12:00:00.000Z", evidence: "ok" },
+    });
+    settleLedger(env.ctx, repo, "r-day5");
+    expect(net(env.ctx)[`${A}|${delayed.data.id}`]).toBe(150);
+  });
 });
 
 describe("deliverables, other events and the finding path", () => {

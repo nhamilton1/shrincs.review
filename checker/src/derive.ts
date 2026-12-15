@@ -579,7 +579,10 @@ export function nodeAcceptedAt(
   if (dec && dec.status !== "accepted") return undefined;
   if (dec?.status === "accepted" && dec.at) candidates.push(acceptanceInstant(String(dec.at)));
   const des = ctx.designation?.(String(node.data.id));
-  if (des && designationNodeStatus(des) === "accepted") candidates.push(...[des.at, des.accepted_since].filter((x): x is string => typeof x === "string").map(acceptanceInstant));
+  if (des && designationNodeStatus(des) === "accepted") {
+    const desAt = des.accepted_since ?? des.at;
+    if (typeof desAt === "string") candidates.push(acceptanceInstant(desAt));
+  }
   const mine = reviews.filter((r) => r.data.subject === node.data.id);
   let disputed = false;
   if (mine.length > 0) {
