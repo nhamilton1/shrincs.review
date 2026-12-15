@@ -55,6 +55,11 @@ export interface GateInput {
   form?: PrForm;
   author: { tier: Tier; open_prs: number; maintainer: boolean; open_prs_limit?: number; unverified?: boolean };
   lease: LeaseVerification;
+  /**
+   * IDs reserved to the PR author (`GET /internal/ids/held`), used to enforce sequential-ID reservations on
+   * lease-free `proposal` (`p/...`) PRs (issue #36053). Undefined when not fetched or on an older API.
+   */
+  holder_reserved_ids?: string[];
   approvals: Approval[];
   /** Schema/link issues from `validate` on the merged tree, restricted to changed paths. */
   treeIssues: Issue[];
@@ -347,7 +352,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     {
       branch: input.pr.branch, title: input.pr.title, body: input.pr.body, commits: input.commits, files: input.files,
       form: input.form, taskKind: input.lease.task_kind, taskKindUnverified: input.lease.status === "unreachable",
-      filesIncomplete: input.filesIncomplete,
+      filesIncomplete: input.filesIncomplete, contents: input.contents,
     },
     policy,
   );
@@ -440,6 +445,16 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
       reasons.add("id-not-reserved");
       const prefix = u.id.split("-")[0] ?? "";
       notes.push(`id-not-reserved: ${u.id} is not reserved to lease ${input.lease.lease ?? "?"} or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"${prefix}","lease":"${input.lease.lease ?? "<LSE-id>"}"}, use the ID it returns for the record's file name and id, and push again.`);
+    }
+  } else if (kind === "proposal" && isRecordPr && input.holder_reserved_ids !== undefined) {
+    // Issue #36053: lease-free proposal PRs (`p/...`) adding sequential records (e.g. `tasks/TASK-*.md`,
+    // `leads/LEAD-*.md`) must reserve their IDs with `POST /api/v1/ids/reserve` too.
+    for (const u of unreservedRecordIds(input.files, input.contents, new Set(input.holder_reserved_ids))) {
+      const message = `${u.id} is not reserved to the pull request's author`;
+      errors.push({ path: u.path, rule: ID_NOT_RESERVED, message, level: "error" });
+      reasons.add("id-not-reserved");
+      const prefix = u.id.split("-")[0] ?? "";
+      notes.push(`id-not-reserved: ${u.id} is not reserved to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"${prefix}"}, use the ID it returns for the record's file name and id, and push again.`);
     }
   }
 

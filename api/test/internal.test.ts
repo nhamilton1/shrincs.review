@@ -214,3 +214,28 @@ describe("GET /internal/leases/reassignable", () => {
     expect(p3.leases.map((l) => l.id)).toEqual(ids.slice(1));
   });
 });
+
+describe("GET /internal/ids/held (issue #36053)", () => {
+  it("requires HMAC, validates holder, and returns all IDs reserved to the person", async () => {
+    const env = makeEnv();
+    expect((await env.app.request("/internal/ids/held?holder=901")).status).toBe(401);
+    expect((await env.internal("/internal/ids/held", undefined, { method: "GET" })).status).toBe(400);
+    expect((await env.internal("/internal/ids/held?holder=abc", undefined, { method: "GET" })).status).toBe(400);
+    expect((await env.internal("/internal/ids/held?holder=0", undefined, { method: "GET" })).status).toBe(400);
+
+    const t1 = await contributor(env, 901, "reserver1");
+    const t2 = await contributor(env, 902, "reserver2");
+
+    const empty = (await (await env.internal("/internal/ids/held?holder=901", undefined, { method: "GET" })).json()) as { holder: number; reserved_ids: string[] };
+    expect(empty).toEqual({ holder: 901, reserved_ids: [] });
+
+    const rTask = (await (await env.req("POST", "/api/v1/ids/reserve", { token: t1, body: { prefix: "TASK" } })).json()) as { ids: string[] };
+    const rLead = (await (await env.req("POST", "/api/v1/ids/reserve", { token: t1, body: { prefix: "LEAD" } })).json()) as { ids: string[] };
+    const rOther = (await (await env.req("POST", "/api/v1/ids/reserve", { token: t2, body: { prefix: "TASK" } })).json()) as { ids: string[] };
+
+    const held1 = (await (await env.internal("/internal/ids/held?holder=901", undefined, { method: "GET" })).json()) as { holder: number; reserved_ids: string[] };
+    expect(held1.holder).toBe(901);
+    expect(held1.reserved_ids).toEqual([rLead.ids[0]!, rTask.ids[0]!].sort());
+    expect(held1.reserved_ids).not.toContain(rOther.ids[0]!);
+  });
+});

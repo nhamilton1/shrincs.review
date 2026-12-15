@@ -13,7 +13,7 @@ import { parseBranch, parsePrForm, type CommitInput, type PrFile } from "../../.
 import type { TaskKind, Tier } from "../../../checker/src/model.ts";
 import { BudgetExhaustedError } from "../lib/github.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
-import { OPEN_PR_LIMIT_LABEL, evaluateGate, formatGateCloseComment, formatRecordPrCloseComment, waitsOnOthers, type Approval, type GateDecision, type LeaseVerification } from "./gate.ts";
+import { OPEN_PR_LIMIT_LABEL, evaluateGate, formatGateCloseComment, formatRecordPrCloseComment, unreservedRecordIds, waitsOnOthers, type Approval, type GateDecision, type LeaseVerification } from "./gate.ts";
 
 export const CHECK_NAME = "shrincs-gate";
 
@@ -81,6 +81,8 @@ function reservedFor(r: LeaseVerifyResponse): string[] | undefined {
 export interface TaskApiPort {
   /** GET /internal/leases/verify (HMAC). Throws when the API is unreachable. */
   verifyLease(q: { lease: string; holder: number; finding?: string }): Promise<LeaseVerifyResponse>;
+  /** GET /internal/ids/held (HMAC). Optional for backwards compatibility with older APIs and mocks. */
+  heldIds?(holder: number): Promise<{ holder: number; reserved_ids: string[] }>;
   /** POST /internal/events (HMAC). */
   postEvent(ev: Record<string, unknown>): Promise<void>;
   /** Contributor tier and open PR count, from the API's people/prs tables. Throws when unreachable. */
@@ -236,12 +238,26 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
   const authorEffectiveTier: Tier = maintainer && (author.tier === "T0" || author.tier === "T1" || author.tier === "T2") ? "T3" : author.tier;
   const tiers = authorUnverified ? undefined : new Map<number, Tier>([[pr.author_id, authorEffectiveTier]]);
   // Wait for the lease read even if tree resolution fails: no retry should outlive this evaluation.
-  const [lease, tree] = yield* Effect.all([
+  const needsHolderIds = parsedBranch?.kind === "proposal" && deps.api.heldIds !== undefined
+    && unreservedRecordIds(files, contents, new Set()).length > 0;
+  const [lease, held, tree] = yield* Effect.all([
     verify(deps, pr, contents),
+    needsHolderIds
+      ? Effect.result(port(() => deps.api.heldIds!(pr.author_id)))
+      : Effect.succeed(undefined),
     Effect.result(port(() => deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers))),
-  ], { concurrency: 2 });
+  ], { concurrency: 3 });
   if (Result.isFailure(tree)) return yield* Effect.fail(tree.failure);
   const treeIssues = tree.success;
+  let holderReservedIds: string[] | undefined;
+  let heldIdsUnverified = false;
+  if (held !== undefined) {
+    if (Result.isSuccess(held)) {
+      holderReservedIds = held.success.reserved_ids;
+    } else if ((held.failure as { status?: number } | undefined)?.status !== 404) {
+      heldIdsUnverified = true;
+    }
+  }
   const queueHeadChanged = event === "merge_group" && mergeGroupSha !== undefined && gh.queueHeadChanged !== undefined
     ? yield* port(() => gh.queueHeadChanged!(number, mergeGroupSha)) : false;
   const body = pr.body ?? "";
@@ -249,7 +265,9 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
     event,
     pr: { number, head_sha: pr.head_sha, branch: pr.head_ref, title: pr.title, body, author_id: pr.author_id, author_login: pr.author_login, draft: pr.draft },
     commits, files, filesIncomplete: pr.changed_files === undefined || files.length < pr.changed_files,
-    contents, ...(baseContents ? { baseContents } : {}), form: parsePrForm(body), author: { ...author, maintainer, unverified: authorUnverified }, lease, approvals, treeIssues,
+    contents, ...(baseContents ? { baseContents } : {}), form: parsePrForm(body), author: { ...author, maintainer, unverified: authorUnverified || heldIdsUnverified }, lease,
+    ...(holderReservedIds !== undefined ? { holder_reserved_ids: holderReservedIds } : {}),
+    approvals, treeIssues,
     sameRepository: pr.sameRepository,
     orchestratorBotUserId: deps.orchestratorBotUserId,
     queueHeadChanged,

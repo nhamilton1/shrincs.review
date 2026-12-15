@@ -13,7 +13,7 @@ import type { Issue } from "../src/issues.ts";
 import { loadRepo } from "../src/loader.ts";
 import { loadPolicy } from "../src/policy.ts";
 import { checkoutLayer, loadCheckout, loadPinData } from "../src/repo-load.ts";
-import { recordsWithKinds, streamChecksWhileLoading, validateContent } from "../src/validate.ts";
+import { compactFrontMatter, recordsWithKinds, streamChecksWhileLoading, validateContent } from "../src/validate.ts";
 import { COMMIT, ROOT, agent, conRec, findingData, pinRec, spcRec } from "./fixtures.ts";
 
 const roots: string[] = [];
@@ -125,4 +125,18 @@ it("parseFrontMatter still rejects duplicate keys, aliases and non-mapping roots
   expect(() => parseFrontMatter("---\nnested:\n  x: 1\n  x: 2\n---\nbody\n", "dup-nested.md")).toThrow(FrontMatterError);
   expect(() => parseFrontMatter("---\na: &ref [1]\nb: *ref\n---\nbody\n", "alias.md")).toThrow(FrontMatterError);
   expect(() => parseFrontMatter("---\n- a\n- b\n---\nbody\n", "seq.md")).toThrow(FrontMatterError);
+});
+
+it("compactFrontMatter preserves task on graveyard records (issue #36245)", () => {
+  const compacted = compactFrontMatter("graveyard", {
+    id: "GRV-000100",
+    type: "graveyard",
+    kind: "null-result",
+    subject: "SPC-x",
+    task: "TASK-900123",
+    lease: "LSE-000933",
+    what_was_tried: "long text to strip",
+  }) as Record<string, unknown>;
+  expect(compacted.task).toBe("TASK-900123");
+  expect(compacted.what_was_tried).toBeUndefined();
 });

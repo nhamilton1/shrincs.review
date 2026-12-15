@@ -48,6 +48,7 @@ export function presubmit(input: PresubmitInput, policy: Policy): PresubmitResul
   const r = checkPr({
     branch: input.branch, title: input.title, body: input.body, commits: input.commits, files: input.files,
     form: parsePrForm(input.body), taskKind: input.taskKind, taskKindUnverified: input.taskKind === undefined,
+    contents: input.contents,
   }, policy);
   errors.push(
     ...r.issues,

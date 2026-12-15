@@ -505,3 +505,65 @@ describe("shrincs-gate: cyber-guardrail disclosure and automatic PR flagging", (
     });
   });
 });
+
+describe("shrincs-gate: lease-free proposal ID reservations (issue #36053)", () => {
+  const proposal = (over: Partial<GateInput> = {}): GateInput => base({
+    pr: { ...base().pr, branch: "p/add-task", title: "proposal: add a task" },
+    commits: [{ sha: "c".repeat(40), message: "proposal: add a task\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n" }],
+    files: [{ path: "tasks/TASK-000200.md", status: "added", bytes: 500 }],
+    contents: { "tasks/TASK-000200.md": "---\nid: TASK-000200\ntype: task\n---\nbody\n" },
+    lease: { status: "none" },
+    approvals: [{ user_id: 1, tier: "T3", maintainer: true, involved: false }],
+    ...over,
+  });
+
+  it("fails with id-not-reserved (and stays open) when a proposal PR adds an unreserved TASK ID", () => {
+    const d = evaluateGate(proposal({ holder_reserved_ids: ["TASK-000199"] }), policy);
+    expect(d.conclusion).toBe("failure");
+    expect(d.reasons).toEqual(["id-not-reserved"]);
+    expect(d.close).toBeNull();
+    expect(d.issues).toEqual([{ path: "tasks/TASK-000200.md", rule: "gate.id-not-reserved" }]);
+    expect(d.notes).toEqual([
+      'id-not-reserved: TASK-000200 is not reserved to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"TASK"}, use the ID it returns for the record\'s file name and id, and push again.',
+    ]);
+  });
+
+  it("passes when the proposal PR's TASK ID is in holder_reserved_ids, or when holder_reserved_ids is undefined (older API)", () => {
+    expect(evaluateGate(proposal({ holder_reserved_ids: ["TASK-000200"] }), policy)).toMatchObject({ conclusion: "success", close: null });
+    expect(evaluateGate(proposal({ holder_reserved_ids: undefined }), policy)).toMatchObject({ conclusion: "success", close: null });
+  });
+
+  it("does not enforce id-not-reserved on maintainer (m/) platform PRs", () => {
+    const maint = base({
+      pr: { ...base().pr, branch: "m/add-tasks", title: "tasks: seed" },
+      commits: [{ sha: "c".repeat(40), message: "tasks: seed\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n" }],
+      files: [{ path: "tasks/TASK-000200.md", status: "added", bytes: 500 }],
+      contents: { "tasks/TASK-000200.md": "---\nid: TASK-000200\ntype: task\n---\nbody\n" },
+      lease: { status: "none" },
+      holder_reserved_ids: [],
+      approvals: [{ user_id: 1, tier: "T3", maintainer: true, involved: false }],
+    });
+    expect(evaluateGate(maint, policy).reasons).not.toContain("id-not-reserved");
+  });
+});
+
+describe("shrincs-gate: graveyard.task-required on TASK-900000+ (issue #36245)", () => {
+  const grvGen = (taskLine: string): GateInput => base({
+    pr: { ...base().pr, branch: "t/TASK-900123/933", title: "TASK-900123 lead-research: null result" },
+    commits: [{ sha: "c".repeat(40), message: "TASK-900123 lead-research: null result\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-900123\nSigned-off-by: A <a@users.noreply.github.com>\n" }],
+    files: [{ path: "graveyard/GRV-000057.md", status: "added", bytes: 500 }],
+    contents: { "graveyard/GRV-000057.md": `---\nid: GRV-000057\ntype: graveyard\nsubject: SPC-x\n${taskLine}---\nbody\n` },
+    lease: { status: "active", lease: "LSE-000933", task_kind: "lead-research", reserved_ids: ["GRV-000057"] },
+  });
+
+  it("fails with schema and graveyard.task-required (keeping PR open) when task: is missing, and passes when present", () => {
+    const bad = evaluateGate(grvGen(""), policy);
+    expect(bad.conclusion).toBe("failure");
+    expect(bad.reasons).toContain("schema");
+    expect(bad.close).toBeNull();
+    expect(bad.issues).toContainEqual({ path: "graveyard/GRV-000057.md", rule: "graveyard.task-required" });
+
+    const ok = evaluateGate(grvGen("task: TASK-900123\n"), policy);
+    expect(ok).toMatchObject({ conclusion: "success", close: null });
+  });
+});

@@ -19,6 +19,11 @@ export interface LeaseVerifyResult {
   holder_reserved_ids?: string[];
 }
 
+export interface HeldIdsResult {
+  holder: number;
+  reserved_ids: string[];
+}
+
 export interface QuotaRequest {
   job_id: string;
   person: number;

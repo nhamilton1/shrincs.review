@@ -263,3 +263,56 @@ describe("org-only tick (protocol F4, ADR 0018)", () => {
     expect(ORG_ONLY_TICK.test(tpl)).toBe(false);
   });
 });
+
+describe("graveyard.task-required for generated tasks TASK-900000+ (issue #36245)", () => {
+  const tick = "- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n";
+  const grvFile = { path: "graveyard/GRV-000100.md", status: "added" as const, bytes: 300 };
+  const baseGen = {
+    branch: "t/TASK-900123/42",
+    title: "TASK-900123 lead-research: null result on generated task",
+    body: tick,
+    commits: [{ message: msg("TASK-900123") }],
+    files: [grvFile],
+    taskKind: "lead-research" as const,
+  };
+
+  it("rejects a graveyard record on TASK-900000+ when front-matter task: is missing or mismatched", () => {
+    const missing = checkPr({
+      ...baseGen,
+      contents: { "graveyard/GRV-000100.md": "---\nid: GRV-000100\ntype: graveyard\nsubject: SPC-x\n---\nbody\n" },
+    }, policy);
+    expect(rules(missing.issues)).toContain("graveyard.task-required");
+
+    const mismatched = checkPr({
+      ...baseGen,
+      contents: { "graveyard/GRV-000100.md": "---\nid: GRV-000100\ntype: graveyard\nsubject: SPC-x\ntask: TASK-900999\n---\nbody\n" },
+    }, policy);
+    expect(rules(mismatched.issues)).toContain("graveyard.task-required");
+  });
+
+  it("passes when front-matter task: matches the generated task ID", () => {
+    const ok = checkPr({
+      ...baseGen,
+      contents: { "graveyard/GRV-000100.md": "---\nid: GRV-000100\ntype: graveyard\nsubject: SPC-x\ntask: TASK-900123\n---\nbody\n" },
+    }, policy);
+    expect(ok.issues).toEqual([]);
+  });
+
+  it("does not require task: on non-generated tasks (< TASK-900000) or removed files", () => {
+    const normal = checkPr({
+      ...baseGen,
+      branch: "t/TASK-000123/42",
+      title: "TASK-000123 lead-research: null result",
+      commits: [{ message: msg("TASK-000123") }],
+      contents: { "graveyard/GRV-000100.md": "---\nid: GRV-000100\ntype: graveyard\nsubject: SPC-x\n---\nbody\n" },
+    }, policy);
+    expect(rules(normal.issues)).not.toContain("graveyard.task-required");
+
+    const removed = checkPr({
+      ...baseGen,
+      files: [{ path: "graveyard/GRV-000100.md", status: "removed", bytes: 0 }],
+      contents: { "graveyard/GRV-000100.md": "---\nid: GRV-000100\ntype: graveyard\nsubject: SPC-x\n---\nbody\n" },
+    }, policy);
+    expect(rules(removed.issues)).not.toContain("graveyard.task-required");
+  });
+});

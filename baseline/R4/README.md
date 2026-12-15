@@ -18,7 +18,7 @@ Cut 2026-12-14 by owner decision ([ADR 0046](../../docs/adr/0046-libshrincs-prim
 
 | Lane | Pins | Priority | What cross-review covers at R4 |
 |---|---|---|---|
-| Spec & reference | `bip`, `bip-impl`, `bip-vectors`, `bip-pr` | **primary target** | Normative SHRINCS specification, Python reference algorithms and official test-vector fingerprints. |
+| Spec & reference | `bip`, `bip-impl`, `bip-vectors`, `bip-src` | **primary target** | Normative SHRINCS specification, Python reference algorithms and official test-vector fingerprints. |
 | Formal C + Rocq proofs | `libshrincs`, `libshrincs-tutorial`, `libshrincs-hgrind`, `libshrincs-full` | **Tier-1 primary target** | Adversarial audit of the 6 SSProve hash games and `KOTS_vc_game` non-adaptive model against vacuous/broken assumptions; 44-commit tutorial-vs-`main` drift; `86cfca6` (`PIN-R4-libshrincs`) vs `f6ec72b` (`PIN-R4-libshrincs-hgrind`) WOTS+C `H_grind` drift against R4; C vs C++ (`net-node`) vs Rust (`net-wallet`) vs Python (`bip-impl`) differential parity; C99 `[static restrict N]` / failure-buffer / `ctgrind` / CompCert-vs-GCC/Clang TCB boundaries; and cross-review of the 14 full-SHRINCS classical-ROM theorems in `PIN-R4-libshrincs-full` against `PIN-R4-sa` and `PIN-R4-sa-lean-1`/`2`. |
 | As deployed: node & wallet | `net-node`, `net-wallet`, `net-miniscript` | **Tier-1 / Tier-2** | Deployed `shrincsnet/bitcoin-dev` C++ verifier, `bdk-dev` Rust signer/state handling, and `rust-miniscript-dev` descriptors. |
 | Security analysis & Lean 4 | `sa`, `sa-lean-1`, `sa-lean-2` | primary analysis | Author-side analysis PDFs (classical ROM, QROM reprogramming, ITSR, undetectability) and unmerged Lean 4 drafts, cross-checked directly against `libshrincs` Rocq/SSProve. |

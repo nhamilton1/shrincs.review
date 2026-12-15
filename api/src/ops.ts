@@ -1,6 +1,6 @@
 // Profile, reports, ledger, admin controls, badge actions and internal (HMAC) operations.
 import { applyResult } from "./autoreview.ts";
-import type { LeaseVerifyResult, QuotaResult } from "@shrincs/checker/internal-dto";
+import type { HeldIdsResult, LeaseVerifyResult, QuotaResult } from "@shrincs/checker/internal-dto";
 import { verifyInternal } from "@shrincs/checker/internal-hmac";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
@@ -1019,4 +1019,21 @@ export function verifyLease(ctx: Ctx, q: { lease?: string; holder?: string; find
     reason = "finding-id-not-reserved";
   }
   return { lease: l.id, valid, reason, state: l.state, in_grace: effectiveGrace, holder: l.holder, holder_tier: holderTier, kind: l.kind, task: l.task, reserved_ids: reserved, holder_reserved_ids: holderReserved };
+}
+
+/** Issue #36053: IDs reserved to a person under any lease or none (`POST /api/v1/ids/reserve`), for lease-free PRs. */
+export function heldIds(ctx: Ctx, q: { holder?: string }): HeldIdsResult {
+  const holder = Number(q.holder);
+  if (!q.holder || !/^\d+$/.test(q.holder) || !Number.isSafeInteger(holder) || holder <= 0) {
+    throw new ApiError("invalid-input", "holder");
+  }
+  const reserved = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ id: string }>`SELECT id FROM lease_ids WHERE person = ${holder} ORDER BY id`;
+      return rows.map((r) => r.id);
+    }),
+  );
+  return { holder, reserved_ids: reserved };
 }

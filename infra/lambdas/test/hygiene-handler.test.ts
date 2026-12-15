@@ -698,6 +698,72 @@ describe("hygiene passes the reserved IDs to the gate (issue 1166)", () => {
   });
 });
 
+describe("hygiene fetches author-held ID reservations on proposal PRs (issue #36053)", () => {
+  const output = (c: unknown) => (c as { output: { summary: string } }).output.summary;
+  const proposalPr = (heldIds: TaskApiPort["heldIds"]) => {
+    const asked: number[] = [];
+    const f = fake({
+      pr: {
+        head_ref: "p/new-task",
+        title: "proposal: add a task",
+        body: "Proposal body\n\n- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n",
+      },
+      gh: {
+        listCommits: async () => [{ sha: "c".repeat(40), message: "proposal: add a task\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n" }],
+        listFiles: async () => [{ path: "tasks/TASK-000200.md", status: "added", bytes: 400 }],
+        readFile: async (_sha, path) => (path === "tasks/TASK-000200.md" ? "---\nid: TASK-000200\ntype: task\n---\nbody\n" : undefined),
+        listApprovals: async () => [{ user_id: 99 }],
+        isMaintainer: async (id) => id === 99,
+      },
+      api: {
+        approvers: async () => [{ user_id: 99, tier: "T3", involved: false }],
+        heldIds: heldIds
+          ? async (holder) => {
+              asked.push(holder);
+              return heldIds(holder);
+            }
+          : undefined,
+      },
+    });
+    return { ...f, asked };
+  };
+
+  it("fails with id-not-reserved (without closing) when TASK ID is not held by the author", async () => {
+    const { deps, calls, asked } = proposalPr(async (holder) => ({ holder, reserved_ids: ["TASK-000199"] }));
+    await handleHygiene(ev(), deps);
+    expect(asked).toEqual([42]);
+    expect(calls.checks[0]).toMatchObject({ conclusion: "failure" });
+    expect(output(calls.checks[0])).toContain("reasons: id-not-reserved");
+    expect(output(calls.checks[0])).toContain('- gate.id-not-reserved "tasks/TASK-000200.md"');
+    expect(calls.closed).toEqual([]);
+  });
+
+  it("passes when the author holds the reserved TASK ID", async () => {
+    const { deps, calls, asked } = proposalPr(async (holder) => ({ holder, reserved_ids: ["TASK-000200"] }));
+    await handleHygiene(ev(), deps);
+    expect(asked).toEqual([42]);
+    expect(calls.checks[0]).toMatchObject({ conclusion: "success" });
+    expect(calls.closed).toEqual([]);
+  });
+
+  it("skips cleanly on 404 (older API) and marks lease-unverified on transient outage", async () => {
+    const older = proposalPr(async () => {
+      const err = Object.assign(new Error("not found"), { status: 404 });
+      throw err;
+    });
+    await handleHygiene(ev(), older.deps);
+    expect(older.calls.checks[0]).toMatchObject({ conclusion: "success" });
+    expect(older.calls.labels[0]).not.toMatchObject({ add: expect.arrayContaining(["hygiene:lease-unverified"]) });
+
+    const outage = proposalPr(async () => {
+      throw new Error("timeout");
+    });
+    await handleHygiene(ev(), outage.deps);
+    expect(outage.calls.closed).toEqual([]);
+    expect(outage.calls.labels[0]).toMatchObject({ add: expect.arrayContaining(["hygiene:lease-unverified"]) });
+  });
+});
+
 describe("what the Task API hears about a PR's checks (issues 4539, 16785, 17658)", () => {
   const review = (): NormalizedEvent => ({
     kind: "pull_request_review.submitted", delivery: "d-rev", repo: "example/repo", sender: { id: 77, login: "rev" },

@@ -11,6 +11,7 @@ import * as Schedule from "effect/Schedule";
 import type {
   ApproverInvolvementRequest,
   ApproverInvolvementResult,
+  HeldIdsResult,
   LeaseVerifyResult,
   OrchestratorCredentialResponse,
   QuotaRequest,
@@ -219,6 +220,16 @@ export class TaskApiClient {
     })).data;
   });
 
+  private readonly runHeldIds = Effect.fn("TaskApiClient.heldIds")(function* (
+    self: TaskApiClient,
+    holder: number,
+  ): Effect.fn.Return<HeldIdsResult, TaskApiClientError> {
+    return (yield* self.callEffect<HeldIdsResult>("GET", "/internal/ids/held", {
+      query: { holder },
+      idempotent: true,
+    })).data;
+  });
+
   private readonly runPeople = Effect.fn("TaskApiClient.people")(function* (
     self: TaskApiClient,
   ): Effect.fn.Return<{ people?: unknown[] }, TaskApiClientError> {
@@ -342,6 +353,16 @@ export class TaskApiClient {
   /** GET /internal/leases/verify. */
   verifyLease(q: { lease: string; holder: number; finding?: string }): Promise<LeaseVerifyResult> {
     return runHttpClient(this.verifyLeaseEffect(q));
+  }
+
+  /** GET /internal/ids/held (Effect). */
+  heldIdsEffect(holder: number): Effect.Effect<HeldIdsResult, TaskApiClientError> {
+    return this.runHeldIds(this, holder);
+  }
+
+  /** GET /internal/ids/held. */
+  heldIds(holder: number): Promise<HeldIdsResult> {
+    return runHttpClient(this.heldIdsEffect(holder));
   }
 
   /** GET /internal/people (Effect; HMAC-signed lightweight people list, avoiding the full /api/v1/snapshot payload). */

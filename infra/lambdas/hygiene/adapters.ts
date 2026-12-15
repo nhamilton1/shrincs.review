@@ -1042,6 +1042,9 @@ export function makeTaskApiPort(api: TaskApiClient, gh: GitHubClient, people: Pe
     async verifyLease(q) {
       return verifyLeasePatiently(() => api.verifyLease(q), sleep);
     },
+    async heldIds(holder) {
+      return verifyLeasePatiently(() => api.heldIds(holder), sleep);
+    },
     postEvent: (ev) => Effect.runPromise(postEventEffect(ev)),
     person: (id) => runHttpClient(personEffect(id)),
     approvers: (pr, ids, subject) => runHttpClient(approversEffect(pr, ids, subject)),

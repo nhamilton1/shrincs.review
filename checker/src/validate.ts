@@ -174,7 +174,7 @@ const EMPTY_PRECHECKED: PrecheckedRecord = {
  * checkNodePinCitations) so cross-record checks keep only what they actually inspect. Must only be called after
  * per-record checks finish.
  */
-function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unknown> {
+export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unknown> {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return raw as Record<string, unknown>;
   if (kind === "person" || kind === "withdrawal") return {};
   if (kind === "baseline-pin") return raw as Record<string, unknown>;
@@ -276,6 +276,7 @@ function compactFrontMatter(kind: RecordKind, raw: unknown): Record<string, unkn
       copy("targets");
       copy("pins");
       copy("lease");
+      copy("task");
       copy("promoted_to_finding");
       copy("created");
       break;
