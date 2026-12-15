@@ -126,8 +126,10 @@ describe("MCP transport and handshake", () => {
   });
 });
 
+const sharedRealEnv = makeEnv({ root: REAL_ROOT });
+
 describe("MCP tools on the real repo", () => {
-  const env = makeEnv({ root: REAL_ROOT });
+  const env = sharedRealEnv;
 
   it("every representative call succeeds and stays under the size cap", async () => {
     for (const [name, args] of CALLS) {
@@ -318,8 +320,7 @@ describe("MCP serves public data only", () => {
     expect(r.issues.some((i) => i.rule.startsWith("schema."))).toBe(true);
     const malformed = (await call(env, "validate_draft", { path: "leads/LEAD-000124.md", content: "no front matter" })).data as { issues: { rule: string }[] };
     expect(malformed.issues[0]?.rule).toBe("frontmatter.malformed");
-    const realEnv = makeEnv({ root: REAL_ROOT });
-    const ok = (await call(realEnv, "validate_draft", { path: "findings/FND-000004/finding.md", content: readFileSync(join(REAL_ROOT, "findings/FND-000004/finding.md"), "utf8") })).data as { kind: string; ok: boolean; issues: { rule: string; level: string }[] };
+    const ok = (await call(sharedRealEnv, "validate_draft", { path: "findings/FND-000004/finding.md", content: readFileSync(join(REAL_ROOT, "findings/FND-000004/finding.md"), "utf8") })).data as { kind: string; ok: boolean; issues: { rule: string; level: string }[] };
     expect(ok.kind).toBe("finding");
     expect(ok.issues.filter((i) => i.level === "error")).toEqual([]);
     expect((await call(env, "validate_draft", { path: "README.md", content: draft })).error?.code).toBe(-32602);
@@ -402,7 +403,7 @@ describe("MCP serves public data only", () => {
   });
 
   it("validate_draft checks pin citations without false blob mismatches on valid pins", async () => {
-    const env = makeEnv({ root: REAL_ROOT });
+    const env = sharedRealEnv;
     const base = readFileSync(join(REAL_ROOT, "findings/FND-000004/finding.md"), "utf8");
 
     const rValid = (await call(env, "validate_draft", { path: "findings/FND-000004/finding.md", content: base })).data as { ok: boolean; issues: { level: string; rule: string }[] };
@@ -587,7 +588,7 @@ describe("tool registry", () => {
 
 describe("post-deploy smoke against the real app", () => {
   it("scripts/smoke mcpChecks pass against the API's MCP route", async () => {
-    const env = makeEnv({ root: REAL_ROOT });
+    const env = sharedRealEnv;
     const f = ((url: string, init?: RequestInit) => env.app.request(new URL(url).pathname, init)) as unknown as typeof fetch;
     const r = await Effect.runPromise(mcpChecks({ base: "https://shrincs.review" }).pipe(Effect.provide(SmokeRuntime.testLayer({ fetch: f }))));
     expect(r.filter((c) => !c.ok)).toEqual([]);

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { computeRealRepoCacheKey, resolveSharedCacheRoot } from "./real-repo-cache.ts";
+import { computeRealRepoCacheKey, resolveSharedCacheRoot } from "./real-repo-cache-key.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..", "..");
 

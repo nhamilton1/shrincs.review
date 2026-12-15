@@ -6,7 +6,7 @@ import { loadPolicy, loadRepo, type Policy, type RepoContent } from "@shrincs/ch
 import { signInternal } from "@shrincs/checker/internal-hmac";
 import type { Console } from "effect";
 import { afterAll, onTestFinished, TestRunner } from "vitest";
-import { isRealRepoCacheReady, readReadyRealRepoCache, type ReadyRealRepoCache } from "../../scripts/test/real-repo-cache.ts";
+import { isRealRepoCacheReady, readReadyRealRepoCache, type ReadyRealRepoCache } from "../../scripts/test/real-repo-cache-key.ts";
 import { createApp, type App } from "../src/app.ts";
 import type { AutoReviewRuntime } from "../src/autoreview.ts";
 import { defaultConfig, type ApiConfig } from "../src/context.ts";
@@ -153,7 +153,22 @@ function registerFixtureCleanup(cleanup: () => Promise<void>): void {
 }
 
 /** Vitest releases the fixture automatically. Standalone callers await env.app.dispose() before closing env.ctx.db. */
+const CONTENT_FIXTURE = resolve(REAL_ROOT, "tests", "fixtures", "content");
 let cachedRealRepo: RepoContent | undefined;
+let cachedFixtureRepo: RepoContent | undefined;
+let cachedContentFixtureRepo: RepoContent | undefined;
+
+function getFixtureRepo(root: string): RepoContent | undefined {
+  if (root === FIXTURE) {
+    cachedFixtureRepo ??= loadRepo(FIXTURE);
+    return structuredClone(cachedFixtureRepo);
+  }
+  if (root === CONTENT_FIXTURE) {
+    cachedContentFixtureRepo ??= loadRepo(CONTENT_FIXTURE);
+    return structuredClone(cachedContentFixtureRepo);
+  }
+  return undefined;
+}
 
 function resolveRealRepoCache(): ReadyRealRepoCache | null {
   const cacheDir = process.env.SHRINCS_VITEST_CACHE_DIR;
@@ -215,7 +230,12 @@ export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => n
     secrets: { internalHmacKey: hmacKey, addressHashKey: randomBytes(16).toString("hex"), botRequestKey: randomBytes(16).toString("hex") },
     random: opts.random ?? (() => 0),
     policy: opts.policy ?? structuredClone(POLICY),
-    ...(repoRoot === REAL_ROOT ? { repo: getRealRepo(), skipStartupImport } : {}),
+    ...(repoRoot === REAL_ROOT
+      ? { repo: getRealRepo(), skipStartupImport }
+      : (() => {
+          const fixtureRepo = getFixtureRepo(repoRoot);
+          return fixtureRepo ? { repo: fixtureRepo } : {};
+        })()),
     ...(opts.autoReview ? { autoReview: opts.autoReview } : {}),
     ...(opts.pullReader ? { pullReader: opts.pullReader } : {}),
     ...(opts.console ? { console: opts.console } : {}),

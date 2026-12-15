@@ -40,6 +40,13 @@ function resolveMaxWorkers(): number {
     : Math.min(2, availableParallelism());
 }
 
+// Keep V8 worker heaps compact so forked workers run incremental GC instead of growing toward Node's 4 GB default.
+const STANDARD_WORKER_EXEC_ARGV = ["--max-old-space-size=512", "--max-semi-space-size=8"];
+const REAL_REPO_WORKER_EXEC_ARGV = [
+  process.env.SHRINCS_FULL_REAL_REPO_TESTS === "1" ? "--max-old-space-size=2048" : "--max-old-space-size=512",
+  "--max-semi-space-size=8",
+];
+
 export default defineConfig({
   test: {
     globalSetup: ["scripts/test/vitest-global-setup.ts"],
@@ -52,6 +59,7 @@ export default defineConfig({
           name: "fast",
           pool: "forks",
           isolate: false,
+          execArgv: STANDARD_WORKER_EXEC_ARGV,
           include: ALL_INCLUDES,
           exclude: [...ISOLATED_SUITES, ...REAL_REPO_SUITES],
         },
@@ -62,6 +70,7 @@ export default defineConfig({
           name: "isolated",
           pool: "forks",
           isolate: true,
+          execArgv: STANDARD_WORKER_EXEC_ARGV,
           include: ISOLATED_SUITES,
         },
       },
@@ -73,6 +82,7 @@ export default defineConfig({
           isolate: false,
           maxWorkers: 1,
           fileParallelism: false,
+          execArgv: REAL_REPO_WORKER_EXEC_ARGV,
           sequence: { groupOrder: 1 },
           globalSetup: ["scripts/test/vitest-real-repo-setup.ts"],
           include: REAL_REPO_SUITES,

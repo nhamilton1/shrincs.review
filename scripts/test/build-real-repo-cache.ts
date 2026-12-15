@@ -9,7 +9,7 @@ import { createApp } from "../../api/src/app.ts";
 import { defaultConfig } from "../../api/src/context.ts";
 import { openDb } from "../../api/src/db.ts";
 import { FakeClock, FakeGitHub, POLICY, REAL_ROOT } from "../../api/test/helpers.ts";
-import { CACHE_FORMAT_VERSION, isProcessAlive, type CacheManifest } from "./real-repo-cache.ts";
+import { CACHE_FORMAT_VERSION, isProcessAlive, type CacheManifest } from "./real-repo-cache-key.ts";
 
 const cacheDir = process.argv[2];
 if (!cacheDir) {
