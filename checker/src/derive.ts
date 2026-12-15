@@ -760,9 +760,13 @@ export function supersessions(repo: RepoContent, ctx?: DeriveContext): Map<strin
   for (const r of [...repo.nodes, ...repo.graveyard] as RecordFile<CommonFrontMatter>[]) {
     if (typeof r.data.id === "string" && targetIds.has(r.data.id)) authorsById.set(r.data.id, r.data.authors ?? []);
   }
+  // "Share" means the superseding record's first author, the one the gate ties to the pull request author, is an
+  // author of the target. Later entries of `authors` are written by the submitter with no consent from the people
+  // named, so listing a target's author there must not unlock deprecating that person's record.
   const sharesAuthor = (n: RecordFile<CommonFrontMatter>, target: string) => {
     const targetAuthors = authorsById.get(target);
-    return targetAuthors === undefined || (n.data.authors ?? []).some((a) => targetAuthors.includes(a));
+    const submitter = n.data.authors?.[0];
+    return targetAuthors === undefined || (submitter !== undefined && targetAuthors.includes(submitter));
   };
   const m = new Map<string, string[]>();
   for (const n of declaring) {

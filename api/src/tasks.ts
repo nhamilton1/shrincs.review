@@ -1157,6 +1157,19 @@ function answerIndex(repo: RepoContent): AnswerIndex {
   return idx;
 }
 
+/**
+ * Whether a record that names a lease of `taskId` in its `lease` field answers that task. A record that names the
+ * task itself does (the gate ties a new record's `task` to its branch). One that names another task does not. One
+ * that names no task (an unsolicited finding, or an older record) does only when the lease's holder is one of its
+ * authors: `lease` is front matter no gate ties to the pull request author, so without this anyone could name a
+ * lease on any open task and have that task retired as answered.
+ */
+function leaseRecordAnswers(idx: AnswerIndex, record: string, taskId: string, holder: number): boolean {
+  const explicit = idx.taskOf.get(record);
+  if (explicit) return explicit === taskId;
+  return (idx.authorsOf.get(record) ?? []).includes(holder);
+}
+
 /** Lease recorded on a merged repo record, if any. Used to distinguish a holder's own answer from another's. */
 export function answerRecordLease(ctx: Ctx, recordId: string): string | null {
   return ctx.repo ? (answerIndex(ctx.repo).leaseOf.get(recordId) ?? null) : null;
@@ -1388,10 +1401,9 @@ export function answerOf(ctx: Ctx, t: Pick<TaskRow, "id" | "kind">): Answer | nu
   if (!answerableKinds(ctx).includes(t.kind)) return null;
   const idx = ctx.repo ? answerIndex(ctx.repo) : null;
   const records = new Set<string>(idx?.byTask.get(t.id) ?? []);
-  for (const { id } of readAll<{ id: string }>(ctx.db, (sql) => sql`SELECT id FROM leases WHERE task = ${t.id}`)) {
+  for (const { id, holder } of readAll<{ id: string; holder: number }>(ctx.db, (sql) => sql`SELECT id, holder FROM leases WHERE task = ${t.id}`)) {
     for (const r of idx?.byLease.get(id) ?? []) {
-      const explicit = idx?.taskOf.get(r);
-      if (!explicit || explicit === t.id) records.add(r);
+      if (idx && leaseRecordAnswers(idx, r, t.id, holder)) records.add(r);
     }
   }
   const leases = new Set<string>();
@@ -1459,15 +1471,14 @@ export function answeredOrPendingTaskIds(ctx: Ctx): { answered: Set<string>; pen
     for (const tid of idx.byTask.keys()) answered.add(tid);
     if (idx.byLease.size > 0) {
       const leaseIdsJson = JSON.stringify([...idx.byLease.keys()]);
-      for (const r of readAll<{ id: string; task: string }>(
+      for (const r of readAll<{ id: string; task: string; holder: number }>(
         ctx.db,
-        (sql) => sql`SELECT id, task FROM leases WHERE id IN (SELECT value FROM json_each(${leaseIdsJson}))`,
+        (sql) => sql`SELECT id, task, holder FROM leases WHERE id IN (SELECT value FROM json_each(${leaseIdsJson}))`,
       )) {
         const recs = idx.byLease.get(r.id);
         if (!recs) continue;
         for (const rec of recs) {
-          const explicit = idx.taskOf.get(rec);
-          if (!explicit || explicit === r.task) { answered.add(r.task); break; }
+          if (leaseRecordAnswers(idx, rec, r.task, r.holder)) { answered.add(r.task); break; }
         }
       }
     }

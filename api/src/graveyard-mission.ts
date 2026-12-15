@@ -1376,8 +1376,14 @@ export function settleMisalignmentRepoDeliverables(ctx: Ctx, repo: RepoContent, 
     let lease: LeaseRow | undefined = leaseId ? leaseRow(ctx, leaseId) : undefined;
     const mis = (lease ? byTask.get(lease.task) : undefined) ?? (taskId ? byTask.get(taskId) : undefined);
     if (!mis || mis.state !== "verifying") return;
-    if (!lease && authors.length > 0) {
-      const firstAuthor = authors[0]!;
+    // `lease:` and `task:` are front matter any contributor can write, and the gate only ties the branch lease to
+    // the pull request author. So the vote counts only for the record's first author (the gate enforces
+    // `authors[0] === pr.author_id`), under that author's own lease on this misalignment's verification task.
+    // Otherwise a record naming someone else's lease would cast that contributor's vote.
+    const firstAuthor = authors[0];
+    if (firstAuthor === undefined) return;
+    if (lease && (lease.task !== mis.task_id || lease.holder !== firstAuthor)) lease = undefined;
+    if (!lease) {
       lease = queryOne<LeaseRow>(
         ctx.db,
         (sql) => sql`SELECT * FROM leases WHERE task = ${mis.task_id} AND holder = ${firstAuthor} AND state IN ('active', 'fulfilled') ORDER BY id DESC LIMIT 1`,
@@ -1501,15 +1507,15 @@ export function misalignmentFindingOriginCredit(
         SELECT id, grv_id, task_id FROM misalignments WHERE state = 'promoted' ORDER BY id
       `;
       const byTaskMap = new Map<string, string>();
-      const byLeaseMap = new Map<string, string>();
+      const byLeaseMap = new Map<string, { grvId: string; holder: number }>();
       const byCheckRecordMap = new Map<string, { grvId: string; leaseId: string }>();
       const promotedGrvIdSet = new Set<string>();
       for (const m of promotedRows) {
         promotedGrvIdSet.add(m.grv_id);
         byTaskMap.set(m.task_id, m.grv_id);
-        const leases = yield* sql<{ id: string }>`SELECT id FROM leases WHERE task = ${m.task_id}`;
+        const leases = yield* sql<{ id: string; holder: number }>`SELECT id, holder FROM leases WHERE task = ${m.task_id}`;
         for (const l of leases) {
-          byLeaseMap.set(l.id, m.grv_id);
+          byLeaseMap.set(l.id, { grvId: m.grv_id, holder: l.holder });
         }
         const checks = yield* sql<{ record_id: string; lease_id: string }>`
           SELECT record_id, lease_id FROM misalignment_checks
@@ -1589,12 +1595,17 @@ export function misalignmentFindingOriginCredit(
       .find((t): t is string => typeof t === "string" && promotedGrvIds.has(t) && sharesConcreteAnchor(f, t));
     // A check's record_id is chosen by the verifier, so it only links a finding to the check's misalignment when the
     // finding itself corroborates it: it cites the verifier's lease, or shares a concrete anchor with the GRV record.
+    // `lease:` is front matter the finder writes and no gate ties it to them, so it links the finding to a
+    // misalignment only when the lease's holder is one of the finding's authors. Otherwise a finder could name any
+    // lease of a promoted misalignment and choose which graveyard author is paid origin credit.
+    const citedLease = typeof f.lease === "string" ? byLease.get(f.lease) : undefined;
+    const ownLease = citedLease && (f.authors ?? []).includes(citedLease.holder) ? citedLease : undefined;
     const checkRecord = byCheckRecord.get(f.id);
-    const checkHit = checkRecord && (f.lease === checkRecord.leaseId || sharesConcreteAnchor(f, checkRecord.grvId))
+    const checkHit = checkRecord && ((ownLease !== undefined && f.lease === checkRecord.leaseId) || sharesConcreteAnchor(f, checkRecord.grvId))
       ? checkRecord.grvId
       : undefined;
     const grvId =
-      (typeof f.lease === "string" ? byLease.get(f.lease) : undefined)
+      ownLease?.grvId
       ?? (typeof f.task === "string" ? byTask.get(f.task) : undefined)
       ?? checkHit
       ?? byAmnestyFinding.get(f.id)

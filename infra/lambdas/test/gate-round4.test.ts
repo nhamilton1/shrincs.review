@@ -2,7 +2,7 @@
 // promoted_to_finding, and amendments that may not move a finding's task or lease.
 import { describe, expect, it } from "vitest";
 import { loadPolicy } from "../../../checker/src/policy.ts";
-import { AUTHOR_CHECK_PR_NUMBER_MIN, evaluateGate, type GateInput } from "../hygiene/gate.ts";
+import { AUTHOR_CHECK_PR_NUMBER_MIN, MAX_RECORD_AUTHORS, evaluateGate, type GateInput } from "../hygiene/gate.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
 const NOW = "2026-12-15T12:00:00Z";
@@ -101,5 +101,21 @@ describe("gate round 4: amendments may not move a finding's task or lease", () =
   });
   it("control: a body-only amendment passes the metadata check", () => {
     expect(rules(amend(clarified), FND)).not.toContain("gate.immutable-metadata");
+  });
+});
+
+describe("gate: a new record cannot list the reviewer pool as its authors", () => {
+  const NEW = "graveyard/GRV-000058.md";
+  const withAuthors = (ids: number[]) =>
+    `---\nid: GRV-000058\ntype: graveyard\nkind: null-result\nsubject: ${TASK}\nauthors: [${ids.join(", ")}]\ncreated: 2026-12-15\n---\nbody\n`;
+  const addGrv = (ids: number[]) => leadPr(100, [{ path: NEW, status: "added", bytes: 300 }], { [NEW]: withAuthors(ids) }, {});
+
+  it("refuses more authors than the cap", () => {
+    const ids = Array.from({ length: MAX_RECORD_AUTHORS + 1 }, (_, i) => 100 + i);
+    expect(rules(addGrv(ids), NEW)).toContain("gate.too-many-authors");
+  });
+  it("control: a record at the cap passes it", () => {
+    const ids = Array.from({ length: MAX_RECORD_AUTHORS }, (_, i) => 100 + i);
+    expect(rules(addGrv(ids), NEW)).not.toContain("gate.too-many-authors");
   });
 });

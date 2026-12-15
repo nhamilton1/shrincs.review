@@ -48,8 +48,11 @@ describe("supersessions need a shared author (derive.ts)", () => {
   it("an accepted node does not deprecate another author's accepted node", () => {
     expect(supersessions(emptyRepo({ nodes: nodes([2]), decisions: decisions() }), ctx()).has("CON-old")).toBe(false);
   });
-  it("control: it does when the two share an author", () => {
-    expect(supersessions(emptyRepo({ nodes: nodes([2, 1]), decisions: decisions() }), ctx()).get("CON-old")).toEqual(["CON-new"]);
+  it("control: it does when its first author is an author of the target", () => {
+    expect(supersessions(emptyRepo({ nodes: nodes([1, 2]), decisions: decisions() }), ctx()).get("CON-old")).toEqual(["CON-new"]);
+  });
+  it("listing the target's author as a co-author does not unlock it: only the first author is tied to the pull request", () => {
+    expect(supersessions(emptyRepo({ nodes: nodes([2, 1]), decisions: decisions() }), ctx()).has("CON-old")).toBe(false);
   });
 });
 

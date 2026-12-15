@@ -14,7 +14,7 @@ import { get, openDb } from "../src/db.ts";
 import { isDirected } from "../src/leases.ts";
 import { reassign } from "../src/ops.ts";
 import { rebuildFromAudit } from "../src/snapshot.ts";
-import { ANSWERED_RETIRED, ANSWER_REVERTED, answerOf, hasPendingAnswer, importRepo, liveState, taskRow, type TaskRow } from "../src/tasks.ts";
+import { ANSWERED_RETIRED, ANSWER_REVERTED, answerOf, answeredOrPendingTaskIds, hasPendingAnswer, importRepo, liveState, taskRow, type TaskRow } from "../src/tasks.ts";
 import { AGENT, FIXTURE, MIN, POLICY, makeEnv, type TestEnv } from "./helpers.ts";
 
 const profile = { capability: { tracks: ["cryptography", "engineering", "general"], tools: ["python"] } };
@@ -186,8 +186,18 @@ describe("2. a question answered by a merged deliverable is not directed", () =>
     task(env, { id: "TASK-009851" });
     const a = await contributor(env, 9_400_151);
     const lease = await claim(env, a, "TASK-009851");
-    env.ctx.repo = { ...base, graveyard: [grv(902, "CON-something", lease)] };
+    const byHolder = (authors: number[]): RecordFile<GraveyardFrontMatter> => {
+      const g = grv(902, "CON-something", lease);
+      return { ...g, data: { ...g.data, authors } as GraveyardFrontMatter };
+    };
+    env.ctx.repo = { ...base, graveyard: [byHolder([9_400_151])] };
     expect(answerOf(env.ctx, row(env, "TASK-009851"))).toMatchObject({ records: ["GRV-000902"], leases: [lease] });
+    expect(answeredOrPendingTaskIds(env.ctx).answered.has("TASK-009851")).toBe(true);
+    // `lease:` is front matter anyone can write: a record by someone else that names this lease (and no task)
+    // does not answer the task, so it cannot retire another contributor's open question.
+    env.ctx.repo = { ...base, graveyard: [byHolder([ASKER + 99])] };
+    expect(answerOf(env.ctx, row(env, "TASK-009851"))).toBeNull();
+    expect(answeredOrPendingTaskIds(env.ctx).answered.has("TASK-009851")).toBe(false);
     const finding = (withdrawn: boolean): FindingBundle => ({
       dir: "findings/FND-000903", reviews: [], decisions: [], evidence: [],
       finding: { path: "findings/FND-000903/finding.md", body: "", data: { id: "FND-000903", task: "TASK-009851", lease } as never },

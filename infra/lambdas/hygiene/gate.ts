@@ -117,6 +117,8 @@ export const GUARDRAIL_REPORTED_LABEL = "state:guardrail-reported";
 export const GUARDRAIL_PR_NUMBER_MIN = 24600;
 /** Future-PR threshold from which new records enforce `authors[0] === pr.author_id` and `created` freshness. */
 export const AUTHOR_CHECK_PR_NUMBER_MIN = 31500;
+/** Most authors a new record may list. Existing records list at most 3. */
+export const MAX_RECORD_AUTHORS = 5;
 const RECORD_CREATED_SLACK_MS = 3 * 86_400_000;
 /** UTC+14 is the furthest time zone ahead of UTC: a date-only `created` from there is at most this far ahead. */
 const RECORD_CREATED_FUTURE_MS = 14 * 3_600_000;
@@ -241,6 +243,16 @@ function checkRecordOwnershipAndImmutability(
         data = parseFrontMatter(text, path).data;
       } catch {
         continue;
+      }
+      // Everyone in `authors` is barred from reviewing the record and their reviews of it are not counted, and
+      // nobody named there is asked. A cap keeps a submitter from listing the reviewer pool to pick their own quorum.
+      if (Array.isArray(data.authors) && data.authors.length > MAX_RECORD_AUTHORS) {
+        out.push({
+          path,
+          rule: "gate.too-many-authors",
+          message: `new records may list at most ${MAX_RECORD_AUTHORS} authors`,
+          level: "error",
+        });
       }
       if (Array.isArray(data.authors) && data.authors.length > 0 && data.authors[0] !== authorId) {
         out.push({

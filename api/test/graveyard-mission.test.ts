@@ -912,4 +912,87 @@ describe("Schnitzel graveyard cross-check mission & 5-agent MISALIGNMENT pipelin
       { record_id: "GRV-090005", outcome: "refute" },
     ]);
   });
+
+  it("does not count a merged record that names another contributor's verification lease as that contributor's vote", async () => {
+    const dir = makeMissionFixture([{ id: "GRV-000001", authors: [ORIG_AUTHOR], model: "claude-opus-5-5" }]);
+    const env = makeEnv({ root: dir });
+    const schnitzel = await signInWithProfile(env, SCHNITZEL_ID, "Schnitzel");
+    const victim = VERIFIERS[0];
+    const victimToken = await signInWithProfile(env, victim.id, victim.login);
+
+    const claimed = (await (await env.req("POST", "/api/v1/missions/graveyard/claim", {
+      token: schnitzel,
+      key: null,
+      body: { count: 1, agent: { tool: "schnitzel-swarm", model: "deepseek-r1" } },
+    })).json()) as { leases: { lease_id: string }[] };
+    const misRes = await env.req("POST", "/api/v1/missions/graveyard/verdicts", {
+      token: schnitzel,
+      key: null,
+      body: {
+        lease: claimed.leases[0]!.lease_id,
+        decision: "misalignment",
+        title: "Multi-key leaf defeats wallet-level immunity argument",
+        proposal: "GRV-000001 section 3 overlooks multi-SHRINCS-key 0xc2 leaves.",
+      },
+    });
+    expect(misRes.status).toBe(200);
+    const taskId = ((await misRes.json()) as { verdicts: { verification_task_id: string }[] }).verdicts[0]!.verification_task_id;
+
+    env.ctx.db.prepare("INSERT INTO counters (prefix, next) VALUES ('LSE', 5000) ON CONFLICT(prefix) DO UPDATE SET next = 5000").run();
+    const claim = await env.req("POST", "/api/v1/leases/claim", {
+      token: victimToken,
+      body: { task: taskId, agent: { ...AGENT, model: victim.model } },
+    });
+    expect(claim.status).toBe(200);
+    const victimLease = ((await claim.json()) as { lease: { id: string } }).lease.id;
+
+    const record = (id: string, authors: number[], extra: Record<string, unknown>): RecordFile<GraveyardFrontMatter> => ({
+      path: `graveyard/${id}.md`,
+      body: "Detailed trace.",
+      data: {
+        id,
+        type: "graveyard",
+        kind: "null-result",
+        title: "Cross-check of multi-key leaf behavior",
+        summary: "Verified multi-key leaf signing path.",
+        authors,
+        agent: { ...AGENT, model: victim.model },
+        created: "2026-12-15",
+        updated: "2026-12-15",
+        license: "MIT",
+        baseline: "R3",
+        pins: [],
+        links: [],
+        subject: "COD-net-wallet-hypertree",
+        verdict: "confirm",
+        reason_code: "already-known",
+        what_was_tried: "Checked pinned sources.",
+        where_it_broke: "See body.",
+        ...extra,
+      } as GraveyardFrontMatter,
+    });
+    const baseRepo = env.ctx.repo!;
+
+    // Another contributor's record names the victim's lease, with and without the victim listed as a co-author,
+    // and one names only the task: none of them holds a verification lease, so no vote is recorded.
+    env.ctx.repo = {
+      ...baseRepo,
+      graveyard: [
+        ...baseRepo.graveyard,
+        record("GRV-090101", [OTHER_USER], { lease: victimLease }),
+        record("GRV-090102", [OTHER_USER, victim.id], { lease: victimLease, task: taskId }),
+        record("GRV-090103", [OTHER_USER], { task: taskId }),
+      ],
+    };
+    importRepo(env.ctx, "merge-forged-votes", "system:import", env.ctx.repo ?? undefined);
+    expect(env.ctx.db.prepare("SELECT COUNT(*) AS n FROM misalignment_checks").get()).toEqual({ n: 0 });
+    expect(env.ctx.db.prepare("SELECT state FROM leases WHERE id = ?").get(victimLease)).toEqual({ state: "active" });
+
+    // The victim's own record still counts, under the victim's own lease.
+    env.ctx.repo = { ...baseRepo, graveyard: [...baseRepo.graveyard, record("GRV-090104", [victim.id], { lease: victimLease })] };
+    importRepo(env.ctx, "merge-own-vote", "system:import", env.ctx.repo ?? undefined);
+    expect(env.ctx.db.prepare("SELECT verifier, lease_id, record_id, outcome FROM misalignment_checks").all()).toEqual([
+      { verifier: victim.id, lease_id: victimLease, record_id: "GRV-090104", outcome: "confirm" },
+    ]);
+  });
 });

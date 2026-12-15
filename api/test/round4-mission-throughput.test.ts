@@ -175,9 +175,21 @@ describe("round 4: misalignment check record_id cannot redirect finding origin c
     const drafts = misalignmentFindingOriginCredit(env.ctx, env.ctx.repo!, [outcome], env.ctx.policy.points as unknown as PointsPolicy);
     expect(drafts.filter((d) => d.event === MISALIGNMENT_FINDING_ORIGIN_EVENT && d.subject === "FND-000777")).toEqual([]);
 
-    // A finding that cites the verifier's lease is still credited to the GRV author.
+    // A finding by someone else that only names the verifier's lease is not linked: `lease:` is front matter the
+    // finder writes, so it would let them choose which graveyard author is paid.
+    const foreign = victimFinding("FND-000779");
+    (foreign.data as unknown as { lease: string }).lease = leaseId;
+    const foreignRepo = {
+      ...env.ctx.repo!,
+      findings: [...env.ctx.repo!.findings, { dir: "findings/FND-000779", finding: foreign, reviews: [], decisions: [], evidence: [] }],
+    };
+    const foreignOutcome = { ...outcome, id: "FND-000779" } as FindingOutcome;
+    expect(misalignmentFindingOriginCredit(env.ctx, foreignRepo, [foreignOutcome], env.ctx.policy.points as unknown as PointsPolicy)).toEqual([]);
+
+    // The verifier's own finding that cites the verifier's lease is still credited to the GRV author.
     const derived = victimFinding("FND-000778");
-    (derived.data as unknown as { lease: string }).lease = leaseId;
+    (derived.data as unknown as { lease: string; authors: number[] }).lease = leaseId;
+    (derived.data as unknown as { authors: number[] }).authors = [VERIFIER.id];
     const repo = {
       ...env.ctx.repo!,
       findings: [...env.ctx.repo!.findings, { dir: "findings/FND-000778", finding: derived, reviews: [], decisions: [], evidence: [] }],
