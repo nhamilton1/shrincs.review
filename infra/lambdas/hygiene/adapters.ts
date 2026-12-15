@@ -12,6 +12,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
+import type { Designation } from "../../../checker/src/auto-review.ts";
 import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy, type Policy } from "../../../checker/src/policy.ts";
 import { validateContent } from "../../../checker/src/validate.ts";
@@ -452,13 +453,31 @@ function tiersKey(tiers?: ReadonlyMap<number, Tier>): string {
   return createHash("sha1").update([...tiers].sort((x, y) => x[0] - y[0]).map(([id, t]) => `${id}=${t}`).join(",")).digest("base64");
 }
 
+/** Order-independent content key of a designation map. */
+export function designationsKey(designations?: ReadonlyMap<string, Designation>): string {
+  if (!designations?.size) return "-";
+  return createHash("sha1")
+    .update(
+      [...designations]
+        .sort((x, y) => x[0].localeCompare(y[0]))
+        .map(([id, d]) => `${id}=${d.verdict}:${d.severity ?? ""}:${d.duplicate_of ?? ""}:${d.effect}:${d.confirmed ? 1 : 0}:${d.at}:${d.proof_related ? 1 : 0}:${d.prover_verified ? 1 : 0}:${d.confidence ?? ""}:${d.unverified_execution ? 1 : 0}`)
+        .join(","),
+    )
+    .digest("base64");
+}
+
 export class TreeValidation {
   readonly records = new RecordCache();
   private readonly results = new Map<string, { policy: Policy; governance: GovernanceRoster; issues: readonly Issue[] }>();
   constructor(private readonly maxResults = 32, private readonly today: () => string = () => new Date().toISOString().slice(0, 10)) {}
 
-  get(sha: string, trusted: TrustedConfig, tiers?: ReadonlyMap<number, Tier>): readonly Issue[] | undefined {
-    const k = `${sha}:${this.today()}:${tiersKey(tiers)}`;
+  get(
+    sha: string,
+    trusted: TrustedConfig,
+    tiers?: ReadonlyMap<number, Tier>,
+    designations?: ReadonlyMap<string, Designation>,
+  ): readonly Issue[] | undefined {
+    const k = `${sha}:${this.today()}:${tiersKey(tiers)}:${designationsKey(designations)}`;
     const r = this.results.get(k);
     if (!r || r.policy !== trusted.policy || r.governance !== trusted.governance) return undefined;
     this.results.delete(k); // most recently used last
@@ -466,8 +485,14 @@ export class TreeValidation {
     return r.issues;
   }
 
-  set(sha: string, trusted: TrustedConfig, issues: Issue[], tiers?: ReadonlyMap<number, Tier>): void {
-    const k = `${sha}:${this.today()}:${tiersKey(tiers)}`;
+  set(
+    sha: string,
+    trusted: TrustedConfig,
+    issues: Issue[],
+    tiers?: ReadonlyMap<number, Tier>,
+    designations?: ReadonlyMap<string, Designation>,
+  ): void {
+    const k = `${sha}:${this.today()}:${tiersKey(tiers)}:${designationsKey(designations)}`;
     this.results.delete(k);
     this.results.set(k, { policy: trusted.policy, governance: trusted.governance, issues: Object.freeze([...issues]) });
     while (this.results.size > this.maxResults) this.results.delete(this.results.keys().next().value!);
@@ -480,11 +505,11 @@ export const validateHeadTreeEffect = Effect.fn("hygiene.validateHeadTree")(func
   trusted: TrustedConfig,
   sha: string,
   paths: string[],
-  o: { tiers?: ReadonlyMap<number, Tier>; memo?: TreeValidation } = {},
+  o: { tiers?: ReadonlyMap<number, Tier>; designations?: ReadonlyMap<string, Designation>; memo?: TreeValidation } = {},
 ): Effect.fn.Return<Issue[], unknown> {
   const t = trees.times;
   const memo = o.memo;
-  const known = memo?.get(sha, trusted, o.tiers);
+  const known = memo?.get(sha, trusted, o.tiers, o.designations);
   if (known) {
     t?.count("tree_cached");
     return keepTreeIssues([...known], paths);
@@ -497,19 +522,20 @@ export const validateHeadTreeEffect = Effect.fn("hygiene.validateHeadTree")(func
       : port(() => trees.loadValidationRepo(sha, issues, cache))
   );
   repo.governance = trusted.governance;
-  const check = () => validateContent(repo, trusted.policy, { tiers: o.tiers, cache });
+  const check = () => validateContent(repo, trusted.policy, { tiers: o.tiers, designations: o.designations, cache });
   const validated = yield* Effect.try({
     try: () => (t ? t.timeSync("validate", check) : check()),
     catch: (e) => e,
   });
   issues.push(...validated);
-  memo?.set(sha, trusted, issues, o.tiers);
+  memo?.set(sha, trusted, issues, o.tiers, o.designations);
   return keepTreeIssues(issues, paths);
 });
 
 /** `validate` on the tree at `sha` with the TRUSTED policy and roster; issues restricted to changed paths. */
 export async function validateHeadTree(
-  trees: HeadTrees, trusted: TrustedConfig, sha: string, paths: string[], o: { tiers?: ReadonlyMap<number, Tier>; memo?: TreeValidation } = {},
+  trees: HeadTrees, trusted: TrustedConfig, sha: string, paths: string[],
+  o: { tiers?: ReadonlyMap<number, Tier>; designations?: ReadonlyMap<string, Designation>; memo?: TreeValidation } = {},
 ): Promise<Issue[]> {
   return Effect.runPromise(validateHeadTreeEffect(trees, trusted, sha, paths, o));
 }
@@ -581,9 +607,9 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
   trusted: TrustedConfig,
   pr: { number: number; head_sha: string },
   paths: string[],
-  o: MergeResultOptions & { groupSha?: string; tiers?: ReadonlyMap<number, Tier>; memo?: TreeValidation } = {},
+  o: MergeResultOptions & { groupSha?: string; tiers?: ReadonlyMap<number, Tier>; designations?: ReadonlyMap<string, Designation>; memo?: TreeValidation } = {},
 ): Effect.fn.Return<Issue[], unknown> {
-  const v = { tiers: o.tiers, memo: o.memo };
+  const v = { tiers: o.tiers, designations: o.designations, memo: o.memo };
   if (o.groupSha) return yield* validateHeadTreeEffect(trees, trusted, o.groupSha, paths, v);
   const merge = yield* resolveMergeResultEffect(gh, pr.number, pr.head_sha, o);
   if (merge.state === "merged") return yield* validateHeadTreeEffect(trees, trusted, merge.sha, paths, v);
@@ -602,7 +628,7 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
  */
 export async function validateMergeTree(
   gh: GitHubClient, trees: HeadTrees, trusted: TrustedConfig, pr: { number: number; head_sha: string }, paths: string[],
-  o: MergeResultOptions & { groupSha?: string; tiers?: ReadonlyMap<number, Tier>; memo?: TreeValidation } = {},
+  o: MergeResultOptions & { groupSha?: string; tiers?: ReadonlyMap<number, Tier>; designations?: ReadonlyMap<string, Designation>; memo?: TreeValidation } = {},
 ): Promise<Issue[]> {
   return runHttpClient(validateMergeTreeEffect(gh, trees, trusted, pr, paths, o));
 }
@@ -911,6 +937,85 @@ export class PeopleCache {
   }
 
   async get(api: TaskApiClient, sleep?: Sleep, waits: readonly number[] = LEASE_RETRY_WAITS_MS): Promise<Map<number, SnapshotPerson>> {
+    return runHttpClient(this.getEffect(api, sleep, waits));
+  }
+}
+
+/**
+ * Live auto-review designations from the Task API (`GET /internal/designations`), cached for `ttlMs` with
+ * singleflight in-flight deduplication. Treats HTTP 404 as an empty map so Lambda can deploy before the endpoint is live.
+ */
+export class DesignationsCache {
+  private cached: { at: number; designations: Map<string, Designation> } | undefined;
+  private inFlight: Promise<Map<string, Designation>> | undefined;
+  private readonly runGet = Effect.fn("hygiene.designationsCache.get")(function* (
+    cache: DesignationsCache,
+    api: TaskApiClient,
+    sleep?: Sleep,
+    waits: readonly number[] = LEASE_RETRY_WAITS_MS,
+  ): Effect.fn.Return<Map<string, Designation>, unknown> {
+    if (cache.cached && cache.now() - cache.cached.at < cache.ttlMs) return cache.cached.designations;
+    if (cache.inFlight) {
+      const pending = cache.inFlight;
+      return yield* Effect.tryPromise({ try: () => pending, catch: (error) => error });
+    }
+    let resolve!: (designations: Map<string, Designation>) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<Map<string, Designation>>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    promise.catch(() => {});
+    cache.inFlight = promise;
+    const fetchDesignations = async (): Promise<{ designations?: Designation[] }> => {
+      if (typeof api.designations !== "function") return { designations: [] };
+      try {
+        return await api.designations<Designation>();
+      } catch (error) {
+        if (error instanceof TaskApiError && error.status === 404) return { designations: [] };
+        throw error;
+      }
+    };
+    let settled = false;
+    return yield* verifyLeasePatientlyEffect(fetchDesignations, sleep, waits).pipe(
+      Effect.map((res) => {
+        const designations = new Map<string, Designation>(
+          (res.designations ?? [])
+            .filter((d): d is Designation => !!d && typeof d.object === "string")
+            .map((d) => [d.object, d]),
+        );
+        cache.cached = { at: cache.now(), designations };
+        return designations;
+      }),
+      Effect.tap((designations) => Effect.sync(() => {
+        settled = true;
+        if (cache.inFlight === promise) cache.inFlight = undefined;
+        resolve(designations);
+      })),
+      Effect.tapError((error) => Effect.sync(() => {
+        settled = true;
+        if (cache.inFlight === promise) cache.inFlight = undefined;
+        reject(error);
+      })),
+      Effect.ensuring(Effect.sync(() => {
+        if (!settled) {
+          if (cache.inFlight === promise) cache.inFlight = undefined;
+          reject(new Error("designations-cache-interrupted"));
+        }
+      })),
+    );
+  });
+  constructor(
+    private readonly ttlMs = 60_000,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  /** Effect workflow that reads and caches live designations with patient retry. */
+  getEffect(api: TaskApiClient, sleep?: Sleep, waits: readonly number[] = LEASE_RETRY_WAITS_MS): Effect.Effect<Map<string, Designation>, unknown> {
+    return this.runGet(this, api, sleep, waits);
+  }
+
+  async get(api: TaskApiClient, sleep?: Sleep, waits: readonly number[] = LEASE_RETRY_WAITS_MS): Promise<Map<string, Designation>> {
     return runHttpClient(this.getEffect(api, sleep, waits));
   }
 }

@@ -10,9 +10,11 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import { TestClock } from "effect/testing";
 import { afterEach, describe, expect, it, vi } from "@effect/vitest";
+import type { Designation } from "../../../checker/src/auto-review.ts";
 import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import {
+  DesignationsCache,
   HeadTrees,
   LEASE_RETRY_WAITS_MS,
   MergeResultPendingError,
@@ -22,6 +24,7 @@ import {
   StepTimes,
   TreeValidation,
   TrustedConfigLoader,
+  designationsKey,
   makeGithubPort,
   makeTaskApiPort,
   postCheckRunEffect,
@@ -557,5 +560,84 @@ describe("PeopleCache.getEffect & port adapters", () => {
     await expect(taskPort.person(1)).resolves.toEqual({ tier: "T2", open_prs: 2, open_prs_limit: 5 });
     await expect(taskPort.person(2)).rejects.toThrow("open-pr count unavailable");
     await expect(taskPort.person(999)).rejects.toBeInstanceOf(PersonNotFoundError);
+  });
+});
+
+describe("DesignationsCache.getEffect & TreeValidation designationsKey", () => {
+  const des1: Designation = {
+    object: "FND-000010",
+    verdict: "invalid",
+    severity: null,
+    duplicate_of: null,
+    effect: "decides",
+    confirmed: true,
+    at: "2026-12-15T00:00:00Z",
+  };
+  const des2: Designation = {
+    object: "FND-000011",
+    verdict: "valid",
+    severity: "medium",
+    duplicate_of: null,
+    effect: "decides",
+    confirmed: false,
+    at: "2026-12-15T01:00:00Z",
+  };
+
+  it.effect("DesignationsCache.getEffect retries transient failures on TestClock, caches within TTL, and deduplicates concurrent callers", () => Effect.gen(function* () {
+    let calls = 0;
+    const api = {
+      designations: async () => {
+        calls++;
+        if (calls < 2) throw new TaskApiError(504, "/internal/designations", "http", "");
+        return { designations: [des1] };
+      },
+    } as unknown as TaskApiClient;
+    const cache = new DesignationsCache();
+
+    const f1 = yield* Effect.forkChild(cache.getEffect(api));
+    const f2 = yield* Effect.forkChild(cache.getEffect(api));
+    yield* Effect.yieldNow;
+    expect(calls).toBe(1);
+    yield* TestClock.adjust(LEASE_RETRY_WAITS_MS[0]!);
+    const [m1, m2] = yield* Effect.all([Fiber.join(f1), Fiber.join(f2)]);
+    expect(m1.get("FND-000010")).toEqual(des1);
+    expect(m2).toBe(m1);
+    expect(calls).toBe(2);
+
+    const cached = yield* cache.getEffect(api);
+    expect(cached).toBe(m1);
+    expect(calls).toBe(2);
+  }));
+
+  it.effect("DesignationsCache.getEffect treats HTTP 404 as an empty map so Lambda deploys safely before API", () => Effect.gen(function* () {
+    let calls = 0;
+    const api = {
+      designations: async () => {
+        calls++;
+        throw new TaskApiError(404, "/internal/designations", "not_found", "");
+      },
+    } as unknown as TaskApiClient;
+    const cache = new DesignationsCache();
+    const map = yield* cache.getEffect(api, undefined, []);
+    expect(map.size).toBe(0);
+    expect(calls).toBe(1);
+  }));
+
+  it("TreeValidation keys cache entries by designationsKey (order-independent)", () => {
+    const trusted = makeTrusted();
+    const memo = new TreeValidation();
+    const mapAB = new Map([["FND-000010", des1], ["FND-000011", des2]]);
+    const mapBA = new Map([["FND-000011", des2], ["FND-000010", des1]]);
+    const mapAOnly = new Map([["FND-000010", des1]]);
+
+    expect(designationsKey(mapAB)).toBe(designationsKey(mapBA));
+    expect(designationsKey(mapAB)).not.toBe(designationsKey(mapAOnly));
+    expect(designationsKey(undefined)).toBe("-");
+
+    const issue = { path: "web/topics/TOP-1.md", rule: "web.stale-merkle", message: "stale", level: "flag" as const };
+    memo.set(HEAD, trusted, [issue], undefined, mapAB);
+    expect(memo.get(HEAD, trusted, undefined, mapBA)).toEqual([issue]);
+    expect(memo.get(HEAD, trusted, undefined, mapAOnly)).toBeUndefined();
+    expect(memo.get(HEAD, trusted, undefined, undefined)).toBeUndefined();
   });
 });

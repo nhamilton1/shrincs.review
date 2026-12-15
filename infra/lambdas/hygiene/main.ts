@@ -2,6 +2,7 @@
 // GitHub access uses an installation token from `broker-hygiene` (BROKER_FUNCTION_NAME); Task API calls are HMAC-signed.
 // Discussions: the current handler creates none, so the DISCUSSION_QUEUE_URL token bucket is not used yet (ADR 5025);
 // SQS records reaching this function are logged and acknowledged.
+import type { Designation } from "../../../checker/src/auto-review.ts";
 import type { Tier } from "../../../checker/src/model.ts";
 import * as Effect from "effect/Effect";
 import * as EffectLogger from "effect/Logger";
@@ -17,6 +18,7 @@ import type { FetchLike, FunctionInvoker, SecretStore, TokenSource } from "../li
 import { TaskApiClient } from "../lib/task-api.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import {
+  DesignationsCache,
   HeadFileCache,
   HeadTrees,
   PeopleCache,
@@ -109,6 +111,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
   const api = new TaskApiClient({ base: cfg.TASK_API_BASE, secret: () => ports.secrets.getString(cfg.INTERNAL_HMAC_SECRET_ARN), fetch: timedFetch("api_http"), sleep: timedSleep });
   const trustedLoader = new TrustedConfigLoader(cfg.DEFAULT_BRANCH ?? "main", 5 * 60_000, Date.now, ports.scratchDir);
   const people = new PeopleCache();
+  const designationsCache = new DesignationsCache();
   // Kept across invocations of this instance: records parsed and checked before are not parsed or checked again.
   const treeValidation = new TreeValidation();
   const headFiles = new HeadFileCache();
@@ -211,10 +214,23 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
               );
               for (const [id, p] of snapshot) tiers.set(id, p.tier);
               if (authorTiers) for (const [id, t] of authorTiers) tiers.set(id, t);
+              const designations = yield* designationsCache.getEffect(api, timedSleep, []).pipe(
+                Effect.catch((error) =>
+                  Effect.logWarning("hygiene.designations_read_failed").pipe(
+                    Effect.annotateLogs({
+                      delivery: event.delivery, kind: event.kind, pr: pr.number, step: "validate_tree",
+                      fallback: "empty-designations", error: error instanceof Error ? error.message : String(error),
+                    }),
+                    Effect.provide(effectLogs),
+                    Effect.as(new Map<string, Designation>()),
+                  ),
+                ),
+              );
               return yield* validateMergeTreeEffect(gh, trees, trusted, pr, paths, {
                 groupSha,
                 sleep: timedSleep,
                 tiers: tiers.size > 0 ? tiers : undefined,
+                designations: designations.size > 0 ? designations : undefined,
                 memo: treeValidation,
               });
             })),

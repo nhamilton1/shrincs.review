@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { loadPolicy } from "../../../checker/src/policy.ts";
-import { GUARDRAIL_PR_NUMBER_MIN, GUARDRAIL_REPORTED_LABEL, OPEN_PR_LIMIT_LABEL, evaluateGate, waitsOnOthers, type GateInput } from "../hygiene/gate.ts";
+import { GUARDRAIL_PR_NUMBER_MIN, GUARDRAIL_REPORTED_LABEL, OPEN_PR_LIMIT_LABEL, evaluateGate, formatRecordPrCloseComment, waitsOnOthers, type GateInput } from "../hygiene/gate.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
 const msg = "FND-000010 sec: claim\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-000001\nSigned-off-by: A <a@users.noreply.github.com>\n";
@@ -428,7 +428,7 @@ describe("shrincs-gate: new record IDs must be reserved to the PR's lease or aut
     expect(d.issues).toEqual([{ path: "graveyard/GRV-000057.md", rule: "gate.id-not-reserved" }]);
     expect(d.summary.error_count).toBe(1);
     expect(d.notes).toEqual([
-      'id-not-reserved: GRV-000057 is not reserved to lease LSE-000933 or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"GRV","lease":"LSE-000933"}, use the ID it returns for the record\'s file name and id, and push again.',
+      'id-not-reserved: GRV-000057 is not reserved to lease LSE-000933 or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"GRV"}, use the ID it returns for the record\'s file name and id, and push again.',
     ]);
   });
 
@@ -445,6 +445,9 @@ describe("shrincs-gate: new record IDs must be reserved to the PR's lease or aut
     const d = evaluateGate(finding, policy);
     expect(d.reasons).toContain("id-not-reserved");
     expect(d.intake).toBeNull();
+    expect(d.notes).toContain(
+      'id-not-reserved: FND-000010 is not reserved to lease LSE-000007 or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"FND","lease":"LSE-000007"}, use the ID it returns for the record\'s file name and id, and push again.',
+    );
     expect(evaluateGate(base({ lease: { ...finding.lease, reserved_ids: ["FND-000010"] }, contents: finding.contents }), policy).conclusion).toBe("success");
   });
 });
@@ -592,5 +595,34 @@ describe("shrincs-gate: graveyard.task-required on TASK-900000+ (issue #36245)",
 
     const ok = evaluateGate(grvGen("task: TASK-900123\n"), policy);
     expect(ok).toMatchObject({ conclusion: "success", close: null });
+  });
+});
+
+describe("shrincs-gate: tree flags (#38534) and record-pr fix guidance (#38364)", () => {
+  it("surfaces non-error treeIssues in summary.flag_count and structured notes without adding hygiene:content-flag", () => {
+    const d = evaluateGate(base({
+      treeIssues: [
+        { path: "web/topics/TOP-core-protocol-fxmss.md", rule: "web.stale-merkle", message: "untrusted @mention text", level: "flag" },
+        { path: "web/topics/TOP-core-protocol-fxmss.md", rule: "web.stale-citation", message: "another raw message", level: "flag" },
+      ],
+    }), policy);
+    expect(d.conclusion).toBe("success");
+    expect(d.summary.error_count).toBe(0);
+    expect(d.summary.flag_count).toBe(2);
+    expect(d.labels.add).not.toContain("hygiene:content-flag");
+    expect(d.labels.remove).toContain("hygiene:content-flag");
+    expect(d.notes).toEqual([
+      "flag: web.stale-merkle web/topics/TOP-core-protocol-fxmss.md",
+      "flag: web.stale-citation web/topics/TOP-core-protocol-fxmss.md",
+    ]);
+  });
+
+  it("formatRecordPrCloseComment leads with amend + force-with-lease before mentioning fixup commits", () => {
+    const body = formatRecordPrCloseComment(42, "a".repeat(40));
+    const amendIdx = body.indexOf("git commit --amend && git push --force-with-lease");
+    const fixupIdx = body.indexOf("fixup commit");
+    expect(amendIdx).toBeGreaterThan(-1);
+    expect(fixupIdx).toBeGreaterThan(-1);
+    expect(amendIdx).toBeLessThan(fixupIdx);
   });
 });

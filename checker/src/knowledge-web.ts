@@ -977,7 +977,11 @@ const BRACKET_CITE_RE = /\[((?:FND|GRV|COV|TASK|SPC|COD|CON|IMP|DIG|TOP)-[A-Za-z
 export function validateKnowledgeWeb(
   repo: RepoContent,
   policy: Policy,
-  streamOpts?: { shaByPath?: ReadonlyMap<string, string>; webBodyByPath?: ReadonlyMap<string, string> },
+  streamOpts?: {
+    shaByPath?: ReadonlyMap<string, string>;
+    webBodyByPath?: ReadonlyMap<string, string>;
+    designation?: DeriveContext["designation"];
+  },
 ): Issue[] {
   const issues: Issue[] = [];
   const fndIds = new Set(repo.findings.map((b) => b.finding.data.id));
@@ -992,7 +996,10 @@ export function validateKnowledgeWeb(
   const webNodes = repo.nodes.filter((n) => n.data.type === "web-digest" || n.data.type === "web-topic");
   if (webNodes.length === 0) return issues;
 
-  const atlas = buildKnowledgeAtlas(repo, { policy, shaByPath: streamOpts?.shaByPath });
+  const ctx = streamOpts?.designation
+    ? { ...defaultContext(policy, repo), designation: streamOpts.designation }
+    : undefined;
+  const atlas = buildKnowledgeAtlas(repo, { policy, ctx, shaByPath: streamOpts?.shaByPath });
 
   for (const n of webNodes) {
     const d = n.data as unknown as WebDigestFrontMatter | WebTopicFrontMatter;

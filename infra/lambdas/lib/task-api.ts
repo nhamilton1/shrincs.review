@@ -236,6 +236,12 @@ export class TaskApiClient {
     return (yield* self.callEffect<{ people?: unknown[] }>("GET", "/internal/people", { idempotent: true })).data;
   });
 
+  private readonly runDesignations = Effect.fn("TaskApiClient.designations")(function* (
+    self: TaskApiClient,
+  ): Effect.fn.Return<{ designations?: unknown[] }, TaskApiClientError> {
+    return (yield* self.callEffect<{ designations?: unknown[] }>("GET", "/internal/designations", { idempotent: true })).data;
+  });
+
   private readonly runLeasesWithGrace = Effect.fn("TaskApiClient.leasesWithGrace")(function* (
     self: TaskApiClient,
   ): Effect.fn.Return<{ leases: Record<string, unknown>[] }, TaskApiClientError> {
@@ -373,6 +379,16 @@ export class TaskApiClient {
   /** GET /internal/people (HMAC-signed lightweight people list, avoiding the full /api/v1/snapshot payload). */
   people<T = Record<string, unknown>>(): Promise<{ people?: T[] }> {
     return runHttpClient(this.peopleEffect<T>());
+  }
+
+  /** GET /internal/designations (Effect; HMAC-signed live auto-review designations). */
+  designationsEffect<T = Record<string, unknown>>(): Effect.Effect<{ designations?: T[] }, TaskApiClientError> {
+    return this.runDesignations(this) as Effect.Effect<{ designations?: T[] }, TaskApiClientError>;
+  }
+
+  /** GET /internal/designations (HMAC-signed live auto-review designations). */
+  designations<T = Record<string, unknown>>(): Promise<{ designations?: T[] }> {
+    return runHttpClient(this.designationsEffect<T>());
   }
 
   /** GET /api/v1/leases?include_grace=1 (Effect; HMAC-signed read: active leases plus those inside the grace period). */

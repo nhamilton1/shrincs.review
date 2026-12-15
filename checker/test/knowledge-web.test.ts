@@ -444,4 +444,55 @@ describe("Graveyard upgrade guardrail amnesty & Merkle staleness", () => {
     expect((kctxAuthored.prior_holds as { id: string }[]).map((h) => h.id)).toEqual(["GRV-026188", "GRV-028999"]);
     expect(kctxAuthored.total_holds).toBe(2);
   });
+
+  it("threads live designations through validateContent into validateKnowledgeWeb for stale-merkle and stale-citation checks", () => {
+    const fnd1 = makeBundle("FND-000010", { authors: [99] });
+    const grv1 = makeGraveyard("GRV-000001", { authors: [42] });
+    const repoBase = minimalRepo({ findings: [fnd1], graveyard: [grv1] });
+    const atlasBase = buildKnowledgeAtlas(repoBase, { policy, computeAllShas: true });
+    const inputs = [
+      { id: "FND-000010", sha256: atlasBase.records.get("FND-000010")!.sha256, state: "in-review", severity: "medium" as const },
+      { id: "GRV-000001", sha256: atlasBase.records.get("GRV-000001")!.sha256, state: "accepted" },
+    ];
+    const topRec = rec<WebTopicFrontMatter>(
+      "web/topics/TOP-core-protocol-fxmss.md",
+      {
+        ...(common("TOP-core-protocol-fxmss", "web-topic") as unknown as CommonFrontMatter),
+        type: "web-topic",
+        stratum: "core-protocol",
+        targets: ["SPC-fxmss"],
+        themes: ["fxmss"],
+        inputs_merkle_root: computeInputsMerkleRoot(inputs),
+        records: inputs,
+        links: [{ type: "about", target: "SPC-fxmss" }],
+      },
+      "## Scope\nFXMSS checks.\n\n## What breaks\n- Leaf collision issue [FND-000010].\n\n## What holds\n- Leaf uniqueness held [GRV-000001].\n",
+    );
+    const repo = minimalRepo({ findings: [fnd1], graveyard: [grv1], nodes: [...repoBase.nodes, topRec as never] });
+
+    // Without live designations, FND-000010 is still in-review so TOP is fresh.
+    const withoutDes = validateContent(repo, policy);
+    expect(withoutDes.some((i) => i.rule === "web.stale-merkle")).toBe(false);
+    expect(withoutDes.some((i) => i.rule === "web.stale-citation")).toBe(false);
+
+    // With a live refuting designation, FND-000010 derives as refuted and both staleness flags fire.
+    const designations = new Map([
+      [
+        "FND-000010",
+        {
+          object: "FND-000010",
+          verdict: "invalid" as const,
+          severity: null,
+          duplicate_of: null,
+          effect: "decides" as const,
+          confirmed: true,
+          at: "2026-12-15T00:00:00Z",
+        },
+      ],
+    ]);
+    const withDes = validateContent(repo, policy, { designations });
+    expect(withDes.filter((i) => i.level === "error" && i.path.startsWith("web/"))).toEqual([]);
+    expect(withDes.some((i) => i.rule === "web.stale-merkle" && i.level === "flag")).toBe(true);
+    expect(withDes.some((i) => i.rule === "web.stale-citation" && i.level === "flag")).toBe(true);
+  });
 });

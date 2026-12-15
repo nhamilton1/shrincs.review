@@ -1,5 +1,6 @@
 // Repo-wide validation: schemas, IDs, pins, typed links, cycles, required links, content and quote lints.
 // Used by the CLI (REQ-565) and by the hygiene gate on a PR's merged tree.
+import type { Designation } from "./auto-review.ts";
 import { recordContentSha256, validateKnowledgeWeb } from "./knowledge-web.ts";
 import { checkPlainWriting, checkPlainWritingAll } from "./plain-writing.ts";
 import { checkImplementerContext, type ImplementerContextIndex } from "./implementer-context.ts";
@@ -361,6 +362,8 @@ export interface ValidateOptions {
   implementerContext?: ImplementerContextIndex;
   /** Live effective tiers from the Task API (person id → Tier), overriding the governance-only fallback (issue 2890). */
   tiers?: ReadonlyMap<number, Tier>;
+  /** Live auto-review designations from the Task API (object id → Designation), used by knowledge-web staleness checks. */
+  designations?: ReadonlyMap<string, Designation>;
   /** Reuse parsed records and per-record check results between calls (a warm gate instance). Output is unchanged. */
   cache?: RecordCache;
   /** Per-record checks already run while loading, for records whose body/front matter were compacted (streamChecksWhileLoading). */
@@ -483,7 +486,12 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   }
   issues.push(...validateFollowUps(repo, policy, index, opts.cache, opts.tiers));
   issues.push(...checkImplementerContext(repo, opts.implementerContext));
-  let streamOpts: { shaByPath: Map<string, string>; webBodyByPath: Map<string, string> } | undefined;
+  const designation = opts.designations ? (id: string) => opts.designations!.get(id) : undefined;
+  let streamOpts: {
+    shaByPath?: Map<string, string>;
+    webBodyByPath?: Map<string, string>;
+    designation?: (id: string) => Designation | undefined;
+  } | undefined;
   if (opts.prechecked) {
     const shaByPath = new Map<string, string>();
     const webBodyByPath = new Map<string, string>();
@@ -492,7 +500,9 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
       if (done?.sha256) shaByPath.set(rec.path, done.sha256);
       if (done?.webBody !== undefined) webBodyByPath.set(rec.path, done.webBody);
     }
-    streamOpts = { shaByPath, webBodyByPath };
+    streamOpts = { shaByPath, webBodyByPath, designation };
+  } else if (designation) {
+    streamOpts = { designation };
   }
   issues.push(...validateKnowledgeWeb(repo, policy, streamOpts));
   issues.push(...checkPriorWorkCitations(repo, opts.prechecked));

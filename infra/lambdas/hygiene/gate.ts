@@ -483,6 +483,9 @@ function bugCreditChanges(input: GateInput): Issue[] {
   return checkBugCreditChanges(base, input.contents[BUG_CREDITS_PATH], input.now ?? new Date().toISOString());
 }
 
+const SAFE_PATH_RE = /[^A-Za-z0-9._/ -]/g;
+const cleanPath = (p: string): string => p.replace(SAFE_PATH_RE, "?").slice(0, 140);
+
 export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   const reasons = new Set<ReasonCode>();
   const add = new Set<string>();
@@ -594,7 +597,10 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
       errors.push({ path: u.path, rule: ID_NOT_RESERVED, message, level: "error" });
       reasons.add("id-not-reserved");
       const prefix = u.id.split("-")[0] ?? "";
-      notes.push(`id-not-reserved: ${u.id} is not reserved to lease ${input.lease.lease ?? "?"} or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"${prefix}","lease":"${input.lease.lease ?? "<LSE-id>"}"}, use the ID it returns for the record's file name and id, and push again.`);
+      const reserveBody = prefix === "FND" || prefix === "REV"
+        ? `{"prefix":"${prefix}","lease":"${input.lease.lease ?? "<LSE-id>"}"}`
+        : `{"prefix":"${prefix}"}`;
+      notes.push(`id-not-reserved: ${u.id} is not reserved to lease ${input.lease.lease ?? "?"} or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve ${reserveBody}, use the ID it returns for the record's file name and id, and push again.`);
     }
   } else if (kind === "proposal" && isRecordPr && input.holder_reserved_ids !== undefined) {
     // Issue #36053: lease-free proposal PRs (`p/...`) adding sequential records (e.g. `tasks/TASK-*.md`,
@@ -628,10 +634,15 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   if (input.event === "merge_group" && input.queueHeadChanged) reasons.add("queue-head-changed");
 
   // Content lint flags (REQ-576): label, never reject.
-  let flags = 0;
-  for (const [path, text] of Object.entries(input.contents)) flags += lintContent(text, path, policy.contentLint).filter((i) => i.level !== "error").length;
-  if (flags > 0) add.add("hygiene:content-flag");
+  let contentFlags = 0;
+  for (const [path, text] of Object.entries(input.contents)) contentFlags += lintContent(text, path, policy.contentLint).filter((i) => i.level !== "error").length;
+  if (contentFlags > 0) add.add("hygiene:content-flag");
   else remove.add("hygiene:content-flag");
+
+  // Tree validation flags (e.g. web.stale-merkle, web.stale-citation): count in summary and append structured notes
+  // without adding hygiene:content-flag.
+  const treeFlags = input.treeIssues.filter((i) => i.level !== "error");
+  for (const f of treeFlags) notes.push(`flag: ${f.rule} ${cleanPath(f.path)}`);
 
   // When lease verification was unreachable and the task kind is unknown, path rules could not be checked:
   // fail the check cleanly with `lease-unverified` (never `paths.kind`, issue 3913) so the PR cannot merge unchecked
@@ -661,12 +672,9 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     close,
     notes,
     intake,
-    summary: { status: conclusion, reasons: reasonList, error_count: errors.length, flag_count: flags, head_sha: input.pr.head_sha },
+    summary: { status: conclusion, reasons: reasonList, error_count: errors.length, flag_count: contentFlags + treeFlags.length, head_sha: input.pr.head_sha },
   };
 }
-
-const SAFE_PATH_RE = /[^A-Za-z0-9._/ -]/g;
-const cleanPath = (p: string): string => p.replace(SAFE_PATH_RE, "?").slice(0, 140);
 
 /**
  * Structured, untrusted-text-free feedback comment posted when a PR fails `shrincs-gate` (either kept open for
@@ -760,6 +768,6 @@ export function formatRecordPrCloseComment(number: number, headSha: string): str
     "",
     "**How to fix:**",
     `1. Inspect the failed \`record-pr\` job log on this pull request and run \`bun run validate\` locally to reproduce and fix the error.`,
-    `2. Push your fix directly to this branch (either a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers, or \`git commit --amend && git push --force-with-lease\` on a fork). Checks will re-run automatically.`,
+    `2. Push your fix directly to this branch (either \`git commit --amend && git push --force-with-lease\` on a fork, or push a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers). Checks will re-run automatically.`,
   ].join("\n");
 }
