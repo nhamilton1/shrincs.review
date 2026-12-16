@@ -8,6 +8,12 @@ import { expect, test, type Page } from "@playwright/test";
 
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
+// The handlers below fetch responses themselves: do not let one still in flight at the end of a test fail the run
+// ("route.fulfill: Fetch response has been disposed", main CI 2026-12-16).
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
 /** Serve every HTML page with the production CSP, and collect console errors (a CSP refusal is one). */
 async function withCsp(page: Page): Promise<string[]> {
   const errors: string[] = [];

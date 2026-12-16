@@ -27,6 +27,11 @@ async function exportTopics(page: Page): Promise<ExportTopic[]> {
   return (await (await page.request.get(file.path)).json()).records as ExportTopic[];
 }
 
+// withRepeatedRows' handler fetches the page itself: do not let one still in flight at the end of a test fail the run.
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
 /** Serve a page with each row of a list repeated, to see a long list page itself. */
 async function withRepeatedRows(page: Page, path: string, listId: string, times: number) {
   await page.route((url) => url.pathname === path, async (route) => {

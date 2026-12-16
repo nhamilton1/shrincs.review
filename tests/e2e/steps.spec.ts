@@ -17,6 +17,12 @@ const STEPPED = 10;
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 const TITLES = ["Recompute the leaf", "Read the sibling hashes", "Hash with sibling 1", "Hash with sibling 2", "Hash with sibling 3", "Compare with the public key"];
 
+// withCsp's handler fetches every request itself. One still in flight when a test ends threw "route.fetch: Test
+// ended" or "route.fulfill: Fetch response has been disposed" and failed the run (main CI, 2026-12-15 and 12-16).
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
 /** Serve HTML with production's CSP and collect console and page errors. */
 async function withCsp(page: Page) {
   const problems: string[] = [];
