@@ -48,6 +48,8 @@ export class SearchIndex {
     this.current = null;
     const add = this.db.prepare("INSERT INTO words (rowid, title, rest) VALUES (?, ?, ?)");
     const del = this.db.prepare("DELETE FROM words WHERE rowid = ?");
+    // FTS5 can leave a 64-bit internal lastInsertRowid. Node converts it even for DELETE.run().
+    del.setReadBigInts(true);
     let written = 0;
     const drop = (id: string, known: Indexed) => {
       del.run(known.row);
