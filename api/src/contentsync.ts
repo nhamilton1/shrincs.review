@@ -9,6 +9,7 @@ import { join, resolve } from "node:path";
 import { loadPolicy, type RepoContent } from "@shrincs/checker";
 import { Cause, Clock, Effect, Exit, Fiber, Latch, Schema, Stream } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
+import type { ApiLoad } from "./api-load.ts";
 import { appendAudit } from "./audit.ts";
 import { ContentSyncRuntime } from "./contentsync-runtime.ts";
 import type { Ctx } from "./context.ts";
@@ -332,6 +333,8 @@ export interface ContentSyncOptions {
   minGapMs?: number;
   clock?: Clock.Clock;
   runtime?: ContentSyncRuntime.Interface;
+  /** Counts each imported run as the `content-sync` job of the `api.load` line (api-load.ts). */
+  load?: ApiLoad;
 }
 
 const decodeRelease = Schema.decodeSync(Schema.fromJsonString(Schema.Struct({
@@ -593,14 +596,24 @@ export class ContentSync {
       }
       stage = "verify";
       const before = yield* memoryMiB;
-      const { dir, policy, repo } = yield* this.fetchVerified(target.sha);
+      const { load } = this.opts;
+      const jobStartedAt = load?.begin() ?? 0;
+      const fetchStartedAt = yield* Clock.currentTimeMillis;
+      const { dir, policy, repo, loadStartedAt, loadEndedAt } = yield* this.fetchVerified(target.sha);
       const loaded = yield* memoryMiB;
       stage = "publish";
+      // The import is one synchronous block: a boundary here makes the job's cpu_ms exactly the import's.
+      load?.begin();
+      const importStartedAt = yield* Clock.currentTimeMillis;
       const result = yield* Effect.try(() => this.importAndSwap(dir, target, policy, repo));
+      const endedAt = yield* Clock.currentTimeMillis;
+      load?.job("content-sync", jobStartedAt);
       const imported = yield* memoryMiB;
-      const durationMs = (yield* Clock.currentTimeMillis) - startedAt;
       this.log(JSON.stringify({
-        msg: "content-sync.imported", sha: target.sha, duration_ms: durationMs, memory_mib: { before, loaded, imported }, ...result,
+        msg: "content-sync.imported", sha: target.sha, duration_ms: endedAt - startedAt,
+        // fetch: download, unpack, validate, policy. load: loadRepoAsync, which yields to requests. import: blocks them.
+        stage_ms: { fetch: loadStartedAt - fetchStartedAt, load: loadEndedAt - loadStartedAt, import: endedAt - importStartedAt },
+        memory_mib: { before, loaded, imported }, ...result,
       }));
       // Keep cleanup inside the single-flight run so a new import cannot reuse a directory being removed.
       yield* Effect.tryPromise(() => this.prune()).pipe(
@@ -673,12 +686,14 @@ export class ContentSync {
     if (this.boot.validateProject) yield* this.boot.validateProject(root);
     const policy = yield* Effect.try(() => loadPolicy(root));
     // The reader has no abort API. Join it on both paths, then allow interruption before publication.
+    const loadStartedAt = yield* Clock.currentTimeMillis;
     const repo = yield* Effect.uninterruptible(Effect.tryPromise(() => this.runtime.loadRepoAsync(root, undefined, undefined, this.ctx.recordCache)));
+    const loadEndedAt = yield* Clock.currentTimeMillis;
     if (!cached) {
       yield* Effect.try(() => renameSync(root, final));
       repo.root = final;
     }
-    return { dir: final, policy, repo };
+    return { dir: final, policy, repo, loadStartedAt, loadEndedAt };
   }, Effect.scoped);
 
   // Borrow fetchVerified's scope so the workspace survives validation and loading.

@@ -1,4 +1,5 @@
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -7,6 +8,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
+import type { ApiLoad } from "./api-load.ts";
 import type { AutoReviewRuntime } from "./autoreview.ts";
 import type { ContentSync } from "./contentsync.ts";
 
@@ -31,10 +33,13 @@ interface ApiWorkers {
   /** Check recorded-open pull requests against GitHub (pr-reconcile.ts). Resolves when the pass is over. */
   reconcilePrs?: (shutdown: AbortSignal) => Promise<unknown> | Effect.Effect<unknown, Cause.UnknownError>;
   reconcileIntervalSeconds?: number;
+  /** Log its `api.load` summary once a minute, with event-loop lag and each job pass (api-load.ts). */
+  load?: ApiLoad;
 }
 
 const HTTP_DRAIN = "8 seconds";
 const WORKER_DRAIN = "5 seconds";
+const LAG_SAMPLE_MS = 500;
 
 type WorkerStage = "sweep" | "dispatch" | "resettle" | "content-sync" | "export" | "pr-reconcile";
 
@@ -66,7 +71,14 @@ function monitor(stage: WorkerStage, task: Effect.Effect<unknown, Cause.UnknownE
 
 /** Start API workers and the listener in one scope. On close, stop ticks before draining the listener and active jobs. */
 export const startApiWorkers = Effect.fn("ApiWorkers.start")(function* (jobs: ApiWorkers) {
-  const { contentSync, dispatch, resettle, exportData } = jobs;
+  const { contentSync, dispatch, resettle, exportData, load } = jobs;
+  // Time one pass for the load log. Sweep, resettle and export never await, so their cpu_ms is their whole cost.
+  const timed = (stage: WorkerStage, task: Effect.Effect<unknown, Cause.UnknownError>) => monitor(stage, load
+    ? Effect.suspend(() => {
+      const startedAt = load.begin();
+      return Effect.ensuring(task, Effect.sync(() => load.job(stage, startedAt)));
+    })
+    : task);
 
   // One consumer serializes dispatch; results and ticks share one pending rerun.
   const kicks = yield* Queue.dropping<void, Cause.Done>(1);
@@ -74,7 +86,7 @@ export const startApiWorkers = Effect.fn("ApiWorkers.start")(function* (jobs: Ap
   const kickDispatch = () => { if (dispatch) Queue.offerUnsafe(kicks, undefined); };
   const dispatching = dispatch
     ? yield* Effect.forkScoped(Stream.runForEach(Stream.fromQueue(kicks), () =>
-      monitor("dispatch", Effect.gen(function* () {
+      timed("dispatch", Effect.gen(function* () {
         if (shutdown.signal.aborted) return;
         const pass = yield* Effect.try(() => dispatch(shutdown.signal));
         yield* (Effect.isEffect(pass) ? pass : Effect.tryPromise(() => pass));
@@ -85,7 +97,7 @@ export const startApiWorkers = Effect.fn("ApiWorkers.start")(function* (jobs: Ap
   const resettles = yield* Queue.sliding<string>(1);
   const flushResettle = Effect.gen(function* () {
     const id = yield* Queue.poll(resettles);
-    if (resettle && Option.isSome(id)) yield* monitor("resettle", Effect.try(() => resettle(id.value)));
+    if (resettle && Option.isSome(id)) yield* timed("resettle", Effect.try(() => resettle(id.value)));
   });
   const hooks: ReviewHooks = {
     onResult: kickDispatch,
@@ -160,7 +172,19 @@ export const startApiWorkers = Effect.fn("ApiWorkers.start")(function* (jobs: Ap
     ));
   }
   // Dispatch also expires stalled reviews, even when lease maintenance fails.
-  const tick = monitor("sweep", Effect.try(() => jobs.sweep())).pipe(Effect.andThen(Effect.sync(kickDispatch)));
+  if (load) {
+    load.flush(); // the first window starts here, not at the startup import
+    // A timer that fires late measured how long the thread was busy with something else.
+    let last = yield* Clock.currentTimeMillis;
+    const sampleLag = Effect.map(Clock.currentTimeMillis, (now) => {
+      load.lag(now - last - LAG_SAMPLE_MS);
+      last = now;
+    });
+    yield* Effect.forkScoped(Effect.schedule(sampleLag, Schedule.spaced(LAG_SAMPLE_MS)));
+    const summary = Effect.suspend(() => logWorkerAlert(JSON.stringify(load.flush())));
+    yield* Effect.forkScoped(Effect.schedule(summary, Schedule.fixed("1 minute")));
+  }
+  const tick = timed("sweep", Effect.try(() => jobs.sweep())).pipe(Effect.andThen(Effect.sync(kickDispatch)));
   yield* Effect.forkScoped(Effect.schedule(tick, Schedule.fixed("30 seconds")));
   if (contentSync) {
     const seconds = jobs.contentIntervalSeconds;
@@ -170,7 +194,7 @@ export const startApiWorkers = Effect.fn("ApiWorkers.start")(function* (jobs: Ap
     yield* Effect.forkScoped(Effect.schedule(poll, Schedule.fixed(interval * 1000)));
   }
   if (exportData) {
-    const snapshot = monitor("export", Effect.try(exportData));
+    const snapshot = timed("export", Effect.try(exportData));
     yield* Effect.forkScoped(Effect.schedule(snapshot, Schedule.fixed("15 minutes")));
   }
   const { reconcilePrs } = jobs;
@@ -178,7 +202,7 @@ export const startApiWorkers = Effect.fn("ApiWorkers.start")(function* (jobs: Ap
     // One pass at a time: the first starts an interval after start, the next an interval after the last one ended.
     const seconds = jobs.reconcileIntervalSeconds;
     const interval = seconds !== undefined && Number.isFinite(seconds) ? Math.max(30, seconds) : 300;
-    const pass = monitor("pr-reconcile", Effect.gen(function* () {
+    const pass = timed("pr-reconcile", Effect.gen(function* () {
       const job = yield* Effect.try(() => reconcilePrs(shutdown.signal));
       yield* (Effect.isEffect(job) ? job : Effect.tryPromise(() => job));
     }));

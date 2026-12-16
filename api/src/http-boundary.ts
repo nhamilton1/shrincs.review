@@ -2,6 +2,7 @@ import { Context, Effect, Schema, type Types } from "effect";
 import * as Console from "effect/Console";
 import { HttpRouter, HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { schemaFailurePath } from "./http-schema-path.ts";
+import type { ApiLoad } from "./api-load.ts";
 import type { AuthCancellation } from "./auth.ts";
 import { ApiError, notFound, randomToken } from "./util.ts";
 
@@ -14,6 +15,8 @@ export interface TaskRequest {
   readonly rawPathWithQuery: string;
   readonly query: URLSearchParams;
   readonly requestId: string;
+  /** The matched route as registered ("GET /api/v1/tasks/:id"), for the load log; unset on a route miss. */
+  route?: string;
 }
 
 /** Set once by the global middleware, including for unmatched routes. */
@@ -239,22 +242,35 @@ export function requestPath(path: string): string {
 
 /** FindMyWay accepts empty parameter values, but every Task API path parameter is required. */
 export const requiredPathParams = HttpRouter.middleware((next) => Effect.gen(function*() {
-  const params = yield* HttpRouter.params;
+  const context = yield* Effect.context<HttpRouter.RouteContext>();
+  const { route, params } = Context.get(context, HttpRouter.RouteContext);
+  const current = Context.getOrUndefined(context, CurrentRequest);
+  if (current) current.route = routeLabel(route);
   if (Object.values(params).includes("")) return yield* Effect.fail(notFound("route"));
   return yield* next;
 })).layer;
 
+const routeLabels = new WeakMap<HttpRouter.Route<unknown, unknown>, string>();
+
+/** Method and path pattern of a registered route. It holds no request data. */
+function routeLabel(route: HttpRouter.Route<unknown, unknown>): string {
+  let label = routeLabels.get(route);
+  if (label === undefined) routeLabels.set(route, label = `${route.method} ${route.path}`);
+  return label;
+}
+
 /** Apply the internal rate limit before any body read, even on a route miss. */
-export function taskMiddleware(limitInternal: (request: TaskRequest) => void, shutdown = new AbortController().signal) {
+export function taskMiddleware(limitInternal: (request: TaskRequest) => void, shutdown = new AbortController().signal, load?: ApiLoad) {
   return HttpRouter.middleware<{ provides: TaskRequest; handles: unknown }>()(
     (next) => Effect.gen(function*() {
+      const startedAt = load?.begin() ?? 0;
       const incoming = yield* HttpServerRequest.HttpServerRequest;
       const request = yield* HttpServerRequest.toWeb(incoming);
       const url = new URL(request.url);
       const path = requestPath(url.pathname);
       const encoded = routingPath(url.pathname);
       const cancellation = { shutdown, signal: AbortSignal.any([request.signal, shutdown]) };
-      const current = {
+      const current: TaskRequest = {
         request,
         path,
         rawPathWithQuery: `${url.pathname}${url.search}`,
@@ -276,9 +292,13 @@ export function taskMiddleware(limitInternal: (request: TaskRequest) => void, sh
         // Recover before either provider restores the outer context, including on repaired paths.
         Effect.provideService(CurrentRequest, current),
       );
-      const response = yield* encoded === url.pathname ? handle : Effect.provideService(
+      const routed = encoded === url.pathname ? handle : Effect.provideService(
         handle, HttpServerRequest.HttpServerRequest, incoming.modify({ url: encoded + url.search }),
       );
+      // Also on interruption: a request the client gave up on still used the thread.
+      const response = yield* load
+        ? Effect.ensuring(routed, Effect.sync(() => load.route(current.route ?? "unmatched", startedAt)))
+        : routed;
       return HttpServerResponse.setHeaders(response, responseHeaders(current));
     }),
     { global: true },

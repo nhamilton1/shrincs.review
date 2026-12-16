@@ -8,6 +8,7 @@ import { signInternal } from "@shrincs/checker/internal-hmac";
 import type { Console } from "effect";
 import { afterAll, onTestFinished, TestRunner } from "vitest";
 import { isRealRepoCacheReady, readReadyRealRepoCache, type ReadyRealRepoCache } from "../../scripts/test/real-repo-cache-key.ts";
+import type { ApiLoad } from "../src/api-load.ts";
 import { createApp, type App } from "../src/app.ts";
 import type { AutoReviewRuntime } from "../src/autoreview.ts";
 import { defaultConfig, type ApiConfig } from "../src/context.ts";
@@ -246,7 +247,7 @@ function getRealRepo(): RepoContent {
   return (cachedRealRepo = loadRepo(REAL_ROOT));
 }
 
-export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => number; config?: Partial<ApiConfig>; policy?: Policy; autoReview?: AutoReviewRuntime; pullReader?: PullReader; sqliteDiagnostics?: SqliteDiagnostics.Interface; console?: Console.Console } = {}): TestEnv {
+export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => number; config?: Partial<ApiConfig>; policy?: Policy; autoReview?: AutoReviewRuntime; pullReader?: PullReader; sqliteDiagnostics?: SqliteDiagnostics.Interface; console?: Console.Console; load?: ApiLoad } = {}): TestEnv {
   const clock = new FakeClock();
   const gh = new FakeGitHub();
   const hmacKey = randomBytes(32).toString("hex");
@@ -314,6 +315,7 @@ export function makeEnv(opts: { root?: string; dbPath?: string; random?: () => n
     ...(opts.autoReview ? { autoReview: opts.autoReview } : {}),
     ...(opts.pullReader ? { pullReader: opts.pullReader } : {}),
     ...(opts.console ? { console: opts.console } : {}),
+    ...(opts.load ? { load: opts.load } : {}),
     lazyRouter: true,
   });
   const env: TestEnv = {

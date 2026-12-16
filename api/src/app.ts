@@ -616,7 +616,7 @@ export function createApp(deps: Deps): App {
     ).pipe(
       Layer.provide(HttpServer.layerServices),
       Layer.provide(requiredPathParams),
-      Layer.provide(taskMiddleware((c) => unauthCall(c, "internal"), ctx.shutdownSignal ? AbortSignal.any([shutdown.signal, ctx.shutdownSignal]) : shutdown.signal)),
+      Layer.provide(taskMiddleware((c) => unauthCall(c, "internal"), ctx.shutdownSignal ? AbortSignal.any([shutdown.signal, ctx.shutdownSignal]) : shutdown.signal, deps.load)),
     );
     webHandler = HttpRouter.toWebHandler(routes, {
       disableLogger: true,

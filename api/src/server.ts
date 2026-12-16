@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { LeanRecordCache } from "@shrincs/checker";
 import { Clock, ConfigProvider, Console, Deferred, Effect, Redacted } from "effect";
 import { SqlClient } from "effect/sql";
+import { ApiLoad } from "./api-load.ts";
 import { loadApiConfig } from "./api-config.ts";
 import { dispatchReviews, resettle } from "./autoreview.ts";
 import { type Db } from "./db.ts";
@@ -100,9 +101,11 @@ export const serveApi = Effect.gen(function* () {
       return undefined;
     })))
     : undefined;
+  // API_LOAD_LOG=0 turns the once-a-minute `api.load` line and its per-request timing off.
+  const load = process.env.API_LOAD_LOG === "0" ? undefined : new ApiLoad();
   const { app, sweep, ctx, healthzAllowed } = yield* Effect.acquireRelease(
     Effect.sync(() => runtime.createApp({
-      db, clock: systemClock, github, autoReview, pullReader, repoRoot, config, recordCache,
+      db, clock: systemClock, github, autoReview, pullReader, repoRoot, config, recordCache, load,
       // READ_WORKERS=0 runs snapshot builds and MCP searches on the main thread again.
       ...(sync && recordCache && process.env.READ_WORKERS !== "0" ? { readWorkers: { spoolDir: sync.stateDir } } : {}),
       secrets: {
@@ -134,6 +137,7 @@ export const serveApi = Effect.gen(function* () {
     stateDir: sync.stateDir,
     fetcher: runtime.createContentFetcher(config.contentRepo, readCredential),
     minGapMs: sync.minGapMs,
+    load,
   }, sync.boot) : undefined;
   const pullsChecked: CheckedAt = new Map();
   // The worker's first sweep tick comes one interval after start, but next/claim/heartbeat sweep on demand.
@@ -177,6 +181,7 @@ export const serveApi = Effect.gen(function* () {
     // Needs a GitHub read credential: anonymous reads are too few to spend here.
     reconcilePrs: pullReader ? (shutdown) => reconcilePrsEffect(ctx, pullReader, pullsChecked, shutdown) : undefined,
     reconcileIntervalSeconds: PR_RECONCILE.intervalSeconds,
+    load,
   });
   yield* Console.log(`task api listening on ${hostname}:${boundPort}`);
   yield* logShutdown;

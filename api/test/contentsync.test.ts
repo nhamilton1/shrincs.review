@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Clock, Effect, Exit, Scope } from "effect";
 import { TestClock } from "effect/testing";
 import { loadRepo } from "@shrincs/checker";
+import { ApiLoad } from "../src/api-load.ts";
 import { startApiWorkers } from "../src/api-workers.ts";
 import { bootContentRoot, ContentSync, GitHubContentFetcher, type CommitInfo, type ContentFetcher } from "../src/contentsync.ts";
 import { ContentSyncRuntime } from "../src/contentsync-runtime.ts";
@@ -85,7 +86,7 @@ class StubFetcher implements ContentFetcher {
   }
 }
 
-function setup(minGapMs = 0, throwOnLog = false, runtime?: Partial<ContentSyncRuntime.Interface>, clock?: Clock.Clock) {
+function setup(minGapMs = 0, throwOnLog = false, runtime?: Partial<ContentSyncRuntime.Interface>, clock?: Clock.Clock, load?: ApiLoad) {
   const env = makeEnv();
   const stateDir = join(tmp(), "content");
   const f = new StubFetcher();
@@ -96,7 +97,7 @@ function setup(minGapMs = 0, throwOnLog = false, runtime?: Partial<ContentSyncRu
   };
   const sync = new ContentSync(
     env.ctx,
-    { stateDir, fetcher: f, minGapMs, log, ...(runtime ? { runtime: ContentSyncRuntime.make(runtime) } : {}), ...(clock ? { clock } : {}) },
+    { stateDir, fetcher: f, minGapMs, log, ...(runtime ? { runtime: ContentSyncRuntime.make(runtime) } : {}), ...(clock ? { clock } : {}), ...(load ? { load } : {}) },
     { sha: SHA_A, date: "2026-12-10T16:00:00Z" },
   );
   env.ctx.contentSync = sync;
@@ -600,6 +601,54 @@ describe("content sync (ADR 0031)", () => {
     const imported = lines.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line) as { msg: string; duration_ms?: unknown })
       .find((line) => line.msg === "content-sync.imported");
     expect(imported?.duration_ms).toBe(1_234);
+  });
+
+  it("logs how long the fetch, the load and the import each took, and counts the run in the load log", async () => {
+    const clock = testClock();
+    const cpu = { now: 0, thread: 0 };
+    const load = new ApiLoad({ now: () => cpu.now, threadCpu: () => cpu.thread, processCpu: () => 0 });
+    let loaded = false;
+    // The import is synchronous and a TestClock only moves asynchronously, so the import's time is added on top.
+    let importMs = 0;
+    const withImport: Clock.Clock = Object.assign(Object.create(clock) as Clock.Clock, {
+      currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe() + importMs,
+      currentTimeMillis: Effect.sync(() => clock.currentTimeMillisUnsafe() + importMs),
+    });
+    const { env, f, sync, lines } = setup(0, false, {
+      loadRepoAsync: async (...args) => {
+        await Effect.runPromise(clock.adjust(500));
+        const repo = await ContentSyncRuntime.live.loadRepoAsync(...args);
+        loaded = true;
+        return repo;
+      },
+    }, withImport, load);
+    f.head = { sha: SHA_B, date: "2026-12-11T03:00:00Z" };
+    const tar = tarOf(contentTree(), `shrincsnet-shrincs.review-${SHA_B.slice(0, 7)}`);
+    vi.spyOn(f, "tarball").mockImplementationOnce(async () => {
+      await Effect.runPromise(clock.adjust(1_234));
+      cpu.now += 1_734; // the download and the load: wall time, and CPU that other work used meanwhile
+      cpu.thread += 400;
+      return tar;
+    });
+    // Its first read of the app clock stands in for the work it does.
+    const now = env.clock.now.bind(env.clock);
+    vi.spyOn(env.clock, "now").mockImplementation(() => {
+      if (loaded) {
+        loaded = false;
+        importMs = 70;
+        cpu.now += 70;
+        cpu.thread += 60;
+      }
+      return now();
+    });
+    expect((await sync.sync()).status).toBe("imported");
+    const imported = lines.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line) as { msg: string; duration_ms?: unknown; stage_ms?: unknown })
+      .find((line) => line.msg === "content-sync.imported");
+    expect(imported?.stage_ms).toEqual({ fetch: 1_234, load: 500, import: 70 });
+    expect(imported?.duration_ms).toBe(1_804);
+    expect(load.flush().jobs).toEqual({ "content-sync": { n: 1, ms: 1_804, cpu_ms: 60, max_ms: 1_804 } });
+    expect((await sync.sync()).status).toBe("unchanged");
+    expect(load.flush().jobs).toEqual({});
   });
 
   it("logs resident and heap memory before the load, after it and after the import", async () => {

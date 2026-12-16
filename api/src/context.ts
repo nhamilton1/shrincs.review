@@ -2,6 +2,7 @@ import type { MinisignKey } from "@shrincs/checker";
 import { loadGovernance, loadPolicy, type GovernanceRoster, type Policy, type RecordCache, type RepoContent } from "@shrincs/checker";
 import type { Console, Layer } from "effect";
 import type { SqlClient } from "effect/sql";
+import type { ApiLoad } from "./api-load.ts";
 import type { Db } from "./db.ts";
 import type { SearchIndex } from "./mcp/search-index.ts";
 import type { ReadWorker } from "./read-workers.ts";
@@ -88,6 +89,8 @@ export interface Deps {
    * (read-workers.ts). Needs a file-backed `db`. Absent = everything runs on the main thread.
    */
   readWorkers?: { spoolDir: string; url?: URL };
+  /** Records each request's route pattern and time for the `api.load` line (api-load.ts); absent = not recorded. */
+  load?: ApiLoad;
   /** Defer HttpRouter.toWebHandler() compilation until first HTTP request or ready() (tests). */
   lazyRouter?: boolean;
 }

@@ -50,6 +50,7 @@ a Promise or a lazy Effect from a transaction callback.
 | `EXPORT_DIR` | no | Where `api-manifest.json` + segments are written |
 | `SITE_ORIGIN`, `API_BASE`, `CONTENT_REPO`, `PROTOCOL_VERSION`, `MINISIGN_PUBKEY`, `JOB_QUOTA_PER_DAY`, `PORT`, `HOST` | no | Overrides |
 | `ADMIN_HTTP_CONTROLS` | no | `1` serves the HTTP control routes (default off, ADR 0030) |
+| `API_LOAD_LOG` | no | `0` turns off the once-a-minute `api.load` line (`api-load.ts`): time per route pattern and job, event-loop lag, main-thread CPU |
 
 ## Routes
 

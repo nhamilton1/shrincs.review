@@ -1,6 +1,7 @@
 import { expect, it, vi } from "@effect/vitest";
 import { Effect, Fiber, Latch } from "effect";
 import { TestClock, TestConsole } from "effect/testing";
+import { ApiLoad, type LoadSummary } from "../src/api-load.ts";
 import { startApiWorkers } from "../src/api-workers.ts";
 import { ContentSync } from "../src/contentsync.ts";
 import { makeEnv } from "./helpers.ts";
@@ -148,6 +149,41 @@ it.effect("reports failed jobs and runs subsequent passes, decoupling dispatch k
       'ALERT content-sync-failed {"stage":"content-sync","operation":"trigger","error":"failure"}',
       'ALERT api-worker-failed {"stage":"export","error":"failure"}',
     ]);
+  }));
+
+it.effect("logs one api.load line a minute with job passes and timer lag, and stops both on close", () =>
+  Effect.gen(function* () {
+    const t = { now: 0, thread: 0 };
+    const load = new ApiLoad({ now: () => t.now, threadCpu: () => t.thread, processCpu: () => t.thread });
+    const lag = vi.spyOn(load, "lag");
+    // A pass that throws is still counted: it used the thread.
+    const sweep = vi.fn(() => { t.thread += 40; }).mockImplementationOnce(() => {
+      t.thread += 25;
+      throw new Error("lease");
+    });
+    const loadLines = Effect.map(TestConsole.logLines, (lines) =>
+      lines.filter((line): line is string => typeof line === "string" && line.startsWith("{")).map((line) => JSON.parse(line) as LoadSummary));
+    yield* Effect.scoped(Effect.gen(function* () {
+      yield* startApiWorkers({ fetch, listen, sweep, load });
+      yield* TestClock.adjust("59 seconds");
+      expect(yield* loadLines).toEqual([]);
+      expect(lag).toHaveBeenCalledTimes(118);
+      t.now = 60_000;
+      yield* TestClock.adjust("75 seconds");
+      const lines = yield* loadLines;
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toMatchObject({ msg: "api.load", window_s: 60, routes: [], loop_lag_ms: { p50: 0, p99: 0, max: 0 } });
+      expect(lines[0]?.cpu_ms.main).toBe(lines[0]?.cpu_ms.jobs);
+      // A sweep and a summary are both due on each minute, so that pass lands in either window: count all three.
+      const windows = [...lines, load.flush()];
+      expect(windows.map((line) => line.jobs.sweep?.n ?? 0).reduce((a, b) => a + b)).toBe(4);
+      expect(windows.map((line) => line.cpu_ms.jobs).reduce((a, b) => a + b)).toBe(25 + 3 * 40);
+    }));
+    const samples = lag.mock.calls.length;
+    expect(new Set(lag.mock.calls.map(([ms]) => ms))).toEqual(new Set([0])); // the TestClock is never late
+    yield* TestClock.adjust("10 minutes");
+    expect(yield* loadLines).toHaveLength(2);
+    expect(lag).toHaveBeenCalledTimes(samples);
   }));
 
 it.effect("persistent sweep failure does not starve auto-review dispatch kicks", () =>
