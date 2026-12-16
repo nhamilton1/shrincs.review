@@ -37,16 +37,31 @@ export class RedeliveryRefusedError extends Error {
   }
 }
 
+export interface ResyncFailureState {
+  /** Consecutive failed hygiene dispatches for this PR since its last successful dispatch. */
+  attempts: number;
+  /** ISO time of the last failed dispatch; rotates a failed PR behind ones attempted earlier. */
+  last_at: string;
+  /** ISO time before which a backed-off PR is not dispatched again. */
+  retry_at?: string;
+}
+
 export interface ReconcilerCheckpoint {
   version: 1;
   /** guid → ISO time we asked GitHub to redeliver it. */
   redelivered: Record<string, string>;
   /** PR number → ISO time we last triggered a hygiene resync (prevents starving later PRs). */
   resynced?: Record<string, string>;
-  /** Resync label → next GitHub issues page to read, so pages beyond one run's budget are reached across runs. */
+  /** Resync label → next forward GitHub issues page to read, so pages beyond one run's budget are reached across runs. */
   resync_pages?: Record<string, number>;
+  /** Resync label → pages with deferred work to re-list, kept separate so revisits never rewind forward scans. */
+  resync_revisit_pages?: Record<string, number[]>;
+  /** Resync label → kind of its last listed page, alternating forward scans and revisit pages fairly. */
+  resync_last_kind?: Record<string, "forward" | "revisit">;
   /** Resync label to read first next run, rotating turns so a one-page shared budget serves both labels. */
   resync_next_label?: string;
+  /** PR number → bounded retry state for failed hygiene dispatches, cleared on a successful dispatch. */
+  resync_failures?: Record<string, ResyncFailureState>;
   last_run?: string;
   /** Start of the last successful delivery scan, independent of failed runs. */
   scanned_at?: string;
