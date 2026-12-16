@@ -572,7 +572,7 @@ pub fn preview_bug(ctx: &Ctx, body: &Object) -> Res<Value> {
     let title = issue_title(&clean);
     let md = format_body(&clean, &server_facts(ctx, &clean, None)?, &removed);
     let mut out = json!({
-        "filed": false, "reason": "not-signed-in: reports are never filed anonymously; file this one by hand", "kind": kind_of(&clean), "title": title, "body": md, "redacted": removed,
+        "status": "preview", "filed": false, "reason": "not-signed-in: reports are never filed anonymously; file this one by hand", "kind": kind_of(&clean), "title": title, "body": md, "redacted": removed,
     });
     out.as_object_mut().unwrap().extend(manual_filing(ctx, &title, &clean));
     Ok(out)
@@ -685,16 +685,16 @@ impl Filing<'_> {
         })
     }
 
-    /// Records the report as not filed, and answers with what the caller needs to file it by hand.
-    /// `check_url`: where to look first, when it is uncertain whether GitHub has the report.
-    fn manual(&self, reason: &str, operator_step: &str, check_url: Option<String>) -> Res<Value> {
-        let uncertain = check_url.is_some();
-        self.record("manual", None, json!({ "outcome_uncertain": uncertain }))?;
-        let mut out = json!({ "report": self.id, "filed": false, "reason": reason, "operator_step": operator_step, "outcome_uncertain": uncertain });
+    /// Records the report as not filed, and answers with what the caller needs to retry or file it by hand.
+    /// `check_url`: open-issue search to run before retrying or filing by hand, so no duplicate issue is opened.
+    /// `retryable`: the failure happened before any GitHub write was dispatched, so the report can be submitted again.
+    fn manual(&self, reason: &str, operator_step: &str, check_url: &str, retryable: bool, uncertain: bool) -> Res<Value> {
+        self.record("manual", None, json!({ "outcome_uncertain": uncertain, "retryable": retryable }))?;
+        let mut out = json!({
+            "status": "manual", "report": self.id, "filed": false, "reason": reason, "operator_step": operator_step,
+            "outcome_uncertain": uncertain, "retryable": retryable, "check_url": check_url,
+        });
         let o = out.as_object_mut().unwrap();
-        if let Some(url) = check_url {
-            o.insert("check_url".into(), url.into());
-        }
         o.insert("title".into(), self.title.as_str().into());
         o.insert("body".into(), self.body.as_str().into());
         o.insert("redacted".into(), json!(self.removed));
@@ -767,11 +767,14 @@ pub fn file_bug(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> Res<
     if !reserved {
         return limited("bug-reports-per-person-per-day");
     }
+    let check = open_issues_search_url(&ctx.config.content_repo, &f.title);
     if !ctx.flags.issue_filer {
         return if ctx.flags.issue_filer_absence.as_deref() == Some("disabled") {
-            f.manual("issue-filer-disabled", "the operator turned the issue filer off (ISSUE_FILER=0); file this report by hand", None)
+            let step = format!("the operator turned the issue filer off (ISSUE_FILER=0); nothing was written to GitHub. Check {check} and file by hand only if no matching open issue exists");
+            f.manual("issue-filer-disabled", &step, &check, false, false)
         } else {
-            f.manual("issue-filer-unconfigured", "no reporter broker is configured (BROKER_REPORTER_FUNCTION_NAME); file this report by hand", None)
+            let step = format!("no reporter broker is configured (BROKER_REPORTER_FUNCTION_NAME); nothing was written to GitHub. Check {check} and file by hand only if no matching open issue exists");
+            f.manual("issue-filer-unconfigured", &step, &check, false, false)
         };
     }
     let Filed { issue, plus_one } = match f.dispatch()? {
@@ -779,16 +782,17 @@ pub fn file_bug(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> Res<
         // Nothing was filed and nothing is recorded: the caller gets a 429 that names seconds until the UTC-day reset.
         Err(FilingFailure::GlobalPerDay) => return limited("bug-reports-global-per-day"),
         Err(FilingFailure::LacksIssuesWrite) => {
-            return f.manual("github-app-lacks-issues-write", &format!("grant the shrincs.review GitHub App 'issues: write' on {}", ctx.config.content_repo), None);
+            let step = format!("grant the shrincs.review GitHub App 'issues: write' on {}; nothing was written to GitHub. Check {check} and file by hand only if no matching open issue exists", ctx.config.content_repo);
+            return f.manual("github-app-lacks-issues-write", &step, &check, false, false);
         }
         // ADR 0034: GitHub may finish a POST late.
         Err(FilingFailure::Unavailable) if f.write_dispatched => {
-            let check = open_issues_search_url(&ctx.config.content_repo, &f.title);
-            let step = format!("the bot request to GitHub was dispatched before failing or timing out and may have already succeeded; check {check} before filing by hand to avoid duplicates");
-            return f.manual("issue-filer-unavailable", &step, Some(check));
+            let step = format!("the bot request to GitHub was dispatched before failing or timing out and may have already succeeded; check {check} before retrying or filing by hand to avoid duplicates");
+            return f.manual("issue-filer-unavailable", &step, &check, false, true);
         }
         Err(FilingFailure::Unavailable) => {
-            return f.manual("issue-filer-unavailable", "nothing was written to GitHub; the reporter broker or GitHub did not answer, so file this report by hand", None);
+            let step = format!("nothing was written to GitHub; the reporter broker or GitHub did not answer. Retry this report (for REST, use a fresh Idempotency-Key: the original key replays this receipt and does not retry), or check {check} and file it by hand only if no matching open issue exists");
+            return f.manual("issue-filer-unavailable", &step, &check, true, false);
         }
     };
     // Retry only local settlement. Keep the reservation and return the known GitHub result on failure.
@@ -802,7 +806,7 @@ pub fn file_bug(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> Res<
     }
     let number = js::num(issue.number);
     let Some(comment) = plus_one else {
-        return Ok(json!({ "report": f.id, "filed": true, "issue_url": issue.url, "issue_number": number, "title": f.title, "redacted": f.removed }));
+        return Ok(json!({ "status": "filed", "report": f.id, "filed": true, "issue_url": issue.url, "issue_number": number, "title": f.title, "redacted": f.removed }));
     };
     let skipped = match &comment {
         Some(c) if !c.is_empty() => None,
@@ -810,6 +814,6 @@ pub fn file_bug(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> Res<
         _ => Some(format!("rate-limited: one +1 per issue per day, at most {PLUS_ONE_PER_PERSON_PER_DAY} a day")),
     };
     Ok(json!({
-        "report": f.id, "filed": false, "duplicate_of": issue.url, "issue_number": number, "comment_url": comment, "comment_skipped": skipped, "redacted": f.removed,
+        "status": "plus-one", "report": f.id, "filed": false, "duplicate_of": issue.url, "issue_number": number, "comment_url": comment, "comment_skipped": skipped, "redacted": f.removed,
     }))
 }

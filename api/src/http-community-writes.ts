@@ -58,9 +58,12 @@ const receipt = {
   report: Schema.String, redacted: Schema.Array(Schema.Struct({ field: Schema.String, kind: Schema.String, count: Schema.Number })),
 };
 const bugResult = Schema.Union([
-  Schema.Struct({ ...receipt, filed: Schema.Literal(true), issue_number: Schema.Number, issue_url: Schema.String, title: Schema.String }),
-  Schema.Struct({ ...receipt, filed: Schema.Literal(false), duplicate_of: Schema.String, issue_number: Schema.Number }),
-  Schema.Struct({ ...receipt, filed: Schema.Literal(false), reason: Schema.String, title: Schema.String, body: Schema.String }),
+  Schema.Struct({ ...receipt, status: Schema.optionalKey(Schema.Literal("filed")), filed: Schema.Literal(true), issue_number: Schema.Number, issue_url: Schema.String, title: Schema.String }),
+  Schema.Struct({ ...receipt, status: Schema.optionalKey(Schema.Literal("plus-one")), filed: Schema.Literal(false), duplicate_of: Schema.String, issue_number: Schema.Number }),
+  Schema.Struct({
+    ...receipt, status: Schema.optionalKey(Schema.Literal("manual")), filed: Schema.Literal(false), reason: Schema.String, title: Schema.String, body: Schema.String,
+    outcome_uncertain: Schema.optionalKey(Schema.Boolean), retryable: Schema.optionalKey(Schema.Boolean), check_url: Schema.optionalKey(Schema.String),
+  }),
 ]);
 
 /** Add-only contributions and profile replacement. Raw handlers retain all aliases and unknown fields. */

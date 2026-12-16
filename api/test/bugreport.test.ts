@@ -163,6 +163,45 @@ describe("POST /api/v1/reports/bug", () => {
     expect(await retry.json()).toEqual({ error: "unavailable", reason: "mutation-outcome-unknown" });
     expect(filer.issues).toHaveLength(1);
   });
+  it("replays the same manual receipt for the original REST key and retries only with a fresh key", async () => {
+    const { env, token, filer } = await setup();
+    const search = filer.searchOpenBugs.bind(filer);
+    let failOnce = true;
+    filer.searchOpenBugs = async () => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("search 502");
+      }
+      return search();
+    };
+    const post = (key: string) => env.req("POST", "/api/v1/reports/bug", { token, key, body: BUG });
+    const first = await post("manual-retry-original");
+    expect(first.status).toBe(200);
+    const receipt = (await first.json()) as Record<string, unknown>;
+    expect(receipt).toMatchObject({
+      status: "manual", filed: false, reason: "issue-filer-unavailable",
+      outcome_uncertain: false, retryable: true,
+    });
+    expect(String(receipt.operator_step)).toContain("fresh Idempotency-Key");
+    expect(String(receipt.operator_step)).toContain("replays this receipt");
+    expect(filer.issues).toHaveLength(0);
+    expect(all(env.ctx.db, "SELECT outcome FROM bug_reports")).toEqual([{ outcome: "manual" }]);
+
+    const replay = await post("manual-retry-original");
+    expect(replay.status).toBe(200);
+    expect(replay.headers.get("Idempotent-Replayed")).toBe("true");
+    expect(await replay.json()).toEqual(receipt);
+    expect(filer.issues).toHaveLength(0);
+    expect(all(env.ctx.db, "SELECT id, outcome FROM bug_reports")).toEqual([{ id: receipt.report, outcome: "manual" }]);
+
+    const retried = await post("manual-retry-fresh");
+    expect(retried.headers.get("Idempotent-Replayed")).toBeNull();
+    const filed = (await retried.json()) as Record<string, unknown>;
+    expect(filed).toMatchObject({ status: "filed", filed: true, issue_number: 1 });
+    expect(filed.report).not.toBe(receipt.report);
+    expect(filer.issues).toHaveLength(1);
+    expect(all(env.ctx.db, "SELECT outcome FROM bug_reports ORDER BY id")).toHaveLength(2);
+  });
   it("reserves both daily limits before any concurrent provider can finish", async () => {
     const { env, filer } = await setup();
     const submit = (person: number, i: number) => fileBug(env.ctx, person, { ...BUG, title: `problem${i}` }, `req_${i}`, filer);
@@ -199,7 +238,7 @@ describe("POST /api/v1/reports/bug", () => {
     const r = await env.req("POST", "/api/v1/reports/bug", { token, body: BUG });
     expect(r.status).toBe(200);
     const j = (await r.json()) as Record<string, unknown>;
-    expect(j).toMatchObject({ filed: true, issue_number: 1 });
+    expect(j).toMatchObject({ status: "filed", filed: true, issue_number: 1 });
     const issue = filer.issues[0];
     expect(issue?.labels).toEqual(["kind:platform", "bug", "reported-via-api", "component:leases"]);
     expect(issue?.title).toBe("bug: leases: POST /api/v1/leases/claim returns 500 for review tasks");
@@ -208,9 +247,11 @@ describe("POST /api/v1/reports/bug", () => {
     expect(issue?.body).not.toContain("ghp_");
     expect(issue?.body).toMatch(/Redacted before filing/);
     const dup = (await (await env.req("POST", "/api/v1/reports/bug", { token, body: { ...BUG, title: "POST /api/v1/leases/claim returns 500 for review tasks!" } })).json()) as Record<string, unknown>;
-    expect(dup).toMatchObject({ filed: false, duplicate_of: issue?.url });
+    expect(dup).toMatchObject({ status: "plus-one", filed: false, duplicate_of: issue?.url });
     expect(filer.comments.length).toBe(1);
     const again = (await (await env.req("POST", "/api/v1/reports/bug", { token, body: BUG })).json()) as Record<string, unknown>;
+    expect(again).toMatchObject({ status: "plus-one", filed: false, duplicate_of: issue?.url, comment_url: null });
+    expect(String(again.comment_skipped)).toMatch(/rate-limited/);
     expect(again.comment_url).toBeNull();
     expect(filer.comments.length).toBe(1);
     expect(all(env.ctx.db, "SELECT op FROM audit WHERE op LIKE 'report.bug.%'").length).toBe(3);
@@ -421,7 +462,7 @@ describe("MCP report_bug", () => {
   it("marks outcome_uncertain with check_url when failure happens after create or comment is dispatched, but not before (#37243)", async () => {
     const { env } = await setup();
 
-    // 1. Failure during search (before any write dispatch): outcome is NOT uncertain and no check_url.
+    // 1. Failure during search (before any write dispatch): outcome is NOT uncertain, check_url is present, and retryable is true.
     const searchFailFiler: IssueFiler = {
       hasIssuesWrite: async () => true,
       searchOpenBugs: async () => { throw new Error("search 502"); },
@@ -430,12 +471,17 @@ describe("MCP report_bug", () => {
     };
     const beforeWrite = await fileBug(env.ctx, 501, BUG, "req_search_fail", searchFailFiler);
     expect(beforeWrite).toMatchObject({
+      status: "manual",
       filed: false,
       reason: "issue-filer-unavailable",
-      operator_step: "nothing was written to GitHub; the reporter broker or GitHub did not answer, so file this report by hand",
+      outcome_uncertain: false,
+      retryable: true,
     });
-    expect(beforeWrite.outcome_uncertain).toBe(false);
-    expect(beforeWrite.check_url).toBeUndefined();
+    expect(String(beforeWrite.report)).toMatch(/^BUG-/);
+    expect(String(beforeWrite.form_url)).toMatch(/^https:\/\/github\.com\/shrincsnet\/shrincs\.review\/issues\/new\?template=bug\.yml/);
+    expect(String(beforeWrite.check_url)).toContain("github.com/shrincsnet/shrincs.review/issues");
+    expect(String(beforeWrite.operator_step)).toContain(String(beforeWrite.check_url));
+    expect(String(beforeWrite.operator_step)).toMatch(/Retry this report/);
 
     // 2. Failure after issues.create is dispatched: outcome_uncertain: true + check_url + warning in operator_step.
     const createFailFiler: IssueFiler = {
@@ -446,9 +492,11 @@ describe("MCP report_bug", () => {
     };
     const afterCreate = await fileBug(env.ctx, 501, BUG, "req_create_fail", createFailFiler);
     expect(afterCreate).toMatchObject({
+      status: "manual",
       filed: false,
       reason: "issue-filer-unavailable",
       outcome_uncertain: true,
+      retryable: false,
     });
     const createCheckUrl = new URL(String(afterCreate.check_url));
     expect(createCheckUrl.origin + createCheckUrl.pathname).toBe(`https://github.com/${env.ctx.config.contentRepo}/issues`);
@@ -471,9 +519,11 @@ describe("MCP report_bug", () => {
     };
     const afterComment = await fileBug(env.ctx, 501, BUG, "req_comment_fail", commentFailFiler);
     expect(afterComment).toMatchObject({
+      status: "manual",
       filed: false,
       reason: "issue-filer-unavailable",
       outcome_uncertain: true,
+      retryable: false,
     });
     expect(String(afterComment.check_url)).toBe(String(afterCreate.check_url));
     expect(String(afterComment.operator_step)).toContain(String(afterComment.check_url));
@@ -560,7 +610,7 @@ describe("reporter attribution (bug credits)", () => {
     for (const args of [BUG, FEATURE]) {
       const r = await env.req("POST", "/api/v1/mcp", { key: null, headers: { accept: "application/json, text/event-stream", "content-type": "application/json", "mcp-protocol-version": "2025-06-18" }, body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "report_bug", arguments: args } } });
       const data = JSON.parse(((await r.json()) as { result: { content: { text: string }[] } }).result.content[0]!.text) as Record<string, unknown>;
-      expect(data.filed).toBe(false);
+      expect(data).toMatchObject({ status: "preview", filed: false });
       expect(String(data.body)).not.toContain("Reported by");
       expect(String(data.body)).not.toContain("shrincs-report");
       expect(lines(data.body)[0]).toMatch(/^\*\*Component:\*\*/);

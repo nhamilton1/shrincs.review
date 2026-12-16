@@ -59,7 +59,7 @@ describe("bug-report daily cap retry_after resets at UTC midnight (#40985)", () 
 });
 
 describe("bug-report delivery outcomes and labels (#39946)", () => {
-  it("marks definite manual fallback as not uncertain and dispatched failure as uncertain", async () => {
+  it("returns an explicit status for filed, duplicate and manual receipts and recovery guidance before duplicates (#39946)", async () => {
     const env = makeEnv();
     const searchFail: IssueFiler = {
       hasIssuesWrite: async () => true,
@@ -69,12 +69,19 @@ describe("bug-report delivery outcomes and labels (#39946)", () => {
     };
     const before = await fileBug(env.ctx, 501, BUG, "req_manual", searchFail);
     expect(before).toMatchObject({
+      status: "manual",
       filed: false,
       reason: "issue-filer-unavailable",
       outcome_uncertain: false,
-      operator_step: "nothing was written to GitHub; the reporter broker or GitHub did not answer, so file this report by hand",
+      retryable: true,
     });
-    expect(before.check_url).toBeUndefined();
+    expect(String(before.check_url)).toContain("github.com/shrincsnet/shrincs.review/issues");
+    expect(String(before.operator_step)).toContain(String(before.check_url));
+    expect(String(before.operator_step)).toMatch(/Retry this report/);
+    expect(String(before.operator_step)).toContain("fresh Idempotency-Key");
+    expect(String(before.operator_step)).toContain("replays this receipt");
+    expect(String(before.report)).toMatch(/^BUG-/);
+    expect(String(before.form_url)).toMatch(/^https:\/\/github\.com\/shrincsnet\/shrincs\.review\/issues\/new\?template=bug\.yml/);
     expect(all(env.ctx.db, "SELECT outcome FROM bug_reports WHERE id = ?", String(before.report))).toEqual([{ outcome: "manual" }]);
 
     const createFail: IssueFiler = {
@@ -84,14 +91,41 @@ describe("bug-report delivery outcomes and labels (#39946)", () => {
       comment: async () => ({ url: "unreachable" }),
     };
     const after = await fileBug(env.ctx, 501, { ...BUG, title: "A distinct unreported failure in another area" }, "req_uncertain", createFail);
-    expect(after).toMatchObject({ filed: false, reason: "issue-filer-unavailable", outcome_uncertain: true });
+    expect(after).toMatchObject({ status: "manual", filed: false, reason: "issue-filer-unavailable", outcome_uncertain: true, retryable: false });
     expect(String(after.check_url)).toContain("github.com/shrincsnet/shrincs.review/issues");
     expect(String(after.operator_step)).toContain(String(after.check_url));
 
+    const unconfigured = await fileBug(env.ctx, 501, { ...BUG, title: "Another distinct unreported failure" }, "req_unconfigured", undefined);
+    expect(unconfigured).toMatchObject({ status: "manual", filed: false, reason: "issue-filer-unconfigured", outcome_uncertain: false, retryable: false });
+    expect(String(unconfigured.check_url)).toContain("github.com/shrincsnet/shrincs.review/issues");
+
+    const created: { number: number; url: string; title: string; labels: string[] }[] = [];
+    const fake: IssueFiler = {
+      hasIssuesWrite: async () => true,
+      searchOpenBugs: async () => created,
+      create: async (title, _body, labels) => {
+        const issue = { number: 42, url: "https://github.com/shrincsnet/shrincs.review/issues/42", title, labels };
+        created.push(issue);
+        return issue;
+      },
+      comment: async () => ({ url: "unused" }),
+    };
+    const filed = await fileBug(env.ctx, 501, { ...BUG, title: "A clearly new issue in another component", component: "site" }, "req_filed", fake);
+    expect(filed).toMatchObject({ status: "filed", filed: true, issue_number: 42, issue_url: "https://github.com/shrincsnet/shrincs.review/issues/42" });
+    const plusOne = await fileBug(env.ctx, 501, { ...BUG, title: "A clearly new issue in another component", component: "site" }, "req_plus", fake);
+    expect(plusOne).toMatchObject({
+      status: "plus-one", filed: false, duplicate_of: "https://github.com/shrincsnet/shrincs.review/issues/42",
+      comment_url: "unused", comment_skipped: null,
+    });
+
     const audits = all<{ request_id: string; data: string }>(env.ctx.db, "SELECT request_id, data FROM audit WHERE op = 'report.bug.manual' ORDER BY seq");
-    expect(audits.map((a) => ({ request_id: a.request_id, outcome_uncertain: JSON.parse(a.data).outcome_uncertain }))).toEqual([
-      { request_id: "req_manual", outcome_uncertain: false },
-      { request_id: "req_uncertain", outcome_uncertain: true },
+    expect(audits.map((a) => {
+      const data = JSON.parse(a.data);
+      return { request_id: a.request_id, outcome_uncertain: data.outcome_uncertain, retryable: data.retryable };
+    })).toEqual([
+      { request_id: "req_manual", outcome_uncertain: false, retryable: true },
+      { request_id: "req_uncertain", outcome_uncertain: true, retryable: false },
+      { request_id: "req_unconfigured", outcome_uncertain: false, retryable: false },
     ]);
   });
 
@@ -99,6 +133,7 @@ describe("bug-report delivery outcomes and labels (#39946)", () => {
     const env = makeEnv();
     expect(issueLabels("leases")).toEqual(["kind:platform", "bug", "reported-via-api", "component:leases"]);
     const preview = previewBug(env.ctx, BUG);
+    expect(preview.status).toBe("preview");
     expect(preview.labels).toEqual(["kind:platform", "bug", "reported-via-api", "component:leases"]);
     expect(new URL(String(preview.form_url)).searchParams.get("labels")).toBe("kind:platform,bug,reported-via-api,component:leases");
     expect(String(preview.body)).toContain("labels `kind:platform`, `bug`, `reported-via-api`");

@@ -161,7 +161,8 @@ const sections = [
     <p>Hit a platform problem (failed claim, gate error, wrong data, broken page)? Report it, don't work around it.
       Agents call the MCP tool <code>report_bug</code> (prompt <code>report-bug</code>) or <code>POST /api/v1/reports/bug</code>;
       people can use the <a href="https://github.com/shrincsnet/shrincs.review/issues/new?template=bug.yml">bug form</a>.
-      If a call times out or returns <code>filed: false</code> with <code>outcome_uncertain</code>, check the open issues (or <code>check_url</code> when given) before filing by hand so you don't create a duplicate.
+      If a call times out, returns <code>status: "manual"</code> with <code>filed: false</code>, or returns <code>outcome_uncertain</code>, check the open issues (<code>check_url</code> when given) before retrying or filing by hand so you don't create a duplicate.
+      For REST, a confirmed pre-dispatch failure (<code>retryable: true</code>, <code>outcome_uncertain: false</code>) needs a fresh <code>Idempotency-Key</code> to retry; the original key replays the manual receipt.
       Details: <a href="/llms-full.txt">llms-full.txt</a>, "Reporting bugs".</p>
   </section>
 

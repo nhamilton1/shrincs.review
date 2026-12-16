@@ -510,6 +510,25 @@ async fn one_key_at_the_same_time() {
     api.stop().await;
 }
 
+/// A disabled filer still answers with a manual receipt, explicit status and a duplicate-check URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_filer_returns_an_explicit_manual_receipt() {
+    let mut api = Start::new(0).set("ISSUE_FILER", "0").go().await;
+    let token = api.sign_in().await;
+    let bug = json!({ "title": "Merge queue stalls on a green record PR", "component": "merge-queue", "severity": "major", "steps": "1. open PR", "expected": "merged", "actual": "stuck" });
+    let (status, body) = api.post("/api/v1/reports/bug", Some(&token), bug).await;
+    assert_eq!(
+        (status, body["status"].as_str(), &body["filed"], body["reason"].as_str(), &body["outcome_uncertain"], &body["retryable"]),
+        (200, Some("manual"), &json!(false), Some("issue-filer-disabled"), &json!(false), &json!(false)), "{body}"
+    );
+    let check_url = body["check_url"].as_str().expect("check_url");
+    assert!(check_url.starts_with("https://github.com/shrincsnet/shrincs.review/issues?q="), "{body}");
+    assert!(body["operator_step"].as_str().unwrap().contains(check_url), "{body}");
+    assert!(body["report"].as_str().unwrap().starts_with("BUG-"), "{body}");
+    assert_eq!(api.rows("SELECT outcome FROM bug_reports"), [json!({ "outcome": "manual" })]);
+    api.stop().await;
+}
+
 /// The issue filer has 8 seconds for everything, and the report is kept.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_is_kept_when_github_does_not_answer() {
@@ -521,6 +540,11 @@ async fn a_report_is_kept_when_github_does_not_answer() {
     let cut = async { api.outside.wait_cut(1).await; t.elapsed() };
     let ((status, body), cut) = tokio::join!(api.post("/api/v1/reports/bug", Some(&token), bug), cut);
     assert_eq!((status, &body["filed"], body["reason"].as_str()), (200, &json!(false), Some("issue-filer-unavailable")), "{body}");
+    assert_eq!((body["status"].as_str(), &body["outcome_uncertain"], &body["retryable"]), (Some("manual"), &json!(false), &json!(true)), "{body}");
+    let check_url = body["check_url"].as_str().expect("check_url");
+    assert!(check_url.starts_with("https://github.com/shrincsnet/shrincs.review/issues?q="), "{body}");
+    let step = body["operator_step"].as_str().unwrap();
+    assert!(step.contains(check_url) && step.contains("fresh Idempotency-Key") && step.contains("replays this receipt"), "{body}");
     // The client gives up after 8 s. The answer comes after the report is written, which on a busy disk took another second.
     assert!((7_500..9_000).contains(&cut.as_millis()) && t.elapsed() < Duration::from_secs(12), "{cut:?}, {:?}", t.elapsed());
     assert_eq!(api.rows("SELECT outcome FROM bug_reports"), [json!({ "outcome": "manual" })]);

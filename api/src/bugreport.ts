@@ -551,7 +551,7 @@ export function previewBug(ctx: Ctx, body: Record<string, unknown>) {
   const kind = kindOf(clean);
   const title = issueTitle(clean);
   const md = formatBody(clean, serverFacts(ctx, clean, null), removed);
-  return { filed: false, reason: "not-signed-in: reports are never filed anonymously; file this one by hand", kind, title, body: md, redacted: removed, ...manualFiling(ctx, title, clean.component as string, kind, clean) };
+  return { status: "preview", filed: false, reason: "not-signed-in: reports are never filed anonymously; file this one by hand", kind, title, body: md, redacted: removed, ...manualFiling(ctx, title, clean.component as string, kind, clean) };
 }
 
 function reserveComment(ctx: Ctx, id: string, person: number, day: string, issue: string, trustedReporter = false): boolean {
@@ -702,18 +702,19 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
       if (!Number(updated.changes)) throw new Error("Bug report reservation missing");
       appendAudit(ctx.db, { at: now, actor: `u${person}`, op: `report.bug.${outcome}`, object: id, new_state: outcome, request_id: requestId, data: { kind, component, severity: clean.severity, issue, redacted: removed.length, ...data } });
     });
-    const manual = (reason: string, operator_step: string, opts: { uncertain?: boolean; check_url?: string } = {}) => {
+    const check_url = openIssuesSearchUrl(ctx.config.contentRepo, title);
+    const manual = (reason: string, operator_step: string, opts: { uncertain?: boolean; retryable?: boolean } = {}) => {
       const outcome_uncertain = opts.uncertain === true;
-      record("manual", null, { outcome_uncertain });
+      const retryable = opts.retryable === true;
+      record("manual", null, { outcome_uncertain, retryable });
       return {
-        report: id, filed: false, reason, operator_step, outcome_uncertain,
-        ...(opts.check_url ? { check_url: opts.check_url } : {}),
+        status: "manual", report: id, filed: false, reason, operator_step, outcome_uncertain, retryable, check_url,
         title, body: md, redacted: removed, ...manualFiling(ctx, title, component, kind, clean),
       };
     };
     switch (issues.status) {
-      case "disabled": return manual("issue-filer-disabled", "the operator turned the issue filer off (ISSUE_FILER=0); file this report by hand");
-      case "unconfigured": return manual("issue-filer-unconfigured", "no reporter broker is configured (BROKER_REPORTER_FUNCTION_NAME); file this report by hand");
+      case "disabled": return manual("issue-filer-disabled", `the operator turned the issue filer off (ISSUE_FILER=0); nothing was written to GitHub. Check ${check_url} and file by hand only if no matching open issue exists`);
+      case "unconfigured": return manual("issue-filer-unconfigured", `no reporter broker is configured (BROKER_REPORTER_FUNCTION_NAME); nothing was written to GitHub. Check ${check_url} and file by hand only if no matching open issue exists`);
     }
 
     let writeDispatched = false;
@@ -743,17 +744,16 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
       // Nothing was filed and nothing is recorded: the caller gets a 429 that names seconds until the UTC-day reset.
       if (reason === "bug-reports-global-per-day") return yield* Effect.fail(new ApiError("rate-limited", reason, secondsUntilUtcDayReset(ctx.now())));
       if (reason === "github-app-lacks-issues-write") {
-        return manual(reason, `grant the shrincs.review GitHub App 'issues: write' on ${ctx.config.contentRepo}`);
+        return manual(reason, `grant the shrincs.review GitHub App 'issues: write' on ${ctx.config.contentRepo}; nothing was written to GitHub. Check ${check_url} and file by hand only if no matching open issue exists`);
       }
       if (writeDispatched) {
-        const check_url = openIssuesSearchUrl(ctx.config.contentRepo, title);
         return manual(
           reason,
-          `the bot request to GitHub was dispatched before failing or timing out and may have already succeeded; check ${check_url} before filing by hand to avoid duplicates`,
-          { uncertain: true, check_url },
+          `the bot request to GitHub was dispatched before failing or timing out and may have already succeeded; check ${check_url} before retrying or filing by hand to avoid duplicates`,
+          { uncertain: true },
         );
       }
-      return manual(reason, "nothing was written to GitHub; the reporter broker or GitHub did not answer, so file this report by hand");
+      return manual(reason, `nothing was written to GitHub; the reporter broker or GitHub did not answer. Retry this report (for REST, use a fresh Idempotency-Key: the original key replays this receipt and does not retry), or check ${check_url} and file it by hand only if no matching open issue exists`, { retryable: true });
     }
     const { outcome, issue } = result.success;
     const commentSkipped = result.success.outcome === "plus-one" && result.success.comment === null;
@@ -770,10 +770,11 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
       Effect.catch(() => Effect.sync(() => console.error(`ALERT bug-report-record-failed: ${id} (${outcome}, issue ${issue.number})`))),
     );
     if (result.success.outcome === "filed") {
-      return { report: id, filed: true, issue_url: issue.url, issue_number: issue.number, title, redacted: removed };
+      return { status: "filed", report: id, filed: true, issue_url: issue.url, issue_number: issue.number, title, redacted: removed };
     }
     const { comment } = result.success;
     return {
+      status: "plus-one",
       report: id,
       filed: false,
       duplicate_of: issue.url,
