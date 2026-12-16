@@ -35,6 +35,28 @@ use std::{collections::{HashMap, HashSet}, sync::{Arc, LazyLock}};
 pub const SOURCING_SUFFIX: &str = "#sourcing";
 /// Subject suffix of a task that asks for a knowledge-web digest.
 pub const DIGEST_SUFFIX: &str = "#digest";
+/// Web-digest schema ceiling and the largest membership `digest_assignment` accepts.
+pub const DIGEST_PACKET_INPUTS_MAX: usize = 100;
+/// Exact `compute_inputs_merkle_root` tuple lines, sorted and bounded to the digest schema ceiling.
+pub fn digest_input_tuple_lines(inputs: &[WebRecordInput]) -> Vec<String> {
+    let mut lines: Vec<String> = inputs
+        .iter()
+        .map(|r| format!("{}|{}|{}|{}", r.id, r.sha256, r.state, r.severity.as_deref().unwrap_or("")))
+        .collect();
+    lines.sort_by(|a, b| js::cmp(a, b));
+    lines.truncate(DIGEST_PACKET_INPUTS_MAX);
+    lines
+}
+/// Compact bounded metadata in the digest task packet so a curator can recompute the assigned inputs root.
+pub fn digest_packet_metadata(inputs: &[WebRecordInput]) -> String {
+    let lines = digest_input_tuple_lines(inputs);
+    let omitted = inputs.len().saturating_sub(lines.len());
+    let tail = if omitted > 0 { format!("; +{omitted} more inputs omitted") } else { String::new() };
+    format!(
+        "Digest input tuples for inputs_merkle_root (id|sha256|state|severity; blank severity means none): {}{tail}.",
+        lines.join("; "),
+    )
+}
 /// Audit reasons (`task.state`, open to done) of a closed sourcing or digest task. A rebuild replays them.
 pub const SOURCING_COMPLETE: &str = "sourcing-complete";
 pub const SOURCING_EXHAUSTED: &str = "sourcing-exhausted";
@@ -417,16 +439,14 @@ pub fn replenish_digests(ctx: &Ctx, request_id: &str) -> Res<DigestReplenishResu
     let baseline = &repo.baseline_current;
     let raw: HashMap<&str, &RecordFile> = repo.findings.iter().map(|b| &b.finding).chain(&repo.graveyard).map(|r| (r.id(), &**r)).collect();
     // Hash lazy records only for work being checked or offered. Never substitute a partial membership.
-    let exact_root = |p: &DigestShardPlan| -> Option<String> {
-        if let Some(root) = p.inputs_merkle_root.as_ref().filter(|r| !r.is_empty()) {
-            return Some(root.clone());
-        }
+    let exact_inputs = |p: &DigestShardPlan| -> Option<(Vec<WebRecordInput>, String)> {
         let inputs = p.record_ids.iter().map(|id| {
-            let (fact, rec) = (atlas.records.get(id)?, raw.get(id.as_str())?);
-            let sha256 = if fact.sha256.is_empty() { record_content_sha256(rec) } else { fact.sha256.clone() };
+            let fact = atlas.records.get(id)?;
+            let sha256 = if fact.sha256.is_empty() { record_content_sha256(raw.get(id.as_str())?) } else { fact.sha256.clone() };
             Some(WebRecordInput { id: id.clone(), sha256, state: fact.state.clone(), severity: fact.severity.clone().filter(|s| !s.is_empty()) })
         }).collect::<Option<Vec<_>>>()?;
-        Some(compute_inputs_merkle_root(&inputs))
+        let root = p.inputs_merkle_root.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| compute_inputs_merkle_root(&inputs));
+        Some((inputs, root))
     };
     ctx.db.tx(|| {
         // Read reservations inside the same write transaction as the slot count and allocations.
@@ -451,7 +471,7 @@ pub fn replenish_digests(ctx: &Ctx, request_id: &str) -> Res<DigestReplenishResu
         let mut active = 0;
         for (t, assignment) in &assignments {
             let plan = plan_by_id.get(t.shard()).filter(|p| {
-                p.fresh || assignment.as_ref().is_some_and(|a| p.blocked_reason.is_some() || exact_root(p).as_ref() != Some(&a.root))
+                p.fresh || assignment.as_ref().is_some_and(|a| p.blocked_reason.is_some() || exact_inputs(p).map(|(_, root)| root).as_ref() != Some(&a.root))
             });
             if let Some(p) = plan && protected.can_close(ctx, t)? {
                 close_task(ctx, &t.id, if p.fresh { DIGEST_FRESH } else { DIGEST_CHANGED }, request_id, json!({ "shard_id": t.shard() }))?;
@@ -479,7 +499,7 @@ pub fn replenish_digests(ctx: &Ctx, request_id: &str) -> Res<DigestReplenishResu
             if unknown.iter().any(|id| id.starts_with(&format!("DIG-{}-", p.stratum))) || p.record_ids.iter().any(|id| busy.contains(id)) {
                 continue;
             }
-            let Some(merkle_root) = exact_root(p) else { continue };
+            let Some((inputs, merkle_root)) = exact_inputs(p) else { continue };
             if settled.contains(&(p.shard_id.clone(), merkle_root.clone())) {
                 continue;
             }
@@ -496,6 +516,7 @@ pub fn replenish_digests(ctx: &Ctx, request_id: &str) -> Res<DigestReplenishResu
                     if refresh { "Refresh" } else { "Write" }, p.stratum, p.record_ids.len(),
                 ),
                 format!("Member records: {}.", p.record_ids.join(", ")),
+                digest_packet_metadata(&inputs),
                 "Inspect each member record in your clone or via MCP (`get`, `topic_synthesis`), then synthesize them in neutral specification-conformance and invariant-verification language (avoid offensive terms like 'vulnerability' or 'exploit').".into(),
                 "Include sections `## Scope`, `## Confirmed discrepancies` (every bullet citing `[FND-...]`), `## Verified invariants` (every bullet citing `[GRV-...]` or `[COV-...]`, stating the exact assumptions under which the invariant held), and `## Unverified boundaries` (open edge conditions for future leases). Follow protocol/templates/graph-curation.md.".into(),
             ].join(" ");
@@ -817,6 +838,75 @@ mod tests {
     struct NoOutbound;
     impl Outbound for NoOutbound {
         fn call(&self, _: &str, _: &str, _: &[Value]) -> Result<Value, CallError> { unreachable!() }
+    }
+
+    #[test]
+    fn digest_packet_metadata_is_exact_and_bounded() {
+        let inputs = vec![
+            WebRecordInput { id: "FND-000001".into(), sha256: "a".repeat(64), state: "accepted".into(), severity: Some("high".into()) },
+            WebRecordInput { id: "GRV-000921".into(), sha256: "b".repeat(64), state: "rejected".into(), severity: None },
+        ];
+        assert_eq!(
+            digest_packet_metadata(&inputs),
+            format!(
+                "Digest input tuples for inputs_merkle_root (id|sha256|state|severity; blank severity means none): FND-000001|{}|accepted|high; GRV-000921|{}|rejected|.",
+                "a".repeat(64), "b".repeat(64),
+            ),
+        );
+        let many: Vec<WebRecordInput> = (0..120)
+            .map(|i| WebRecordInput { id: format!("GRV-{:06}", 100000 + i), sha256: format!("{:064}", i), state: "accepted".into(), severity: None })
+            .collect();
+        let lines = digest_input_tuple_lines(&many);
+        assert_eq!(lines.len(), DIGEST_PACKET_INPUTS_MAX);
+        assert!(lines[0].starts_with("GRV-100000|"));
+        assert!(digest_packet_metadata(&many).ends_with("; +20 more inputs omitted."));
+    }
+
+    #[test]
+    fn digest_task_scope_carries_exact_input_tuples() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut policy = loader::load_policy(root).unwrap();
+        for (k, v) in [
+            ("auto_dispatch_digests", json!(true)), ("min_records_per_digest", json!(2)),
+            ("target_records_per_digest", json!(10)), ("max_open_digest_tasks", json!(3)),
+        ] {
+            policy.0["strata"]["synthesis"][k] = v;
+        }
+        let mut repo = loader::load_repo(&root.join("api/test/fixtures/repo")).unwrap();
+        repo.findings.clear();
+        repo.graveyard.clear();
+        repo.nodes.push(Arc::new(RecordFile {
+            path: "graph/spec/SPC-state.md".into(),
+            data: json!({
+                "id": "SPC-state", "type": "spec-section", "title": "Section state", "summary": "s", "baseline": "R0",
+                "pins": [{ "pin": "PIN-R0-bip", "path": "SHRINCS.md", "blob": "b".repeat(40), "lines": "10-40" }],
+                "links": []
+            }),
+            body: String::new(),
+        }));
+        let grv = |id: &str| Arc::new(RecordFile {
+            path: format!("graveyard/{id}.md"),
+            data: json!({
+                "id": id, "type": "graveyard", "title": format!("Invariant check {id}"), "summary": "Null result for SPC-state.",
+                "authors": [9_500_001], "agent": { "tool": "fixture-agent", "model": "acme/model-1", "autonomy": "supervised", "operator_reviewed": true, "protocol_version": "0.1.0" },
+                "created": "2026-12-10", "updated": "2026-12-10", "license": "MIT", "kind": "null-result", "subject": "SPC-state", "reason_code": "claim-survived",
+                "what_was_tried": "Checked boundary", "where_it_broke": "Held"
+            }),
+            body: "Verified invariant.".into(),
+        });
+        let (g1, g2) = (grv("GRV-000921"), grv("GRV-000922"));
+        let (s1, s2) = (record_content_sha256(&g1), record_content_sha256(&g2));
+        repo.graveyard.extend([g1, g2]);
+        let content = Content { policy: Arc::new(policy), governance: Default::default(), repo: Some(Arc::new(repo)), repo_root: "test".into() };
+        let app = Arc::new(App::new(Box::new(Clock), Box::new(NoOutbound), Box::new(DiskLoader), ApiConfig::default(), ApiSecrets::default(), Flags::default(), content));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+        let res = replenish_digests(&ctx, "req-digest").unwrap();
+        assert_eq!(res.opened.len(), 1);
+        let scope: String = ctx.db.get("SELECT scope FROM tasks WHERE id = ?", [&res.opened[0]]).unwrap().unwrap();
+        assert!(scope.contains("Digest input tuples for inputs_merkle_root"), "{scope}");
+        assert!(scope.contains(&format!("GRV-000921|{s1}|accepted|")), "{scope}");
+        assert!(scope.contains(&format!("GRV-000922|{s2}|accepted|")), "{scope}");
     }
 
     #[test]

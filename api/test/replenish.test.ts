@@ -3,12 +3,12 @@
 // holder sends questions through POST /api/v1/questions with the lease attached; duplicates are refused and unpaid;
 // the batch is paid once. All IDs here are synthetic; no real person's name or ID appears in this file.
 import { describe, expect, it } from "vitest";
-import { computeInputsMerkleRoot, loadPolicy, loadRepo, recordContentSha256, replenishPolicy, type CommonFrontMatter, type GraveyardFrontMatter, type Policy, type RecordFile, type RepoContent } from "@shrincs/checker";
+import { computeInputsMerkleRoot, loadPolicy, loadRepo, recordContentSha256, replenishPolicy, type CommonFrontMatter, type GraveyardFrontMatter, type Policy, type RecordFile, type RepoContent, type WebRecordInput } from "@shrincs/checker";
 import { allAudit } from "../src/audit.ts";
 import { defaultConfig, makeCtx } from "../src/context.ts";
 import { all, get, openDb } from "../src/db.ts";
 import { duplicateWithheld } from "../src/leases.ts";
-import { DIGEST_CHANGED, DIGEST_SUFFIX, QUESTION_BATCH_EVENT, SOURCING_SUFFIX, issuableQuestions, rankedAreas, replenish, replenishDigests } from "../src/replenish.ts";
+import { DIGEST_CHANGED, DIGEST_SUFFIX, QUESTION_BATCH_EVENT, SOURCING_SUFFIX, digestInputTupleLines, digestPacketMetadata, issuableQuestions, rankedAreas, replenish, replenishDigests } from "../src/replenish.ts";
 import { rebuildFromAudit } from "../src/snapshot.ts";
 import { DIGEST_IMPORTED, importRepo, liveState, taskPublic, taskRow, type TaskRow } from "../src/tasks.ts";
 import { AGENT, FIXTURE, MIN, POLICY, REAL_ROOT, makeEnv, type TestEnv } from "./helpers.ts";
@@ -600,6 +600,53 @@ describe("Knowledge Atlas parity with live designations & promoted misalignments
     importRepo(env.ctx, "change-member", "system:import", changed);
     return changed;
   }
+
+  it("enriches digest task scope packets with exact bounded input tuples (#43199)", async () => {
+    const { env, repo, first } = digestEnv();
+    const expected = repo.graveyard.map((r) => ({ id: r.data.id, sha256: recordContentSha256(r), state: "accepted" }));
+    expect(first.scope).toContain(`inputs_merkle_root: "${computeInputsMerkleRoot(expected)}"`);
+    for (const r of expected) expect(first.scope).toContain(`${r.id}|${r.sha256}|${r.state}|`);
+    const token = await contributor(env, A);
+    const packet = await j(await env.req("POST", "/api/v1/leases/claim", { token, body: { agent: AGENT, task: first.id } }));
+    expect(packet.task.scope).toBe(first.scope);
+    expect(packet.task.scope).toContain("Digest input tuples for inputs_merkle_root");
+
+    const withSeverity: WebRecordInput[] = [
+      { id: "FND-000001", sha256: "a".repeat(64), state: "accepted", severity: "high" },
+      { id: "GRV-000921", sha256: "b".repeat(64), state: "rejected" },
+    ];
+    expect(digestPacketMetadata(withSeverity)).toContain(
+      `FND-000001|${"a".repeat(64)}|accepted|high; GRV-000921|${"b".repeat(64)}|rejected|`,
+    );
+    const many = Array.from({ length: 120 }, (_, i) => ({ id: `GRV-${100000 + i}`, sha256: String(i).padStart(64, "0"), state: "accepted" }));
+    expect(digestInputTupleLines(many)).toHaveLength(100);
+    expect(digestInputTupleLines(many)[0]).toMatch(/^GRV-100000\|/);
+    expect(digestPacketMetadata(many)).toContain("; +20 more inputs omitted.");
+  });
+
+  it("refreshes a digest when a member state changes with the same fingerprint (#43199)", () => {
+    const { env, repo, first } = digestEnv();
+    const original = repo.graveyard.map((r) => ({ id: r.data.id, sha256: recordContentSha256(r), state: "accepted" }));
+    expect(first.scope).toContain(`GRV-000921|${original[0]!.sha256}|accepted|`);
+    // Promote a misalignment on GRV-000921 without touching the record: same sha256, new live state.
+    const now = env.clock.now().toISOString();
+    env.ctx.db.prepare(
+      `INSERT INTO misalignments (id, grv_id, mission_lease, proposer, title, proposal, task_id, state, created_at, decided_at, promoted_at)
+       VALUES ('MIS-000921', 'GRV-000921', 'GML-921', ?, 'Overturned', 'Counterexample found', 'TASK-921', 'promoted', ?, ?, ?)`,
+    ).run(A, now, now, now);
+    const refreshed = replenishDigests(env.ctx, "state-change");
+    expect(refreshed.closed).toEqual([first.id]);
+    expect(refreshed.opened).toHaveLength(1);
+    const second = taskRow(env.ctx, refreshed.opened[0]!)!;
+    expect(second).toMatchObject({ subject: first.subject, subject_round: 2 });
+    expect(taskRow(env.ctx, first.id)?.scope).toBe(first.scope);
+    const changed = original.map((r) => (r.id === "GRV-000921" ? { ...r, state: "rejected" } : r));
+    expect(second.scope).toContain(`inputs_merkle_root: "${computeInputsMerkleRoot(changed)}"`);
+    expect(second.scope).toContain(`GRV-000921|${original[0]!.sha256}|rejected|`);
+    expect(second.scope).toContain(`GRV-000922|${original[1]!.sha256}|accepted|`);
+    expect(second.scope).not.toContain(`GRV-000921|${original[0]!.sha256}|accepted|`);
+    expect(allAudit(env.ctx.db).find((e) => e.op === "task.state" && e.object === first.id)?.reason).toBe(DIGEST_CHANGED);
+  });
 
   it.each(["expiry", "cancellation"])("protects a digest reservation through drift until %s", (end) => {
     const { env, repo, first } = digestEnv();

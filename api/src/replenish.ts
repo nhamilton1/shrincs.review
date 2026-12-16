@@ -43,6 +43,21 @@ export const DIGEST_OFF = "digest-off";
 export const DIGEST_CHANGED = "digest-inputs-changed";
 export const SOURCING_CLOSE_REASONS: readonly string[] = [SOURCING_COMPLETE, SOURCING_EXHAUSTED, SOURCING_NOT_NEEDED, SOURCING_OFF, DIGEST_FRESH, DIGEST_OFF, DIGEST_CHANGED];
 const DIGEST_LIKE = `%${DIGEST_SUFFIX}`;
+/** Web-digest schema ceiling and the largest membership `digestAssignment` accepts. */
+export const DIGEST_PACKET_INPUTS_MAX = 100;
+/** Exact `computeInputsMerkleRoot` tuple lines, sorted and bounded to the digest schema ceiling. */
+export function digestInputTupleLines(inputs: readonly WebRecordInput[]): string[] {
+  return inputs
+    .map((r) => `${r.id}|${r.sha256}|${r.state}|${r.severity ?? ""}`)
+    .sort()
+    .slice(0, DIGEST_PACKET_INPUTS_MAX);
+}
+/** Compact bounded metadata in the digest task packet so a curator can recompute the assigned inputs root. */
+export function digestPacketMetadata(inputs: readonly WebRecordInput[]): string {
+  const lines = digestInputTupleLines(inputs);
+  const omitted = inputs.length - lines.length;
+  return `Digest input tuples for inputs_merkle_root (id|sha256|state|severity; blank severity means none): ${lines.join("; ")}${omitted > 0 ? `; +${omitted} more inputs omitted` : ""}.`;
+}
 const digestAtlasCache = new WeakMap<object, { repo: RepoContent; fingerprint: string; atlas: KnowledgeAtlas }>();
 /** Existing records named in a sourcing task's text; the rest are reached through the coverage tool. */
 const EXISTING_SHOWN = 15;
@@ -368,16 +383,16 @@ export function replenishDigests(ctx: Ctx, requestId: string): DigestReplenishRe
   for (const g of ctx.repo.graveyard) rawById.set(g.data.id, g);
 
   // Hash lazy records only for work being checked or offered. Never substitute a partial membership.
-  const exactRoot = (p: DigestShardPlan) => {
-    if (p.inputs_merkle_root) return p.inputs_merkle_root;
+  const exactInputs = (p: DigestShardPlan): { inputs: WebRecordInput[]; root: string } | null => {
     const inputs: WebRecordInput[] = [];
     for (const id of p.record_ids) {
       const fact = atlas.records.get(id);
       const rec = rawById.get(id);
-      if (!fact || !rec) return null;
-      inputs.push({ id, sha256: fact.sha256 || recordContentSha256(rec), state: fact.state, ...(fact.severity ? { severity: fact.severity } : {}) });
+      const sha256 = fact?.sha256 || (rec ? recordContentSha256(rec) : "");
+      if (!fact || !sha256) return null;
+      inputs.push({ id, sha256, state: fact.state, ...(fact.severity ? { severity: fact.severity } : {}) });
     }
-    return computeInputsMerkleRoot(inputs);
+    return { inputs, root: p.inputs_merkle_root || computeInputsMerkleRoot(inputs) };
   };
 
   tx(ctx.db, () => {
@@ -412,7 +427,7 @@ export function replenishDigests(ctx: Ctx, requestId: string): DigestReplenishRe
     let activeCount = 0;
     for (const { task: t, id, assignment } of assignments) {
       const p = planById.get(id);
-      if (p && (p.fresh || (assignment && (p.blocked_reason || assignment.root !== exactRoot(p)))) && canClose(t)) {
+      if (p && (p.fresh || (assignment && (p.blocked_reason || assignment.root !== exactInputs(p)?.root))) && canClose(t)) {
         closeTask(ctx, t, p.fresh ? DIGEST_FRESH : DIGEST_CHANGED, requestId, "system:replenish", { shard_id: id });
         res.closed.push(t.id);
       } else {
@@ -432,8 +447,9 @@ export function replenishDigests(ctx: Ctx, requestId: string): DigestReplenishRe
       if (activeCount >= maxOpen) break;
       if (p.blocked_reason || p.fresh || stillOpenSubjects.has(p.shard_id)) continue;
       if (unknown.some((id) => id.startsWith(`DIG-${p.stratum}-`)) || p.record_ids.some((id) => busy.has(id))) continue;
-      const merkleRoot = exactRoot(p);
-      if (!merkleRoot) continue;
+      const exact = exactInputs(p);
+      if (!exact) continue;
+      const merkleRoot = exact.root;
       if (settledDigestGenerations.has(`${p.shard_id}\u0000${merkleRoot}`)) continue;
       const targets = atlas.curatedNodeIds.has(p.primary_anchor) ? [p.primary_anchor] : [];
       const subject = `${p.shard_id}${DIGEST_SUFFIX}`;
@@ -451,6 +467,7 @@ export function replenishDigests(ctx: Ctx, requestId: string): DigestReplenishRe
       const scope = [
         `${p.existing_digest_id ? "Refresh" : "Write"} the Knowledge Web digest ${deliverable} (type: "web-digest", stratum: "${p.stratum}", inputs_merkle_root: "${merkleRoot}") covering ${p.record_ids.length} merged swarm records.`,
         `Member records: ${p.record_ids.join(", ")}.`,
+        digestPacketMetadata(exact.inputs),
         "Inspect each member record in your clone or via MCP (`get`, `topic_synthesis`), then synthesize them in neutral specification-conformance and invariant-verification language (avoid offensive terms like 'vulnerability' or 'exploit').",
         "Include sections `## Scope`, `## Confirmed discrepancies` (every bullet citing `[FND-...]`), `## Verified invariants` (every bullet citing `[GRV-...]` or `[COV-...]`, stating the exact assumptions under which the invariant held), and `## Unverified boundaries` (open edge conditions for future leases). Follow protocol/templates/graph-curation.md.",
       ].join(" ");
