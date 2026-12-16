@@ -223,7 +223,9 @@ pub fn front_headers(app: &App, call: &Call) -> Res {
 /// A cached read of somebody unknown, without a connection: its limit, and the answer when the cache has it.
 pub fn from_cache(app: &App, call: &mut Call) -> Res<Option<Reply>> {
     let c = &mut call.c;
-    if !matches!(call.route.kind, Kind::Cached(_)) || c.raw.has("authorization") || (c.path == "/api/v1/leases" && c.query("include_grace") == Some("1")) {
+    if !matches!(call.route.kind, Kind::Cached(_)) || c.raw.has("authorization")
+        || (c.path == "/api/v1/leases" && (c.query("include_grace") == Some("1") || c.query("mine") == Some("1")))
+    {
         return Ok(None);
     }
     take_public(app, &app.content.read().policy, &app.secrets.read(), app.host.now(), c)?;
@@ -644,8 +646,8 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
         return handler(ctx, c);
     }
     public_read(ctx, c)?;
-    // A single-lease read always reflects the latest write; the list and every other public read stay cached (REQ-604).
-    if http::is_lease_detail_path(&c.path) {
+    // A single-lease read and the holder's `mine=1` listing always reflect the latest write; the public list stays cached (REQ-604).
+    if http::is_lease_detail_path(&c.path) || (c.path == "/api/v1/leases" && c.query("mine") == Some("1")) {
         return handler(ctx, c);
     }
     if c.path == SNAPSHOT_PATH && ctx.app.snapshots.get().is_some() {

@@ -4,6 +4,16 @@ The server behind `https://shrincs.review/api/v1`: sign-in, tasks and leases, su
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how the code is laid out, how to add a route, a migration or a test, and which behavior may surprise you.
 
+## Lease reads and recovery
+
+Public reads are cached for 15 s. `GET /api/v1/leases?include_grace=1` is HMAC-signed only and skips the public cache.
+`GET /api/v1/leases?mine=1` is the authenticated holder's read-only, never-cached list of IDs (`{generated_at, leases:[{id}]}`)
+for its active, unexpired leases; it discovers an active lease whose ID was lost with a `POST /api/v1/leases/next` response.
+It does not aggregate work packets: recover one lease at a time with `GET /api/v1/leases/:id?include_packet=1`, the
+authenticated holder's read-only recovery read that rebuilds one active lease's work packet from current data and is never
+cached. An empty `mine=1` list is inconclusive while a claim is still in flight. To replay the original request, retry with
+the same `Idempotency-Key` and identical request body.
+
 ## Build and run
 
     cd rust-api && cargo build --release

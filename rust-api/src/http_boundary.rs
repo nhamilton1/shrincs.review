@@ -255,7 +255,7 @@ pub fn is_lease_detail_path(path: &str) -> bool {
 pub fn response_headers(c: &TaskRequest, reply: Reply) -> Reply {
     let path = c.path.as_str();
     let private = ["/api/v1/auth", "/auth", "/internal", "/api/v1/missions/graveyard"].iter().any(|p| path.starts_with(p))
-        || (path == "/api/v1/leases" && c.query("include_grace") == Some("1"))
+        || (path == "/api/v1/leases" && (c.query("include_grace") == Some("1") || c.query("mine") == Some("1")))
         || (c.raw.method == "GET" && is_lease_detail_path(path));
     let mut r = reply.header("x-request-id", c.request_id.as_str()).header("x-content-type-options", "nosniff");
     if private || path.starts_with("/api/v1/me") || path.starts_with("/api/v1/admin") {

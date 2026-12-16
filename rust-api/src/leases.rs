@@ -73,6 +73,14 @@ pub fn lease_row(ctx: &Ctx, id: &str) -> Res<Option<LeaseRow>> {
     ctx.db.get("SELECT * FROM leases WHERE id = ?", [id])
 }
 
+/// The holder's active lease IDs that are still inside both deadlines; read-only, for lost-response recovery.
+pub fn active_holder_lease_ids(ctx: &Ctx, holder: i64, now_iso: &str) -> Res<Vec<String>> {
+    ctx.db.all::<String>(
+        "SELECT id FROM leases WHERE holder = ? AND state = 'active' AND expires_at > ? AND hard_deadline > ? ORDER BY id",
+        params![holder, now_iso, now_iso],
+    )
+}
+
 /// Without its list the policy is broken, and this fails as `undefined.includes` does: an answer would let people claim reviews.
 fn in_required_list(ctx: &Ctx, list: &'static str, kind: &str) -> Res<bool> {
     match ctx.policy.at(&["leases", list]) {

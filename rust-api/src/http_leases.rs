@@ -1,7 +1,7 @@
 //! Public lease reads. The detail never includes notes.
 use crate::{
     app::{Lane, Route, cached, unauth_call}, auth, context::Ctx, http_boundary::{Reply, TaskRequest}, http_internal::verify_request, js,
-    leases::{lease_row, work_packet}, snapshot::{LeaseSelection, read_leases},
+    leases::{active_holder_lease_ids, lease_row, work_packet}, snapshot::{LeaseSelection, read_leases},
     util::{Error, MIN, Res, iso},
 };
 use serde_json::{Value, json};
@@ -14,6 +14,9 @@ fn list(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     // Match the cache bypass exactly, including the first value of a repeated parameter.
     if c.query("include_grace") == Some("1") {
         return signed_list(ctx, c);
+    }
+    if c.query("mine") == Some("1") {
+        return mine_list(ctx, c);
     }
     Ok(Reply::json(200, &json!({ "generated_at": ctx.now_iso(), "leases": read_leases(ctx, LeaseSelection::Active)? })))
 }
@@ -35,6 +38,19 @@ fn signed_list(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     }
     let since = iso((ctx.now() as f64 - grace) as i64);
     Ok(Reply::json_reply(&json!({ "leases": read_leases(ctx, LeaseSelection::GraceSince(&since))? })))
+}
+
+/// The authenticated holder's active, unexpired lease IDs. Holder-only discovery when the lease ID was lost with the
+/// `/leases/next` response (issues 51930, 40184). Only IDs are listed; recover one work packet at a time with
+/// `GET /leases/:id?include_packet=1`. Read only, no settlement or sweep.
+fn mine_list(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+    let Some(a) = auth::authenticate(ctx, c.header("authorization").as_deref(), c.header("cookie").as_deref())? else {
+        return Ok(Reply::json(401, &json!({ "error": "unauthenticated" })));
+    };
+    let now = ctx.now_iso();
+    let leases = active_holder_lease_ids(ctx, a.person, &now)?
+        .into_iter().map(|id| json!({ "id": id })).collect::<Vec<Value>>();
+    Ok(Reply::json_reply(&json!({ "generated_at": now, "leases": leases })))
 }
 
 fn detail(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
