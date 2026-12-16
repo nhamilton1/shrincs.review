@@ -1117,6 +1117,7 @@ export type LineageRelation =
   | "spawned-coverage"
   | "parent-task"
   | "follow-up"
+  | "follow-up-task"
   | "promoted-lead"
   | "lead-task"
   | "amnesty-upgraded-to"
@@ -2077,22 +2078,38 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
   };
 }
 
-/** Traverse upstream provenance, downstream consequences, reviews, and ticket citations around any record ID. */
-export function lineageTree(
+export interface SyntheticTaskLineageInput {
+  id: string;
+  kind: string;
+  title: string;
+  state: string;
+  subject: string | null;
+  targets: readonly string[];
+}
+
+function lineageTreeFromRoot(
   atlas: KnowledgeAtlas,
-  id: string,
-  maxDepth = 3,
-): { root: LiveRecordFact; ancestors: LineageTreeNode[]; descendants: LineageTreeNode[]; matching_topics: string[] } | null {
-  const root = atlas.records.get(id);
-  if (!root) return null;
+  root: LiveRecordFact,
+  maxDepth: number,
+  syntheticParent?: { id: string; relation: LineageEdge["relation"] },
+): { root: LiveRecordFact; ancestors: LineageTreeNode[]; descendants: LineageTreeNode[]; matching_topics: string[] } {
   const depth = Math.max(1, Math.min(5, maxDepth));
+  const recordOf = (id: string) => (id === root.id ? root : atlas.records.get(id));
+  const edgesFor = (id: string, dir: "in" | "out"): readonly LineageEdge[] => {
+    const base = (dir === "out" ? atlas.edgesOut.get(id) : atlas.edgesIn.get(id)) ?? [];
+    if (dir === "in" && syntheticParent && id === root.id) {
+      const extra: LineageEdge = { from: syntheticParent.id, to: id, relation: syntheticParent.relation };
+      return base.some((e) => e.from === extra.from && e.to === extra.to && e.relation === extra.relation) ? base : [extra, ...base];
+    }
+    return base;
+  };
 
   const walk = (curId: string, dir: "in" | "out", rem: number, visited: Set<string>, rel?: LineageEdge["relation"]): LineageTreeNode | null => {
-    const rec = atlas.records.get(curId);
+    const rec = recordOf(curId);
     if (!rec) return null;
     const nextVisited = new Set(visited);
     nextVisited.add(curId);
-    const edges = (dir === "out" ? atlas.edgesOut.get(curId) : atlas.edgesIn.get(curId)) ?? [];
+    const edges = edgesFor(curId, dir);
     const children: LineageTreeNode[] = [];
     if (rem > 0) {
       for (const e of edges.slice(0, 30)) {
@@ -2114,14 +2131,14 @@ export function lineageTree(
     };
   };
 
-  const outNode = walk(id, "out", depth, new Set());
-  const inNode = walk(id, "in", depth, new Set());
+  const outNode = walk(root.id, "out", depth, new Set());
+  const inNode = walk(root.id, "in", depth, new Set());
   const topicIds = new Set<string>();
-  for (const t of [id, ...root.targets]) {
+  for (const t of [root.id, ...root.targets]) {
     for (const tid of atlas.topicsByTarget.get(t) ?? []) topicIds.add(tid);
   }
   for (const t of atlas.topics.values()) {
-    if (t.finding_ids.includes(id) || t.hold_ids.includes(id) || t.task_ids.includes(id)) topicIds.add(t.id);
+    if (t.finding_ids.includes(root.id) || t.hold_ids.includes(root.id) || t.task_ids.includes(root.id)) topicIds.add(t.id);
   }
 
   return {
@@ -2131,6 +2148,76 @@ export function lineageTree(
     matching_topics: [...topicIds].slice(0, 10),
   };
 }
+
+/** Traverse upstream provenance, downstream consequences, reviews, and ticket citations around any record ID. */
+export function lineageTree(
+  atlas: KnowledgeAtlas,
+  id: string,
+  maxDepth = 3,
+): { root: LiveRecordFact; ancestors: LineageTreeNode[]; descendants: LineageTreeNode[]; matching_topics: string[] } | null {
+  const root = atlas.records.get(id);
+  if (!root) return null;
+  return lineageTreeFromRoot(atlas, root, maxDepth);
+}
+
+/** Resolve the indexed record a synthetic task's subject points at: direct ID, `#suffix` base, or derived follow-up source. */
+function syntheticTaskParentRecordId(atlas: KnowledgeAtlas, subject: string): string | null {
+  if (!subject) return null;
+  if (atlas.records.has(subject)) return subject;
+  const hash = subject.indexOf("#");
+  if (hash > 0) {
+    const base = subject.slice(0, hash);
+    if (atlas.records.has(base)) return base;
+  }
+  const followUp = /^LEAD-auto-(.+)-(\d+)$/.exec(subject);
+  if (followUp && atlas.records.has(followUp[1]!)) return followUp[1]!;
+  return null;
+}
+
+/**
+ * Traverse lineage for an API-only synthetic task (for example a follow-up lead task) from its trusted public
+ * projection. The task's subject resolves to an indexed record (follow-up, record or graph node); raw task text
+ * and private columns never enter the atlas.
+ */
+export function syntheticTaskLineageTree(
+  atlas: KnowledgeAtlas,
+  task: SyntheticTaskLineageInput,
+  maxDepth = 3,
+): { root: LiveRecordFact; ancestors: LineageTreeNode[]; descendants: LineageTreeNode[]; matching_topics: string[] } | null {
+  const indexed = atlas.records.get(task.id);
+  if (indexed) return lineageTreeFromRoot(atlas, indexed, maxDepth);
+  const subject = task.subject?.trim() ?? "";
+  const subjectRecordId = syntheticTaskParentRecordId(atlas, subject);
+  const parent = subjectRecordId ? atlas.records.get(subjectRecordId) : undefined;
+  const targets = [...task.targets];
+  const stratum = parent?.stratum ?? resolveLocusStratum({ targets, subject: subject || undefined }, new Map(), new Map(), atlas.strataPolicy).primary;
+  const sublayer = parent?.sublayer ?? classifySublayer(stratum, { id: task.id, targets });
+  const root: LiveRecordFact = {
+    id: task.id,
+    kind: "task",
+    stratum,
+    sublayer,
+    sha256: sha256Hex(`${task.id}|${task.kind}|${task.title}|${task.state}|${subject}|${targets.join(",")}`),
+    state: task.state,
+    severity: null,
+    amnesty_promoted_to: null,
+    reproduction: null,
+    parent_task: null,
+    pin_hint: null,
+    targets,
+    title: task.title,
+    summary: "",
+    authors: [],
+    created: "",
+  };
+  return lineageTreeFromRoot(
+    atlas,
+    root,
+    maxDepth,
+    parent ? { id: parent.id, relation: parent.kind === "follow-up" ? "follow-up-task" : "related-ticket" } : undefined,
+  );
+}
+
 
 /** Open synthetic tasks reserve both their identifier and their exact member list. */
 type DigestReservations = ReadonlyMap<string, readonly string[]>;

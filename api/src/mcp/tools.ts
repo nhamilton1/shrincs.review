@@ -17,6 +17,7 @@ import { lastSignedProtocolVersion, protocolInfo, statusObject } from "../snapsh
 import { allTasksPublic, taskPublic, taskRow, type TaskRow } from "../tasks.ts";
 import { parseJson } from "../util.ts";
 import { corpus, ENTRY_KINDS, MAX_QUERY_TOKENS, questionTasks, scorer, type Corpus, type Entry, type EntryKind } from "./corpus.ts";
+import { syntheticTaskLineage } from "./synthetic-task-lineage.ts";
 import { BODY_MAX_LIMIT, brief, full } from "./views.ts";
 
 export const MCP_SERVER_NAME = "shrincs-review";
@@ -1225,7 +1226,7 @@ function lineageTreeTool(ctx: Ctx, a: Record<string, unknown>, boundary: string)
   if (a.review_subject) return independentView(ctx, c, a, boundary, "lineage_tree");
   const id = a.id as string;
   const depth = (a.depth as number | undefined) ?? 3;
-  const tree = buildLineageTree(c.atlas, id, depth);
+  const tree = buildLineageTree(c.atlas, id, depth) ?? (id.startsWith("TASK-") ? syntheticTaskLineage(ctx, c, id, depth) : null);
   if (!tree) throw new InvalidParams(`id: unknown record ${id}`);
 
   const wrapNode = (n: LineageTreeNode): Record<string, unknown> => {
@@ -1468,7 +1469,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: "lineage_tree", title: "Investigation lineage tree",
-    description: "Upstream provenance and downstream investigation tree around any TASK-, FND-, GRV-, LEAD-auto-, graph node, DIG-, or TOP- record (task -> finding/null-result -> follow-ups -> child tasks -> digests -> topics).",
+    description: "Upstream provenance and downstream investigation tree around any TASK-, FND-, GRV-, LEAD-auto-, graph node, DIG-, or TOP- record, including active synthetic follow-up TASK- IDs via their public projection (task -> finding/null-result -> follow-ups -> child tasks -> digests -> topics).",
     inputSchema: obj({
       id: { type: "string", description: "Record ID.", pattern: ID },
       review_subject: P.review_subject,
