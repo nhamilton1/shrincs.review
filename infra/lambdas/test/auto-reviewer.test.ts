@@ -258,9 +258,9 @@ describe("cheapest-first review panel", () => {
     const m2 = member("global.xai.grok-4.7", {
       ...baseOut,
       citations: [
-        { pin: "PIN-1", path: "a.ts", lines: "10-20", check: "supports" },
-        { pin: "PIN-1", path: "a.ts", lines: "50-60", check: "supports" },
-        { pin: "PIN-1", path: "b.ts", lines: "5-15", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "L10-L20", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "L50-L60", check: "supports" },
+        { pin: "PIN-1", path: "b.ts", lines: "L5-L15", check: "supports" },
       ],
     });
     const ev = await handle(
@@ -275,6 +275,96 @@ describe("cheapest-first review panel", () => {
       { pin: "PIN-1", path: "a.ts", lines: "50-60", check: "contradicts" },
       { pin: "PIN-1", path: "b.ts", lines: "5-15", check: "supports" },
     ]);
+  });
+
+  it("aligns voter line formats and consolidated ranges to the input citations before counting", () => {
+    const input = [
+      { pin: "PIN-1", path: "a.ts", lines: "10-20", repo: "org/repo", commit: "a".repeat(40) },
+      { pin: "PIN-1", path: "a.ts", lines: "50-60", repo: "org/repo", commit: "a".repeat(40) },
+    ];
+    type Vote = Parameters<typeof mergePanelVotes>[0][number];
+    const vote = (model: string, citations: Vote["output"]["citations"]): Vote => ({
+      model,
+      output: { ...baseOut, verdict: "valid", severity: "low", citations },
+    });
+    const merged = mergePanelVotes([
+      vote("global.amazon.ergo-1.0", [
+        { pin: "PIN-1", path: "a.ts", lines: "L10-L20", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "L50-L60", check: "contradicts" },
+      ]),
+      vote("global.xai.grok-4.7", [
+        { pin: "PIN-1", path: "a.ts", lines: "10-20, 50-60", check: "supports" },
+      ]),
+    ], 2, input);
+    // The consolidated range votes for both canonical input citations; the 50-60 contradiction/support tie stays conservative.
+    expect(merged).toMatchObject({
+      ok: true,
+      value: { citations: [
+        { pin: "PIN-1", path: "a.ts", lines: "10-20", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "50-60", check: "contradicts" },
+      ] },
+    });
+    expect(merged.ok && parseAutoReviewOutput(JSON.stringify(merged.value), "finding", input).ok).toBe(true);
+  });
+
+  it("counts at most one vote per voter per input citation after expanding consolidated ranges", () => {
+    const input = [
+      { pin: "PIN-1", path: "a.ts", lines: "1-2", repo: "org/repo", commit: "a".repeat(40) },
+      { pin: "PIN-1", path: "a.ts", lines: "3-4", repo: "org/repo", commit: "a".repeat(40) },
+    ];
+    type Vote = Parameters<typeof mergePanelVotes>[0][number];
+    const vote = (model: string, citations: Vote["output"]["citations"]): Vote => ({
+      model,
+      output: { ...baseOut, verdict: "valid", severity: "low", citations },
+    });
+    const merged = mergePanelVotes([
+      vote("global.amazon.ergo-1.0", [
+        { pin: "PIN-1", path: "a.ts", lines: "1-2, 3-4", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "L1-L2", check: "supports" },
+      ]),
+      vote("global.xai.grok-4.7", [
+        { pin: "PIN-1", path: "a.ts", lines: "1-2", check: "contradicts" },
+        { pin: "PIN-1", path: "a.ts", lines: "3-4", check: "supports" },
+      ]),
+    ], 2, input);
+    // Voter A's two supports for 1-2 collapse to one, so 1-2 ties and stays conservative (contradicts).
+    expect(merged).toMatchObject({
+      ok: true,
+      value: { citations: [
+        { pin: "PIN-1", path: "a.ts", lines: "1-2", check: "contradicts" },
+        { pin: "PIN-1", path: "a.ts", lines: "3-4", check: "supports" },
+      ] },
+    });
+    expect(merged.ok && parseAutoReviewOutput(JSON.stringify(merged.value), "finding", input).ok).toBe(true);
+  });
+
+  it("keeps the most conservative check when one voter repeats an input citation with conflicting checks", () => {
+    const input = [
+      { pin: "PIN-1", path: "a.ts", lines: "1-2", repo: "org/repo", commit: "a".repeat(40) },
+      { pin: "PIN-1", path: "a.ts", lines: "3-4", repo: "org/repo", commit: "a".repeat(40) },
+    ];
+    type Vote = Parameters<typeof mergePanelVotes>[0][number];
+    const vote = (model: string, citations: Vote["output"]["citations"]): Vote => ({
+      model,
+      output: { ...baseOut, verdict: "valid", severity: "low", citations },
+    });
+    const merged = mergePanelVotes([
+      vote("global.amazon.ergo-1.0", [
+        { pin: "PIN-1", path: "a.ts", lines: "1-2, 3-4", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "L1-L2", check: "contradicts" },
+      ]),
+      vote("global.xai.grok-4.7", [
+        { pin: "PIN-1", path: "a.ts", lines: "1-2", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "3-4", check: "supports" },
+      ]),
+    ], 2, input);
+    expect(merged).toMatchObject({
+      ok: true,
+      value: { citations: [
+        { pin: "PIN-1", path: "a.ts", lines: "1-2", check: "contradicts" },
+        { pin: "PIN-1", path: "a.ts", lines: "3-4", check: "supports" },
+      ] },
+    });
   });
 
   it("scales default maxTokens with citation count when not explicitly overridden and propagates validation error", async () => {

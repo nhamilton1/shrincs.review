@@ -168,14 +168,14 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
       const opening = panel.slice(0, quorum);
       const firstRound = yield* Effect.all(opening.map((m) => Effect.result(reviewOne(m, user))), { concurrency: "unbounded" });
       opening.forEach((m, i) => record(m, firstRound[i]!));
-      let merged = votes.length === quorum && panelUnanimous(votes) ? mergePanelVotes(votes, quorum) : null;
+      let merged = votes.length === quorum && panelUnanimous(votes) ? mergePanelVotes(votes, quorum, job.citations) : null;
       for (const m of panel.slice(quorum)) {
         if (merged?.ok) break;
         record(m, yield* Effect.result(reviewOne(m, user)));
-        const attempt = mergePanelVotes(votes, quorum);
+        const attempt = mergePanelVotes(votes, quorum, job.citations);
         if (attempt.ok) merged = attempt;
       }
-      merged ??= mergePanelVotes(votes, quorum);
+      merged ??= mergePanelVotes(votes, quorum, job.citations);
       log(JSON.stringify({
         msg: "auto-review.panel", job: job.job_id, object: job.object,
         votes: votes.map((v) => ({ model: v.model, verdict: v.output.verdict, severity: v.output.severity, duplicate_of: v.output.duplicate_of, confidence: v.output.confidence })),

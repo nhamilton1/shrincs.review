@@ -281,8 +281,73 @@ export function panelUnanimous(votes: AutoReviewVote[]): boolean {
 
 const CHECK_TIE_ORDER: CitationCheck[] = ["contradicts", "not-found", "supports"];
 
-/** Merge panel votes into one output (rules above). `minAgree` is the least number of voters that must agree. */
-export function mergePanelVotes(votes: AutoReviewVote[], minAgree: number): PanelResult {
+/** Split a citation's `lines` string into normalized `"a-b"` / `"a"` ranges, tolerating `L10-L20`, spaces and lists. */
+function citationLineRanges(lines: string | undefined): string[] {
+  if (!lines) return [];
+  const parts = lines.replace(/[\u2013\u2014]/g, "-").split(/\s*(?:,|;|\+|&|\band\b)\s*/i);
+  const ranges: string[] = [];
+  for (const part of parts) {
+    const compact = part.trim().replace(/\s+/g, "").replace(/L(?=\d)/gi, "");
+    const match = /^(\d+)(?:-(\d+))?$/.exec(compact);
+    if (!match) return [];
+    const start = Number(match[1]);
+    const end = Number(match[2] ?? match[1]);
+    ranges.push(start === end ? `${start}` : `${start}-${end}`);
+  }
+  return ranges;
+}
+
+/** Map one voter's citation back to the input citations it judged (expanding consolidated ranges); unknown keys stay as-is. */
+function canonicalPanelCitations(cit: AutoReviewCitation, inputs: CitationRef[]): AutoReviewCitation[] {
+  if (inputs.length === 0) return [cit];
+  const ranges = citationLineRanges(cit.lines);
+  const matched = ranges.length === 0
+    ? []
+    : inputs.filter((input) => {
+        const inputRanges = citationLineRanges(input.lines);
+        return inputRanges.length === 1 && ranges.includes(inputRanges[0]!);
+      });
+  const chosen = matched.length > 0 ? matched : inputs.length === 1 ? inputs : [];
+  if (chosen.length === 0) return [cit];
+  return chosen.map((input) => ({
+    pin: input.pin,
+    path: input.path,
+    ...(input.lines !== undefined ? { lines: input.lines } : {}),
+    check: cit.check,
+    ...(cit.note !== undefined ? { note: cit.note } : {}),
+  }));
+}
+
+/** Align each voter's citations to canonical input citations and fold repeated judgements into one conservative vote per voter and citation. */
+function alignPanelVoteCitations(votes: AutoReviewVote[], inputCitations: CitationRef[]): AutoReviewVote[] {
+  const inputsByPinPath = new Map<string, CitationRef[]>();
+  for (const input of inputCitations) {
+    const key = `${input.pin}\u0000${input.path}`;
+    const list = inputsByPinPath.get(key);
+    if (list) list.push(input);
+    else inputsByPinPath.set(key, [input]);
+  }
+  return votes.map((vote) => {
+    const byKey = new Map<string, AutoReviewCitation>();
+    for (const raw of vote.output.citations) {
+      const canonical = canonicalPanelCitations(raw, inputsByPinPath.get(`${raw.pin}\u0000${raw.path}`) ?? []);
+      for (const cit of canonical) {
+        const key = `${cit.pin}\u0000${cit.path}\u0000${cit.lines ?? ""}`;
+        const previous = byKey.get(key);
+        if (!previous || CHECK_RANK[cit.check] > CHECK_RANK[previous.check]) byKey.set(key, cit);
+      }
+    }
+    return { ...vote, output: { ...vote.output, citations: [...byKey.values()] } };
+  });
+}
+
+/**
+ * Merge panel votes into one output (rules above). `minAgree` is the least number of voters that must agree.
+ * Optional input citations align each voter's line-range formatting before counting; each voter casts at most
+ * one vote per canonical input citation, keeping the more conservative check if expansion yields several.
+ */
+export function mergePanelVotes(inputVotes: AutoReviewVote[], minAgree: number, inputCitations: CitationRef[] = []): PanelResult {
+  const votes = alignPanelVoteCitations(inputVotes, inputCitations);
   const n = votes.length;
   const tally = (): string => votes.map(voteLabel).join("; ");
   if (n === 0) return { ok: false, error: "no votes" };
