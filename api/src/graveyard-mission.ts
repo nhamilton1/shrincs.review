@@ -41,7 +41,7 @@ import { leaseRow, parseAgent, type LeaseRow } from "./leases.ts";
 import { postLedger } from "./ops.ts";
 import { requirePerson, syncException } from "./people.ts";
 import { runSqlSync } from "./sqlite-client.ts";
-import { bumpCounter, ensureSynthetic, nextId, taskRow } from "./tasks.ts";
+import { bumpCounter, ensureSynthetic, nextId, taskRow, uniquePinIds } from "./tasks.ts";
 import { SCHNITZEL_ID, isSchnitzel } from "./throughput.ts";
 import { ApiError, HOUR, addMs, iso, parseIdNumber, parseJson } from "./util.ts";
 
@@ -306,7 +306,7 @@ export interface MisalignmentCheckRow {
 }
 
 function pinIdsOf(data: { pins?: unknown }): string[] {
-  return (Array.isArray(data.pins) ? data.pins : []).map((p) => (p as { pin?: unknown })?.pin).filter((p): p is string => typeof p === "string");
+  return uniquePinIds((Array.isArray(data.pins) ? data.pins : []).map((p) => (p as { pin?: unknown })?.pin).filter((p): p is string => typeof p === "string"));
 }
 
 function repoGraveyardMap(ctx: Ctx): Map<string, RecordFile<GraveyardFrontMatter>> {
@@ -829,7 +829,11 @@ function openMisalignmentTask(
   const itemAuthors = parseJson<number[]>(item.authors, []);
   const excludedAuthors = [...new Set([SCHNITZEL_ID, ...itemAuthors])];
   const baseline = rec?.data.baseline ?? ctx.repo?.baselineCurrent ?? "R1";
-  const pins = rec ? pinIdsOf(rec.data) : [];
+  const subjectTask = item.subject ? ctx.repo?.tasks.find((t) => t.data.id === item.subject) : undefined;
+  const pins = uniquePinIds([
+    ...(rec ? pinIdsOf(rec.data) : []),
+    ...(subjectTask ? pinIdsOf(subjectTask.data) : []),
+  ]);
   const content = misalignmentTaskContent(misId, item.grv_id, item.subject, title);
   const subject = `${misId}${MISALIGNMENT_SUFFIX}`;
   ensureSynthetic(ctx, {

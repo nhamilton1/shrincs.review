@@ -11,14 +11,14 @@ use crate::{
         model::{RecordFile, SEVERITIES}, text::locale_cmp,
     },
     context::Ctx, js, lint::lint_text, people::{is_maintainer, person_row, public_implementer, require_person},
-    tasks::{Restore, SynthSpec, TaskRow, derive_ctx, ensure_synthetic, live_state, memoized_reads, next_id},
-    util::{ApiError, Category, Error, Object, Res, base64url, fail, invalid, not_found, parse_json_or, sev_rank, string_array},
+    tasks::{Restore, SynthSpec, TaskRow, derive_ctx, ensure_synthetic, live_state, memoized_reads, next_id, unique_pin_ids},
+    util::{ApiError, Category, Error, Object, Res, base64url, fail, invalid, not_found, parse_json_or, sev_rank, string_array, strings},
 };
 use indexmap::{IndexMap, IndexSet};
 use rusqlite::params;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub const IMPLEMENTER_LABEL: &str = "Implementer";
 
@@ -544,12 +544,61 @@ pub fn ask_policy(ctx: &Ctx, k: AskKind) -> AskPolicy {
     }
 }
 
-fn ask_spec(ctx: &Ctx, k: AskKind, e: &EntryRow, restore: Option<Restore>) -> SynthSpec {
+/// Pin IDs cited by a record's own `pins` front matter.
+fn pin_ids_of_record(r: &RecordFile) -> Vec<String> {
+    r.get("pins").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.get("pin")?.as_str().map(str::to_owned)).collect()
+}
+
+fn collect_target_pins(by_id: &mut HashMap<String, Vec<String>>, wanted: &HashSet<&str>, r: &RecordFile) {
+    if wanted.contains(r.id()) && !by_id.contains_key(r.id()) {
+        by_id.insert(r.id().to_owned(), pin_ids_of_record(r));
+    }
+}
+
+/// Pin IDs cited by the targets' own records (graph nodes, findings, baseline pins, ...), deduplicated in target order.
+fn ask_target_pins(ctx: &Ctx, targets: &[String]) -> Vec<String> {
+    let Some(repo) = ctx.repo.as_ref().filter(|_| !targets.is_empty()) else { return vec![] };
+    let wanted: HashSet<&str> = targets.iter().map(String::as_str).collect();
+    let mut by_id: HashMap<String, Vec<String>> = HashMap::new();
+    for p in &repo.pins {
+        if wanted.contains(p.id()) {
+            by_id.insert(p.id().to_owned(), vec![p.id().to_owned()]);
+        }
+    }
+    for r in &repo.nodes {
+        collect_target_pins(&mut by_id, &wanted, r);
+    }
+    for b in &repo.findings {
+        collect_target_pins(&mut by_id, &wanted, &b.finding);
+    }
+    for r in repo.graveyard.iter().chain(&repo.leads).chain(&repo.tasks).chain(&repo.reviews).chain(&repo.decisions).chain(&repo.coverage) {
+        collect_target_pins(&mut by_id, &wanted, r);
+    }
+    let mut pins = vec![];
+    for t in targets {
+        if let Some(found) = by_id.get(t) {
+            pins.extend(found.iter().cloned());
+        }
+    }
+    unique_pin_ids(&pins)
+}
+
+fn ask_spec(ctx: &Ctx, k: AskKind, e: &EntryRow, restore: Option<Restore>, recorded: Option<&Object>) -> SynthSpec {
+    let targets: Vec<String> = e.link.as_deref().filter(|l| !l.is_empty()).map(|l| l.split(',').map(str::to_owned).collect()).unwrap_or_default();
+    // Synthesis records the baseline and ordered pins it resolved, so a rebuild restores them from the fresh checkout's
+    // different tree. Old entries recorded neither and fall back to the replay checkout.
+    let baseline = recorded.and_then(|d| d.get("baseline")).and_then(Value::as_str)
+        .map_or_else(|| ctx.repo.as_ref().map_or("R1", |r| r.baseline_current.as_str()).to_owned(), str::to_owned);
+    let pins = recorded.and_then(|d| d.get("pins")).filter(|v| v.is_array())
+        .map_or_else(|| ask_target_pins(ctx, &targets), |v| unique_pin_ids(&strings(Some(v))));
+    let audit = match json!({ "pins": pins, "baseline": baseline }) {
+        Value::Object(o) => o,
+        _ => Object::new(),
+    };
     SynthSpec {
         restore, kind: "lead-research".into(), subject: format!("{}{}", e.id, k.suffix()), round: 1, title: format!("{}: {}", k.title_prefix(), e.id),
         slots: ask_policy(ctx, k).auto_task_slots, min_tier: "T1".into(), track: "general".into(), authors: vec![e.author],
-        targets: e.link.as_deref().filter(|l| !l.is_empty()).map(|l| l.split(',').map(str::to_owned).collect()).unwrap_or_default(),
-        baseline: ctx.repo.as_ref().map_or("R1", |r| &r.baseline_current).to_owned(), priority: Some(k.priority(ctx, e.author)), scope: Some(k.scope(&e.id)),
+        targets, pins: Some(pins), baseline, audit, priority: Some(k.priority(ctx, e.author)), scope: Some(k.scope(&e.id)),
         deliverable: Some("A finding (findings/<FND>/finding.md) or a null result (graveyard/GRV-<id>.md) answering the question".into()),
         unwindowed: !e.subject.starts_with("sourcing:"), ..Default::default()
     }
@@ -568,7 +617,7 @@ pub fn restore_ask_task(ctx: &Ctx, task: &str, data: &Object) -> Res {
         return Ok(());
     }
     let Some(e) = ctx.db.get::<EntryRow>("SELECT * FROM implementer_entries WHERE id = ? AND kind = ?", [entry, k.kind()])? else { return Ok(()) };
-    ensure_synthetic(ctx, &ask_spec(ctx, k, &e, Some(restored(ctx, task, data))), "rebuild", "system:rebuild")?;
+    ensure_synthetic(ctx, &ask_spec(ctx, k, &e, Some(restored(ctx, task, data)), Some(data)), "rebuild", "system:rebuild")?;
     set_round_task(ctx, &e.id, task)
 }
 
@@ -742,7 +791,7 @@ pub fn store_ask(ctx: &Ctx, k: AskKind, person: i64, input: AskInput, open: bool
 /// Open the synthetic lead-research task of a stored question that has none yet (a question approved from the review
 /// queue, ADR 0041, or a fresh one). `actor` is who opened it in the audit log. Runs inside the caller's transaction.
 pub fn open_ask_task(ctx: &Ctx, k: AskKind, e: &EntryRow, request_id: &str, actor: &str) -> Res<String> {
-    let spec = ask_spec(ctx, k, e, None);
+    let spec = ask_spec(ctx, k, e, None, None);
     ensure_synthetic(ctx, &spec, request_id, actor)?;
     let task = ctx.db.get::<String>("SELECT id FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject = ?", [&spec.subject])?
         .ok_or_else(|| Error::Internal(format!("no task for {}", spec.subject)))?;

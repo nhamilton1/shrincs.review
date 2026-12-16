@@ -17,7 +17,7 @@ use crate::{
         points::{LedgerDraft, PointsPolicy, round_half_even, split_half_even}, text::locale_cmp,
     },
     context::Ctx, db::{Args, number}, guardrail::held_from_agent, implementers::contributor_text, js, leases::{LeaseRow, lease_row, parse_agent}, ops::{LedgerInput, post_ledger},
-    people::{require_person, sync_exception}, tasks::{Restore, SynthSpec, TaskRow, bump_counter, ensure_synthetic, next_id, task_row}, throughput::{SCHNITZEL_ID, is_schnitzel},
+    people::{require_person, sync_exception}, tasks::{Restore, SynthSpec, TaskRow, bump_counter, ensure_synthetic, next_id, task_row, unique_pin_ids}, throughput::{SCHNITZEL_ID, is_schnitzel},
     util::{Category, Error, HOUR, Ms, Object, Res, fail, invalid, iso, not_found, numbers, parse_id_number, parse_json, parse_json_or, strings},
 };
 use indexmap::{IndexMap, IndexSet};
@@ -580,13 +580,24 @@ fn is_record_id(s: &str) -> bool {
     })
 }
 
+/// The pin IDs a record cites in its `pins` front matter, deduplicated in first-seen order.
+fn pin_ids_of(r: &RecordFile) -> Vec<String> {
+    let pins: Vec<String> = r.get("pins").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.get("pin")?.as_str().map(str::to_owned)).collect();
+    unique_pin_ids(&pins)
+}
+
 /// Opens the verification task of a misalignment; returns its ID.
 fn open_misalignment_task(ctx: &Ctx, mis: &str, item: &MissionItemRow, title: &str, rec: Option<&Arc<RecordFile>>, request_id: &str, actor: &str) -> Res<String> {
     let grv = &item.grv_id;
     let authors: IndexSet<i64> = std::iter::once(SCHNITZEL_ID).chain(numbers(Some(&parse_json(Some(&item.authors))))).collect();
     let authors: Vec<i64> = authors.into_iter().collect();
     let baseline = rec.and_then(|r| r.str("baseline")).or(ctx.repo.as_ref().map(|r| r.baseline_current.as_str())).unwrap_or("R1").to_owned();
-    let pins: Vec<String> = rec.and_then(|r| r.get("pins")?.as_array()).into_iter().flatten().filter_map(|p| p.get("pin")?.as_str().map(str::to_owned)).collect();
+    let subject_task = item.subject.as_deref().filter(|s| !s.is_empty()).and_then(|s| ctx.repo.as_ref().and_then(|r| r.tasks.iter().find(|t| t.id() == s)));
+    let mut pins: Vec<String> = rec.map(|r| pin_ids_of(r.as_ref())).unwrap_or_default();
+    if let Some(t) = subject_task {
+        pins.extend(pin_ids_of(t.as_ref()));
+    }
+    let pins = unique_pin_ids(&pins);
     let about = item.subject.as_deref().filter(|s| !s.is_empty());
     let targets: Vec<String> = std::iter::once(grv.clone()).chain(about.filter(|s| is_record_id(s)).map(str::to_owned)).collect();
     let title = format!("MISALIGNMENT cross-check ({mis}) on {grv}: {}", js::slice(title, 0, 120));

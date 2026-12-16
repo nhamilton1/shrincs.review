@@ -17,7 +17,7 @@ import { lintText } from "./lint.ts";
 import { isMaintainer, personRow, publicImplementer, requirePerson } from "./people.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
-import { deriveCtx, ensureSynthetic, liveState, memoizedReads, nextId, type SynthSpec, type TaskRow } from "./tasks.ts";
+import { deriveCtx, ensureSynthetic, liveState, memoizedReads, nextId, uniquePinIds, type SynthSpec, type TaskRow } from "./tasks.ts";
 import { ApiError, iso, parseJson, SEV_RANK } from "./util.ts";
 
 export const IMPLEMENTER_LABEL = "Implementer";
@@ -509,14 +509,55 @@ export function askPolicy(ctx: Ctx, k: AskKind): AskPolicy {
   return { ...k.defaults, ...(p ?? {}) };
 }
 
-function askSpec(ctx: Ctx, k: AskKind, e: Pick<EntryRow, "id" | "author" | "body" | "link" | "subject">, restore?: SynthSpec["restore"]): SynthSpec {
+/** Pin IDs cited by the targets' own records (graph nodes, findings, baseline pins, ...), deduplicated in target order. */
+function askTargetPins(ctx: Ctx, targets: readonly string[]): string[] {
+  const repo = ctx.repo;
+  if (!repo || targets.length === 0) return [];
+  const wanted = new Set(targets);
+  const pinIdsOf = (data: { pins?: unknown }): string[] =>
+    (Array.isArray(data.pins) ? data.pins : [])
+      .map((p) => (p as { pin?: unknown })?.pin)
+      .filter((p): p is string => typeof p === "string");
+  const byId = new Map<string, string[]>();
+  for (const p of repo.pins) if (wanted.has(p.data.id)) byId.set(p.data.id, [p.data.id]);
+  const visit = (data: unknown) => {
+    const rec = data as { id?: unknown; pins?: unknown };
+    if (typeof rec.id === "string" && wanted.has(rec.id) && !byId.has(rec.id)) byId.set(rec.id, pinIdsOf(rec));
+  };
+  for (const n of repo.nodes) visit(n.data);
+  for (const b of repo.findings) visit(b.finding.data);
+  for (const g of repo.graveyard) visit(g.data);
+  for (const l of repo.leads) visit(l.data);
+  for (const t of repo.tasks) visit(t.data);
+  for (const r of repo.reviews) visit(r.data);
+  for (const d of repo.decisions) visit(d.data);
+  for (const c of repo.coverage) visit(c.data);
+  return uniquePinIds(targets.flatMap((t) => byId.get(t) ?? []));
+}
+
+function askSpec(
+  ctx: Ctx,
+  k: AskKind,
+  e: Pick<EntryRow, "id" | "author" | "body" | "link" | "subject">,
+  restore?: SynthSpec["restore"],
+  recorded?: Record<string, unknown>,
+): SynthSpec {
   const pol = askPolicy(ctx, k);
+  const targets = e.link ? e.link.split(",") : [];
+  // Synthesis records the baseline and ordered pins it resolved, so a rebuild restores them from the fresh checkout's
+  // different tree. Old entries recorded neither and fall back to the replay checkout.
+  const baseline = typeof recorded?.baseline === "string" ? recorded.baseline : ctx.repo?.baselineCurrent ?? "R1";
+  const recordedPins = recorded?.pins;
+  const pins = Array.isArray(recordedPins)
+    ? uniquePinIds(recordedPins.filter((p): p is string => typeof p === "string"))
+    : askTargetPins(ctx, targets);
   return {
     restore, kind: "lead-research", subject: `${e.id}${k.suffix}`, round: 1, title: `${k.titlePrefix}: ${e.id}`, slots: pol.auto_task_slots, badgeSlots: 0,
-    minTier: "T1", track: "general", authors: [e.author], severity: null, targets: e.link ? e.link.split(",") : [], baseline: ctx.repo?.baselineCurrent ?? "R1",
+    minTier: "T1", track: "general", authors: [e.author], severity: null, targets, pins, baseline,
     priority: k.priority ? k.priority(ctx, e.author) : pol.priority, scope: k.scope(e.id),
     deliverable: "A finding (findings/<FND>/finding.md) or a null result (graveyard/GRV-<id>.md) answering the question",
     unwindowed: !String(e.subject ?? "").startsWith("sourcing:"),
+    audit: { pins, baseline },
   };
 }
 
@@ -553,7 +594,7 @@ export function restoreAskTask(ctx: Ctx, taskId: string, data: Record<string, un
     }),
   );
   if (exists || !e) return;
-  ensureSynthetic(ctx, askSpec(ctx, k, e, { id: taskId, available_at: String(data.available_at ?? iso(ctx.now())) }), "rebuild", "system:rebuild");
+  ensureSynthetic(ctx, askSpec(ctx, k, e, { id: taskId, available_at: String(data.available_at ?? iso(ctx.now())) }, data), "rebuild", "system:rebuild");
   runSqlSync(
     ctx.db,
     Effect.gen(function* () {
