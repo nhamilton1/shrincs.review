@@ -695,19 +695,24 @@ export function checkSourcedQuestion(src: SourcingLease, title: string, question
 /**
  * The existing work a sourced question repeats, beyond what the ordinary check covers (open questions and open
  * follow-ups): answered and closed questions, every task in `tasks/`, every finding, every graveyard record, every
- * lead and every follow-up. Same similarity rule (`follow_ups.similarity`, `min_tokens`).
+ * lead and every follow-up. Rejected questions are not compared, as in the ordinary check. Same similarity rule
+ * (`follow_ups.similarity`, `min_tokens`).
  */
 export function sourcedDuplicateOf(ctx: Ctx, title: string, question: string): string | null {
   const p = followUpPolicy(ctx.policy);
   const hit = (texts: unknown[]) => texts.some((t) => typeof t === "string" && t !== "" && (similar(t, title, p) || similar(t, question, p)));
-  const entries = runSqlRead(
+  const { rejectedRows, entries } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      return yield* sql<{ id: string; body: string }>`SELECT id, body FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id`;
+      const rejectedRows = yield* sql<{ question: string }>`SELECT question FROM question_reviews WHERE decision = 'rejected'`;
+      const entries = yield* sql<{ id: string; body: string }>`SELECT id, body FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id`;
+      return { rejectedRows, entries };
     }),
   );
+  const rejected = new Set(rejectedRows.map((r) => r.question));
   for (const e of entries) {
+    if (rejected.has(e.id)) continue;
     const cut = e.body.indexOf("\n\n");
     if (hit(cut >= 0 ? [e.body.slice(0, cut), e.body.slice(cut + 2)] : [e.body])) return e.id;
   }

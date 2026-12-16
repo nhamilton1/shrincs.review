@@ -686,11 +686,16 @@ pub fn check_sourced_question(_: &Ctx, src: &SourcingLease, title: &str, questio
 
 /// The existing work a sourced question repeats, beyond what the ordinary check covers (open questions and open
 /// follow-ups): answered and closed questions, every task in `tasks/`, every finding, every graveyard record, every
-/// lead and every follow-up. Same similarity rule (`follow_ups.similarity`, `min_tokens`).
+/// lead and every follow-up. Rejected questions are not compared, as in the ordinary check. Same similarity rule
+/// (`follow_ups.similarity`, `min_tokens`).
 pub fn sourced_duplicate_of(ctx: &Ctx, title: &str, question: &str) -> Res<Option<String>> {
     let p = follow_up_policy(&ctx.policy);
     let hit = |t: Option<&str>| t.is_some_and(|t| !t.is_empty() && (similar(t, title, &p) || similar(t, question, &p)));
+    let rejected: HashSet<String> = ctx.db.all::<String>("SELECT question FROM question_reviews WHERE decision = 'rejected'", [])?.into_iter().collect();
     for (id, body) in ctx.db.all::<(String, String)>("SELECT id, body FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id", [])? {
+        if rejected.contains(&id) {
+            continue;
+        }
         let same = match body.split_once("\n\n") { Some((first, rest)) => hit(Some(first)) || hit(Some(rest)), None => hit(Some(&body)) };
         if same {
             return Ok(Some(id));

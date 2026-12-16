@@ -353,6 +353,49 @@ describe("working a sourcing lease", () => {
     expect(ledger(env)).toEqual([]);
   });
 
+  it("a sourced question that repeats a rejected review-queue question is accepted and counted", async () => {
+    const env = makeEnv({ policy: policyOn({ max_open_sourcing_tasks: 1 }) });
+    setup(env);
+    run(env);
+    const t = await contributor(env, A);
+    const packet = await next(env, t);
+    const lease = packet.lease.id as string;
+    const area = areaOf(sourcing(env)[0]!);
+    env.ctx.db.prepare(
+      `INSERT INTO implementer_entries (id, kind, subject, author, version, body, link, at)
+       VALUES ('ASK-000900', 'question', 'general', ?, 1, ?, NULL, '2026-12-10T00:00:00Z')`,
+    ).run(ASKER, `${Q(0).title}\n\n${Q(0).question}`);
+    env.ctx.db.prepare(
+      `INSERT INTO question_reviews (question, decision, reason, queued_at, decided_at)
+       VALUES ('ASK-000900', 'rejected', 'spam', '2026-12-10T00:00:00Z', '2026-12-10T00:10:00Z')`,
+    ).run();
+    // An approved question whose task is closed is skipped by the ordinary check but still blocks sourcing.
+    env.ctx.db.prepare(
+      `INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, skill_track, min_tier, slots, priority, points_basis, base_state, synthetic, subject, subject_round, subject_authors, available_at, imported_at)
+       VALUES ('TASK-950002', 'lead-research', 't', 's', 1, 'general', 'T1', 2, 90, 'by-outcome', 'done', 1, 'ASK-000901#question', 1, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+    ).run(JSON.stringify([ASKER]));
+    env.ctx.db.prepare(
+      `INSERT INTO implementer_entries (id, kind, subject, author, version, body, link, round_task, at)
+       VALUES ('ASK-000901', 'question', 'general', ?, 1, ?, NULL, 'TASK-950002', '2026-12-10T00:00:00Z')`,
+    ).run(ASKER, `${Q(1).title}\n\n${Q(1).question}`);
+    env.ctx.db.prepare(
+      `INSERT INTO question_reviews (question, decision, reason, queued_at, decided_at)
+       VALUES ('ASK-000901', 'approved', NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:10:00Z')`,
+    ).run();
+
+    const closed = await ask(env, t, { ...Q(1), targets: [area], lease });
+    expect(closed.status).toBe(409);
+    expect(JSON.stringify(await j(closed))).toContain("duplicate-of ASK-000901");
+    const accepted = await ask(env, t, { ...Q(0), targets: [area], lease });
+    expect(accepted.status).toBe(200);
+    const result = await j(accepted);
+    expect(result).toMatchObject({ state: "open", sourcing: { lease, accepted_under_lease: 1, accepted_under_task: 1, remaining: 1, lease_state: "active" } });
+    // The new question is still compared: repeating it is refused as a duplicate of the accepted one.
+    const again = await ask(env, t, { ...Q(0), targets: [area], lease });
+    expect(again.status).toBe(409);
+    expect(JSON.stringify(await j(again))).toContain(`duplicate-of ${result.question.id}`);
+  });
+
   it("one person holds one sourcing lease at a time and a limited number per day; others take the rest", async () => {
     const env = makeEnv({ policy: policyOn({ questions_per_task: 1, per_person_tasks_per_day: 2 }) });
     setup(env);
