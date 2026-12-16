@@ -7,6 +7,7 @@ import type { Ctx } from "./context.ts";
 import { clusters, mode } from "./controls.ts";
 import { leaseRow, type LeaseRow } from "./leases.ts";
 import { effectiveTier, isConflicted, isMaintainer, type PersonRow } from "./people.ts";
+import { restoreMisalignmentSlotsForClosedPrs } from "./graveyard-mission.ts";
 import { Effect, Schema } from "effect";
 import { SqlClient } from "effect/sql";
 import { runSqlSync } from "./sqlite-client.ts";
@@ -174,10 +175,19 @@ export function reassignableLeases(ctx: Ctx, q: { after?: string; limit?: string
 
 // ---- pr.closed lease release (sweeper, §7.5) ----------------------------------------------------------
 
-/** Release the lease linked to a closed PR with the sweeper's reason code. Idempotent; no-op when not active. */
+/**
+ * Release the lease linked to a closed PR with the sweeper's reason code. Idempotent; no-op when not active.
+ * A plain close (no `lease_release`) still restores a misalignment verification slot whose fulfilled closing link
+ * was closed unmerged without a recorded check; regular task leases keep the closed-unmerged policy (§4.1).
+ */
 export function releaseOnClose(ctx: Ctx, pr: number, ev: Record<string, unknown>, requestId: string): Record<string, unknown> | null {
   const code = ev.lease_release;
-  if (code === undefined) return null;
+  if (code === undefined) {
+    const [restored] = restoreMisalignmentSlotsForClosedPrs(ctx, { pr, requestId, actor: "internal:webhook" });
+    return restored
+      ? { lease: restored.lease, released: true, release_reason: "no-progress", slot_restored: true, misalignment_id: restored.misalignment_id }
+      : null;
+  }
   if (typeof code !== "string" || !ctx.policy.leases.release_reasons.includes(code)) throw new ApiError("invalid-input", `lease_release must be one of ${ctx.policy.leases.release_reasons.join(",")}`);
   const closeReason = typeof ev.reason === "string" ? ev.reason.slice(0, 200) : null;
   let id = typeof ev.lease === "string" ? ev.lease : null;

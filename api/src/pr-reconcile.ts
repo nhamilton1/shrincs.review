@@ -11,6 +11,7 @@ import type { Ctx } from "./context.ts";
 import { appendAudit } from "./audit.ts";
 import { tx } from "./db.ts";
 import { GITHUB_TIMEOUT_MS, invalidateReadCredential, type ReadCredential } from "./github.ts";
+import { restoreMisalignmentSlotsForClosedPrs } from "./graveyard-mission.ts";
 import { hasActiveLeaseRoom, voidForeignSubmissions } from "./leases.ts";
 import { handleEvent } from "./ops.ts";
 import { runSqlSync } from "./sqlite-client.ts";
@@ -65,11 +66,17 @@ export type CheckedAt = Map<number, number>;
  * then closing submissions of fulfilled leases (the task waits on them), then the rest; within a class the least
  * recently touched row first. Rows touched in the last `settleMs` and rows seen open in the last `recheckMs` wait.
  */
-function reconcileCandidateRows(ctx: Ctx, checked: CheckedAt, limit: number = PR_RECONCILE.batch): Array<{ pr: number; orphan: boolean }> {
-  const now = ctx.now().getTime();
+function reconcileCandidateRows(
+  ctx: Ctx,
+  checked: CheckedAt,
+  limit: number = PR_RECONCILE.batch,
+  snapshot?: { now: Date; db: Ctx["db"] },
+): Array<{ pr: number; orphan: boolean }> {
+  const now = (snapshot?.now ?? ctx.now()).getTime();
+  const db = snapshot?.db ?? ctx.db;
   const cutoff = iso(new Date(now - PR_RECONCILE.settleMs));
   const rows = runSqlRead(
-    ctx.db,
+    db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       return yield* sql<{ pr: number; orphan: number }>`SELECT pr, orphan FROM (
@@ -121,7 +128,8 @@ function releaseBogusOrphanSubmissions(ctx: Ctx, pr: number, requestId: string, 
       ctx.db,
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        return yield* sql<{ id: string; holder: number; hard_deadline: string }>`SELECT DISTINCT l.id, l.holder, l.hard_deadline
+        return yield* sql<{ id: string; holder: number; hard_deadline: string; misalignment_id: string | null }>`SELECT DISTINCT l.id, l.holder, l.hard_deadline,
+            (SELECT m.id FROM misalignments m WHERE m.task_id = l.task AND m.state = 'verifying' LIMIT 1) AS misalignment_id
           FROM submissions s
           JOIN leases l ON l.id = s.lease
           LEFT JOIN prs p ON p.pr = s.pr
@@ -129,6 +137,17 @@ function releaseBogusOrphanSubmissions(ctx: Ctx, pr: number, requestId: string, 
             AND NOT EXISTS (
               SELECT 1 FROM submissions s2 LEFT JOIN prs p2 ON p2.pr = s2.pr
               WHERE s2.lease = l.id AND s2.pr != ${pr} AND s2.closing = 1 AND COALESCE(p2.state, 'open') IN ('open', 'merged')
+            )
+            AND NOT (
+              EXISTS (SELECT 1 FROM misalignments m WHERE m.task_id = l.task AND m.state = 'verifying')
+              AND (
+                EXISTS (SELECT 1 FROM misalignment_checks c WHERE c.lease_id = l.id AND c.outcome IN ('confirm', 'refute'))
+                OR EXISTS (
+                  SELECT 1 FROM submissions s3 LEFT JOIN prs p3 ON p3.pr = s3.pr
+                  WHERE s3.lease = l.id AND s3.pr != ${pr} AND COALESCE(p3.state, 'open') IN ('open', 'merged')
+                )
+                OR EXISTS (SELECT 1 FROM prs p4 WHERE p4.lease = l.id AND p4.pr != ${pr} AND p4.state IN ('open', 'merged'))
+              )
             )`;
       }),
     );
@@ -156,15 +175,17 @@ function releaseBogusOrphanSubmissions(ctx: Ctx, pr: number, requestId: string, 
     }
     if (affected.length === 0) return deletedOrphans > 0;
     const nowIso = iso(ctx.now());
-    const actions: { id: string; reopen: boolean }[] = [];
+    const actions: { id: string; reopen: boolean; misalignmentId: string | null }[] = [];
     for (const l of affected) {
       // Issue #36049: a real PR closed before pr.opened reached the API (e.g. gate auto-close for bad branch)
       // must preserve an unexpired lease as active rather than penalizing the holder with no-progress.
       // 404/nonexistent PRs (SEC-API-H01) and past-deadline leases still release as no-progress. So does a lease
       // whose holder took others while it counted as fulfilled: reopening it would put them over the lease limit,
-      // and linking closed PRs would then be a way to hold more leases than a claim allows.
-      const reopen = prExistsAndClosed && l.hard_deadline > nowIso && hasActiveLeaseRoom(ctx, l.holder);
-      actions.push({ id: l.id, reopen });
+      // and linking closed PRs would then be a way to hold more leases than a claim allows. A misalignment
+      // verification lease with no recorded check releases its slot instead of reopening: five valid checks are
+      // still required and another verifier must be able to claim the restored slot.
+      const reopen = l.misalignment_id === null && prExistsAndClosed && l.hard_deadline > nowIso && hasActiveLeaseRoom(ctx, l.holder);
+      actions.push({ id: l.id, reopen, misalignmentId: l.misalignment_id });
       runSqlSync(
         ctx.db,
         Effect.gen(function* () {
@@ -201,7 +222,12 @@ function releaseBogusOrphanSubmissions(ctx: Ctx, pr: number, requestId: string, 
           new_state: "released",
           reason: "no-progress",
           request_id: requestId,
-          data: { pr, release_reason: "no-progress", orphan_pr_missing_or_closed: true },
+          data: {
+            pr,
+            release_reason: "no-progress",
+            orphan_pr_missing_or_closed: true,
+            ...(a.misalignmentId ? { misalignment_id: a.misalignmentId, slot_restored: true } : {}),
+          },
         });
       }
     }
@@ -293,7 +319,19 @@ export const reconcilePrsEffect = Effect.fn("reconcilePrsEffect")(
   function* (ctx: Ctx, reader: PullReader, checked: CheckedAt, signal?: AbortSignal, log: (line: string) => void = console.log) {
     const res: ReconcileResult = { asked: 0, merged: [], closed: [], failed: 0 };
     if (signal?.aborted) return res;
-    let candidates = yield* Effect.try(() => reconcileCandidateRows(ctx, checked, Number.MAX_SAFE_INTEGER));
+    let candidates = yield* Effect.try(() => {
+      const db = ctx.db;
+      const now = ctx.now();
+      // Known closed-unmerged PRs whose verification slot was never freed are repaired locally, without a GitHub call.
+      const restored = restoreMisalignmentSlotsForClosedPrs(ctx, {
+        requestId: `pr-reconcile-slots-${now.getTime()}`,
+        actor: "system:pr-reconcile",
+        db,
+        now,
+      });
+      for (const r of restored) if (!res.closed.includes(r.pr)) res.closed.push(r.pr);
+      return reconcileCandidateRows(ctx, checked, Number.MAX_SAFE_INTEGER, { now, db });
+    });
     if (!candidates.length || signal?.aborted) return res;
     if (reader.openPullNumbers && candidates.length > 25) {
       // Only a failed listing falls back to individual reads. A synchronous throw fails the pass.

@@ -1070,6 +1070,86 @@ export function recordMisalignmentGuardrailRelease(ctx: Ctx, l: LeaseRow, reques
   });
 }
 
+export interface RestoredMisalignmentSlot {
+  lease: string;
+  task: string;
+  misalignment_id: string;
+  pr: number;
+  holder: number;
+}
+
+/**
+ * Restore a missing misalignment verification slot when its fulfilled lease only linked a pull request that
+ * GitHub recorded as closed unmerged and no valid confirmation or refutation check was recorded. Valid checks
+ * (`confirm`/`refute`) and any other open or merged pull request link keep the lease fulfilled. Releases the lease
+ * as `no-progress` (a system release: no holder penalty) so the five-check task offers the slot again; the
+ * misalignment still needs all `required_checks` valid checks before survival is evaluated.
+ */
+export function restoreMisalignmentSlotsForClosedPrs(
+  ctx: Ctx,
+  opts: { pr?: number; requestId: string; actor: string; db?: Ctx["db"]; now?: Date },
+): RestoredMisalignmentSlot[] {
+  const db = opts.db ?? ctx.db;
+  const nowIso = iso(opts.now ?? ctx.now());
+  // One transaction per call: any failure rolls back every lease release, submission deletion and audit append.
+  return tx(db, () => {
+    const rows = queryAll<RestoredMisalignmentSlot>(
+      db,
+      (sql) => sql`
+        SELECT DISTINCT l.id AS lease, l.task AS task, m.id AS misalignment_id, s.pr AS pr, l.holder AS holder
+        FROM submissions s
+        JOIN leases l ON l.id = s.lease
+        JOIN misalignments m ON m.task_id = l.task
+        JOIN prs p ON p.pr = s.pr
+        WHERE s.closing = 1 AND l.state = 'fulfilled' AND m.state = 'verifying' AND p.state = 'closed'
+          ${opts.pr === undefined ? sql.literal("") : sql`AND s.pr = ${opts.pr}`}
+          AND NOT EXISTS (
+            SELECT 1 FROM misalignment_checks c
+            WHERE c.lease_id = l.id AND c.outcome IN ('confirm', 'refute')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM submissions s2 LEFT JOIN prs p2 ON p2.pr = s2.pr
+            WHERE s2.lease = l.id AND s2.pr <> s.pr AND COALESCE(p2.state, 'open') IN ('open', 'merged')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM prs p3 WHERE p3.lease = l.id AND p3.pr <> s.pr AND p3.state IN ('open', 'merged')
+          )
+        ORDER BY l.id, s.pr
+      `,
+    );
+    const restored: RestoredMisalignmentSlot[] = [];
+    for (const row of rows) {
+      const stillFulfilled = queryOne<{ x: number }>(
+        db,
+        (sql) => sql`SELECT 1 AS x FROM leases WHERE id = ${row.lease} AND state = 'fulfilled' LIMIT 1`,
+      );
+      if (!stillFulfilled) continue;
+      runSqlSync(
+        db,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE leases SET state = 'released', release_reason = 'no-progress', ended_at = ${nowIso} WHERE id = ${row.lease} AND state = 'fulfilled'`;
+          yield* sql`DELETE FROM submissions WHERE lease = ${row.lease} AND pr = ${row.pr}`;
+        }),
+      );
+      appendAudit(db, {
+        at: nowIso, actor: opts.actor, op: "lease.release", object: row.lease,
+        prior_state: "fulfilled", new_state: "released", reason: "no-progress", request_id: opts.requestId,
+        data: {
+          ended_at: nowIso,
+          release_reason: "no-progress",
+          pr: row.pr,
+          closed_pr_unmerged: true,
+          misalignment_id: row.misalignment_id,
+          slot_restored: true,
+        },
+      });
+      restored.push(row);
+    }
+    return restored;
+  });
+}
+
 function evaluateMisalignmentSurvival(ctx: Ctx, misId: string, requestId: string, actor: string): MisalignmentRow {
   const mis = queryOne<MisalignmentRow>(ctx.db, (sql) => sql`SELECT * FROM misalignments WHERE id = ${misId}`)!;
   if (mis.state !== "verifying") return mis;
