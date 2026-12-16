@@ -21,7 +21,7 @@ import { tx, type Db } from "./db.ts";
 import { postLedger } from "./ops.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
-import { ANSWERABLE_KINDS, DIGEST_IMPORTED, allSlotCounts, answeredOrPendingTaskIds, deriveCtx, digestArrived, digestFingerprint, ensureSynthetic, liveState, memoizedReads, taskRow, withheldSets, type SlotCounts, type SynthSpec, type TaskRow } from "./tasks.ts";
+import { ANSWERABLE_KINDS, DIGEST_IMPORTED, allSlotCounts, answeredOrPendingTaskIds, deriveCtx, digestArrived, digestFingerprint, digestTaskInputRoot, ensureSynthetic, liveState, memoizedReads, taskRow, withheldSets, type SlotCounts, type SynthSpec, type TaskRow } from "./tasks.ts";
 import { ApiError, iso, parseJson } from "./util.ts";
 import { backlogCount, taskWindow } from "./window.ts";
 
@@ -309,7 +309,9 @@ function digestAssignment(t: DigestTask): { ids: string[]; root: string } | null
 /**
  * Closed-loop Knowledge Web synthesis: automatically open `graph-curation` tasks (`<DIG-id>#digest`) for deterministic
  * shards (`planDigestShards`) that have at least `min_records_per_digest` findings/graveyard records and either lack
- * an authored `web/digests/<DIG-id>.md` or have a stale one (`!fresh`), up to `max_open_digest_tasks`.
+ * an authored `web/digests/<DIG-id>.md` or have a stale one (`!fresh`), up to `max_open_digest_tasks`. A generation is
+ * the shard's persisted `inputs_merkle_root`: an answered or in-review task suppresses only its own generation, while
+ * a changed shard mints a new refresh and repeated identical generations do not re-mint (`#41660`).
  */
 export function replenishDigests(ctx: Ctx, requestId: string): DigestReplenishResult {
   const res: DigestReplenishResult = { opened: [], closed: [] };
@@ -375,6 +377,25 @@ export function replenishDigests(ctx: Ctx, requestId: string): DigestReplenishRe
     const assignments = digestAssignments(ctx).map((t) => ({
       task: t, id: String(t.subject).slice(0, -DIGEST_SUFFIX.length), assignment: digestAssignment(t),
     }));
+    // Only an answered or in-review prior digest task for the same shard generation settles that generation. Tasks
+    // whose published digest was already imported stay replaceable when the file is later removed.
+    const { answered, pending } = answeredOrPendingTaskIds(ctx);
+    const priorDigestTasks = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<{ id: string; subject: string; title: string; scope: string }>`SELECT t.id, t.subject, t.title, t.scope FROM tasks t
+          WHERE t.kind = 'graph-curation' AND t.synthetic = 1 AND t.subject LIKE ${DIGEST_LIKE}
+            AND NOT EXISTS (SELECT 1 FROM audit WHERE object = t.id AND op = ${DIGEST_IMPORTED})
+          ORDER BY t.id`;
+      }),
+    );
+    const settledDigestGenerations = new Set<string>();
+    for (const t of priorDigestTasks) {
+      if (!answered.has(t.id) && !pending.has(t.id)) continue;
+      const root = digestTaskInputRoot(t);
+      if (root) settledDigestGenerations.add(`${String(t.subject).slice(0, -DIGEST_SUFFIX.length)}\u0000${root}`);
+    }
     const plans = planDigestShards(atlas, new Map(assignments.map(({ id, assignment }) => [id, assignment?.ids ?? []])));
     const planById = new Map(plans.map((p) => [p.shard_id, p]));
     const stillOpenSubjects = new Set<string>();
@@ -405,6 +426,7 @@ export function replenishDigests(ctx: Ctx, requestId: string): DigestReplenishRe
       if (unknown.some((id) => id.startsWith(`DIG-${p.stratum}-`)) || p.record_ids.some((id) => busy.has(id))) continue;
       const merkleRoot = exactRoot(p);
       if (!merkleRoot) continue;
+      if (settledDigestGenerations.has(`${p.shard_id}\u0000${merkleRoot}`)) continue;
       const targets = atlas.curatedNodeIds.has(p.primary_anchor) ? [p.primary_anchor] : [];
       const subject = `${p.shard_id}${DIGEST_SUFFIX}`;
       const round = runSqlRead(

@@ -1471,10 +1471,32 @@ const answeredDupCaches = new WeakMap<Db, AnsweredDupCache>();
 const isSourcingTask = (t: { synthetic: number; subject: string | null }): boolean =>
   t.synthetic === 1 && (!!t.subject?.endsWith("#sourcing") || !!t.subject?.endsWith("#misalignment"));
 
+const DIGEST_TASK_SUFFIX = "#digest";
+
 // Digest refreshes have the same title in every round. Replenishment compares the
 // exact membership and input root, including assignments that are still in review.
 const isDigestTask = (t: Pick<TaskRow, "kind" | "synthetic" | "subject">): boolean =>
-  t.synthetic === 1 && t.kind === "graph-curation" && !!t.subject?.startsWith("DIG-") && t.subject.endsWith("#digest");
+  t.synthetic === 1 && t.kind === "graph-curation" && !!t.subject?.startsWith("DIG-") && t.subject.endsWith(DIGEST_TASK_SUFFIX);
+
+/** Persisted digest inputs root of a synthetic digest task (from its title or scope), or null when absent. */
+export function digestTaskInputRoot(t: { title?: string; scope?: string } | string): string | null {
+  const text = typeof t === "string" ? t : `${t.title ?? ""}\n${t.scope ?? ""}`;
+  return /inputs_merkle_root\s*:?\s*"?([0-9a-f]{64})"?/.exec(text)?.[1] ?? null;
+}
+
+/**
+ * Generation-specific duplicate text of a synthetic `<DIG-id>#digest` task: its shard and persisted input root.
+ * Different shard input generations do not match each other under task-map duplicate screening, so a changed shard
+ * is not shown as duplicate work; the same generation still shares one identity.
+ */
+export function digestTaskDuplicateText(
+  t: { title: string; scope?: string; synthetic?: number; kind?: string; subject?: string | null },
+): string | null {
+  if (t.synthetic !== 1 || t.kind !== "graph-curation" || typeof t.subject !== "string" || !t.subject.endsWith(DIGEST_TASK_SUFFIX)) return null;
+  const root = digestTaskInputRoot(t);
+  if (!root) return t.title;
+  return `digest generation ${t.subject.slice(0, -DIGEST_TASK_SUFFIX.length)} ${root}`;
+}
 
 function answeredPolicyKey(ctx: Ctx, strictKinds: readonly string[]): string {
   const pol = followUpPolicy(ctx.policy);

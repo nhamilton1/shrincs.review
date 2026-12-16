@@ -71,6 +71,7 @@ import {
   answeredOrPendingTaskIds,
   liveState,
   questionPickEmbargo,
+  digestTaskDuplicateText,
   singleAnswerKinds,
   taskDisplayTitle,
   taskRow,
@@ -371,6 +372,8 @@ function getStaticOpenTaskIndex(ctx: Ctx): StaticOpenTaskIndex {
     let rawExcerpt = firstLineSummary(row.scope, 280);
     let directQuestion = false;
     let dupRawTexts: string[] = [row.title];
+    const digestDupText = digestTaskDuplicateText(row);
+    if (digestDupText) dupRawTexts = [digestDupText];
 
     if (row.synthetic === 1 && row.kind === "lead-research" && typeof row.subject === "string") {
       if (LEAD_AUTO_ID.test(row.subject)) {

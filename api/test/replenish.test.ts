@@ -7,6 +7,7 @@ import { computeInputsMerkleRoot, loadPolicy, loadRepo, recordContentSha256, rep
 import { allAudit } from "../src/audit.ts";
 import { defaultConfig, makeCtx } from "../src/context.ts";
 import { all, get, openDb } from "../src/db.ts";
+import { duplicateWithheld } from "../src/leases.ts";
 import { DIGEST_CHANGED, DIGEST_SUFFIX, QUESTION_BATCH_EVENT, SOURCING_SUFFIX, issuableQuestions, rankedAreas, replenish, replenishDigests } from "../src/replenish.ts";
 import { rebuildFromAudit } from "../src/snapshot.ts";
 import { DIGEST_IMPORTED, importRepo, liveState, taskPublic, taskRow, type TaskRow } from "../src/tasks.ts";
@@ -896,5 +897,113 @@ describe("Knowledge Atlas parity with live designations & promoted misalignments
     const root2 = /inputs_merkle_root: "([0-9a-f]+)"/.exec(secondTask.scope)?.[1];
     expect(root2).toBeTruthy();
     expect(root2).not.toBe(root1);
+  });
+
+  it("replenishDigests does not re-mint a stale digest task while a prior digest task is answered or in review (#41660)", () => {
+    const pol = structuredClone(POLICY) as Policy;
+    pol.strata = {
+      ...pol.strata!,
+      synthesis: {
+        ...pol.strata!.synthesis,
+        auto_dispatch_digests: true,
+        min_records_per_digest: 2,
+        target_records_per_digest: 10,
+        max_open_digest_tasks: 3,
+        digest_priority: 52,
+      },
+    };
+    const env = makeEnv({ policy: pol });
+    const repo = structuredClone(loadRepo(FIXTURE)) as RepoContent;
+    repo.nodes.push(node("state"));
+    repo.findings = [];
+    repo.graveyard.push(grvRecord("GRV-000921", "SPC-state"), grvRecord("GRV-000922", "SPC-state"));
+    importRepo(env.ctx, "imp-dig-dup-1", "system:import", repo);
+
+    const r1 = replenishDigests(env.ctx, "dig-dup-1");
+    expect(r1.opened).toHaveLength(1);
+    const firstTask = all<TaskRow>(env.ctx.db, "SELECT * FROM tasks WHERE id = ?", r1.opened[0]!)[0]!;
+    const now = env.clock.now().toISOString();
+    env.ctx.db.prepare(
+      `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+       VALUES ('LSE-095001', ?, 1, ?, 'graph-curation', '{}', ?, ?, ?, ?, 'fulfilled', ?)`,
+    ).run(firstTask.id, A, now, now, now, now, now);
+    env.ctx.db.prepare("INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (95001, ?, 'merged', 'LSE-095001', ?)").run(A, now);
+    env.ctx.db.prepare("UPDATE tasks SET base_state = 'done' WHERE id = ?").run(firstTask.id);
+
+    expect(replenishDigests(env.ctx, "dig-dup-2")).toEqual({ opened: [], closed: [] });
+
+    env.ctx.db.prepare("UPDATE prs SET state = 'open' WHERE pr = 95001").run();
+    expect(replenishDigests(env.ctx, "dig-dup-3")).toEqual({ opened: [], closed: [] });
+
+    env.ctx.db.prepare("UPDATE prs SET state = 'closed' WHERE pr = 95001").run();
+    expect(replenishDigests(env.ctx, "dig-dup-4").opened).toHaveLength(1);
+  });
+
+  it("replenishDigests mints a changed shard generation while its old PR stays merged, and never repeats an identical generation (#41660)", () => {
+    const pol = structuredClone(POLICY) as Policy;
+    pol.strata = {
+      ...pol.strata!,
+      synthesis: {
+        ...pol.strata!.synthesis,
+        auto_dispatch_digests: true,
+        min_records_per_digest: 2,
+        target_records_per_digest: 10,
+        max_open_digest_tasks: 3,
+        digest_priority: 52,
+      },
+    };
+    const env = makeEnv({ policy: pol });
+    const repo = structuredClone(loadRepo(FIXTURE)) as RepoContent;
+    repo.nodes.push(node("state"));
+    repo.findings = [];
+    repo.graveyard.push(grvRecord("GRV-000931", "SPC-state"), grvRecord("GRV-000932", "SPC-state"));
+    importRepo(env.ctx, "imp-dig-gen-1", "system:import", repo);
+
+    const r1 = replenishDigests(env.ctx, "dig-gen-1");
+    expect(r1.opened).toHaveLength(1);
+    const firstTask = all<TaskRow>(env.ctx.db, "SELECT * FROM tasks WHERE id = ?", r1.opened[0]!)[0]!;
+    const root1 = /inputs_merkle_root: "([0-9a-f]+)"/.exec(firstTask.scope)?.[1];
+    expect(root1).toBeTruthy();
+
+    // Old generation answered by a merged PR that remains merged, and retired as answered.
+    const now = env.clock.now().toISOString();
+    env.ctx.db.prepare(
+      `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+       VALUES ('LSE-095101', ?, 1, ?, 'graph-curation', '{}', ?, ?, ?, ?, 'fulfilled', ?)`,
+    ).run(firstTask.id, A, now, now, now, now, now);
+    env.ctx.db.prepare("INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (95101, ?, 'merged', 'LSE-095101', ?)").run(A, now);
+    env.ctx.db.prepare("UPDATE tasks SET base_state = 'done' WHERE id = ?").run(firstTask.id);
+
+    // Same generation is not re-minted while its merged answer stands.
+    expect(replenishDigests(env.ctx, "dig-gen-2")).toEqual({ opened: [], closed: [] });
+
+    // A changed shard input root is a new generation: mint a new refresh even with the old PR still merged.
+    env.ctx.db.prepare(
+      `INSERT INTO misalignments (id, grv_id, mission_lease, proposer, title, proposal, task_id, state, created_at, decided_at, promoted_at)
+       VALUES ('MIS-000932', 'GRV-000932', 'GML-932', ?, 'Overturned', 'Counterexample found', 'TASK-932', 'promoted', ?, ?, ?)`,
+    ).run(A, now, now, now);
+    const r2 = replenishDigests(env.ctx, "dig-gen-3");
+    expect(r2.opened).toHaveLength(1);
+    const secondTask = all<TaskRow>(env.ctx.db, "SELECT * FROM tasks WHERE id = ?", r2.opened[0]!)[0]!;
+    const root2 = /inputs_merkle_root: "([0-9a-f]+)"/.exec(secondTask.scope)?.[1];
+    expect(root2).toBeTruthy();
+    expect(root2).not.toBe(root1);
+    expect(secondTask.subject).toBe(firstTask.subject);
+    expect(secondTask.title).toBe(firstTask.title);
+
+    // Claim and retirement duplicate screens are scoped to the same input generation: new task is not duplicate-answered.
+    expect(duplicateWithheld(env.ctx, secondTask)).toBeNull();
+    importRepo(env.ctx, "imp-dig-gen-2", "system:import", repo);
+    expect(all<{ base_state: string }>(env.ctx.db, "SELECT base_state FROM tasks WHERE id = ?", secondTask.id)[0]?.base_state).toBe("open");
+
+    // An open or answered task for the new generation likewise suppresses only repeated identical work.
+    expect(replenishDigests(env.ctx, "dig-gen-4").opened).toEqual([]);
+    env.ctx.db.prepare(
+      `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+       VALUES ('LSE-095102', ?, 1, ?, 'graph-curation', '{}', ?, ?, ?, ?, 'fulfilled', ?)`,
+    ).run(secondTask.id, A, now, now, now, now, now);
+    env.ctx.db.prepare("INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (95102, ?, 'merged', 'LSE-095102', ?)").run(A, now);
+    env.ctx.db.prepare("UPDATE tasks SET base_state = 'done' WHERE id = ?").run(secondTask.id);
+    expect(replenishDigests(env.ctx, "dig-gen-5").opened).toEqual([]);
   });
 });
