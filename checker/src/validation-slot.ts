@@ -10,13 +10,43 @@
 // who holds it, only so a waiting run can say what it waits for.
 //
 // SHRINCS_VALIDATE_CONCURRENCY  number of slots, 1 to 64 (default 1; no limit when CI is set); 0 or "off": no limit
-// SHRINCS_VALIDATE_WAIT         seconds to wait for a slot before giving up with exit code 75 (default: no time limit)
+// SHRINCS_VALIDATE_WAIT         seconds to wait for a slot before giving up with exit code 75 (default: 60)
 // SHRINCS_VALIDATE_LOCK_DIR     directory of the slot files (default: <git common dir>/shrincs-validate)
 import { closeSync, constants, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 /** Exit code when no slot frees up within SHRINCS_VALIDATE_WAIT (sysexits EX_TEMPFAIL: try again later). */
 export const SLOT_TIMEOUT_EXIT = 75;
+/** Default bound on waiting for another full load on this machine; override with SHRINCS_VALIDATE_WAIT (seconds). */
+export const DEFAULT_VALIDATE_WAIT_MS = 60_000;
+/** Minimum Bun version declared by package.json engines; older versions can stall or misparse records. */
+export const MIN_BUN_VERSION = "1.4.0";
+
+/**
+ * Write one diagnostic line directly to stderr, bypassing console buffering so a redirected log shows progress
+ * while a long command is still running. Never touches stdout (machine output).
+ */
+export function writeStderrLine(line: string): void {
+  try {
+    writeSync(2, `${line}\n`);
+  } catch {
+    try {
+      process.stderr.write(`${line}\n`);
+    } catch {
+      // stderr is closed; nothing useful to do
+    }
+  }
+}
+
+/** Warning for an unsupported runtime version, or undefined for Bun >= MIN_BUN_VERSION. */
+export function bunVersionWarning(version: string | undefined): string | undefined {
+  const match = version ? /^(\d+)\.(\d+)/.exec(version.trim()) : null;
+  const supported = match !== null && (Number(match[1]) > 1 || (Number(match[1]) === 1 && Number(match[2]) >= 4));
+  if (supported) return undefined;
+  const found = version ? `Bun ${version}` : "no Bun runtime";
+  return `checker: warning: ${found} detected; this checker requires Bun >= ${MIN_BUN_VERSION} (package.json engines). ` +
+    `Install Bun >= ${MIN_BUN_VERSION} or run with "npx --yes bun@${MIN_BUN_VERSION} ..." so local checks match CI.`;
+}
 const MAX_SLOTS = 64;
 const LOCK_EX = 2;
 const LOCK_NB = 4;
@@ -89,7 +119,7 @@ export function slotSettings(root: string, env: Env = process.env): SlotSettings
     throw new ValidationSlotError(`SHRINCS_VALIDATE_CONCURRENCY must be 0, off or 1 to ${MAX_SLOTS}, not ${JSON.stringify(raw)}`, 2);
   }
   const waitRaw = env.SHRINCS_VALIDATE_WAIT?.trim();
-  let waitMs: number | undefined;
+  let waitMs = DEFAULT_VALIDATE_WAIT_MS;
   if (waitRaw !== undefined && waitRaw !== "") {
     if (!/^\d+(\.\d+)?$/.test(waitRaw)) throw new ValidationSlotError(`SHRINCS_VALIDATE_WAIT must be a number of seconds, not ${JSON.stringify(waitRaw)}`, 2);
     waitMs = Number(waitRaw) * 1000;
@@ -210,7 +240,7 @@ const NO_SLOT: ValidationSlot = { index: -1, release() {} };
 export async function acquireValidationSlot(
   root: string,
   command: string,
-  { env = process.env, log = (line: string) => console.error(line) }: { env?: Env; log?: (line: string) => void } = {},
+  { env = process.env, log = writeStderrLine }: { env?: Env; log?: (line: string) => void } = {},
 ): Promise<ValidationSlot> {
   const settings = slotSettings(root, env);
   if (!settings) return NO_SLOT;
@@ -268,15 +298,18 @@ export async function acquireValidationSlot(
     if (settings.waitMs !== undefined && waited >= settings.waitMs) {
       closeAll(fds);
       throw new ValidationSlotError(
-        `validation slot: no slot free after ${Math.round(waited / 1000)} s (SHRINCS_VALIDATE_WAIT); held by ${paths.map(describeHolder).join("; ")}`,
+        `validation slot: no slot free after ${Math.round(waited / 1000)} s (SHRINCS_VALIDATE_WAIT=${Math.round((settings.waitMs ?? DEFAULT_VALIDATE_WAIT_MS) / 1000)}); ` +
+          `held by ${paths.map(describeHolder).join("; ")}. Retry, set SHRINCS_VALIDATE_WAIT=<seconds> to wait longer, ` +
+          "or SHRINCS_VALIDATE_CONCURRENCY=off to run without the limit.",
         SLOT_TIMEOUT_EXIT,
       );
     }
     if (reported === 0 || waited - reported >= REPORT_EVERY_MS) {
+      const waitLimit = `, timeout in ${Math.max(0, Math.ceil(((settings.waitMs ?? DEFAULT_VALIDATE_WAIT_MS) - waited) / 1000))} s`;
       log(
         reported === 0
-          ? `validation slot: waiting, ${settings.slots} full load(s) at a time on this machine (SHRINCS_VALIDATE_CONCURRENCY); held by ${paths.map(describeHolder).join("; ")}`
-          : `validation slot: still waiting after ${Math.round(waited / 1000)} s; held by ${paths.map(describeHolder).join("; ")}`,
+          ? `validation slot: waiting, ${settings.slots} full load(s) at a time on this machine (SHRINCS_VALIDATE_CONCURRENCY${waitLimit}); held by ${paths.map(describeHolder).join("; ")}`
+          : `validation slot: still waiting after ${Math.round(waited / 1000)} s${waitLimit}; held by ${paths.map(describeHolder).join("; ")}`,
       );
       reported = Math.max(waited, 1);
     }

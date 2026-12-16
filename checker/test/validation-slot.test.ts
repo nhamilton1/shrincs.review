@@ -5,7 +5,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { gitCommonDir, SLOT_TIMEOUT_EXIT, slotSettings, ValidationSlotError } from "../src/validation-slot.ts";
+import { DEFAULT_VALIDATE_WAIT_MS, gitCommonDir, SLOT_TIMEOUT_EXIT, slotSettings, ValidationSlotError } from "../src/validation-slot.ts";
 import { ROOT } from "./fixtures.ts";
 
 const CLI = join(ROOT, "checker/src/cli.ts");
@@ -76,7 +76,7 @@ describe("settings", () => {
   });
   it("defaults to one slot locally, none in CI unless asked, and validates its values", () => {
     const { wt, lockDir } = cloneWithWorktree();
-    expect(slotSettings(wt, {})).toEqual({ slots: 1, waitMs: undefined, dir: lockDir });
+    expect(slotSettings(wt, {})).toEqual({ slots: 1, waitMs: DEFAULT_VALIDATE_WAIT_MS, dir: lockDir });
     expect(slotSettings(wt, { CI: "true" })).toBeUndefined();
     expect(slotSettings(wt, { CI: "false" })?.slots).toBe(1);
     expect(slotSettings(wt, { CI: "true", SHRINCS_VALIDATE_CONCURRENCY: "2", SHRINCS_VALIDATE_WAIT: "1.5" })).toEqual({ slots: 2, waitMs: 1500, dir: lockDir });

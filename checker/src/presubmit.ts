@@ -5,6 +5,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { ProgressReporter } from "./cli-progress.ts";
 import { checkFindingMissionScope } from "./finding-scope.ts";
 import { checkFollowUpCap, checkFollowUpCreated } from "./follow-ups.ts";
 import { parseFrontMatter } from "./frontmatter.ts";
@@ -75,7 +76,8 @@ const TEXT = /\.(?:md|ya?ml|json|txt|lean|v|toml|csv)$/;
 const STATUS: Record<string, PrFile["status"]> = { A: "added", C: "added", D: "removed", M: "modified", T: "modified", R: "renamed" };
 
 /** Changed files between two commits as the gate sees them: status, size, binary or not, and non-regular entries. */
-export function changedFiles(root: string, from: string, to: string): { files: PrFile[]; contents: Record<string, string> } {
+export function changedFiles(root: string, from: string, to: string, progress?: ProgressReporter): { files: PrFile[]; contents: Record<string, string> } {
+  progress?.phase("reading changed file list");
   const raw = git(root, ["diff", "--raw", "-z", "-M", "--no-abbrev", from, to]).toString("utf8").split("\0");
   const files: PrFile[] = [];
   const contents: Record<string, string> = {};
@@ -86,6 +88,7 @@ export function changedFiles(root: string, from: string, to: string): { files: P
     const first = raw[i++] ?? "";
     const renamed = letter === "R" || letter === "C";
     const path = renamed ? raw[i++] ?? "" : first;
+    progress?.phase(`reading changed files (${files.length + 1}: ${path})`);
     const entry: PrFile = { path, status: STATUS[letter] ?? "modified" };
     if (letter === "R") entry.previous = first;
     if (entry.status !== "removed") {
@@ -113,12 +116,15 @@ export interface PresubmitGitOptions {
   /** The ref the PR will target; defaults to `origin/main`. */
   base?: string;
   kind?: string;
+  /** Optional stderr progress reporter for long git walks. */
+  progress?: ProgressReporter;
 }
 
 /** Read the branch from git at `root` and run `presubmit` on it. */
 export function presubmitFromGit(o: PresubmitGitOptions, policy: Policy): PresubmitResult {
   // The commits and files are always those of the checked-out commit; `branch` only says what the PR's head branch
   // will be called.
+  o.progress?.phase("reading branch and merge base");
   const branch = o.branch ?? git(o.root, ["rev-parse", "--abbrev-ref", "HEAD"]).toString("utf8").trim();
   const base = o.base ?? "origin/main";
   const head = "HEAD";
@@ -129,9 +135,11 @@ export function presubmitFromGit(o: PresubmitGitOptions, policy: Policy): Presub
     throw new PresubmitUsageError(`cannot compare the checked-out commit with ${base} (${(e as Error).message}); fetch main first or pass --base=<ref>`);
   }
   if (o.kind !== undefined && !(TASK_KINDS as readonly string[]).includes(o.kind)) throw new PresubmitUsageError(`unknown task kind ${o.kind}`);
+  o.progress?.phase("reading commits");
   const shas = git(o.root, ["rev-list", "--reverse", `${mergeBase}..${head}`]).toString("utf8").split("\n").filter(Boolean);
   const commits = shas.map((sha) => ({ sha, message: git(o.root, ["log", "-1", "--format=%B", sha]).toString("utf8") }));
-  const { files, contents } = changedFiles(o.root, mergeBase, head);
+  const { files, contents } = changedFiles(o.root, mergeBase, head, o.progress);
+  o.progress?.phase(`checking pull request rules (${commits.length} commit(s), ${files.length} file(s))`);
   return presubmit({ branch, title: o.title, body: o.body, commits, files, contents, taskKind: (o.kind as TaskKind | undefined) ?? taskKindOf(o.root, branch) }, policy);
 }
 

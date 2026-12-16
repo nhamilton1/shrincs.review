@@ -7,6 +7,7 @@ import type { Issue } from "./issues.ts";
 import { buildKnowledgeAtlas, planDigestShards, rankGraveyardForReverification } from "./knowledge-web.ts";
 import { STRATA, type Stratum } from "./model.ts";
 import { deriveAll, defaultContext } from "./derive.ts";
+import { startProgress } from "./cli-progress.ts";
 import { lintNotifications } from "./lint-notify.ts";
 import { loadRepo } from "./loader.ts";
 import { loadPolicy } from "./policy.ts";
@@ -29,42 +30,53 @@ class CommandError extends Error {
 /** `validate`: the record rules on the whole tree at `root`. Resolves to the exit code. */
 async function runValidate(root: string, args: string[], flags: Set<string>): Promise<number> {
   const started = performance.now();
-  const scopeFlags = parseValidateScopeFlags(args);
-  const scopePaths = scopeFlags ? resolveValidateScopePaths(root, scopeFlags) : undefined;
-  const icArg = args.find((a) => a.startsWith("--implementer-context="));
-  let implementerContext: ImplementerContextIndex | undefined;
-  if (icArg) {
-    const text = readFileSync(icArg.slice("--implementer-context=".length), "utf8");
-    implementerContext = (JSON.parse(text) as { context?: ImplementerContextIndex }).context ?? {};
-  }
-  const policy = loadPolicy(root);
-  const issues: Issue[] = [];
-  // Bounded async I/O + cross-worktree SQLite cache (when enabled) + streamed per-record checks & compaction.
-  const { repo, prechecked, pinIssuesByPath } = await loadValidatedRepoAsync(root, policy, issues);
-  issues.push(...validateContent(repo, policy, { implementerContext, prechecked, pinIssuesByPath }));
-  const errors = issues.filter((i) => i.level === "error");
-  const warnings = issues.filter((i) => i.level === "flag");
-  const { visible: scopedFlags, outsideScope } = scopePaths
-    ? scopeValidationFlags(warnings, scopePaths)
-    : { visible: warnings, outsideScope: 0 };
-  if (flags.has("--json")) {
-    const payload = scopePaths
-      ? { errors, flags: scopedFlags, flags_outside_scope: outsideScope }
-      : { errors, flags: warnings };
-    console.log(JSON.stringify(payload, null, 2));
-  } else {
-    for (const i of errors) console.error(`error ${i.path}: [${i.rule}] ${i.message}`);
-    if (!flags.has("--quiet-flags")) for (const i of scopedFlags) console.warn(`flag  ${i.path}: [${i.rule}] ${i.message}`);
-    const ms = Math.round(performance.now() - started);
-    const flagSummary = scopePaths
-      ? `${scopedFlags.length} of ${warnings.length} flag(s) shown (${outsideScope} outside scope)`
-      : `${warnings.length} flag(s)`;
-    console.log(
-      `${errors.length ? "FAIL" : "ok"}: ${errors.length} error(s), ${flagSummary}; ` +
-        `${repo.tasks.length} tasks, ${repo.findings.length} findings, ${repo.pins.length} pins, ${repo.nodes.length} nodes (${ms} ms)`,
+  const progress = startProgress("validate");
+  try {
+    progress.phase("reading options and policy");
+    const scopeFlags = parseValidateScopeFlags(args);
+    const scopePaths = scopeFlags ? resolveValidateScopePaths(root, scopeFlags) : undefined;
+    const icArg = args.find((a) => a.startsWith("--implementer-context="));
+    let implementerContext: ImplementerContextIndex | undefined;
+    if (icArg) {
+      const text = readFileSync(icArg.slice("--implementer-context=".length), "utf8");
+      implementerContext = (JSON.parse(text) as { context?: ImplementerContextIndex }).context ?? {};
+    }
+    const policy = loadPolicy(root);
+    const issues: Issue[] = [];
+    // Bounded async I/O + cross-worktree SQLite cache (when enabled) + streamed per-record checks & compaction.
+    progress.phase(`loading repository records from ${root}`);
+    const { repo, prechecked, pinIssuesByPath } = await loadValidatedRepoAsync(root, policy, issues);
+    progress.phase(
+      `loaded ${repo.tasks.length} tasks, ${repo.findings.length} findings, ${repo.nodes.length} nodes; running validation checks`,
     );
+    issues.push(...validateContent(repo, policy, { implementerContext, prechecked, pinIssuesByPath }));
+    progress.phase("writing result");
+    const errors = issues.filter((i) => i.level === "error");
+    const warnings = issues.filter((i) => i.level === "flag");
+    const { visible: scopedFlags, outsideScope } = scopePaths
+      ? scopeValidationFlags(warnings, scopePaths)
+      : { visible: warnings, outsideScope: 0 };
+    if (flags.has("--json")) {
+      const payload = scopePaths
+        ? { errors, flags: scopedFlags, flags_outside_scope: outsideScope }
+        : { errors, flags: warnings };
+      console.log(JSON.stringify(payload, null, 2));
+    } else {
+      for (const i of errors) console.error(`error ${i.path}: [${i.rule}] ${i.message}`);
+      if (!flags.has("--quiet-flags")) for (const i of scopedFlags) console.warn(`flag  ${i.path}: [${i.rule}] ${i.message}`);
+      const ms = Math.round(performance.now() - started);
+      const flagSummary = scopePaths
+        ? `${scopedFlags.length} of ${warnings.length} flag(s) shown (${outsideScope} outside scope)`
+        : `${warnings.length} flag(s)`;
+      console.log(
+        `${errors.length ? "FAIL" : "ok"}: ${errors.length} error(s), ${flagSummary}; ` +
+          `${repo.tasks.length} tasks, ${repo.findings.length} findings, ${repo.pins.length} pins, ${repo.nodes.length} nodes (${ms} ms)`,
+      );
+    }
+    return errors.length ? 1 : 0;
+  } finally {
+    progress.stop();
   }
-  return errors.length ? 1 : 0;
 }
 
 /** Run one checker command; resolves to the process exit code. */
@@ -79,33 +91,47 @@ export async function runCli(args: string[]): Promise<number> {
     if (cmd === "validate") {
       return await runValidate(root, args, flags);
     } else if (cmd === "derive") {
-      const policy = loadPolicy(root);
-      const repo = loadRepo(root);
-      console.log(JSON.stringify(deriveAll(repo, defaultContext(policy, repo)), null, 2));
-      return 0;
-    } else if (cmd === "lint-pr-body") {
-      const file = positional[1];
-      if (!file) {
-        throw new CommandError("usage: bun checker/src/cli.ts lint-pr-body <file> [repoRoot] [--json]", 2);
-      }
-      let body: string;
+      const progress = startProgress("derive");
       try {
-        body = readFileSync(file, "utf8");
-      } catch (e) {
-        throw new CommandError(`cannot read ${file}: ${(e as Error).message}`, 2);
+        progress.phase("loading policy and repository records");
+        const policy = loadPolicy(root);
+        const repo = loadRepo(root);
+        progress.phase(`derived input loaded (${repo.tasks.length} tasks, ${repo.findings.length} findings); deriving outcomes`);
+        console.log(JSON.stringify(deriveAll(repo, defaultContext(policy, repo)), null, 2));
+        return 0;
+      } finally {
+        progress.stop();
       }
-      const errors = lintNotifications(body, "PR body", loadPolicy(root).contentLint.upstream_orgs);
-      if (flags.has("--json")) {
-        console.log(JSON.stringify({ errors }, null, 2));
-      } else {
-        for (const i of errors) console.error(`error ${i.path}: [${i.rule}] ${i.message}`);
-        console.log(
-          errors.length
-            ? `FAIL: ${errors.length} error(s) in ${file}; fix them before opening the PR (protocol F5)`
-            : `ok: ${file} creates no mention, cross-reference or upstream backlink`,
-        );
+    } else if (cmd === "lint-pr-body") {
+      const progress = startProgress("lint-pr-body");
+      try {
+        const file = positional[1];
+        if (!file) {
+          throw new CommandError("usage: bun checker/src/cli.ts lint-pr-body <file> [repoRoot] [--json]", 2);
+        }
+        progress.phase(`reading policy and ${file}`);
+        let body: string;
+        try {
+          body = readFileSync(file, "utf8");
+        } catch (e) {
+          throw new CommandError(`cannot read ${file}: ${(e as Error).message}`, 2);
+        }
+        const errors = lintNotifications(body, "PR body", loadPolicy(root).contentLint.upstream_orgs);
+        progress.phase("writing result");
+        if (flags.has("--json")) {
+          console.log(JSON.stringify({ errors }, null, 2));
+        } else {
+          for (const i of errors) console.error(`error ${i.path}: [${i.rule}] ${i.message}`);
+          console.log(
+            errors.length
+              ? `FAIL: ${errors.length} error(s) in ${file}; fix them before opening the PR (protocol F5)`
+              : `ok: ${file} creates no mention, cross-reference or upstream backlink`,
+          );
+        }
+        return errors.length ? 1 : 0;
+      } finally {
+        progress.stop();
       }
-      return errors.length ? 1 : 0;
     } else if (cmd === "presubmit") {
       const usage = "usage: bun checker/src/cli.ts presubmit --title=<PR title> --body=<PR body file> [--branch=<branch>] [--base=<ref>] [--kind=<task kind>] [--validate] [repoRoot] [--json]";
       const value = (name: string) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
@@ -118,12 +144,17 @@ export async function runCli(args: string[]): Promise<number> {
       } catch (e) {
         throw new CommandError(`cannot read ${bodyFile}: ${(e as Error).message}`, 2);
       }
+      const progress = startProgress("presubmit");
       let result;
       try {
-        result = presubmitFromGit({ root, title, body, branch: value("branch"), base: value("base"), kind: value("kind") }, loadPolicy(root));
+        progress.phase("checking branch, commits and changed files");
+        result = presubmitFromGit({ root, title, body, branch: value("branch"), base: value("base"), kind: value("kind"), progress }, loadPolicy(root));
+        progress.phase("writing result");
       } catch (e) {
         if (e instanceof PresubmitUsageError) throw new CommandError(e.message, 2);
         throw e;
+      } finally {
+        progress.stop();
       }
       // The JSON form prints one document, so the tree check runs only in the plain form.
       const validated = flags.has("--validate") && !flags.has("--json");
@@ -139,32 +170,47 @@ export async function runCli(args: string[]): Promise<number> {
       const tree = validated ? await runValidate(root, args, flags) : 0;
       return result.errors.length || tree ? 1 : 0;
     } else if (cmd === "rank-graveyard") {
-      const value = (name: string) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
-      const strataArg = value("strata");
-      const strata = strataArg
-        ? strataArg.split(",").map((s) => s.trim()).filter((s): s is Stratum => (STRATA as readonly string[]).includes(s))
-        : undefined;
-      const limit = value("limit") ? Number(value("limit")) : undefined;
-      const policy = loadPolicy(root);
-      const repo = loadRepo(root);
-      const atlas = buildKnowledgeAtlas(repo, { policy, computeAllShas: flags.has("--shards") });
-      const ranked = rankGraveyardForReverification(repo, atlas, { strata, limit });
-      if (flags.has("--jsonl")) {
-        for (const r of ranked) console.log(JSON.stringify(r));
-      } else {
-        console.log(JSON.stringify({ baseline: atlas.baseline, total: ranked.length, items: ranked }, null, 2));
+      const progress = startProgress("rank-graveyard");
+      try {
+        const value = (name: string) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
+        const strataArg = value("strata");
+        const strata = strataArg
+          ? strataArg.split(",").map((s) => s.trim()).filter((s): s is Stratum => (STRATA as readonly string[]).includes(s))
+          : undefined;
+        const limit = value("limit") ? Number(value("limit")) : undefined;
+        progress.phase("loading policy and repository records");
+        const policy = loadPolicy(root);
+        const repo = loadRepo(root);
+        progress.phase(`building knowledge atlas over ${repo.nodes.length} nodes`);
+        const atlas = buildKnowledgeAtlas(repo, { policy, computeAllShas: flags.has("--shards") });
+        progress.phase("ranking graveyard records");
+        const ranked = rankGraveyardForReverification(repo, atlas, { strata, limit });
+        if (flags.has("--jsonl")) {
+          for (const r of ranked) console.log(JSON.stringify(r));
+        } else {
+          console.log(JSON.stringify({ baseline: atlas.baseline, total: ranked.length, items: ranked }, null, 2));
+        }
+        return 0;
+      } finally {
+        progress.stop();
       }
-      return 0;
     } else if (cmd === "atlas") {
-      const value = (name: string) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
-      const only = value("stratum") as Stratum | undefined;
-      const policy = loadPolicy(root);
-      const repo = loadRepo(root);
-      const atlas = buildKnowledgeAtlas(repo, { policy, computeAllShas: flags.has("--shards") });
-      const strataOut = only && (STRATA as readonly string[]).includes(only) ? { [only]: atlas.strata[only] } : atlas.strata;
-      const shards = flags.has("--shards") ? planDigestShards(atlas) : undefined;
-      console.log(JSON.stringify({ baseline: atlas.baseline, strata: strataOut, ...(shards ? { shards_total: shards.length, shards } : {}) }, null, 2));
-      return 0;
+      const progress = startProgress("atlas");
+      try {
+        const value = (name: string) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
+        const only = value("stratum") as Stratum | undefined;
+        progress.phase("loading policy and repository records");
+        const policy = loadPolicy(root);
+        const repo = loadRepo(root);
+        progress.phase(`building knowledge atlas over ${repo.nodes.length} nodes`);
+        const atlas = buildKnowledgeAtlas(repo, { policy, computeAllShas: flags.has("--shards") });
+        const strataOut = only && (STRATA as readonly string[]).includes(only) ? { [only]: atlas.strata[only] } : atlas.strata;
+        const shards = flags.has("--shards") ? planDigestShards(atlas) : undefined;
+        console.log(JSON.stringify({ baseline: atlas.baseline, strata: strataOut, ...(shards ? { shards_total: shards.length, shards } : {}) }, null, 2));
+        return 0;
+      } finally {
+        progress.stop();
+      }
     } else {
       throw new CommandError(`unknown command: ${cmd} (expected validate, derive, lint-pr-body, presubmit, rank-graveyard or atlas)`, 2);
     }

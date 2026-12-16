@@ -17,15 +17,17 @@
 // validate, derive, atlas and rank-graveyard load the whole repository, so they first take a machine-wide validation
 // slot (one at a time by default outside CI; SHRINCS_VALIDATE_CONCURRENCY, see validation-slot.ts). This file imports nothing else
 // before that: the Effect runtime, the schemas and the records load only once the slot is held.
-// Exit codes: 0 ok, 1 errors, 2 usage, 75 no slot within SHRINCS_VALIDATE_WAIT.
+// Exit codes: 0 ok, 1 errors, 2 usage, 75 no slot within SHRINCS_VALIDATE_WAIT (default 60 s).
 import { resolve } from "node:path";
-import { acquireValidationSlot, type ValidationSlot, ValidationSlotError } from "./validation-slot.ts";
+import { acquireValidationSlot, bunVersionWarning, type ValidationSlot, ValidationSlotError, writeStderrLine } from "./validation-slot.ts";
 
 const args = process.argv.slice(2);
 const positional = args.filter((a) => !a.startsWith("--"));
 const cmd = positional[0] ?? "validate";
 
 async function main(): Promise<number> {
+  const versionWarning = bunVersionWarning((process.versions as Record<string, string | undefined>).bun);
+  if (versionWarning) writeStderrLine(versionWarning);
   let slot: ValidationSlot | undefined;
   const fullLoad = cmd === "validate" || cmd === "derive" || cmd === "atlas" || cmd === "rank-graveyard";
   if (fullLoad || (cmd === "presubmit" && args.includes("--validate") && !args.includes("--json"))) {
@@ -33,7 +35,7 @@ async function main(): Promise<number> {
       slot = await acquireValidationSlot(resolve(positional[1] ?? "."), cmd === "presubmit" ? "validate" : cmd);
     } catch (e) {
       if (!(e instanceof ValidationSlotError)) throw e;
-      console.error(e.message);
+      writeStderrLine(e.message);
       return e.code;
     }
   }
