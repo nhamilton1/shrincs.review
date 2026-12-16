@@ -53,11 +53,18 @@ const others = (Object.keys(WINDOWS) as WindowKey[]).filter((w) => w !== window)
       <p class="lede">Points are the sum of ledger entries (1 point = 100 centipoints) posted after acceptance or decision{board !== "overall" && ` for the ${label.toLowerCase()} track`},
         with negative entries and reversals included. Only tier T1 and above are ranked; others still get named credit on each item.</p>
     )}
+    {window === "7d" && (
+      <p class="note" data-rolling-note>This rolling last-7-days window ends at the snapshot time; it is not the weekly prize table.
+        <a href="/prizes/">Prize week standings →</a></p>
+    )}
   </div>
   <BoardFreshness />
   {board === "rising" || board === "velocity"
     ? <RisingBoard mode={board} window={window} showJoinOnEmpty label={`${label}, ${span}`} />
     : <Leaderboard board={board} window={window} label={`${label}, ${span}`} />}
+  {board === "rising" && (
+    <p class="note" data-lb-split-note>The Rising Findings split includes promoted misalignments and its Reviews split includes graveyard mission checks; both sit outside the regular tracks in the Overall board’s Other column.</p>
+  )}
   <p class="note" data-lb-windows>Other time windows of this board: {others.map((w, i) => <>{i > 0 && " · "}<a href={href(w)}>{WINDOWS[w].label}</a></>)}.
     Every board is on the <a href="/leaderboards/">Leaderboard</a> page.</p>
 </Base>

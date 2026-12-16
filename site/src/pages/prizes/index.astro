@@ -95,7 +95,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
     <h1>Weekly prizes</h1>
     <p class="lede" data-prize-lede>
       {formatBtc(WEEKLY_PRIZE_POOL_SATS)} ({formatSats(WEEKLY_PRIZE_POOL_SATS)}) per week for verified work on shrincs.review:
-      {" "}{formatBtc(LEADERBOARD_POOL_SATS)} ({formatSats(LEADERBOARD_POOL_SATS)}) awarded to the Top 5 on the weekly 7-day leaderboard, plus {formatBtc(PROPOSAL_POOL_SATS)} ({formatSats(PROPOSAL_POOL_SATS)}) awarded at maintainer discretion for strong contributions to the ongoing proposal efforts.
+      {" "}{formatBtc(LEADERBOARD_POOL_SATS)} ({formatSats(LEADERBOARD_POOL_SATS)}) awarded to the Top 5 on the fixed Tuesday 9:00 AM ET prize-week leaderboard, plus {formatBtc(PROPOSAL_POOL_SATS)} ({formatSats(PROPOSAL_POOL_SATS)}) awarded at maintainer discretion for strong contributions to the ongoing proposal efforts.
       {" "}The project maintainers, at their sole discretion, reserve the right to withhold any and all prizes.
     </p>
   </div>
@@ -103,7 +103,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
   <div class="pz-cycle" data-prize-cycle data-cycle-start={cycle.startMs} data-cycle-end={cycle.endMs}>
     <div class="pz-cycle-main">
       <p>
-        <strong data-prize-cycle-label>{cycle.upcoming ? "Upcoming 7-day cycle:" : "Active 7-day cycle:"}</strong> {cycle.startEtLabel} (<time datetime={cycle.startIsoSec}>{cycle.startUtcLabel}</time>)
+        <strong data-prize-cycle-label>{cycle.upcoming ? "Upcoming prize week:" : "Current prize week:"}</strong> {cycle.startEtLabel} (<time datetime={cycle.startIsoSec}>{cycle.startUtcLabel}</time>)
         {" "}→ {cycle.endEtLabel} (<time datetime={cycle.endIsoSec}>{cycle.endUtcLabel}</time>)
       </p>
       <p class="pz-cycle-sub">Resets every Tuesday at 9:00 AM ET · Settled under <span class="mono">{policy.points.version}</span></p>
@@ -166,7 +166,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
 
   <section aria-labelledby="pz-live-h" class="section" data-prize-standings>
     <div class="section-head">
-      <h2 id="pz-live-h">{cycle.upcoming ? "Week 1 standings (opens Tuesday 9:00 AM ET)" : "Current week standings"}</h2>
+      <h2 id="pz-live-h">{cycle.upcoming ? "Week 1 standings (opens Tuesday 9:00 AM ET)" : "Current prize week standings"}</h2>
       <p>Top 5 prize zone · {plural(standings.length, "contender", "contenders")} with positive net points</p>
     </div>
     <BoardFreshness />
@@ -177,7 +177,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
           : <>No settled points have posted since the Tuesday 9:00 AM ET reset yet. Claim an open task to take the early Top 5 lead: <a href="/join/">how to join</a>.</>}
       </p>
     ) : (
-      <div class="table-scroll" tabindex="0" role="region" aria-label="Current weekly prize cycle leaderboard">
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Current prize week standings">
         <table class="bd-table lb-table lb-main" data-leaderboard="prizes/current">
           <thead>
             <tr>
@@ -233,7 +233,7 @@ function fmtConfirmed(r: PrizeStandingRow): string {
         </table>
       </div>
     )}
-    <p class="more-link"><a href="/leaderboards/overall/7d/">Rolling 7-day leaderboard →</a></p>
+    <p class="more-link"><a href="/leaderboards/overall/7d/">Rolling 7-day leaderboard (not the prize week) →</a></p>
   </section>
 
   {prevStandings.length > 0 && (

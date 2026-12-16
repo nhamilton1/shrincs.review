@@ -115,6 +115,10 @@
   .bd-pager .btn { min-height: 44px; }
   .bd-page-info { font-family: var(--font-mono); font-size: 13.5px; color: var(--color-muted); }
 
+  /* The all-state scope label and open-task shortcut beside the board total. */
+  .bd-board-summary { min-width: 0; overflow-wrap: anywhere; }
+  .bd-board-scope { color: var(--color-ink); font-weight: 500; }
+
   /* ---- The task board ---------------------------------------------------------------------------------------- */
 
   /* Columns for the states that hold tasks share the 1360px; a wide column lays its cards out in several tracks. */
@@ -297,7 +301,7 @@
     .bd-pick-actions > .btn { width: 100%; justify-content: center; }
     .bd-col-more a { min-height: 44px; }
     .bd-col-more { padding-top: 0; padding-bottom: 0; }
-    .bd-card a, .lb-roll a, .bd-how a, .pp-facts a, .cb-note a, .pz-rules a { display: inline-block; padding: 11px 0; margin: -11px 0; }
+    .bd-card a, .lb-roll a, .bd-how a, .pp-facts a, .cb-note a, .pz-rules a, .bd-board-summary a, .section-head > p a { display: inline-block; padding: 11px 0; margin: -11px 0; }
     /* The meta line of a card is set smaller: a pixel more on each side keeps its links at 44px. */
     .bd-card .bd-card-meta a { padding: 12px 0; margin: -12px 0; }
     .lb-join > .btn, .lb-prizes-banner > .btn { width: 100%; }

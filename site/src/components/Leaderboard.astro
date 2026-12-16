@@ -62,7 +62,8 @@ const splitCells = (id: number, total: number) => [...tracks.map((t) => t.points
   rows.length === 0
     ? <p class="empty" data-leaderboard-empty>{window === "all" ? "Nobody is ranked yet." : `No points were posted ${when}.`}{showJoinOnEmpty && <> Points post after a verified outcome: <a href="/join/">how to join</a>.</>}</p>
     : (
-      <div class="table-scroll" tabindex="0" role="region" aria-label={label}>
+      <>
+      <div class="table-scroll" tabindex="0" role="region" aria-label={label} aria-describedby={split ? "lb-other-note" : undefined}>
         <table class:list={["bd-table lb-table", split && "lb-main"]} data-leaderboard={`${board}/${window}`}>
           <thead>
             <tr>
@@ -104,5 +105,12 @@ const splitCells = (id: number, total: number) => [...tracks.map((t) => t.points
           })}</tbody>
         </table>
       </div>
+      {split && (
+        <p class="note" id="lb-other-note" data-lb-other-note>
+          <strong>Other</strong> holds points outside the regular tracks, including promoted misalignments and graveyard mission checks.
+          Rising climbers groups the former with Findings and the latter with Reviews.
+        </p>
+      )}
+      </>
     )
 )}

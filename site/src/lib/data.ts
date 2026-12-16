@@ -15,15 +15,17 @@ import { liveTaskRow } from "./board.ts";
 import { loadProtocolBuild } from "./protocol-build.ts";
 import { subjectsOf, type SubjectKey } from "./subject.ts";
 import {
-  VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, classifySplitBucket, computePersonVelocity, computeWorkSplit, resolveRootEntry,
-  type WorkSplit,
+  VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, classifySplitBucket, classifyTrackEvent, computePersonVelocity, computeWorkSplit,
+  isInPrizeWindow, isInRollingWindow, resolveRootEntry, rollingWindowSinceMs,
+  type TrackKey, type WorkSplit,
 } from "./leaderboard-telemetry.ts";
 import {
   deriveProofStatus,
   type ProofDesignationLike, type ProofDisplayStatus, type ProofStatusInput,
 } from "./proof-status.ts";
+export { TRACKS } from "./leaderboard-telemetry.ts";
 export {
-  VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, type WorkSplit,
+  VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, type TrackKey, type WorkSplit,
   deriveProofStatus, type ProofDesignationLike, type ProofDisplayStatus, type ProofStatusInput,
 };
 
@@ -751,23 +753,6 @@ export const joinLine = `Get ${protocolShortUrl} and tell me the next steps.`;
 
 // ---------------------------------------------------------------- ledger & leaderboards
 
-export const TRACKS = {
-  findings: { label: "Findings", events: ["finding-accepted", "finding-refuted", "finding-duplicate-spam", "lead-produced-finding"] },
-  reviews: {
-    label: "Reviews and refutations",
-    events: ["review-matched", "review-mismatched", "object-review-matched", "object-review-mismatched", "refutation-correct", "failed-refutation-accepted"],
-  },
-  proofs: { label: "Proofs", events: ["proof-accepted", "proof-recheck-accepted"] },
-  crosstest: { label: "Cross-testing", events: ["vectors-accepted", "adapter-accepted", "model-accepted"] },
-  knowledge: {
-    label: "Knowledge and explainer",
-    events: ["graph-accepted", "explainer-approved", "web-digest-accepted", "web-topic-accepted", "breadth-bonus", "null-result-accepted", "guardrail-release"],
-  },
-  // ADRs 0033 and 0039 give the asker credit. Its ledger subject is the resulting finding.
-  questions: { label: "Questions", events: ["answer-accepted", "question-promoted", "question-batch", "follow-up-credit"] },
-} as const;
-export type TrackKey = keyof typeof TRACKS;
-
 export const MISSION_BOARDS = {
   "core-protocol": {
     label: "Spec, Reference & Proofs",
@@ -814,17 +799,10 @@ export function missionBoardMultiplier(key: MissionBoardKey): number {
 export const WINDOWS = {
   all: { label: "All time", days: null },
   "30d": { label: "Last 30 days", days: 30 },
-  "7d": { label: "Last 7 days", days: 7 },
+  "7d": { label: "Last 7 days, rolling", days: 7 },
   "24h": { label: "Last 24 hours", days: 1 },
 } as const;
 export type WindowKey = keyof typeof WINDOWS;
-
-function trackOfEvent(event: string, subject: string): TrackKey | null {
-  if (isReversalEvent(event)) return null;
-  if (event === "object-rejected") return /^(TVS|ADP)-/.test(subject) ? "crosstest" : "knowledge";
-  for (const [k, v] of Object.entries(TRACKS)) if ((v.events as readonly string[]).includes(event)) return k as TrackKey;
-  return subject.startsWith("FND-") ? "findings" : null;
-}
 
 const locusIndex = buildLocusIndex(repo, policy.strata);
 const leaseTaskById = new Map(snapshot.leases.map((l) => [l.id, l.task]));
@@ -880,7 +858,7 @@ for (const e of snapshot.ledger) {
 }
 export function entryTrack(seq: number): TrackKey | null {
   const orig = resolveRootEntry(seq, ledgerBySeq);
-  return orig ? trackOfEvent(orig.event, orig.subject) : null;
+  return orig ? classifyTrackEvent(orig.event, orig.subject) : null;
 }
 
 export function entryMissionBoard(seq: number): MissionBoardKey | null {
@@ -927,11 +905,11 @@ const isMissionBoard = (b: string): b is MissionBoardKey => b in MISSION_BOARDS;
 
 export function leaderboard(board: TrackKey | MissionBoardKey | "overall", window: WindowKey): BoardRow[] {
   const days = WINDOWS[window].days;
-  const since = days === null ? -Infinity : NOW.getTime() - days * 86400_000;
+  const nowMs = NOW.getTime();
   const rows = new Map<number, BoardRow>();
   const byMission = isMissionBoard(board);
   for (const e of snapshot.ledger) {
-    if (Date.parse(e.at) < since) continue;
+    if (!isInRollingWindow(Date.parse(e.at), nowMs, days)) continue;
     if (board !== "overall") {
       if (byMission) {
         if (entryMissionBoard(e.seq) !== board) continue;
@@ -1028,8 +1006,7 @@ export function personTelemetry(id: number): PersonTelemetry {
 
 export function workSplitOf(id: number, window: WindowKey): WorkSplit {
   const days = WINDOWS[window].days;
-  const since = days === null ? -Infinity : NOW.getTime() - days * 86400_000;
-  return computeWorkSplit(ledgerByPerson.get(id) ?? [], ledgerBySeq, since);
+  return computeWorkSplit(ledgerByPerson.get(id) ?? [], ledgerBySeq, rollingWindowSinceMs(NOW.getTime(), days));
 }
 
 export interface RisingRow {
@@ -1058,7 +1035,7 @@ export interface RisingRow {
 
 export function risingBoard(window: WindowKey): RisingRow[] {
   const days = WINDOWS[window].days;
-  const since = days === null ? -Infinity : NOW.getTime() - days * 86400_000;
+  const since = rollingWindowSinceMs(NOW.getTime(), days);
   const currentOverall = leaderboard("overall", "all");
   const currentRankById = new Map(currentOverall.map((r, i) => [r.id, i + 1]));
 
@@ -1124,7 +1101,7 @@ export function risingBoard(window: WindowKey): RisingRow[] {
 
 export function velocityBoard(window: WindowKey): RisingRow[] {
   const days = WINDOWS[window].days;
-  const since = days === null ? -Infinity : NOW.getTime() - days * 86400_000;
+  const since = rollingWindowSinceMs(NOW.getTime(), days);
   const currentOverall = leaderboard("overall", "all");
   const currentRankById = new Map(currentOverall.map((r, i) => [r.id, i + 1]));
   const activeInWindow = new Set<number>();
@@ -1398,7 +1375,7 @@ export function prizeStandings(startMs: number, endMs: number): PrizeStandingRow
   for (const e of snapshot.ledger) {
     if (!isRanked(e.person)) continue;
     const at = Date.parse(e.at);
-    if (!Number.isFinite(at) || at < startMs || at >= endMs) continue;
+    if (!Number.isFinite(at) || !isInPrizeWindow(at, startMs, endMs)) continue;
     const cur = byPerson.get(e.person) ?? {
       entries: 0,
       split: { totalCp: 0, findingsCp: 0, reviewsCp: 0, nullsCp: 0, otherCp: 0, substantiveCp: 0 },
@@ -1504,7 +1481,7 @@ export function prizeFindingCandidates(startMs: number, endMs: number): PrizeFin
     const rawDate = stats?.firstAcceptedAt ?? (f.updated ? `${f.updated}T12:00:00Z` : f.created ? `${f.created}T12:00:00Z` : null);
     if (!rawDate) continue;
     const atMs = Date.parse(rawDate);
-    if (!Number.isFinite(atMs) || atMs < startMs || atMs >= endMs) continue;
+    if (!Number.isFinite(atMs) || !isInPrizeWindow(atMs, startMs, endMs)) continue;
     const verifiedSeverity = o.verified_severity ?? f.claimed_severity;
     const missionBoard = missionBoardOfSubject(f.id) ?? "core-protocol";
     out.push({

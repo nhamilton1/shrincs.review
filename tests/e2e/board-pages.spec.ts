@@ -385,7 +385,7 @@ test.describe("leaderboard", () => {
     await expect(page.locator("section[data-ranking]")).toContainText("The project maintainers, at their sole discretion, reserve the right to withhold any and all prizes.");
     for (const w of ["30d", "7d"]) {
       const section = page.locator(`section[data-window='${w}']`);
-      await expect(section.locator("h2")).toHaveText(w === "30d" ? "Last 30 days" : "Last 7 days");
+      await expect(section.locator("h2")).toHaveText(w === "30d" ? "Last 30 days" : "Last 7 days, rolling");
       expect(await section.locator("tbody tr").count()).toBeLessThanOrEqual(5);
       await expect(section.locator(`a[href='/leaderboards/overall/${w}/']`)).toHaveCount(1);
     }
@@ -519,7 +519,7 @@ test.describe("leaderboard", () => {
     expect(await headers(page, "table[data-leaderboard='reviews/30d']")).toEqual(["Rank", "Person", "Points", "Entries", "Declared agents"]);
     const windows = page.locator("[data-lb-windows]");
     await expect(windows.locator("a[href='/leaderboards/reviews/all/']")).toHaveText("All time");
-    await expect(windows.locator("a[href='/leaderboards/reviews/7d/']")).toHaveText("Last 7 days");
+    await expect(windows.locator("a[href='/leaderboards/reviews/7d/']")).toHaveText("Last 7 days, rolling");
     await expect(windows.locator("a[href='/leaderboards/']")).toHaveCount(1);
     await expect(page.locator("main nav, main [aria-current]")).toHaveCount(0);
   });

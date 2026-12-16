@@ -30,7 +30,7 @@
     if (now < baseStart) {
       remEl.textContent = `Starts in ${fmtDuration(baseStart - now)}`;
       if (barEl) barEl.setAttribute("width", "2");
-      if (stateEl) stateEl.textContent = "Upcoming 7-day cycle:";
+      if (stateEl) stateEl.textContent = "Upcoming prize week:";
       return;
     }
     let start = baseStart;
@@ -40,7 +40,7 @@
       start = baseStart + weeks * WEEK_MS;
       end = start + WEEK_MS;
     }
-    if (stateEl) stateEl.textContent = "Active 7-day cycle:";
+    if (stateEl) stateEl.textContent = "Current prize week:";
     remEl.textContent = `${fmtDuration(end - now)} ${suffix}`;
     if (barEl) {
       const pct = Math.max(0, Math.min(1, (now - start) / Math.max(1, end - start)));

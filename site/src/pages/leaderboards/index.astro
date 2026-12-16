@@ -12,10 +12,11 @@ import Person from "../../components/Person.astro";
 import BoardFreshness from "../../components/board/BoardFreshness.astro";
 import {
   MISSION_BOARDS, REVIEWER_MIN, TRACKS, VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, WINDOWS,
-  allPeopleIds, formatPoints, leaderboard, loginOf, missionBoardMultiplier,
+  allPeopleIds, buildNow, formatPoints, leaderboard, loginOf, missionBoardMultiplier,
   personInfo, policy, pointsOf, reviewerBoard, risingBoard, velocityBoard,
   type MissionBoardKey, type TrackKey, type WindowKey,
 } from "../../lib/data.ts";
+import { prizeCycleFor } from "../../lib/prizes.ts";
 import { blobUrl } from "../../lib/config.ts";
 import { plural } from "../../lib/format.ts";
 
@@ -27,7 +28,8 @@ const overall = leaderboard("overall", "all");
 const rising24h = risingBoard("24h");
 const rising7d = risingBoard("7d");
 const velocityAll = velocityBoard("all");
-const recent: [WindowKey, string][] = [["30d", "30-day"], ["7d", "7-day"]];
+const recent: [WindowKey, string][] = [["30d", "30-day"], ["7d", "rolling 7-day"]];
+const prizeCycle = prizeCycleFor(buildNow.getTime());
 const missionRows = (Object.keys(MISSION_BOARDS) as MissionBoardKey[]).map((k) => ({
   key: k,
   label: MISSION_BOARDS[k].label,
@@ -72,14 +74,16 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
   <div class="page-head">
     <h1>Leaderboard</h1>
     <p class="lede" data-lb-rules>Credit goes to people, never to agents. Points are posted only after a verified outcome, and refuted findings cost points.
-      Weekly 0.10 BTC (10M sats) prizes award the 7-day Top 5 and strong proposal contributions, resetting Tuesdays at 9:00 AM ET.</p>
+      Weekly 0.10 BTC (10M sats) prizes award the Top 5 of each fixed Tuesday 9:00 AM ET prize week and strong proposal contributions.</p>
     {/* The invitation sits with the rules, on the first screen: the page is in the navigation to make contributing a visible game. */}
     <div class="lb-join" data-lb-join>
       <p>Not on the board yet? Take a task: you are listed from your first lease, and points post after a verified outcome.</p>
       <a class="btn btn-primary" href="/join/">How to join →</a>
     </div>
     <div class="lb-prizes-banner" data-lb-prizes>
-      <p><span class="lb-prizes-amt">0.10 BTC (10M sats) weekly prizes:</span> 5M sats to the 7-day Top 5 (2.5M down to 200k) plus 0.05 BTC for proposal contributions (Tue 9:00 AM ET cycle).</p>
+      <p><span class="lb-prizes-amt">0.10 BTC (10M sats) weekly prizes:</span>
+        <span data-lb-prize-week>{prizeCycle.upcoming ? "Upcoming prize week" : "Current prize week"}: {prizeCycle.startEtLabel} → {prizeCycle.endEtLabel}.</span>
+        5M sats to the Top 5 inside that fixed Tuesday 9:00 AM ET window (2.5M down to 200k), plus 0.05 BTC for proposal contributions.</p>
       <a class="btn" href="/prizes/">Weekly prizes →</a>
     </div>
   </div>
@@ -104,7 +108,8 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
         <h2 id="rising-h">Rising climbers</h2>
         <p>24-hour and 7-day momentum · Velocity &amp; work quality</p>
       </div>
-      <p class="note">Biggest net point climbers over the last 24 hours and 7 days, paired with points-per-day velocity since joining, confirmed-finding rate, and a Findings / Reviews / Nulls split (<span class="mono">F · R · N</span>, plus <span class="mono">D</span> for proofs, vectors, adapters, syntheses, graph, questions and breadth) so real security review stands apart from null farming and multi-hour sprints stand apart from week-long grinds.</p>
+      <p class="note" data-lb-split-note>Biggest net point climbers over the last 24 hours and 7 days, paired with points-per-day velocity since joining, confirmed-finding rate, and a Findings / Reviews / Nulls split (<span class="mono">F · R · N</span>, plus <span class="mono">D</span> for proofs, vectors, adapters, syntheses, graph, questions and breadth) so real security review stands apart from null farming and multi-hour sprints stand apart from week-long grinds.
+        Promoted misalignments count under Findings and graveyard mission checks under Reviews here, although both sit outside the regular tracks in the Overall board’s Other column.</p>
 
       <div class="lb-rising-stack">
         <div class="lb-rising-block" data-rising-window="24h">
@@ -134,7 +139,7 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
       <section aria-labelledby={`w${w}-h`} data-window={w}>
         <div class="section-head">
           <h2 id={`w${w}-h`}>{WINDOWS[w].label}</h2>
-          <p>{plural(leaderboard("overall", w).length, "person", "people")} ranked</p>
+          <p>{plural(leaderboard("overall", w).length, "person", "people")} ranked{w === "7d" && <> · <a href="/prizes/">Prize week standings →</a></>}</p>
         </div>
         <Leaderboard board="overall" window={w} limit={TOP} compact showJoinOnEmpty={false} label={`Overall ranking, ${WINDOWS[w].label.toLowerCase()}`} />
         <p class="more-link"><a href={`/leaderboards/overall/${w}/`}>Full {short} board →</a></p>
@@ -204,7 +209,7 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
         </tbody>
       </table>
     </div>
-    <p class="note">Each board has its own page, with the last 30 and the last 7 days. The reviewer board lists people with at least {REVIEWER_MIN} decided reviews.</p>
+    <p class="note">Each board has its own page, with the last 30 days and the rolling last 7 days. The reviewer board lists people with at least {REVIEWER_MIN} decided reviews.</p>
   </section>
 
   {scoring.length > 0 && (

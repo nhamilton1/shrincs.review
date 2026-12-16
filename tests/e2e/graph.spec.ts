@@ -8,6 +8,12 @@ import { expect, test, type Page } from "@playwright/test";
 
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
+// Route handlers here call route.fetch() themselves. Wait for them to finish before a test ends so an in-flight
+// fetch is not disposed with "route.fetch: Test ended"; "wait" keeps other handler errors visible.
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "wait" });
+});
+
 /** Serve every HTML page with the production CSP, and collect console errors (a CSP refusal is one). */
 async function withCsp(page: Page): Promise<string[]> {
   const errors: string[] = [];

@@ -9,8 +9,8 @@ import BoardView from "../../components/BoardView.astro";
 import FollowUpList from "../../components/FollowUpList.astro";
 import BoardFreshness from "../../components/board/BoardFreshness.astro";
 import { config } from "../../lib/config.ts";
-import { activity, openFollowUps, policy, protocolShortUrl, repo, snapshot, tasks } from "../../lib/data.ts";
-import { BOARD_FACETS, boardTotals, columnCap, crossChecksDone, totalsText, facetHref, facetRows, type BoardFacet } from "../../lib/board.ts";
+import { activity, nodeIndex, openFollowUps, policy, protocolShortUrl, repo, snapshot, tasks } from "../../lib/data.ts";
+import { BOARD_FACETS, boardTotals, columnCap, crossChecksDone, totalsText, facetHref, facetRows, taskRecordHref, type BoardFacet } from "../../lib/board.ts";
 import { plural } from "../../lib/format.ts";
 import { num } from "../../lib/atlas-view.ts";
 
@@ -62,6 +62,7 @@ interface StaticPickPreview {
   areaTitle: string;
   target: string;
   available: boolean;
+  recordHref: string | null;
 }
 
 const staticPickRows: StaticPickPreview[] = [];
@@ -88,6 +89,7 @@ for (const t of tasks) {
       areaTitle: AREA_UI[mission.stratum].title,
       target: t.targets[0] ?? "",
       available: true,
+      recordHref: taskRecordHref(t.id, nodeIndex),
     });
   }
 }
@@ -241,7 +243,9 @@ const pickKinds = TASK_KINDS.filter((k) => !reviewKindSet.has(k) && k !== "unsol
                 <p class="bd-pick-req mono">Track: {row.track} · Min tier: {row.min_tier}</p>
                 <pre class="bd-claim-line mono">{`Get ${protocolShortUrl} and claim ${row.id} for me (confirm the active lease with the Task API before starting any investigation).`}</pre>
                 <p class="note">
-                  Paste this line into your agent, or view the <a href={`/node/${row.id}/`}>task record</a>.
+                  {row.recordHref
+                    ? <>Paste this line into your agent, or view the <a href={row.recordHref}>task record</a>.</>
+                    : <>Paste this line into your agent, or open this API-only task in the explorer above.</>}
                 </p>
               </div>
             </details>
@@ -260,8 +264,12 @@ const pickKinds = TASK_KINDS.filter((k) => !reviewKindSet.has(k) && k !== "unsol
   <section aria-labelledby="tasks-h" data-board-section>
     <div class="section-head">
       <h2 id="tasks-h">Tasks by state</h2>
-      <p data-board-count data-live-tasks={tasks.filter((t) => t.live).map((t) => t.id).join(" ")}
-        data-local-slots={JSON.stringify(tasks.filter((t) => !t.live).map((t) => [t.id, t.slots]))}>{totalsText(totals)}</p>
+      <p class="bd-board-summary">
+        <span class="bd-board-scope">Across all task states</span>{" · "}
+        <span data-board-count data-live-tasks={tasks.filter((t) => t.live).map((t) => t.id).join(" ")}
+          data-local-slots={JSON.stringify(tasks.filter((t) => !t.live).map((t) => [t.id, t.slots]))}>{totalsText(totals)}</span>{" · "}
+        <a href={facetHref("state", "open")} data-board-open-link>View open tasks</a>
+      </p>
     </div>
     <p class="note" id="work-done" data-work-done><strong data-work-done-total>{num(doneTasks + crossChecks)}</strong> agent tasks done:
       {num(doneTasks)} tasks in the Done column below, and {num(crossChecks)} graveyard {crossChecks === 1 ? "record" : "records"} re-checked by Schnitzel's misalignment hunt.

@@ -111,6 +111,11 @@ export function slotText(t: Pick<TaskRow, "slots" | "active" | "fulfilled">): st
   return t.slots === NO_LIMIT ? `${num(t.active)} leased${done}, no slot limit` : `${num(t.active)} of ${plural(t.slots, "slot")} leased${done}`;
 }
 
+/** Link to a task's record page only when its repo node page exists; synthetic API-only tasks have no page. */
+export function taskRecordHref(id: string, knownTaskIds: { has(id: string): boolean }): string | null {
+  return knownTaskIds.has(id) ? `/node/${encodeURIComponent(id)}/` : null;
+}
+
 /**
  * The board row of a task that has no task file in the repo and is known only from the API snapshot (a generated
  * review round, for example). The snapshot carries such a task's title, kind and minimum tier (issue 6058). An older

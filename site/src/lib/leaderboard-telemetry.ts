@@ -8,6 +8,47 @@ export const VELOCITY_MIN_ITEMS = 10;
 /** Minimum effective denominator (6 hours = 0.25 days) once qualified by >= 10 items, so 12h sprints stand out sharply without minute-scale division spikes. */
 export const VELOCITY_FLOOR_DAYS_BY_ITEMS = 0.25;
 
+/** Regular leaderboard tracks and the ledger events that belong to each. */
+export const TRACKS = {
+  findings: { label: "Findings", events: ["finding-accepted", "finding-refuted", "finding-duplicate-spam", "lead-produced-finding"] },
+  reviews: {
+    label: "Reviews and refutations",
+    events: ["review-matched", "review-mismatched", "object-review-matched", "object-review-mismatched", "refutation-correct", "failed-refutation-accepted"],
+  },
+  proofs: { label: "Proofs", events: ["proof-accepted", "proof-recheck-accepted"] },
+  crosstest: { label: "Cross-testing", events: ["vectors-accepted", "adapter-accepted", "model-accepted"] },
+  knowledge: {
+    label: "Knowledge and explainer",
+    events: ["graph-accepted", "explainer-approved", "web-digest-accepted", "web-topic-accepted", "breadth-bonus", "null-result-accepted", "guardrail-release"],
+  },
+  // ADRs 0033 and 0039 give the asker credit. Its ledger subject is the resulting finding.
+  questions: { label: "Questions", events: ["answer-accepted", "question-promoted", "question-batch", "follow-up-credit"] },
+} as const;
+export type TrackKey = keyof typeof TRACKS;
+
+/** The regular Overall track for a ledger event, or null when it sits outside every track (shown as Other). */
+export function classifyTrackEvent(event: string, subject: string): TrackKey | null {
+  if (isReversalEvent(event)) return null;
+  if (event === "object-rejected") return /^(TVS|ADP)-/.test(subject) ? "crosstest" : "knowledge";
+  for (const [k, v] of Object.entries(TRACKS)) if ((v.events as readonly string[]).includes(event)) return k as TrackKey;
+  return subject.startsWith("FND-") ? "findings" : null;
+}
+
+/** Start of the rolling leaderboard window ending at nowMs; all time has no lower bound. */
+export function rollingWindowSinceMs(nowMs: number, days: number | null): number {
+  return days === null ? -Infinity : nowMs - days * 86_400_000;
+}
+
+/** Whether a ledger timestamp falls inside the rolling window ending at nowMs. */
+export function isInRollingWindow(atMs: number, nowMs: number, days: number | null): boolean {
+  return atMs >= rollingWindowSinceMs(nowMs, days);
+}
+
+/** Whether a ledger timestamp falls inside the fixed half-open prize week [startMs, endMs). */
+export function isInPrizeWindow(atMs: number, startMs: number, endMs: number): boolean {
+  return atMs >= startMs && atMs < endMs;
+}
+
 export interface WorkSplit {
   totalCp: number;
   findingsCp: number;
