@@ -115,6 +115,9 @@ pub struct Area {
     pub place: String,
     /// Records that name this part: findings, null results, coverage notes, question tasks, leads, questions.
     pub existing: Vec<String>,
+    /// Adjusted exploration score used for ranking and the draw cutoff (internal, not serialized).
+    #[serde(skip)]
+    pub score: i64,
 }
 
 /// A node title for use inside task text the API writes. Titles are contributor text, so only a short title made of
@@ -229,14 +232,14 @@ pub fn rank_areas(repo: &RepoContent, extra: &[AreaMention], policy: &Policy, ut
         existing.sort_by(|a, b| js::cmp(a, b));
         out.push(Area {
             id: id.to_owned(), stratum: classify_curated_node(n, policy)?, label: area_label(n.str("title")), path: n.path.clone(), pins: pin_ids.into_iter().collect(),
-            place: format!("{path}{shown}"), existing,
+            place: format!("{path}{shown}"), existing, score: 0,
         });
     }
-    let score = |a: &Area| {
+    for a in &mut out {
         let (useful, not_useful) = a.pins.iter().filter_map(|p| utility.get(pin_key_of(p))).fold((0, 0), |sum, s| (sum.0 + s.useful, sum.1 + s.not_useful));
-        a.existing.len() as i64 + (not_useful - useful).clamp(-3, 3)
-    };
-    out.sort_by(|a, b| score(a).cmp(&score(b)).then(a.existing.len().cmp(&b.existing.len())).then_with(|| locale_cmp(&a.id, &b.id)));
+        a.score = a.existing.len() as i64 + (not_useful - useful).clamp(-3, 3);
+    }
+    out.sort_by(|a, b| a.score.cmp(&b.score).then(a.existing.len().cmp(&b.existing.len())).then_with(|| locale_cmp(&a.id, &b.id)));
     Ok(out)
 }
 
@@ -265,8 +268,8 @@ pub fn pick_area<'a>(ranked: &'a [Area], exclude: &HashSet<String>, pool_size: f
             acc += weight;
         }
     }
-    let cutoff = scoped[(pool_size.max(1.0) as usize).min(scoped.len()) - 1].existing.len();
-    scoped.retain(|a| a.existing.len() <= cutoff);
+    let cutoff = scoped[(pool_size.max(1.0) as usize).min(scoped.len()) - 1].score;
+    scoped.retain(|a| a.score <= cutoff);
     Some(scoped[((u * scoped.len() as f64) as usize).min(scoped.len() - 1)])
 }
 
@@ -330,6 +333,57 @@ mod tests {
         assert_eq!(plain_question_issue("Counter after restart", q), None);
         assert!(plain_question_issue("About SPC-x now", q).unwrap().starts_with("project identifier SPC-x "));
         assert_eq!([batch_pay(125.0, 25.0, 25.0), batch_pay(125.0, 50.0, 3.0), batch_pay(0.0, 25.0, 3.0)], [125.0, 6.0, 0.0]);
+    }
+
+    #[test]
+    fn draw_cutoff_uses_adjusted_score_and_keeps_ties() {
+        use std::sync::Arc;
+        let pinned = |slug: &str| Arc::new(RecordFile {
+            path: format!("graph/spec/SPC-{slug}.md"),
+            data: json!({
+                "id": format!("SPC-{slug}"), "type": "spec-section", "title": format!("Area {slug}"), "summary": "s",
+                "pins": [{ "pin": format!("PIN-R0-{slug}"), "path": "SHRINCS.md", "blob": "b", "lines": "1-50" }], "links": []
+            }),
+            body: String::new(),
+        });
+        let mention = |id: &str, target: &str| AreaMention { id: id.to_owned(), targets: vec![target.to_owned()] };
+        let utility = |entries: [(&str, i64); 1]| {
+            let mut map = IndexMap::new();
+            for (key, useful) in entries {
+                map.insert(key.to_owned(), MirrorUtility { useful, not_useful: 0, needs_info: 0 });
+            }
+            map
+        };
+
+        // Raw counts 3, 1, 2; SPC-a's -3 adjustment makes scores 0, 1, 2 and puts it first.
+        let repo = RepoContent { nodes: vec![pinned("a"), pinned("b"), pinned("c")], ..Default::default() };
+        let extra = vec![
+            mention("M-1", "SPC-a"), mention("M-2", "SPC-a"), mention("M-3", "SPC-a"),
+            mention("M-4", "SPC-b"), mention("M-5", "SPC-c"), mention("M-6", "SPC-c"),
+        ];
+        let ranked = rank_areas(&repo, &extra, &Policy::default(), &utility([("a", 3)])).unwrap();
+        assert_eq!(ranked.iter().map(|a| (a.id.as_str(), a.existing.len(), a.score)).collect::<Vec<_>>(), [("SPC-a", 3, 0), ("SPC-b", 1, 1), ("SPC-c", 2, 2)]);
+        assert!(serde_json::to_value(&ranked[0]).unwrap().get("score").is_none());
+        let picks: Vec<&str> = [0.0, 0.3, 0.6, 0.99].iter().map(|u| pick_area(&ranked, &HashSet::new(), 2.0, &|| *u, None).unwrap().id.as_str()).collect();
+        assert_eq!(picks, ["SPC-a", "SPC-a", "SPC-b", "SPC-b"]);
+        assert!(pick_area(&ranked, &HashSet::new(), 2.0, &|| 0.99, None).is_some_and(|a| a.id == "SPC-b"));
+
+        // SPC-b (raw 1, score 1) and SPC-c (raw 2, adjusted by -1, score 1) tie at the cutoff and both enter the draw.
+        let repo = RepoContent { nodes: vec![pinned("a"), pinned("b"), pinned("c"), pinned("d")], ..Default::default() };
+        let extra = vec![
+            mention("M-1", "SPC-a"), mention("M-2", "SPC-a"), mention("M-3", "SPC-a"), mention("M-4", "SPC-b"),
+            mention("M-5", "SPC-c"), mention("M-6", "SPC-c"), mention("M-7", "SPC-d"), mention("M-8", "SPC-d"),
+        ];
+        let mut map = utility([("a", 3)]);
+        map.insert("c".into(), MirrorUtility { useful: 1, not_useful: 0, needs_info: 0 });
+        let ranked = rank_areas(&repo, &extra, &Policy::default(), &map).unwrap();
+        assert_eq!(ranked.iter().map(|a| (a.id.as_str(), a.existing.len(), a.score)).collect::<Vec<_>>(), [("SPC-a", 3, 0), ("SPC-b", 1, 1), ("SPC-c", 2, 1), ("SPC-d", 2, 2)]);
+        assert_eq!(pick_area(&ranked, &HashSet::new(), 2.0, &|| 0.0, None).unwrap().id, "SPC-a");
+        assert_eq!(pick_area(&ranked, &HashSet::new(), 2.0, &|| 0.5, None).unwrap().id, "SPC-b");
+        assert_eq!(pick_area(&ranked, &HashSet::new(), 2.0, &|| 0.99, None).unwrap().id, "SPC-c");
+        for u in [0.0, 0.3, 0.6, 0.99] {
+            assert_ne!(pick_area(&ranked, &HashSet::new(), 2.0, &|| u, None).unwrap().id, "SPC-d");
+        }
     }
 
     #[test]

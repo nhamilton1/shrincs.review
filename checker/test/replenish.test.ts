@@ -86,6 +86,36 @@ describe("rankAreas and pickArea", () => {
     expect(pickArea(ranked, new Set(), 3, () => 0.99)!.id).toBe("SPC-busy");
     expect(pickArea(ranked, new Set(ranked.map((a) => a.id)), 3, () => 0)).toBeNull();
   });
+  it("draws by adjusted score, not raw count, so a boosted top area is not cut off", () => {
+    const pinned = (slug: string, key: string) => spcRec(slug, { pins: [{ pin: `PIN-R0-${key}`, path: "SHRINCS.md", blob: "b", lines: "1-50" }] });
+    const finding = (n: number, target: string) => bundle(findingData(`FND-${String(n).padStart(6, "0")}`, { targets: [target] }));
+    const r = emptyRepo({
+      nodes: [pinned("a", "a"), pinned("b", "b"), pinned("c", "c")],
+      findings: [finding(1, "SPC-a"), finding(2, "SPC-a"), finding(3, "SPC-a"), finding(4, "SPC-b"), finding(5, "SPC-c"), finding(6, "SPC-c")],
+    });
+    const ranked = rankAreas(r, [], { mirrorUtilityByPin: new Map([["a", { useful: 3, not_useful: 0 }]]) });
+    expect(ranked.map((a) => [a.id, a.existing.length, a.score])).toEqual([["SPC-a", 3, 0], ["SPC-b", 1, 1], ["SPC-c", 2, 2]]);
+    const drawn = new Set<string>();
+    for (const u of [0, 0.3, 0.6, 0.99]) drawn.add(pickArea(ranked, new Set(), 2, () => u)!.id);
+    expect([...drawn].sort()).toEqual(["SPC-a", "SPC-b"]); // scores 0 and 1 are in the draw; raw count 3 no longer excludes SPC-a
+  });
+  it("keeps every area tied at the adjusted-score cutoff in the draw", () => {
+    const pinned = (slug: string, key: string) => spcRec(slug, { pins: [{ pin: `PIN-R0-${key}`, path: "SHRINCS.md", blob: "b", lines: "1-50" }] });
+    const finding = (n: number, target: string) => bundle(findingData(`FND-${String(n).padStart(6, "0")}`, { targets: [target] }));
+    const r = emptyRepo({
+      nodes: [pinned("a", "a"), pinned("b", "b"), pinned("c", "c"), pinned("d", "d")],
+      findings: [
+        finding(1, "SPC-a"), finding(2, "SPC-a"), finding(3, "SPC-a"), finding(4, "SPC-b"),
+        finding(5, "SPC-c"), finding(6, "SPC-c"), finding(7, "SPC-d"), finding(8, "SPC-d"),
+      ],
+    });
+    const ranked = rankAreas(r, [], { mirrorUtilityByPin: new Map([["a", { useful: 3, not_useful: 0 }], ["c", { useful: 1, not_useful: 0 }]]) });
+    expect(ranked.map((a) => [a.id, a.existing.length, a.score])).toEqual([["SPC-a", 3, 0], ["SPC-b", 1, 1], ["SPC-c", 2, 1], ["SPC-d", 2, 2]]);
+    expect(pickArea(ranked, new Set(), 2, () => 0)!.id).toBe("SPC-a");
+    expect(pickArea(ranked, new Set(), 2, () => 0.5)!.id).toBe("SPC-b");
+    expect(pickArea(ranked, new Set(), 2, () => 0.99)!.id).toBe("SPC-c"); // ties SPC-b at score 1 despite raw count 2
+    for (const u of [0, 0.3, 0.6, 0.99]) expect(pickArea(ranked, new Set(), 2, () => u)!.id).not.toBe("SPC-d");
+  });
   it("areaLabel keeps short plain titles only", () => {
     expect(areaLabel("WOTS+C one-time signature (section 4.2)")).toBe("WOTS+C one-time signature (section 4.2)");
     expect(areaLabel("x".repeat(91))).toBeNull();

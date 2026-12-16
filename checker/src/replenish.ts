@@ -131,6 +131,8 @@ export interface Area {
   pins: string[];
   /** Records that name this part: findings, null results, coverage notes, question tasks, leads, questions. */
   existing: string[];
+  /** Adjusted exploration score used for ranking and the draw cutoff. Internal: not enumerable or serialized. */
+  score?: number;
 }
 
 /**
@@ -192,6 +194,21 @@ export function rankAreas(repo: RepoContent, extra: AreaMention[] = [], opts: Ar
     .filter(Boolean);
   const currentPins = repo.pins.filter((p) => p.data.baseline === repo.baselineCurrent);
   const hasCurrentPins = currentPins.length > 0;
+  const utilityScore = (a: Area): number => {
+    if (!opts.mirrorUtilityByPin || opts.mirrorUtilityByPin.size === 0) return a.existing.length;
+    let useful = 0;
+    let notUseful = 0;
+    for (const pinId of a.pins) {
+      const s = opts.mirrorUtilityByPin.get(pinKeyOf(pinId));
+      if (!s) continue;
+      useful += s.useful;
+      notUseful += s.not_useful;
+    }
+    if (useful === 0 && notUseful === 0) return a.existing.length;
+    // Bounded adjustment: boost areas with confirmed useful findings (lower rank score), cool down noisy areas (higher score).
+    const delta = Math.max(-3, Math.min(3, notUseful - useful));
+    return a.existing.length + delta;
+  };
   const out: Area[] = [];
   for (const n of repo.nodes) {
     const id = n.data.id;
@@ -217,28 +234,21 @@ export function rankAreas(repo: RepoContent, extra: AreaMention[] = [], opts: Ar
     if (where === null) continue; // no pinned text or code to read: not a part one can ask security questions about
     const span = lineCount(pin?.lines);
     if (span !== null && span < minLines) continue; // a few lines (a copyright notice, a changelog entry)
-    out.push({
+    const area: Area = {
       id, stratum: classifyCuratedNode(n, sp), label: areaLabel(n.data.title), path: n.path,
       pins: [...new Set((n.data.pins ?? []).map((p) => p.pin).filter((p): p is string => typeof p === "string"))],
       where, existing: [...(by.get(id) ?? [])].sort(),
-    });
+    };
+    // Keep the adjusted score for pickArea without changing the serialized Area shape.
+    Object.defineProperty(area, "score", { value: utilityScore(area), enumerable: false });
+    out.push(area);
   }
-  const utilityScore = (a: Area): number => {
-    if (!opts.mirrorUtilityByPin || opts.mirrorUtilityByPin.size === 0) return a.existing.length;
-    let useful = 0;
-    let notUseful = 0;
-    for (const pinId of a.pins) {
-      const s = opts.mirrorUtilityByPin.get(pinKeyOf(pinId));
-      if (!s) continue;
-      useful += s.useful;
-      notUseful += s.not_useful;
-    }
-    if (useful === 0 && notUseful === 0) return a.existing.length;
-    // Bounded adjustment: boost areas with confirmed useful findings (lower rank score), cool down noisy areas (higher score).
-    const delta = Math.max(-3, Math.min(3, notUseful - useful));
-    return a.existing.length + delta;
-  };
-  return out.sort((a, b) => utilityScore(a) - utilityScore(b) || a.existing.length - b.existing.length || a.id.localeCompare(b.id));
+  return out.sort((a, b) => areaScore(a) - areaScore(b) || a.existing.length - b.existing.length || a.id.localeCompare(b.id));
+}
+
+/** The adjusted score recorded by rankAreas; older hand-built Area values fall back to the raw count. */
+function areaScore(a: Area): number {
+  return a.score ?? a.existing.length;
 }
 
 /**
@@ -284,8 +294,8 @@ export function pickArea(
       }
     }
   }
-  const cutoff = (scoped[Math.min(Math.max(1, poolSize), scoped.length) - 1] as Area).existing.length;
-  const pool = scoped.filter((a) => a.existing.length <= cutoff);
+  const cutoff = areaScore(scoped[Math.min(Math.max(1, poolSize), scoped.length) - 1] as Area);
+  const pool = scoped.filter((a) => areaScore(a) <= cutoff);
   return pool[Math.min(pool.length - 1, Math.floor(u * pool.length))] as Area;
 }
 
