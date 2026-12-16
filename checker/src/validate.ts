@@ -680,8 +680,10 @@ export function checkPriorWorkCitations(
         const samePrefix = prefixOfRecordId(e.id) === recPrefix;
         const isSameDayEarlierSeq = sameDay && samePrefix && e.seq < recSeq;
         const isSameDayCrossPrefix = sameDay && !samePrefix;
-        if (!isOlderDay && !isSameDayEarlierSeq && !isSameDayCrossPrefix) continue;
+        // Any indexed record on the anchor can satisfy the citation, including one whose local `created` date is later
+        // than this record's; dates and sequence numbers only decide which records trigger the requirement.
         priorAcceptableIds.add(e.id);
+        if (!isOlderDay && !isSameDayEarlierSeq && !isSameDayCrossPrefix) continue;
         if (e.kind === "finding" || e.kind === "graveyard") {
           if (isOlderDay) {
             priorOlderDayIds.add(e.id);

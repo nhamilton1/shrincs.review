@@ -1060,8 +1060,10 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
             const samePrefix = prefixOfRecordId(rel.id) === draftPrefix;
             const isSameDayEarlierSeq = sameDay && samePrefix && seqOfRecordId(rel.id) < draftSeq;
             const isSameDayCrossPrefix = sameDay && !samePrefix;
-            if (!isOlderDay && !isSameDayEarlierSeq && !isSameDayCrossPrefix) continue;
+            // Any indexed record on the anchor can satisfy the citation, including one whose local `created` date is later
+            // than the draft's; dates and sequence numbers only decide which records trigger the requirement.
             priorAcceptableIds.add(rel.id);
+            if (!isOlderDay && !isSameDayEarlierSeq && !isSameDayCrossPrefix) continue;
             if (rel.kind === "finding" || rel.kind === "graveyard") {
               if (isOlderDay) {
                 priorOlderDayIds.add(rel.id);

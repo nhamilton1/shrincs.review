@@ -904,10 +904,12 @@ fn prior_work_issue(c: &Corpus, kind: &str, path: &str, data: &Value, body: &str
             let is_same_day = known && r_date == date;
             let same_prefix = prefix_of_record_id(r_id) == prefix;
             let is_earlier = is_same_day && same_prefix && seq_of_record_id(r_id) < seq;
+            // Any indexed record on the anchor can satisfy the citation, including one whose local `created` date is later
+            // than the draft's; dates and sequence numbers only decide which records trigger the requirement.
+            acceptable.insert(r_id);
             if !(is_older || is_earlier || (is_same_day && !same_prefix)) {
                 continue;
             }
-            acceptable.insert(r_id);
             if matches!(r.kind, "finding" | "graveyard") {
                 if is_older {
                     older.insert(r_id);
