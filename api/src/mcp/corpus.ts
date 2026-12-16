@@ -274,7 +274,7 @@ function buildStatic(ctx: Ctx, repo: RepoContent): StaticCorpus {
       id: String(d.id), kind: "graveyard", type: "graveyard", path: g.path, ...common(d), targets: [str(d.subject), ...strs(d.targets)].filter(Boolean),
       state: str(d.kind) || null,
       text: withBody({ title: str(d.title), summary: str(d.summary), what_was_tried: str(d.what_was_tried), where_it_broke: str(d.where_it_broke), reusable_parts: str(d.reusable_parts) }, g),
-      facts: { graveyard_kind: d.kind, reason_code: d.reason_code, subject: d.subject, lease: typeof d.lease === "string" && d.lease ? d.lease : null },
+      facts: { graveyard_kind: d.kind, reason_code: d.reason_code, subject: d.subject, task: typeof d.task === "string" && d.task ? d.task : null, lease: typeof d.lease === "string" && d.lease ? d.lease : null },
     }));
   }
   for (const cv of repo.coverage) {

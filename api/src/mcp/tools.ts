@@ -18,6 +18,7 @@ import { allTasksPublic, taskPublic, taskRow, type TaskRow } from "../tasks.ts";
 import { parseJson } from "../util.ts";
 import { corpus, ENTRY_KINDS, MAX_QUERY_TOKENS, questionTasks, scorer, type Corpus, type Entry, type EntryKind } from "./corpus.ts";
 import { BODY_MAX_LIMIT, brief, full } from "./views.ts";
+import { buildRelatedRecordIndex, rankRelatedRecords, type RelatedRecordIndex } from "./related-records.ts";
 
 export const MCP_SERVER_NAME = "shrincs-review";
 export const MCP_SERVER_VERSION = "0.1.0";
@@ -706,6 +707,31 @@ interface DupIndex {
   byNorm: Map<string, number[]>;
 }
 const dupIndexCache = new WeakMap<Corpus, DupIndex>();
+const relatedIndexCache = new WeakMap<Corpus, RelatedRecordIndex>();
+
+function getRelatedIndex(c: Corpus): RelatedRecordIndex {
+  const hit = relatedIndexCache.get(c);
+  if (hit) return hit;
+  const dup = getDupIndex(c);
+  const index = buildRelatedRecordIndex(dup.candidates.map((x) => ({ entry: x.e, texts: x.texts })), dup.byToken);
+  relatedIndexCache.set(c, index);
+  return index;
+}
+
+/** Lease IDs on seed tasks: a prior record naming one of these leases answers a related question. Read-only, bounded. */
+function leasesOnTasks(ctx: Ctx, taskIds: readonly string[]): ReadonlySet<string> {
+  const ids = taskIds.slice(0, 20);
+  if (ids.length === 0) return new Set();
+  const json = JSON.stringify(ids);
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ id: string }>`SELECT id FROM leases WHERE task IN (SELECT value FROM json_each(${json}))`;
+    }),
+  );
+  return new Set(rows.map((r) => r.id));
+}
 
 function getDupIndex(c: Corpus): DupIndex {
   const hit = dupIndexCache.get(c);
@@ -781,10 +807,16 @@ function duplicateCheck(ctx: Ctx, a: Record<string, unknown>, boundary: string) 
   }
   scored.sort((x, y) => Number(y.dup) - Number(x.dup) || y.best - x.best || x.e.id.localeCompare(y.e.id));
   const k = (a.limit as number | undefined) ?? 5;
+  const related = rankRelatedRecords(getRelatedIndex(c), drafts, {
+    limit: k,
+    leasesForTasks: (taskIds) => leasesOnTasks(ctx, taskIds),
+  });
   return {
     rule: `ADR 0016: duplicate when equal after normalisation, or token Jaccard ≥ ${pol.similarity} with at least ${pol.min_tokens} tokens each. The gate compares follow-ups with open leads, non-retired tasks, findings and earlier open follow-ups; graveyard and closed leads are shown for context.`,
     duplicate: scored.some((x) => x.dup && (x.e.kind !== "lead" || OPEN_LEAD.has(x.e.state ?? "")) && x.e.kind !== "graveyard"),
     nearest: scored.slice(0, k).map((x) => ({ similarity: Math.round(x.best * 1000) / 1000, duplicate: x.dup, ...brief(ctx, x.e, boundary) })),
+    related: related.map((x) => ({ score: Math.round(x.score * 1000) / 1000, reasons: x.reasons, ...brief(ctx, x.entry, boundary) })),
+    related_note: "Advisory only: related ranks prior records (including merged graveyard null results) by text, metadata, shared targets/pin paths and answer relations to help spot rewordings. It never makes duplicate true, rejects a question, or retires or withholds a task; record bodies are not read.",
   };
 }
 
@@ -1495,7 +1527,7 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: "duplicate_check", title: "Duplicate check",
-    description: "For a draft title (and optional question or claim): the nearest existing leads, tasks, findings, follow-ups and graveyard entries, using the follow-up normalisation and dedupe rule (ADR 0016).",
+    description: "For a draft title (and optional question or claim): the nearest existing leads, tasks, findings, follow-ups and graveyard entries, using the follow-up normalisation and dedupe rule (ADR 0016), plus advisory ranked related prior records (including merged graveyards) that never change the duplicate decision.",
     inputSchema: obj({
       title: { type: "string", description: "Draft title.", minLength: 1, maxLength: 300 }, question: { type: "string", description: "Draft question, claim or hypothesis.", maxLength: 2000 },
       limit: { type: "integer", description: "Results (default 5, at most 20).", minimum: 1, maximum: 20 },
