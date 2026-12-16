@@ -24,7 +24,12 @@ const Task = Schema.Struct({
   priority: Schema.Finite, points_basis: Schema.String, targets: strings, baseline: Schema.String,
   synthetic: Schema.Boolean, subject: nullableString, available_at: Schema.String, path: nullableString,
 });
-const Tasks = Schema.Struct({ generated_at: Schema.String, tasks: Schema.Array(Task) });
+const Tasks = Schema.Struct({
+  generated_at: Schema.String,
+  tasks: Schema.Array(Task),
+  total: Schema.optionalKey(Schema.Int),
+  next_cursor: Schema.optionalKey(nullableString),
+});
 // Compile the large array for the public projection check.
 SchemaJITCompiler.enable(Tasks.fields.tasks.ast);
 
@@ -97,13 +102,25 @@ const NotFound = Schema.Struct({
   error: Schema.Literal("invalid-input"),
   reason: Schema.Literals(["not-found: task", "not-found: protocol version", "not-found: designation"]),
 }).pipe(HttpApiSchema.status(404));
+const InvalidTasksQuery = Schema.Struct({
+  error: Schema.Literal("invalid-input"),
+  reason: Schema.String,
+}).pipe(HttpApiSchema.status(400));
 const filter = Schema.optionalKey(Schema.Union([Schema.String, strings]));
 const byId = { id: Schema.String };
+
+/** Default page size for opt-in GET /api/v1/tasks pagination when `limit` is omitted or empty. */
+export const TASKS_PAGE_DEFAULT = 100;
+/** Maximum accepted `limit` for opt-in GET /api/v1/tasks pagination. */
+export const TASKS_PAGE_MAX = 500;
 
 /** Public catalog reads, including cacheable resource misses. */
 export const api = HttpApi.make("CatalogApi").add(
   HttpApiGroup.make("catalog").add(
-    HttpApiEndpoint.get("tasks", "/api/v1/tasks", { query: { claimable: filter, kind: filter, state: filter }, success: Tasks, error: readErrors }),
+    HttpApiEndpoint.get("tasks", "/api/v1/tasks", {
+      query: { claimable: filter, kind: filter, state: filter, limit: filter, cursor: filter },
+      success: Tasks, error: [InvalidTasksQuery, ...readErrors],
+    }),
     HttpApiEndpoint.get("task", "/api/v1/tasks/:id", { params: byId, success: Task, error: [NotFound, ...readErrors] }),
     HttpApiEndpoint.get("queue", "/api/v1/queue", { success: Queue, error: readErrors }),
     HttpApiEndpoint.get("protocol", "/api/v1/protocol/:version", {
@@ -118,6 +135,7 @@ export const api = HttpApi.make("CatalogApi").add(
 );
 
 const missing = (reason: typeof NotFound.Type.reason) => Effect.fail({ error: "invalid-input", reason } as const);
+const invalidQuery = (reason: string) => Effect.fail({ error: "invalid-input", reason } as const);
 
 /** Reuse bulk projections so listing tasks never queries individual holders or slots. */
 export const layer = (ctx: Ctx) => HttpApiBuilder.group(api, "catalog", (handlers) => Effect.gen(function* () {
@@ -130,16 +148,42 @@ export const layer = (ctx: Ctx) => HttpApiBuilder.group(api, "catalog", (handler
     const state = query.get("state");
     const claimable = query.get("claimable");
     const onlyClaimable = claimable === "true" || claimable === "1";
-    const reviewKinds = onlyClaimable ? new Set(ctx.policy.leases.review_kinds ?? []) : null;
-    let tasks = yield* Effect.orDie(reads.catalog());
-    if (kind || state || onlyClaimable) {
-      tasks = tasks.filter((t) =>
-        (!kind || t.kind === kind)
-        && (!state || t.state === state)
-        && (!onlyClaimable || (t.state === "open" && !("withheld" in t && t.withheld) && !reviewKinds!.has(t.kind))),
-      );
+    const rawLimit = query.get("limit");
+    const rawCursor = query.get("cursor");
+    const paginated = (rawLimit !== null && rawLimit !== "") || (rawCursor !== null && rawCursor !== "");
+    let limit: number | undefined;
+    let offset = 0;
+    if (paginated) {
+      if (rawLimit !== null && rawLimit !== "") {
+        const n = Number(rawLimit);
+        if (!Number.isInteger(n) || n < 1 || n > TASKS_PAGE_MAX) {
+          return yield* invalidQuery(`limit: integer 1..${TASKS_PAGE_MAX}`);
+        }
+        limit = n;
+      } else {
+        limit = TASKS_PAGE_DEFAULT;
+      }
+      if (rawCursor !== null && rawCursor !== "") {
+        const match = /^c([0-9]{1,6})$/.exec(rawCursor);
+        if (!match) return yield* invalidQuery("cursor: c<offset> from next_cursor");
+        offset = Number(match[1]);
+      }
     }
-    return publicProjectionJson(endpoint, { generated_at: iso(ctx.now()), tasks });
+    // Filter and page before public projection, so discarded rows are never projected.
+    const page = kind || state || onlyClaimable || paginated
+      ? yield* Effect.orDie(reads.catalogPage({
+          kind: kind ?? undefined, state: state ?? undefined, claimable: onlyClaimable, offset, limit,
+        }))
+      : { tasks: yield* Effect.orDie(reads.catalog()), total: 0 };
+    const generatedAt = iso(ctx.now());
+    if (!paginated) return publicProjectionJson(endpoint, { generated_at: generatedAt, tasks: page.tasks });
+    const nextOffset = offset + page.tasks.length;
+    return publicProjectionJson(endpoint, {
+      generated_at: generatedAt,
+      total: page.total,
+      next_cursor: nextOffset < page.total ? `c${nextOffset}` : null,
+      tasks: page.tasks,
+    });
   }))
   .handle("task", ({ endpoint, params }) => Effect.gen(function* () {
     const [task] = yield* Effect.orDie(reads.catalog(params.id));

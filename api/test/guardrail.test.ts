@@ -175,9 +175,6 @@ describe("guardrail releases (ADR 0043)", () => {
     const claude2 = await contributor(env, 9_500_204);
     const gptCaller = await contributor(env, 9_500_205);
 
-    // Put probHolder on probation -> their guardrail release cannot count toward holding a task.
-    env.ctx.db.prepare("UPDATE people SET probation_started = '2026-12-01T00:00:00Z' WHERE id = ?").run(9_500_202);
-
     // 1. Open-weight release + probationary Claude release + 1 clean Claude release = only 1 qualifying holder (< 2)!
     for (const [tok, ag] of [[openHolder, OPEN], [probHolder, CLAUDE], [claude1, CLAUDE]] as const) {
       const lid = (await claim(env, tok, "TASK-009751", ag)).lease.id as string;
@@ -185,6 +182,8 @@ describe("guardrail releases (ADR 0043)", () => {
       const rel = await release(env, tok, lid);
       expect(rel.guardrail).toMatchObject({ paid: 0, unpaid: "pay-off" });
     }
+    // Put probHolder on probation (within the current 7-day pause) -> their guardrail release no longer counts toward a hold.
+    env.ctx.db.prepare("UPDATE people SET probation_started = '2026-12-10T11:00:00Z' WHERE id = ?").run(9_500_202);
     // Still NOT held from GPT yet (only 1 qualifying held-model holder so far)!
     const stillOpen = await claim(env, gptCaller, "TASK-009751", GPT);
     expect(stillOpen.lease).toMatchObject({ task: "TASK-009751", state: "active" });

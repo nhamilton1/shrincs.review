@@ -14,7 +14,7 @@ import { tx } from "./db.ts";
 import { releaseOnClose } from "./internal.ts";
 import { inGrace, leasePublic, leaseRow, linkSubmission, voidForeignSubmissions, type LeaseRow } from "./leases.ts";
 import { standing } from "./onboarding.ts";
-import { effectiveTier, isBadge, isMaintainer, limits, personRow, publicImplementer, refreshTier, requirePerson, syncException, throughput, tierException } from "./people.ts";
+import { effectiveTier, isBadge, isMaintainer, limits, limitsKey, onProbation, personRow, publicImplementer, refreshTier, requirePerson, syncException, throughput, tierException } from "./people.ts";
 import { closedAsDecided, importRepo, recordReviewHistory, retiredAsAnswered, settleAnswered } from "./tasks.ts";
 import { reviewQuestions } from "./questions.ts";
 import { offerFor, operatorAudit, operatorAuditEntries, pendingRoster, reservations, reserve, verifyFixed } from "./implementers.ts";
@@ -108,14 +108,15 @@ export function me(ctx: Ctx, person: number, requestId = "system"): Record<strin
       };
     }),
   );
+  const prob = onProbation(ctx, p);
   return {
     id: p.id,
     login: p.login,
     ...standing(ctx, p),
     effective_tier: effectiveTier(ctx, p),
     tier_inputs: parseJson(p.tier_inputs, {}),
-    probation: p.probation_started !== null,
-    limits: limits(ctx, p),
+    probation: prob,
+    limits: limits(ctx, p, { onProbation: prob }),
     counters,
     cooldown_until: p.cooldown_until,
     badge: isBadge(ctx, p.id),
@@ -947,11 +948,17 @@ export function handleEvent(ctx: Ctx, ev: Record<string, unknown>, requestId: st
   }
 }
 
-/** Per-person runner job quota: the host default, raised (never lowered) by a throughput profile (ADR 0020). */
+/**
+ * Per-person runner job quota: the host default, raised (never lowered) by an active throughput profile or an explicit
+ * tier_rates job quota (T4/T5/M). Tiers with no tier_rates entry keep the host default.
+ */
 function jobQuota(ctx: Ctx, person: number): number {
   const p = personRow(ctx, person);
   const th = p ? throughput(ctx, p) : null;
-  return th?.profile ? Math.max(ctx.config.jobQuotaPerDay, th.limits.job_quota_per_day ?? 0) : ctx.config.jobQuotaPerDay;
+  if (!p || !th) return ctx.config.jobQuotaPerDay;
+  const tierRates = (ctx.policy.tiers as { tier_rates?: Record<string, { job_quota_per_day?: unknown }> }).tier_rates;
+  const hasTierQuota = typeof tierRates?.[limitsKey(ctx, p)]?.job_quota_per_day === "number";
+  return th.profile || hasTierQuota ? Math.max(ctx.config.jobQuotaPerDay, th.limits.job_quota_per_day ?? 0) : ctx.config.jobQuotaPerDay;
 }
 
 export function consumeQuota(ctx: Ctx, body: Record<string, unknown>, requestId: string): QuotaResult {

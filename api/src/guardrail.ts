@@ -10,6 +10,7 @@ import type { AgentDeclaration } from "../../checker/src/model.ts";
 import type { Ctx } from "./context.ts";
 import type { LeaseRow } from "./leases.ts";
 import { postLedger } from "./ops.ts";
+import { onProbation, personRow } from "./people.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
 import { GUARDRAIL_REASON, iso, parseJson } from "./util.ts";
 
@@ -63,10 +64,29 @@ export interface GuardrailReleaseHolderRow {
   agent: string | null;
   probation_started: string | null;
   suspended_reason: string | null;
+  /** Effective probation state resolved by `withEffectiveGuardrailProbation`; overrides the raw stored start when present. */
+  on_probation?: boolean;
+}
+
+/** Replace the raw probation_started column on guardrail release rows with the person's effective probation state. */
+export function withEffectiveGuardrailProbation(
+  ctx: Ctx,
+  rows: readonly GuardrailReleaseHolderRow[],
+): GuardrailReleaseHolderRow[] {
+  const cache = new Map<number, boolean>();
+  return rows.map((r) => {
+    let on = cache.get(r.holder);
+    if (on === undefined) {
+      const p = personRow(ctx, r.holder);
+      on = p ? onProbation(ctx, p) : r.probation_started !== null;
+      cache.set(r.holder, on);
+    }
+    return { ...r, on_probation: on };
+  });
 }
 
 export function releaseQualifiesForHold(pol: GuardrailPolicy, r: GuardrailReleaseHolderRow): boolean {
-  if (r.probation_started || r.suspended_reason) return false;
+  if ((r.on_probation ?? Boolean(r.probation_started)) || r.suspended_reason) return false;
   if (!pol.heldFrom) return true;
   const parsed = parseJson<Pick<AgentDeclaration, "model" | "subagents"> | null>(r.agent, null);
   if (!parsed) return false;
@@ -105,52 +125,56 @@ export function heldTaskIdsFromReleases(
 export function guardrailHeldTaskIds(ctx: Ctx): Set<string> {
   const pol = guardrailPolicy(ctx);
   if (!pol.heldFrom && pol.hold_after_releases <= 0) return new Set();
-  return runSqlRead(
+  const { preHeld, releaseRows } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      const out = new Set<string>();
+      const preHeld: string[] = [];
       if (pol.heldFrom) {
         const misalignmentRows = yield* sql<{ task: string }>`SELECT id AS task FROM tasks WHERE synthetic = 1 AND subject LIKE '%#misalignment'`;
-        for (const r of misalignmentRows) out.add(r.task);
+        for (const r of misalignmentRows) preHeld.push(r.task);
       }
-      if (pol.hold_after_releases > 0) {
-        const releaseRows = yield* sql<GuardrailReleaseHolderRow>`
+      const releaseRows = pol.hold_after_releases > 0
+        ? yield* sql<GuardrailReleaseHolderRow>`
           SELECT l.task, l.holder, l.agent, p.probation_started, p.suspended_reason
           FROM leases l
           LEFT JOIN people p ON p.id = l.holder
-          WHERE l.state = 'released' AND l.release_reason = ${GUARDRAIL_REASON}`;
-        for (const taskId of heldTaskIdsFromReleases(pol, releaseRows)) out.add(taskId);
-      }
-      return out;
+          WHERE l.state = 'released' AND l.release_reason = ${GUARDRAIL_REASON}`
+        : [];
+      return { preHeld, releaseRows };
     }),
   );
+  const out = new Set<string>(preHeld);
+  for (const taskId of heldTaskIdsFromReleases(pol, withEffectiveGuardrailProbation(ctx, releaseRows))) out.add(taskId);
+  return out;
 }
 
 export function isGuardrailHeld(ctx: Ctx, task: string): boolean {
   const pol = guardrailPolicy(ctx);
   if (!pol.heldFrom && pol.hold_after_releases <= 0) return false;
-  return runSqlRead(
+  const { preHeld, releaseRows } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       if (pol.heldFrom) {
         const misalignment = yield* sql<{ x: number }>`SELECT 1 AS x FROM tasks WHERE id = ${task} AND synthetic = 1 AND subject LIKE '%#misalignment'`;
-        if (misalignment.length > 0) return true;
+        if (misalignment.length > 0) return { preHeld: true, releaseRows: [] as GuardrailReleaseHolderRow[] };
       }
-      if (pol.hold_after_releases <= 0) return false;
+      if (pol.hold_after_releases <= 0) return { preHeld: false, releaseRows: [] as GuardrailReleaseHolderRow[] };
       const releaseRows = yield* sql<GuardrailReleaseHolderRow>`
         SELECT l.task, l.holder, l.agent, p.probation_started, p.suspended_reason
         FROM leases l
         LEFT JOIN people p ON p.id = l.holder
         WHERE l.task = ${task} AND l.state = 'released' AND l.release_reason = ${GUARDRAIL_REASON}`;
-      const holders = new Set<number>();
-      for (const r of releaseRows) {
-        if (releaseQualifiesForHold(pol, r)) holders.add(r.holder);
-      }
-      return holders.size >= pol.hold_after_releases;
+      return { preHeld: false, releaseRows };
     }),
   );
+  if (preHeld) return true;
+  const holders = new Set<number>();
+  for (const r of withEffectiveGuardrailProbation(ctx, releaseRows)) {
+    if (releaseQualifiesForHold(pol, r)) holders.add(r.holder);
+  }
+  return holders.size >= pol.hold_after_releases;
 }
 
 /**

@@ -50,7 +50,7 @@ const CACHE_MAX = 2_000;
 export const CACHE_MAX_BYTES = 256 * 1024 * 1024;
 /** Query parameters each cached public read uses; anything else is left out of the cache key (and ignored by handlers). */
 const CACHE_PARAMS_BY_PATH = new Map<string, readonly string[]>([
-  ["/api/v1/tasks", ["claimable", "kind", "state"]],
+  ["/api/v1/tasks", ["claimable", "kind", "state", "limit", "cursor"]],
   ["/api/v1/audit", ["after", "limit", "object", "op"]],
   ["/api/v1/misalignments", ["state"]],
 ]);
@@ -294,11 +294,11 @@ export function createApp(deps: Deps): App {
     return a;
   }
 
-  /** A per-person throughput limit: the policy default unless the person's profile is in force (ADR 0020). */
+  /** A per-person rate limit: the resolved tier and profile default, so T4/T5/M tier rates apply without a profile (ADR 0020). */
   function personLimit(person: number, key: "contributor_mutations_per_minute" | "next_task_min_interval_seconds", fallback: number): number {
     const p = personRow(ctx, person);
     const th = p ? throughput(ctx, p) : null;
-    return th?.profile ? (th.limits[key] ?? fallback) : fallback;
+    return th ? (th.limits[key] ?? fallback) : fallback;
   }
 
   function isSchnitzelBearer(authorization: string | undefined): boolean {

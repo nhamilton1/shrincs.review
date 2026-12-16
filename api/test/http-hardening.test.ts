@@ -166,14 +166,14 @@ describe("snapshotCache scoping, delimiter safety, byte cap, and expiry pruning 
   it("scopes cache keys per route so ignored query parameters share one entry", async () => {
     const env = makeEnv();
 
-    // /api/v1/tasks ignores `after` and `limit`, so different values share one cache entry.
+    // /api/v1/tasks ignores `after` and `junk`, so different values share one cache entry.
     const t1 = await env.req("GET", "/api/v1/tasks?after=1");
     expect(t1.status).toBe(200);
     expect(t1.headers.get("cache-control")).toBe("public, max-age=15");
     const body1 = await t1.json();
 
     env.clock.advance(5_000);
-    const t2 = await env.req("GET", "/api/v1/tasks?after=2&limit=999");
+    const t2 = await env.req("GET", "/api/v1/tasks?after=2&junk=999");
     expect(t2.status).toBe(200);
     expect(t2.headers.get("cache-control")).toBe("public, max-age=10");
     expect(await t2.json()).toEqual(body1);

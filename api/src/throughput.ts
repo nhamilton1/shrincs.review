@@ -249,6 +249,8 @@ function earnedThroughputOf(
   now: Date,
   suppressDynamic = false,
   personHint?: EarnedPersonHint,
+  earnedTier = limitsKey,
+  onProbation?: boolean,
 ): { profileName: string | null; overrides: Partial<Record<ThroughputKey, number>> } {
   if (suppressDynamic || limitsKey === "T0") return { profileName: null, overrides: {} };
   const auto = (ctx.policy.throughput as { auto_climb?: AutoClimbSpec } | undefined)?.auto_climb;
@@ -266,7 +268,7 @@ function earnedThroughputOf(
       }),
     );
 
-  if (!person || person.suspended_reason !== null || person.probation_started !== null) {
+  if (!person || person.suspended_reason !== null || (onProbation ?? person.probation_started !== null)) {
     return { profileName: null, overrides: {} };
   }
   const inputs = parseJson<Record<string, unknown>>(person.tier_inputs, {});
@@ -323,7 +325,7 @@ function earnedThroughputOf(
     leases: activity,
   };
 
-  const tierRank = TIER_RANK[limitsKey] ?? 0;
+  const tierRank = TIER_RANK[earnedTier] ?? 0;
   const accepted = Number(inputs.accepted_outputs ?? 0);
   const matched = Number(inputs.matched_reviews ?? 0);
   const matchRate = Number(inputs.match_rate ?? 0);
@@ -406,7 +408,7 @@ export function throughputOf(
   ctx: Ctx,
   id: number,
   limitsKey: string,
-  opts: { suppressEarned?: boolean; person?: EarnedPersonHint } = {},
+  opts: { suppressEarned?: boolean; person?: EarnedPersonHint; earnedTier?: string; onProbation?: boolean } = {},
 ): PersonThroughput {
   const now = ctx.now();
   const known = new Set(Object.keys(ctx.policy.throughput?.profiles ?? {}));
@@ -433,7 +435,9 @@ export function throughputOf(
   }
 
   const manualLimits = resolveThroughput(ctx.policy, limitsKey, manualProfile?.name ?? null);
-  const earned = earnedThroughputOf(ctx, id, limitsKey, known, now, opts.suppressEarned === true, opts.person);
+  const earned = earnedThroughputOf(
+    ctx, id, limitsKey, known, now, opts.suppressEarned === true, opts.person, opts.earnedTier, opts.onProbation,
+  );
   if (!earned.profileName && Object.keys(earned.overrides).length === 0) {
     return { profile: manualProfile, limits: manualLimits };
   }

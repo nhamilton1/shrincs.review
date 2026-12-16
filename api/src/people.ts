@@ -253,8 +253,7 @@ function computeProjectInputs(entries: readonly LedgerInputRow[], reviewRows: re
   };
 }
 
-/** Project-record inputs for T2/T3 (01 §2.3). */
-export function projectInputs(ctx: Ctx, id: number, now: Date): Record<string, number | boolean> {
+function projectInputsWithEntries(ctx: Ctx, id: number, now: Date): { inp: Record<string, number | boolean>; entries: readonly LedgerInputRow[] } {
   const since30 = iso(new Date(now.getTime() - 30 * DAY));
   const { entries, reviews } = runSqlRead(
     ctx.db,
@@ -266,7 +265,13 @@ export function projectInputs(ctx: Ctx, id: number, now: Date): Record<string, n
     }),
   );
   const links = reviews.length > 0 ? linkedAccounts(ctx) : undefined;
-  return computeProjectInputs(entries, reviews, since30, links && links.size > 0 ? (author) => links.linked(id, author) : undefined);
+  const inp = computeProjectInputs(entries, reviews, since30, links && links.size > 0 ? (author) => links.linked(id, author) : undefined);
+  return { inp, entries };
+}
+
+/** Project-record inputs for T2/T3 (01 §2.3). */
+export function projectInputs(ctx: Ctx, id: number, now: Date): Record<string, number | boolean> {
+  return projectInputsWithEntries(ctx, id, now).inp;
 }
 
 interface TierSpec { accepted_outputs?: number; distinct_days?: number; matched_reviews?: number; match_rate?: number }
@@ -532,54 +537,122 @@ export function limitsKey(ctx: Ctx, p: PersonRow): string {
   return eff;
 }
 
-/** Probation guard (01 §2.3): finding-producing leases pause for 7 days or until 4 matched reviews. */
-export function probation(ctx: Ctx, p: PersonRow): { on: boolean; until: string | null } {
-  const pol = ctx.policy.tiers.probation as { points_below: number; refuted_findings_min: number; acceptance_rate_below: number; pause_days: number; or_matched_reviews: number };
-  if (p.tier !== "T1") return { on: false, until: null };
-  const now = ctx.now();
-  const inp = projectInputs(ctx, p.id, now);
+interface ProbationPolicy {
+  points_below: number;
+  refuted_findings_min: number;
+  acceptance_rate_below: number;
+  pause_days: number;
+  or_matched_reviews: number;
+}
+
+interface ProbationState {
+  on: boolean;
+  until: string | null;
+  condition: boolean;
+}
+
+/** Fourth distinct matched review after a pause start (the early-completion boundary), or null if there are fewer. */
+function fourthMatchedReviewAt(ctx: Ctx, reviewer: number, startedAt: string, needed: number): string | null {
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ at: string }>`SELECT MIN(at) AS at FROM review_history
+        WHERE reviewer = ${reviewer} AND matched = 1 AND at >= ${startedAt}
+        GROUP BY subject ORDER BY at ASC`;
+    }),
+  );
+  return rows.length >= needed ? rows[needed - 1]!.at : null;
+}
+
+/** Earliest refutation strictly after a served pause boundary that can start a genuinely new pause. */
+function firstRefutationAfter(ctx: Ctx, person: number, boundary: string): string | null {
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ at: string }>`SELECT at FROM ledger
+        WHERE person = ${person} AND event = 'finding-refuted' AND at > ${boundary}
+        ORDER BY at ASC, seq ASC LIMIT 1`;
+    }),
+  );
+  return rows[0]?.at ?? null;
+}
+
+/** Whether projected inputs meet the probation trigger, given the policy thresholds. */
+function meetsProbationCondition(pol: ProbationPolicy, centipoints: number, refuted: number, accepted: number): boolean {
+  const rate = refuted + accepted > 0 ? accepted / (refuted + accepted) : 1;
+  return centipoints < pol.points_below || (refuted >= pol.refuted_findings_min && rate < pol.acceptance_rate_below);
+}
+
+/** Earliest ledger event at which the current adverse condition first became true (stable when no marker was stored). */
+function firstProbationTriggerAt(entries: readonly LedgerInputRow[], pol: ProbationPolicy): string | null {
+  let centipoints = 0;
+  let refuted = 0;
+  const accepted = new Set<number>();
+  for (const e of entries) {
+    centipoints += e.centipoints;
+    if (e.event === "finding-refuted") refuted++;
+    if (e.reverses !== null) accepted.delete(e.reverses);
+    if (e.event === "finding-accepted") accepted.add(e.seq);
+    if (meetsProbationCondition(pol, centipoints, refuted, accepted.size)) return e.at;
+  }
+  return entries.at(-1)?.at ?? null;
+}
+
+/**
+ * Pure effective probation state: no writes on read paths. The stored probation_started is preserved as history;
+ * a served pause ends at pause_days or the fourth matched review after its start, and can only be followed by a new
+ * pause when a finding-refuted ledger event lands after that durable boundary. With no stored start, the first
+ * trigger is derived from ledger event history so repeated reads and failed claims cannot restart the pause.
+ */
+function computeProbationState(ctx: Ctx, p: PersonRow, now: Date): ProbationState {
+  const pol = ctx.policy.tiers.probation as ProbationPolicy;
+  if (p.tier !== "T1") return { on: false, until: null, condition: false };
+  const { inp, entries } = projectInputsWithEntries(ctx, p.id, now);
   const refuted = Number(inp.findings_refuted);
   const accepted = Number(inp.findings_accepted);
-  const rate = refuted + accepted > 0 ? accepted / (refuted + accepted) : 1;
-  const condition = Number(inp.centipoints) < pol.points_below || (refuted >= pol.refuted_findings_min && rate < pol.acceptance_rate_below);
-  let started = p.probation_started;
-  if (started) {
-    const until = new Date(new Date(started).getTime() + pol.pause_days * DAY);
-    const untilIso = iso(until);
-    const startedAt = started;
-    const matchedSince = runSqlRead(
-      ctx.db,
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        const rows = yield* sql<{ n: number }>`SELECT COUNT(DISTINCT subject) AS n FROM review_history WHERE reviewer = ${p.id} AND matched = 1 AND at >= ${startedAt}`;
-        return rows[0]?.n ?? 0;
-      }),
-    );
-    if (now < until && matchedSince < pol.or_matched_reviews) return { on: true, until: untilIso };
-    // Period over: a new trigger needs a new refutation after the period ended.
-    const newer = runSqlRead(
-      ctx.db,
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        const rows = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM ledger WHERE person = ${p.id} AND event = 'finding-refuted' AND at > ${untilIso}`;
-        return rows[0]?.n ?? 0;
-      }),
-    );
-    if (!(condition && newer > 0)) return { on: false, until: null };
-    started = null;
+  const condition = meetsProbationCondition(pol, Number(inp.centipoints), refuted, accepted);
+  let startMs: number;
+  if (p.probation_started === null) {
+    if (!condition) return { on: false, until: null, condition };
+    const startAt = firstProbationTriggerAt(entries, pol);
+    startMs = startAt === null ? Number.NaN : Date.parse(startAt);
+  } else {
+    startMs = Date.parse(p.probation_started);
   }
-  if (condition && !started) {
-    const startedIso = iso(now);
-    runSqlSync(
-      ctx.db,
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        yield* sql`UPDATE people SET probation_started = ${startedIso} WHERE id = ${p.id}`;
-      }),
-    );
-    return { on: true, until: iso(new Date(now.getTime() + pol.pause_days * DAY)) };
+  if (!Number.isFinite(startMs)) return { on: false, until: null, condition };
+  const nowMs = now.getTime();
+  for (let hops = 0; hops < 1000; hops++) {
+    const startIso = iso(new Date(startMs));
+    const naturalEndMs = startMs + pol.pause_days * DAY;
+    const earlyAt = fourthMatchedReviewAt(ctx, p.id, startIso, pol.or_matched_reviews);
+    const earlyMs = earlyAt === null ? Number.NaN : Date.parse(earlyAt);
+    const endMs = Number.isFinite(earlyMs) && earlyMs < naturalEndMs ? earlyMs : naturalEndMs;
+    if (nowMs < endMs) return { on: true, until: iso(new Date(endMs)), condition };
+    if (!condition) return { on: false, until: null, condition };
+    const boundary = iso(new Date(endMs));
+    const next = firstRefutationAfter(ctx, p.id, boundary);
+    if (next === null) return { on: false, until: null, condition };
+    const nextMs = Date.parse(next);
+    if (!Number.isFinite(nextMs) || nextMs <= startMs) return { on: false, until: null, condition };
+    startMs = nextMs;
   }
-  return { on: false, until: null };
+  return { on: false, until: null, condition };
+}
+
+/** True while a person is serving a probation pause (effective state computed without mutating reads). */
+export function onProbation(ctx: Ctx, p: PersonRow): boolean {
+  return computeProbationState(ctx, p, ctx.now()).on;
+}
+
+/**
+ * Probation guard (01 §2.3): finding-producing leases pause for 7 days or until 4 matched reviews. Pure read:
+ * stored probation_started is durable history and is never cleared or written by reads or failed mutations.
+ */
+export function probation(ctx: Ctx, p: PersonRow): { on: boolean; until: string | null } {
+  const state = computeProbationState(ctx, p, ctx.now());
+  return { on: state.on, until: state.until };
 }
 
 export interface Limits {
@@ -601,12 +674,17 @@ export function recordThroughputChanges(ctx: Ctx, people: readonly number[]): vo
 }
 
 /** Throughput profile and limits (ADR 0020 + self-driving reputation/high-clip scaling). */
-export function throughput(ctx: Ctx, p: PersonRow, opts?: { suppressEarned?: boolean }): PersonThroughput {
-  return throughputOf(ctx, p.id, limitsKey(ctx, p), { ...opts, person: p });
+export function throughput(ctx: Ctx, p: PersonRow, opts?: { suppressEarned?: boolean; onProbation?: boolean }): PersonThroughput {
+  return throughputOf(ctx, p.id, limitsKey(ctx, p), {
+    suppressEarned: opts?.suppressEarned,
+    person: p,
+    earnedTier: effectiveTier(ctx, p),
+    onProbation: opts?.onProbation ?? onProbation(ctx, p),
+  });
 }
 
 /** Per-tier limits, admin caps, self-pick 50% ceiling, and REQ-216 hoarding penalty. */
-export function limits(ctx: Ctx, p: PersonRow): Limits {
+export function limits(ctx: Ctx, p: PersonRow, opts?: { onProbation?: boolean }): Limits {
   const key = limitsKey(ctx, p);
   const base = ctx.policy.tiers.tiers[key] ?? { leases: 0, open_prs: 0, submissions_per_day: 0 };
   const h = ctx.policy.leases.hoarding;
@@ -633,7 +711,7 @@ export function limits(ctx: Ctx, p: PersonRow): Limits {
     }),
   );
   const penalty = !isSchnitzel(p.id, ctx) && (expiries > h.expiries_per_7d || releases > h.non_submitted_releases_per_7d);
-  const th = throughput(ctx, p, { suppressEarned: penalty });
+  const th = throughput(ctx, p, { suppressEarned: penalty, onProbation: opts?.onProbation });
   // A throughput profile may raise the lease count (ADR 0020). The admin caps and the hoarding penalty below still apply.
   let leases = Math.max(base.leases, th.limits.leases ?? base.leases);
   const tierCap = getControl<{ leases?: number }>(ctx, `cap:tier:${key}`);
@@ -663,7 +741,7 @@ export function limits(ctx: Ctx, p: PersonRow): Limits {
  * whose GitHub account is younger than `under_days` and who has no eligibility exception and no throughput profile.
  * `used` counts every lease the person has ever held. Returns undefined when the rule does not apply.
  */
-export function newAccountAllowance(ctx: Ctx, p: PersonRow): { total: number; used: number; under_days: number } | undefined {
+export function newAccountAllowance(ctx: Ctx, p: PersonRow, knownOnProbation?: boolean): { total: number; used: number; under_days: number } | undefined {
   const rule = (ctx.policy.tiers as { new_account?: { under_days?: number; lease_total?: number } }).new_account;
   const under = Number(rule?.under_days ?? 0);
   const total = Number(rule?.lease_total ?? 0);
@@ -671,7 +749,7 @@ export function newAccountAllowance(ctx: Ctx, p: PersonRow): { total: number; us
   if (effectiveTier(ctx, p) !== "T1" || isMaintainer(ctx, p.id)) return undefined;
   const created = new Date(p.created_at).getTime();
   if (!Number.isFinite(created) || ctx.now().getTime() - created >= under * DAY) return undefined;
-  const th = throughput(ctx, p);
+  const th = throughput(ctx, p, { onProbation: knownOnProbation });
   if (tierException(ctx, p.id) || (th.profile && th.profile.source !== "earned")) return undefined;
   const used = runSqlRead(
     ctx.db,
@@ -702,6 +780,7 @@ export function upsertFromViewer(ctx: Ctx, v: Viewer): { person: PersonRow; crea
 }
 
 export function publicPerson(ctx: Ctx, p: PersonRow) {
+  const prob = onProbation(ctx, p);
   return {
     id: p.id,
     login: p.login,
@@ -709,8 +788,8 @@ export function publicPerson(ctx: Ctx, p: PersonRow) {
     tier_inputs: parseJson<Record<string, number | string | boolean>>(p.tier_inputs, {}),
     badge: isBadge(ctx, p.id),
     maintainer: isMaintainer(ctx, p.id),
-    probation: p.probation_started !== null && probation(ctx, p).on,
-    throughput: publicThroughput(ctx, p),
+    probation: prob,
+    throughput: publicThroughput(ctx, p, { onProbation: prob }),
     tier_source: tierSource(ctx, p),
     exception: ((ex) => (ex ? { tier: ex.tier, issue: ex.issue, expires: ex.expires } : null))(tierException(ctx, p.id)),
     implementer: publicImplementer(ctx, p.id),
@@ -733,7 +812,7 @@ export function publicImplementer(ctx: Ctx, id: number): { scope: string[]; sour
 }
 
 /** Public view of a throughput profile (ADR 0020): name, expiry and the limits it sets; null when none is in force. */
-export function publicThroughput(ctx: Ctx, p: PersonRow): SnapshotThroughput | null {
-  const th = throughput(ctx, p);
+export function publicThroughput(ctx: Ctx, p: PersonRow, opts?: { onProbation?: boolean }): SnapshotThroughput | null {
+  const th = throughput(ctx, p, opts);
   return th.profile ? { profile: th.profile.name, expires: th.profile.expires, source: th.profile.source, limits: th.limits } : null;
 }

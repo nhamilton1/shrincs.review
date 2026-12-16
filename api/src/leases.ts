@@ -41,7 +41,7 @@ import { suggestAlternatives } from "./issue-map.ts";
 import { isSourcing, replenish, sourcingProgress, sourcingRefusal } from "./replenish.ts";
 import { lintText } from "./lint.ts";
 import {
-  effectiveTier, isBadge, isConflicted, limits, newAccountAllowance, personRow, probation, requirePerson, syncException, throughput, type Capability, type PersonRow,
+  effectiveTier, isBadge, isConflicted, limits, newAccountAllowance, onProbation, personRow, requirePerson, syncException, throughput, type Capability, type PersonRow,
 } from "./people.ts";
 import { LIVE_LEASE_SQL, UNBOUNDED, UNSOLICITED, allSlotCounts, answerOf, answerRecordAuthors, answerRecordLease, answeredDuplicateIndex, answeredOrPendingTaskIds, deriveCtx, hasPendingAnswer, liveState, nextId, questionPickEmbargo, recordReviewHistory, settleAnswered, taskDisplayTitle, taskDuplicateTexts, taskRow, singleAnswerKinds, withheld, withheldSets, type SlotCounts, type TaskRow, type Withheld } from "./tasks.ts";
 import { ApiError, DAY, HOUR, MIN, SEV_RANK, TIER_RANK, addMs, canonical, iso, isStringArray, parseJson, randomToken, sha256, utcDay } from "./util.ts";
@@ -939,7 +939,7 @@ export const ORG_ADMIN_REFUSAL =
   "org-admin-account: protocol F10 forbids working with an organisation owner or admin GitHub account, so this account can never submit. " +
   "Sign in with a separate non-admin GitHub account and declare it in governance/conflicts.yaml (relationship: second account of this login) before claiming tasks.";
 
-function preflight(ctx: Ctx, p: PersonRow, wantResearch: boolean): void {
+function preflight(ctx: Ctx, p: PersonRow, wantResearch: boolean, knownOnProbation?: boolean): void {
   // Behind policy leases.refuse_org_admin_claims, default off (owner decision 2026-12-11; protocol 0.3.3 draft).
   if (ctx.policy.leases.refuse_org_admin_claims === true && orgAdminEntry(ctx, p)) throw new ApiError("not-eligible", ORG_ADMIN_REFUSAL);
   const m = mode(ctx);
@@ -951,7 +951,7 @@ function preflight(ctx: Ctx, p: PersonRow, wantResearch: boolean): void {
     const blocking = att.blocking_obligations.filter((i) => i.blocks_leasing);
     if (blocking.length) throw new ApiError("attention-required", blocking.map((b) => `${b.kind}:${b.object}`).join(","));
   }
-  const lim = limits(ctx, p);
+  const lim = limits(ctx, p, { onProbation: knownOnProbation });
   const active = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
@@ -961,7 +961,7 @@ function preflight(ctx: Ctx, p: PersonRow, wantResearch: boolean): void {
     }),
   );
   if (active >= lim.leases) throw new ApiError("limit-reached", "concurrent-leases");
-  const fresh = newAccountAllowance(ctx, p);
+  const fresh = newAccountAllowance(ctx, p, knownOnProbation);
   if (fresh && fresh.used >= fresh.total) {
     throw new ApiError("limit-reached", `new-account-leases: a GitHub account under ${fresh.under_days} days old can take ${fresh.total} leases in all. The limit ends when one of your outputs is accepted (tier T2) or a maintainer extends it: file an eligibility exception request.`);
   }
@@ -1137,10 +1137,32 @@ interface Candidate {
   directed: boolean;
 }
 
+/** Per-track active-window task counts used to explain a no-work reply (track mismatch vs window starvation). */
+interface TrackDiagnostics {
+  active: Map<string, number>;
+  eligible: Map<string, number>;
+  trackExcluded: Map<string, number>;
+  excludedReasons: Map<string, Map<string, number>>;
+}
+
+const bumpCount = (m: Map<string, number>, key: string, by = 1): void => {
+  m.set(key, (m.get(key) ?? 0) + by);
+};
+
+const noteTrackExclusion = (tracks: TrackDiagnostics, track: string, reason: string): void => {
+  if (reason === "track") bumpCount(tracks.trackExcluded, track);
+  let byReason = tracks.excludedReasons.get(track);
+  if (!byReason) {
+    byReason = new Map();
+    tracks.excludedReasons.set(track, byReason);
+  }
+  bumpCount(byReason, reason);
+};
+
 /** Eligible open tasks for `p`, best first (REQ-591 order), plus exclusion counts. Takes no lease. */
-function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[], guardrailHeld: Set<string> | null = null): { eligible: Candidate[]; reasons: Map<string, number> } {
+function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[], guardrailHeld: Set<string> | null = null, knownOnProbation?: boolean): { eligible: Candidate[]; reasons: Map<string, number>; tracks: TrackDiagnostics } {
   const degraded = mode(ctx) === "degraded-no-leases";
-  const prob = probation(ctx, p).on;
+  const prob = knownOnProbation ?? onProbation(ctx, p);
   const { newcomerCount, activeOrFulfilledAgents, lastReviewRows } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
@@ -1160,6 +1182,7 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
   const newcomer = newcomerCount === 0;
   const newcomerTrack = String(ctx.policy.dispatch.newcomer_first_track ?? "general");
   const reasons = new Map<string, number>();
+  const tracks: TrackDiagnostics = { active: new Map(), eligible: new Map(), trackExcluded: new Map(), excludedReasons: new Map() };
   const declined = declinedTasks(ctx, p.id);
   const countsMap = allSlotCounts(ctx);
   const preload = preloadEligibility(ctx, p.id);
@@ -1182,17 +1205,24 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
   for (const t of tasks) {
     const review = isReviewKind(ctx, t.kind);
     if (degraded && !review) continue;
+    const taskTrack = t.skill_track || "general";
+    bumpCount(tracks.active, taskTrack);
     if (declined.has(t.id)) {
       reasons.set("released-before", (reasons.get("released-before") ?? 0) + 1);
+      noteTrackExclusion(tracks, taskTrack, "released-before");
       continue;
     }
     // ADR 0043: a task on hold after guardrail releases is not offered to the models the hold covers.
     if (guardrailHeld?.has(t.id)) {
       reasons.set("guardrail-held", (reasons.get("guardrail-held") ?? 0) + 1);
+      noteTrackExclusion(tracks, taskTrack, "guardrail-held");
       continue;
     }
     const counts = countsMap.get(t.id) ?? ZERO_COUNTS;
-    if (t.slots !== UNBOUNDED && counts.active + counts.fulfilled >= t.slots) continue;
+    if (t.slots !== UNBOUNDED && counts.active + counts.fulfilled >= t.slots) {
+      noteTrackExclusion(tracks, taskTrack, "slots-full");
+      continue;
+    }
     // Strict issue rule (dispatch-5) + active 3-minute reservations: a task with a live reservation is never offered by next-task.
     const why: Withheld | null = strict.reserved.has(t.id)
       ? "in-progress"
@@ -1207,6 +1237,7 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
               : null;
     if (why) {
       reasons.set(why, (reasons.get(why) ?? 0) + 1);
+      noteTrackExclusion(tracks, taskTrack, why);
       continue;
     }
     if (dupIndex && strictSet.has(t.kind) && !isSourcing(t) && !isMisalignmentTask(t)) {
@@ -1216,12 +1247,14 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
       if (dup) {
         const key = dup.meta === "answered" ? "duplicate-answered" : "duplicate-in-progress";
         reasons.set(key, (reasons.get(key) ?? 0) + 1);
+        noteTrackExclusion(tracks, taskTrack, key);
         continue;
       }
     }
     const e = eligibleFor(ctx, p, t, cap, { probation: prob, conflicted: false, preload });
     if (!e.ok) {
       reasons.set(e.reason as string, (reasons.get(e.reason as string) ?? 0) + 1);
+      noteTrackExclusion(tracks, taskTrack, e.reason as string);
       continue;
     }
     const isDeprioritizedReview = review && isDeprioritizedReviewTask(ctx, t);
@@ -1261,7 +1294,11 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
   // review candidates are exactly the set `openReviewSlotsFor` counts for a claim. Directed questions are never withheld.
   if (reviewDebtWithholds(ctx, p, () => eligible.filter((c) => c.review && !c.deprioritizedReview).reduce((s, c) => s + freeSlots(ctx, c.t).length, 0))) {
     const before = eligible.length;
-    eligible = eligible.filter((c) => !isFindingKind(ctx, c.t.kind) || c.directed);
+    eligible = eligible.filter((c) => {
+      if (!isFindingKind(ctx, c.t.kind) || c.directed) return true;
+      noteTrackExclusion(tracks, c.t.skill_track || "general", "review-debt");
+      return false;
+    });
     if (before !== eligible.length) reasons.set("review-debt", before - eligible.length);
   }
   eligible.sort((a, b) =>
@@ -1272,7 +1309,8 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
     || (a.review && b.review ? b.done - a.done : a.done - b.done)
     || a.t.id.localeCompare(b.t.id),
   );
-  return { eligible, reasons };
+  for (const c of eligible) bumpCount(tracks.eligible, c.t.skill_track || "general");
+  return { eligible, reasons, tracks };
 }
 
 /** Kinds suggested as a first task (ADR 0019): documentation and graph curation, when one is available. */
@@ -1284,10 +1322,11 @@ export const FIRST_TASK_KINDS = ["explainer-module", "graph-curation"] as const;
  */
 export function peekFirstTask(ctx: Ctx, p: PersonRow): { id: string; kind: string; title: string; synthetic: boolean } | null {
   try {
-    preflight(ctx, p, false);
+    const prob = onProbation(ctx, p);
+    preflight(ctx, p, false, prob);
     checkCooldown(ctx, p);
     if (isConflicted(ctx, p)) return null;
-    const { eligible } = rankCandidates(ctx, p, capabilityOf(p, undefined), []);
+    const { eligible } = rankCandidates(ctx, p, capabilityOf(p, undefined), [], null, prob);
     const pick = eligible.find((c) => (FIRST_TASK_KINDS as readonly string[]).includes(c.t.kind)) ?? eligible[0];
     return pick ? { id: pick.t.id, kind: pick.t.kind, title: taskDisplayTitle(pick.t), synthetic: pick.t.synthetic === 1 } : null;
   } catch (e) {
@@ -1296,16 +1335,98 @@ export function peekFirstTask(ctx: Ctx, p: PersonRow): { id: string; kind: strin
   }
 }
 
+function trackCountText(m: Map<string, number>): string {
+  const entries = [...m.entries()].filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (!entries.length) return "none";
+  const shown = entries.slice(0, 8).map(([track, n]) => `${track} (${n})`);
+  if (entries.length > 8) shown.push(`+${entries.length - 8} more`);
+  return shown.join(", ");
+}
+
+/** Open backlog tasks by skill track, read only to explain the rare no-work reply; the active window path never calls it. */
+function openBacklogCountsByTrack(ctx: Ctx): Map<string, number> {
+  if (!taskWindow(ctx).enabled) return new Map();
+  const nowIso = iso(ctx.now());
+  const rows = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ skill_track: string; n: number }>`SELECT skill_track, COUNT(*) AS n FROM tasks INDEXED BY tasks_backlog_kind WHERE base_state = 'open' AND backlog = 1 AND available_at <= ${nowIso} GROUP BY skill_track`;
+    }),
+  );
+  const out = new Map<string, number>();
+  for (const r of rows) out.set(r.skill_track || "general", r.n);
+  return out;
+}
+
+function trackReasonText(tracks: TrackDiagnostics): string {
+  const parts = [...tracks.excludedReasons.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([track, byReason]) => {
+      const reasons = [...byReason.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([reason, n]) => `${reason} (${n})`);
+      return `${track}: ${reasons.join(", ")}`;
+    });
+  return parts.length ? parts.join("; ") : "none";
+}
+
+/** The no-work reason, with track diagnostics and profile/backlog hints when track eligibility is an exclusion. */
+function noWorkReason(
+  ctx: Ctx,
+  top: string | undefined,
+  cap: Capability,
+  trackSource: "request" | "stored",
+  storedProfileTracks: string[],
+  tracks: TrackDiagnostics,
+): string | undefined {
+  const base = top ? `no eligible task (most common exclusion: ${top})` : undefined;
+  if (top !== "track" && tracks.trackExcluded.size === 0) return base;
+  const eligibleTracks = ["general", ...cap.tracks.filter((t) => t !== "general")];
+  const eligibleSet = new Set(eligibleTracks);
+  const stored = ["general", ...storedProfileTracks.filter((t) => t !== "general")];
+  const profileText = trackSource === "request"
+    ? `resolved from per-call profile tracks [${eligibleTracks.join(", ")}] (stored profile tracks [${stored.join(", ")}])`
+    : `resolved from stored profile tracks [${eligibleTracks.join(", ")}]${storedProfileTracks.length === 0 ? " (empty; general is always eligible)" : ""}`;
+  const active = new Map(tracks.active);
+  for (const track of eligibleTracks) if (!active.has(track)) active.set(track, 0);
+  const backlog = openBacklogCountsByTrack(ctx);
+  const totalBacklog = [...backlog.values()].reduce((s, n) => s + n, 0);
+  const missing = new Map<string, number>();
+  for (const [track, n] of tracks.trackExcluded) if (!eligibleSet.has(track)) missing.set(track, (missing.get(track) ?? 0) + n);
+  const missingBacklog = new Map([...backlog].filter(([track]) => !eligibleSet.has(track)));
+  const eligibleBacklog = new Map([...backlog].filter(([track]) => eligibleSet.has(track)));
+  const hint = [
+    `profile: ${profileText}; a per-call "profile":{"tracks":[...],"tools":[...]} on POST /leases/next replaces the stored profile for that call, while PUT /me/profile saves it`,
+    `active-window tasks by track: ${trackCountText(active)}`,
+    `excluded by track: ${trackCountText(tracks.trackExcluded)}`,
+    `active-window exclusion reasons by track: ${trackReasonText(tracks)}`,
+    `open backlog tasks: ${totalBacklog}${totalBacklog > 0 ? ` (${trackCountText(backlog)})` : ""}`,
+    ...(eligibleBacklog.size > 0 ? [`backlog for eligible tracks: ${trackCountText(eligibleBacklog)}`] : []),
+    ...(missing.size > 0 || missingBacklog.size > 0
+      ? [`tracks missing from profile (active ${trackCountText(missing)}; backlog ${trackCountText(missingBacklog)}); add them to your profile`]
+      : []),
+    `windowed backlog tasks are not offered by /leases/next; requesting a named task by ID is the protocol 5.3b flow and needs operator approval`,
+  ];
+  return `${base ?? "no eligible task"}; ${hint.join("; ")}`;
+}
+
 export function nextTask(ctx: Ctx, person: number, body: Record<string, unknown>, requestId: string): Record<string, unknown> {
   const agent = parseAgent(body.agent);
   const p = requirePerson(ctx, person);
-  preflight(ctx, p, false);
+  const prob = onProbation(ctx, p);
+  preflight(ctx, p, false, prob);
   checkCooldown(ctx, p);
   if (isConflicted(ctx, p)) throw new ApiError("not-eligible", "conflict");
-  const { eligible, reasons } = rankCandidates(ctx, p, capabilityOf(p, body.profile), declaredFamilies(agent), heldFromAgent(ctx, agent) ? guardrailHeldTaskIds(ctx) : null);
+  const cap = capabilityOf(p, body.profile);
+  const capOverride = body.profile as Partial<Capability> | undefined;
+  const storedTracks = parseJson<{ tracks?: unknown }>(p.capability, {}).tracks;
+  const trackSource = isStringArray(capOverride?.tracks) ? "request" : "stored";
+  const storedProfileTracks = isStringArray(storedTracks) ? storedTracks : [];
+  const { eligible, reasons, tracks } = rankCandidates(ctx, p, cap, declaredFamilies(agent), heldFromAgent(ctx, agent) ? guardrailHeldTaskIds(ctx) : null, prob);
   if (!eligible.length) {
     const top = [...reasons].sort((a, b) => b[1] - a[1])[0];
-    throw new ApiError("no-work", top ? `no eligible task (most common exclusion: ${top[0]})` : undefined);
+    throw new ApiError("no-work", noWorkReason(ctx, top?.[0], cap, trackSource, storedProfileTracks, tracks));
   }
   const best = eligible[0] as Candidate;
   const k = Number(ctx.policy.dispatch.random_top_candidates ?? 3);
@@ -1363,7 +1484,7 @@ function checkSelfPickQuotasAndCooldowns(
   p: PersonRow,
   fresh: TaskRow,
   now: Date,
-  opts: { isReservation?: boolean; replacingOtherReservation?: boolean } = {},
+  opts: { isReservation?: boolean; replacingOtherReservation?: boolean; onProbation?: boolean } = {},
 ): void {
   const nowIso = iso(now);
   const embargo = questionPickEmbargo(ctx, fresh, now);
@@ -1376,7 +1497,7 @@ function checkSelfPickQuotasAndCooldowns(
   }
   if (!isCountedSelfPickTask(fresh)) return;
 
-  const lim = limits(ctx, p);
+  const lim = limits(ctx, p, { onProbation: opts.onProbation });
   const { activePicked, otherPendingReservations } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
@@ -1480,7 +1601,8 @@ export function reserveTask(ctx: Ctx, person: number, body: Record<string, unkno
     const nowIso = iso(now);
     evictExpiredReservations(ctx, nowIso);
     const p = requirePerson(ctx, person);
-    preflight(ctx, p, true);
+    const prob = onProbation(ctx, p);
+    preflight(ctx, p, true, prob);
     const fresh = taskRow(ctx, t.id) as TaskRow;
     if (isPaused(ctx, fresh.kind, fresh.id) || fresh.base_state === "paused") throw new ApiError("paused", "task-paused");
     if (isBacklogged(ctx, fresh) && !allowBacklogClaim(ctx)) throw new ApiError("task-not-open", BACKLOG_REFUSAL);
@@ -1527,7 +1649,6 @@ export function reserveTask(ctx: Ctx, person: number, body: Record<string, unkno
 
     const conflicted = isConflicted(ctx, p);
     const cap = capabilityOf(p, body.profile);
-    const prob = probation(ctx, p).on;
     // Allow browser-initiated reservations (where agent/profile override hasn't been sent yet) to reserve a tool/track
     // task so the terminal agent can pass its capability profile at confirm/claim time; validate all other rules strictly.
     const e = eligibleFor(ctx, p, fresh, cap, { probation: prob, conflicted });
@@ -1535,7 +1656,7 @@ export function reserveTask(ctx: Ctx, person: number, body: Record<string, unkno
       throw new ApiError("not-eligible", e.reason);
     }
 
-    checkSelfPickQuotasAndCooldowns(ctx, p, fresh, now, { isReservation: true, replacingOtherReservation: replaceExisting });
+    checkSelfPickQuotasAndCooldowns(ctx, p, fresh, now, { isReservation: true, replacingOtherReservation: replaceExisting, onProbation: prob });
     checkOtherReservation(ctx, fresh.id, p.id, now);
     const why = fresh.base_state === "open" ? withheld(ctx, fresh, { excludeReservationHolder: p.id, nowIso }) : null;
     if (why) throw withheldError(why);
@@ -1649,17 +1770,17 @@ export function confirmReservation(ctx: Ctx, person: number, body: Record<string
     const fresh = taskRow(ctx, res.task);
     if (!fresh) throw new ApiError("invalid-input", `not-found: ${res.task}`, undefined, 404);
     if (isReviewKind(ctx, fresh.kind)) throw new ApiError("not-eligible", "review-tasks-are-assigned-only");
-    preflight(ctx, p, true);
+    const prob = onProbation(ctx, p);
+    preflight(ctx, p, true, prob);
     if (isPaused(ctx, fresh.kind, fresh.id) || fresh.base_state === "paused") throw new ApiError("paused", "task-paused");
     if (isBacklogged(ctx, fresh) && !allowBacklogClaim(ctx)) throw new ApiError("task-not-open", BACKLOG_REFUSAL);
 
     const conflicted = isConflicted(ctx, p);
     const cap = capabilityOf(p, profileRaw);
-    const prob = probation(ctx, p).on;
     const e = eligibleFor(ctx, p, fresh, cap, { probation: prob, conflicted });
     if (!e.ok) throw new ApiError("not-eligible", e.reason);
 
-    checkSelfPickQuotasAndCooldowns(ctx, p, fresh, now);
+    checkSelfPickQuotasAndCooldowns(ctx, p, fresh, now, { onProbation: prob });
     checkOtherReservation(ctx, fresh.id, p.id, now);
     const why = fresh.base_state === "open" ? withheld(ctx, fresh, { excludeReservationHolder: p.id, nowIso }) : null;
     if (why) throw withheldError(why);
@@ -1732,16 +1853,16 @@ export function claimTask(ctx: Ctx, person: number, body: Record<string, unknown
     const nowIso = iso(now);
     evictExpiredReservations(ctx, nowIso);
     const p = requirePerson(ctx, person);
-    preflight(ctx, p, true);
+    const prob = onProbation(ctx, p);
+    preflight(ctx, p, true, prob);
     const fresh = taskRow(ctx, t.id) as TaskRow;
     if (isPaused(ctx, fresh.kind, fresh.id) || fresh.base_state === "paused") throw new ApiError("paused", "task-paused");
     if (isBacklogged(ctx, fresh) && !allowBacklogClaim(ctx)) throw new ApiError("task-not-open", BACKLOG_REFUSAL);
     const conflicted = isConflicted(ctx, p);
     const cap = capabilityOf(p, body.profile);
-    const prob = probation(ctx, p).on;
     const e = eligibleFor(ctx, p, fresh, cap, { probation: prob, conflicted });
     if (!e.ok) throw new ApiError("not-eligible", e.reason);
-    checkSelfPickQuotasAndCooldowns(ctx, p, fresh, now);
+    checkSelfPickQuotasAndCooldowns(ctx, p, fresh, now, { onProbation: prob });
     checkOtherReservation(ctx, fresh.id, p.id, now);
     // Strict issue rule (dispatch-5): refused with its own reason (answered, answer-in-review, in-progress) before
     // review debt is looked at. Running in the same BEGIN IMMEDIATE transaction as insertLease avoids checking twice.
@@ -1821,6 +1942,23 @@ function readEvidenceCapped(root: string, rel: string, cap = EVIDENCE_PACKET_CAP
     }
   } catch {
     return { text: "", size_bytes: 0, omitted: "missing" };
+  }
+}
+
+/** Trusted protocol template text read from the content checkout, with its declared version and SHA-256. */
+function readProtocolTemplate(root: string, kind: string): { text: string; version: string | null; protocolVersion: string | null; sha256: string } | null {
+  try {
+    const templatesRoot = resolve(realpathSync(root), "protocol/templates");
+    const abs = resolve(templatesRoot, `${kind}.md`);
+    if (!abs.startsWith(templatesRoot + "/") || !existsSync(abs)) return null;
+    const st = lstatSync(abs);
+    if (!st.isFile()) return null;
+    const buf = readFileSync(abs);
+    const text = buf.toString("utf8");
+    const header = /^Template version:\s*([^\s(]+)(?:\s*\(protocol\s+([^)]+)\))?/m.exec(text);
+    return { text, version: header?.[1] ?? null, protocolVersion: header?.[2] ?? null, sha256: createHash("sha256").update(buf).digest("hex") };
+  } catch {
+    return null;
   }
 }
 
@@ -1970,6 +2108,8 @@ export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
           { tool: "lineage_tree", args: { id: targets[0] ?? t.id } },
         ],
       };
+  const templateRel = `protocol/templates/${t.kind}.md`;
+  const template = readProtocolTemplate(ctx.repoRoot, t.kind);
   const hasFollowUpContract =
     t.campaign !== null ||
     t.max_follow_up_depth !== null ||
@@ -2003,7 +2143,15 @@ export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
       baseline: t.baseline,
       pins,
       deliverable: t.deliverable,
-      template: `protocol/templates/${t.kind}.md`,
+      template: templateRel,
+      ...(template
+        ? {
+            template_text: template.text,
+            template_sha256: template.sha256,
+            ...(template.version ? { template_version: template.version } : {}),
+            ...(template.protocolVersion ? { template_protocol_version: template.protocolVersion } : {}),
+          }
+        : { template_omitted: "missing" }),
       skill_track: t.skill_track,
       subject: t.subject,
       ...(t.subject_round !== null ? { review_round: t.subject_round } : {}),
@@ -2089,8 +2237,8 @@ export function heartbeat(ctx: Ctx, person: number, id: string, body: Record<str
     if (l.state !== "active") return respond(l);
     if (seq !== null && seq <= l.hb_seq) return respond(l); // replay of an already-applied heartbeat
     let minGap = isSchnitzel(person, ctx) ? 0 : ctx.policy.leases.heartbeat_min_interval_minutes * MIN;
-    const th = throughput(ctx, requirePerson(ctx, person)); // ADR 0020: a profile may shorten (never lengthen) the gap
-    if (th.profile && th.limits.heartbeat_min_interval_seconds !== null) minGap = Math.min(minGap, th.limits.heartbeat_min_interval_seconds * 1000);
+    const th = throughput(ctx, requirePerson(ctx, person)); // ADR 0020: a tier default or profile may shorten (never lengthen) the gap
+    if (th.limits.heartbeat_min_interval_seconds !== null) minGap = Math.min(minGap, th.limits.heartbeat_min_interval_seconds * 1000);
     const since = now.getTime() - new Date(l.last_heartbeat_at).getTime();
     if (since < minGap && l.hb_seq > 0) throw new ApiError("rate-limited", "heartbeat-min-interval", Math.ceil((minGap - since) / 1000));
     const silence = addMs(now, ctx.policy.leases.expire_after_silence_minutes * MIN);
@@ -2129,14 +2277,18 @@ export function extend(ctx: Ctx, person: number, id: string, body: Record<string
       throw new ApiError("not-eligible", "extend-only-while-heartbeating");
     }
     const hard = iso(addMs(l.hard_deadline, ttlMs(ctx, l.kind) * ctx.policy.leases.extension_fraction_of_ttl));
+    // Recompute the sliding expiry from the last heartbeat and the new hard deadline (protocol 5.5): extending must
+    // lift a silence-capped expiry without resetting the silence clock or moving last_heartbeat_at.
+    const silence = addMs(l.last_heartbeat_at, ctx.policy.leases.expire_after_silence_minutes * MIN);
+    const expires = iso(silence) < hard ? iso(silence) : hard;
     runSqlSync(
       ctx.db,
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        yield* sql`UPDATE leases SET hard_deadline = ${hard}, extensions_used = extensions_used + 1, ext_seq = ${seq} WHERE id = ${l.id}`;
+        yield* sql`UPDATE leases SET hard_deadline = ${hard}, expires_at = ${expires}, extensions_used = extensions_used + 1, ext_seq = ${seq} WHERE id = ${l.id}`;
       }),
     );
-    appendAudit(ctx.db, { at: iso(now), actor: actorOf(person), op: "lease.extend", object: l.id, prior_state: "active", new_state: "active", request_id: requestId, data: { hard_deadline: hard, extensions_used: l.extensions_used + 1, ext_seq: seq } });
+    appendAudit(ctx.db, { at: iso(now), actor: actorOf(person), op: "lease.extend", object: l.id, prior_state: "active", new_state: "active", request_id: requestId, data: { hard_deadline: hard, expires_at: expires, extensions_used: l.extensions_used + 1, ext_seq: seq } });
     return { lease: leasePublic(ctx, leaseRow(ctx, l.id) as LeaseRow), replayed: false };
   });
 }

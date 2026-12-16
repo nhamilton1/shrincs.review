@@ -251,11 +251,11 @@ describe("people.ts effect/sql migration", () => {
     expect(updates).toHaveLength(0);
     prepareSpy.mockRestore();
 
-    // probation triggers on negative centipoints below policy threshold and writes probation_started.
+    // probation triggers on negative centipoints below policy threshold without writing a marker on reads.
     run(env.ctx.db, "INSERT INTO ledger (person, event, subject, centipoints, policy_version, at) VALUES (602, 'finding-refuted', 'FND-1', -100000, 'v1', ?)", endedAt);
     const prob = probation(env.ctx, requirePerson(env.ctx, 602));
     expect(prob.on).toBe(true);
-    expect(requirePerson(env.ctx, 602).probation_started).not.toBeNull();
+    expect(requirePerson(env.ctx, 602).probation_started).toBeNull();
 
     // upsertFromViewer updates login and implementer_accepted reads work.
     const up = upsertFromViewer(env.ctx, { databaseId: 602, login: "dave-renamed", createdAt: "2020-01-01T00:00:00.000Z", contributionsByMonth: {} });

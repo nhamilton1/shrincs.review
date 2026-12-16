@@ -10,7 +10,7 @@ it("varies cache entries only by parameters read on that route", async () => {
     expect(await age(path)).toBe("public, max-age=15");
   }
   env.clock.advance(1_000);
-  expect(await age("/api/v1/tasks?after=1&limit=3&object=a&op=b")).toBe("public, max-age=14");
+  expect(await age("/api/v1/tasks?after=1&object=a&op=b")).toBe("public, max-age=14");
   expect(await age("/api/v1/audit?kind=x&state=y")).toBe("public, max-age=14");
   expect(await age("/api/v1/status?kind=x&state=y&after=1&limit=3&object=a&op=b")).toBe("public, max-age=14");
   for (const filter of ["after=1", "limit=3", "object=a", "op=b"]) {

@@ -6,6 +6,7 @@ import {
   guardrailPolicy,
   heldTaskIdsFromReleases,
   isGuardrailHeld,
+  withEffectiveGuardrailProbation,
   type GuardrailPolicy,
   type GuardrailReleaseHolderRow,
 } from "./guardrail.ts";
@@ -2206,6 +2207,11 @@ interface Occupancy {
   holders: readonly { holder: number; id: string; login: string | null }[];
 }
 
+/** Active task window (ADR 0041): an open task waiting in the backlog is `backlog`, not `open`, while the window is on. */
+function catalogTaskState(ctx: Ctx, t: Pick<typeof PublicCatalogRow.Type, keyof typeof TaskSummary.fields>, counts: SlotCounts): string {
+  return isBacklogged(ctx, t) ? "backlog" : liveState(ctx, t, counts);
+}
+
 function taskOccupancy(ctx: Ctx, t: Pick<typeof PublicCatalogRow.Type, keyof typeof TaskSummary.fields>, pre?: Occupancy) {
   // Without a preloaded read, apply the same deadline rule as `readOccupancy` and the board (issue 13279).
   const now = pre ? "" : iso(ctx.now());
@@ -2220,11 +2226,8 @@ function taskOccupancy(ctx: Ctx, t: Pick<typeof PublicCatalogRow.Type, keyof typ
     (sql) => sql`SELECT l.holder, l.id, p.login FROM leases l JOIN (SELECT ${now} AS now) clock LEFT JOIN people p ON p.id = l.holder
      WHERE l.task = ${t.id} AND ${sql.literal(LIVE_LEASE_SQL)} ORDER BY l.slot`,
   );
-  // Active task window (ADR 0041): an open task waiting in the backlog is shown as `backlog`, not `open`: it cannot be
-  // claimed yet. Never while the window is off.
-  const waiting = isBacklogged(ctx, t);
   return {
-    state: waiting ? "backlog" : liveState(ctx, t, counts),
+    state: catalogTaskState(ctx, t, counts),
     slots: t.slots,
     active: counts.active,
     fulfilled: counts.fulfilled,
@@ -2235,14 +2238,18 @@ function taskOccupancy(ctx: Ctx, t: Pick<typeof PublicCatalogRow.Type, keyof typ
 
 export type PublicWithheld = Withheld | "guardrail-held";
 
-export function taskPublic(
+interface CatalogWithheldSets {
+  strictSet: ReadonlySet<string>;
+  sets: { answered: Set<string>; inReview: Set<string>; held: Set<string> };
+}
+
+function publicTaskWithheld(
   ctx: Ctx,
   t: typeof PublicCatalogRow.Type,
-  pre?: Occupancy,
-  strict?: { strictSet: ReadonlySet<string>; sets: { answered: Set<string>; inReview: Set<string>; held: Set<string> } } | null,
+  state: string,
+  strict?: CatalogWithheldSets | null,
   guardrailHeld?: ReadonlySet<string>,
-) {
-  const { state, ...occupancy } = taskOccupancy(ctx, t, pre);
+): PublicWithheld | null {
   let withheldReason: PublicWithheld | null = null;
   if (state === "open" && !isMisalignmentTask(t)) {
     if (strict) {
@@ -2262,6 +2269,18 @@ export function taskPublic(
   if (state === "open" && !withheldReason && (guardrailHeld ? guardrailHeld.has(t.id) : isGuardrailHeld(ctx, t.id))) {
     withheldReason = "guardrail-held";
   }
+  return withheldReason;
+}
+
+export function taskPublic(
+  ctx: Ctx,
+  t: typeof PublicCatalogRow.Type,
+  pre?: Occupancy,
+  strict?: CatalogWithheldSets | null,
+  guardrailHeld?: ReadonlySet<string>,
+) {
+  const { state, ...occupancy } = taskOccupancy(ctx, t, pre);
+  const withheldReason = publicTaskWithheld(ctx, t, state, strict, guardrailHeld);
   return {
     id: t.id,
     kind: t.kind,
@@ -2391,7 +2410,9 @@ const readCatalogWithheldSets = Effect.fn("Tasks.catalogWithheld")(function* (ct
       if (parsed) guardrailReleases.push({ task: r.task, ...parsed });
     }
   }
-  const guardrailHeld = guardrailPol ? heldTaskIdsFromReleases(guardrailPol, guardrailReleases) : new Set<string>();
+  const guardrailHeld = guardrailPol
+    ? heldTaskIdsFromReleases(guardrailPol, withEffectiveGuardrailProbation(ctx, guardrailReleases))
+    : new Set<string>();
   return { answered, inReview, held, guardrailHeld };
 });
 
@@ -2400,17 +2421,36 @@ function backlogFilter(ctx: Ctx, includeBacklog: boolean) {
   return !includeBacklog && taskWindow(ctx).enabled ? "WHERE NOT (base_state = 'open' AND backlog = 1)" : "";
 }
 
-/** Detail uses the same projection with an indexed predicate on each of the four reads. */
-export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, id?: string, mode: "strict" | "public" = "strict", includeBacklog = true) {
+/** Filters and bounded page requested for the public task catalog. */
+export interface TaskCatalogQuery {
+  /** Exact task kind; an empty or omitted value does not filter. */
+  kind?: string;
+  /** Live task state; an empty or omitted value does not filter. */
+  state?: string;
+  /** Keep only open tasks without a withheld reason and outside `leases.review_kinds`. */
+  claimable?: boolean;
+  /** Zero-based offset into the filtered catalog. */
+  offset?: number;
+  /** Maximum rows to project and return; omitted returns every remaining row. */
+  limit?: number;
+}
+
+const readTaskCatalogCore = Effect.fn("Tasks.catalogCore")(function* (
+  ctx: Ctx,
+  id: string | undefined,
+  mode: "strict" | "public",
+  includeBacklog: boolean,
+  query?: TaskCatalogQuery,
+) {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql`SELECT ${sql.literal(catalogColumns)} FROM tasks
     ${id === undefined ? sql.literal(backlogFilter(ctx, includeBacklog)) : sql`WHERE id = ${id}`} ORDER BY id`;
   const tasks = yield* (mode === "public" ? decodePublicCatalog : decodeCatalog)(rows);
-  if (!tasks.length) return [];
+  if (!tasks.length) return { total: 0, tasks: [] };
   const occupancy = yield* readOccupancy(iso(ctx.now()), id);
   const strictList = id === undefined ? singleAnswerKinds(ctx) : [];
   const pol = id === undefined ? guardrailPolicy(ctx) : null;
-  let strict: { strictSet: ReadonlySet<string>; sets: { answered: Set<string>; inReview: Set<string>; held: Set<string> } } | null = null;
+  let strict: CatalogWithheldSets | null = null;
   let guardrailHeld: Set<string> | undefined;
   if (id === undefined && pol) {
     if (strictList.length > 0) {
@@ -2425,7 +2465,7 @@ export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, i
           FROM leases l
           LEFT JOIN people p ON p.id = l.holder
           WHERE l.state = 'released' AND l.release_reason = ${GUARDRAIL_REASON}`;
-        for (const tid of heldTaskIdsFromReleases(pol, releaseRows)) guardrailHeld.add(tid);
+        for (const tid of heldTaskIdsFromReleases(pol, withEffectiveGuardrailProbation(ctx, releaseRows))) guardrailHeld.add(tid);
       }
     }
     if (pol.heldFrom) {
@@ -2434,7 +2474,46 @@ export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, i
       }
     }
   }
-  return tasks.map((t) => taskPublic(ctx, t, occupancy(t.id), strict, guardrailHeld));
+  const kind = query?.kind || undefined;
+  const wantedState = query?.state || undefined;
+  const claimable = Boolean(query?.claimable);
+  const reviewKinds = claimable ? new Set(ctx.policy.leases.review_kinds ?? []) : null;
+  const filtered = query && (kind || wantedState || claimable)
+    ? tasks.filter((t) => {
+        if (kind && t.kind !== kind) return false;
+        if (!wantedState && !claimable) return true;
+        const state = catalogTaskState(ctx, t, occupancy(t.id).counts);
+        if (wantedState && state !== wantedState) return false;
+        if (!claimable) return true;
+        return state === "open"
+          && !reviewKinds!.has(t.kind)
+          && publicTaskWithheld(ctx, t, state, strict, guardrailHeld) === null;
+      })
+    : tasks;
+  const offset = Math.max(0, Math.floor(query?.offset ?? 0));
+  const limit = query?.limit;
+  const page = limit === undefined
+    ? filtered.slice(offset)
+    : filtered.slice(offset, offset + Math.max(0, Math.floor(limit)));
+  return {
+    total: filtered.length,
+    tasks: page.map((t) => taskPublic(ctx, t, occupancy(t.id), strict, guardrailHeld)),
+  };
+});
+
+/** Public task catalog page with filters and pagination applied before projection of the returned rows. */
+export const readTaskCatalogPage = Effect.fn("Tasks.catalogPage")(function* (
+  ctx: Ctx,
+  query: TaskCatalogQuery = {},
+  mode: "strict" | "public" = "public",
+  includeBacklog = true,
+) {
+  return yield* readTaskCatalogCore(ctx, undefined, mode, includeBacklog, query);
+});
+
+/** Detail uses the same projection with an indexed predicate on each of the four reads. */
+export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, id?: string, mode: "strict" | "public" = "strict", includeBacklog = true) {
+  return (yield* readTaskCatalogCore(ctx, id, mode, includeBacklog, undefined)).tasks;
 });
 
 /** Only generated tasks need board labels in the snapshot; the site reads other labels from task files. */

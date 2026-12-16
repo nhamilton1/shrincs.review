@@ -55,8 +55,8 @@ import {
   isConflicted,
   limits,
   newAccountAllowance,
+  onProbation,
   personRow,
-  probation,
   throughput,
   type Capability,
   type PersonRow,
@@ -784,10 +784,10 @@ function buildCallerOverlay(ctx: Ctx, live: LiveOverlay, input: CallerFilterInpu
     tracks: explicitTracks ?? baseCap.tracks,
   };
   const hasExplicitCapability = Boolean(explicitTools || explicitTracks || profileObj);
-  const prob = probation(ctx, p).on;
+  const prob = onProbation(ctx, p);
   const conflicted = isConflicted(ctx, p);
-  const lim = limits(ctx, p);
-  const th = throughput(ctx, p);
+  const lim = limits(ctx, p, { onProbation: prob });
+  const th = throughput(ctx, p, { onProbation: prob });
   const tier = effectiveTier(ctx, p);
   const schnitzel = isSchnitzel(p.id, ctx);
 
@@ -842,7 +842,7 @@ function buildCallerOverlay(ctx: Ctx, live: LiveOverlay, input: CallerFilterInpu
   if (!pickBlockedReason && activeLeases >= lim.leases) {
     pickBlockedReason = "concurrent-leases";
   }
-  const freshAllowance = newAccountAllowance(ctx, p);
+  const freshAllowance = newAccountAllowance(ctx, p, prob);
   if (!pickBlockedReason && freshAllowance && freshAllowance.used >= freshAllowance.total) {
     pickBlockedReason = "new-account-leases";
   }
