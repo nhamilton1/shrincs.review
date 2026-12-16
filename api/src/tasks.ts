@@ -2340,6 +2340,7 @@ const SnapshotTaskRow = Schema.Struct({
 });
 const CatalogRow = Schema.Struct({
   ...SnapshotTaskRow.fields, priority: Schema.Finite,
+  campaign: Schema.NullOr(Schema.String),
   tools: Schema.String, points_basis: Schema.String, baseline: Schema.String,
   available_at: Schema.String, path: Schema.NullOr(Schema.String),
 });
@@ -2419,6 +2420,25 @@ function publicTaskWithheld(
   return withheldReason;
 }
 
+export function compactTaskPublic(
+  ctx: Ctx,
+  t: typeof PublicCatalogRow.Type,
+  pre?: Occupancy,
+) {
+  const occupancy = taskOccupancy(ctx, t, pre);
+  return {
+    id: t.id,
+    kind: t.kind,
+    priority: t.priority,
+    campaign: t.campaign,
+    skill_track: t.skill_track,
+    slots: occupancy.slots,
+    active: occupancy.active,
+    fulfilled: occupancy.fulfilled,
+    title: taskDisplayTitle(t),
+  };
+}
+
 export function taskPublic(
   ctx: Ctx,
   t: typeof PublicCatalogRow.Type,
@@ -2453,6 +2473,10 @@ export function taskPublic(
 const decodeCatalog = decodeSqlRows(CatalogRow);
 const decodePublicCatalog = decodeSqlRows(PublicCatalogRow);
 const catalogColumns = Object.keys(CatalogRow.fields).join(", ");
+const SummaryCountRow = Schema.Struct({
+  kind: Schema.String, campaign: Schema.NullOr(Schema.String), priority: Schema.Union([Schema.Finite, Schema.String]),
+});
+const decodeSummaryCountRows = decodeSqlRows(SummaryCountRow);
 const decodeSummaries = decodeSqlRows(SnapshotTaskRow);
 const summaryColumns = Object.keys(SnapshotTaskRow.fields).join(", ");
 const decodeMerged = decodeSqlRows(Schema.Struct({ task: Schema.String, n: Schema.Int }));
@@ -2576,10 +2600,39 @@ export interface TaskCatalogQuery {
   state?: string;
   /** Keep only open tasks without a withheld reason and outside `leases.review_kinds`. */
   claimable?: boolean;
+  /** Keep only tasks whose numeric priority is at least this value. */
+  minPriority?: number;
+  /** Exact campaign slug; an empty or omitted value does not filter. */
+  campaign?: string;
+  /** `compact` projects only lightweight list fields. */
+  fields?: "compact";
   /** Zero-based offset into the filtered catalog. */
   offset?: number;
   /** Maximum rows to project and return; omitted returns every remaining row. */
   limit?: number;
+}
+
+type PublicCatalogTask = typeof PublicCatalogRow.Type;
+
+interface CatalogSelection {
+  total: number;
+  page: PublicCatalogTask[];
+  occupancy?: (task: string) => Occupancy;
+  strict: CatalogWithheldSets | null;
+  guardrailHeld: ReadonlySet<string> | undefined;
+}
+
+function projectCatalog<T>(
+  selection: CatalogSelection,
+  project: (task: PublicCatalogTask, pre: Occupancy, strict: CatalogWithheldSets | null, guardrailHeld: ReadonlySet<string> | undefined) => T,
+): { total: number; tasks: T[] } {
+  const { occupancy } = selection;
+  return {
+    total: selection.total,
+    tasks: occupancy
+      ? selection.page.map((task) => project(task, occupancy(task.id), selection.strict, selection.guardrailHeld))
+      : [],
+  };
 }
 
 const readTaskCatalogCore = Effect.fn("Tasks.catalogCore")(function* (
@@ -2598,7 +2651,7 @@ const readTaskCatalogCore = Effect.fn("Tasks.catalogCore")(function* (
     : id === undefined ? sql.literal(backlogFilter(ctx, includeBacklog)) : sql`WHERE id = ${id}`;
   const rows = yield* sql`SELECT ${sql.literal(catalogColumns)} FROM tasks ${filter} ORDER BY id`;
   const tasks = yield* (mode === "public" ? decodePublicCatalog : decodeCatalog)(rows);
-  if (!tasks.length) return { total: 0, tasks: [] };
+  if (!tasks.length) return { total: 0, page: [], occupancy: undefined, strict: null, guardrailHeld: undefined } satisfies CatalogSelection;
   const occupancy = yield* readOccupancy(iso(ctx.now()), id);
   const strictList = id === undefined ? singleAnswerKinds(ctx) : [];
   const pol = id === undefined ? guardrailPolicy(ctx) : null;
@@ -2629,10 +2682,17 @@ const readTaskCatalogCore = Effect.fn("Tasks.catalogCore")(function* (
   const kind = query?.kind || undefined;
   const wantedState = query?.state || undefined;
   const claimable = Boolean(query?.claimable);
+  const minPriority = query?.minPriority;
+  const campaign = query?.campaign || undefined;
   const reviewKinds = claimable ? new Set(ctx.policy.leases.review_kinds ?? []) : null;
-  const filtered = query && (kind || wantedState || claimable)
+  const filtered = query && (kind || wantedState || claimable || minPriority !== undefined || campaign !== undefined)
     ? tasks.filter((t) => {
         if (kind && t.kind !== kind) return false;
+        if (minPriority !== undefined) {
+          const priority = typeof t.priority === "number" ? t.priority : Number(t.priority);
+          if (!Number.isFinite(priority) || priority < minPriority) return false;
+        }
+        if (campaign !== undefined && (t.campaign ?? null) !== campaign) return false;
         if (!wantedState && !claimable) return true;
         const state = catalogTaskState(ctx, t, occupancy(t.id).counts);
         if (wantedState && state !== wantedState) return false;
@@ -2647,10 +2707,7 @@ const readTaskCatalogCore = Effect.fn("Tasks.catalogCore")(function* (
   const page = limit === undefined
     ? filtered.slice(offset)
     : filtered.slice(offset, offset + Math.max(0, Math.floor(limit)));
-  return {
-    total: filtered.length,
-    tasks: page.map((t) => taskPublic(ctx, t, occupancy(t.id), strict, guardrailHeld)),
-  };
+  return { total: filtered.length, page, occupancy, strict, guardrailHeld } satisfies CatalogSelection;
 });
 
 /** Public task catalog page with filters and pagination applied before projection of the returned rows. */
@@ -2660,12 +2717,17 @@ export const readTaskCatalogPage = Effect.fn("Tasks.catalogPage")(function* (
   mode: "strict" | "public" = "public",
   includeBacklog = true,
 ) {
-  return yield* readTaskCatalogCore(ctx, undefined, mode, includeBacklog, query);
+  const selection = yield* readTaskCatalogCore(ctx, undefined, mode, includeBacklog, query);
+  if (query.fields === "compact") {
+    return projectCatalog(selection, (task, pre) => compactTaskPublic(ctx, task, pre));
+  }
+  return projectCatalog(selection, (task, pre, strict, guardrailHeld) => taskPublic(ctx, task, pre, strict, guardrailHeld));
 });
 
 /** Detail uses the same projection with an indexed predicate on each of the four reads. */
 export const readTaskCatalog = Effect.fn("Tasks.catalog")(function* (ctx: Ctx, id?: string, mode: "strict" | "public" = "strict", includeBacklog = true, researchBlockers?: readonly string[]) {
-  return (yield* readTaskCatalogCore(ctx, id, mode, includeBacklog, undefined, researchBlockers)).tasks;
+  const selection = yield* readTaskCatalogCore(ctx, id, mode, includeBacklog, undefined, researchBlockers);
+  return projectCatalog(selection, (task, pre, strict, guardrailHeld) => taskPublic(ctx, task, pre, strict, guardrailHeld)).tasks;
 });
 
 /** Only generated tasks need board labels in the snapshot; the site reads other labels from task files. */
@@ -2685,6 +2747,42 @@ export const readTaskSummaries = Effect.fn("Tasks.summaries")(function* (ctx: Ct
       ...(t.priority !== 0 && { priority: t.priority }),
     };
   });
+});
+
+/** Priority buckets published by `GET /api/v1/tasks/summary`. */
+export function taskPriorityBucket(priority: number): string {
+  if (!Number.isFinite(priority)) return "other";
+  if (priority === 0) return "0";
+  if (priority > 0 && priority < 50) return "1-49";
+  if (priority >= 50 && priority < 90) return "50-89";
+  if (priority >= 90) return "90+";
+  return "other";
+}
+
+function countRecord(counts: Map<string, number>): Record<string, number> {
+  return Object.fromEntries([...counts.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}
+
+/** Lightweight catalog counts grouped by kind, campaign and priority bucket. */
+export const readTaskSummaryCounts = Effect.fn("Tasks.summaryCounts")(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* decodeSummaryCountRows(yield* sql`SELECT kind, campaign, priority FROM tasks ORDER BY id`);
+  const kinds = new Map<string, number>();
+  const campaigns = new Map<string, number>();
+  const buckets = new Map<string, number>();
+  const bump = (map: Map<string, number>, key: string) => map.set(key, (map.get(key) ?? 0) + 1);
+  for (const row of rows) {
+    bump(kinds, row.kind);
+    bump(campaigns, row.campaign || "uncampaigned");
+    const priority = typeof row.priority === "number" ? row.priority : Number(row.priority);
+    bump(buckets, taskPriorityBucket(priority));
+  }
+  return {
+    total: rows.length,
+    by_kind: countRecord(kinds),
+    by_campaign: countRecord(campaigns),
+    by_priority_bucket: countRecord(buckets),
+  };
 });
 
 /** Synchronous task catalog, including the caller's uncommitted changes. */

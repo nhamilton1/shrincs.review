@@ -56,6 +56,15 @@ it("matches the pre-migration Hono HTTP responses (b8127108)", async ({ onTestFi
       "cache-control": "no-store", "x-frame-options": "DENY",
       "referrer-policy": "no-referrer", "x-robots-tag": "noindex, nofollow",
     });
+    // Task catalog pages carry the #50713 weak validator; all other cached reads stay unchanged.
+    for (const r of responses) {
+      if (r.path === "/api/v1/tasks" || r.path.startsWith("/api/v1/tasks?")) {
+        expect(r.headers.etag).toMatch(/^W\/"[0-9a-f]{64}"$/);
+        delete r.headers.etag;
+      } else {
+        expect(r.headers.etag).toBeUndefined();
+      }
+    }
     expect(responses).toEqual(baseline);
   }
 });

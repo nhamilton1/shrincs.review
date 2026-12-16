@@ -1,7 +1,7 @@
 //! Public catalog reads, including cacheable resource misses. Mirrors api/src/http-catalog.ts.
 use crate::{
     app::{Lane, Route, cached}, autoreview::{all_designations, claimed_severity_of, designation_row, public_designation}, context::Ctx, http_boundary::{Reply, TaskRequest},
-    internal::queue_snapshot, snapshot::{protocol_info, status_object}, js, task_catalog::{TaskCatalogQuery, all_tasks_public, one_task_public, read_task_catalog_page}, util::{Error, Res},
+    internal::queue_snapshot, snapshot::{protocol_info, status_object}, js, task_catalog::{TaskCatalogQuery, all_tasks_public, one_task_public, read_task_catalog_page, task_summary_counts}, util::{Error, Object, Res},
 };
 use regex::Regex;
 use serde_json::{Value, json};
@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 
 pub const ROUTES: &[Route] = &[
     cached("/api/v1/tasks", Lane::Read, tasks),
+    cached("/api/v1/tasks/summary", Lane::Read, tasks_summary),
     cached("/api/v1/tasks/:id", Lane::Read, task),
     cached("/api/v1/queue", Lane::Read, queue),
     cached("/api/v1/protocol/:version", Lane::Read, protocol),
@@ -27,27 +28,59 @@ pub const TASKS_PAGE_MAX: usize = 500;
 fn tasks(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     static CURSOR: LazyLock<Regex> = LazyLock::new(|| Regex::new("^c([0-9]{1,6})$").unwrap());
     let given = |k| c.query(k).filter(|v| !v.is_empty());
-    let mut query = TaskCatalogQuery {
-        kind: given("kind").map(str::to_owned), state: given("state").map(str::to_owned), claimable: matches!(c.query("claimable"), Some("true" | "1")), offset: 0, limit: None,
-    };
-    let (limit, cursor) = (given("limit"), given("cursor"));
     let invalid = |reason: String| Ok(Reply::json(400, &json!({ "error": "invalid-input", "reason": reason })));
-    if limit.is_none() && cursor.is_none() {
-        let tasks = if query.kind.is_some() || query.state.is_some() || query.claimable { read_task_catalog_page(ctx, &query)?.1 } else { all_tasks_public(ctx, true)? };
-        return Ok(Reply::json(200, &json!({ "generated_at": ctx.now_iso(), "tasks": tasks })));
+    let (limit, cursor) = (given("limit"), given("cursor"));
+    let paginated = limit.is_some() || cursor.is_some();
+    let mut offset = 0;
+    let mut limit_rows = None;
+    if paginated {
+        limit_rows = Some(match limit.map(js::to_number) {
+            None => TASKS_PAGE_DEFAULT,
+            Some(n) if n.fract() == 0.0 && (1.0..=TASKS_PAGE_MAX as f64).contains(&n) => n as usize,
+            Some(_) => return invalid(format!("limit: integer 1..{TASKS_PAGE_MAX}")),
+        });
+        if let Some(cursor) = cursor {
+            let Some(m) = CURSOR.captures(cursor) else { return invalid("cursor: c<offset> from next_cursor".into()) };
+            offset = m[1].parse().unwrap_or(0);
+        }
     }
-    query.limit = Some(match limit.map(js::to_number) {
-        None => TASKS_PAGE_DEFAULT,
-        Some(n) if n.fract() == 0.0 && (1.0..=TASKS_PAGE_MAX as f64).contains(&n) => n as usize,
-        Some(_) => return invalid(format!("limit: integer 1..{TASKS_PAGE_MAX}")),
-    });
-    if let Some(cursor) = cursor {
-        let Some(m) = CURSOR.captures(cursor) else { return invalid("cursor: c<offset> from next_cursor".into()) };
-        query.offset = m[1].parse().unwrap_or(0);
+    let min_priority = match given("min_priority") {
+        None => None,
+        Some(v) => {
+            let n = js::to_number(v);
+            if !n.is_finite() {
+                return invalid("min_priority: finite number".into());
+            }
+            Some(n)
+        }
+    };
+    let compact = match given("fields") {
+        None => false,
+        Some("compact") => true,
+        Some(_) => return invalid("fields: compact".into()),
+    };
+    let query = TaskCatalogQuery {
+        kind: given("kind").map(str::to_owned), state: given("state").map(str::to_owned), claimable: matches!(c.query("claimable"), Some("true" | "1")),
+        min_priority, campaign: given("campaign").map(str::to_owned), compact, offset, limit: limit_rows,
+    };
+    if !paginated {
+        let tasks = if query.kind.is_some() || query.state.is_some() || query.claimable || query.min_priority.is_some() || query.campaign.is_some() || query.compact {
+            read_task_catalog_page(ctx, &query)?.1
+        } else {
+            all_tasks_public(ctx, true)?
+        };
+        return Ok(Reply::json(200, &json!({ "generated_at": ctx.now_iso(), "tasks": tasks })));
     }
     let (total, tasks) = read_task_catalog_page(ctx, &query)?;
     let next = query.offset + tasks.len();
     Ok(Reply::json(200, &json!({ "generated_at": ctx.now_iso(), "total": total, "next_cursor": (next < total).then(|| format!("c{next}")), "tasks": tasks })))
+}
+
+fn tasks_summary(ctx: &Ctx, _: &TaskRequest) -> Res<Reply> {
+    let mut out = Object::new();
+    out.insert("generated_at".into(), ctx.now_iso().into());
+    out.extend(task_summary_counts(ctx)?);
+    Ok(Reply::json(200, &Value::Object(out)))
 }
 
 fn task(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {

@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { run } from "../src/db.ts";
 import * as Catalog from "../src/http-catalog.ts";
-import { makeEnv } from "./helpers.ts";
+import { captureConsole, makeEnv } from "./helpers.ts";
 
 function insertTasks(env: ReturnType<typeof makeEnv>, count: number) {
   const insert = env.ctx.db.prepare(
@@ -211,4 +211,168 @@ it("bounds cursor requests without limit to the default page size", async () => 
   expect(rest.total).toBe(total);
   expect(rest.tasks).toHaveLength(total - Catalog.TASKS_PAGE_DEFAULT);
   expect(rest.next_cursor).toBeNull();
+});
+
+it("filters by min_priority and campaign before paging, with a compact projection", async () => {
+  const env = makeEnv();
+  run(env.ctx.db, "UPDATE tasks SET priority = 10, campaign = 'bdk-hashcover' WHERE id = 'TASK-000001'");
+  run(env.ctx.db, "UPDATE tasks SET priority = 55, campaign = 'bdk-hashcover' WHERE id = 'TASK-000002'");
+  run(env.ctx.db, "UPDATE tasks SET priority = 95, campaign = 'other' WHERE id = 'TASK-000003'");
+
+  const page = await env.req("GET", "/api/v1/tasks?campaign=bdk-hashcover&min_priority=50&limit=1");
+  expect(page.status).toBe(200);
+  const body = (await page.json()) as { total: number; next_cursor: string | null; tasks: { id: string }[] };
+  expect(body.total).toBe(1);
+  expect(body.next_cursor).toBeNull();
+  expect(body.tasks.map((t) => t.id)).toEqual(["TASK-000002"]);
+
+  const unpaginated = await env.req("GET", "/api/v1/tasks?min_priority=50&campaign=bdk-hashcover");
+  const plain = (await unpaginated.json()) as Record<string, unknown>;
+  expect(Object.keys(plain)).toEqual(["generated_at", "tasks"]);
+  expect((plain.tasks as { id: string }[]).map((t) => t.id)).toEqual(["TASK-000002"]);
+
+  const compact = await env.req("GET", "/api/v1/tasks?campaign=bdk-hashcover&fields=compact");
+  expect(compact.status).toBe(200);
+  const compactBody = (await compact.json()) as { tasks: Record<string, unknown>[] };
+  expect(compactBody.tasks.map((t) => t.id)).toEqual(["TASK-000001", "TASK-000002"]);
+  for (const task of compactBody.tasks) {
+    expect(Object.keys(task)).toEqual(["id", "kind", "priority", "campaign", "skill_track", "slots", "active", "fulfilled", "title"]);
+    expect(task.campaign).toBe("bdk-hashcover");
+    expect(task).not.toHaveProperty("holders");
+    expect(task).not.toHaveProperty("tools_needed");
+  }
+
+  const empty = await env.req("GET", "/api/v1/tasks?min_priority=&campaign=&fields=");
+  const base = await env.req("GET", "/api/v1/tasks");
+  expect(await empty.json()).toEqual(await base.json());
+});
+
+it("rejects invalid min_priority and fields values with a declared 400", async () => {
+  const env = makeEnv();
+  for (const query of ["min_priority=abc", "min_priority=NaN", "min_priority=Infinity"]) {
+    const res = await env.req("GET", `/api/v1/tasks?${query}`);
+    expect(res.status, query).toBe(400);
+    expect(await res.json(), query).toEqual({ error: "invalid-input", reason: "min_priority: finite number" });
+  }
+  for (const query of ["fields=full", "fields=COMPACT", "fields=id"]) {
+    const res = await env.req("GET", `/api/v1/tasks?${query}`);
+    expect(res.status, query).toBe(400);
+    expect(await res.json(), query).toEqual({ error: "invalid-input", reason: "fields: compact" });
+  }
+});
+
+it("serves grouped task summary counts under the cached public route", async () => {
+  const env = makeEnv();
+  run(env.ctx.db, "UPDATE tasks SET priority = 10, campaign = 'bdk-hashcover' WHERE id = 'TASK-000001'");
+  run(env.ctx.db, "UPDATE tasks SET priority = 55, campaign = 'bdk-hashcover' WHERE id = 'TASK-000002'");
+  run(env.ctx.db, "UPDATE tasks SET priority = 95, campaign = 'other' WHERE id = 'TASK-000003'");
+
+  const res = await env.req("GET", "/api/v1/tasks/summary");
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as {
+    generated_at: string;
+    total: number;
+    by_kind: Record<string, number>;
+    by_campaign: Record<string, number>;
+    by_priority_bucket: Record<string, number>;
+  };
+  const all = (await (await env.req("GET", "/api/v1/tasks")).json()) as { tasks: unknown[] };
+  expect(body.generated_at).toBe(env.clock.now().toISOString());
+  expect(body.total).toBe(all.tasks.length);
+  expect(body.by_campaign["bdk-hashcover"]).toBe(2);
+  expect(body.by_campaign["other"]).toBe(1);
+  expect(body.by_campaign["uncampaigned"]).toBe(body.total - 3);
+  expect(body.by_priority_bucket["90+"]).toBeGreaterThanOrEqual(1);
+  for (const groups of [body.by_kind, body.by_campaign, body.by_priority_bucket]) {
+    expect(Object.values(groups).reduce((a, b) => a + b, 0)).toBe(body.total);
+  }
+
+  env.clock.advance(4_000);
+  const cached = await env.req("GET", "/api/v1/tasks/summary?junk=1");
+  expect(cached.headers.get("cache-control")).toBe("public, max-age=11");
+  expect(await cached.json()).toEqual(body);
+});
+
+it("publishes stable weak ETags for task pages and answers matching If-None-Match with 304", async () => {
+  const env = makeEnv();
+  const first = await env.req("GET", "/api/v1/tasks?fields=compact");
+  expect(first.status).toBe(200);
+  const etag = first.headers.get("etag");
+  expect(etag).toMatch(/^W\/"[0-9a-f]{64}"$/);
+  const firstText = await first.text();
+
+  const cached = await env.req("GET", "/api/v1/tasks?fields=compact&junk=1", { headers: { "if-none-match": etag! } });
+  expect(cached.status).toBe(304);
+  expect(await cached.text()).toBe("");
+  expect(cached.headers.get("etag")).toBe(etag);
+  expect(cached.headers.get("cache-control")).toBe("public, max-age=15");
+
+  const listed = await env.req("GET", "/api/v1/tasks?fields=compact", { headers: { "if-none-match": `"other", ${etag}` } });
+  expect(listed.status).toBe(304);
+  expect(await listed.text()).toBe("");
+
+  const mismatch = await env.req("GET", "/api/v1/tasks?fields=compact", { headers: { "if-none-match": '"other"' } });
+  expect(mismatch.status).toBe(200);
+  expect(mismatch.headers.get("etag")).toBe(etag);
+  expect(await mismatch.text()).toBe(firstText);
+
+  const summary = await env.req("GET", "/api/v1/tasks/summary");
+  const summaryEtag = summary.headers.get("etag");
+  expect(summaryEtag).toMatch(/^W\/"[0-9a-f]{64}"$/);
+  const summary304 = await env.req("GET", "/api/v1/tasks/summary", { headers: { "if-none-match": summaryEtag! } });
+  expect(summary304.status).toBe(304);
+  expect(await summary304.text()).toBe("");
+
+  // A refresh with unchanged tasks keeps the semantic validator even though generated_at moves.
+  env.clock.advance(16_000);
+  const refreshed = await env.req("GET", "/api/v1/tasks?fields=compact", { headers: { "if-none-match": etag! } });
+  expect(refreshed.status).toBe(304);
+  expect(await refreshed.text()).toBe("");
+  expect(refreshed.headers.get("etag")).toBe(etag);
+  const unchanged = await env.req("GET", "/api/v1/tasks?fields=compact");
+  expect(unchanged.status).toBe(200);
+  expect(unchanged.headers.get("etag")).toBe(etag);
+  const unchangedText = await unchanged.text();
+  expect(unchangedText).not.toBe(firstText);
+
+  // A changed row changes the validator and downloads a fresh 200.
+  run(env.ctx.db, "UPDATE tasks SET priority = 20, campaign = 'changed' WHERE id = 'TASK-000001'");
+  env.clock.advance(16_000);
+  const changed = await env.req("GET", "/api/v1/tasks?fields=compact", { headers: { "if-none-match": etag! } });
+  expect(changed.status).toBe(200);
+  expect(changed.headers.get("etag")).not.toBe(etag);
+  expect(await changed.text()).not.toBe(unchangedText);
+
+  // Unrelated cached public reads do not gain an ETag.
+  for (const path of ["/api/v1/tasks/TASK-000001", "/api/v1/status"]) {
+    const res = await env.req("GET", path);
+    expect(res.status, path).toBe(200);
+    expect(res.headers.get("etag"), path).toBeNull();
+  }
+});
+
+it("keeps legacy text slots and priority in compact rows without a projection mismatch", async () => {
+  const { console, warn } = captureConsole();
+  const env = makeEnv({ console });
+  run(env.ctx.db, "UPDATE tasks SET priority = 'high', slots = 'many' WHERE id = 'TASK-000001'");
+  const res = await env.req("GET", "/api/v1/tasks?fields=compact");
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as { tasks: { id: string; priority: unknown; slots: unknown }[] };
+  expect(body.tasks.find((task) => task.id === "TASK-000001")).toMatchObject({ priority: "high", slots: "many" });
+  expect(warn).toEqual([]);
+});
+
+it("keys the public cache on min_priority, campaign and fields", async () => {
+  const env = makeEnv();
+  const first = await env.req("GET", "/api/v1/tasks?min_priority=1");
+  expect(first.headers.get("cache-control")).toBe("public, max-age=15");
+  env.clock.advance(4_000);
+  const shared = await env.req("GET", "/api/v1/tasks?junk=1&min_priority=1");
+  expect(shared.headers.get("cache-control")).toBe("public, max-age=11");
+  env.clock.advance(2_000);
+  const campaign = await env.req("GET", "/api/v1/tasks?campaign=bdk-hashcover&min_priority=1");
+  expect(campaign.headers.get("cache-control")).toBe("public, max-age=15");
+  env.clock.advance(2_000);
+  const compact = await env.req("GET", "/api/v1/tasks?min_priority=1&fields=compact");
+  expect(compact.headers.get("cache-control")).toBe("public, max-age=15");
 });

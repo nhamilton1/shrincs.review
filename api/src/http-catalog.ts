@@ -10,6 +10,7 @@ import { readErrors } from "./http-read-errors.ts";
 import { TaskReads, taskReadLayer } from "./task-reads.ts";
 import { protocolInfo, statusObject } from "./snapshot.ts";
 import { iso } from "./util.ts";
+import { PublicTaskSlots } from "./task-slots.ts";
 
 const nullableString = Schema.NullOr(Schema.String);
 const optionalNullableNumber = Schema.optionalKey(Schema.NullOr(Schema.Number));
@@ -24,11 +25,29 @@ const Task = Schema.Struct({
   priority: Schema.Finite, points_basis: Schema.String, targets: strings, baseline: Schema.String,
   synthetic: Schema.Boolean, subject: nullableString, available_at: Schema.String, path: nullableString,
 });
+// Compact rows preserve legacy text slots/priority the same way the full public catalog does.
+const CompactTask = Schema.Struct({
+  id: Schema.String, kind: Schema.String, priority: Schema.Union([Schema.Finite, Schema.String]), campaign: nullableString,
+  skill_track: Schema.String, slots: PublicTaskSlots, active: Schema.Int, fulfilled: Schema.Int, title: Schema.String,
+});
 const Tasks = Schema.Struct({
   generated_at: Schema.String,
   tasks: Schema.Array(Task),
   total: Schema.optionalKey(Schema.Int),
   next_cursor: Schema.optionalKey(nullableString),
+});
+const CompactTasks = Schema.Struct({
+  generated_at: Schema.String,
+  tasks: Schema.Array(CompactTask),
+  total: Schema.optionalKey(Schema.Int),
+  next_cursor: Schema.optionalKey(nullableString),
+});
+const TaskSummary = Schema.Struct({
+  generated_at: Schema.String,
+  total: Schema.Int,
+  by_kind: Schema.Record(Schema.String, Schema.Int),
+  by_campaign: Schema.Record(Schema.String, Schema.Int),
+  by_priority_bucket: Schema.Record(Schema.String, Schema.Int),
 });
 // Compile the large array for the public projection check.
 SchemaJITCompiler.enable(Tasks.fields.tasks.ast);
@@ -118,9 +137,13 @@ export const TASKS_PAGE_MAX = 500;
 export const api = HttpApi.make("CatalogApi").add(
   HttpApiGroup.make("catalog").add(
     HttpApiEndpoint.get("tasks", "/api/v1/tasks", {
-      query: { claimable: filter, kind: filter, state: filter, limit: filter, cursor: filter },
-      success: Tasks, error: [InvalidTasksQuery, ...readErrors],
+      query: {
+        claimable: filter, kind: filter, state: filter, limit: filter, cursor: filter,
+        min_priority: filter, campaign: filter, fields: filter,
+      },
+      success: [Tasks, CompactTasks], error: [InvalidTasksQuery, ...readErrors],
     }),
+    HttpApiEndpoint.get("tasksSummary", "/api/v1/tasks/summary", { success: TaskSummary, error: readErrors }),
     HttpApiEndpoint.get("task", "/api/v1/tasks/:id", { params: byId, success: Task, error: [NotFound, ...readErrors] }),
     HttpApiEndpoint.get("queue", "/api/v1/queue", { success: Queue, error: readErrors }),
     HttpApiEndpoint.get("protocol", "/api/v1/protocol/:version", {
@@ -169,10 +192,26 @@ export const layer = (ctx: Ctx) => HttpApiBuilder.group(api, "catalog", (handler
         offset = Number(match[1]);
       }
     }
+    const rawMinPriority = query.get("min_priority");
+    let minPriority: number | undefined;
+    if (rawMinPriority !== null && rawMinPriority !== "") {
+      const n = Number(rawMinPriority);
+      if (!Number.isFinite(n)) return yield* invalidQuery("min_priority: finite number");
+      minPriority = n;
+    }
+    const rawCampaign = query.get("campaign");
+    const campaign = rawCampaign !== null && rawCampaign !== "" ? rawCampaign : undefined;
+    const rawFields = query.get("fields");
+    let fields: "compact" | undefined;
+    if (rawFields !== null && rawFields !== "") {
+      if (rawFields !== "compact") return yield* invalidQuery("fields: compact");
+      fields = "compact";
+    }
     // Filter and page before public projection, so discarded rows are never projected.
-    const page = kind || state || onlyClaimable || paginated
+    const page = kind || state || onlyClaimable || paginated || minPriority !== undefined || campaign !== undefined || fields !== undefined
       ? yield* Effect.orDie(reads.catalogPage({
           kind: kind ?? undefined, state: state ?? undefined, claimable: onlyClaimable, offset, limit,
+          minPriority, campaign, fields,
         }))
       : { tasks: yield* Effect.orDie(reads.catalog()), total: 0 };
     const generatedAt = iso(ctx.now());
@@ -184,6 +223,10 @@ export const layer = (ctx: Ctx) => HttpApiBuilder.group(api, "catalog", (handler
       next_cursor: nextOffset < page.total ? `c${nextOffset}` : null,
       tasks: page.tasks,
     });
+  }))
+  .handle("tasksSummary", ({ endpoint }) => Effect.gen(function* () {
+    const summary = yield* Effect.orDie(reads.summary());
+    return publicProjectionJson(endpoint, { generated_at: iso(ctx.now()), ...summary });
   }))
   .handle("task", ({ endpoint, params }) => Effect.gen(function* () {
     const [task] = yield* Effect.orDie(reads.catalog(params.id));

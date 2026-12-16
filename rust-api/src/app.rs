@@ -8,6 +8,7 @@ use crate::{
 };
 use parking_lot::Mutex;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, HashMap, hash_map::Entry}, rc::Rc, sync::{Arc, LazyLock}};
 
 /// Which connection a route needs.
@@ -444,7 +445,7 @@ const VALID_TASK_STATES: [&str; 9] = ["proposed", "open", "backlog", "full", "aw
 /// Route path plus only the parameters this route reads, in a fixed order, so ignored query strings share one entry.
 pub fn cache_key(c: &TaskRequest) -> String {
     let allowed: &[&str] = match c.path.as_str() {
-        "/api/v1/tasks" => &["claimable", "kind", "state", "limit", "cursor"],
+        "/api/v1/tasks" => &["claimable", "kind", "state", "limit", "cursor", "min_priority", "campaign", "fields"],
         "/api/v1/audit" => &["after", "limit", "object", "op"],
         "/api/v1/misalignments" => &["state"],
         "/api/v1/follow-ups" => &["limit", "offset", "target"],
@@ -478,6 +479,8 @@ struct CachedReply {
     body: Arc<[u8]>,
     /// The same compressed, when it is large.
     gzip: Option<Arc<[u8]>>,
+    /// Weak validator for task catalog pages, over their semantic JSON without `generated_at`.
+    etag: Option<String>,
 }
 
 /// Bounded LRU cache with entry count, byte budget, and expired-entry sweeping.
@@ -570,14 +573,61 @@ pub fn share_large_body(r: Reply) -> Reply {
     if n < SHARED_BODY_MIN_BYTES { r } else { r.header("content-length", n.to_string()) }
 }
 
+fn etag_for(bytes: &[u8]) -> String {
+    format!("W/\"{}\"", crate::util::hex(&Sha256::digest(bytes)))
+}
+
+/// Only task catalog pages carry conditional validators; other cached public reads keep their old headers.
+fn page_etag_path(path: &str) -> bool {
+    matches!(path, "/api/v1/tasks" | "/api/v1/tasks/summary")
+}
+
+/// A weak validator over the semantic JSON: `generated_at` changes on every refresh and is left out.
+fn semantic_etag(bytes: &[u8]) -> String {
+    if let Some(serde_json::Value::Object(mut object)) = js::parse(&js::from_utf8(bytes)) {
+        if object.remove("generated_at").is_some() {
+            use crate::js::Utf8 as _;
+            let semantic = js::stringify(&serde_json::Value::Object(object));
+            return etag_for(semantic.as_str().utf8().as_ref());
+        }
+    }
+    etag_for(bytes)
+}
+
+fn weak_etag(value: &str) -> &str {
+    let trimmed = value.trim();
+    trimmed.strip_prefix("W/").unwrap_or(trimmed)
+}
+
+fn if_none_match(c: &TaskRequest, etag: &str) -> bool {
+    let Some(header) = c.header("if-none-match") else { return false };
+    let target = weak_etag(etag);
+    header.split(',').any(|part| {
+        let token = part.trim();
+        token == "*" || weak_etag(token) == target
+    })
+}
+
 /// `serveCachedResponse`
 fn shared_reply(c: &TaskRequest, r: CachedReply, age: i64) -> Reply {
     let vary = r.gzip.is_some();
-    let gzip = r.gzip.filter(|_| snapshot_service::accepts_gzip(&c.header("accept-encoding").unwrap_or_default()));
-    let mut headers = vec![("content-type".into(), "application/json".into()), ("cache-control".into(), format!("public, max-age={age}"))];
+    let mut headers = vec![
+        ("content-type".into(), "application/json".into()),
+        ("cache-control".into(), format!("public, max-age={age}")),
+    ];
+    if let Some(etag) = &r.etag {
+        headers.push(("etag".into(), etag.clone()));
+        if if_none_match(c, etag) {
+            if vary {
+                headers.push(("vary".into(), "Accept-Encoding".into()));
+            }
+            return Reply { status: 304, headers, body: Arc::from([]), encoded: false };
+        }
+    }
     if vary {
         headers.push(("vary".into(), "Accept-Encoding".into()));
     }
+    let gzip = r.gzip.filter(|_| snapshot_service::accepts_gzip(&c.header("accept-encoding").unwrap_or_default()));
     if gzip.is_some() {
         headers.push(("content-encoding".into(), "gzip".into()));
     }
@@ -644,7 +694,8 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
         return Ok(r);
     }
     let gzip = if r.body.len() < GZIP_CACHE_MIN_BYTES { None } else { Some(snapshot_service::gzip(&r.body)?) };
-    let r = CachedReply { status: r.status, body: r.body, gzip };
+    let etag = (r.status == 200 && page_etag_path(&c.path)).then(|| semantic_etag(r.body.as_ref()));
+    let r = CachedReply { status: r.status, body: r.body, gzip, etag };
     ctx.app.cache.lock().set(&key, r.clone(), ctx.now());
     Ok(shared_reply(c, r, CACHE_MS / 1000))
 }

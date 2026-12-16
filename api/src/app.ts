@@ -40,7 +40,7 @@ import { ReadWorker, databaseFile } from "./read-workers.ts";
 import { SNAPSHOT_TTL_MS, SnapshotService, acceptsGzip, type BuiltSnapshot } from "./snapshot-service.ts";
 import { importRepo } from "./tasks.ts";
 import { isSchnitzel } from "./throughput.ts";
-import { ApiError, hmacHex, iso, notFound } from "./util.ts";
+import { ApiError, hmacHex, iso, notFound, sha256 } from "./util.ts";
 
 export { PUBLIC_BODY_LIMIT, INTERNAL_BODY_LIMIT } from "./http-boundary.ts";
 /** `/healthz` probes one address may make: a health checker asks a few times a minute. */
@@ -51,12 +51,16 @@ const CACHE_MAX = 2_000;
 export const CACHE_MAX_BYTES = 256 * 1024 * 1024;
 /** Query parameters each cached public read uses; anything else is left out of the cache key (and ignored by handlers). */
 const CACHE_PARAMS_BY_PATH = new Map<string, readonly string[]>([
-  ["/api/v1/tasks", ["claimable", "kind", "state", "limit", "cursor"]],
+  ["/api/v1/tasks", ["claimable", "kind", "state", "limit", "cursor", "min_priority", "campaign", "fields"]],
   ["/api/v1/audit", ["after", "limit", "object", "op"]],
   ["/api/v1/misalignments", ["state"]],
   ["/api/v1/follow-ups", ["limit", "offset", "target"]],
   ["/api/v1/questions", ["id", "limit", "offset", "target"]],
 ]);
+/** Only task catalog pages carry conditional validators; other cached public reads keep their old headers. */
+function pageEtagPath(path: string): boolean {
+  return path === "/api/v1/tasks" || path === "/api/v1/tasks/summary";
+}
 
 /** Route path plus only the parameters this route reads, in a fixed order, so ignored query strings share one entry. */
 const VALID_TASK_KINDS = new Set([
@@ -179,13 +183,56 @@ function maybeAttachGzip(response: HttpServerResponse.HttpServerResponse): void 
   cachedGzipBodies.set(response.body.body, new Uint8Array(gzipSync(response.body.body, { level: 4 })));
 }
 
+export function etagForBytes(bytes: Uint8Array): string {
+  return `W/"${sha256(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))}"`;
+}
+
+/** A weak validator over the semantic JSON: `generated_at` changes on every refresh and is left out. */
+export function semanticEtagForBytes(bytes: Uint8Array): string {
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "generated_at" in parsed) {
+      const record = parsed as Record<string, unknown>;
+      delete record.generated_at;
+      return etagForBytes(Buffer.from(JSON.stringify(record)));
+    }
+  } catch {
+    // Not JSON (or malformed): hash the exact bytes.
+  }
+  return etagForBytes(bytes);
+}
+
+export function ifNoneMatchMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  const weak = (value: string) => {
+    const trimmed = value.trim();
+    return trimmed.startsWith("W/") ? trimmed.slice(2) : trimmed;
+  };
+  const target = weak(etag);
+  return header.split(",").some((part) => {
+    const token = part.trim();
+    return token === "*" || weak(token) === target;
+  });
+}
+
 function serveCachedResponse(
   response: HttpServerResponse.HttpServerResponse,
   acceptEncoding: string | undefined,
   cacheControl?: string,
+  ifNoneMatch?: string,
 ): HttpServerResponse.HttpServerResponse {
   const rawBytes = response.body._tag === "Raw" && response.body.body instanceof Uint8Array ? response.body.body : null;
   const gz = rawBytes ? cachedGzipBodies.get(rawBytes) : undefined;
+  const etag = response.headers["etag"];
+  if (etag && ifNoneMatchMatches(ifNoneMatch, etag)) {
+    const headers: Record<string, string> = {
+      ...response.headers,
+      ...(cacheControl ? { "cache-control": cacheControl } : {}),
+      ...(gz ? { vary: "Accept-Encoding" } : {}),
+    };
+    delete headers["content-encoding"];
+    return HttpServerResponse.raw(new Uint8Array(), { status: 304, headers });
+  }
   if (gz && acceptsGzip(acceptEncoding)) {
     return shareLargeBody(HttpServerResponse.raw(gz, {
       status: response.status,
@@ -396,17 +443,21 @@ export function createApp(deps: Deps): App {
     }
     const key = cacheKey(path, query);
     const acceptEncoding = c.headers["accept-encoding"];
+    const ifNoneMatch = c.headers["if-none-match"];
     const hit = cache.get(key, nowMs());
-    if (hit) return serveCachedResponse(hit.response, acceptEncoding, `public, max-age=${Math.floor(hit.remaining / 1000)}`);
+    if (hit) return serveCachedResponse(hit.response, acceptEncoding, `public, max-age=${Math.floor(hit.remaining / 1000)}`, ifNoneMatch);
     const pending = inFlightSnapshots.get(key);
-    if (pending) return serveCachedResponse(yield* Deferred.await(pending), acceptEncoding);
+    if (pending) return serveCachedResponse(yield* Deferred.await(pending), acceptEncoding, undefined, ifNoneMatch);
     const deferred = yield* Deferred.make<HttpServerResponse.HttpServerResponse, unknown>();
     inFlightSnapshots.set(key, deferred);
     return yield* next.pipe(
       Effect.map((result) => {
         // Cache only the encoded JSON, never a one-shot stream or the per-request headers.
         if (result.body._tag !== "Uint8Array") return result;
-        const response = HttpServerResponse.raw(result.body.body, { status: result.status, contentType: "application/json" });
+        const raw = HttpServerResponse.raw(result.body.body, { status: result.status, contentType: "application/json" });
+        const response = result.status === 200 && pageEtagPath(path)
+          ? HttpServerResponse.setHeader(raw, "etag", semanticEtagForBytes(result.body.body))
+          : raw;
         maybeAttachGzip(response);
         storeSnapshot(cache, key, { at: nowMs(), response });
         return HttpServerResponse.setHeader(response, "Cache-Control", "public, max-age=15");
@@ -415,7 +466,7 @@ export function createApp(deps: Deps): App {
         Effect.andThen(Deferred.done(deferred, exit)),
       )),
       // Last: waiters share the buffered response, and each request sends its own stream over it.
-      Effect.map((response) => serveCachedResponse(response, acceptEncoding)),
+      Effect.map((response) => serveCachedResponse(response, acceptEncoding, undefined, ifNoneMatch)),
     );
   })).layer;
 

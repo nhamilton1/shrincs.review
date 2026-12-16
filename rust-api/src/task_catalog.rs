@@ -7,7 +7,7 @@ use crate::{
 };
 use rusqlite::{params, types::{FromSql, FromSqlError, FromSqlResult, ValueRef}};
 use serde_json::{Value, json};
-use std::{collections::{HashMap, HashSet}, fmt::Write, sync::Arc};
+use std::{collections::{BTreeMap, HashMap, HashSet}, fmt::Write, sync::Arc};
 
 /// A number column that old front matter can have filled with text (`PublicTaskSlots`). NULL and blobs are refused.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,7 +50,7 @@ struct CatalogRow {
 }
 
 const SUMMARY_COLUMNS: &str = "id, base_state, slots, flagged, backlog, kind, title, skill_track, min_tier, priority, targets, synthetic, subject";
-const CATALOG_COLUMNS: &str = "id, base_state, slots, flagged, backlog, kind, title, skill_track, min_tier, priority, targets, synthetic, subject, tools, points_basis, baseline, available_at, path";
+const CATALOG_COLUMNS: &str = "id, base_state, slots, flagged, backlog, kind, title, skill_track, min_tier, priority, targets, synthetic, subject, campaign, tools, points_basis, baseline, available_at, path";
 
 impl FromRow for CatalogRow {
     fn from_row(r: &crate::db::Row) -> rusqlite::Result<CatalogRow> {
@@ -60,7 +60,8 @@ impl FromRow for CatalogRow {
             min_tier: r.get(8)?, targets: r.get(10)?, synthetic: r.get(11)?, subject: r.get(12)?, ..Default::default()
         };
         if r.as_ref().column_count() > 13 {
-            (task.tools, task.points_basis, task.baseline, task.available_at, task.path) = (r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?);
+            task.campaign = r.get(13)?;
+            (task.tools, task.points_basis, task.baseline, task.available_at, task.path) = (r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?);
         }
         // `Schema.Finite`
         if matches!(priority, Loose::Number(n) if !n.is_finite()) {
@@ -231,6 +232,12 @@ pub struct TaskCatalogQuery {
     pub state: Option<String>,
     /// Keep only open tasks without a withheld reason and outside `leases.review_kinds`.
     pub claimable: bool,
+    /// Keep only tasks whose numeric priority is at least this value.
+    pub min_priority: Option<f64>,
+    /// Exact campaign slug; an empty or omitted value does not filter.
+    pub campaign: Option<String>,
+    /// Project only lightweight list fields.
+    pub compact: bool,
     /// Zero-based offset into the filtered catalog.
     pub offset: usize,
     /// Maximum rows to project and return; None returns every remaining row.
@@ -295,6 +302,24 @@ fn public(ctx: &Ctx, t: &CatalogRow, pre: &Preload) -> Res<Object> {
     put("available_at", t.available_at.as_str().into());
     put("path", json!(t.path));
     Ok(out)
+}
+
+/// Lightweight list projection for `GET /api/v1/tasks?fields=compact`.
+fn compact_public(t: &CatalogRow, pre: &Preload) -> Object {
+    let nobody = Occupancy::default();
+    let counts = pre.occupancy.as_ref().and_then(|all| all.0.get(&t.task.id)).unwrap_or(&nobody).counts;
+    let mut out = Object::with_capacity(9);
+    let mut put = |k: &str, v: Value| drop(out.insert(k.to_owned(), v));
+    put("id", t.task.id.as_str().into());
+    put("kind", t.task.kind.as_str().into());
+    put("priority", t.priority.to_json());
+    put("campaign", json!(t.task.campaign));
+    put("skill_track", t.task.skill_track.as_str().into());
+    put("slots", t.slots.to_json());
+    put("active", counts.active.into());
+    put("fulfilled", counts.fulfilled.into());
+    put("title", task_display_title(&t.task).into());
+    out
 }
 
 /// `taskPublic(ctx, t)` as the MCP tools call it: occupancy, strict rule and hold are read here.
@@ -379,9 +404,18 @@ pub fn read_task_catalog_page(ctx: &Ctx, query: &TaskCatalogQuery) -> Res<(usize
     let pre = list_preload(ctx, window, &tasks)?;
     let nobody = Occupancy::default();
     let set = |v: &'_ Option<String>| v.clone().filter(|v| !v.is_empty());
-    let (kind, wanted) = (set(&query.kind), set(&query.state));
+    let (kind, wanted, campaign) = (set(&query.kind), set(&query.state), set(&query.campaign));
     let passes = |t: &CatalogRow| -> Res<bool> {
         if kind.as_ref().is_some_and(|k| *k != t.task.kind) {
+            return Ok(false);
+        }
+        if let Some(min) = query.min_priority {
+            let priority = match &t.priority { Loose::Number(n) => *n, Loose::Text(s) => js::to_number(s) };
+            if !priority.is_finite() || priority < min {
+                return Ok(false);
+            }
+        }
+        if campaign.as_ref().is_some_and(|c| t.task.campaign.as_deref() != Some(c.as_str())) {
             return Ok(false);
         }
         if wanted.is_none() && !query.claimable {
@@ -400,7 +434,7 @@ pub fn read_task_catalog_page(ctx: &Ctx, query: &TaskCatalogQuery) -> Res<(usize
             filtered.push(t);
         }
     }
-    let page = filtered.iter().skip(query.offset).take(query.limit.unwrap_or(usize::MAX)).map(|t| public(ctx, t, &pre)).collect::<Res<_>>()?;
+    let page = filtered.iter().skip(query.offset).take(query.limit.unwrap_or(usize::MAX)).map(|t| if query.compact { Ok(compact_public(t, &pre)) } else { public(ctx, t, &pre) }).collect::<Res<_>>()?;
     Ok((filtered.len(), page))
 }
 
@@ -429,6 +463,47 @@ pub fn one_task_public(ctx: &Ctx, id: &str) -> Res<Option<Object>> {
     let Some(t) = ctx.db.get::<CatalogRow>(&format!("SELECT {CATALOG_COLUMNS} FROM tasks WHERE id = ?"), [id])? else { return Ok(None) };
     let pre = Preload { window: task_window(ctx).enabled, occupancy: Some(read_occupancy(ctx, &ctx.now_iso(), Some(id))?).map(|o| AllOccupancy(o, false).into()), ..Default::default() };
     public(ctx, &t, &pre).map(Some)
+}
+
+/// Priority buckets published by `GET /api/v1/tasks/summary`.
+pub fn task_priority_bucket(priority: &Loose) -> &'static str {
+    let n = match priority { Loose::Number(n) => *n, Loose::Text(s) => js::to_number(s) };
+    if !n.is_finite() {
+        "other"
+    } else if n == 0.0 {
+        "0"
+    } else if n > 0.0 && n < 50.0 {
+        "1-49"
+    } else if n >= 50.0 && n < 90.0 {
+        "50-89"
+    } else if n >= 90.0 {
+        "90+"
+    } else {
+        "other"
+    }
+}
+
+fn count_object(counts: BTreeMap<String, i64>) -> Value {
+    Value::Object(counts.into_iter().map(|(k, v)| (k, Value::from(v))).collect())
+}
+
+/// Lightweight catalog counts grouped by kind, campaign and priority bucket.
+pub fn task_summary_counts(ctx: &Ctx) -> Res<Object> {
+    let rows = ctx.db.all::<(String, Option<String>, Loose)>("SELECT kind, campaign, priority FROM tasks ORDER BY id", [])?;
+    let (mut kinds, mut campaigns, mut buckets): (BTreeMap<String, i64>, BTreeMap<String, i64>, BTreeMap<String, i64>) = Default::default();
+    let total = rows.len() as i64;
+    for (kind, campaign, priority) in rows {
+        *kinds.entry(kind).or_insert(0) += 1;
+        let campaign = campaign.filter(|c| !c.is_empty()).unwrap_or_else(|| "uncampaigned".to_owned());
+        *campaigns.entry(campaign).or_insert(0) += 1;
+        *buckets.entry(task_priority_bucket(&priority).to_owned()).or_insert(0) += 1;
+    }
+    let mut out = Object::new();
+    out.insert("total".into(), total.into());
+    out.insert("by_kind".into(), count_object(kinds));
+    out.insert("by_campaign".into(), count_object(campaigns));
+    out.insert("by_priority_bucket".into(), count_object(buckets));
+    Ok(out)
 }
 
 /// What `read_task_summaries` gives, as JSON.

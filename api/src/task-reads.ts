@@ -4,13 +4,14 @@ import type { Ctx } from "./context.ts";
 import { readQueue } from "./internal.ts";
 import { readMyLedger } from "./ops.ts";
 import { readLeases } from "./snapshot.ts";
-import { readTaskCatalog, readTaskCatalogPage, type TaskCatalogQuery } from "./tasks.ts";
+import { readTaskCatalog, readTaskCatalogPage, readTaskSummaryCounts, type TaskCatalogQuery } from "./tasks.ts";
 
 function makeTaskReads(ctx: Ctx, sql: SqlClient.SqlClient) {
   const provideSql = Effect.provideService(SqlClient.SqlClient, sql);
   return {
     catalog: (id?: string) => readTaskCatalog(ctx, id, "public").pipe(provideSql),
     catalogPage: (query: TaskCatalogQuery) => readTaskCatalogPage(ctx, query, "public").pipe(provideSql),
+    summary: () => readTaskSummaryCounts().pipe(provideSql),
     queue: readQueue(ctx).pipe(provideSql),
     leases: (selection: Parameters<typeof readLeases>[0]) => readLeases(selection).pipe(provideSql),
     ledger: (person: number) => readMyLedger(ctx, person).pipe(provideSql),
