@@ -300,6 +300,21 @@ const agentBlock = (v: unknown): AgentBlock | null => (v !== null && typeof v ==
 const authored = (data: { authors?: unknown; agent?: unknown }): AuthoredRecord => ({ authors: Array.isArray(data.authors) ? data.authors : [], agent: agentBlock(data.agent) });
 
 /**
+ * First posted agent per (person, event, subject), oldest to newest: a re-post reuses it, even when null (issue 47281).
+ * Keeping the first row matters when an earlier incorrect re-post already carries the refreshed record's agent.
+ */
+function buildAgentIndex(rows: readonly LedgerRow[], delta: readonly LedgerDraft[]): Map<string, AgentBlock | null> {
+  const byKey = new Map<string, AgentBlock | null>();
+  const wanted = new Set(delta.filter((d) => !isReversalEvent(d.event)).map((d) => `${d.person}|${d.event}|${d.subject}`));
+  for (const r of rows) {
+    if (!wanted.size) break;
+    const key = `${r.person}|${r.event}|${r.subject}`;
+    if (wanted.delete(key)) byKey.set(key, r.agent ? agentBlock(parseJson<unknown>(r.agent, null)) : null);
+  }
+  return byKey;
+}
+
+/**
  * The agent declared for the work a settled entry pays for (issue 13342): for a review event, the `agent` block of
  * the person's review of the subject; otherwise that of the subject's own record, when the person is one of its
  * authors. Whichever of the two the event does not prefer is the fallback. Null when the person wrote neither (a
@@ -366,18 +381,30 @@ export function settleLedger(ctx: Ctx, repo: RepoContent, requestId: string): nu
     let standing: Set<string> | undefined;
     const stands = (d: LedgerDraft) => (standing ??= standingKeys(ctx, repo)).has(ledgerKey(d));
     const delta = reconcileLedger(activePosted, activeDesired, pp.version, { stands });
+    if (delta.length === 0) return 0;
     const agentOf = agentLookup(repo);
     const bySeq = new Map(rows.map((r) => [r.seq, r]));
     const revIndex = buildReversalIndex(rows);
+    const agentIndex = buildAgentIndex(rows, delta);
     for (const d of delta) {
+      const takeBack = isReversalEvent(d.event);
       // A take-back must point at the row it reverses, so the next settlement counts it (and never reverses twice).
-      const reverses = isReversalEvent(d.event) ? takeReversalTarget(revIndex, d) : null;
+      const reverses = takeBack ? takeReversalTarget(revIndex, d) : null;
       // A take-back carries the agent of the row it takes back; a row from before agents were recorded has none, so
-      // the record on main is asked instead, under the event that was reversed.
+      // the record on main is asked instead, under the event that was reversed. A reversed web-digest-accepted row with
+      // no agent stays null: a changed refresh must not debit the refresher's agent. A new credit after earlier rows for
+      // the same key reuses the first row's agent, including a null one, so a refresh cannot relabel the author's work
+      // (issue 47281).
       const reversed = reverses !== null ? bySeq.get(reverses) : undefined;
-      const event = isReversalEvent(d.event) ? (reversed?.event ?? (d.note?.startsWith("reversal-of:") ? d.note.slice("reversal-of:".length) : d.event)) : d.event;
-      const agent = (reversed?.agent ? agentBlock(parseJson<unknown>(reversed.agent, null)) : null) ?? agentOf(d.person, event, d.subject);
+      const event = takeBack ? (reversed?.event ?? (d.note?.startsWith("reversal-of:") ? d.note.slice("reversal-of:".length) : d.event)) : d.event;
+      const agentKey = `${d.person}|${d.event}|${d.subject}`;
+      const earlier = !takeBack && agentIndex.has(agentKey) ? agentIndex.get(agentKey) : undefined;
+      const reversedAgent = takeBack && reversed?.agent ? agentBlock(parseJson<unknown>(reversed.agent, null)) : null;
+      const agent = takeBack
+        ? (reversedAgent ?? (reversed?.event === "web-digest-accepted" ? null : agentOf(d.person, event, d.subject)))
+        : earlier !== undefined ? earlier : agentOf(d.person, event, d.subject);
       postLedger(ctx, { person: d.person, centipoints: d.centipoints, event: d.event, subject: d.subject, ...(agent ? { agent } : {}) }, "system:settle", requestId, reverses);
+      if (!takeBack && !agentIndex.has(agentKey)) agentIndex.set(agentKey, agent);
     }
     return delta.length;
   });

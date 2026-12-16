@@ -88,7 +88,9 @@ describe("settled rows record the agent declared for the work (issue 13342)", ()
     const takeBacks = after.filter((r) => r.subject === "FND-000001" && r.reverses !== null);
     expect(takeBacks.length).toBe(first.length);
     for (const t of takeBacks) expect(t.agent).toBe(after.find((r) => r.seq === t.reverses)!.agent);
-    // Bring it back with a different agent on the finding and on each review.
+    // Bring it back after a refresh changes the agent on the finding and on each review; a re-post reuses the first
+    // earlier row's agent for the same key, not the refreshed record's (issue 47281).
+    const originalModel = new Map(first.map((r) => [`${r.person}|${r.event}|${r.subject}`, model(r)]));
     const again = structuredClone(full);
     const bundle = again.findings.find((b) => b.finding.data.id === "FND-000001")!;
     (bundle.finding.data.agent as { model: string }).model = "finder-model";
@@ -97,13 +99,13 @@ describe("settled rows record the agent declared for the work (issue 13342)", ()
     const posted = ledger(env).filter((r) => r.subject === "FND-000001" && r.seq > after.at(-1)!.seq);
     const finder = posted.filter((r) => r.event === "finding-accepted");
     expect(finder.length).toBe(2);
-    // The finding's agent goes to its authors; a co-author's row carries it too.
-    expect(finder.map(model)).toEqual(["finder-model", "finder-model"]);
+    // The finding's first agent goes to its authors; a co-author's row carries it too.
+    expect(finder.map(model)).toEqual(finder.map((r) => originalModel.get(`${r.person}|${r.event}|${r.subject}`)));
     const reviewers = posted.filter((r) => r.event === "review-matched");
     expect(reviewers.length).toBe(3);
-    for (const r of reviewers) expect(model(r)).toBe(`review-model-${r.person}`);
-    // The public ledger shows it.
-    expect(JSON.stringify(ledgerEntries(env.ctx).find((e) => e.seq === finder[0]!.seq)?.agent)).toContain("finder-model");
+    for (const r of reviewers) expect(model(r)).toBe(originalModel.get(`${r.person}|${r.event}|${r.subject}`));
+    // The public ledger shows the original agent.
+    expect(JSON.stringify(ledgerEntries(env.ctx).find((e) => e.seq === finder[0]!.seq)?.agent)).toContain("fixture-model-a");
   });
 });
 

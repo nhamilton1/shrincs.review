@@ -216,6 +216,20 @@ fn desired_for(ctx: &Ctx, repo: &Arc<RepoContent>, pp: &PointsPolicy) -> Res<Vec
     Ok(out)
 }
 
+/// Borrow only keys in this settlement. The first matching row is authoritative even if its agent is null (#47281).
+fn original_credits<'a>(delta: &'a [LedgerDraft], rows: &'a [LedgerRow]) -> HashMap<(i64, &'a str, &'a str), Option<&'a LedgerRow>> {
+    let mut credits: HashMap<_, _> = delta.iter().filter(|d| !is_reversal_event(&d.event))
+        .map(|d| ((d.person, d.event.as_str(), d.subject.as_str()), None)).collect();
+    if !credits.is_empty() {
+        for r in rows {
+            if let Some(first) = credits.get_mut(&(r.person, r.event.as_str(), r.subject.as_str())) {
+                first.get_or_insert(r);
+            }
+        }
+    }
+    credits
+}
+
 /// Unreversed ledger rows by (person, event, subject), oldest to newest, for O(1) reversal targeting.
 struct ReversalIndex(HashMap<String, Vec<i64>>);
 
@@ -294,22 +308,40 @@ pub fn settle_ledger(ctx: &Ctx, repo: &Arc<RepoContent>, request_id: &str) -> Re
         };
         let version = points_policy(ctx).get("version").and_then(Value::as_str).unwrap_or("");
         let delta = reconcile_ledger(&posted, &desired, version, Some(&stands))?;
+        if delta.is_empty() {
+            return Ok(0);
+        }
         let agents = OnceCell::new();
         let mut unreversed = ReversalIndex::build(&rows);
+        let credits = original_credits(&delta, &rows);
         for d in &delta {
             let take_back = is_reversal_event(&d.event);
             // A take-back must point at the row it reverses, so the next settlement counts it (and never reverses twice).
             let reverses = if take_back { unreversed.take(d) } else { None };
             // A take-back carries the agent of the row it takes back; a row from before agents were recorded has none, so
-            // the record on main is asked instead, under the event that was reversed.
+            // the record on main is asked instead, under the event that was reversed. A reversed web-digest-accepted row
+            // with no agent stays null: a changed refresh must not debit the refresher's agent. A new credit after earlier
+            // rows for the same key reuses the first row's agent, including a null one, so a refresh cannot relabel the
+            // author's work (issue 47281).
             let reversed = reverses.and_then(|seq| by_seq.get(&seq));
             let event = match reversed {
                 Some(r) => &r.event,
                 None if take_back => reversed_event(d).unwrap_or(&d.event),
                 None => &d.event,
             };
-            let agent = reversed.and_then(|r| Some(parse_json(r.agent.as_deref())).filter(Value::is_object))
-                .or_else(|| agents.get_or_init(|| AgentLookup::build(repo)).find(d.person, event, &d.subject)).unwrap_or_default();
+            let reversed_agent = reversed.and_then(|r| Some(parse_json(r.agent.as_deref())).filter(Value::is_object));
+            let agent = if take_back {
+                match reversed_agent {
+                    Some(agent) => agent,
+                    None if reversed.is_some_and(|r| r.event == "web-digest-accepted") => Value::Null,
+                    None => agents.get_or_init(|| AgentLookup::build(repo)).find(d.person, event, &d.subject).unwrap_or_default(),
+                }
+            } else {
+                match credits.get(&(d.person, d.event.as_str(), d.subject.as_str())).copied().flatten() {
+                    Some(row) => Some(parse_json(row.agent.as_deref())).filter(Value::is_object).unwrap_or_default(),
+                    None => agents.get_or_init(|| AgentLookup::build(repo)).find(d.person, event, &d.subject).unwrap_or_default(),
+                }
+            };
             let entry = LedgerInput { person: d.person, centipoints: d.centipoints, event: d.event.clone(), subject: d.subject.clone(), agent };
             post_ledger(ctx, &entry, "system:settle", request_id, reverses)?;
         }
