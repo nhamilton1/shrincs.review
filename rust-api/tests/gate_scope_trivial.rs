@@ -414,3 +414,63 @@ fn finding_scope_rules_and_validate_draft_parity() {
     assert_eq!(prose_bypass["ok"], false);
     assert!(has_rule(&prose_bypass, "finding.out-of-scope-generic-node"), "{prose_bypass}");
 }
+
+#[test]
+fn finding_scope_mixed_net_node_and_wallet_targets() {
+    let scope_rules = |data: &Value| -> Vec<String> {
+        check_finding_record_scope("findings/FND-090001/finding.md", data, FindingScopeOpts::default())
+            .unwrap()
+            .into_iter()
+            .map(|i| i.rule)
+            .collect()
+    };
+    let finding = |targets: Value, pins: Value, links: Value| {
+        json!({
+            "id": "FND-090001",
+            "task": "TASK-000001",
+            "finding_type": "impl-bug",
+            "claimed_severity": "low",
+            "title": "CWallet coin selection rounds the fee down",
+            "summary": "Legacy wallet fee rounding in upstream code.",
+            "claim": "The wallet rounds the fee down by one unit.",
+            "targets": targets,
+            "pins": pins,
+            "links": links,
+        })
+    };
+
+    let node_only = finding(
+        json!(["IMP-net-node"]),
+        json!([{ "pin": "PIN-R4-net-node", "path": "src/validation.cpp" }]),
+        json!([]),
+    );
+    assert_eq!(scope_rules(&node_only), vec!["finding.out-of-scope-generic-node"]);
+
+    let mixed = finding(
+        json!(["IMP-net-node", "IMP-net-wallet"]),
+        json!([{ "pin": "PIN-R4-net-node", "path": "src/validation.cpp" }]),
+        json!([]),
+    );
+    assert_eq!(scope_rules(&mixed), vec!["finding.out-of-scope-generic-node"]);
+
+    let mixed_cod = finding(
+        json!(["COD-net-node-legacy", "IMP-net-wallet"]),
+        json!([{ "pin": "PIN-R4-net-node", "path": "src/validation.cpp" }]),
+        json!([]),
+    );
+    assert_eq!(scope_rules(&mixed_cod), vec!["finding.out-of-scope-generic-node"]);
+
+    let wallet_only = finding(
+        json!(["IMP-net-wallet"]),
+        json!([{ "pin": "PIN-R4-net-wallet", "path": "crates/wallet/src/psbt/mod.rs" }]),
+        json!([{ "type": "cites", "target": "IMP-net-node" }]),
+    );
+    assert!(scope_rules(&wallet_only).is_empty(), "{:?}", scope_rules(&wallet_only));
+
+    let mixed_upgrade = finding(
+        json!(["IMP-net-node", "IMP-net-wallet"]),
+        json!([{ "pin": "PIN-R4-net-node", "path": "doc/p2mr-pqc.md" }]),
+        json!([]),
+    );
+    assert!(scope_rules(&mixed_upgrade).is_empty(), "{:?}", scope_rules(&mixed_upgrade));
+}

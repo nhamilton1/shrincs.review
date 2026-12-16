@@ -253,8 +253,9 @@ export function checkFindingRecordScope(
   // Rule B2: Require verified SHRINCS/P2MR upgrade/modified paths on `net-node` (`bitcoin-dev`) with NO prose keyword bypass.
   const allRefs = [...targets, ...links.map((l) => l.target ?? ""), ...pins.map((p) => p.pin ?? "")];
   const referencesNetNode = allRefs.some((r) => NET_NODE_REF_RE.test(r));
+  const targetsNetNode = targets.some((t) => NET_NODE_REF_RE.test(t));
   const targetsNetWallet = targets.some((t) => NET_WALLET_TARGET_RE.test(t));
-  if (referencesNetNode && !targetsNetWallet) {
+  if (referencesNetNode && (targetsNetNode || !targetsNetWallet)) {
     const netNodePins = concretePins.filter((p) => !p.pin || NET_NODE_PIN_ID_RE.test(p.pin));
     const hasDedicatedUpgradePin = netNodePins.some((p) => PINNED_SHRINCS_UPGRADE_PATH_RE.test(normalizePinPath(p.path)));
     const hasModifiedCorePin = netNodePins.some((p) => {

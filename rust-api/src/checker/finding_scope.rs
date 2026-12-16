@@ -308,8 +308,9 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
         .chain(links.iter().map(|l| l.target.unwrap_or("")))
         .chain(pins.iter().map(|p| p.pin.unwrap_or("")))
         .any(|r| NET_NODE_REF_RE.is_match(r));
+    let targets_net_node = targets.iter().any(|t| NET_NODE_REF_RE.is_match(t));
     let targets_net_wallet = targets.iter().any(|t| NET_WALLET_TARGET_RE.is_match(t));
-    if references_net_node && !targets_net_wallet {
+    if references_net_node && (targets_net_node || !targets_net_wallet) {
         let net_node_pins: Vec<&PinEntry<'_>> = concrete_pins.iter().copied().filter(|p| p.pin.is_none_or(|id| NET_NODE_PIN_ID_RE.is_match(id))).collect();
         let has_dedicated_upgrade_pin = net_node_pins.iter().any(|p| PINNED_SHRINCS_UPGRADE_PATH_RE.is_match(normalize_pin_path(p.path)));
         let has_modified_core_pin = net_node_pins.iter().any(|p| {
