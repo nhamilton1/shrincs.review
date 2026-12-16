@@ -23,7 +23,7 @@ import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
 import { PublicTaskSlots } from "./task-slots.ts";
 import type { Ctx } from "./context.ts";
 import { tx, type Db } from "./db.ts";
-import { TitleIndex } from "./dedup.ts";
+import { QuestionMatchIndex, questionScopeOf, type QuestionScope } from "./question-match.ts";
 import { isBadge, isConflicted, isImplementerId, personRow, refreshAllTiers } from "./people.ts";
 import { ApiError, MIN, addMs, formatId, iso, parseIdNumber, parseJson } from "./util.ts";
 import { isBacklogged, placeNewTask, taskWindow, windowed, withPlacement } from "./window.ts";
@@ -1401,6 +1401,8 @@ function answerIndex(repo: RepoContent): AnswerIndex {
     if (Array.isArray(authors)) idx.authorsOf.set(id, authors.filter((x): x is number => typeof x === "number"));
   };
   for (const g of repo.graveyard) {
+    // Strong explicit provenance only: gate-bound task/subject/lease front matter. Contributor prose (summary, body,
+    // title, links) never binds a task here, and no record body is read so lazy/spooled records stay cold.
     // A record written under one task that names another task as its `subject` (a misalignment cross-check names
     // the older task its graveyard record was about) answers only its own task. The gate cannot tie that `subject`
     // to the branch, so counting it would let any holder of a generated task retire any open task.
@@ -1442,16 +1444,20 @@ export function answerRecordAuthors(ctx: Ctx, recordId: string): number[] {
   return ctx.repo ? (answerIndex(ctx.repo).authorsOf.get(recordId) ?? []) : [];
 }
 
-const repoTaskMetas = new WeakMap<RepoContent, Map<string, { kind: string; title: string }>>();
+const repoTaskMetas = new WeakMap<RepoContent, Map<string, { kind: string; title: string; scope: QuestionScope }>>();
 
-/** Repo task `(kind, title)` lookup cached once per `RepoContent` so answered repo tasks need no SQLite read. */
-function repoTaskMeta(repo: RepoContent): Map<string, { kind: string; title: string }> {
+/** Repo task metadata cached once per `RepoContent` so answered repo tasks need no SQLite read. */
+function repoTaskMeta(repo: RepoContent): Map<string, { kind: string; title: string; scope: QuestionScope }> {
   const cached = repoTaskMetas.get(repo);
   if (cached) return cached;
-  const m = new Map<string, { kind: string; title: string }>();
+  const m = new Map<string, { kind: string; title: string; scope: QuestionScope }>();
   for (const f of repo.tasks) {
     if (typeof f.data.id === "string" && typeof f.data.kind === "string" && typeof f.data.title === "string") {
-      m.set(f.data.id, { kind: f.data.kind, title: f.data.title });
+      m.set(f.data.id, {
+        kind: f.data.kind,
+        title: f.data.title,
+        scope: questionScopeOf({ baseline: f.data.baseline, targets: f.data.targets }),
+      });
     }
   }
   repoTaskMetas.set(repo, m);
@@ -1463,8 +1469,8 @@ interface AnsweredDupCache {
   strictSet: Set<string>;
   /** Task IDs already reflected in `byKind` (including non-matching / non-task IDs so they are never re-queried). */
   indexed: Set<string>;
-  /** Per-kind `TitleIndex` of answered `single_answer_kinds` tasks. */
-  byKind: Map<string, TitleIndex<"answered">>;
+  /** Per-kind exact question identity index of answered `single_answer_kinds` tasks. */
+  byKind: Map<string, QuestionMatchIndex<"answered">>;
 }
 const answeredDupCaches = new WeakMap<Db, AnsweredDupCache>();
 
@@ -1523,18 +1529,19 @@ export function taskDuplicateTexts(
 
 function addTextsToKindIndex(
   ctx: Ctx,
-  byKind: Map<string, TitleIndex<"answered">>,
+  byKind: Map<string, QuestionMatchIndex<"answered">>,
   kind: string,
   id: string,
   texts: readonly string[],
+  scope: QuestionScope,
 ): void {
   if (texts.length === 0) return;
   let idx = byKind.get(kind);
   if (!idx) {
-    idx = new TitleIndex<"answered">(ctx.policy);
+    idx = new QuestionMatchIndex<"answered">(ctx.policy);
     byKind.set(kind, idx);
   }
-  for (const text of texts) idx.add(id, text, "answered");
+  idx.add(id, texts, scope, "answered");
 }
 
 function warmAnsweredDuplicateCache(
@@ -1544,7 +1551,7 @@ function warmAnsweredDuplicateCache(
   answered: ReadonlySet<string>,
 ): void {
   const strictSet = new Set(strictKinds);
-  const byKind = new Map<string, TitleIndex<"answered">>();
+  const byKind = new Map<string, QuestionMatchIndex<"answered">>();
   const indexed = new Set<string>();
   const byId = new Map<string, TaskRow>();
   for (const t of tasks) byId.set(t.id, t);
@@ -1553,16 +1560,19 @@ function warmAnsweredDuplicateCache(
     indexed.add(id);
     const t = byId.get(id);
     if (t) {
-      if (strictSet.has(t.kind) && !isSourcingTask(t)) addTextsToKindIndex(ctx, byKind, t.kind, t.id, taskDuplicateTexts(ctx, t));
+      if (strictSet.has(t.kind) && !isSourcingTask(t)) addTextsToKindIndex(ctx, byKind, t.kind, t.id, taskDuplicateTexts(ctx, t), questionScopeOf(t));
       continue;
     }
     const meta = repoMeta?.get(id);
-    if (meta && strictSet.has(meta.kind)) addTextsToKindIndex(ctx, byKind, meta.kind, id, [meta.title]);
+    if (meta && strictSet.has(meta.kind)) addTextsToKindIndex(ctx, byKind, meta.kind, id, [meta.title], meta.scope);
   }
   answeredDupCaches.set(ctx.db, { policyKey: answeredPolicyKey(ctx, strictKinds), strictSet, indexed, byKind });
 }
 
-function noteAnsweredDuplicate(ctx: Ctx, t: Pick<TaskRow, "id" | "kind" | "title" | "synthetic" | "subject">): void {
+function noteAnsweredDuplicate(
+  ctx: Ctx,
+  t: Pick<TaskRow, "id" | "kind" | "title" | "synthetic" | "subject" | "baseline" | "targets">,
+): void {
   const cache = answeredDupCaches.get(ctx.db);
   if (!cache) return;
   const strictKinds = singleAnswerKinds(ctx);
@@ -1572,20 +1582,20 @@ function noteAnsweredDuplicate(ctx: Ctx, t: Pick<TaskRow, "id" | "kind" | "title
   }
   if (cache.indexed.has(t.id)) return;
   cache.indexed.add(t.id);
-  if (cache.strictSet.has(t.kind) && !isSourcingTask(t)) addTextsToKindIndex(ctx, cache.byKind, t.kind, t.id, taskDuplicateTexts(ctx, t));
+  if (cache.strictSet.has(t.kind) && !isSourcingTask(t)) addTextsToKindIndex(ctx, cache.byKind, t.kind, t.id, taskDuplicateTexts(ctx, t), questionScopeOf(t));
 }
 
 /**
- * Per-kind `TitleIndex` of answered `single_answer_kinds` tasks, cached per DB and updated incrementally.
- * Resolves repo tasks from `ctx.repo` and active tasks from memory first, so steady-state `nextTask` and `claimTask`
- * read zero answered rows from the `tasks` table (preserving ADR 0041 O(window) bounds).
+ * Per-kind exact question identity index of answered `single_answer_kinds` tasks, cached per DB and updated
+ * incrementally. Resolves repo tasks from `ctx.repo` and active tasks from memory first, so steady-state `nextTask`
+ * and `claimTask` read zero answered rows from the `tasks` table (preserving ADR 0041 O(window) bounds).
  */
 export function answeredDuplicateIndex(
   ctx: Ctx,
   strictKinds: readonly string[],
   answered: ReadonlySet<string>,
   activeTasks?: readonly TaskRow[],
-): Map<string, TitleIndex<"answered">> {
+): Map<string, QuestionMatchIndex<"answered">> {
   if (strictKinds.length === 0 || answered.size === 0) return new Map();
   const key = answeredPolicyKey(ctx, strictKinds);
   let cache = answeredDupCaches.get(ctx.db);
@@ -1616,13 +1626,13 @@ export function answeredDuplicateIndex(
       const act = activeById?.get(id);
       if (act) {
         cache.indexed.add(id);
-        if (cache.strictSet.has(act.kind) && !isSourcingTask(act)) addTextsToKindIndex(ctx, cache.byKind, act.kind, act.id, taskDuplicateTexts(ctx, act));
+        if (cache.strictSet.has(act.kind) && !isSourcingTask(act)) addTextsToKindIndex(ctx, cache.byKind, act.kind, act.id, taskDuplicateTexts(ctx, act), questionScopeOf(act));
         continue;
       }
       const meta = repoMeta?.get(id);
       if (meta) {
         cache.indexed.add(id);
-        if (cache.strictSet.has(meta.kind)) addTextsToKindIndex(ctx, cache.byKind, meta.kind, id, [meta.title]);
+        if (cache.strictSet.has(meta.kind)) addTextsToKindIndex(ctx, cache.byKind, meta.kind, id, [meta.title], meta.scope);
         continue;
       }
       if (!id.startsWith("TASK-")) {
@@ -1633,11 +1643,11 @@ export function answeredDuplicateIndex(
     }
     if (dbMissing.length > 0) {
       const missingJson = JSON.stringify(dbMissing);
-      for (const r of readAll<{ id: string; kind: string; title: string; synthetic: number; subject: string | null }>(
+      for (const r of readAll<{ id: string; kind: string; title: string; synthetic: number; subject: string | null; baseline: string; targets: string }>(
         ctx.db,
-        (sql) => sql`SELECT id, kind, title, synthetic, subject FROM tasks WHERE id IN (SELECT value FROM json_each(${missingJson})) AND kind IN ${sql.in(strictKinds)} ORDER BY id`,
+        (sql) => sql`SELECT id, kind, title, synthetic, subject, baseline, targets FROM tasks WHERE id IN (SELECT value FROM json_each(${missingJson})) AND kind IN ${sql.in(strictKinds)} ORDER BY id`,
       )) {
-        if (!isSourcingTask(r)) addTextsToKindIndex(ctx, cache.byKind, r.kind, r.id, taskDuplicateTexts(ctx, r));
+        if (!isSourcingTask(r)) addTextsToKindIndex(ctx, cache.byKind, r.kind, r.id, taskDuplicateTexts(ctx, r), questionScopeOf(r));
       }
       for (const id of dbMissing) cache.indexed.add(id);
     }
@@ -2075,8 +2085,9 @@ function recordImportedDigests(ctx: Ctx, repo: RepoContent, requestId: string, a
 /**
  * On every import: record when an answerable task becomes answered or unanswered (audit `task.answered` /
  * `task.unanswered`; the latest `task.answered` bounds the answer time), retire or reopen it, and retire any open
- * `single_answer_kinds` task (with no active lease and no open PR) whose title semantically duplicates an
- * already-merged graveyard/finding record or already-answered task.
+ * `single_answer_kinds` task (with no active lease and no open PR) that has the identical exact question,
+ * scope, baseline and target set as an already-answered task of the same kind. Merged record titles and prose are advisory
+ * only; a record answers a task solely through gate-bound front-matter provenance (`answerIndex`).
  */
 function settleAnsweredTasks(ctx: Ctx, requestId: string, actor: string): void {
   const ak = answerableKinds(ctx);
@@ -2125,48 +2136,24 @@ function settleAnsweredTasks(ctx: Ctx, requestId: string, actor: string): void {
       if (settleAnswered(ctx, t.id, requestId, actor) === "retired") t.base_state = "done";
     }
   }
-  // Semantic duplicate retirement for single_answer_kinds, strictly scoped by task kind so deliverables of one kind
-  // (e.g. lead-research / findings / graveyard) never retire open tasks of another kind (e.g. proof-new, explainer-module).
+  // Exact duplicate-question retirement for single_answer_kinds, strictly scoped by task kind, baseline, targets
+  // and exact question text (operators, punctuation and case preserved). Deliverables of one kind never retire tasks of another kind, and record prose or
+  // title similarity is never evidence here.
   const strictList = singleAnswerKinds(ctx);
   const strictSet = new Set(strictList);
   if (strictSet.size === 0) return;
-  const dupByKind = new Map<string, TitleIndex>();
-  const idxFor = (kind: string): TitleIndex => {
+  const dupByKind = new Map<string, QuestionMatchIndex>();
+  const idxFor = (kind: string): QuestionMatchIndex => {
     let idx = dupByKind.get(kind);
     if (!idx) {
-      idx = new TitleIndex(ctx.policy);
+      idx = new QuestionMatchIndex(ctx.policy);
       dupByKind.set(kind, idx);
     }
     return idx;
   };
-  const kindHasPath = (kind: string, prefix: string): boolean =>
-    (ctx.policy.paths.kinds[kind] ?? []).some((p) => p.startsWith(prefix));
-  const grvKinds = strictList.filter((k) => kindHasPath(k, "graveyard/"));
-  const fndKinds = strictList.filter((k) => kindHasPath(k, "findings/"));
-  if (ctx.repo) {
-    if (grvKinds.length > 0) {
-      for (const g of ctx.repo.graveyard) {
-        if (typeof g.data.id === "string" && typeof g.data.title === "string") {
-          for (const k of grvKinds) idxFor(k).add(g.data.id, g.data.title);
-        }
-      }
-    }
-    if (fndKinds.length > 0) {
-      for (const b of ctx.repo.findings) {
-        if (b.withdrawal) continue;
-        if (typeof b.finding.data.id === "string") {
-          for (const k of fndKinds) {
-            if (typeof b.finding.data.title === "string") idxFor(k).add(b.finding.data.id, b.finding.data.title);
-            if (typeof b.finding.data.claim === "string") idxFor(k).add(b.finding.data.id, b.finding.data.claim);
-          }
-        }
-      }
-    }
-  }
   for (const t of tasks) {
     if (answered.has(t.id) && strictSet.has(t.kind) && !isSourcingTask(t)) {
-      const kIdx = idxFor(t.kind);
-      for (const text of taskDuplicateTexts(ctx, t)) kIdx.add(t.id, text);
+      idxFor(t.kind).add(t.id, taskDuplicateTexts(ctx, t), questionScopeOf(t));
     }
   }
   const held = new Set(readAll<{ task: string }>(ctx.db, (sql) => sql`SELECT DISTINCT task FROM leases WHERE state = 'active'`).map((r) => r.task));
@@ -2177,15 +2164,16 @@ function settleAnsweredTasks(ctx: Ctx, requestId: string, actor: string): void {
     if (isSourcingTask(t) || isDigestTask(t)) continue;
     const kindIdx = dupByKind.get(t.kind);
     const texts = taskDuplicateTexts(ctx, t);
+    const scope = questionScopeOf(t);
     if (t.base_state === "done") {
       if (answered.has(t.id)) continue;
       if (lastAnsweredRetireRule(ctx, t.id) !== "duplicate-answered") continue;
-      const hit = kindIdx?.matchAny(texts, t.id) ?? null;
+      const hit = kindIdx?.matchQuestion(texts, scope, t.id) ?? null;
       if (!hit) settleAnswered(ctx, t.id, requestId, actor, { duplicateMatch: null });
       continue;
     }
     if (t.base_state !== "open" || answered.has(t.id) || held.has(t.id) || pending.has(t.id)) continue;
-    const hit = kindIdx?.matchAny(texts, t.id) ?? null;
+    const hit = kindIdx?.matchQuestion(texts, scope, t.id) ?? null;
     if (!hit) continue;
     writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'done' WHERE id = ${t.id}`);
     appendAudit(ctx.db, {

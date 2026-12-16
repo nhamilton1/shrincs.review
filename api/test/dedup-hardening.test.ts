@@ -329,17 +329,18 @@ describe("3. O(tokens) semantic duplicate suppression", () => {
     expect(idx.match("Inspect hypertree serialization format details")).toBeNull();
   });
 
-  it("importRepo retires duplicate-answered tasks against merged GRV/FND, guards short titles/leases/PRs/withdrawn, and rebuilds cleanly", async () => {
+  it("importRepo retires explicitly answered tasks, ignores title-only prose, guards short titles/leases/PRs/withdrawn, and rebuilds cleanly", async () => {
     const env = makeEnv();
     const base = env.ctx.repo as RepoContent;
     emptyQueue(env);
-    addTask(env, { id: "TASK-020201", synthetic: 1, title: "Verify WOTS chain boundary length handling" }); // matches GRV
-    addTask(env, { id: "TASK-020202", synthetic: 1, title: "Counter rollback after backup restore allows one-time key reuse" }); // matches fixture FND-000001
+    addTask(env, { id: "TASK-020201", synthetic: 1, title: "Verify WOTS chain boundary length handling" }); // explicit GRV subject
+    addTask(env, { id: "TASK-020202", synthetic: 1, title: "Counter rollback after backup restore allows one-time key reuse" }); // explicit FND task
     addTask(env, { id: "TASK-020203", synthetic: 1, title: "t" }); // short title: NEVER retired
     addTask(env, { id: "TASK-020204", synthetic: 1, title: "a b" }); // short title: NEVER retired
     addTask(env, { id: "TASK-020205", synthetic: 1, title: "Verify WOTS chain boundary length handling" }); // has active lease: NOT retired
     addTask(env, { id: "TASK-020206", synthetic: 1, title: "Verify WOTS chain boundary length handling" }); // has open PR: NOT retired
     addTask(env, { id: "TASK-020207", synthetic: 1, title: "Withdrawn finding title should never retire open task" }); // matches withdrawn FND: NOT retired
+    addTask(env, { id: "TASK-020208", synthetic: 1, title: "A merged record title alone never answers an open task" }); // title-only GRV: NOT retired
 
     // Disable duplicate-in-progress briefly just to create lease & open PR on 020205 and 020206 with the same title.
     const [a, b] = [await contributor(env, 9_800_301), await contributor(env, 9_800_302)];
@@ -353,8 +354,18 @@ describe("3. O(tokens) semantic duplicate suppression", () => {
 
     const repoWithRecords: RepoContent = {
       ...base,
-      graveyard: [...base.graveyard, grv(20201, "Verify WOTS chain boundary length handling"), grv(20203, "t"), grv(20204, "a b")],
-      findings: [...base.findings, findingBundle(20207, "Withdrawn finding title should never retire open task", { withdrawn: true })],
+      graveyard: [
+        ...base.graveyard,
+        grv(20201, "Verify WOTS chain boundary length handling", "TASK-020201"),
+        grv(20208, "A merged record title alone never answers an open task", "CON-other"),
+        grv(20203, "t"),
+        grv(20204, "a b"),
+      ],
+      findings: [
+        ...base.findings,
+        findingBundle(20202, "Counter rollback after backup restore allows one-time key reuse", { task: "TASK-020202" }),
+        findingBundle(20207, "Withdrawn finding title should never retire open task", { withdrawn: true }),
+      ],
     };
     importRepo(env.ctx, "imp-dup-1", "system:import", repoWithRecords);
 
@@ -365,14 +376,15 @@ describe("3. O(tokens) semantic duplicate suppression", () => {
     expect(row(env, "TASK-020205").base_state).toBe("open");
     expect(row(env, "TASK-020206").base_state).toBe("open");
     expect(row(env, "TASK-020207").base_state).toBe("open");
+    expect(row(env, "TASK-020208").base_state).toBe("open");
 
     const audit1 = allAudit(env.ctx.db).filter((e) => e.op === "task.state" && e.object === "TASK-020201");
     expect(audit1).toHaveLength(1);
-    expect(audit1[0]).toMatchObject({ prior_state: "open", new_state: "done", reason: ANSWERED_RETIRED, data: { rule: "duplicate-answered", matched_id: "GRV-020201" } });
+    expect(audit1[0]).toMatchObject({ prior_state: "open", new_state: "done", reason: ANSWERED_RETIRED, data: { rule: "answered-merged", answers: ["GRV-020201"] } });
 
     const audit2 = allAudit(env.ctx.db).filter((e) => e.op === "task.state" && e.object === "TASK-020202");
     expect(audit2).toHaveLength(1);
-    expect(audit2[0]).toMatchObject({ reason: ANSWERED_RETIRED, data: { rule: "duplicate-answered", matched_id: "FND-000001" } });
+    expect(audit2[0]).toMatchObject({ reason: ANSWERED_RETIRED, data: { rule: "answered-merged", answers: ["FND-020202"] } });
 
     // Re-importing the exact same repo is idempotent (no flip-flop / no extra audit entries).
     importRepo(env.ctx, "imp-dup-2", "system:import", repoWithRecords);
@@ -380,7 +392,7 @@ describe("3. O(tokens) semantic duplicate suppression", () => {
     expect(allAudit(env.ctx.db).filter((e) => e.op === "task.state" && e.object === "TASK-020201")).toHaveLength(1);
 
     // Reverting GRV-020201 reopens TASK-020201 cleanly with answer-reverted.
-    importRepo(env.ctx, "imp-dup-3", "system:import", base);
+    importRepo(env.ctx, "imp-dup-3", "system:import", { ...base, findings: repoWithRecords.findings });
     expect(row(env, "TASK-020201").base_state).toBe("open");
     expect(allAudit(env.ctx.db).filter((e) => e.op === "task.state" && e.object === "TASK-020201").map((e) => [e.prior_state, e.new_state, e.reason])).toEqual([
       ["open", "done", ANSWERED_RETIRED],
@@ -594,7 +606,7 @@ describe("5. cross-kind scoping, rebuild determinism, and O(window) scale", () =
     addTask(env, { id: "TASK-020402", kind: "proof-new", synthetic: 1, title: `Formalize ${topic}`, slots: 1 });
     addTask(env, { id: "TASK-020403", kind: "explainer-module", synthetic: 1, title: `Explain ${topic}`, slots: 1 });
     addTask(env, { id: "TASK-020404", kind: "proof-recheck", synthetic: 1, title: `Recheck ${topic}`, slots: 1 });
-    addTask(env, { id: "TASK-020405", kind: "lead-research", synthetic: 1, title: `Check ${topic}`, slots: 1 });
+    addTask(env, { id: "TASK-020405", kind: "lead-research", synthetic: 1, title: `Verify ${topic}`, slots: 1 });
     addTask(env, { id: "TASK-020406", kind: "proof-new", synthetic: 1, title: `Formalize ${topic}`, slots: 1 });
 
     const [a, b, c] = [await contributor(env, 9_800_501), await contributor(env, 9_800_502), await contributor(env, 9_800_503)];
@@ -682,7 +694,7 @@ describe("5. cross-kind scoping, rebuild determinism, and O(window) scale", () =
     writeFileSync(join(root, "graveyard", "GRV-890001.md"), [
       "---", "id: GRV-890001", "type: graveyard", `title: ${dupTitle}`, "summary: Null result.", "authors: [9800521]",
       'agent: { tool: none, model: none, autonomy: manual, operator_reviewed: true, protocol_version: "0.1.0" }', 'created: "2026-12-12"', 'updated: "2026-12-12"', "license: MIT",
-      "kind: null-result", "subject: CON-other", "reason_code: other", "what_was_tried: tried", "where_it_broke: broke", "---", "",
+      "kind: null-result", "subject: TASK-890001", "reason_code: other", "what_was_tried: tried", "where_it_broke: broke", "---", "",
     ].join("\n"));
     importRepo(env.ctx, "imp-guarded", "system:import");
     expect(row(env, "TASK-890001").base_state).toBe("done");

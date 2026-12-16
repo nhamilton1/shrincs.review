@@ -29,7 +29,7 @@ import { SqlClient } from "effect/sql";
 import type { Ctx } from "./context.ts";
 import { mode, pausedScopes } from "./controls.ts";
 import type { Db } from "./db.ts";
-import { TitleIndex } from "./dedup.ts";
+import { QuestionMatchIndex, questionScopeOf } from "./question-match.ts";
 import { isMisalignmentTask } from "./graveyard-mission.ts";
 import { GUARDRAIL_REASON, guardrailHeldTaskIds, heldFromAgent, isGuardrailHeld } from "./guardrail.ts";
 import {
@@ -537,8 +537,8 @@ interface LiveOverlay {
   reservationByTask: Map<string, LiveReservation>;
   answered: Set<string>;
   inReview: Set<string>;
-  answeredDupByKind: Map<string, TitleIndex<"answered">>;
-  liveDupByKind: Map<string, TitleIndex<"in-progress">>;
+  answeredDupByKind: Map<string, QuestionMatchIndex<"answered">>;
+  liveDupByKind: Map<string, QuestionMatchIndex<"in-progress">>;
 }
 
 interface AnsweredMemo {
@@ -649,11 +649,11 @@ function buildLiveOverlay(ctx: Ctx, staticIdx: StaticOpenTaskIndex): LiveOverlay
     });
   }
 
-  // Build O(tokens) semantic duplicate index over answered strict tasks (cached per DB/answered set).
+  // Build exact duplicate-question index over answered strict tasks (cached per DB/answered set).
   const answeredDupByKind = answeredDuplicateIndex(ctx, [...strictSet], answered);
 
-  // Build O(tokens) live semantic sibling duplicate index over active, reserved, and in-review strict tasks.
-  const liveDupByKind = new Map<string, TitleIndex<"in-progress">>();
+  // Build exact duplicate-question sibling index over active, reserved, and in-review strict tasks.
+  const liveDupByKind = new Map<string, QuestionMatchIndex<"in-progress">>();
   const busyIds = new Set<string>([...holdersByTask.keys(), ...reservationByTask.keys(), ...inReview]);
   for (const tid of busyIds) {
     if (answered.has(tid)) continue;
@@ -661,10 +661,10 @@ function buildLiveOverlay(ctx: Ctx, staticIdx: StaticOpenTaskIndex): LiveOverlay
     if (!item || !strictSet.has(item.kind) || item.dup_texts.length === 0) continue;
     let kIdx = liveDupByKind.get(item.kind);
     if (!kIdx) {
-      kIdx = new TitleIndex<"in-progress">(ctx.policy);
+      kIdx = new QuestionMatchIndex<"in-progress">(ctx.policy);
       liveDupByKind.set(item.kind, kIdx);
     }
-    for (const txt of item.dup_texts) kIdx.add(item.id, txt, "in-progress");
+    kIdx.add(item.id, item.dup_texts, questionScopeOf(item.row), "in-progress");
   }
 
   const delayMin = Number((ctx.policy.dispatch as { question_pick_delay_minutes?: unknown }).question_pick_delay_minutes ?? 0);
@@ -956,12 +956,13 @@ function evaluateIndexedTask(
       // Multi-slot non-exclusive task with at least one active holder: show as leased so default picker view avoids collision.
       availability = "leased";
     } else if (isStrict && !isSourcing(item.row) && !isMisalignmentTask(item.row) && item.dup_texts.length > 0) {
-      const ansHit = live.answeredDupByKind.get(item.kind)?.matchAny(item.dup_texts, item.id);
+      const scope = questionScopeOf(item.row);
+      const ansHit = live.answeredDupByKind.get(item.kind)?.matchQuestion(item.dup_texts, scope, item.id);
       if (ansHit) {
         availability = "done";
         duplicateOf = ansHit.id;
       } else {
-        const hit = live.liveDupByKind.get(item.kind)?.matchAny(item.dup_texts, item.id);
+        const hit = live.liveDupByKind.get(item.kind)?.matchQuestion(item.dup_texts, scope, item.id);
         if (hit) {
           availability = "leased";
           duplicateOf = hit.id;

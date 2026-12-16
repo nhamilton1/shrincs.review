@@ -6,6 +6,7 @@ import { GENERATED_TASK_ID_FLOOR } from "@shrincs/checker";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { allAudit } from "../src/audit.ts";
 import { all, get, tx } from "../src/db.ts";
+import { questionScopeOf } from "../src/question-match.ts";
 import {
   ESCALATION_SUFFIX,
   answerOf,
@@ -189,7 +190,7 @@ describe("tasks.ts effect/sql migration", () => {
 
     // answeredDuplicateIndex queries DB via json_each + sql.in(strictKinds) for synthetic answered task.
     const dupIdx = answeredDuplicateIndex(ctx, ["lead-research"], new Set(["TASK-000901"]));
-    expect(dupIdx.get("lead-research")?.match("Verify WOTS chain boundary length")?.id).toBe("TASK-000901");
+    expect(dupIdx.get("lead-research")?.matchQuestion(["Verify WOTS chain boundary length"], questionScopeOf(task))?.id).toBe("TASK-000901");
 
     // taskPublic without preloaded occupancy reads live counts and holders via runSqlRead.
     const pub = taskPublic(ctx, task);

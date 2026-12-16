@@ -4,7 +4,7 @@ import { GUARDRAIL_REASON, guardrailHeldTaskIds, heldFromAgent, isGuardrailHeld,
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { FOLLOW_UP_SUBJECT_PREFIX, MAX_SUBAGENTS, buildKnowledgeAtlas, buildLeaseKnowledgeContext, currentRound, deriveFollowUps, envelope, followUpPolicy, newBoundary, researchMethod, similar, tokens, type AgentDeclaration, type DerivedLead, type Envelope, type KnowledgeAtlas, type RepoContent, type SubagentDeclaration } from "@shrincs/checker";
+import { FOLLOW_UP_SUBJECT_PREFIX, MAX_SUBAGENTS, buildKnowledgeAtlas, buildLeaseKnowledgeContext, currentRound, deriveFollowUps, envelope, followUpPolicy, newBoundary, researchMethod, tokens, type AgentDeclaration, type DerivedLead, type Envelope, type KnowledgeAtlas, type RepoContent, type SubagentDeclaration } from "@shrincs/checker";
 
 const followUpByIdCache = new WeakMap<RepoContent, Map<string, DerivedLead>>();
 function derivedFollowUpById(repo: RepoContent): Map<string, DerivedLead> {
@@ -36,7 +36,7 @@ import { clusters, isPaused, mode, pausedScopes } from "./controls.ts";
 import { tx } from "./db.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
-import { TitleIndex } from "./dedup.ts";
+import { QuestionMatchIndex, questionScopeOf } from "./question-match.ts";
 import { isMisalignmentTask, recordMisalignmentGuardrailRelease } from "./graveyard-mission.ts";
 import { suggestAlternatives } from "./issue-map.ts";
 import { isSourcing, replenish, sourcingProgress, sourcingRefusal } from "./replenish.ts";
@@ -771,15 +771,15 @@ function duplicateError(dup: DuplicateWithheld): ApiError {
 }
 
 interface ActiveDuplicateIndex {
-  answeredByKind: Map<string, TitleIndex<"answered">>;
-  liveByKind: Map<string, TitleIndex<"in-progress">>;
+  answeredByKind: Map<string, QuestionMatchIndex<"answered">>;
+  liveByKind: Map<string, QuestionMatchIndex<"in-progress">>;
 }
 
 /**
- * Per-kind O(tokens) semantic duplicate lookup for `rankCandidates`. Strictly scoped by task `kind` so holding or
- * answering one kind (e.g. `lead-research`) never blocks another kind (e.g. `proof-new`). Answered tasks come from
- * the per-DB cached `answeredDuplicateIndex` (0 SQL rows in steady state / on repo answers), while in-review and
- * held tasks are indexed directly from `activeTasks` in memory.
+ * Per-kind exact duplicate-question lookup for `rankCandidates`, scoped by task `kind`, baseline and target set so
+ * holding or answering one kind (e.g. `lead-research`) never blocks another kind (e.g. `proof-new`) or a different
+ * question/scope. Answered tasks come from the per-DB cached `answeredDuplicateIndex` (0 SQL rows in steady state /
+ * on repo answers), while in-review and held tasks are indexed directly from `activeTasks` in memory.
  */
 function buildActiveDuplicateIndex(
   ctx: Ctx,
@@ -801,7 +801,7 @@ function buildActiveDuplicateIndex(
     }
   }
   if (!hasCheckableCandidate) return null;
-  const liveByKind = new Map<string, TitleIndex<"in-progress">>();
+  const liveByKind = new Map<string, QuestionMatchIndex<"in-progress">>();
   for (const t of activeTasks) {
     if (!strictSet.has(t.kind) || isSourcing(t) || isMisalignmentTask(t)) continue;
     if (!strict.answered.has(t.id) && (strict.inReview.has(t.id) || strict.held.has(t.id))) {
@@ -809,32 +809,38 @@ function buildActiveDuplicateIndex(
       if (texts.length === 0) continue;
       let idx = liveByKind.get(t.kind);
       if (!idx) {
-        idx = new TitleIndex<"in-progress">(ctx.policy);
+        idx = new QuestionMatchIndex<"in-progress">(ctx.policy);
         liveByKind.set(t.kind, idx);
       }
-      for (const txt of texts) idx.add(t.id, txt, "in-progress");
+      idx.add(t.id, texts, questionScopeOf(t), "in-progress");
     }
   }
   const answeredByKind = strict.answered.size > 0
     ? answeredDuplicateIndex(ctx, strictKinds, strict.answered, activeTasks)
-    : new Map<string, TitleIndex<"answered">>();
+    : new Map<string, QuestionMatchIndex<"answered">>();
   return answeredByKind.size > 0 || liveByKind.size > 0 ? { answeredByKind, liveByKind } : null;
 }
 
 /**
- * Single-task duplicate check for `claimTask` / `issueLease`, strictly scoped to `t.kind`.
- * Short titles (< min_tokens) return null with zero SQL. Answered tasks use the cached per-kind index (0 SQL rows on
- * cache hit), and only the bounded set of currently held or in-review tasks of the same kind is queried by PK.
+ * Single-task duplicate check for `claimTask` / `issueLease`, strictly scoped to `t.kind`, its baseline, its target
+ * set and its exact question text (operators, punctuation and case preserved). Short titles (< min_tokens) return null
+ * with zero SQL. Answered tasks use the
+ * cached per-kind index (0 SQL rows on cache hit), and only the bounded set of currently held or in-review tasks of
+ * the same kind is queried by PK.
  */
-export function duplicateWithheld(ctx: Ctx, t: Pick<TaskRow, "id" | "kind" | "title" | "synthetic" | "subject">): DuplicateWithheld | null {
+export function duplicateWithheld(
+  ctx: Ctx,
+  t: Pick<TaskRow, "id" | "kind" | "title" | "synthetic" | "subject" | "baseline" | "targets">,
+): DuplicateWithheld | null {
   const strictKinds = singleAnswerKinds(ctx);
   if (!strictKinds.includes(t.kind) || isSourcing(t) || isMisalignmentTask(t)) return null;
   const pol = followUpPolicy(ctx.policy);
+  const scope = questionScopeOf(t);
   const candidateTexts = taskDuplicateTexts(ctx, t).filter((txt) => tokens(txt).size >= pol.min_tokens);
   if (candidateTexts.length === 0) return null;
   const strict = withheldSets(ctx);
   if (strict.answered.size > 0) {
-    const hit = answeredDuplicateIndex(ctx, strictKinds, strict.answered).get(t.kind)?.matchAny(candidateTexts, t.id);
+    const hit = answeredDuplicateIndex(ctx, strictKinds, strict.answered).get(t.kind)?.matchQuestion(candidateTexts, scope, t.id);
     if (hit) return { kind: "duplicate-answered", otherId: hit.id };
   }
   const liveIds: string[] = [];
@@ -846,16 +852,16 @@ export function duplicateWithheld(ctx: Ctx, t: Pick<TaskRow, "id" | "kind" | "ti
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      return yield* sql<{ id: string; kind: string; title: string; synthetic: number; subject: string | null }>`SELECT id, kind, title, synthetic, subject FROM tasks WHERE id IN (SELECT value FROM json_each(${liveIdsJson})) AND kind = ${t.kind} AND base_state = 'open' ORDER BY id`;
+      return yield* sql<{ id: string; kind: string; title: string; synthetic: number; subject: string | null; baseline: string; targets: string }>`SELECT id, kind, title, synthetic, subject, baseline, targets FROM tasks WHERE id IN (SELECT value FROM json_each(${liveIdsJson})) AND kind = ${t.kind} AND base_state = 'open' ORDER BY id`;
     }),
   );
+  const liveIdx = new QuestionMatchIndex<"in-progress">(ctx.policy);
   for (const r of liveRows) {
     if (isSourcing(r) || isMisalignmentTask(r)) continue;
-    const rTexts = taskDuplicateTexts(ctx, r);
-    if (rTexts.some((rt) => candidateTexts.some((ct) => similar(rt, ct, pol)))) {
-      return { kind: "duplicate-in-progress", otherId: r.id };
-    }
+    liveIdx.add(r.id, taskDuplicateTexts(ctx, r), questionScopeOf(r), "in-progress");
   }
+  const liveHit = liveIdx.matchQuestion(candidateTexts, scope, t.id);
+  if (liveHit) return { kind: "duplicate-in-progress", otherId: liveHit.id };
   return null;
 }
 
@@ -1269,8 +1275,9 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
     }
     if (dupIndex && strictSet.has(t.kind) && !isSourcing(t) && !isMisalignmentTask(t)) {
       const texts = taskDuplicateTexts(ctx, t);
-      const dup = dupIndex.answeredByKind.get(t.kind)?.matchAny(texts, t.id)
-        ?? dupIndex.liveByKind.get(t.kind)?.matchAny(texts, t.id);
+      const scope = questionScopeOf(t);
+      const dup = dupIndex.answeredByKind.get(t.kind)?.matchQuestion(texts, scope, t.id)
+        ?? dupIndex.liveByKind.get(t.kind)?.matchQuestion(texts, scope, t.id);
       if (dup) {
         const key = dup.meta === "answered" ? "duplicate-answered" : "duplicate-in-progress";
         reasons.set(key, (reasons.get(key) ?? 0) + 1);
