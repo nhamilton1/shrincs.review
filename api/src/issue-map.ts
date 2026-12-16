@@ -852,7 +852,7 @@ function buildCallerOverlay(ctx: Ctx, live: LiveOverlay, input: CallerFilterInpu
       const cdSet = new Set<string>();
       if (cooldownSince) {
         const lCd = yield* sql<{ task: string }>`SELECT DISTINCT task FROM leases
-          WHERE holder = ${p.id}
+          WHERE holder = ${p.id} AND picked = 1
             AND ((state = 'expired' AND ended_at >= ${cooldownSince})
                  OR (state = 'released' AND COALESCE(release_reason, '') NOT IN ('submitted', ${GUARDRAIL_REASON}) AND ended_at >= ${cooldownSince}))`;
         for (const r of lCd) cdSet.add(r.task);
@@ -1083,13 +1083,19 @@ function evaluateIndexedTask(
         }
       }
     }
-  } else if (caller.cap) {
-    if (item.tool_keys.some((k) => !caller.haveToolKeys.has(k))) {
-      callerEligible = false;
-      callerBlockReason = "tools";
-    } else if (item.skill_track !== "general" && !caller.cap.tracks.includes(item.skill_track)) {
-      callerEligible = false;
-      callerBlockReason = "track";
+  } else {
+    // An anonymous caller without a filter still has the implicit general track and no tools.
+    const cap = caller.cap ?? { tools: [], tracks: ["general"] };
+    let failReason: string | null = null;
+    if (item.tool_keys.some((k) => !caller.haveToolKeys.has(k))) failReason = "tools";
+    else if (item.skill_track !== "general" && !cap.tracks.includes(item.skill_track)) failReason = "track";
+    if (failReason) {
+      if (!caller.hasExplicitCapability) {
+        needsProfileOverride = true;
+      } else {
+        callerEligible = false;
+        callerBlockReason = failReason;
+      }
     }
   }
 
@@ -1750,7 +1756,7 @@ export function suggestAlternatives(
   for (const item of staticIdx.tasks) {
     if (item.id === lostTaskId) continue;
     const ev = evaluateIndexedTask(ctx, item, live, caller);
-    if (ev.availability !== "available" || !ev.callerEligible) continue;
+    if (ev.availability !== "available" || !ev.callerEligible || ev.needsProfileOverride) continue;
     let affinity = 0;
     for (const tgt of item.targets) if (lostTargets.has(tgt)) affinity += 6;
     for (const tp of item.topics) if (lostTopics.has(tp.id)) affinity += 4;
@@ -1860,6 +1866,14 @@ export function checkTaskClaimability(
   }
 
   let needsProfileOverride = false;
+  const overrideReasons: string[] = [];
+  const noteCapabilityGap = (reason: string, overridable: boolean) => {
+    if (overridable) {
+      needsProfileOverride = true;
+      if (!overrideReasons.includes(reason)) overrideReasons.push(reason);
+    }
+    if (!reasons.includes(reason)) reasons.push(reason);
+  };
   if (caller.guardrailHeld?.has(row.id) || (callerInput.model && heldFromAgent(ctx, { model: callerInput.model }) && isGuardrailHeld(ctx, row.id))) {
     reasons.push("guardrail-held");
   }
@@ -1884,22 +1898,23 @@ export function checkTaskClaimability(
       conflicted: caller.conflicted,
       preload: caller.preload,
     });
-    if (!e.ok) {
-      if (!caller.hasExplicitCapability && (e.reason === "tools" || e.reason === "track")) {
-        needsProfileOverride = true;
-      } else if (e.reason && !reasons.includes(e.reason)) {
-        reasons.push(e.reason);
-      }
+    if (!e.ok && e.reason) {
+      const overridable = !caller.hasExplicitCapability && (e.reason === "tools" || e.reason === "track");
+      noteCapabilityGap(e.reason, overridable);
     }
-  } else if (caller.cap) {
-    const haveTools = new Set(caller.cap.tools.map(toolKey));
+  } else {
+    // An anonymous caller with no filter still has no declared tools and only the always-eligible general track.
+    const cap = caller.cap ?? { tools: [], tracks: ["general"] };
+    const haveTools = new Set(cap.tools.map(toolKey));
     const needTools = parseJson<string[]>(row.tools, []).map(toolKey).filter((k) => k && k !== "none");
-    if (needTools.some((k) => !haveTools.has(k))) reasons.push("tools");
-    if (row.skill_track !== "general" && !caller.cap.tracks.includes(row.skill_track)) reasons.push("track");
+    const overridable = !caller.hasExplicitCapability;
+    if (needTools.some((k) => !haveTools.has(k))) noteCapabilityGap("tools", overridable);
+    if (row.skill_track !== "general" && !cap.tracks.includes(row.skill_track)) noteCapabilityGap("track", overridable);
   }
 
   const claimable = reasons.length === 0 && !needsProfileOverride;
-  const reservableInBrowser = reasons.length === 0;
+  // Browser reservations without a profile may still reserve a tool/track task so the agent can pass a profile at claim.
+  const reservableInBrowser = reasons.length === 0 || (needsProfileOverride && reasons.every((r) => overrideReasons.includes(r)));
 
   const targets = indexed?.targets ?? parseJson<string[]>(row.targets, []);
   const pins = indexed?.pins ?? parseJson<string[]>(row.pins, []);
@@ -1915,7 +1930,7 @@ export function checkTaskClaimability(
       : neutralizeForContext(firstLineSummary(row.scope, 280));
   const authorId = indexed?.author_for_envelope ?? (parseJson<number[]>(row.subject_authors, [])[0] ?? null);
 
-  const includeAlts = !reservableInBrowser && !callerLease;
+  const includeAlts = !claimable && !callerLease;
   const alternatives = includeAlts
     ? suggestAlternatives(ctx, row.id, { ...callerInput, boundary, limit: 4 })
     : [];

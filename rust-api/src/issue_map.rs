@@ -717,6 +717,19 @@ fn missing_capability(item: &IndexedOpenTask, caller: &CallerOverlay, cap: &Capa
     if tools_first { tools.or(track) } else { track.or(tools) }
 }
 
+/// Record a capability reason, also remembering when a per-call profile could override it.
+fn note_capability_gap(reasons: &mut Vec<String>, override_reasons: &mut Vec<String>, needs_profile_override: &mut bool, reason: &str, overridable: bool) {
+    if overridable {
+        *needs_profile_override = true;
+        if !override_reasons.iter().any(|r| r == reason) {
+            override_reasons.push(reason.to_owned());
+        }
+    }
+    if !reasons.iter().any(|r| r == reason) {
+        reasons.push(reason.to_owned());
+    }
+}
+
 /// Why the caller cannot take the task; the flag says that a profile sent with the claim could change it.
 fn caller_verdict(ctx: &Ctx, item: &IndexedOpenTask, live: &LiveOverlay, caller: &CallerOverlay) -> Res<(Option<String>, bool)> {
     let id = item.row.id.as_str();
@@ -724,8 +737,22 @@ fn caller_verdict(ctx: &Ctx, item: &IndexedOpenTask, live: &LiveOverlay, caller:
     if caller.guardrail_held.as_ref().is_some_and(|h| h.contains(id)) {
         return because("guardrail-held");
     }
-    let Some(cap) = &caller.cap else { return Ok((None, false)) };
-    let Some(k) = &caller.known else { return Ok((missing_capability(item, caller, cap, true).map(str::to_owned), false)) };
+    let default_cap;
+    let cap = match &caller.cap {
+        Some(cap) => cap,
+        None => {
+            // An anonymous caller without a filter still has the implicit general track and no tools.
+            default_cap = Capability { tracks: vec!["general".into()], tools: Vec::new() };
+            &default_cap
+        }
+    };
+    let Some(k) = &caller.known else {
+        return Ok(match missing_capability(item, caller, cap, true) {
+            Some(_) if !caller.has_explicit_capability => (None, true),
+            Some(why) => (Some(why.to_owned()), false),
+            None => (None, false),
+        });
+    };
     if let Some(why) = &k.pick_blocked_reason {
         let owned = live.reservations(id).iter().any(|r| r.holder == k.person.id);
         if !(why == "picked-leases" && owned) {
@@ -1227,7 +1254,7 @@ pub fn suggest_alternatives(ctx: &Ctx, lost: &str, caller: &CallerFilterInput, l
 
     let mut picks: Vec<(i64, u32, &IndexedOpenTask, EvaluatedTaskState)> = vec![];
     evaluate(ctx, index.tasks.iter().filter(|i| i.row.id != lost), &live, &caller, |item, ev| {
-        if ev.availability != "available" || !ev.caller_eligible {
+        if ev.availability != "available" || !ev.caller_eligible || ev.needs_profile_override {
             return;
         }
         let mut affinity = 6 * item.targets.iter().filter(|t| lost_targets.contains(t)).count() as i64 + i64::from(ev.in_backlog);
@@ -1308,6 +1335,7 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
     }
 
     let mut needs_profile_override = false;
+    let mut override_reasons: Vec<String> = vec![];
     let held_from_model = |m: &String| !m.is_empty() && held_from_agent(ctx, &json!({ "model": m }));
     if caller.guardrail_held.as_ref().is_some_and(|h| h.contains(&row.id)) || (input.model.as_ref().is_some_and(held_from_model) && is_guardrail_held(ctx, &row.id)?) {
         reasons.push("guardrail-held".into());
@@ -1322,23 +1350,26 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
             reasons.push("review-debt".into());
         }
         if let Some(why) = ineligible(ctx, &k.person, &row, cap, k.on_probation, k.conflicted, &k.preload)? {
-            if !caller.has_explicit_capability && (why == "tools" || why == "track") {
-                needs_profile_override = true;
-            } else if !reasons.contains(&why) {
-                reasons.push(why);
-            }
+            let overridable = !caller.has_explicit_capability && (why == "tools" || why == "track");
+            note_capability_gap(&mut reasons, &mut override_reasons, &mut needs_profile_override, &why, overridable);
         }
-    } else if let Some(cap) = &caller.cap {
+    } else {
+        // An anonymous caller with no filter still has no declared tools and only the always-eligible general track.
+        let default_cap = Capability { tracks: vec!["general".into()], tools: Vec::new() };
+        let cap = caller.cap.as_ref().unwrap_or(&default_cap);
+        let overridable = !caller.has_explicit_capability;
         let needed = strings(Some(&parse_json(Some(&row.tools))));
         if needed.iter().map(|t| tool_key(t)).any(|k| !k.is_empty() && k != "none" && !caller.have_tool_keys.contains(&k)) {
-            reasons.push("tools".into());
+            note_capability_gap(&mut reasons, &mut override_reasons, &mut needs_profile_override, "tools", overridable);
         }
         if row.skill_track != "general" && !cap.tracks.contains(&row.skill_track) {
-            reasons.push("track".into());
+            note_capability_gap(&mut reasons, &mut override_reasons, &mut needs_profile_override, "track", overridable);
         }
     }
 
     let reservable = reasons.is_empty();
+    // Browser reservations without a profile may still reserve a tool/track task so the agent can pass a profile at claim.
+    let reservable_in_browser = reservable || (needs_profile_override && reasons.iter().all(|r| override_reasons.contains(r)));
     let list = |text: &str| strings(Some(&parse_json(Some(text))));
     // The index can be older than the row: it is built again only when a task opens or closes.
     let (targets, pins, tools_needed) = match indexed {
@@ -1357,7 +1388,7 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
 
     let mut out = json!({
         "generated_at": live.now_iso, "boundary": boundary, "task_id": row.id, "kind": row.kind, "availability": availability,
-        "claimable": reservable && !needs_profile_override, "reservable_in_browser": reservable, "needs_profile_override": needs_profile_override, "reasons": reasons,
+        "claimable": reservable && !needs_profile_override, "reservable_in_browser": reservable_in_browser, "needs_profile_override": needs_profile_override, "reasons": reasons,
     });
     if let Some(s) = retry_after {
         out["retry_after"] = js::num(s);

@@ -1498,8 +1498,8 @@ pub fn pick_cooldown(ctx: &Ctx, person: i64, now: Ms) -> Res<Option<(f64, String
     if hours.is_nan() || hours <= 0.0 || is_schnitzel(ctx, person)? { Ok(None) } else { Ok(Some((hours, iso(add_ms(now, -hours * HOUR as f64)?)))) }
 }
 
-/// A lease that ended without work, as `pick_cooldown` counts it. `?2` is the start of the cooldown.
-pub const ABANDONED_LEASE_SQL: &str = "((state = 'expired' AND ended_at >= ?2)
+/// A self-picked lease that ended without work, as `pick_cooldown` counts it. `?2` is the start of the cooldown.
+pub const ABANDONED_LEASE_SQL: &str = "picked = 1 AND ((state = 'expired' AND ended_at >= ?2)
     OR (state = 'released' AND COALESCE(release_reason, '') NOT IN ('submitted', 'guardrail') AND ended_at >= ?2))";
 
 fn check_self_pick_quotas_and_cooldowns(ctx: &Ctx, p: &PersonRow, t: &TaskRow, now: Ms, replacing_other_reservation: bool, on_probation: bool) -> Res {
@@ -1641,9 +1641,14 @@ fn named_task(ctx: &Ctx, id: &str) -> Res<TaskRow> {
     if is_review_kind(ctx, &t.kind)? { fail(Category::NotEligible, "review-tasks-are-assigned-only") } else { Ok(t) }
 }
 
+/// A track/tool gap a profile sent with the claim could fix. Dispatch keeps retrying only on `is_lost_race`.
+fn is_capability_refusal(e: &Error) -> bool {
+    matches!(e, Error::Api(e) if e.category == Category::NotEligible && matches!(e.reason.as_deref(), Some("track" | "tools")))
+}
+
 /// The refusal `e`, with other tasks this person could take, when the one they named is gone.
-fn offering_alternatives(ctx: &Ctx, e: Error, task: &str, person: i64, profile: Option<&Value>, model: Option<&str>) -> Error {
-    if !is_lost_race(&e) {
+fn offering_alternatives(ctx: &Ctx, e: Error, task: &str, person: i64, profile: Option<&Value>, model: Option<&str>, claim: bool) -> Error {
+    if !is_lost_race(&e) && !(claim && is_capability_refusal(&e)) {
         return e;
     }
     let caller = CallerFilterInput {
@@ -1713,7 +1718,7 @@ pub fn reserve_task(ctx: &Ctx, person: i64, body: &Object) -> Res<Value> {
         Ok(reserved(&id, &now_iso, &expires, ttl as f64))
     });
     let model = agent.as_ref().and_then(|a| a.get("model")?.as_str());
-    out.map_err(|e| offering_alternatives(ctx, e, &named.id, person, profile, model))
+    out.map_err(|e| offering_alternatives(ctx, e, &named.id, person, profile, model, false))
 }
 
 /// What a person tells their agent to start on a task.
@@ -1803,7 +1808,7 @@ pub fn claim_task(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> Re
     match lease {
         Ok(lease) => work_packet(ctx, &lease),
         Err(e) if body.get("include_alternatives") == Some(&Value::Bool(true)) => {
-            Err(offering_alternatives(ctx, e, &named.id, person, profile, agent.get("model").and_then(Value::as_str)))
+            Err(offering_alternatives(ctx, e, &named.id, person, profile, agent.get("model").and_then(Value::as_str), true))
         }
         Err(e) => Err(e),
     }

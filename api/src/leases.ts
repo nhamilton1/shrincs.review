@@ -1659,7 +1659,7 @@ function checkSelfPickQuotasAndCooldowns(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const lRows = yield* sql<{ x: number }>`SELECT 1 AS x FROM leases
-          WHERE holder = ${p.id} AND task = ${fresh.id}
+          WHERE holder = ${p.id} AND task = ${fresh.id} AND picked = 1
             AND ((state = 'expired' AND ended_at >= ${since})
                  OR (state = 'released' AND COALESCE(release_reason, '') NOT IN ('submitted', ${GUARDRAIL_REASON}) AND ended_at >= ${since}))
           LIMIT 1`;
@@ -2034,7 +2034,9 @@ export function claimTask(ctx: Ctx, person: number, body: Record<string, unknown
     if (
       body.include_alternatives === true &&
       err instanceof ApiError &&
-      (err.category === "slot-taken" || err.category === "task-not-open")
+      (err.category === "slot-taken" ||
+        err.category === "task-not-open" ||
+        (err.category === "not-eligible" && (err.reason === "track" || err.reason === "tools")))
     ) {
       err.withAlternatives(
         suggestAlternatives(ctx, t.id, {
