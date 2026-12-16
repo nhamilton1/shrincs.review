@@ -132,6 +132,15 @@ function toApiError(error: GitHubRequestError | GitHubLookupError): ApiError {
   return new ApiError(error.reason === "login-not-found" ? "invalid-input" : "unavailable", error.reason);
 }
 
+/** A viewer read failure another attempt may fix (transport, timeout, 5xx or rate limit), never an auth or decoder failure. */
+export function transientViewerFailure(error: ApiError): boolean {
+  if (error.category !== "unavailable" || !error.reason?.startsWith("github-graphql-")) return false;
+  const detail = error.reason.slice("github-graphql-".length);
+  if (detail === "timeout" || detail === "network" || detail === "unavailable") return true;
+  const status = /^\d{3}$/.test(detail) ? Number(detail) : 0;
+  return status === 429 || status >= 500;
+}
+
 function timedOut(cause: unknown): boolean {
   return cause instanceof Error && (cause.name === "TimeoutError" || cause.name === "AbortError");
 }

@@ -6,7 +6,7 @@ import { SqlClient } from "effect/sql";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { getMeta, setMeta, tx, type SyncTxResult } from "./db.ts";
-import { hasNativeGitHubEffect } from "./github.ts";
+import { hasNativeGitHubEffect, transientViewerFailure } from "./github.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
 import { ApiError, DAY, HOUR, MIN, addMs, iso, randomToken, safeEqual, sha256, utcDay } from "./util.ts";
@@ -376,9 +376,14 @@ export function devicePoll(...args: Parameters<typeof devicePollEffect>): Promis
 export const signInEffect = Effect.fn("Auth.signIn")(function* (ctx: Ctx, githubToken: string, channel: Channel, requestId: string, pollHash?: string, cancellation?: AuthCancellation) {
   const now = ctx.now();
   const from = new Date(now.getTime() - 365 * DAY);
-  const viewer = hasNativeGitHubEffect(ctx.github, "fetchViewer")
-    ? yield* runGitHubEffect(cancellation, ctx.github.fetchViewerEffect!(githubToken, from, now))
-    : yield* githubRequestEffect(cancellation, (signal) => ctx.github.fetchViewer(githubToken, from, now, signal));
+  const readViewer = () => hasNativeGitHubEffect(ctx.github, "fetchViewer")
+    ? runGitHubEffect(cancellation, ctx.github.fetchViewerEffect!(githubToken, from, now))
+    : githubRequestEffect(cancellation, (signal) => ctx.github.fetchViewer(githubToken, from, now, signal));
+  // Only an approved device exchange has already consumed a GitHub code: one retry of the idempotent viewer read,
+  // never the exchange itself, and each attempt keeps its transport deadline and cancellation.
+  const viewer = pollHash === undefined
+    ? yield* readViewer()
+    : yield* readViewer().pipe(Effect.retry({ times: 1, while: transientViewerFailure }));
   const bar = entryBar(ctx, viewer, now);
   return yield* authTransaction(ctx, cancellation, () => {
     if (pollHash) {

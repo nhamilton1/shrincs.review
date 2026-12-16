@@ -131,6 +131,18 @@ fn lookup_failed(category: Category, reason: &str) -> ApiError {
     ApiError::new(category, reason)
 }
 
+/// A viewer read failure another attempt may fix (transport, timeout, 5xx or rate limit), never an auth or decoder failure.
+pub fn transient_viewer_failure(error: &ApiError) -> bool {
+    if error.category != Category::Unavailable {
+        return false;
+    }
+    let Some(detail) = error.reason.as_deref().and_then(|r| r.strip_prefix("github-graphql-")) else { return false };
+    match detail {
+        "timeout" | "network" | "unavailable" => true,
+        status => status.bytes().all(|b| b.is_ascii_digit()) && status.parse::<u16>().is_ok_and(|code| code == 429 || code >= 500),
+    }
+}
+
 /// `{ databaseId, login, createdAt, contributionsByMonth }`. Errors count before a possibly partial user, above all NOT_FOUND.
 fn decode_viewer(v: &Value, login: Option<&str>) -> Result<Value, ApiError> {
     let malformed = || Operation::Graphql.failed("invalid-json");

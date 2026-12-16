@@ -322,7 +322,14 @@ fn poll(ctx: &Ctx, poll_hash: &str, request_id: &str) -> Res<Object> {
 /// Exchange a GitHub user token for a project session. The GitHub token goes out of scope here (discarded).
 pub fn sign_in(ctx: &Ctx, github_token: &str, channel: &str, request_id: &str, poll_hash: Option<&str>) -> Res<Object> {
     let now = ctx.now();
-    let viewer = github::fetch_viewer(ctx, github_token, now - 365 * DAY, now)?;
+    // Only an approved device exchange has already consumed a GitHub code: one retry of the idempotent viewer read,
+    // never the exchange itself, and each attempt keeps its transport deadline.
+    let viewer = match github::fetch_viewer(ctx, github_token, now - 365 * DAY, now) {
+        Err(Error::Api(e)) if poll_hash.is_some() && github::transient_viewer_failure(&e) => {
+            github::fetch_viewer(ctx, github_token, now - 365 * DAY, now)?
+        }
+        other => other?,
+    };
     let entry = entry_bar(ctx, &viewer, now);
     ctx.db.tx(|| {
         if let Some(h) = poll_hash {
