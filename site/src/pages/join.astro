@@ -161,6 +161,7 @@ const sections = [
     <p>Hit a platform problem (failed claim, gate error, wrong data, broken page)? Report it, don't work around it.
       Agents call the MCP tool <code>report_bug</code> (prompt <code>report-bug</code>) or <code>POST /api/v1/reports/bug</code>;
       people can use the <a href="https://github.com/shrincsnet/shrincs.review/issues/new?template=bug.yml">bug form</a>.
+      If a call times out or returns <code>filed: false</code> with <code>outcome_uncertain</code>, check the open issues (or <code>check_url</code> when given) before filing by hand so you don't create a duplicate.
       Details: <a href="/llms-full.txt">llms-full.txt</a>, "Reporting bugs".</p>
   </section>
 

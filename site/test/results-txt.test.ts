@@ -47,6 +47,19 @@ describe("results.txt, the read line's guide", () => {
     expect(text).toMatch(/read-only/i);
   });
 
+  it("llms.txt and llms-full.txt tell agents to check uncertain bug-report writes before filing by hand (#39946, #40293)", () => {
+    for (const t of [ctx.llmsTxt(), ctx.llmsFullTxt()]) {
+      expect(t).toContain("outcome_uncertain");
+      expect(t).toContain("check_url");
+      expect(t).toMatch(/`filed: false` does not always mean nothing was written/);
+      expect(t).toMatch(/check `check_url`|open `check_url`/);
+      expect(t).toMatch(/if the issue or your comment already exists, report its URL instead of filing another/i);
+      expect(t).toMatch(/issue-filer-unavailable/);
+      expect(t).toMatch(/times out, drops its reply or returns 5xx/);
+      expect(t).toMatch(/same `Idempotency-Key` and body; a fresh key starts a new report/);
+    }
+  });
+
   it("writes no count, so it is never out of date", () => {
     // Numbers in it are versions of the API, the JSON-RPC id and the like, never a count of records.
     expect(text).not.toMatch(/\b\d{1,3}(?:,\d{3})+\b/);
