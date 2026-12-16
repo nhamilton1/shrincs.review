@@ -96,7 +96,8 @@ pub fn round_half_even(x: f64) -> f64 {
 
 /// Split an integer total by weights. Each share is rounded half-even; any residue from rounding is then
 /// assigned ±1 centipoint at a time by largest remainder (ties: earlier index), so the parts always sum
-/// exactly to the total (REQ-906: a split never raises the total). ADR-1004.
+/// exactly to the total (REQ-906: a split never raises the total). ADR-1004. Zero-weight shares get 0, and
+/// a non-negative total never gives a share a negative part.
 pub fn split_half_even(total: f64, weights: &[f64]) -> Vec<f64> {
     let sum: f64 = weights.iter().sum();
     if sum <= 0.0 {
@@ -112,11 +113,17 @@ pub fn split_half_even(total: f64, weights: &[f64]) -> Vec<f64> {
         if diff == 0.0 {
             break;
         }
+        if !(weights[*i] > 0.0) {
+            continue;
+        }
+        if diff < 0.0 && total >= 0.0 && parts[*i] <= 0.0 {
+            continue;
+        }
         let step = if diff > 0.0 { 1.0 } else { -1.0 };
         parts[*i] += step;
         diff -= step;
     }
-    parts
+    parts.into_iter().map(|p| if p == 0.0 { 0.0 } else { p }).collect()
 }
 
 /// Events `object_points` owns. Settlement reconciles the posted ledger against it for exactly these events, so a
@@ -1194,6 +1201,15 @@ mod tests {
         assert_eq!(split_half_even(100.0, &[1.0, 1.0, 1.0]), [34.0, 33.0, 33.0]);
         assert_eq!(split_half_even(5.0, &[1.0, 1.0]), [3.0, 2.0]);
         assert_eq!(split_half_even(5.0, &[0.0, 0.0]), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn splitting_keeps_zero_shares_at_zero_and_non_negative_splits_non_negative() {
+        assert_eq!(split_half_even(800.0, &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0]), [266.0, 267.0, 267.0, 0.0]);
+        assert_eq!(split_half_even(15.0, &[0.5, 0.5, 0.0]), [7.0, 8.0, 0.0]);
+        assert_eq!(split_half_even(-1.0, &[0.5, 0.5, 0.0]), [-1.0, 0.0, 0.0]);
+        assert_eq!(split_half_even(3.0, &[7.0, 7.0, 6.0, 6.0, 4.0]), [1.0, 1.0, 0.0, 1.0, 0.0]);
+        assert_eq!(split_half_even(100.0, &[1.0, 1.0, 1.0, 3.0]), [17.0, 17.0, 17.0, 49.0]);
     }
 
     #[test]

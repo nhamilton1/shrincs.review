@@ -67,7 +67,8 @@ export function roundHalfEven(x: number): number {
 /**
  * Split an integer total by weights. Each share is rounded half-even; any residue from rounding is then
  * assigned ±1 centipoint at a time by largest remainder (ties: earlier index), so the parts always sum
- * exactly to the total (REQ-906: a split never raises the total). ADR-1004.
+ * exactly to the total (REQ-906: a split never raises the total). ADR-1004. Zero-weight shares get 0, and
+ * a non-negative total never gives a share a negative part.
  */
 export function splitHalfEven(total: number, weights: number[]): number[] {
   const sum = weights.reduce((a, b) => a + b, 0);
@@ -78,11 +79,13 @@ export function splitHalfEven(total: number, weights: number[]): number[] {
   const order = raw.map((r, i) => ({ i, rem: r - Math.floor(r) })).sort((a, b) => (diff > 0 ? b.rem - a.rem : a.rem - b.rem) || a.i - b.i);
   for (let k = 0; diff !== 0 && k < order.length * 2; k++) {
     const idx = order[k % order.length]?.i ?? 0;
+    if (!((weights[idx] ?? 0) > 0)) continue;
+    if (diff < 0 && total >= 0 && (parts[idx] ?? 0) <= 0) continue;
     const step = diff > 0 ? 1 : -1;
     parts[idx] = (parts[idx] ?? 0) + step;
     diff -= step;
   }
-  return parts;
+  return parts.map((p) => (p === 0 ? 0 : p));
 }
 
 const WINDOW_30D_MS = 30 * 86_400_000;
