@@ -60,6 +60,10 @@ const pulse = Schema.Struct({
     kind: Schema.Literals(["task-already-answered", "answer-in-review"]), detail: Schema.String,
     answers: Schema.optionalKey(strings), prs: Schema.Array(Schema.Int), since: optionalText,
   })),
+  lease_warning: Schema.optionalKey(Schema.Struct({
+    kind: Schema.Literal("progress-note-due"), why: Schema.Literals(["blocked", "no-progress"]),
+    since: Schema.String, release_at: Schema.String, detail: Schema.String,
+  })),
 });
 const extension = Schema.Struct({ lease, replayed: Schema.Boolean });
 const released = Schema.Struct({

@@ -2494,7 +2494,21 @@ export function heartbeat(ctx: Ctx, person: number, id: string, body: Record<str
     const signal = st === "paused" || st === "retired" || isPaused(ctx, t.kind, t.id) ? "stop" : st === "stale-baseline" ? "baseline-updated-finish-or-release" : "continue";
     const respond = (lease: LeaseRow) => {
       const warning = lease.state === "active" ? otherAnswerWarning(ctx, t, lease) : null;
-      return { boundary, state: lease.state, signal, lease: leasePublic(ctx, lease), notes, cursor: nextCursor, ...(warning ? { task_warning: warning } : {}) };
+      const stuck = stuckState(ctx, lease, now);
+      const leaseWarning = stuck?.attention
+        ? {
+            kind: "progress-note-due",
+            why: stuck.why,
+            since: stuck.since,
+            release_at: stuck.releaseAt,
+            detail: `${stuck.why === "blocked" ? "last note is an obstacle that says blocked or waiting" : "no note or submission progress"}; post a progress note, submit or release before ${stuck.releaseAt} (then released as no-progress)`,
+          }
+        : null;
+      return {
+        boundary, state: lease.state, signal, lease: leasePublic(ctx, lease), notes, cursor: nextCursor,
+        ...(warning ? { task_warning: warning } : {}),
+        ...(leaseWarning ? { lease_warning: leaseWarning } : {}),
+      };
     };
     if (l.state !== "active") return respond(l);
     if (seq !== null && seq <= l.hb_seq) return respond(l); // replay of an already-applied heartbeat

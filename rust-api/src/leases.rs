@@ -2291,6 +2291,14 @@ pub fn heartbeat(ctx: &Ctx, person: i64, id: &str, body: &Object, request_id: &s
             if let Some(w) = other_answer_warning(ctx, &t, lease)? {
                 out["task_warning"] = w.to_json();
             }
+            if let Some(st) = stuck_state(ctx, lease, now)?.filter(|st| st.attention) {
+                let why = if st.blocked { "blocked" } else { "no-progress" };
+                let what = if st.blocked { "last note is an obstacle that says blocked or waiting" } else { "no note or submission progress" };
+                let detail = format!("{what}; post a progress note, submit or release before {} (then released as no-progress)", st.release_at);
+                out["lease_warning"] = json!({
+                    "kind": "progress-note-due", "why": why, "since": st.since, "release_at": st.release_at, "detail": detail,
+                });
+            }
             Ok(out)
         };
         let seq = field("seq");
