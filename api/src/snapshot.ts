@@ -214,9 +214,20 @@ export function intakeItems(ctx: Ctx): SnapshotIntake[] {
   return runSqlRead(ctx.db, readIntake());
 }
 
+function projectFollowUpPage(ctx: Ctx, boundary: string | undefined, offset: number, limit?: number): SnapshotFollowUp[] {
+  if (!ctx.repo) return [];
+  const leads = deriveFollowUps(ctx.repo);
+  return followUpViews(limit === undefined ? leads.slice(offset) : leads.slice(offset, offset + limit), boundary);
+}
+
 /** Derived follow-up leads from the last imported main (ADR 0016), text in untrusted envelopes with one boundary. */
 export function followUpItems(ctx: Ctx, boundary?: string): SnapshotFollowUp[] {
-  return ctx.repo ? followUpViews(deriveFollowUps(ctx.repo), boundary) : [];
+  return projectFollowUpPage(ctx, boundary, 0);
+}
+
+/** One opt-in page of derived follow-ups, slicing before untrusted envelopes are built for discarded rows. */
+export function followUpItemsPage(ctx: Ctx, offset: number, limit: number, boundary?: string): SnapshotFollowUp[] {
+  return projectFollowUpPage(ctx, boundary, offset, limit);
 }
 
 /** One instant for status, lease cutoffs and time-dependent public profiles. */

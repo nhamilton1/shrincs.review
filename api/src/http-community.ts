@@ -1,14 +1,15 @@
 import { Effect, Schema } from "effect";
-import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
+import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
 import { SchemaJITCompiler } from "effect/schema";
 import type { Ctx } from "./context.ts";
+import { CurrentRequest } from "./http-boundary.ts";
 import { publicProjectionJson } from "./http-public-projection.ts";
 import { readErrors } from "./http-read-errors.ts";
 import {
   allEntries, contextIndex, ENTRY_KINDS, IMPLEMENTER_LABEL, readIndex, snapshotSection, subjectView,
 } from "./implementers.ts";
 import { howToAsk, QUESTION_LABEL, questionViews } from "./questions.ts";
-import { followUpItems } from "./snapshot.ts";
+import { followUpItems, followUpItemsPage } from "./snapshot.ts";
 import { iso } from "./util.ts";
 
 const nullableText = Schema.NullOr(Schema.String);
@@ -88,15 +89,26 @@ const Ask = Schema.Struct({
 const ContextIndex = Schema.Record(Schema.String, Schema.Array(Schema.Struct({
   id: Schema.String, at: Schema.String, superseded_by: nullableText,
 })));
+const InvalidFollowUpsQuery = Schema.Struct({
+  error: Schema.Literal("invalid-input"),
+  reason: Schema.String,
+}).pipe(HttpApiSchema.status(400));
+const parameter = Schema.optionalKey(Schema.Union([Schema.String, Schema.Array(Schema.String)]));
 
 for (const rows of [Entries, FollowUps, PriorityProposals, Questions]) SchemaJITCompiler.enable(rows.ast);
+
+/** Default page size for opt-in GET /api/v1/follow-ups pagination when `offset` is given without `limit`. */
+export const FOLLOW_UPS_PAGE_DEFAULT = 100;
+/** Maximum accepted `limit` for opt-in GET /api/v1/follow-ups pagination. */
+export const FOLLOW_UPS_PAGE_MAX = 500;
 
 /** Public community reads (ADRs 0016, 0025, 0039). An unknown subject still has an empty public view. */
 export const api = HttpApi.make("CommunityApi").add(
   HttpApiGroup.make("community").add(
     HttpApiEndpoint.get("followUps", "/api/v1/follow-ups", {
+      query: { limit: parameter, offset: parameter },
       success: Schema.Struct({ generated_at: Schema.String, follow_ups: FollowUps, priority_proposals: PriorityProposals }),
-      error: readErrors,
+      error: [InvalidFollowUpsQuery, ...readErrors],
     }),
     HttpApiEndpoint.get("implementer", "/api/v1/implementer", { success: Implementer, error: readErrors }),
     HttpApiEndpoint.get("subject", "/api/v1/implementer/subjects/:id", {
@@ -114,14 +126,47 @@ export const api = HttpApi.make("CommunityApi").add(
   ),
 );
 
+const invalidFollowUpsQuery = (reason: string) => Effect.fail({ error: "invalid-input", reason } as const);
+
+/** Parse opt-in follow-up pagination; absent or empty parameters keep the full unpaginated read. */
+function parseFollowUpPage(query: URLSearchParams) {
+  const rawLimit = query.get("limit");
+  const rawOffset = query.get("offset");
+  const limitGiven = rawLimit !== null && rawLimit !== "";
+  const offsetGiven = rawOffset !== null && rawOffset !== "";
+  if (!limitGiven && !offsetGiven) return { ok: true, page: undefined } as const;
+  let limit = FOLLOW_UPS_PAGE_DEFAULT;
+  if (limitGiven) {
+    const n = /^\d+$/.test(rawLimit) ? Number(rawLimit) : NaN;
+    if (!Number.isInteger(n) || n < 1 || n > FOLLOW_UPS_PAGE_MAX) {
+      return { ok: false, reason: `limit: integer 1..${FOLLOW_UPS_PAGE_MAX}` } as const;
+    }
+    limit = n;
+  }
+  let offset = 0;
+  if (offsetGiven) {
+    const n = /^\d+$/.test(rawOffset) ? Number(rawOffset) : NaN;
+    if (!Number.isSafeInteger(n) || n < 0) return { ok: false, reason: "offset: integer >= 0" } as const;
+    offset = n;
+  }
+  return { ok: true, page: { offset, limit } } as const;
+}
+
 /** Reuse the snapshot projections so public reads share their ordering, live state and envelope boundaries. */
 export const layer = (ctx: Ctx) => HttpApiBuilder.group(api, "community", (handlers) => handlers.handleAll({
-  followUps: ({ endpoint }) => Effect.sync(() => publicProjectionJson(endpoint, {
-    generated_at: iso(ctx.now()), follow_ups: followUpItems(ctx),
-    priority_proposals: allEntries(ctx, "kind = 'focus'").map((e) => ({
-      ...e, state: e.round_task ? "open" : "proposed", task: e.round_task, priority: true,
-    } as const)),
-  })),
+  followUps: ({ endpoint }) => Effect.gen(function* () {
+    const { query } = yield* CurrentRequest;
+    const parsed = parseFollowUpPage(query);
+    if (!parsed.ok) return yield* invalidFollowUpsQuery(parsed.reason);
+    const page = parsed.page;
+    return publicProjectionJson(endpoint, {
+      generated_at: iso(ctx.now()),
+      follow_ups: page ? followUpItemsPage(ctx, page.offset, page.limit) : followUpItems(ctx),
+      priority_proposals: allEntries(ctx, "kind = 'focus'").map((e) => ({
+        ...e, state: e.round_task ? "open" : "proposed", task: e.round_task, priority: true,
+      } as const)),
+    });
+  }),
   implementer: ({ endpoint }) => Effect.sync(() => publicProjectionJson(endpoint, {
     generated_at: iso(ctx.now()), ...snapshotSection(ctx), reads: readIndex(),
   })),

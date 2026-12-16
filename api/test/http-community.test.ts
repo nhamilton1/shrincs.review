@@ -1,7 +1,8 @@
-import { Layer } from "effect";
-import { HttpRouter, HttpServer } from "effect/http";
+import { Effect, Layer } from "effect";
+import { HttpRouter, HttpServer, HttpServerRequest } from "effect/http";
 import { HttpApiBuilder } from "effect/http-api";
 import { expect, it, onTestFinished } from "vitest";
+import { CurrentRequest, type TaskRequest } from "../src/http-boundary.ts";
 import { api, layer } from "../src/http-community.ts";
 import { addContext, FOCUS_ASK, QUESTION_ASK, readIndex, storeAsk, subjectView } from "../src/implementers.ts";
 import { howToAsk } from "../src/questions.ts";
@@ -27,7 +28,18 @@ it("preserves the snapshot's public fields, JSON ordering and untrusted envelope
   storeAsk(ctx, FOCUS_ASK, author, { ...ask, subject: "net-node" }, false, "focus");
   storeAsk(ctx, QUESTION_ASK, author, { ...ask, subject: "general" }, true, "question");
 
-  const routes = HttpApiBuilder.layer(api).pipe(Layer.provide(layer(ctx)), Layer.provide(HttpServer.layerServices));
+  const provideCurrentRequest = HttpRouter.middleware<{ provides: TaskRequest }>()((next) => Effect.gen(function* () {
+    const incoming = yield* HttpServerRequest.HttpServerRequest;
+    const request = yield* HttpServerRequest.toWeb(incoming);
+    const url = new URL(request.url);
+    return yield* Effect.provideService(next, CurrentRequest, {
+      request, headers: incoming.headers, path: url.pathname, rawPathWithQuery: `${url.pathname}${url.search}`,
+      query: url.searchParams, requestId: "req_standalone",
+    });
+  }), { global: true });
+  const routes = HttpApiBuilder.layer(api).pipe(
+    Layer.provide(layer(ctx)), Layer.provide(HttpServer.layerServices), Layer.provide(provideCurrentRequest),
+  );
   const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
   onTestFinished(dispose);
   const { generated_at, implementer, questions, follow_ups } = buildSnapshot(ctx);
