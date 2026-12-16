@@ -30,6 +30,9 @@ pub const ACCEPTED_EVENTS: [&str; 14] = [
     "finding-accepted", "review-matched", "refutation-correct", "failed-refutation-accepted", "proof-accepted", "proof-recheck-accepted", "vectors-accepted",
     "adapter-accepted", "model-accepted", "explainer-approved", "graph-accepted", "answer-accepted", "web-digest-accepted", "web-topic-accepted",
 ];
+/// Passive derivative origin credit paid to an original graveyard author on someone else's finding (#54627). A
+/// reversal of this share cancels derivative credit, not the person's own work, so it does not count for tiers.
+const PASSIVE_ORIGIN_CREDIT_EVENT: &str = "misalignment-finding-origin-credit";
 pub use crate::checker::points::REVERSAL_EVENT;
 
 pub fn person_row(ctx: &Ctx, id: i64) -> Res<Option<PersonRow>> {
@@ -203,7 +206,9 @@ fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInput
     // `reconcile-adjust` (an amount the reconcile changed, including to 0 under a daily cap) never counts, a positive
     // `reversal` refunding an overturned penalty (e.g. reversing `review-mismatched`, issue #37226) never counts, and
     // neither does a `reversal` whose credit was posted again later and was not revoked by a subsequent `reversal` (rows
-    // written before `reconcile-adjust` existed or from stale-boot settlements, issue #36323). ADR 4004 amendment of 2026-12-12.
+    // written before `reconcile-adjust` existed or from stale-boot settlements, issue #36323). A reversal of passive
+    // `misalignment-finding-origin-credit` cancels derivative credit on someone else's finding, not own-work fault, so it
+    // never counts either (issue #54627). ADR 4004 amendment of 2026-12-12.
     let by_seq: HashMap<i64, &LedgerInputRow> = entries.iter().map(|e| (e.seq, e)).collect();
     let original = |e: &LedgerInputRow| e.reverses.and_then(|s| by_seq.get(&s).copied());
     fn key(e: &LedgerInputRow) -> (&str, &str) {
@@ -226,7 +231,7 @@ fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInput
         let credit = latest_credit.get(&key(o)).copied().unwrap_or(-1);
         credit > r.seq && credit > latest_reversal.get(&key(o)).copied().unwrap_or(-1)
     });
-    let is_credit_reversal = |e: &LedgerInputRow| original(e).map_or(e.centipoints < 0.0, |o| o.centipoints > 0.0);
+    let is_credit_reversal = |e: &LedgerInputRow| original(e).map_or(e.centipoints < 0.0, |o| o.centipoints > 0.0 && o.event != PASSIVE_ORIGIN_CREDIT_EVENT);
     let decided: Vec<&SubjectReview> = reviews.iter().filter(|r| r.matched.is_some() && !r.linked).collect();
     let matched: Vec<&&SubjectReview> = decided.iter().filter(|r| r.matched == Some(1)).collect();
     ProjectInputs {
