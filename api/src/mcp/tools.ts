@@ -908,7 +908,11 @@ function draftBranchContext(a: Record<string, unknown>): BranchInfo | undefined 
 
 function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
   const path = a.path as string;
-  const content = a.content as string;
+  const hasContent = a.content !== undefined;
+  const hasText = a.text !== undefined;
+  if (hasContent && hasText) throw new InvalidParams("text: give either content or text, not both (content is canonical)");
+  if (!hasContent && !hasText) throw new InvalidParams("content: required (or use its alias text)");
+  const content = (hasContent ? a.content : a.text) as string;
   if (Buffer.byteLength(content) > DRAFT_MAX_BYTES) throw new InvalidParams(`content: larger than ${DRAFT_MAX_BYTES} bytes`);
   const kind = kindForPath(path);
   if (!kind) throw new InvalidParams("path: not a record path (e.g. findings/FND-000123/finding.md, findings/coverage/COV-LSE-000123.md, leads/LEAD-000001.md)");
@@ -1352,6 +1356,12 @@ function findingWebTool(ctx: Ctx, a: Record<string, unknown>, boundary: string) 
   }
 }
 
+function countLineageNodes(nodes: Record<string, unknown>[]): number {
+  let count = 0;
+  for (const n of nodes) count += 1 + countLineageNodes((n.children as Record<string, unknown>[] | undefined) ?? []);
+  return count;
+}
+
 function lineageTreeTool(ctx: Ctx, a: Record<string, unknown>, boundary: string) {
   const c = corpus(ctx);
   if (a.review_subject) return independentView(ctx, c, a, boundary, "lineage_tree");
@@ -1360,35 +1370,57 @@ function lineageTreeTool(ctx: Ctx, a: Record<string, unknown>, boundary: string)
   const tree = buildLineageTree(c.atlas, id, depth) ?? (id.startsWith("TASK-") ? syntheticTaskLineage(ctx, c, id, depth) : null);
   if (!tree) throw new InvalidParams(`id: unknown record ${id}`);
 
-  const wrapNode = (n: LineageTreeNode): Record<string, unknown> => {
-    const ent = c.entries.get(n.id);
-    const trusted = ent?.trusted === true;
+  const rootEnt = c.entries.get(tree.root.id);
+  const build = (nodesDepth: number): Record<string, unknown> => {
+    const wrapNode = (n: LineageTreeNode, remaining: number): Record<string, unknown> => {
+      const ent = c.entries.get(n.id);
+      const trusted = ent?.trusted === true;
+      return {
+        id: n.id,
+        record_kind: n.kind,
+        stratum: n.stratum,
+        state: n.state,
+        severity: n.severity,
+        ...(n.relation_from_parent ? { relation: n.relation_from_parent } : {}),
+        title: trusted ? n.title : envelope(neutralizeForContext(n.title), n.id, n.id ? (c.atlas.records.get(n.id)?.authors[0] ?? null) : null, boundary),
+        children: remaining > 0 ? n.children.map((child) => wrapNode(child, remaining - 1)) : [],
+      };
+    };
+    const top = (n: LineageTreeNode) => wrapNode(n, nodesDepth - 1);
     return {
-      id: n.id,
-      record_kind: n.kind,
-      stratum: n.stratum,
-      state: n.state,
-      severity: n.severity,
-      ...(n.relation_from_parent ? { relation: n.relation_from_parent } : {}),
-      title: trusted ? n.title : envelope(neutralizeForContext(n.title), n.id, n.id ? (c.atlas.records.get(n.id)?.authors[0] ?? null) : null, boundary),
-      children: n.children.map(wrapNode),
+      id: tree.root.id,
+      record_kind: tree.root.kind,
+      stratum: tree.root.stratum,
+      state: tree.root.state,
+      severity: tree.root.severity,
+      amnesty_promoted_to: tree.root.amnesty_promoted_to,
+      ...(tree.root.misalignment_origin ? { misalignment_origin: tree.root.misalignment_origin } : {}),
+      title: rootEnt?.trusted ? tree.root.title : envelope(neutralizeForContext(tree.root.title), tree.root.id, tree.root.authors[0] ?? null, boundary),
+      matching_topics: tree.matching_topics,
+      ancestors: nodesDepth > 0 ? tree.ancestors.map(top) : [],
+      descendants: nodesDepth > 0 ? tree.descendants.map(top) : [],
     };
   };
-
-  const rootEnt = c.entries.get(tree.root.id);
-  return {
-    id: tree.root.id,
-    record_kind: tree.root.kind,
-    stratum: tree.root.stratum,
-    state: tree.root.state,
-    severity: tree.root.severity,
-    amnesty_promoted_to: tree.root.amnesty_promoted_to,
-    ...(tree.root.misalignment_origin ? { misalignment_origin: tree.root.misalignment_origin } : {}),
-    title: rootEnt?.trusted ? tree.root.title : envelope(neutralizeForContext(tree.root.title), tree.root.id, tree.root.authors[0] ?? null, boundary),
-    matching_topics: tree.matching_topics,
-    ancestors: tree.ancestors.map(wrapNode),
-    descendants: tree.descendants.map(wrapNode),
-  };
+  const fits = (v: Record<string, unknown>) => Buffer.byteLength(JSON.stringify(v)) <= MAX_RESULT_BYTES;
+  const full = build(depth);
+  if (fits(full)) return full;
+  const totalNodes = 1 + countLineageNodes(full.ancestors as Record<string, unknown>[]) + countLineageNodes(full.descendants as Record<string, unknown>[]);
+  for (let effective = depth - 1; effective >= 0; effective--) {
+    const view = build(effective);
+    const returnedNodes = 1 + countLineageNodes(view.ancestors as Record<string, unknown>[]) + countLineageNodes(view.descendants as Record<string, unknown>[]);
+    const bounded = {
+      ...view,
+      truncated: true,
+      requested_depth: depth,
+      effective_depth: effective,
+      max_bytes: MAX_RESULT_BYTES,
+      total_nodes: totalNodes,
+      returned_nodes: returnedNodes,
+      omitted_nodes: totalNodes - returnedNodes,
+    };
+    if (fits(bounded)) return bounded;
+  }
+  throw new TooLarge(`result larger than ${MAX_RESULT_BYTES} bytes; narrow the request (a smaller depth)`);
 }
 
 const KINDS_PROP: Prop = { type: "array", description: `Record kinds: ${ENTRY_KINDS.join(", ")}.`, items: { type: "string", description: "kind", enum: ENTRY_KINDS }, maxItems: ENTRY_KINDS.length };
@@ -1644,10 +1676,11 @@ export const TOOLS: ToolDef[] = [
     description: "Runs the checker's schema, front-matter, plain-writing, pin-citation, content-lint, quote-lint and single-record link rules (including link types) on a pasted draft record and returns the issues. With branch or task it also runs the PR gate's branch/task front-matter binding checks (graveyard.task-required, record.task-mismatch). No side effects: nothing is stored.",
     inputSchema: obj({
       path: { type: "string", description: "Repo-relative path the record would have, e.g. findings/FND-000123/finding.md.", minLength: 1, maxLength: 200, pattern: "^[A-Za-z0-9._/-]+\\.md$" },
-      content: { type: "string", description: `The whole file: --- front matter --- then the body (at most ${DRAFT_MAX_BYTES} bytes).`, minLength: 1, maxLength: DRAFT_MAX_BYTES },
+      content: { type: "string", description: `The whole file: --- front matter --- then the body (at most ${DRAFT_MAX_BYTES} bytes). Give exactly one of content or text; content is canonical.`, minLength: 1, maxLength: DRAFT_MAX_BYTES },
+      text: { type: "string", description: `Alias for content, accepted for protocol 6.8 wording "file text". Give exactly one of content or text.`, minLength: 1, maxLength: DRAFT_MAX_BYTES },
       branch: { type: "string", description: "Optional PR head branch (e.g. t/TASK-900123/42) for the PR gate's branch/task binding checks.", minLength: 1, maxLength: 200 },
       task: { type: "string", description: "Optional task ID (or unsolicited-finding) when branch is not given, for the PR gate's task binding checks.", pattern: "^(?:TASK-\\d{6,}|unsolicited-finding)$" },
-    }, ["path", "content"]),
+    }, ["path"]),
     run: (ctx, a) => validateDraft(ctx, a),
   },
   {

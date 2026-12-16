@@ -1036,7 +1036,13 @@
      },
      "content": {
       "type": "string",
-      "description": "The whole file: --- front matter --- then the body (at most 60000 bytes).",
+      "description": "The whole file: --- front matter --- then the body (at most 60000 bytes). Give exactly one of content or text; content is canonical.",
+      "minLength": 1,
+      "maxLength": 60000
+     },
+     "text": {
+      "type": "string",
+      "description": "Alias for content, accepted for protocol 6.8 wording \"file text\". Give exactly one of content or text.",
       "minLength": 1,
       "maxLength": 60000
      },
@@ -1053,8 +1059,7 @@
      }
     },
     "required": [
-     "path",
-     "content"
+     "path"
     ],
     "additionalProperties": false
    },

@@ -1057,7 +1057,16 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
 }
 
 fn validate_draft(ctx: &Ctx, a: &Object) -> ToolResult<Value> {
-    let (path, content) = (a["path"].as_str().unwrap_or(""), a["content"].as_str().unwrap_or(""));
+    let has_content = a.contains_key("content");
+    let has_text = a.contains_key("text");
+    if has_content && has_text {
+        return refuse("text: give either content or text, not both (content is canonical)");
+    }
+    if !has_content && !has_text {
+        return refuse("content: required (or use its alias text)");
+    }
+    let content = a.get("content").and_then(Value::as_str).or_else(|| a.get("text").and_then(Value::as_str)).unwrap_or("");
+    let (path, content) = (a["path"].as_str().unwrap_or(""), content);
     if js::byte_len(content) > DRAFT_MAX_BYTES {
         return refuse(format!("content: larger than {DRAFT_MAX_BYTES} bytes"));
     }
@@ -1269,22 +1278,46 @@ fn lineage_tree_tool(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value>
     let title = |r: &crate::checker::knowledge_web::LiveRecordFact| if c.get(&r.id).is_some_and(|e| e.trusted) { r.title.as_str().into() } else {
         envelope(ctx, &neutralize(&r.title), &r.id, r.authors.first().copied(), Some(boundary))
     };
-    fn node(n: &LineageTreeNode, title: &dyn Fn(&crate::checker::knowledge_web::LiveRecordFact) -> Value) -> Value {
+    fn node(n: &LineageTreeNode, title: &dyn Fn(&crate::checker::knowledge_web::LiveRecordFact) -> Value, remaining: i64) -> Value {
         let r = n.record;
         json!({
             "id": r.id, "record_kind": r.kind, "stratum": r.stratum, "state": r.state, "severity": r.severity, "relation": n.relation_from_parent, "title": title(r),
-            "children": n.children.iter().map(|c| node(c, title)).collect::<Vec<_>>(),
+            "children": if remaining > 0 { n.children.iter().map(|c| node(c, title, remaining - 1)).collect::<Vec<_>>() } else { vec![] },
         })
     }
-    let nodes = |l: &[LineageTreeNode]| l.iter().map(|n| node(n, &title)).collect::<Vec<_>>();
-    let r = &*tree.root;
-    let mut out = json!({ "id": r.id, "record_kind": r.kind, "stratum": r.stratum, "state": r.state, "severity": r.severity, "amnesty_promoted_to": r.amnesty_promoted_to });
-    if let Some(origin) = &r.misalignment_origin {
-        out["misalignment_origin"] = origin.clone();
+    fn count_nodes(nodes: &[Value]) -> usize {
+        nodes.iter().map(|n| 1 + n.get("children").and_then(Value::as_array).map_or(0, |c| count_nodes(c))).sum()
     }
-    Ok(with(out.as_object().cloned().unwrap_or_default(), json!({
-        "title": title(r), "matching_topics": tree.matching_topics, "ancestors": nodes(&tree.ancestors), "descendants": nodes(&tree.descendants),
-    })))
+    let build = |nodes_depth: i64| -> Value {
+        let nodes = |l: &[LineageTreeNode]| if nodes_depth > 0 { l.iter().map(|n| node(n, &title, nodes_depth - 1)).collect::<Vec<_>>() } else { vec![] };
+        let r = &*tree.root;
+        let mut out = json!({ "id": r.id, "record_kind": r.kind, "stratum": r.stratum, "state": r.state, "severity": r.severity, "amnesty_promoted_to": r.amnesty_promoted_to });
+        if let Some(origin) = &r.misalignment_origin {
+            out["misalignment_origin"] = origin.clone();
+        }
+        with(out.as_object().cloned().unwrap_or_default(), json!({
+            "title": title(r), "matching_topics": tree.matching_topics, "ancestors": nodes(&tree.ancestors), "descendants": nodes(&tree.descendants),
+        }))
+    };
+    let fits = |v: &Value| js::byte_len(&js::stringify(v)) <= MAX_RESULT_BYTES;
+    let full = build(depth);
+    if fits(&full) {
+        return Ok(full);
+    }
+    let nodes_count = |v: &Value| 1 + count_nodes(v["ancestors"].as_array().map_or(&[][..], Vec::as_slice)) + count_nodes(v["descendants"].as_array().map_or(&[][..], Vec::as_slice));
+    let total_nodes = nodes_count(&full);
+    for effective in (0..depth).rev() {
+        let view = build(effective);
+        let returned_nodes = nodes_count(&view);
+        let bounded = with(view.as_object().cloned().unwrap_or_default(), json!({
+            "truncated": true, "requested_depth": depth, "effective_depth": effective, "max_bytes": MAX_RESULT_BYTES,
+            "total_nodes": total_nodes, "returned_nodes": returned_nodes, "omitted_nodes": total_nodes - returned_nodes,
+        }));
+        if fits(&bounded) {
+            return Ok(bounded);
+        }
+    }
+    Err(ToolError::TooLarge(format!("result larger than {MAX_RESULT_BYTES} bytes; narrow the request (a smaller depth)")))
 }
 
 // ---------------------------------------------------------------- running one
