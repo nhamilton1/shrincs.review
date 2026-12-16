@@ -5,6 +5,11 @@ import { expect, test, type Page } from "@playwright/test";
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'";
 const STATIC = "AUTH PATH · depth 4 · 4 sibling hashes";
 
+// Let withCsp finish fetching and fulfilling responses before teardown disposes them.
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "wait" });
+});
+
 async function withCsp(page: Page) {
   const problems: string[] = [];
   page.on("console", (m) => { if (m.type() === "error") problems.push(m.text()); });
