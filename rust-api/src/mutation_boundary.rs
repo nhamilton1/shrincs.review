@@ -137,6 +137,13 @@ fn usable_key(c: &TaskRequest) -> Option<String> {
 pub fn identity(a: &Auth) -> String {
     if a.session.role == "orchestrator" { format!("run:{}", a.session.id) } else { format!("u{}", a.person) }
 }
+const IDEMPOTENCY_CONFLICT_REASON: &str = "Idempotency-Key was reused with a different method, path or body; resend the identical request bytes to replay the original response";
+fn idempotency_conflict(path: &str) -> Error {
+    if !path.starts_with("/api/v1/leases/") || !path.ends_with("/notes") {
+        return ApiError::bare(Category::IdempotencyConflict).into();
+    }
+    ApiError::new(Category::IdempotencyConflict, IDEMPOTENCY_CONFLICT_REASON).into()
+}
 fn input_hash(c: &TaskRequest, raw: &str) -> String {
     sha256(format!("{} {}\n{raw}", c.raw.method, c.path))
 }
@@ -195,7 +202,7 @@ pub fn mutate(ctx: &Ctx, c: &TaskRequest, access: Access, command: Command, call
     };
     if let Some(running) = running {
         if running.input_hash != input_hash {
-            return Err(ApiError::bare(Category::IdempotencyConflict).into());
+            return Err(idempotency_conflict(&c.path));
         }
         // Share the owner's actual exit, even if it releases its reservation for a later retry.
         if c.claim.is_none() {
@@ -212,7 +219,7 @@ pub fn mutate(ctx: &Ctx, c: &TaskRequest, access: Access, command: Command, call
     };
     let replay = |r: Stored| -> Res<Reply> {
         if r.input_hash != input_hash {
-            return Err(ApiError::bare(Category::IdempotencyConflict).into());
+            return Err(idempotency_conflict(&c.path));
         }
         if r.status == 503 {
             return fail(Category::Unavailable, "mutation-outcome-unknown");
@@ -293,5 +300,18 @@ fn run(ctx: &Ctx, c: &TaskRequest, a: &Auth, body: &Object, command: Command, (i
         params![status, text, ctx.now_iso(), identity, key, pending],
     )?;
     Ok((status, text, retry_after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idempotency_conflict_reason_explains_byte_identical_replay() {
+        let Error::Api(e) = idempotency_conflict("/api/v1/leases/LSE-000001/notes") else { panic!("expected api error") };
+        assert_eq!(e.category, Category::IdempotencyConflict);
+        assert_eq!(e.reason.as_deref(), Some(IDEMPOTENCY_CONFLICT_REASON));
+        assert!(IDEMPOTENCY_CONFLICT_REASON.contains("Idempotency-Key") && IDEMPOTENCY_CONFLICT_REASON.contains("identical request bytes"));
+    }
 }
 

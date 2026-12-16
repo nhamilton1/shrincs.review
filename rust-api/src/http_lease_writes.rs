@@ -2,7 +2,7 @@
 //! Sweeps, ownership checks and writes happen while the request holds the writer. Only `submit` lets go of it, during its call.
 use crate::{
     app::{Route, mutation, person_limit}, auth::Auth, context::{CallError, Ctx}, http_boundary::TaskRequest,
-    leases::{self, LeaseRow, lease_row, settle_lease, sweep_if_stale}, mutation_boundary::Access::Contributor, replenish, throughput::is_schnitzel, util::{Error, Object, Res, not_found},
+    lease_note_validation::validate_note_text, leases::{self, LeaseRow, lease_row, settle_lease, sweep_if_stale}, mutation_boundary::Access::Contributor, replenish, throughput::is_schnitzel, util::{Error, Object, Res, not_found},
 };
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -65,6 +65,7 @@ fn extend(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {
 }
 
 fn notes(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {
+    validate_note_text(body)?;
     leases::post_note(ctx, a.person, c.param("id"), body, &c.request_id)
 }
 

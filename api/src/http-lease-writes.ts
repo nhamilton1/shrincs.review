@@ -9,6 +9,7 @@ import {
 import { Mutations, mutationErrors as error, type MutationEnv } from "./mutation-boundary.ts";
 import { sourcingDone } from "./replenish.ts";
 import { runSqlSync } from "./sqlite-client.ts";
+import { validateLeaseNoteText } from "./lease-note-validation.ts";
 import { isSchnitzel } from "./throughput.ts";
 import { iso, notFound } from "./util.ts";
 
@@ -214,7 +215,10 @@ function makeLeaseWrites({ ctx, limiter, nowMs, personLimit, getRates }: Mutatio
       return beat(heartbeat(ctx, person, id, body, rid));
     }),
     extend: (person: number, id: string, body: Body, rid: string) => attemptSync(() => extended(extend(ctx, person, id, body, rid))),
-    notes: (person: number, id: string, body: Body, rid: string) => attemptSync(() => posted(postNote(ctx, person, id, body, rid))),
+    notes: (person: number, id: string, body: Body, rid: string) => attemptSync(() => {
+      validateLeaseNoteText(body);
+      return posted(postNote(ctx, person, id, body, rid));
+    }),
     release: (person: number, id: string, body: Body, rid: string) => attemptSync(() => ended(release(ctx, person, id, body, rid))),
     sourcingDone: (person: number, id: string, rid: string) => attemptSync(() => done(sourcingDone(ctx, person, id, rid))),
     submit: Effect.fn("LeaseWrites.submit")(function* (person: number, id: string, body: Body, rid: string) {

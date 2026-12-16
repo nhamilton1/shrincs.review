@@ -16,6 +16,13 @@ import { taskDisplayTitle, taskRow } from "./tasks.ts";
 import { isSchnitzel } from "./throughput.ts";
 import { ApiError, iso, sha256 } from "./util.ts";
 
+function idempotencyConflict(path: string) {
+  const reason = path.startsWith("/api/v1/leases/") && path.endsWith("/notes")
+    ? "Idempotency-Key was reused with a different method, path or body; resend the identical request bytes to replay the original response"
+    : undefined;
+  return new ApiError("idempotency-conflict", reason);
+}
+
 const failure = (...categories: [ApiError["category"], ...ApiError["category"][]]) => Schema.Struct({
   error: Schema.Literals(categories),
   reason: Schema.optionalKey(Schema.String),
@@ -121,7 +128,7 @@ function makeMutations(env: MutationEnv) {
     if (aborted()) return yield* Effect.fail(new ApiError("unavailable", "request-aborted"));
     const active = inFlight.get(claim);
     if (active) {
-      if (active.inputHash !== inputHash) return yield* Effect.fail(new ApiError("idempotency-conflict"));
+      if (active.inputHash !== inputHash) return yield* Effect.fail(idempotencyConflict(c.path));
       // Share the owner's actual exit, even if it releases its reservation for a later retry.
       const reply = yield* Deferred.await(active.done);
       if (aborted()) return yield* Effect.fail(new ApiError("unavailable", "request-aborted"));
@@ -140,7 +147,7 @@ function makeMutations(env: MutationEnv) {
       }),
     );
     if (cached) {
-      if (cached.input_hash !== inputHash) return yield* Effect.fail(new ApiError("idempotency-conflict"));
+      if (cached.input_hash !== inputHash) return yield* Effect.fail(idempotencyConflict(c.path));
       if (cached.status === 503) return yield* Effect.fail(new ApiError("unavailable", "mutation-outcome-unknown"));
       return HttpServerResponse.raw(safeReplayedLeasePacket(ctx, c.path, cached.body), {
         status: cached.status, contentType: "application/json", headers: { "Idempotent-Replayed": "true" },
@@ -171,7 +178,7 @@ function makeMutations(env: MutationEnv) {
       return null;
     });
     if (prev) {
-      if (prev.input_hash !== inputHash) return yield* Effect.fail(new ApiError("idempotency-conflict"));
+      if (prev.input_hash !== inputHash) return yield* Effect.fail(idempotencyConflict(c.path));
       if (prev.status === 503) return yield* Effect.fail(new ApiError("unavailable", "mutation-outcome-unknown"));
       return HttpServerResponse.raw(safeReplayedLeasePacket(ctx, c.path, prev.body), {
         status: prev.status, contentType: "application/json", headers: { "Idempotent-Replayed": "true" },

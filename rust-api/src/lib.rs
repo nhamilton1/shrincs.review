@@ -47,6 +47,7 @@ pub mod issue_map;
 pub mod issuefiler;
 pub mod js;
 pub mod latch;
+pub mod lease_note_validation;
 pub mod lease_totals;
 pub mod leases;
 pub mod ledger_reads;
