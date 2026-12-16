@@ -1,14 +1,22 @@
 ---
 import Time from "../Time.astro";
 import SnapshotNote from "../SnapshotNote.astro";
-import { snapshotMissing, snapshotTime } from "../../lib/data.ts";
+import { snapshot, snapshotMissing, snapshotTime } from "../../lib/data.ts";
+import { ledgerFreshnessLabel, snapshotLedgerEntryCount, snapshotLedgerMaxSeq } from "../../lib/snapshot-freshness.ts";
 
 interface Props { tasks?: boolean }
 const { tasks = false } = Astro.props;
+const ledgerCount = snapshotLedgerEntryCount(snapshot);
+const ledgerMaxSeq = snapshotLedgerMaxSeq(snapshot);
 ---
 {snapshotMissing ? <SnapshotNote /> : (
-  <p class="note bd-freshness" data-snapshot-time={snapshotTime}>
-    {tasks ? "Tasks grouped as of " : "Rankings as of "}<Time iso={snapshotTime} />.
+  <p
+    class="note bd-freshness"
+    data-snapshot-time={snapshotTime}
+    data-ledger-entry-count={ledgerCount}
+    data-ledger-max-seq={ledgerMaxSeq ?? ""}
+  >
+    {tasks ? "Tasks grouped as of " : "Rankings as of "}<Time iso={snapshotTime} /> · {ledgerFreshnessLabel(ledgerCount, ledgerMaxSeq)}.
     {tasks && <span data-slot-update></span>}
     <span role="status">{" "}<a hidden data-new-snapshot href={Astro.url.pathname}>Refresh for a newer snapshot</a></span>
   </p>

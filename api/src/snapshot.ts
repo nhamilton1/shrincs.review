@@ -246,10 +246,14 @@ const readSnapshotSegments = Effect.fn("Snapshot.segments")(function* (ctx: Ctx,
 export const readSnapshot = Effect.fn("Snapshot.read")(function* (source: Ctx, auditTailSize = 500, opts: { allTasks?: boolean } = {}) {
   const ctx = snapshotContext(source);
   const sql = yield* SqlClient.SqlClient;
+  const segments = yield* readSnapshotSegments(ctx, auditTailSize, opts.allTasks);
+  const ledgerMaxSeq = segments.ledger.length > 0 ? segments.ledger[segments.ledger.length - 1]!.seq : null;
   return {
     schema: "shrincs-api-snapshot/1",
     generated_at: iso(ctx.now()),
-    ...(yield* readSnapshotSegments(ctx, auditTailSize, opts.allTasks)),
+    ledger_entry_count: segments.ledger.length,
+    ledger_max_seq: ledgerMaxSeq,
+    ...segments,
     orchestrator_runs: (yield* sql<{ data: string }>`SELECT data FROM orchestrator_runs ORDER BY at`)
       .map((r) => JSON.parse(r.data) as ApiSnapshot["orchestrator_runs"][number]),
     follow_ups: followUpItems(ctx),
@@ -307,7 +311,17 @@ export function exportData(ctx: Ctx, dir: string, segmentSize = 1000): { manifes
   put("questions", questions);
   put("status", snap.status);
   const chain = verifyChain(audit);
-  const manifest = { schema: "shrincs-api-manifest/1", generated_at: snap.status.generated_at, audit_head: chain.head, audit_entries: audit.length, chain_ok: chain.ok, files };
+  const ledgerMaxSeq = snap.ledger.length > 0 ? snap.ledger[snap.ledger.length - 1]!.seq : null;
+  const manifest = {
+    schema: "shrincs-api-manifest/1",
+    generated_at: snap.status.generated_at,
+    ledger_entry_count: snap.ledger.length,
+    ledger_max_seq: ledgerMaxSeq,
+    audit_head: chain.head,
+    audit_entries: audit.length,
+    chain_ok: chain.ok,
+    files,
+  };
   writeFileSync(join(dir, "api-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   return { manifest: join(dir, "api-manifest.json"), files };
 }

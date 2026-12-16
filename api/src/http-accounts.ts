@@ -76,6 +76,9 @@ const Attention = Schema.Struct({
 });
 
 const Ledger = Schema.Struct({
+  generated_at: Schema.String,
+  ledger_entry_count: Schema.Int,
+  ledger_max_seq: Schema.NullOr(Schema.Int),
   entries: Schema.Array(LedgerEntry),
   total_centipoints: Schema.Number,
   holds: Schema.Tuple([]),

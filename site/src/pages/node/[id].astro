@@ -2,7 +2,7 @@
 import type { GetStaticPaths } from "astro";
 import Base from "../../layouts/Base.astro";
 import NodeView from "../../components/NodeView.astro";
-import { NOINDEX_STATES, findingRowById, nodeIndex, type NodeEntry } from "../../lib/data.ts";
+import { NOINDEX_STATES, findingRowById, nodeIndex, taskById, type NodeEntry } from "../../lib/data.ts";
 import { partitionShardedRoute, sampleNodeEntries } from "../../lib/route-partition.ts";
 
 // Every indexed record, including coverage notes cited by follow-ups, has a stable URL here (REQ-1203).
@@ -11,7 +11,8 @@ export const getStaticPaths = (() =>
   partitionShardedRoute([...nodeIndex.values()], sampleNodeEntries).map((node) => ({ params: { id: node.id }, props: { node } }))) satisfies GetStaticPaths;
 const { node } = Astro.props as { node: NodeEntry };
 const f = findingRowById.get(node.id);
+const needsStatusCheck = taskById.get(node.id)?.kind === "lead-research";
 ---
-<Base title={`${node.id}: ${node.title}`} noindex={!!f && NOINDEX_STATES.includes(f.state)}>
+<Base title={`${node.id}: ${node.title}`} noindex={!!f && NOINDEX_STATES.includes(f.state)} scripts={needsStatusCheck ? ["/js/task-status-check.js"] : []}>
   <NodeView node={node} />
 </Base>

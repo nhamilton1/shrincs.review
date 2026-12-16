@@ -19,3 +19,11 @@ export const readLedgerEntries = Effect.fn("Ledger.entries")(function* (scope: "
   const rows = yield* decodeEntries(yield* sql`SELECT * FROM ledger ${filter} ORDER BY seq`);
   return rows.map((row) => ({ ...row, agent: parseJson<SnapshotLedgerEntry["agent"]>(row.agent, null) }));
 });
+
+/** Global ledger watermark shared by public snapshots and authenticated ledger reads for freshness comparison. */
+export const readLedgerWatermark = Effect.fn("Ledger.watermark")(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ ledger_entry_count: number; ledger_max_seq: number | null }>`
+    SELECT COUNT(*) AS ledger_entry_count, MAX(seq) AS ledger_max_seq FROM ledger`;
+  return { ledger_entry_count: rows[0]?.ledger_entry_count ?? 0, ledger_max_seq: rows[0]?.ledger_max_seq ?? null };
+});

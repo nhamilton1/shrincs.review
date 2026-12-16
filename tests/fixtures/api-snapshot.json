@@ -1,6 +1,8 @@
 {
   "schema": "shrincs-api-snapshot/1",
   "generated_at": "2026-12-10T12:00:00Z",
+  "ledger_entry_count": 15,
+  "ledger_max_seq": 15,
   "status": {
     "generated_at": "2026-12-10T12:00:00Z",
     "components": [

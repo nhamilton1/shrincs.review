@@ -1,9 +1,10 @@
 // Content-addressed data export (REQ-1303, 03 §2.3 A): dist/data/content/<sha256>.json + dist/data/content-manifest.json.
 import {
-  activity, findings, graveyard, nodeIndex, outcomes, policy, protocol, repo, sha256, snapshotTime, tasks, allPeopleIds, personInfo,
+  activity, findings, graveyard, nodeIndex, outcomes, policy, protocol, repo, sha256, snapshot, snapshotTime, tasks, allPeopleIds, personInfo,
 } from "./data.ts";
 import { STRATA, digestShards, knowledgeAtlas, topicFingerprint } from "./atlas.ts";
 import { isPrimaryShard, isSampledBuild, sampleNodeEntries } from "./route-partition.ts";
+import { snapshotLedgerEntryCount, snapshotLedgerMaxSeq } from "./snapshot-freshness.ts";
 
 export interface ExportFile {
   name: string;
@@ -16,7 +17,13 @@ export interface ExportFile {
 }
 
 function file(name: string, description: string, data: unknown[]): ExportFile {
-  const body = `${JSON.stringify({ name, generated_from_snapshot: snapshotTime, records: data }, null, 1)}\n`;
+  const body = `${JSON.stringify({
+    name,
+    generated_from_snapshot: snapshotTime,
+    ledger_entry_count: snapshotLedgerEntryCount(snapshot),
+    ledger_max_seq: snapshotLedgerMaxSeq(snapshot),
+    records: data,
+  }, null, 1)}\n`;
   const h = sha256(body);
   return { name, description, sha256: h, path: `/data/content/${h}.json`, bytes: Buffer.byteLength(body), records: data.length, body };
 }
@@ -56,6 +63,8 @@ export const exportFiles: ExportFile[] = !isPrimaryShard() ? [] : [
 export const manifestBody = `${JSON.stringify({
   schema: "shrincs-content-manifest/1",
   generated_from_snapshot: snapshotTime,
+  ledger_entry_count: snapshotLedgerEntryCount(snapshot),
+  ledger_max_seq: snapshotLedgerMaxSeq(snapshot),
   baseline: repo.baselineCurrent,
   files: exportFiles.map(({ body: _b, ...f }) => f),
 }, null, 1)}\n`;

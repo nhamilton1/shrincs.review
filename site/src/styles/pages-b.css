@@ -107,6 +107,13 @@
   .record-fields > div { min-width: 0; max-width: 100%; }
   .record-fields dt { margin: 0 0 4px; font-size: 13.5px; font-weight: 500; line-height: 1.4; color: var(--color-muted); }
   .record-fields dd { margin: 0; font-size: 15.5px; line-height: 1.5; overflow-wrap: anywhere; }
+  .task-status-check { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 8px 0 0; }
+  .task-status-check[hidden] { display: none; }
+  .task-status-check .btn { padding: 8px 14px; }
+  .task-status-hint { font-size: 14px; line-height: 1.45; color: var(--color-muted); }
+  .task-status-result { display: block; margin-top: 8px; font-size: 15px; line-height: 1.5; }
+  .task-status-result:empty { display: none; }
+  .task-status-result[data-task-status-stale="true"] { color: var(--color-muted); }
   .record-fields .field-wide { max-width: 34rem; }
   /* What the finding is about, in one sentence right under the header fields, then the folded key to the page's terms. */
   .record-fields:has(+ .scope-note) { margin-bottom: 14px; }

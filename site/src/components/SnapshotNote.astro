@@ -2,10 +2,18 @@
 // Live data provenance (REQ-1202, ADR 0003): when the API snapshot was taken. Shared classes only: the note is
 // shown on pages of every family.
 import Time from "./Time.astro";
-import { snapshotMissing, snapshotTime } from "../lib/data.ts";
+import { snapshot, snapshotMissing, snapshotTime } from "../lib/data.ts";
+import { ledgerFreshnessLabel, snapshotLedgerEntryCount, snapshotLedgerMaxSeq } from "../lib/snapshot-freshness.ts";
+const ledgerCount = snapshotLedgerEntryCount(snapshot);
+const ledgerMaxSeq = snapshotLedgerMaxSeq(snapshot);
 ---
-<p class="note snapshot-note" data-snapshot-time={snapshotTime}>
+<p
+  class="note snapshot-note"
+  data-snapshot-time={snapshotTime}
+  data-ledger-entry-count={snapshotMissing ? undefined : ledgerCount}
+  data-ledger-max-seq={snapshotMissing ? undefined : (ledgerMaxSeq ?? "")}
+>
   {snapshotMissing
     ? "Live task-API data was not available for this build; live counts show zero until the next rebuild with an API snapshot."
-    : <>Task API snapshot: <Time iso={snapshotTime} />.</>}
+    : <>Task API snapshot: <Time iso={snapshotTime} /> · {ledgerFreshnessLabel(ledgerCount, ledgerMaxSeq)}.</>}
 </p>

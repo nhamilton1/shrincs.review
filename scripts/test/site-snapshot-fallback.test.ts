@@ -74,8 +74,11 @@ describe("snapshot shape check", () => {
   it("requires tasks and people once the project has any", () => {
     expect(snapshotProblems({ ...fresh, tasks: [] }, ctx, now)).toEqual(["tasks is empty but the project has tasks"]);
     expect(snapshotProblems({ ...fresh, tasks: [] }, { contentHasTasks: false, previous: { tasks: 3, people: 0 } }, now)).toHaveLength(1);
-    const blank = { ...fresh, tasks: [], people: [], ledger: [], leases: [] };
+    const blank = { ...fresh, tasks: [], people: [], ledger: [], leases: [], ledger_entry_count: 0, ledger_max_seq: null };
     expect(snapshotProblems(blank, { contentHasTasks: false }, now)).toEqual([]);
+    expect(snapshotProblems({ ...blank, ledger_entry_count: 2 }, { contentHasTasks: false }, now)).toEqual(["ledger_entry_count does not match ledger"]);
+    expect(snapshotProblems({ ...blank, ledger_max_seq: 9 }, { contentHasTasks: false }, now)).toEqual(["ledger_max_seq does not match ledger"]);
+    expect(snapshotProblems({ ...blank, ledger_entry_count: "many" }, { contentHasTasks: false }, now)).toEqual(["ledger_entry_count is not a count"]);
     expect(snapshotProblems({ ...blank, ledger: [{}] }, { contentHasTasks: false }, now)).toEqual(["people is empty but the project has people"]);
     expect(snapshotProblems(blank, { contentHasTasks: false, previous: { tasks: 0, people: 2 } }, now)).toEqual(["people is empty but the project has people"]);
   });

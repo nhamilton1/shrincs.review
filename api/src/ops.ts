@@ -4,7 +4,7 @@ import type { HeldIdsResult, LeaseVerifyResult, QuotaResult } from "@shrincs/che
 import { verifyInternal } from "@shrincs/checker/internal-hmac";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
-import { readLedgerEntries } from "./ledger-reads.ts";
+import { readLedgerEntries, readLedgerWatermark } from "./ledger-reads.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
 import { appendAudit } from "./audit.ts";
@@ -203,7 +203,16 @@ export function reverseLedger(ctx: Ctx, seq: number, actor: string, requestId: s
 /** Reversals are signed entries and contribute to the same balance. */
 export const readMyLedger = Effect.fn("Ledger.mine")(function* (ctx: Ctx, person: number) {
   const entries = yield* readLedgerEntries({ person });
-  return { entries, total_centipoints: entries.reduce((s, e) => s + e.centipoints, 0), holds: [], policy_version: ctx.policy.points.version };
+  const watermark = yield* readLedgerWatermark();
+  return {
+    generated_at: iso(ctx.now()),
+    ledger_entry_count: watermark.ledger_entry_count,
+    ledger_max_seq: watermark.ledger_max_seq,
+    entries,
+    total_centipoints: entries.reduce((s, e) => s + e.centipoints, 0),
+    holds: [],
+    policy_version: ctx.policy.points.version,
+  };
 });
 
 export function myLedger(ctx: Ctx, person: number): Record<string, unknown> {

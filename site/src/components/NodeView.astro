@@ -67,7 +67,7 @@ const updated = typeof node.data.updated === "string" ? node.data.updated : "";
       status && <div><dt>Status</dt><dd><StateLabel state={status} prefix="Status" /></dd></div>
     )}
     {task && <div><dt>Task state</dt><dd><StateLabel state={task.state} prefix="Task state" /></dd></div>}
-    {task && <div><dt>Slots</dt><dd>{task.active} of {task.slots} leased, {task.fulfilled} fulfilled</dd></div>}
+    {task && <div><dt>Slots</dt><dd><span data-task-slots>{task.active} of {task.slots} leased, {task.fulfilled} fulfilled</span>{task.kind === "lead-research" && <><span class="task-status-check" data-task-status-check-wrap hidden> <button type="button" class="btn" data-task-status-check data-task-id={node.id} aria-describedby={`${node.id}-status-hint`} hidden>Check current status</button> <span class="task-status-hint" id={`${node.id}-status-hint`}>Checks this task only. No lease is created.</span></span><span class="task-status-result" id={`${node.id}-status-result`} data-task-status-result role="status" aria-live="polite"></span><noscript><span class="task-status-hint task-status-nojs"> Scripts are off, so the live check is unavailable; the task state above is from the snapshot. <a href={`/api/v1/tasks/${node.id}`}>Read the current public task status</a>.</span></noscript></>}</dd></div>}
     <slot name="fields" />
     <div><dt>Type</dt><dd>{listHref ? <a href={listHref}>{node.type}</a> : node.type}{node.data.deprecated === true && <> <span class="tag tag-warn">deprecated</span></>}</dd></div>
     {headline.map((h) => <div data-field={h.key}><dt>{h.label}</dt><dd>{ID.test(h.value) && hrefFor(h.value) ? <Ref id={h.value} /> : <span class="mono">{h.value}</span>}</dd></div>)}

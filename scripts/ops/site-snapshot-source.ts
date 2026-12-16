@@ -66,6 +66,9 @@ export function snapshotProblems(value: unknown, ctx: ShapeContext, now: number)
     !Array.isArray(value.status.components) || !Array.isArray(value.status.incidents)) out.push("status is incomplete");
   for (const k of ARRAYS) if (!Array.isArray(value[k])) out.push(`${k} is missing`);
   if (out.length) return out;
+  if ("ledger_entry_count" in value && !count(value.ledger_entry_count)) out.push("ledger_entry_count is not a count");
+  if ("ledger_max_seq" in value && value.ledger_max_seq !== null && !count(value.ledger_max_seq)) out.push("ledger_max_seq is not a count or null");
+  if (out.length) return out;
   const len = (k: (typeof ARRAYS)[number]) => (value[k] as unknown[]).length;
   if (len("tasks") === 0 && (ctx.contentHasTasks || (ctx.previous?.tasks ?? 0) > 0)) out.push("tasks is empty but the project has tasks");
   if (len("people") === 0 && (len("ledger") > 0 || len("leases") > 0 || (ctx.previous?.people ?? 0) > 0)) out.push("people is empty but the project has people");
@@ -78,6 +81,12 @@ export function snapshotProblems(value: unknown, ctx: ShapeContext, now: number)
   if (Array.isArray(value.ledger) && !value.ledger.every((e) =>
     count(e?.person) && count(e.seq) && Number.isSafeInteger(e.centipoints) && typeof e.event === "string" &&
     typeof e.subject === "string" && typeof e.at === "string" && Number.isFinite(Date.parse(e.at)))) out.push("invalid ledger entry");
+  if (!out.length && Array.isArray(value.ledger)) {
+    const ledger = value.ledger as { seq: number }[];
+    if ("ledger_entry_count" in value && value.ledger_entry_count !== ledger.length) out.push("ledger_entry_count does not match ledger");
+    const ledgerMax = ledger.length > 0 ? Math.max(...ledger.map((e) => e.seq)) : null;
+    if ("ledger_max_seq" in value && value.ledger_max_seq !== ledgerMax) out.push("ledger_max_seq does not match ledger");
+  }
   return out;
 }
 

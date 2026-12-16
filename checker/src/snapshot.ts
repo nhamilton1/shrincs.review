@@ -184,6 +184,10 @@ export interface GuardrailStats {
 export interface ApiSnapshot {
   schema: "shrincs-api-snapshot/1";
   generated_at: string;
+  /** Number of ledger entries included in this snapshot (the public ledger watermark). */
+  ledger_entry_count: number;
+  /** Highest ledger sequence number in this snapshot, or null when the ledger is empty. */
+  ledger_max_seq: number | null;
   status: SnapshotStatus;
   tasks: SnapshotTaskLive[];
   leases: SnapshotLease[];
@@ -308,6 +312,8 @@ export function emptySnapshot(now = new Date().toISOString()): ApiSnapshot {
   return {
     schema: "shrincs-api-snapshot/1",
     generated_at: now,
+    ledger_entry_count: 0,
+    ledger_max_seq: null,
     status: {
       generated_at: now,
       components: [],

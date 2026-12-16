@@ -18,6 +18,8 @@ const boardSlots = Schema.NullOr(Schema.Union([Schema.Finite, Schema.String]));
 export const PublicBoard = Schema.Struct({
   schema: Schema.Literal("shrincs-board/1"),
   generated_at: Schema.String,
+  ledger_entry_count: Schema.Int,
+  ledger_max_seq: Schema.NullOr(Schema.Int),
   tasks: Schema.Array(Schema.Struct({ id: Schema.String, state: Schema.String, slots: boardSlots, ...counts, holders })),
 });
 export interface PublicBoard extends Schema.Schema.Type<typeof PublicBoard> {}
@@ -60,9 +62,13 @@ export const readPublicBoard = Effect.fn("Board.read")(function* (ctx: Ctx) {
     id: row.id, base_state: row.base_state, slots: row.slots,
     active: row.active, fulfilled: row.fulfilled, merged: row.merged, logins: parseLogins(row.logins),
   })));
+  const watermark = yield* sql<{ ledger_entry_count: number; ledger_max_seq: number | null }>`
+    SELECT COUNT(*) AS ledger_entry_count, MAX(seq) AS ledger_max_seq FROM ledger`;
   return {
     schema: "shrincs-board/1",
     generated_at: now,
+    ledger_entry_count: watermark[0]?.ledger_entry_count ?? 0,
+    ledger_max_seq: watermark[0]?.ledger_max_seq ?? null,
     tasks: tasks.map((task) => {
       const { id, base_state, slots, active, fulfilled, logins } = task;
       if (!Number.isSafeInteger(slots)) warnProjectionMismatch("/api/v1/board");

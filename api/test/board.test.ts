@@ -43,10 +43,12 @@ describe("public board", () => {
       VALUES ('lease-secret-id', 'TASK-000001', 1, 41, 'review', '{}', ?, ?, ?, ?, 'active', ?)`,
       env.clock.now().toISOString(), env.clock.now().toISOString(), new Date(env.clock.now().getTime() + 1000).toISOString(), new Date(env.clock.now().getTime() + 60_000).toISOString(), env.clock.now().toISOString());
     const response = await env.req("GET", "/api/v1/board");
-    const body = await response.json() as { schema: string; generated_at: string; tasks: Array<Record<string, unknown>> };
+    const body = await response.json() as { schema: string; generated_at: string; ledger_entry_count: number; ledger_max_seq: number | null; tasks: Array<Record<string, unknown>> };
     const task = body.tasks.find((entry) => entry.id === "TASK-000001")!;
     expect(body.schema).toBe("shrincs-board/1");
     expect(new Date(body.generated_at).toISOString()).toBe(body.generated_at);
+    expect(body.ledger_entry_count).toBe(0);
+    expect(body.ledger_max_seq).toBeNull();
     expect(task).toEqual({ id: "TASK-000001", state: "full", slots: 1, active: 1, fulfilled: 0, holders: ["board-holder"] });
     expect(JSON.stringify(body)).not.toContain("lease-secret-id");
     expect(Object.keys(task).sort()).toEqual(["active", "fulfilled", "holders", "id", "slots", "state"]);
