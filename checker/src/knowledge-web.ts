@@ -2334,9 +2334,6 @@ export function buildLeaseKnowledgeContext(
       ...(matchedTopics[0]
         ? [{ tool: "topic_synthesis", args: { topic: matchedTopics[0].id } }]
         : [{ tool: "atlas_map", args: { stratum } }]),
-      ...(primaryTarget
-        ? [{ tool: "finding_web", args: { target: primaryTarget } }]
-        : [{ tool: "finding_web", args: { stratum } }]),
       ...(primaryTarget ? [{ tool: "context_pack", args: { target: primaryTarget } }] : []),
       { tool: "lineage_tree", args: { id: primaryTarget ?? input.taskId } },
       { tool: "duplicate_check", args: { title: "<your draft title before filing>" } },

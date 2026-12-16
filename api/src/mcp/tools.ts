@@ -514,7 +514,16 @@ export function contextPack(ctx: Ctx, a: Record<string, unknown>, boundary: stri
   if (pt) for (const x of c.entries.values()) if (x.pins.some((p) => p.path === pt?.path && (!pt?.pin || p.pin === pt.pin))) pool.set(x.id, x);
   const rank = (e: Entry) => (anchors.has(e.id) ? 0 : 1);
   const pick = (f: (e: Entry) => boolean) => [...pool.values()].filter(f).sort((x, y) => rank(x) - rank(y) || byNewest(x, y));
-  const section = (es: Entry[], map: (e: Entry) => Record<string, unknown> = (e) => brief(ctx, e, boundary)) => ({ total: es.length, items: es.slice(0, n).map(map) });
+  // For a node-ID lookup, say how each source record links to that exact node (e.g. about, cites).
+  const briefWithSourceLinks = (e: Entry) => {
+    const out = brief(ctx, e, boundary);
+    if (target && c.entries.get(target)?.kind === "node") {
+      const types = [...new Set(e.links.filter((l) => l.target === target).map((l) => l.type))].sort();
+      if (types.length > 0) out.link_types_to_target = types;
+    }
+    return out;
+  };
+  const section = (es: Entry[], map: (e: Entry) => Record<string, unknown> = briefWithSourceLinks) => ({ total: es.length, items: es.slice(0, n).map(map) });
 
   const specNodes = pick((e) => e.kind === "node" && SPC_OR_CODE(e));
   const pinnedRefs = (e: Entry) => e.pins.slice(0, 6).map((p) => {
@@ -564,8 +573,8 @@ export function contextPack(ctx: Ctx, a: Record<string, unknown>, boundary: stri
     },
     anchors: [...anchors].slice(0, 16),
     matched: searchHits.map((e) => ({ id: e.id, kind: e.kind })),
-    spec_and_code: section(specNodes, (e) => ({ ...brief(ctx, e, boundary), pinned: pinnedRefs(e) })),
-    prior_findings: section(pick((e) => e.kind === "finding"), (e) => ({ ...brief(ctx, e, boundary), facts: { finding_type: e.facts.finding_type, claimed_severity: e.facts.claimed_severity, verified_severity: e.facts.verified_severity, task: e.facts.task } })),
+    spec_and_code: section(specNodes, (e) => ({ ...briefWithSourceLinks(e), pinned: pinnedRefs(e) })),
+    prior_findings: section(pick((e) => e.kind === "finding"), (e) => ({ ...briefWithSourceLinks(e), facts: { finding_type: e.facts.finding_type, claimed_severity: e.facts.claimed_severity, verified_severity: e.facts.verified_severity, task: e.facts.task } })),
     prior_reviews: section(pick((e) => e.kind === "review" || e.kind === "decision")),
     null_results: section(pick((e) => (e.kind === "coverage" && e.state === "null-result") || e.kind === "graveyard")),
     coverage_notes: section(pick((e) => e.kind === "coverage" && e.state !== "null-result")),

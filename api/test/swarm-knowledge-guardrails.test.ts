@@ -399,7 +399,7 @@ describe("Closed-loop Knowledge Web digest synthesis tasks (replenishDigests)", 
     expect(DIGEST_FRESH).toBe("digest-fresh");
   });
 
-  it("exposes finding_web via MCP with guardrail-sanitized envelopes and includes finding_web in lease recommended_mcp_calls", () => {
+  it("exposes finding_web via MCP with guardrail-sanitized envelopes and omits it from lease recommended_mcp_calls (#41579)", () => {
     const base = loadRepo(FIXTURE);
     const repo = structuredClone(base);
     repo.nodes.push({
@@ -463,6 +463,6 @@ describe("Closed-loop Knowledge Web digest synthesis tasks (replenishDigests)", 
       { taskId: "TASK-000001", targets: ["SPC-state"], pins: ["PIN-R0-bip"], siteOrigin: "https://shrincs.review" },
       "BND-FW",
     ) as { recommended_mcp_calls: { tool: string }[] };
-    expect(kctx.recommended_mcp_calls.map((c) => c.tool)).toContain("finding_web");
+    expect(kctx.recommended_mcp_calls.map((c) => c.tool)).not.toContain("finding_web");
   });
 });

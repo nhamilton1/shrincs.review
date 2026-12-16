@@ -1148,6 +1148,45 @@ function serializeSearchItem(
 
 // ---- 1. Open Tasks Map (`GET /api/v1/tasks/map` & MCP `open_issues_map`) --------------------------
 
+/**
+ * Global dispatcher-only review workload by review kind for the Open Tasks Map: open tasks and unfilled slots at
+ * the map's generated_at. It reads only counts, omits subjects and identities, and never enters claimable totals.
+ */
+function reviewCountsForMap(ctx: Ctx, live: LiveOverlay): {
+  generated_at: string;
+  global: true;
+  dispatcher_only: true;
+  kinds: Record<string, { open_tasks: number; unfilled_slots: number }>;
+} {
+  const reviewKinds = [...new Set(ctx.policy.leases.review_kinds ?? [])].sort();
+  const kinds = Object.fromEntries(reviewKinds.map((kind) => [kind, { open_tasks: 0, unfilled_slots: 0 }]));
+  if (reviewKinds.length > 0) {
+    const rows = runSqlRead(
+      ctx.db,
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql<{ id: string; kind: string; slots: number }>`
+          SELECT id, kind, slots FROM tasks WHERE base_state = 'open' AND kind IN ${sql.in(reviewKinds)}`;
+      }),
+    );
+    for (const row of rows) {
+      const entry = kinds[row.kind];
+      if (!entry) continue;
+      const slots = Number(row.slots);
+      if (slots === UNBOUNDED) {
+        entry.open_tasks++;
+        continue;
+      }
+      const active = live.holdersByTask.get(row.id)?.length ?? 0;
+      const fulfilled = live.fulfilledByTask.get(row.id) ?? 0;
+      if (active + fulfilled >= slots) continue;
+      entry.open_tasks++;
+      entry.unfilled_slots += slots - active - fulfilled;
+    }
+  }
+  return { generated_at: live.nowIso, global: true, dispatcher_only: true, kinds };
+}
+
 export function buildOpenTasksMap(
   ctx: Ctx,
   callerInput: CallerFilterInput & { boundary?: string } = {},
@@ -1362,6 +1401,7 @@ export function buildOpenTasksMap(
         .map(([skill_track, available]) => ({ skill_track, available })),
     },
     areas,
+    review_counts: reviewCountsForMap(ctx, live),
     ...(caller.standing ? { caller_standing: caller.standing } : {}),
   };
 }
