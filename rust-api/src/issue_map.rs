@@ -293,7 +293,7 @@ fn index_task(ctx: &Ctx, row: TaskRow, meta: &RepoTaskMeta, entries: &HashMap<St
         "{} {} {} {topic_text} {} {} {} {} {}", row.id, targets.join(" "), pins.join(" "), row.kind, mission.sublayer, tool_keys.join(" "), row.skill_track, row.subject.as_deref().unwrap_or(""),
     ).to_lowercase();
     Ok(IndexedOpenTask {
-        area: mission.stratum, sublayer: mission.sublayer, topics,
+        area: mission.stratum, sublayer: mission.sublayer.into(), topics,
         anchor_target: targets.first().or(pin_keys.first()).unwrap_or(&mission.anchor_target).clone(),
         neutral_title: neutral(&t.title), neutral_excerpt: neutral(&t.excerpt), lower_title: t.title.to_lowercase(), lower_meta,
         dup_texts: t.duplicates.into_iter().filter(|x| tokens(x).len() as f64 >= min_tokens).collect(),

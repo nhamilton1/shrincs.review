@@ -124,9 +124,9 @@ pub struct MissionInput {
 #[serde(rename_all = "camelCase")]
 pub struct MissionClassification {
     pub stratum: Stratum,
-    pub sublayer: String,
+    pub sublayer: &'static str,
     /// A `MissionTier`.
-    pub mission_tier: String,
+    pub mission_tier: &'static str,
     pub anchor_target: String,
     pub anchor_targets: Vec<String>,
 }
@@ -590,7 +590,7 @@ impl<'a> Strata<'a> {
             }
         }
 
-        let mut mission_tier: &str = stratum;
+        let mut mission_tier: &'static str = stratum;
         if stratum == "auxiliary-apps" {
             let is = |list: &[String], k: &str| list.iter().any(|x| x == k);
             let other_aux = |k: &str| !is(&core_lib_keys, k) && !is(&inv_only_keys, k) && self.classify_pin_key(k, "", "") == "auxiliary-apps";
@@ -620,7 +620,7 @@ impl<'a> Strata<'a> {
         // An empty subject or ID is still one here: `??` passes over `undefined` only.
         let anchor_target = anchor_targets.first().cloned().unwrap_or_else(|| subject.or(o.id.as_deref()).unwrap_or("unanchored").to_owned());
         anchor_targets.insert(anchor_target.clone());
-        Ok(MissionClassification { stratum, sublayer: sublayer.into(), mission_tier: mission_tier.into(), anchor_target, anchor_targets: anchor_targets.into_iter().collect() })
+        Ok(MissionClassification { stratum, sublayer, mission_tier, anchor_target, anchor_targets: anchor_targets.into_iter().collect() })
     }
 }
 

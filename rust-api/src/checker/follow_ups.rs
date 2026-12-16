@@ -77,6 +77,15 @@ fn carriers(repo: &RepoContent) -> Vec<&RecordFile> {
     out
 }
 
+/// The follow-up leads of one content, derived once: `follow_up_leads(repo)`.
+pub struct FollowUpLeads(pub Vec<DerivedLead>);
+
+/// `derive_follow_ups(repo)`, kept with the content. Only its records decide the leads, so every reader of one content
+/// shares one list: the import, the snapshot, the live status and the search for a matching lead.
+pub fn follow_up_leads(repo: &RepoContent) -> Arc<FollowUpLeads> {
+    repo.memo.get(|| FollowUpLeads(derive_follow_ups(repo)))
+}
+
 /// Derive proposed leads from every merged follow-up (deterministic order: record created, record ID, index).
 pub fn derive_follow_ups(repo: &RepoContent) -> Vec<DerivedLead> {
     let mut leads: Vec<&Arc<RecordFile>> = repo.leads.iter().collect();

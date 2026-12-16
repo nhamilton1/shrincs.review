@@ -109,11 +109,11 @@ impl Db {
             let mut s = c.prepare_cached(sql)?;
             params.bind(&mut s)?;
             let (mut rows, mut out) = (s.raw_query(), vec![]);
-            // Found at the first row, as before: a statement without rows never looks for its columns.
+            // Found at the first row: a statement without rows never looks for its columns.
             let mut columns = None;
             while let Some(r) = rows.next()? {
-                let columns = match &columns { Some(c) => c, None => columns.insert(T::column_indexes(r.as_ref())?) };
-                out.push(T::from_row_at(&Row(r), columns)?);
+                let columns = match &columns { Some(c) => c, None => columns.insert(T::columns(r.as_ref())?) };
+                out.push(T::from_row(&Row(r), columns)?);
             }
             Ok(out)
         })
@@ -136,7 +136,7 @@ impl Db {
             let mut s = c.prepare_cached(sql)?;
             params.bind(&mut s)?;
             let mut rows = s.raw_query();
-            Ok(rows.next()?.map(|r| T::from_row(&Row(r))).transpose()?)
+            Ok(rows.next()?.map(|r| T::from_row(&Row(r), &T::columns(r.as_ref())?)).transpose()?)
         })
     }
     /// The first column of the first row of a `COUNT(*)` or similar; 0 without a row or for NULL.
@@ -313,26 +313,34 @@ impl<'a> AsRef<Statement<'a>> for Row<'a> {
 /// A result row. Implemented for single values, tuples (by position), `Value` (an object with every column, in order)
 /// and the structs made with `row!` (by column name).
 pub trait FromRow: Sized {
-    fn from_row(r: &Row) -> rusqlite::Result<Self>;
-    /// Where the columns of a `row!` struct are in the result, in the order of its fields. Looking a column up by name
-    /// compares it with every column of the statement, so `Db::all` does it once per statement, not once per row.
-    fn column_indexes(_statement: &Statement) -> rusqlite::Result<Vec<usize>> {
-        Ok(vec![])
-    }
-    /// `from_row` with the answer of `column_indexes` for the statement of this row.
-    fn from_row_at(r: &Row, _column_indexes: &[usize]) -> rusqlite::Result<Self> {
-        Self::from_row(r)
-    }
+    /// What is worked out once per statement and then used for each of its rows: for a `row!` struct, where its columns
+    /// are in the result. Looking a column up by name compares it with every column of the statement, which for each field
+    /// of each row was a visible part of every large read. `()` for a type that reads by position.
+    type Columns;
+    fn columns(statement: &Statement) -> rusqlite::Result<Self::Columns>;
+    /// `columns`: the answer of `Self::columns` for the statement of this row.
+    fn from_row(r: &Row, columns: &Self::Columns) -> rusqlite::Result<Self>;
+}
+
+/// The two items of a `FromRow` that reads by position or by name on its own: nothing is worked out per statement.
+#[macro_export]
+macro_rules! no_columns {
+    () => {
+        type Columns = ();
+        fn columns(_: &rusqlite::Statement) -> rusqlite::Result<()> {
+            Ok(())
+        }
+    };
 }
 
 macro_rules! single {
-    ($($t:ty),*) => { $(impl FromRow for $t { fn from_row(r: &Row) -> rusqlite::Result<Self> { r.get(0) } })* };
+    ($($t:ty),*) => { $(impl FromRow for $t { no_columns!(); fn from_row(r: &Row, (): &()) -> rusqlite::Result<Self> { r.get(0) } })* };
 }
 single!(i64, f64, String, Option<i64>, Option<f64>, Option<String>);
 
 macro_rules! tuple {
     ($($t:ident $i:tt),*) => {
-        impl<$($t: FromSql),*> FromRow for ($($t,)*) { fn from_row(r: &Row) -> rusqlite::Result<Self> { Ok(($(r.get($i)?,)*)) } }
+        impl<$($t: FromSql),*> FromRow for ($($t,)*) { no_columns!(); fn from_row(r: &Row, (): &()) -> rusqlite::Result<Self> { Ok(($(r.get($i)?,)*)) } }
     };
 }
 tuple!(A 0, B 1);
@@ -344,7 +352,8 @@ tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6);
 tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 
 impl FromRow for Value {
-    fn from_row(r: &Row) -> rusqlite::Result<Self> {
+    no_columns!();
+    fn from_row(r: &Row, (): &()) -> rusqlite::Result<Self> {
         let s = r.as_ref();
         let mut o = Map::with_capacity(s.column_count());
         for i in 0..s.column_count() {
@@ -375,16 +384,14 @@ macro_rules! row {
         #[serde(default)]
         $v struct $name { $($(#[$fm])* $fv $f: $t),* }
         impl $crate::db::FromRow for $name {
-            fn from_row(r: &$crate::db::Row) -> rusqlite::Result<Self> {
-                Ok(Self { $($f: r.get(stringify!($f).trim_start_matches("r#"))?),* })
+            // One index per field, in the order of the fields: the destructuring below fails to compile otherwise.
+            type Columns = [usize; [$(stringify!($f)),*].len()];
+            fn columns(statement: &rusqlite::Statement) -> rusqlite::Result<Self::Columns> {
+                Ok([$(statement.column_index(stringify!($f).trim_start_matches("r#"))?),*])
             }
-            fn column_indexes(statement: &rusqlite::Statement) -> rusqlite::Result<Vec<usize>> {
-                [$(stringify!($f).trim_start_matches("r#")),*].into_iter().map(|name| statement.column_index(name)).collect()
-            }
-            fn from_row_at(r: &$crate::db::Row, column_indexes: &[usize]) -> rusqlite::Result<Self> {
-                // Fields are read in the order they are written, which is the order of `column_indexes`.
-                let mut at = column_indexes.iter().copied();
-                Ok(Self { $($f: r.get(at.next().expect("row!: one column index per field"))?),* })
+            fn from_row(r: &$crate::db::Row, columns: &Self::Columns) -> rusqlite::Result<Self> {
+                let [$($f),*] = *columns;
+                Ok(Self { $($f: r.get($f)?),* })
             }
         }
     )* };

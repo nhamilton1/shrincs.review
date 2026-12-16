@@ -53,7 +53,8 @@ const SUMMARY_COLUMNS: &str = "id, base_state, slots, flagged, backlog, kind, ti
 const CATALOG_COLUMNS: &str = "id, base_state, slots, flagged, backlog, kind, title, skill_track, min_tier, priority, targets, synthetic, subject, tools, points_basis, baseline, available_at, path";
 
 impl FromRow for CatalogRow {
-    fn from_row(r: &crate::db::Row) -> rusqlite::Result<CatalogRow> {
+    crate::no_columns!();
+    fn from_row(r: &crate::db::Row, (): &()) -> rusqlite::Result<CatalogRow> {
         let (slots, priority) = (r.get::<_, Loose>(2)?, r.get::<_, Loose>(9)?);
         let mut task = TaskRow {
             id: r.get(0)?, base_state: r.get(1)?, slots: slots.slots(), flagged: r.get(3)?, backlog: r.get(4)?, kind: r.get(5)?, title: r.get(6)?, skill_track: r.get(7)?,

@@ -395,7 +395,7 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
                 policy,
                 policy.at(&["points"]),
             )?;
-            if matches!(cls.mission_tier.as_str(), "auxiliary-apps" | "inventory-only") {
+            if matches!(cls.mission_tier, "auxiliary-apps" | "inventory-only") {
                 issues.push(err(
                     file_path,
                     "finding.unsolicited-aux-informational",

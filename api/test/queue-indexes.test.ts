@@ -32,6 +32,26 @@ describe("work-queue indexes (v9)", () => {
   }
 });
 
+describe("tasks of one subject during an import (v26)", () => {
+  // The statements of tasks.ts (synthesize's decided findings, closeSubjectReviewTasks) with literals in place of
+  // parameters. The index on open tasks (migration v26) must not be chosen: SQLite then reads every open task once for
+  // each decided finding or subject, which was most of the time an import held the writer.
+  const cases: [string, string, string][] = [
+    ["decided finding", "SELECT id FROM tasks WHERE synthetic = 1 AND subject IN ('F','F#escalation') AND subject IS NOT NULL AND +base_state = 'open' ORDER BY id", "tasks_subject_only"],
+    ["closeSubjectReviewTasks", "SELECT id FROM tasks WHERE synthetic = 1 AND kind IN ('object-review','statement-check') AND subject = 'S' AND +base_state = 'open'", "tasks_subject"],
+  ];
+  for (const [name, sql, index] of cases) {
+    it(`${name} searches ${index}`, () => {
+      const p = plan(sql);
+      expect(p).toMatch(new RegExp(`SEARCH tasks USING (COVERING )?INDEX ${index}\\b`));
+      expect(p).not.toContain("tasks_base_state_id");
+    });
+  }
+  it("is what the plain form of the statement would not do", () => {
+    expect(plan("SELECT id FROM tasks WHERE synthetic = 1 AND subject IN ('F','F#escalation') AND base_state = 'open'")).toContain("tasks_base_state_id");
+  });
+});
+
 describe("advisory queues in /me/attention", () => {
   it("returns the newest items per kind with the full count, and none for lease preflight", async () => {
     const env = makeEnv({ policy: LEGACY_POLICY });

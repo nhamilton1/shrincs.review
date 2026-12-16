@@ -4,7 +4,7 @@ use crate::attestations::{all_execution_attestations, replay_execution_attestati
 use crate::mirror_feedback::mirror_snapshot_data;
 use crate::{
     audit::{AuditRow, all_audit, audit_tail, verify_chain}, autoreview::{all_designations, replay_auto_review},
-    checker::{loader::read_content, follow_ups::{DerivedLead, derive_follow_ups, follow_up_views}, minisign::{MinisignKey, effective_keyring, minisign_verify_keyring, protocol_date}, model::RepoContent},
+    checker::{loader::read_content, follow_ups::{FollowUpLeads, follow_up_leads, follow_up_views}, minisign::{MinisignKey, effective_keyring, minisign_verify_keyring, protocol_date}, model::RepoContent},
     context::Ctx, controls::{mode, pauses}, db::{Args, FromRow, bind, number}, graveyard_mission::{MISALIGNMENT_SUFFIX, replay_graveyard_mission_audit, restore_misalignment_task},
     guardrail::guardrail_stats, implementers::{FOCUS_SUFFIX, FOCUS_SYNTHESIS_SUFFIX, QUESTION_OP, QUESTION_SUFFIX, SECOND_LOOK_SUFFIX, restore_ask_task, restore_focus_synthesis_task, restore_second_look, snapshot_section}, js::{self, Utf8}, leases::{LeaseRow, lease_fields},
     ledger_reads::read_ledger_entries, people::{PersonRow, public_person}, questions::{QUEUE_OP, REVIEW_OP, question_views},
@@ -178,10 +178,8 @@ pub fn status_object(ctx: &Ctx) -> Res<Value> {
 }
 
 /// The follow-ups of one content. Only its records decide them, so they are derived once and not for each snapshot.
-pub struct FollowUps(pub Vec<DerivedLead>);
-
-pub fn follow_ups(repo: &RepoContent) -> Arc<FollowUps> {
-    repo.memo.get(|| FollowUps(derive_follow_ups(repo)))
+pub fn follow_ups(repo: &RepoContent) -> Arc<FollowUpLeads> {
+    follow_up_leads(repo)
 }
 
 /// The follow-ups enveloped, or only those that `target` carries or that aim at it. `boundary`: None draws one, when there is content.
@@ -220,7 +218,8 @@ struct PublicLease {
     login: Option<String>,
 }
 impl FromRow for PublicLease {
-    fn from_row(r: &crate::db::Row) -> rusqlite::Result<PublicLease> {
+    crate::no_columns!();
+    fn from_row(r: &crate::db::Row, (): &()) -> rusqlite::Result<PublicLease> {
         Ok(PublicLease {
             lease: LeaseRow {
                 id: r.get(0)?, task: r.get(1)?, slot: r.get(2)?, holder: r.get(3)?, kind: r.get(4)?, agent: r.get(5)?, issued_at: r.get(6)?, last_heartbeat_at: r.get(7)?,

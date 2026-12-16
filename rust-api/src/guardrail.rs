@@ -288,7 +288,8 @@ fn read_declared_ends(ctx: &Ctx) -> Res<DeclaredEnds> {
 
 struct AnyModel(AnyCell);
 impl FromRow for AnyModel {
-    fn from_row(r: &Row) -> rusqlite::Result<AnyModel> { r.get(0).map(AnyModel) }
+    crate::no_columns!();
+    fn from_row(r: &Row, (): &()) -> rusqlite::Result<AnyModel> { r.get(0).map(AnyModel) }
 }
 
 /// How often leases ended with a guardrail release, by task kind and declared model (public). One grouped query

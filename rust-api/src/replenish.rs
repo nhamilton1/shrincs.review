@@ -12,7 +12,7 @@ use crate::mirror_feedback::mirror_learning_index;
 use crate::{
     audit::{AuditInput, append_audit}, autoreview::designations_fingerprint,
     checker::{
-        follow_ups::{derive_follow_ups, follow_up_policy, similar},
+        follow_ups::{follow_up_leads, follow_up_policy, similar},
         knowledge_web::{BuildAtlasOptions, DigestShardPlan, KnowledgeAtlas, WebRecordInput, build_knowledge_atlas, compute_inputs_merkle_root, plan_digest_shards, record_content_sha256},
         model::{RecordFile, RepoContent},
         replenish::{Area, AreaMention, ReplenishPolicy, batch_pay, pick_area, plain_question_issue, rank_areas, replenish_policy, sourcing_tasks_needed},
@@ -705,7 +705,7 @@ pub fn sourced_duplicate_of(ctx: &Ctx, title: &str, question: &str) -> Res<Optio
     if let Some(r) = record {
         return Ok(Some(r.id().to_owned()));
     }
-    Ok(derive_follow_ups(repo).into_iter().find(|d| hit(Some(&d.title)) || hit(Some(&d.question))).map(|d| d.id))
+    Ok(follow_up_leads(repo).0.iter().find(|d| hit(Some(&d.title)) || hit(Some(&d.question))).map(|d| d.id.clone()))
 }
 
 /// How many questions the task still asks for; refused when the batch is already full. Call inside the storing transaction.

@@ -5,7 +5,7 @@ use crate::{
     checker::{
         campaigns::{bypass_window_campaign_ids, campaign_by_id},
         derive::{ById, CountedReview, DeriveContext, ReviewerInfo, classify_reviews, derive_finding, derive_node_status},
-        knowledge_web::record_content_sha256, follow_ups::{DerivedLead, FOLLOW_UP_SUBJECT_PREFIX, auto_task_follow_ups, derive_follow_ups, follow_up_policy}, ids::GENERATED_TASK_ID_FLOOR, model::{RecordFile, RepoContent},
+        knowledge_web::record_content_sha256, follow_ups::{FOLLOW_UP_SUBJECT_PREFIX, auto_task_follow_ups, follow_up_leads, follow_up_policy}, ids::GENERATED_TASK_ID_FLOOR, model::{RecordFile, RepoContent},
         policy::Policy,
         schema::is_lead_auto_id,
     },
@@ -238,19 +238,13 @@ impl AnswerIndex {
     }
 }
 
-/// The follow-up leads that the records of a content ask for, derived once per content.
-struct DerivedFollowUps(Vec<DerivedLead>);
-
-fn derived_follow_ups(repo: &RepoContent) -> Arc<DerivedFollowUps> {
-    repo.memo.get(|| DerivedFollowUps(derive_follow_ups(repo)))
-}
-
 /// Builds, before a content import takes the writer, what the import needs from `repo` and `policy` alone: the mission
 /// classifications for ledger settlement and the indexes of answers, repo tasks and follow-up leads. Each is kept with the
 /// content (`repo.memo`) and was built on first use inside the import before, while every other write waited. Nothing here
 /// reads the database or the clock, so an import gives the same rows with or without this call.
 pub fn prepare_content_for_import(repo: &RepoContent, policy: &Policy) {
     crate::checker::points::prepare_mission_classifications(repo, policy);
+    crate::checker::derive::superseding_records(repo);
     repo.memo.get(|| AnswerIndex::build(repo));
     repo_task_meta(repo);
     follow_up_texts(repo);
@@ -282,7 +276,7 @@ struct FollowUpTexts(HashMap<String, Vec<String>>);
 
 fn follow_up_texts(repo: &RepoContent) -> Arc<FollowUpTexts> {
     repo.memo.get(|| FollowUpTexts(
-        derived_follow_ups(repo).0.iter().map(|d| (d.id.clone(), [&d.title, &d.question].into_iter().filter(|s| !s.is_empty()).cloned().collect())).collect(),
+        follow_up_leads(repo).0.iter().map(|d| (d.id.clone(), [&d.title, &d.question].into_iter().filter(|s| !s.is_empty()).cloned().collect())).collect(),
     ))
 }
 
@@ -1848,7 +1842,9 @@ fn retire_superseded_finding_rounds(ctx: &Ctx, finding: &str, current: i64, open
 }
 
 fn subject_review_tasks(ctx: &Ctx, subject: &str, state: &str) -> Res<Vec<String>> {
-    ctx.db.all(&format!("SELECT id FROM tasks WHERE synthetic = 1 AND kind IN {OBJECT_REVIEW_KINDS_SQL} AND subject = ? AND base_state = ?"), [subject, state])
+    // By kind and subject, never by state (`+`): SQLite plans again with the bound value, and for "open" it chose the index
+    // on open tasks (migration v26) and read every open task for each subject. The plan is pinned in tests/import_prepared.rs.
+    ctx.db.all(&format!("SELECT id FROM tasks WHERE synthetic = 1 AND kind IN {OBJECT_REVIEW_KINDS_SQL} AND subject = ? AND +base_state = ?"), [subject, state])
 }
 
 /// Close the open review task of a node or graveyard record that needs no more reviews, so its free slots are no
@@ -1902,7 +1898,7 @@ struct FollowUpMeta<'a> {
 /// claim it (`independence:own-question` in eligible_for). Promoted or vanished follow-ups close their open task.
 fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64> {
     let pol = follow_up_policy(&ctx.policy);
-    let derived = derived_follow_ups(repo);
+    let derived = follow_up_leads(repo);
     let all = &derived.0;
     let campaigns = campaign_by_id(&repo.campaigns);
     let fan_out = |c: &'_ Value, k: &str| c.get("fan_out").and_then(|f| f.get(k)).cloned();

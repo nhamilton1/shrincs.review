@@ -2,7 +2,7 @@
 //! Memoized for 2 seconds so rapid browser polling (every 3-5 s across tabs) stays cheap, while remaining strictly public
 //! (never reads sessions, operator_audit, implementer_reservations, report notes, or raw errors).
 use crate::{
-    autoreview::{DEFAULT_MAX_IN_FLIGHT, limits, runtime}, bugreport::BUGS_PER_DAY, checker::{derive::derive_all, follow_ups::derive_follow_ups, model::{RecordFile, RepoContent}}, context::Ctx,
+    autoreview::{DEFAULT_MAX_IN_FLIGHT, limits, runtime}, bugreport::BUGS_PER_DAY, checker::{derive::derive_all, follow_ups::follow_up_leads, model::{RecordFile, RepoContent}}, context::Ctx,
     controls::{mode, pauses}, db::{Args, FromRow}, internal::queue_snapshot, js, leases::{LeaseRow, effective_last_heartbeat_at, stuck_state}, questions::queue_policy, release::release_version, snapshot::protocol_info,
     task_catalog::Loose, tasks::{all_merged_slots, all_slot_counts, derive_ctx, live_state}, util::{DAY, HOUR, MIN, Ms, Res, iso}, window::{task_window, window_status},
 };
@@ -96,7 +96,7 @@ fn authors(repo: &RepoContent) -> HashSet<u64> {
     for b in &repo.findings {
         std::iter::once(&b.finding).chain(&b.reviews).chain(&b.decisions).for_each(|r| collect(r));
     }
-    out.extend(derive_follow_ups(repo).iter().flat_map(|f| &f.credited).map(|id| key_of(*id as f64)));
+    out.extend(follow_up_leads(repo).0.iter().flat_map(|f| &f.credited).map(|id| key_of(*id as f64)));
     out
 }
 
@@ -110,7 +110,8 @@ struct TaskState {
     slots: Loose,
 }
 impl FromRow for TaskState {
-    fn from_row(r: &crate::db::Row) -> rusqlite::Result<TaskState> {
+    crate::no_columns!();
+    fn from_row(r: &crate::db::Row, (): &()) -> rusqlite::Result<TaskState> {
         Ok(TaskState { id: r.get(0)?, kind: r.get(1)?, synthetic: r.get(2)?, base_state: r.get(3)?, path: r.get(4)?, backlog: r.get(5)?, slots: r.get(6)? })
     }
 }
@@ -344,8 +345,13 @@ struct ActiveLease {
     outage_grace_at: Option<String>,
 }
 impl FromRow for ActiveLease {
-    fn from_row(r: &crate::db::Row) -> rusqlite::Result<ActiveLease> {
-        Ok(ActiveLease { lease: LeaseRow::from_row(r)?, login: r.get("holder_login")?, submitted: r.get("has_sub")?, outage_grace_at: r.get("outage_grace_at")? })
+    /// The columns of the lease, then `holder_login`, `has_sub` and `outage_grace_at`.
+    type Columns = (<LeaseRow as FromRow>::Columns, [usize; 3]);
+    fn columns(s: &rusqlite::Statement) -> rusqlite::Result<Self::Columns> {
+        Ok((LeaseRow::columns(s)?, [s.column_index("holder_login")?, s.column_index("has_sub")?, s.column_index("outage_grace_at")?]))
+    }
+    fn from_row(r: &crate::db::Row, (lease, [login, submitted, outage_grace_at]): &Self::Columns) -> rusqlite::Result<ActiveLease> {
+        Ok(ActiveLease { lease: LeaseRow::from_row(r, lease)?, login: r.get(*login)?, submitted: r.get(*submitted)?, outage_grace_at: r.get(*outage_grace_at)? })
     }
 }
 

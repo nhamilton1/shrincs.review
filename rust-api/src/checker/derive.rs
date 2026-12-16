@@ -967,6 +967,15 @@ fn supersedes(n: &RecordFile) -> impl Iterator<Item = &str> {
         .filter_map(|l| l.get("target")?.as_str())
 }
 
+/// The nodes and graveyard records of one content that declare a `supersedes` link to another record, in their order.
+pub struct SupersedingRecords(Vec<Arc<RecordFile>>);
+
+/// Found once per content: every ledger settlement asked each of tens of thousands of records for its links again, while
+/// it held the writer, to find the few that have such a link.
+pub fn superseding_records(repo: &RepoContent) -> Arc<SupersedingRecords> {
+    repo.memo.get(|| SupersedingRecords(repo.nodes.iter().chain(&repo.graveyard).filter(|n| supersedes(n).any(|t| t != n.id())).cloned().collect()))
+}
+
 /// Supersession: `supersedes` links (declared on the newer node) deprecate their targets (§11.2).
 /// When `dctx` is supplied, only nodes whose own unsuperseded derived status is "accepted" can deprecate targets
 /// (and mutual/cyclic supersession claims never deprecate an already-accepted node via an unaccepted or cyclic peer).
@@ -976,7 +985,8 @@ pub fn supersessions(repo: &RepoContent, dctx: Option<&DeriveContext>) -> Res<In
     // Only a node that declares a `supersedes` link can deprecate anything, so only those are read and need a derived
     // status (the graveyard alone holds ~24k records, almost none with such a link).
     let records = || repo.nodes.iter().chain(&repo.graveyard);
-    let declaring: Vec<&Arc<RecordFile>> = records().filter(|n| supersedes(n).any(|t| t != n.id())).collect();
+    let declaring = superseding_records(repo);
+    let declaring: Vec<&Arc<RecordFile>> = declaring.0.iter().collect();
     let mut m: IndexMap<String, Vec<String>> = IndexMap::new();
     if declaring.is_empty() {
         return Ok(m);

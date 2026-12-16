@@ -50,6 +50,45 @@ fn a_prepared_import_writes_the_same_rows() {
     assert_eq!(rows_after_import(&root, Some(&other)).1, unprepared);
 }
 
+/// The statements of tasks.rs that read the tasks of one subject during an import, as they are there. The index on open
+/// tasks (migration v26) must not be chosen: SQLite then reads every open task once for each decided finding or subject,
+/// which was four fifths of the time an import held the writer.
+#[test]
+fn the_tasks_of_a_subject_are_found_by_subject() {
+    let db = shrincs_api::db::open_db(None).unwrap();
+    let db = Db::hold(&db);
+    let plan = |sql: &str, params: &[&str]| {
+        let rows = db.all::<(i64, i64, i64, String)>(&format!("EXPLAIN QUERY PLAN {sql}"), shrincs_api::db::params_from_iter(params.iter().copied())).unwrap();
+        rows.into_iter().map(|r| r.3).collect::<Vec<_>>().join(" | ")
+    };
+    let decided = plan("SELECT id FROM tasks WHERE synthetic = 1 AND subject IN (?,?) AND subject IS NOT NULL AND +base_state = 'open' ORDER BY id", &["F", "F#escalation"]);
+    assert!(decided.contains("INDEX tasks_subject_only") && !decided.contains("tasks_base_state_id"), "{decided}");
+    let of_subject = plan("SELECT id FROM tasks WHERE synthetic = 1 AND kind IN ('object-review', 'statement-check') AND subject = ? AND +base_state = ?", &["S", "open"]);
+    assert!(of_subject.contains("INDEX tasks_subject") && !of_subject.contains("tasks_base_state_id"), "{of_subject}");
+    // What the plain form of the first statement does.
+    let plain = plan("SELECT id FROM tasks WHERE synthetic = 1 AND subject IN (?,?) AND base_state = 'open'", &["F", "F#escalation"]);
+    assert!(plain.contains("tasks_base_state_id"), "{plain}");
+}
+
+shrincs_api::row! {
+    #[derive(PartialEq)]
+    struct NamedColumns { second: i64, first: String }
+}
+
+/// A `row!` struct finds its columns by name once per statement, wherever they are in the result.
+#[test]
+fn a_row_struct_reads_its_columns_by_name() {
+    let db = shrincs_api::db::open_db(None).unwrap();
+    let db = Db::hold(&db);
+    let want = NamedColumns { second: 2, first: "x".into() };
+    assert_eq!(db.all::<NamedColumns>("SELECT 'x' AS first, 0 AS other, 2 AS second UNION ALL SELECT 'x', 0, 2", []).unwrap(), [want.clone(), want.clone()]);
+    assert_eq!(db.get::<NamedColumns>("SELECT 2 AS second, 'x' AS first", []).unwrap(), Some(want));
+    // A column that is not there is an error at the first row, and none without a row.
+    assert!(db.all::<NamedColumns>("SELECT 2 AS second", []).is_err());
+    assert!(db.get::<NamedColumns>("SELECT 2 AS second", []).is_err());
+    assert_eq!(db.all::<NamedColumns>("SELECT 2 AS second WHERE 0", []).unwrap(), []);
+}
+
 #[test]
 fn enrolling_again_writes_only_what_changed() {
     let tmp = Temp::new();
