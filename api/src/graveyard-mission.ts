@@ -1321,12 +1321,17 @@ export function verifyMisalignment(ctx: Ctx, person: number, misId: string, body
     if (!["confirm", "confirmed", "refute", "refuted", "guardrail"].includes(rawVerdict)) {
       throw new ApiError("invalid-input", 'verdict: "confirm" | "refute" | "guardrail"');
     }
+    const normalizedVerdict: "confirm" | "refute" | "guardrail" =
+      rawVerdict === "guardrail" ? "guardrail" : rawVerdict.startsWith("confirm") ? "confirm" : "refute";
 
     const existingCheck = queryOne<MisalignmentCheckRow>(
       ctx.db,
       (sql) => sql`SELECT * FROM misalignment_checks WHERE lease_id = ${l.id}`,
     );
     if (existingCheck) {
+      if (existingCheck.outcome !== normalizedVerdict) {
+        throw new ApiError("invalid-input", `lease-${l.state}: already recorded ${existingCheck.outcome}`);
+      }
       return {
         misalignment: misalignmentPublicView(
           ctx,

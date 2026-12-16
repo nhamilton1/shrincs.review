@@ -756,8 +756,16 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
       return manual(reason, "nothing was written to GitHub; the reporter broker or GitHub did not answer, so file this report by hand");
     }
     const { outcome, issue } = result.success;
+    const commentSkipped = result.success.outcome === "plus-one" && result.success.comment === null;
     // Retry only local settlement. Keep the reservation and return the known GitHub result on failure.
-    yield* Effect.try(() => record(outcome, issue.url)).pipe(
+    // Skipped +1s posted no comment, so leave issue_url NULL so they do not consume the daily +1 comment budget.
+    yield* Effect.try(() =>
+      record(
+        outcome,
+        commentSkipped ? null : issue.url,
+        commentSkipped ? { duplicate_of: issue.url, comment_skipped: true } : {},
+      ),
+    ).pipe(
       Effect.retry({ times: 1 }),
       Effect.catch(() => Effect.sync(() => console.error(`ALERT bug-report-record-failed: ${id} (${outcome}, issue ${issue.number})`))),
     );

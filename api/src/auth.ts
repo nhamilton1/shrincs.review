@@ -452,6 +452,22 @@ export function refreshSession(ctx: Ctx, refreshToken: string, requestId: string
       );
       // Only once, and only while the tokens it hands back are still the session's current ones (not rotated again).
       if (replay.replays === 0 && s && !s.revoked_at && body.refresh_token && s.refresh_hash === sha256(body.refresh_token) && s.access_hash === sha256(body.access_token)) {
+        if (!s.refresh_expires || s.refresh_expires <= iso(now)) {
+          tokenReplay.delete(key);
+          throw new ApiError("unauthenticated", "refresh-token-expired");
+        }
+        const personRow = runSqlRead(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{ suspended_reason: string | null }>`SELECT suspended_reason FROM people WHERE id = ${s.person}`;
+            return rows[0];
+          }),
+        );
+        if (personRow?.suspended_reason) {
+          tokenReplay.delete(key);
+          throw new ApiError("unauthenticated", "account-suspended");
+        }
         replay.replays++;
         return body;
       }

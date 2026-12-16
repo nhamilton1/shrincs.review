@@ -1788,9 +1788,13 @@ export function confirmReservation(ctx: Ctx, person: number, body: Record<string
       }),
     );
     if (!res) throw new ApiError("invalid-input", `not-found: ${resId}`, undefined, 404);
-    if (res.state === "confirmed" && res.lease_id) {
-      const existing = leaseRow(ctx, res.lease_id);
-      if (existing) return existing;
+    if (res.state === "confirmed") {
+      const existing = res.lease_id ? leaseRow(ctx, res.lease_id) : undefined;
+      if (existing && existing.state === "active") return existing;
+      throw new ApiError(
+        "task-not-open",
+        existing ? `reservation-already-confirmed: lease-${existing.state}` : "reservation-already-confirmed",
+      );
     }
     if (res.state === "cancelled") throw new ApiError("task-not-open", "reservation-cancelled");
     if (res.state === "expired" || res.expires_at <= nowIso) {
