@@ -135,7 +135,7 @@ export const loadApiConfig = Effect.gen(function* () {
         // A synced checkout becomes the next boot root. Check both files before publishing it.
         validateProject: (root: string) => readProject(root).pipe(Effect.andThen(readKeyring(root)), Effect.asVoid),
       },
-      minGapMs: Math.max(0, (yield* syncSeconds("CONTENT_SYNC_MIN_GAP_SECONDS")) ?? 120) * 1000,
+      minGapMs: Math.max(0, (yield* syncSeconds("CONTENT_SYNC_MIN_GAP_SECONDS")) ?? 300) * 1000,
       intervalSeconds: yield* syncSeconds("CONTENT_SYNC_INTERVAL_SECONDS"),
     } : undefined,
     autoReview: yield* reviewConfig,
