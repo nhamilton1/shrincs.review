@@ -250,11 +250,14 @@ describe("shrincs-gate", () => {
       contents: {}, lease: { status: "none" },
     });
     const unverified = evaluateGate({ ...p, author: { ...p.author, unverified: true } }, policy);
-    expect(unverified.reasons).toContain("lease-unverified");
-    expect(unverified.labels.add).toContain("hygiene:lease-unverified");
+    expect(unverified.reasons).toContain("author-unverified");
+    expect(unverified.reasons).not.toContain("lease-unverified");
+    expect(unverified.labels.add).toContain("hygiene:author-unverified");
+    expect(unverified.labels.add).not.toContain("hygiene:lease-unverified");
     expect(unverified.close).toBeNull();
     const verified = evaluateGate(p, policy);
-    expect(verified.reasons).not.toContain("lease-unverified");
+    expect(verified.reasons).not.toContain("author-unverified");
+    expect(verified.labels.remove).toContain("hygiene:author-unverified");
     expect(verified.labels.remove).toContain("hygiene:lease-unverified");
   });
   describe("approvals on tasks/, leads/ and baseline/ by launch switch (owner decision 2026-12-12)", () => {

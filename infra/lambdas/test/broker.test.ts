@@ -239,6 +239,11 @@ describe("broker", () => {
     expect(f.requests).toHaveLength(2);
     expect(JSON.parse(f.requests[0]!.body)).toEqual({ repositories: ["shrincs.review"], permissions: { issues: "read", pull_requests: "read" } });
     expect(Object.fromEntries(f.requests[1]!.url.searchParams)).toEqual({ state: "open", labels: "hygiene:lease-unverified", page: "10", per_page: "100" });
+    await expect(broker.handle({ action: "list-author-unverified", page: 2 })).resolves.toStrictEqual({
+      issues: [{ number: 3, pull_request: true }, { number: 5, pull_request: false }],
+    });
+    expect(f.requests).toHaveLength(3);
+    expect(Object.fromEntries(f.requests[2]!.url.searchParams)).toEqual({ state: "open", labels: "hygiene:author-unverified", page: "2", per_page: "100" });
   });
 
   it("refuses an over-scoped resync token before listing issues", async () => {

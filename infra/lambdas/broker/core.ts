@@ -25,8 +25,9 @@ export const JWT_LIFETIME_S = 9 * 60;
 export const JWT_REUSE_MARGIN_MS = 60_000;
 /** At most this many redeliveries per reconciler call (GitHub API budget, REQ-762). */
 export const MAX_REDELIVER = 25;
-/** The only label the reconciler broker lists, and the fixed read-only scope it uses for that (ADR 5061). */
+/** The labels the reconciler broker lists, and the fixed read-only scope it uses for that (ADR 5061). */
 export const RESYNC_LABEL = "hygiene:lease-unverified";
+export const AUTHOR_UNVERIFIED_LABEL = "hygiene:author-unverified";
 export const RESYNC_SCOPE: Record<string, "read"> = { issues: "read", pull_requests: "read" };
 /** Maximum GitHub issues page accepted by `list-lease-unverified` (10 × 100 = 1,000 issues). */
 export const MAX_ISSUE_PAGES = 10;
@@ -173,8 +174,9 @@ export class Broker {
     let job: Effect.Effect<DeliveriesResult | RedeliverResult | UnverifiedResult, Cause.UnknownError>;
     if (action === "list-deliveries") job = this.listDeliveries(event);
     else if (action === "redeliver") job = this.redeliver(event);
-    else if (action === "list-lease-unverified") job = this.listLeaseUnverified(event);
-    else throw new BrokerRequestError("reconciler broker supports only list-deliveries, redeliver and list-lease-unverified");
+    else if (action === "list-lease-unverified") job = this.listUnverified(event, RESYNC_LABEL);
+    else if (action === "list-author-unverified") job = this.listUnverified(event, AUTHOR_UNVERIFIED_LABEL);
+    else throw new BrokerRequestError("reconciler broker supports only list-deliveries, redeliver, list-lease-unverified and list-author-unverified");
     // Restore the original Promise rejection, including its identity, at the caller boundary.
     return Effect.runPromise(Effect.mapError(job, (error) => error.cause));
   }
@@ -199,13 +201,13 @@ export class Broker {
     return value;
   }
 
-  /** Open issues/PRs labelled RESYNC_LABEL, one page; the read-only token never leaves the broker. */
-  private listLeaseUnverified(event: BrokerEvent) {
+  /** Open issues/PRs with one of the fixed resync labels, one page; the read-only token never leaves the broker. */
+  private listUnverified(event: BrokerEvent, label: string) {
     const int = (v: unknown, d: number, max: number) => (typeof v === "number" && Number.isSafeInteger(v) && v >= 1 ? Math.min(v, max) : d);
     return Effect.gen({ self: this }, function* () {
       const t = yield* Effect.tryPromise(() => this.mint(RESYNC_SCOPE));
       const gh = new GitHubClient({ tokens: new StaticTokenSource(t.token), repo: this.config.contentRepo, baseUrl: this.config.apiBase, fetch: this.deps.fetch, sleep: this.deps.sleep, budget: 10, maxWaitMs: 10_000 });
-      const q = { state: "open", labels: RESYNC_LABEL, per_page: int(event?.per_page, 100, 100), page: int(event?.page, 1, MAX_ISSUE_PAGES) };
+      const q = { state: "open", labels: label, per_page: int(event?.per_page, 100, 100), page: int(event?.page, 1, MAX_ISSUE_PAGES) };
       const r = yield* Effect.tryPromise(() => gh.request<{ number: number; pull_request?: unknown }[]>("GET", `/repos/${this.config.contentRepo}/issues`, { query: q }));
       return { issues: (Array.isArray(r.data) ? r.data : []).filter((i) => Number.isSafeInteger(i?.number)).map((i) => ({ number: i.number, pull_request: !!i.pull_request })) };
     });

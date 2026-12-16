@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import { isWaitOnlyDecision } from "./gate.ts";
 import { evaluatePrEffect, type HygieneDeps } from "./handler.ts";
 
 export const TRAIN_VERDICT_KIND = "train.verdict";
@@ -96,7 +97,11 @@ export const trainVerdictEffect = Effect.fn("TrainVerdict.evaluate")(function* (
         Effect.map(({ pr, decision }): TrainVerdict =>
           pr.head_sha !== p.head_sha
             ? { ...p, conclusion: "failure", reasons: ["head-moved"] }
-            : { ...p, conclusion: decision.conclusion, reasons: [...decision.reasons] },
+            : isWaitOnlyDecision(decision)
+              // Waiting on approvals or on verification (including a green gate with lease-unverified/author-unverified)
+              // is retryable: the train parks it and retries, never pushes or closes it as a failure.
+              ? { ...p, conclusion: "unavailable", reasons: [...decision.reasons] }
+              : { ...p, conclusion: decision.conclusion, reasons: [...decision.reasons] },
         ),
         Effect.catch((): Effect.Effect<TrainVerdict> =>
           Effect.succeed({ ...p, conclusion: "unavailable", reasons: [] }),

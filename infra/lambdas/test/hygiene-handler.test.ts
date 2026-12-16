@@ -203,7 +203,7 @@ describe("hygiene handler", () => {
     const { deps, calls } = fake({ api: { verifyLease: down, person: down, postEvent: down } });
     const r = await handleHygiene(ev(), deps);
     expect(calls.closed).toEqual([]);
-    expect(calls.labels[0]).toMatchObject({ add: ["hygiene:lease-unverified"] });
+    expect(calls.labels[0]).toMatchObject({ add: expect.arrayContaining(["hygiene:lease-unverified", "hygiene:author-unverified"]) });
     expect(r.intake).toEqual([]);
   });
   it("fails a blank-body PR with no-form and leaves it open for the author to fill in (REQ-721, issue 1181)", async () => {
@@ -810,7 +810,8 @@ describe("hygiene fetches author-held ID reservations on proposal PRs (issue #36
     });
     await handleHygiene(ev(), outage.deps);
     expect(outage.calls.closed).toEqual([]);
-    expect(outage.calls.labels[0]).toMatchObject({ add: expect.arrayContaining(["hygiene:lease-unverified"]) });
+    expect(outage.calls.labels[0]).toMatchObject({ add: expect.arrayContaining(["hygiene:author-unverified"]) });
+    expect(outage.calls.labels[0]).not.toMatchObject({ add: expect.arrayContaining(["hygiene:lease-unverified"]) });
   });
 });
 

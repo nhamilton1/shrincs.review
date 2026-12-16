@@ -12,7 +12,7 @@ import { runHttpClient } from "../lib/http-attempt.ts";
 import type { FetchLike, FunctionInvoker, ObjectStore, SecretStore } from "../lib/ports.ts";
 import { TaskApiClient } from "../lib/task-api.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
-import { ReconcilerRunError, reconcileOnce, type ReconcilerResult } from "./handler.ts";
+import { AUTHOR_UNVERIFIED_LABEL, ReconcilerRunError, UNVERIFIED_LABEL, reconcileOnce, type ReconcilerResult } from "./handler.ts";
 import { RedeliveryRefusedError, type HookDelivery, type ReconcilerDeps } from "./ports.ts";
 
 export const REQUIRED_ENV = [
@@ -77,12 +77,16 @@ export function makeReconcilerHandlerEffect(env: Record<string, string | undefin
     if (!first.ok) return yield* Effect.fail(new RedeliveryRefusedError(id, first.status));
   });
 
-  // The label is fixed inside the broker; `q.labels` is UNVERIFIED_LABEL.
-  const listIssuesEffect = Effect.fn("reconciler.broker.listIssues")(function* (q: { per_page: number; page: number }) {
+  // The labels are fixed inside the broker; each resync label maps to its own fixed read-only listing action.
+  const listIssuesEffect = Effect.fn("reconciler.broker.listIssues")(function* (q: { labels: string; per_page: number; page: number }) {
+    const action = q.labels === UNVERIFIED_LABEL ? "list-lease-unverified"
+      : q.labels === AUTHOR_UNVERIFIED_LABEL ? "list-author-unverified"
+      : undefined;
+    if (!action) return yield* Effect.fail(new Error(`reconciler: unsupported resync label ${q.labels}`));
     const r = yield* Effect.tryPromise({
       try: () => ports.invoker.invoke<{ issues?: { number: number; pull_request: boolean }[] }>(
         e.BROKER_FUNCTION_NAME,
-        { action: "list-lease-unverified", per_page: q.per_page, page: q.page },
+        { action, per_page: q.per_page, page: q.page },
       ),
       catch: (error) => error,
     });

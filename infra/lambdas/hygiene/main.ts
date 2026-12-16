@@ -37,6 +37,7 @@ import {
   reconcileQueueGateEffect,
   requireNativeQueueCiEffect,
 } from "./queue-gate.ts";
+import { HYGIENE_API_LOOKUP_BUDGET_MS, HYGIENE_API_WRITE_BUDGET_MS, lookupDeadline, writeDeadline } from "./lookup-budget.ts";
 import { isQueueTip } from "./queue-identity.ts";
 import { isTrainVerdictRequest, trainVerdict, trainVerdictPrs, TRAIN_VERDICT_KIND, type TrainVerdictRequest, type TrainVerdictResult } from "./train-verdict.ts";
 
@@ -59,6 +60,10 @@ export interface HygienePorts {
   sleep?: (ms: number) => Promise<void>;
   scratchDir?: string;
   logger?: Logger;
+  /** Override the shared Task API lookup budget (tests only; production uses HYGIENE_API_LOOKUP_BUDGET_MS). */
+  lookupBudgetMs?: number;
+  /** Override the separate Task API write budget reserved after lookups (tests only). */
+  writeBudgetMs?: number;
 }
 
 interface SqsEvent {
@@ -108,7 +113,23 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
   };
   const innerSleep = ports.sleep ?? ((ms: number) => Effect.runPromise(Effect.sleep(ms)));
   const timedSleep = (ms: number) => (times ? times.time("sleep", () => innerSleep(ms)) : innerSleep(ms));
-  const api = new TaskApiClient({ base: cfg.TASK_API_BASE, secret: () => ports.secrets.getString(cfg.INTERNAL_HMAC_SECRET_ARN), fetch: timedFetch("api_http"), sleep: timedSleep });
+  const lookupBudgetMs = ports.lookupBudgetMs ?? HYGIENE_API_LOOKUP_BUDGET_MS;
+  const writeBudgetMs = ports.writeBudgetMs ?? HYGIENE_API_WRITE_BUDGET_MS;
+  // One lookup deadline per evaluation, plus a separate write client whose deadline reserves time after lookups so
+  // a recovered API can still receive pr.opened/sync/checks once the lookup budget is spent.
+  const createTaskApiClients = () => {
+    const startedAt = Date.now();
+    const common = {
+      base: cfg.TASK_API_BASE,
+      secret: () => ports.secrets.getString(cfg.INTERNAL_HMAC_SECRET_ARN),
+      fetch: timedFetch("api_http"),
+      sleep: timedSleep,
+    };
+    return {
+      lookupApi: new TaskApiClient({ ...common, deadline: lookupDeadline(startedAt, lookupBudgetMs) }),
+      writeApi: new TaskApiClient({ ...common, deadline: writeDeadline(startedAt, lookupBudgetMs, writeBudgetMs) }),
+    };
+  };
   const trustedLoader = new TrustedConfigLoader(cfg.DEFAULT_BRANCH ?? "main", 5 * 60_000, Date.now, ports.scratchDir);
   const people = new PeopleCache();
   const designationsCache = new DesignationsCache();
@@ -123,7 +144,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
       ? trustedLoader.loadEffect(gh)
       : Effect.tryPromise({ try: () => trustedLoader.load(gh), catch: (e) => e });
 
-  const readPeopleEffect = (waits: readonly number[]) =>
+  const readPeopleEffect = (api: TaskApiClient, waits: readonly number[]) =>
     people.get === defaultPeopleCacheGet
       ? people.getEffect(api, timedSleep, waits)
       : Effect.tryPromise({ try: () => people.get(api, timedSleep, waits), catch: (e) => e });
@@ -137,6 +158,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
       }
       const prs = yield* Effect.try({ try: () => trainVerdictPrs(req), catch: (e) => e });
       const steps = times = new StepTimes();
+      const { lookupApi: api, writeApi } = createTaskApiClients();
       const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
       const trees = yield* Effect.acquireRelease(
         Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles)),
@@ -154,7 +176,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
           orchestratorBotUserId: cfg.ORCHESTRATOR_BOT_USER_ID,
           isQueueTip: async () => false,
           github: makeGithubPort(gh, trees, trusted, ev),
-          api: makeTaskApiPort(api, gh, people, trusted, ev, timedSleep),
+          api: makeTaskApiPort(api, gh, people, trusted, ev, timedSleep, writeApi),
           validateTree: async () => [],
           repoUrl: `https://github.com/${cfg.CONTENT_REPO}`,
         }, prs),
@@ -175,6 +197,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
   const runNormalizedEventEffect = Effect.fn("hygiene.handleNormalizedEvent")(
     function* (event: NormalizedEvent) {
       const steps = times = new StepTimes();
+      const { lookupApi: api, writeApi } = createTaskApiClients();
       const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
       const trees = yield* Effect.acquireRelease(
         Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles)),
@@ -195,12 +218,12 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
               ? (pr, revoke) => runHttpClient(reconcileQueueEligibilityEffect(gh, pr, checkpoint, revoke))
               : undefined,
             github: makeGithubPort(gh, trees, trusted, event),
-            api: makeTaskApiPort(api, gh, people, trusted, event, timedSleep),
+            api: makeTaskApiPort(api, gh, people, trusted, event, timedSleep, writeApi),
             validateTree: (pr, paths, groupSha, authorTiers) => runHttpClient(Effect.gen(function* () {
               // Snapshot tiers for every person (cached), then the author's live tier on top (issue 2890).
               const tiers = new Map<number, Tier>();
               // Without the snapshot everyone but the author gets the stricter T1 default (fails closed), visibly.
-              const snapshot = yield* readPeopleEffect([]).pipe(
+              const snapshot = yield* readPeopleEffect(api, []).pipe(
                 Effect.catch((error) =>
                   Effect.logWarning("hygiene.people_read_failed").pipe(
                     Effect.annotateLogs({

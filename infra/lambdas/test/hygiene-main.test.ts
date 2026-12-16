@@ -1299,6 +1299,24 @@ None.
     expect(api.events[0]!.body.type).toBe("pr.synchronized");
   });
 
+  it("still posts pr.opened intake after a slow lookup exhausts the lookup budget", async () => {
+    const gh = github();
+    const api = taskApi();
+    const slowDesignations = (r: FakeRequest): Response | Promise<Response> | undefined =>
+      r.url.origin === API && r.url.pathname === "/internal/designations" ? new Promise<Response>(() => {}) : undefined;
+    const f = fakeFetch(slowDesignations, gh.route, api.route);
+    const h = makeHygieneHandler(configFromEnv(env), {
+      secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: new FakeInvoker(), tokens: new StaticTokenSource("ghs_hygiene"),
+      fetch: f, sleep: async () => {}, scratchDir: mkdtempSync(join(tmpdir(), "hyg-")), logger: quiet,
+      lookupBudgetMs: 1_000,
+    });
+    const started = Date.now();
+    expect(await h(prEvent())).toEqual({ evaluated: [5], closed: [], intake: ["FND-000005"] });
+    expect(Date.now() - started).toBeLessThan(3_500);
+    expect(api.events).toHaveLength(1);
+    expect(api.events[0]!.body).toMatchObject({ type: "pr.opened", pr: 5, submission_gate: "passed" });
+  });
+
   // Staging, session 3: `GET .../git/ref/heads/main -> 404` before main exists made every event a FunctionError
   // (plus two async retries). Now: one structured warn line and a clean, neutral result; nothing is touched.
   for (const status of [404, 409]) {

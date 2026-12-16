@@ -7,7 +7,6 @@
 import { randomUUID } from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
-import * as Schedule from "effect/Schedule";
 import type {
   ApproverInvolvementRequest,
   ApproverInvolvementResult,
@@ -54,6 +53,12 @@ export interface TaskApiClientOptions {
   timeoutMs?: number;
   retries?: number;
   now?: () => Date;
+  /**
+   * Shared absolute epoch-millisecond deadline for every call made by this client (a gate evaluation's Task API
+   * lookup budget). Calls started at or after it fail immediately, and an in-flight attempt is bounded to the
+   * remaining time so lookups return wait reasons well before the Lambda timeout instead of timing out the invocation.
+   */
+  deadline?: () => number;
   /** Synchronous, terminal signed event timeout only. Elapsed time includes retries but excludes signing. */
   onPostEventTimeout?: (event: {
     phase: "waiting_headers" | "reading_body";
@@ -106,6 +111,11 @@ export class TaskApiClient {
     this.retries = o.retries ?? 2;
   }
 
+  /** Absolute epoch-millisecond lookup deadline shared by this client, or undefined when it has none. */
+  deadlineAt(): number | undefined {
+    return this.o.deadline?.();
+  }
+
   // Each execution owns its delivery and attempt count. Only the send is retried, never signing.
   private readonly runCall = Effect.fn("TaskApiClient.call")(function* (
     self: TaskApiClient,
@@ -138,15 +148,41 @@ export class TaskApiClient {
     const onTimeout = signed && method === "POST" && path === "/internal/events" ? self.o.onPostEventTimeout : undefined;
     const started = onTimeout ? yield* Clock.monotonicTimeNanos : 0n;
     let headersSeen = false;
-    const send = httpAttempt(self.fetchFn, url.toString(), {
-      method, headers, body: method === "GET" ? undefined : body, redirect: "manual",
-    }, self.timeoutMs, onTimeout ? { onHeaders: () => { headersSeen = true; } } : undefined);
     const sleep = self.o.sleep;
     let attempts = 0;
+    let stopRetries = false;
     const attempt = Effect.gen(function* () {
       const i = attempts++;
-      if (sleep && i > 0) yield* retryDelay(RETRY_BASE_DELAY_MS * 2 ** (i - 1), sleep);
+      const deadline = self.o.deadline;
+      const remaining = () => deadline === undefined ? undefined : deadline() - Date.now();
+      if (i > 0) {
+        const delayMs = RETRY_BASE_DELAY_MS * 2 ** (i - 1);
+        const left = remaining();
+        if (left !== undefined) {
+          if (left <= 0) {
+            stopRetries = true;
+            return yield* Effect.fail(new HttpAttemptTimeout());
+          }
+          yield* retryDelay(Math.min(delayMs, left), sleep);
+          const afterSleep = remaining();
+          if (afterSleep !== undefined && afterSleep <= 0) {
+            stopRetries = true;
+            return yield* Effect.fail(new HttpAttemptTimeout());
+          }
+        } else {
+          yield* retryDelay(delayMs, sleep);
+        }
+      }
       headersSeen = false;
+      const now = yield* Clock.currentTimeMillis;
+      const remainingMs = deadline === undefined ? undefined : deadline() - now;
+      if (remainingMs !== undefined && remainingMs <= 0) {
+        stopRetries = true;
+        return yield* Effect.fail(new HttpAttemptTimeout());
+      }
+      const send = httpAttempt(self.fetchFn, url.toString(), {
+        method, headers, body: method === "GET" ? undefined : body, redirect: "manual",
+      }, remainingMs === undefined ? self.timeoutMs : Math.min(self.timeoutMs, remainingMs), onTimeout ? { onHeaders: () => { headersSeen = true; } } : undefined);
       const { res, text } = yield* send;
       const data = parseTaskBody(text);
       if (res.ok) return { status: res.status, data, duplicate: false };
@@ -161,16 +197,10 @@ export class TaskApiClient {
     const replayable = method === "GET" || (signed && REPLAYABLE_POST_PATHS.has(path));
     const request = !o.idempotent || !replayable || self.retries === 0
       ? attempt
-      : sleep
-        ? Effect.retry(attempt, {
-            times: self.retries,
-            while: isRetryableTaskApiError,
-          })
-        : Effect.retry(attempt, {
-            schedule: Schedule.exponential(`${RETRY_BASE_DELAY_MS} millis`),
-            times: self.retries,
-            while: isRetryableTaskApiError,
-          });
+      : Effect.retry(attempt, {
+          times: self.retries,
+          while: (error) => !stopRetries && isRetryableTaskApiError(error),
+        });
     if (!onTimeout) return yield* request;
     return yield* Effect.tapError(request, (error) => {
       if (!(error instanceof HttpAttemptTimeout)) return Effect.void;

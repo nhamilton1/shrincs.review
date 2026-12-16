@@ -516,7 +516,7 @@ describe("reconciler main", () => {
       { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: broker, store, fetch: f, sleep: async () => {}, now, logger: silentLogger });
     const r = await h();
     expect(r).toMatchObject({ redelivered: ["g-1"], resynced: [5], api_reachable: true, errors: [] });
-    expect(broker.calls.map((c) => (c.payload as { action?: string }).action ?? c.name)).toEqual(["list-deliveries", "redeliver", "list-lease-unverified", "hygiene"]);
+    expect(broker.calls.map((c) => (c.payload as { action?: string }).action ?? c.name)).toEqual(["list-deliveries", "redeliver", "list-lease-unverified", "list-author-unverified", "hygiene"]);
     expect(JSON.parse((await store.get("audit", "reconciler/checkpoint.json"))!.toString()).redelivered).toHaveProperty("g-1");
     expect((await h()).redelivered).toEqual([]);
   });
@@ -560,7 +560,11 @@ describe("reconciler main", () => {
     const r = await h();
     expect(r).toMatchObject({ redelivered: ["0b989ba4-242f-11e5-81e1-c7b6966d2516"], resynced: [5], errors: [] });
     expect(invoker.calls.map((call) => call.payload)).toContainEqual({ action: "redeliver", ids: [BIG] });
-    expect(ghCalls).toEqual([`/app/hook/deliveries/${BIG}/attempts`, `/repos/${REPO}/issues?labels=${RESYNC_LABEL} Bearer ghs_internal`]);
+    expect(ghCalls).toEqual([
+      `/app/hook/deliveries/${BIG}/attempts`,
+      `/repos/${REPO}/issues?labels=${RESYNC_LABEL} Bearer ghs_internal`,
+      `/repos/${REPO}/issues?labels=hygiene:author-unverified Bearer ghs_internal`,
+    ]);
     expect(minted).toEqual([RESYNC_SCOPE]);
     // The read-only token never leaves the broker.
     expect(JSON.stringify(invoker.calls)).not.toContain("ghs_internal");

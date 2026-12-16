@@ -174,6 +174,9 @@ const publishQueueAttemptEffect = Effect.fnUntraced(function* (
   if (decision.reasons.includes("lease-unverified")) {
     return yield* Effect.fail(new Error("hygiene: queued PR lease unverified"));
   }
+  if (decision.reasons.includes("author-unverified")) {
+    return yield* Effect.fail(new Error("hygiene: queued PR author unverified"));
+  }
   const { verdict, reason } = decision.conclusion === "failure"
     ? { verdict: "failure" as const, reason: decision.summary.reasons.join(", ") }
     : ci;

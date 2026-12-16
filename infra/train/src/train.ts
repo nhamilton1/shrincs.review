@@ -14,6 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import { isWaitOnlyDecision } from "../../lambdas/hygiene/gate.ts";
 import { buildBatch, type Batch, type Candidate, type DroppedEntry } from "./batch.ts";
 import { evaluate, GATE_APP, GATE_CHECK, OPEN_PRS_QUERY, pullsByNumberQuery, type GqlPull, type Verdict } from "./candidates.ts";
 import { failingRecordPaths, failureLine, type CheckOutcome } from "./checks.ts";
@@ -518,7 +519,7 @@ export const layer = Layer.effect(
           `Pull request #${n} conflicted with \`${cfg.base}\` during merge-train integration and was automatically closed so it does not hold up your open-PR limit or attention queue. Any active lease and reserved IDs remain intact.`,
           "",
           "**How to resubmit:**",
-          `1. Rebase your branch onto \`origin/${cfg.base}\`, resolve the conflict, verify \`bun run validate\` locally, and push to your branch (either \`git push --force-with-lease\` on a fork or push a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers).`,
+          `1. Rebase your branch onto \`origin/${cfg.base}\`, resolve the conflict, verify \`bun run validate\` locally, and squash onto one commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers (on a fork amend and \`git push --force-with-lease\`; protocol §6.2 requires exactly one commit, so do not add a fixup commit).`,
           `2. Open a new pull request from the updated branch and link it to your lease (\`POST /api/v1/leases/<id>/submissions\`). (GitHub does not allow non-collaborators to reopen bot-closed pull requests.)`,
         ].join("\n");
       }
@@ -539,7 +540,7 @@ export const layer = Layer.effect(
         "",
         "**How to resubmit:**",
         `1. Pull the latest \`origin/${cfg.base}\` and run \`bun run validate\` locally to reproduce and fix the issue (e.g., citing prior records or fixing schema/link errors).`,
-        `2. Push your fix to your branch (either a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers, or \`git commit --amend && git push --force-with-lease\` on a fork), open a new pull request, and link it to your lease (\`POST /api/v1/leases/<id>/submissions\`).`,
+        `2. Squash your fix into one commit with \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers (protocol §6.2 requires exactly one commit: on a fork run \`git commit --amend && git push --force-with-lease\`; do not add a fixup commit), open a new pull request, and link it to your lease (\`POST /api/v1/leases/<id>/submissions\`).`,
       ].join("\n");
     };
 
@@ -807,8 +808,14 @@ export const layer = Layer.effect(
           `train-${batch.tip.slice(0, 12)}`,
         );
         ms.verdict = (yield* Clock.currentTimeMillis) - t;
-        const failed = batch.entries.filter((e) => v.get(e.number)?.conclusion === "failure").map((e) => e.number);
-        const unavailable = batch.entries.filter((e) => !v.has(e.number) || v.get(e.number)!.conclusion === "unavailable").map((e) => e.number);
+        const failed = batch.entries.filter((e) => {
+          const verdict = v.get(e.number);
+          return verdict?.conclusion === "failure" && !isWaitOnlyDecision(verdict);
+        }).map((e) => e.number);
+        const unavailable = batch.entries.filter((e) => {
+          const verdict = v.get(e.number);
+          return !verdict || verdict.conclusion === "unavailable" || isWaitOnlyDecision(verdict);
+        }).map((e) => e.number);
         if (failed.length || unavailable.length) {
           b.verdict = { failed, unavailable };
           for (const n of failed) {

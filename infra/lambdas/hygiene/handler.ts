@@ -15,7 +15,7 @@ import type { TaskKind, Tier } from "../../../checker/src/model.ts";
 import { BudgetExhaustedError } from "../lib/github.ts";
 import { HttpPortFailure } from "../lib/http-attempt.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
-import { OPEN_PR_LIMIT_LABEL, evaluateGate, formatGateCloseComment, formatRecordPrCloseComment, unreservedRecordIds, waitsOnOthers, type Approval, type GateDecision, type GateInput, type LeaseVerification } from "./gate.ts";
+import { OPEN_PR_LIMIT_LABEL, evaluateGate, formatGateCloseComment, formatRecordPrCloseComment, gatePassedCleanly, unreservedRecordIds, waitsOnOthers, type Approval, type GateDecision, type GateInput, type LeaseVerification } from "./gate.ts";
 
 export const CHECK_NAME = "shrincs-gate";
 
@@ -510,7 +510,9 @@ export const handleHygieneEffect = Effect.fnUntraced(function* (event: Normalize
     const groupSha = event.merge_group.head_sha;
     const nums = yield* port(() => deps.github.prsForMergeGroup(groupSha));
     const decisions = yield* Effect.forEach(nums, n => evaluatePrEffect(deps, "merge_group", n, groupSha), { concurrency: "unbounded" });
-    const failing = decisions.filter((x) => x.decision.conclusion === "failure");
+    // A green gate that still carries a wait reason (an unreachable lease or author lookup) must never pass a merge
+    // group: holding the check keeps the group from merging until verification recovers.
+    const failing = decisions.filter((x) => !gatePassedCleanly(x.decision));
     const summary = [
       `prs: ${nums.join(", ") || "unresolved"}`,
       `failing: ${nums.length ? failing.map((x) => x.pr.number).join(", ") || "none" : "unresolved"}`,

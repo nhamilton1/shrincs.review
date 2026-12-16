@@ -1,9 +1,10 @@
 // reconciler (03 §2.3 D step 2a; 01 REQ-564, REQ-732; T-09; ADR 5035). Every 15 minutes:
 //   1. redeliver webhook deliveries that never got a 2xx inside the lookback window, each guid at most once
 //      (checkpointed), bounded per run;
-//   2. when the Task API is reachable again, re-run `hygiene` on open PRs labelled `hygiene:lease-unverified` so
-//      the lease is verified and the PR linked (REQ-564). At most `maxResyncPerRun` per run: the PRs never asked
-//      first, then the ones asked longest ago, each at most once per cooldown.
+//   2. when the Task API is reachable again, re-run `hygiene` on open PRs labelled `hygiene:lease-unverified` or
+//      `hygiene:author-unverified` so the lease/author is verified and the PR linked (REQ-564). At most
+//      `maxResyncPerRun` per run: the PRs never asked first, then the ones asked longest ago, each at most once per
+//      cooldown.
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -16,6 +17,9 @@ import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import { RedeliveryRefusedError, type HookDelivery, type ReconcilerCheckpoint, type ReconcilerDeps } from "./ports.ts";
 
 export const UNVERIFIED_LABEL = "hygiene:lease-unverified";
+export const AUTHOR_UNVERIFIED_LABEL = "hygiene:author-unverified";
+/** Labels whose open PRs are re-evaluated when the Task API answers again. */
+export const UNVERIFIED_LABELS: readonly string[] = [UNVERIFIED_LABEL, AUTHOR_UNVERIFIED_LABEL];
 /** Maximum GitHub issues pages walked in a resync pass (matches broker's page clamp). */
 export const MAX_ISSUE_PAGES = 10;
 /** Default cooldown before re-triggering hygiene for the same lease-unverified PR. */
@@ -226,25 +230,45 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
       // (issue 13252).
       const eligible: { pr: number; prevAt: number }[] = [];
       const pages = yield* Effect.exit(Effect.gen(function* () {
-        for (let page = 1; page <= maxIssuePages; page++) {
-          if (d.remainingMs && d.remainingMs() < 35_000) {
-            res.truncated = true;
-            break;
+        // Walk both labels a page at a time in lockstep: a full lease-unverified backlog cannot spend the whole
+        // shared page budget before any author-unverified hold is read, and exhausting the budget while a label is
+        // unfinished (even after a short final page) is reported rather than silently dropping that label.
+        const listings = UNVERIFIED_LABELS.map((label) => ({ label, page: 1, done: false }));
+        const logSkipped = (reason: "pages-capped" | "time") => {
+          for (const listing of listings) {
+            if (!listing.done) warn("reconciler.resync-label-skipped", { label: listing.label, reason, max_issue_pages: maxIssuePages });
           }
-          const items = yield* port(() => d.broker.listIssues({ state: "open", labels: UNVERIFIED_LABEL, per_page: c.pageSize, page }));
-          for (const i of items) {
-            if (!i.pull_request || seenPrs.has(i.number)) continue;
-            seenPrs.add(i.number);
-            const at = Date.parse(resyncedMap[String(i.number)] ?? "");
-            const prevAt = Number.isFinite(at) ? at : 0; // 0: never asked
-            if (cooldownMs > 0 && now.getTime() - prevAt < cooldownMs) continue;
-            eligible.push({ pr: i.number, prevAt });
+        };
+        let pagesLeft = maxIssuePages;
+        let timeUp = false;
+        while (pagesLeft > 0 && !timeUp && listings.some((l) => !l.done)) {
+          for (const listing of listings) {
+            if (listing.done) continue;
+            if (pagesLeft <= 0) break;
+            if (d.remainingMs && d.remainingMs() < 35_000) {
+              res.truncated = true;
+              timeUp = true;
+              break;
+            }
+            pagesLeft--;
+            const items = yield* port(() => d.broker.listIssues({ state: "open", labels: listing.label, per_page: c.pageSize, page: listing.page }));
+            for (const i of items) {
+              if (!i.pull_request || seenPrs.has(i.number)) continue;
+              seenPrs.add(i.number);
+              const at = Date.parse(resyncedMap[String(i.number)] ?? "");
+              const prevAt = Number.isFinite(at) ? at : 0; // 0: never asked
+              if (cooldownMs > 0 && now.getTime() - prevAt < cooldownMs) continue;
+              eligible.push({ pr: i.number, prevAt });
+            }
+            if (items.length < c.pageSize) listing.done = true;
+            else listing.page++;
           }
-          if (items.length < c.pageSize) break;
-          if (page === maxIssuePages) {
-            res.truncated = true;
-            warn("reconciler.resync-pages-capped", { max_issue_pages: maxIssuePages });
-          }
+        }
+        if (timeUp) logSkipped("time");
+        else if (pagesLeft === 0 && listings.some((l) => !l.done)) {
+          res.truncated = true;
+          warn("reconciler.resync-pages-capped", { max_issue_pages: maxIssuePages });
+          logSkipped("pages-capped");
         }
       }));
       if (Exit.isFailure(pages) && Cause.hasInterrupts(pages.cause)) return yield* pages;
@@ -259,6 +283,8 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
         if (Result.isSuccess(invoked)) {
           resyncedMap[String(pr)] = now.toISOString();
           res.resynced.push(pr);
+          // The async invoke only confirms dispatch; the hold clears when hygiene re-evaluates the PR and removes its label.
+          d.log("reconciler.resync-pr", { pr, outcome: "invoked" });
         } else {
           const e = invoked.failure;
           res.errors.push(`resync pr ${pr}: ${msg(e)}`);

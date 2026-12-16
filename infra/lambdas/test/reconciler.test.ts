@@ -233,21 +233,55 @@ describe("reconciler", () => {
 
   it("stops listIssues pagination at MAX_ISSUE_PAGES to avoid an infinite loop on broker page clamping", async () => {
     const { deps } = setup([], { reachable: true, pageSize: 2 });
-    const seenPages: number[] = [];
+    const seen: { label: string; page: number }[] = [];
     const warns: string[] = [];
     deps.warn = (m) => void warns.push(m);
     // Simulate a clamped broker returning 2 non-PR issues forever.
-    deps.broker.listIssues = async ({ page }) => {
-      seenPages.push(page);
+    deps.broker.listIssues = async ({ labels, page }) => {
+      seen.push({ label: labels, page });
       return [{ number: 1000 + page }, { number: 2000 + page }];
     };
     const r = await reconcile(deps);
-    expect(seenPages).toHaveLength(MAX_ISSUE_PAGES);
-    expect(seenPages[0]).toBe(1);
-    expect(seenPages.at(-1)).toBe(MAX_ISSUE_PAGES);
+    expect(seen).toHaveLength(MAX_ISSUE_PAGES);
+    expect(seen.filter((s) => s.label === "hygiene:lease-unverified").map((s) => s.page)).toEqual([1, 2, 3, 4, 5]);
+    expect(seen.filter((s) => s.label === "hygiene:author-unverified").map((s) => s.page)).toEqual([1, 2, 3, 4, 5]);
     expect(r.resynced).toEqual([]);
     expect(r.truncated).toBe(true);
     expect(warns).toContain("reconciler.resync-pages-capped");
+  });
+
+  it("does not let a full lease-unverified backlog starve author-unverified holds", async () => {
+    const { deps, calls } = setup([], { reachable: true, pageSize: 1 });
+    deps.config.maxIssuePages = 2;
+    const requested: { label: string; page: number }[] = [];
+    deps.broker.listIssues = async ({ labels, page }) => {
+      requested.push({ label: labels, page });
+      if (labels === "hygiene:lease-unverified") return page <= 2 ? [{ number: page, pull_request: {} }] : [];
+      return page === 1 ? [{ number: 99, pull_request: {} }] : [];
+    };
+    const r = await reconcile(deps);
+    expect(requested.slice(0, 2)).toEqual([
+      { label: "hygiene:lease-unverified", page: 1 },
+      { label: "hygiene:author-unverified", page: 1 },
+    ]);
+    expect(calls.hygiene.map((e) => e.pr?.number)).toEqual([1, 99]);
+    expect(r.resynced).toEqual([1, 99]);
+  });
+
+  it("reports the skipped author-unverified label when a short lease-unverified page uses the last page", async () => {
+    const { deps, calls } = setup([], { reachable: true, pageSize: 10 });
+    deps.config.maxIssuePages = 1;
+    const events: { msg: string; data?: Record<string, unknown> }[] = [];
+    deps.warn = (msg, data) => void events.push({ msg, data });
+    deps.broker.listIssues = async ({ labels }) => labels === "hygiene:lease-unverified" ? [{ number: 7, pull_request: {} }] : [{ number: 8, pull_request: {} }];
+    const r = await reconcile(deps);
+    expect(calls.hygiene.map((e) => e.pr?.number)).toEqual([7]);
+    expect(r).toMatchObject({ truncated: true, resynced: [7] });
+    expect(events).toContainEqual({ msg: "reconciler.resync-pages-capped", data: { max_issue_pages: 1 } });
+    expect(events).toContainEqual({
+      msg: "reconciler.resync-label-skipped",
+      data: { label: "hygiene:author-unverified", reason: "pages-capped", max_issue_pages: 1 },
+    });
   });
 
   it("isolates failed hygiene calls and keeps successful cooldowns through a later page failure", async () => {

@@ -23,7 +23,7 @@ import type { GovernanceRoster, Tier } from "../../../checker/src/model.ts";
 import type { CommitInput, PrFile } from "../../../checker/src/pr.ts";
 import { BudgetExhaustedError, GitHubClient, RateLimitedError, effectivePrAuthor, type GhPull } from "../lib/github.ts";
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
-import { retryDelay, runHttpClient } from "../lib/http-attempt.ts";
+import { HttpAttemptTimeout, retryDelay, runHttpClient } from "../lib/http-attempt.ts";
 import type { Sleep } from "../lib/ports.ts";
 import { extractTarGz, safeRelative, type TarLimits } from "../lib/tar.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
@@ -902,7 +902,7 @@ export class PeopleCache {
       return api.publicGet<{ people?: SnapshotPerson[] }>("/api/v1/snapshot");
     };
     let settled = false;
-    return yield* verifyLeasePatientlyEffect(fetchPeople, sleep, waits).pipe(
+    return yield* verifyLeasePatientlyEffect(fetchPeople, sleep, waits, taskApiDeadlineAt(api)).pipe(
       Effect.map((snap) => {
         const people = new Map((snap.people ?? []).map((p) => [p.id, p]));
         cache.cached = { at: cache.now(), people };
@@ -977,7 +977,7 @@ export class DesignationsCache {
       }
     };
     let settled = false;
-    return yield* verifyLeasePatientlyEffect(fetchDesignations, sleep, waits).pipe(
+    return yield* verifyLeasePatientlyEffect(fetchDesignations, sleep, waits, taskApiDeadlineAt(api)).pipe(
       Effect.map((res) => {
         const designations = new Map<string, Designation>(
           (res.designations ?? [])
@@ -1063,20 +1063,51 @@ function isRetryableLeaseLookupError(error: unknown): boolean {
   return !(error instanceof TaskApiError && error.status < 500 && error.status !== 429);
 }
 
+/** Deadline getter of a TaskApiClient, or undefined for test doubles without a lookup budget. */
+function taskApiDeadlineAt(api: TaskApiClient): (() => number | undefined) | undefined {
+  return typeof api.deadlineAt === "function" ? () => api.deadlineAt() : undefined;
+}
+
 /**
  * Effect workflow for `verifyLeasePatiently`: retries transient Task API lease lookup stalls using
  * the `waits` retry delay schedule (Effect Clock by default, or injected `sleep`), preserving error identity.
+ * A shared lookup deadline stops the retry schedule at exhaustion and never sleeps past the remaining budget.
  */
 export function verifyLeasePatientlyEffect<T>(
   lookup: () => Promise<T>,
   sleep?: Sleep,
   waits: readonly number[] = LEASE_RETRY_WAITS_MS,
+  deadlineAt?: () => number | undefined,
 ): Effect.Effect<T, unknown> {
-  const policy = Schedule.recurs(waits.length).pipe(
-    Schedule.while(({ input, output }) => waits[output] !== undefined && isRetryableLeaseLookupError(input)),
-    Schedule.tap(({ output }) => retryDelay(waits[output]!, sleep)),
-  );
-  return Effect.retry(Effect.tryPromise({ try: () => lookup(), catch: (e) => e }), policy);
+  const attempt = Effect.tryPromise({ try: () => lookup(), catch: (e) => e });
+  const remainingMs = Effect.map(Clock.currentTimeMillis, (now) => {
+    const deadline = deadlineAt?.();
+    return deadline === undefined ? undefined : deadline - now;
+  });
+  const loop = (index: number, lastError: unknown): Effect.Effect<T, unknown> =>
+    Effect.gen(function* () {
+      const remaining = yield* remainingMs;
+      if (remaining !== undefined && remaining <= 0) return yield* Effect.fail(lastError ?? new HttpAttemptTimeout());
+      return yield* attempt.pipe(
+        Effect.catch((error) => {
+          if (index >= waits.length || !isRetryableLeaseLookupError(error)) return Effect.fail(error);
+          const wait = waits[index]!;
+          return Effect.gen(function* () {
+            const left = yield* remainingMs;
+            if (left !== undefined) {
+              if (left <= 0) return yield* Effect.fail(error);
+              yield* retryDelay(Math.min(wait, left), sleep);
+              const after = yield* remainingMs;
+              if (after !== undefined && after <= 0) return yield* Effect.fail(error);
+              return yield* loop(index + 1, error);
+            }
+            yield* retryDelay(wait, sleep);
+            return yield* loop(index + 1, error);
+          });
+        }),
+      );
+    });
+  return loop(0, undefined);
 }
 
 /**
@@ -1084,11 +1115,25 @@ export function verifyLeasePatientlyEffect<T>(
  * failure without one (network error, timeout, 5xx, 429) is tried again. After the last wait the error is thrown
  * as before and the gate reports `lease-unverified`.
  */
-export async function verifyLeasePatiently<T>(lookup: () => Promise<T>, sleep?: Sleep, waits: readonly number[] = LEASE_RETRY_WAITS_MS): Promise<T> {
-  return runHttpClient(verifyLeasePatientlyEffect(lookup, sleep, waits));
+export async function verifyLeasePatiently<T>(
+  lookup: () => Promise<T>,
+  sleep?: Sleep,
+  waits: readonly number[] = LEASE_RETRY_WAITS_MS,
+  deadlineAt?: () => number | undefined,
+): Promise<T> {
+  return runHttpClient(verifyLeasePatientlyEffect(lookup, sleep, waits, deadlineAt));
 }
 
-export function makeTaskApiPort(api: TaskApiClient, gh: GitHubClient, people: PeopleCache, trusted: TrustedConfig, event: NormalizedEvent, sleep?: Sleep): TaskApiPort {
+/** Maps handler ports onto GitHub/Task API clients; `writeApi` carries the separate write budget for event posts. */
+export function makeTaskApiPort(
+  api: TaskApiClient,
+  gh: GitHubClient,
+  people: PeopleCache,
+  trusted: TrustedConfig,
+  event: NormalizedEvent,
+  sleep?: Sleep,
+  writeApi: TaskApiClient = api,
+): TaskApiPort {
   const maintainers = new Set(trusted.governance.maintainers.map((m) => m.id));
   const readPeopleEffect = () => (
     people.get === defaultPeopleCacheGet
@@ -1101,7 +1146,7 @@ export function makeTaskApiPort(api: TaskApiClient, gh: GitHubClient, people: Pe
   ): Effect.fn.Return<void, unknown> {
     // Same webhook delivery → same internal delivery, so redeliveries are no-ops at the API.
     const delivery = `${event.delivery}-hyg`.replace(/[^A-Za-z0-9-]/g, "-").slice(0, 100);
-    yield* port(() => api.postEvent(ev, delivery));
+    yield* port(() => writeApi.postEvent(ev, delivery));
   });
 
   const personEffect = Effect.fn("hygiene.taskApi.person")(function* (
@@ -1112,14 +1157,18 @@ export function makeTaskApiPort(api: TaskApiClient, gh: GitHubClient, people: Pe
     // The open-PR cap applies only at admission. Queue reconciliation must not depend on Search.
     // After a closed PR (the re-run for the author's waiting PRs) the count is read from the issues listing:
     // the search index may still count the PR that closed a moment ago, and the waiting PR would fail again.
+    // The open-PR cap is admission-only. An unknown GitHub count is a retryable author-unverified hold, never a
+    // fail-open zero that would admit a PR over the cap. For a valid login the issues listing is the fallback.
+    const countFromListing = () =>
+      port(() => gh.listOpenPrNumbers(p.login)).pipe(Effect.map((nums) => nums.length));
     const open_prs = event.merge_group || event.workflow_run?.event === "merge_group"
       ? 0
       : event.kind === "pull_request.closed" && LOGIN.test(p.login)
-        ? (yield* port(() => gh.listOpenPrNumbers(p.login))).length
+        ? yield* countFromListing()
         : yield* port(() => gh.searchIssuesCount(`repo:${gh.repo} is:pr is:open author:${p.login}`)).pipe(
             Effect.catch(() =>
               LOGIN.test(p.login)
-                ? port(() => gh.listOpenPrNumbers(p.login)).pipe(Effect.map((nums) => nums.length))
+                ? countFromListing()
                 : Effect.fail(new Error("open-pr count unavailable")),
             ),
           );
@@ -1154,12 +1203,13 @@ export function makeTaskApiPort(api: TaskApiClient, gh: GitHubClient, people: Pe
     });
   });
 
+  const lookupDeadlineAt = taskApiDeadlineAt(api);
   return {
     async verifyLease(q) {
-      return verifyLeasePatiently(() => api.verifyLease(q), sleep);
+      return verifyLeasePatiently(() => api.verifyLease(q), sleep, LEASE_RETRY_WAITS_MS, lookupDeadlineAt);
     },
     async heldIds(holder) {
-      return verifyLeasePatiently(() => api.heldIds(holder), sleep);
+      return verifyLeasePatiently(() => api.heldIds(holder), sleep, LEASE_RETRY_WAITS_MS, lookupDeadlineAt);
     },
     postEvent: (ev) => Effect.runPromise(postEventEffect(ev)),
     person: (id) => runHttpClient(personEffect(id)),

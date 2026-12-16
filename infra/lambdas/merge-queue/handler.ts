@@ -51,7 +51,7 @@ const PR_GATE_ID = /^pr:([1-9]\d{0,9})$/;
 const isPullNumber = Schema.is(Schema.Int.check(Schema.isGreaterThan(0)));
 
 /** Labels that hold a PR out of the queue even when the gate passed. */
-export const HOLD_LABELS = new Set(["hygiene:lease-unverified", "hygiene:conflict", "hygiene:superseded", "kind:platform"]);
+export const HOLD_LABELS = new Set(["hygiene:lease-unverified", "hygiene:author-unverified", "hygiene:conflict", "hygiene:superseded", "kind:platform"]);
 
 export type Skip =
   | "draft" | "base" | "held" | "gate-missing" | "gate-pending" | "gate-failed" | "queued" | "mergeable-unknown" | "not-mergeable"

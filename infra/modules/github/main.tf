@@ -16,7 +16,7 @@ locals {
     { for l in ["intake", "intake-rejected", "in-review", "contested", "escalated-review", "maintainer-decision", "accepted", "refuted", "duplicate", "withdrawn", "reopened", "rescoped", "redacted"] : "state:${l}" => "App-set from derived state" },
     { for l in var.severity_levels : "sev:claimed-${l}" => "Severity the finder asserts" },
     { for l in var.severity_levels : "sev:verified-${l}" => "Severity the review quorum supports" },
-    { for l in ["lease-unverified", "content-flag", "echo-review", "stale-warning", "superseded", "conflict", "first-run-approval"] : "hygiene:${l}" => "App-set hygiene signal" },
+    { for l in ["lease-unverified", "author-unverified", "content-flag", "echo-review", "stale-warning", "superseded", "conflict", "first-run-approval"] : "hygiene:${l}" => "App-set hygiene signal" },
     { for l in concat(["needs-info", "duplicate-candidate", "needs-expert", "off-topic", "over-limit"], [for a in var.spec_areas : "area-${a}"]) : "triage:${l}" => "Triage only; no severity, verdict or points meaning" },
     { "gate:ok-to-run" = "Maintainers only; mirrors an exact-SHA runner approval (REQ-585)" },
   )
