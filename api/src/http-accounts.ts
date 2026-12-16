@@ -49,6 +49,12 @@ const Account = Schema.Struct({
   counters: Schema.Struct({
     active_leases: Schema.Int, non_submitted_releases_24h: Schema.Int, fulfilled_leases: Schema.Int,
   }),
+  quota_state: Schema.Struct({
+    sourcing_tasks: Schema.Struct({
+      used: Schema.Number, cap: Schema.Number, concurrent_active: Schema.Number, concurrent_cap: Schema.Number, resets_at: Schema.String,
+    }),
+    picked_leases: Schema.Struct({ active: Schema.Number, pending: Schema.Number, max: Schema.Number, remaining: Schema.Number }),
+  }),
   cooldown_until: Schema.NullOr(Schema.String),
   badge: Schema.Boolean,
   maintainer: Schema.Boolean,

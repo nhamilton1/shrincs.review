@@ -2,6 +2,7 @@
 import { applyResult } from "./autoreview.ts";
 import { recordExecutionAttestation } from "./attestations.ts";
 import { recordMirrorFeedback, recordMirrorPublished } from "./mirror-feedback.ts";
+import { replenishPolicy } from "@shrincs/checker";
 import type { HeldIdsResult, LeaseVerifyResult, QuotaResult } from "@shrincs/checker/internal-dto";
 import { verifyInternal } from "@shrincs/checker/internal-hmac";
 import { Effect } from "effect";
@@ -95,22 +96,62 @@ export function updateProfile(ctx: Ctx, person: number, body: Record<string, unk
 export function me(ctx: Ctx, person: number, requestId = "system"): Record<string, unknown> {
   const p = syncException(ctx, requirePerson(ctx, person), requestId);
   const now = ctx.now();
+  const nowIso = iso(now);
+  const day = utcDay(now);
+  const resetsAt = iso(new Date(new Date(`${day}T00:00:00.000Z`).getTime() + DAY));
   const since = iso(new Date(now.getTime() - 24 * HOUR));
-  const counters = runSqlRead(
+  const prob = onProbation(ctx, p);
+  const lim = limits(ctx, p, { onProbation: prob });
+  const sourcingPolicy = replenishPolicy(ctx.policy);
+  // Report only headroom whose rules are enforced from these tables today. Point caps settle by acceptance day, not
+  // by the ledger's posting timestamp, so deriving them from today's ledger rows would misreport posting time.
+  const { counters, quotaState } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const active = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'active'`;
       const nonSubmitted24h = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'released' AND release_reason != 'submitted' AND ended_at >= ${since}`;
       const fulfilled = yield* sql<{ n: number }>`SELECT COUNT(*) AS n FROM leases WHERE holder = ${p.id} AND state = 'fulfilled'`;
+      const sourcingRows = yield* sql<{ used: number; concurrent_active: number }>`
+        SELECT
+          (SELECT COUNT(*) FROM leases l JOIN tasks t ON t.id = l.task
+            WHERE l.holder = ${p.id} AND t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE '%#sourcing'
+              AND substr(l.issued_at, 1, 10) = ${day}) AS used,
+          (SELECT COUNT(*) FROM leases l JOIN tasks t ON t.id = l.task
+            WHERE l.holder = ${p.id} AND t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE '%#sourcing'
+              AND l.state = 'active') AS concurrent_active`;
+      const pickedRows = yield* sql<{ active: number; pending: number }>`
+        SELECT
+          (SELECT COUNT(*) FROM leases WHERE holder = ${p.id} AND state = 'active' AND picked = 1) AS active,
+          (SELECT COUNT(*) FROM lease_reservations WHERE holder = ${p.id} AND state = 'pending' AND expires_at > ${nowIso}) AS pending`;
+      const sourcing = sourcingRows[0] ?? { used: 0, concurrent_active: 0 };
+      const picked = pickedRows[0] ?? { active: 0, pending: 0 };
+      const pickedActive = picked.active ?? 0;
+      const pickedPending = picked.pending ?? 0;
       return {
-        active_leases: active[0]?.n ?? 0,
-        non_submitted_releases_24h: nonSubmitted24h[0]?.n ?? 0,
-        fulfilled_leases: fulfilled[0]?.n ?? 0,
+        counters: {
+          active_leases: active[0]?.n ?? 0,
+          non_submitted_releases_24h: nonSubmitted24h[0]?.n ?? 0,
+          fulfilled_leases: fulfilled[0]?.n ?? 0,
+        },
+        quotaState: {
+          sourcing_tasks: {
+            used: sourcing.used ?? 0,
+            cap: sourcingPolicy.per_person_tasks_per_day,
+            concurrent_active: sourcing.concurrent_active ?? 0,
+            concurrent_cap: sourcingPolicy.per_person_concurrent,
+            resets_at: resetsAt,
+          },
+          picked_leases: {
+            active: pickedActive,
+            pending: pickedPending,
+            max: lim.max_picked_leases,
+            remaining: Math.max(0, lim.max_picked_leases - pickedActive - pickedPending),
+          },
+        },
       };
     }),
   );
-  const prob = onProbation(ctx, p);
   return {
     id: p.id,
     login: p.login,
@@ -118,8 +159,9 @@ export function me(ctx: Ctx, person: number, requestId = "system"): Record<strin
     effective_tier: effectiveTier(ctx, p),
     tier_inputs: parseJson(p.tier_inputs, {}),
     probation: prob,
-    limits: limits(ctx, p, { onProbation: prob }),
+    limits: lim,
     counters,
+    quota_state: quotaState,
     cooldown_until: p.cooldown_until,
     badge: isBadge(ctx, p.id),
     maintainer: isMaintainer(ctx, p.id),

@@ -3,14 +3,14 @@
 use crate::attestations::record_execution_attestation;
 use crate::mirror_feedback::{record_mirror_feedback, record_mirror_published};
 use crate::{
-    audit::{AuditInput, append_audit}, autoreview::apply_result, checker::internal_hmac::{HmacHeaders, RequestBinding, verify_internal}, context::Ctx,
+    audit::{AuditInput, append_audit}, autoreview::apply_result, checker::{internal_hmac::{HmacHeaders, RequestBinding, verify_internal}, replenish::replenish_policy}, context::Ctx,
     controls::{delete_control, get_control, set_control}, db::{bind, number},
     implementers::{offer_for, operator_audit, operator_audit_entries, pending_roster, reservations, reserve, verify_fixed}, internal::release_on_close, js, ledger_reads::{read_ledger_entries, read_ledger_watermark},
     leases::{in_grace, lease_public, lease_row, link_submission, void_foreign_submissions}, onboarding::standing,
     people::{
         REVERSAL_EVENT, effective_tier, is_badge, is_maintainer, limits, limits_key, on_probation, person_row, public_exception, public_implementer, refresh_tier, require_person, sync_exception,
     },
-    questions::review_questions, tasks::{closed_as_decided, import_repo, record_review_history, retired_as_answered, settle_answered}, throughput::{EMERGENCY_MAX_DAYS, throughput},
+    questions::review_questions, replenish::SOURCING_SUFFIX, tasks::{closed_as_decided, import_repo, record_review_history, retired_as_answered, settle_answered}, throughput::{EMERGENCY_MAX_DAYS, throughput},
     util::{
         ApiError, Category, DAY, Error, HOUR, Object, Res, aliased, canonical, invalid, iso, not_found, parse_object, sha256, string_array, strings, tier_rank, utc_day,
     },
@@ -82,13 +82,47 @@ pub fn update_profile(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -
 /// GET /me.
 pub fn me(ctx: &Ctx, person: i64, request_id: &str) -> Res<Value> {
     let p = sync_exception(ctx, require_person(ctx, person)?, request_id)?;
-    let since = iso(ctx.now() - 24 * HOUR);
+    let now = ctx.now();
+    let now_iso = iso(now);
+    let day = utc_day(now);
+    let resets_at = iso(now - now.rem_euclid(DAY) + DAY);
+    let since = iso(now - 24 * HOUR);
     let active = ctx.db.count("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'active'", [p.id])?;
     let non_submitted = ctx.db.count(
         "SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'released' AND release_reason != 'submitted' AND ended_at >= ?", params![p.id, since],
     )?;
     let fulfilled = ctx.db.count("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'fulfilled'", [p.id])?;
+    // Report only headroom whose rules are enforced from these tables today. Point caps settle by acceptance day, not
+    // by the ledger's posting timestamp, so deriving them from today's ledger rows would misreport posting time.
+    let sourcing_like = format!("%{}", SOURCING_SUFFIX);
+    let (sourcing_used, sourcing_active) = ctx.db.get::<(i64, i64)>(
+        "SELECT
+           (SELECT COUNT(*) FROM leases l JOIN tasks t ON t.id = l.task
+             WHERE l.holder = ?1 AND t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ?2 AND substr(l.issued_at, 1, 10) = ?3),
+           (SELECT COUNT(*) FROM leases l JOIN tasks t ON t.id = l.task
+             WHERE l.holder = ?1 AND t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ?2 AND l.state = 'active')",
+        params![p.id, sourcing_like, day.as_str()],
+    )?.unwrap_or((0, 0));
+    let (picked_active, picked_pending) = ctx.db.get::<(i64, i64)>(
+        "SELECT
+           (SELECT COUNT(*) FROM leases WHERE holder = ?1 AND state = 'active' AND picked = 1),
+           (SELECT COUNT(*) FROM lease_reservations WHERE holder = ?1 AND state = 'pending' AND expires_at > ?2)",
+        params![p.id, now_iso.as_str()],
+    )?.unwrap_or((0, 0));
     let on_probation = on_probation(ctx, &p)?;
+    let lim = limits(ctx, &p, Some(on_probation))?;
+    let sourcing_policy = replenish_policy(&ctx.policy);
+    let max_picked = lim.max_picked_leases;
+    let remaining_picked = (max_picked - (picked_active + picked_pending) as f64).max(0.0);
+    let quota_state = json!({
+        "sourcing_tasks": {
+            "used": sourcing_used, "cap": js::num(sourcing_policy.per_person_tasks_per_day),
+            "concurrent_active": sourcing_active, "concurrent_cap": js::num(sourcing_policy.per_person_concurrent), "resets_at": resets_at.as_str(),
+        },
+        "picked_leases": {
+            "active": picked_active, "pending": picked_pending, "max": js::num(max_picked), "remaining": js::num(remaining_picked),
+        },
+    });
     let capability = parse_object(&p.capability);
     let tracks: Vec<String> = std::iter::once("general".to_owned()).chain(strings(capability.get("tracks")).into_iter().filter(|t| t != "general")).collect();
     let mut out = Object::new();
@@ -97,8 +131,9 @@ pub fn me(ctx: &Ctx, person: i64, request_id: &str) -> Res<Value> {
     out.extend(standing(ctx, &p)?);
     let rest = json!({
         "effective_tier": effective_tier(ctx, &p), "tier_inputs": Value::Object(parse_object(&p.tier_inputs)), "probation": on_probation,
-        "limits": limits(ctx, &p, Some(on_probation))?.to_json(),
+        "limits": lim.to_json(),
         "counters": { "active_leases": active, "non_submitted_releases_24h": non_submitted, "fulfilled_leases": fulfilled },
+        "quota_state": quota_state,
         "cooldown_until": p.cooldown_until, "badge": is_badge(ctx, p.id), "maintainer": is_maintainer(ctx, p.id), "exception": public_exception(ctx, p.id),
         "capability": capability, "eligible_tracks": tracks, "implementer": public_implementer(ctx, p.id)?,
         // A quiet, optional offer when a maintainer reserved the role for this person (ADR 0025). Ignoring it does nothing.
