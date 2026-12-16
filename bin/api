@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# Local helper for the shrincs.review HTTP API.
+#
+# Usage:
+#   bin/api mcp-validate REPO_PATH FILE [--branch BRANCH | --task TASK]
+#
+# Runs MCP validate_draft on FILE inside REPO_PATH. The repository-relative
+# record path is sent as validate_draft.path; FILE may be relative to
+# REPO_PATH or an absolute path inside it. Without --branch or --task, a
+# recognised PR branch checked out in REPO_PATH is passed as
+# validate_draft.branch if the server advertises branch support (or its task
+# id as .task if only task context is supported). --branch and --task are
+# mutually exclusive, take precedence over branch detection, and fail if the
+# requested binding cannot be applied.
+#
+# Set SHRINCS_API_BASE (or API_BASE) to override https://shrincs.review/api/v1,
+# or SHRINCS_MCP_URL to override the full MCP endpoint.
+set -euo pipefail
+
+usage() {
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+}
+
+die() {
+  printf 'bin/api: %s\n' "$*" >&2
+  exit 2
+}
+
+fail() {
+  printf 'bin/api: %s\n' "$*" >&2
+  exit 1
+}
+
+api_base="${SHRINCS_API_BASE:-${API_BASE:-https://shrincs.review/api/v1}}"
+api_base="${api_base%/}"
+if [[ -n "${SHRINCS_MCP_URL:-}" ]]; then
+  mcp_url="$SHRINCS_MCP_URL"
+elif [[ "$api_base" == */mcp ]]; then
+  mcp_url="$api_base"
+else
+  mcp_url="$api_base/mcp"
+fi
+
+is_pr_branch() {
+  printf '%s\n' "$1" | grep -Eq '^(t/(TASK-[0-9]{6,}|unsolicited-finding)/(LSE-)?[0-9]+(/FND-[0-9]{6,})?|r/REV-[0-9]{6,}|w/FND-[0-9]{6,}|a/FND-[0-9]{6,}|p/[a-z0-9]+(-[a-z0-9]+)*|orchestrator/[A-Za-z0-9._-]+/[0-9]+|m/[a-z0-9]+(-[a-z0-9]+)*)$'
+}
+
+task_from_branch() {
+  if [[ "$1" =~ ^t/(TASK-[0-9]{6,}|unsolicited-finding)/ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
+}
+
+normalize_json() {
+  local raw="$1" parsed
+  [[ -n "${raw//[[:space:]]/}" ]] || return 1
+  if parsed="$(printf '%s' "$raw" | jq -cs 'if length == 1 then .[0] else empty end' 2>/dev/null)" && [[ -n "$parsed" ]]; then
+    printf '%s' "$parsed"
+    return 0
+  fi
+  if parsed="$(printf '%s\n' "$raw" | sed -n 's/^data:[[:space:]]*//p' | jq -cs 'last // empty' 2>/dev/null)" && [[ -n "$parsed" ]]; then
+    printf '%s' "$parsed"
+    return 0
+  fi
+  return 1
+}
+
+mcp_post() {
+  curl -sS --connect-timeout 15 --max-time 60 \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    --data-binary "$1" "$mcp_url"
+}
+
+cmd_mcp_validate() {
+  local repo_arg="" file_arg="" branch_override="" branch_explicit=0 task_override="" task_explicit=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --branch)
+        [[ $# -ge 2 ]] || die "--branch needs a value"
+        branch_override="$2"; branch_explicit=1; shift 2 ;;
+      --branch=*)
+        branch_override="${1#--branch=}"; branch_explicit=1; shift ;;
+      --task)
+        [[ $# -ge 2 ]] || die "--task needs a value"
+        task_override="$2"; task_explicit=1; shift 2 ;;
+      --task=*)
+        task_override="${1#--task=}"; task_explicit=1; shift ;;
+      -h|--help)
+        usage; return 0 ;;
+      --)
+        shift
+        while [[ $# -gt 0 ]]; do
+          if [[ -z "$repo_arg" ]]; then repo_arg="$1"
+          elif [[ -z "$file_arg" ]]; then file_arg="$1"
+          elif [[ -z "$branch_override" ]]; then branch_override="$1"; branch_explicit=1
+          else die "unexpected argument: $1"
+          fi
+          shift
+        done
+        break ;;
+      -*)
+        die "unknown option for mcp-validate: $1" ;;
+      *)
+        if [[ -z "$repo_arg" ]]; then repo_arg="$1"
+        elif [[ -z "$file_arg" ]]; then file_arg="$1"
+        elif [[ -z "$branch_override" ]]; then branch_override="$1"; branch_explicit=1
+        else die "unexpected argument: $1"
+        fi
+        shift ;;
+    esac
+  done
+  [[ -n "$repo_arg" && -n "$file_arg" ]] || die "usage: bin/api mcp-validate REPO_PATH FILE [--branch BRANCH | --task TASK]"
+  [[ "$branch_explicit" -eq 1 && "$task_explicit" -eq 1 ]] && die "cannot combine --branch and --task"
+  if [[ "$branch_explicit" -eq 1 && -z "$branch_override" ]]; then die "--branch needs a non-empty value"; fi
+  if [[ "$task_explicit" -eq 1 && -z "$task_override" ]]; then die "--task needs a non-empty value"; fi
+  [[ -d "$repo_arg" ]] || die "repository path is not a directory: $repo_arg"
+
+  local repo_abs candidate file_abs rel_path
+  repo_abs="$(cd "$repo_arg" && pwd -P)"
+  if [[ "$file_arg" = /* ]]; then
+    candidate="$file_arg"
+  else
+    candidate="$repo_abs/$file_arg"
+  fi
+  [[ -f "$candidate" ]] || die "record not found: $candidate"
+  file_abs="$(cd "$(dirname "$candidate")" && pwd -P)/$(basename "$candidate")"
+  case "$file_abs" in
+    "$repo_abs"/*) rel_path="${file_abs#"$repo_abs"/}" ;;
+    *) die "record is outside repository: $file_abs" ;;
+  esac
+  if ! printf '%s\n' "$rel_path" | grep -Eq '^[A-Za-z0-9._/-]+\.md$'; then
+    die "record path is not a repository-relative .md path: $rel_path"
+  fi
+
+  local branch="" requested=""
+  if [[ "$branch_explicit" -eq 1 ]]; then
+    is_pr_branch "$branch_override" || die "--branch is not a recognised PR branch: $branch_override"
+    branch="$branch_override"
+    requested="--branch $branch"
+  elif [[ "$task_explicit" -eq 1 ]]; then
+    requested="--task $task_override"
+  else
+    if git -C "$repo_abs" rev-parse --git-dir >/dev/null 2>&1; then
+      branch="$(git -C "$repo_abs" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+    fi
+    if [[ -n "$branch" ]] && ! is_pr_branch "$branch"; then
+      branch=""
+    fi
+  fi
+
+  local supports_branch=0 supports_task=0 discovery_ok=0 list_error=""
+  if [[ -n "$branch" || -n "$task_override" ]]; then
+    local list_payload='{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+    local list_raw list_json
+    if ! list_raw="$(mcp_post "$list_payload" 2>/dev/null)"; then
+      list_error="tools/list request failed"
+    elif ! list_json="$(normalize_json "$list_raw")"; then
+      list_error="tools/list returned an empty or invalid JSON response"
+    elif printf '%s' "$list_json" | jq -e '.error != null' >/dev/null 2>&1; then
+      list_error="tools/list error: $(printf '%s' "$list_json" | jq -c '.error' 2>/dev/null)"
+    elif ! printf '%s' "$list_json" | jq -e '.result.tools | type == "array"' >/dev/null 2>&1; then
+      list_error="tools/list response has no tools array"
+    else
+      discovery_ok=1
+      if printf '%s' "$list_json" | jq -e '(.result.tools // [])[]? | select(.name == "validate_draft") | (.inputSchema.properties // {}) | has("branch")' 2>/dev/null | grep -qx true; then
+        supports_branch=1
+      fi
+      if printf '%s' "$list_json" | jq -e '(.result.tools // [])[]? | select(.name == "validate_draft") | (.inputSchema.properties // {}) | has("task")' 2>/dev/null | grep -qx true; then
+        supports_task=1
+      fi
+    fi
+  fi
+
+  local binding_kind="" binding_value=""
+  if [[ -n "$requested" ]]; then
+    if [[ "$discovery_ok" -eq 0 ]]; then
+      fail "cannot apply requested binding ($requested): $list_error"
+    fi
+    if [[ "$branch_explicit" -eq 1 ]]; then
+      if [[ "$supports_branch" -eq 1 ]]; then
+        binding_kind="branch"; binding_value="$branch"
+      elif [[ "$supports_task" -eq 1 ]]; then
+        local derived_task
+        derived_task="$(task_from_branch "$branch")"
+        if [[ -n "$derived_task" ]]; then
+          binding_kind="task"; binding_value="$derived_task"
+        else
+          fail "cannot apply requested binding ($requested): server validate_draft accepts only task context and this branch has no task id"
+        fi
+      else
+        fail "cannot apply requested binding ($requested): server validate_draft accepts neither branch nor task context"
+      fi
+    else
+      if [[ "$supports_task" -eq 1 ]]; then
+        binding_kind="task"; binding_value="$task_override"
+      else
+        fail "cannot apply requested binding ($requested): server validate_draft does not accept task context"
+      fi
+    fi
+  elif [[ -n "$branch" && "$discovery_ok" -eq 1 ]]; then
+    if [[ "$supports_branch" -eq 1 ]]; then
+      binding_kind="branch"; binding_value="$branch"
+    elif [[ "$supports_task" -eq 1 ]]; then
+      local derived_task
+      derived_task="$(task_from_branch "$branch")"
+      if [[ -n "$derived_task" ]]; then
+        binding_kind="task"; binding_value="$derived_task"
+      fi
+    fi
+  fi
+
+  local -a jq_args=(--arg path "$rel_path" --rawfile content "$file_abs")
+  local jq_filter='{path:$path, content:$content}'
+  if [[ "$binding_kind" == "branch" ]]; then
+    jq_args+=(--arg branch "$binding_value")
+    jq_filter="$jq_filter + {branch:\$branch}"
+  elif [[ "$binding_kind" == "task" ]]; then
+    jq_args+=(--arg task "$binding_value")
+    jq_filter="$jq_filter + {task:\$task}"
+  fi
+  local args_json payload
+  args_json="$(jq -cn "${jq_args[@]}" "$jq_filter")"
+  payload="$(jq -cn --argjson args "$args_json" '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"validate_draft",arguments:$args}}')"
+
+  local raw response
+  if ! raw="$(mcp_post "$payload")"; then
+    fail "MCP request failed: $mcp_url"
+  fi
+  if ! response="$(normalize_json "$raw")"; then
+    fail "MCP response was empty or not JSON"
+  fi
+  if printf '%s' "$response" | jq -e '.error != null' >/dev/null 2>&1; then
+    printf '%s' "$response" | jq '.error' >&2
+    exit 1
+  fi
+  if ! printf '%s' "$response" | jq -e '.result | type == "object"' >/dev/null 2>&1; then
+    fail "MCP response has no valid tool result"
+  fi
+  if printf '%s' "$response" | jq -e '.result.isError == true' >/dev/null 2>&1; then
+    local error_text
+    error_text="$(printf '%s' "$response" | jq -r '[.result.content[]? | select(.type == "text") | .text] | join("\n")' 2>/dev/null || true)"
+    if [[ -n "$error_text" ]]; then
+      printf '%s\n' "$error_text" >&2
+    else
+      printf '%s' "$response" | jq '.result' >&2
+    fi
+    exit 1
+  fi
+  local text
+  if ! text="$(printf '%s' "$response" | jq -er '.result.content[0].text? // empty' 2>/dev/null)" || [[ -z "$text" ]]; then
+    fail "MCP response has no valid tool result text"
+  fi
+  if printf '%s' "$text" | jq empty >/dev/null 2>&1; then
+    printf '%s' "$text" | jq .
+  else
+    printf '%s\n' "$text"
+  fi
+}
+
+[[ $# -gt 0 ]] || { usage >&2; exit 2; }
+cmd="$1"; shift
+case "$cmd" in
+  mcp-validate) cmd_mcp_validate "$@" ;;
+  -h|--help|help) usage ;;
+  *) printf 'bin/api: unknown command: %s\n' "$cmd" >&2; usage >&2; exit 2 ;;
+esac
