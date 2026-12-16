@@ -23,6 +23,10 @@
   const chipsList = root.querySelector("[data-pick-chips]");
   const clearBtn = root.querySelector("[data-pick-clear]");
   const countEl = root.querySelector("[data-pick-count]");
+  const statusEl = root.querySelector("[data-pick-status]");
+  const searchCountEl = root.querySelector("[data-pick-search-count]");
+  const noticeEl = root.querySelector("[data-pick-notice]");
+  const auxSummaryEl = root.querySelector("[data-pick-aux-summary]");
   const listEl = root.querySelector("[data-pick-list]");
   const pagerEl = root.querySelector("[data-pick-pager]");
   const prevBtn = root.querySelector("[data-pick-prev]");
@@ -32,6 +36,9 @@
 
   if (!listEl || !searchInput) return;
 
+  const BOARD_LIVE = window.ShrincsBoardLive;
+  const snapshotAvailable = Math.max(0, Number(countEl && countEl.getAttribute("data-pick-snapshot-count")) || 0);
+
   const AREA_TITLES = {
     "core-protocol": "Specification and proofs",
     "core-consensus": "Consensus code",
@@ -40,6 +47,8 @@
   };
 
   let mapData = null;
+  let liveMap = null;
+  let searchState = "snapshot";
   let callerStanding = null;
   let expandedTaskId = null;
   let activeReservation = null; // { reservation_id, task_id, expires_at, claim_command }
@@ -307,8 +316,28 @@
     }
   }
 
+  function renderCountState(source) {
+    if (!countEl || !BOARD_LIVE) return;
+    const state = {
+      source: source,
+      snapshotAvailable: snapshotAvailable,
+      available: liveMap ? liveMap.available : snapshotAvailable,
+      generatedAt: liveMap ? liveMap.generatedAt : null,
+    };
+    countEl.textContent = BOARD_LIVE.countText(state);
+    countEl.setAttribute("data-pick-source", source);
+    if (statusEl) {
+      statusEl.textContent = BOARD_LIVE.countStatusText(state);
+      statusEl.setAttribute("data-status", source);
+    }
+  }
+
   function renderMapTiles(data) {
+    const info = BOARD_LIVE ? BOARD_LIVE.readMap(data) : null;
+    if (!info) throw Error("Invalid live map response");
     mapData = data;
+    liveMap = info;
+    renderCountState("live");
     if (data.caller_standing) renderStanding(data.caller_standing);
     else renderStanding(callerStanding);
 
@@ -317,7 +346,7 @@
         const a = data.areas[i];
         const countNode = root.querySelector("[data-area-count='" + a.id + "']");
         if (countNode && a.counts) {
-          countNode.textContent = a.counts.available.toLocaleString() + " available";
+          countNode.textContent = BOARD_LIVE.areaCountText(a.counts.available, true);
         }
         const metaNode = root.querySelector("[data-area-meta='" + a.id + "']");
         if (metaNode && a.counts) {
@@ -327,6 +356,10 @@
           if (parts.length === 0) parts.push(a.sublayers ? a.sublayers.length + " sublayers" : "open");
           metaNode.textContent = parts.join(" · ");
         }
+      }
+      if (auxSummaryEl) {
+        const aux = data.areas.find(function (a) { return a.id === "auxiliary-apps"; });
+        if (aux && aux.counts) auxSummaryEl.textContent = BOARD_LIVE.auxSummaryText(aux.counts.available, true);
       }
     }
 
@@ -947,22 +980,23 @@
         credentials: "same-origin",
         cache: "no-store",
       });
-      if (!res.ok || seq !== searchSeq) return;
+      if (seq !== searchSeq) return;
+      if (!res.ok) throw Error("HTTP " + res.status);
       const data = await res.json();
       if (seq !== searchSeq) return;
+      if (!data || typeof data !== "object") throw Error("Invalid search response");
       if (data.viewer_seed && !viewerSeed) viewerSeed = data.viewer_seed;
       if (data.caller_standing) renderStanding(data.caller_standing);
       nextCursor = data.next_cursor || null;
+      searchState = "live";
 
-      if (countEl) {
-        const total = Number(data.total || 0);
-        const start = total === 0 ? 0 : Number(data.offset || 0) + 1;
-        const end = Math.min(total, Number(data.offset || 0) + (Array.isArray(data.tasks) ? data.tasks.length : 0));
-        countEl.textContent =
-          total === 0
-            ? "0 matching tasks"
-            : "Showing " + start + "–" + end + " of " + total.toLocaleString() + " open tasks";
+      if (searchCountEl && BOARD_LIVE) {
+        searchCountEl.hidden = false;
+        searchCountEl.textContent = BOARD_LIVE.searchCountText(data);
+        searchCountEl.setAttribute("data-state", "live");
       }
+      if (noticeEl) noticeEl.hidden = true;
+      listEl.setAttribute("data-pick-list-state", "live");
 
       renderTaskRows(data.tasks || []);
 
@@ -973,8 +1007,21 @@
         nextBtn.disabled = !nextCursor;
         pageInfoEl.textContent = "Page " + (pageIndex + 1);
       }
-    } catch (_err) {
-      // Keep SSR progressive-enhancement fallback list intact if offline.
+    } catch {
+      if (seq !== searchSeq || !BOARD_LIVE) return;
+      // Once live rows have been shown, repeated failures stay stale until a refresh succeeds.
+      if (searchState === "live") searchState = "stale";
+      if (noticeEl) {
+        noticeEl.hidden = false;
+        noticeEl.setAttribute("data-state", searchState);
+        noticeEl.textContent = BOARD_LIVE.searchNoticeText(searchState);
+      }
+      if (searchCountEl) {
+        searchCountEl.hidden = false;
+        searchCountEl.setAttribute("data-state", searchState);
+        searchCountEl.textContent = BOARD_LIVE.searchCountFallbackText(searchState);
+      }
+      listEl.setAttribute("data-pick-list-state", searchState);
     }
   }
 
@@ -991,11 +1038,11 @@
         credentials: "same-origin",
         cache: "no-store",
       });
-      if (!res.ok) return;
+      if (!res.ok) throw Error("HTTP " + res.status);
       const data = await res.json();
       renderMapTiles(data);
-    } catch (_e) {
-      // Offline build fallback: static counts remain visible.
+    } catch {
+      renderCountState(liveMap ? "stale" : "unavailable");
     }
   }
 

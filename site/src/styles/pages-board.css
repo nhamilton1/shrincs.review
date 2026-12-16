@@ -38,6 +38,13 @@
   /* ---- Open Issues Explorer (power-user full-map picker on /board/) ------------------------------------------ */
 
   .bd-explorer { margin: 0 0 40px; }
+  .bd-live-status { margin: -6px 0 12px; max-width: none; font-size: 13.5px; line-height: 1.5; color: var(--color-muted); }
+  .bd-live-status[data-status="stale"], .bd-live-status[data-status="unavailable"] { color: var(--color-accent-text); font-weight: 500; }
+  .bd-pick-search-count { margin: 0 0 8px; max-width: none; font-family: var(--font-mono); font-size: 13.5px; line-height: 1.5; color: var(--color-muted); }
+  .bd-pick-search-count[hidden] { display: none; }
+  .bd-pick-notice { margin: 0 0 10px; max-width: none; padding: 8px 12px; border-left: 2px solid var(--color-line-strong); background: var(--color-panel); font-size: 13.5px; line-height: 1.5; color: var(--color-muted); }
+  .bd-pick-notice[hidden] { display: none; }
+  .bd-pick-notice[data-state="snapshot"], .bd-pick-notice[data-state="stale"] { color: var(--color-accent-text); border-left-color: var(--color-accent); }
   .bd-standing { margin: 0 0 12px; max-width: none; font-size: 14px; line-height: 1.5; color: var(--color-muted); }
   .bd-inline-link { padding: 0; border: 0; background: none; color: var(--color-ink); text-decoration: underline; text-underline-offset: 3px; font: inherit; cursor: pointer; }
   .bd-inline-link:hover { color: var(--color-accent-text); }
@@ -87,6 +94,7 @@
 
   .bd-chip { font-family: var(--font-mono); font-size: 13px; line-height: 1.4; white-space: nowrap; }
   .bd-chip--available { color: var(--color-good); font-weight: 500; }
+  .bd-chip--snapshot { color: var(--color-muted); }
   .bd-chip--reserved, .bd-chip--reserved-mine { color: var(--color-accent-text); font-weight: 600; }
   .bd-chip--leased, .bd-chip--window { color: var(--color-muted); }
   .bd-chip--confirmed { color: var(--color-good); font-weight: 600; }
@@ -148,6 +156,19 @@
   .bd-board + .empty { margin: 0; }
 
   /* ---- Leaderboard ------------------------------------------------------------------------------------------ */
+
+  /* Long ranking tables scroll inside a bounded panel so the header row can stay pinned while the rows move.
+     The wrapper already has overflow-x: auto (global.css .table-scroll); giving it a max-height makes it the
+     vertical scrollport too, so thead th sticks to its top edge, below the sticky site header. */
+  .table-scroll.lb-scroll { max-height: min(75vh, 720px); overflow-y: auto; }
+  .lb-table thead th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--color-panel);
+    border-bottom: 1px solid var(--color-line-strong);
+    box-shadow: 0 1px 0 var(--color-line-strong);
+  }
 
   /* Rank and points carry the table: mono, heavier, ink. The overall board is set a step larger. */
   .lb-table .lb-rank { width: 4.5rem; font-family: var(--font-mono); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }

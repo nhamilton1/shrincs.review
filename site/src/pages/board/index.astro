@@ -100,7 +100,7 @@ const pickKinds = TASK_KINDS.filter((k) => !reviewKindSet.has(k) && k !== "unsol
 ---
 <Base
   title="Task board"
-  scripts={["/js/board-freshness.js", "/js/board-explorer.js"]}
+  scripts={["/js/board-live.js", "/js/board-freshness.js", "/js/board-explorer.js"]}
   description="Browse and pick open review tasks across all four areas, or inspect every task by state and latest activity."
   feed={{ href: "/activity/tasks.xml", title: "Task activity" }}
 >
@@ -120,8 +120,9 @@ const pickKinds = TASK_KINDS.filter((k) => !reviewKindSet.has(k) && k !== "unsol
   >
     <div class="section-head">
       <h2 id="pick-h">Browse and pick an open issue</h2>
-      <p data-pick-count>{totalStaticAvailable.toLocaleString()} available to pick</p>
+      <p data-pick-count data-pick-source="snapshot" data-pick-snapshot-count={totalStaticAvailable}>Snapshot: {totalStaticAvailable.toLocaleString()} available to pick</p>
     </div>
+    <p class="bd-live-status" data-pick-status role="status" aria-live="polite">Counts are from the build snapshot; checking live availability…</p>
     <p class="bd-standing" data-pick-standing>
       Default workflow: <code>POST /api/v1/leases/next</code> · Up to half of your concurrent lease allowance can be self-picked by ID.
     </p>
@@ -131,31 +132,31 @@ const pickKinds = TASK_KINDS.filter((k) => !reviewKindSet.has(k) && k !== "unsol
         <button type="button" class="bd-area-tile" data-pick-area={s} aria-pressed="false">
           <span class="bd-area-head">
             <span class="bd-area-name">{AREA_UI[s].title}</span>
-            <span class="bd-area-count" data-area-count={s}>{areaCounts[s].available.toLocaleString()} available</span>
+            <span class="bd-area-count" data-area-count={s}>{areaCounts[s].available.toLocaleString()} available in snapshot</span>
           </span>
           <span class="bd-area-desc">{AREA_UI[s].summary}</span>
           <span class="bd-area-meta" data-area-meta={s}>
-            {areaCounts[s].leased > 0 ? `${areaCounts[s].leased} leased` : "Core review"}
+            {areaCounts[s].leased > 0 ? `${areaCounts[s].leased} leased in snapshot` : "Core review"}
           </span>
         </button>
       ))}
     </div>
 
     <details class="fold bd-aux-fold" data-pick-aux-fold>
-      <summary>
-        Other software ({areaCounts["auxiliary-apps"].available.toLocaleString()} available)
+      <summary data-pick-aux-summary>
+        Other software ({areaCounts["auxiliary-apps"].available.toLocaleString()} available in snapshot)
       </summary>
       <div class="bd-aux-tile-wrap">
         <button type="button" class="bd-area-tile" data-pick-area="auxiliary-apps" aria-pressed="false">
           <span class="bd-area-head">
             <span class="bd-area-name">{AREA_UI["auxiliary-apps"].title}</span>
             <span class="bd-area-count" data-area-count="auxiliary-apps">
-              {areaCounts["auxiliary-apps"].available.toLocaleString()} available
+              {areaCounts["auxiliary-apps"].available.toLocaleString()} available in snapshot
             </span>
           </span>
           <span class="bd-area-desc">{AREA_UI["auxiliary-apps"].summary}</span>
           <span class="bd-area-meta" data-area-meta="auxiliary-apps">
-            {areaCounts["auxiliary-apps"].leased > 0 ? `${areaCounts["auxiliary-apps"].leased} leased` : "Wallets, libraries & verifiers"}
+            {areaCounts["auxiliary-apps"].leased > 0 ? `${areaCounts["auxiliary-apps"].leased} leased in snapshot` : "Wallets, libraries & verifiers"}
           </span>
         </button>
       </div>
@@ -217,6 +218,9 @@ const pickKinds = TASK_KINDS.filter((k) => !reviewKindSet.has(k) && k !== "unsol
       </label>
     </form>
 
+    <p class="bd-pick-search-count" data-pick-search-count hidden></p>
+    <p class="bd-pick-notice" data-pick-notice data-state="snapshot" role="status" aria-live="polite">Showing build snapshot rows; live availability is not checked yet.</p>
+
     <div class="bd-chips-row" data-pick-chips-wrap hidden>
       <div class="bd-chips-list" data-pick-chips></div>
       <button type="button" class="btn" data-pick-clear hidden>Clear filters</button>
@@ -232,7 +236,7 @@ const pickKinds = TASK_KINDS.filter((k) => !reviewKindSet.has(k) && k !== "unsol
               <summary class="bd-pick-summary">
                 <span class="bd-pick-top">
                   <span class="bd-pick-id mono">{row.id}</span>
-                  <span class="bd-chip bd-chip--available">available</span>
+                  <span class="bd-chip bd-chip--snapshot" data-pick-snapshot-chip>snapshot</span>
                 </span>
                 <span class="bd-pick-title">{row.title}</span>
                 <span class="bd-pick-meta">

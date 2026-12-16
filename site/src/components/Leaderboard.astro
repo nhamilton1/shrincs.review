@@ -43,7 +43,7 @@ const splitCells = (id: number, total: number) => [...tracks.map((t) => t.points
   rrows.length === 0
     ? <p class="empty" data-leaderboard-empty>Nobody has {REVIEWER_MIN} decided reviews {when}.{showJoinOnEmpty && <> A review counts here once its finding is decided: <a href="/join/">how to join</a>.</>}</p>
     : (
-      <div class="table-scroll" tabindex="0" role="region" aria-label={label}>
+      <div class="table-scroll lb-scroll" tabindex="0" role="region" aria-label={label}>
         <table class="bd-table lb-table" data-leaderboard={`${board}/${window}`}>
           <thead><tr><th scope="col">Rank</th><th scope="col">Person</th><th scope="col" class="num">Match rate</th><th scope="col" class="num">Matched of decided</th>{!compact && <th scope="col">Declared agents</th>}</tr></thead>
           <tbody>{rrows.map((r, i) => (
@@ -63,7 +63,7 @@ const splitCells = (id: number, total: number) => [...tracks.map((t) => t.points
     ? <p class="empty" data-leaderboard-empty>{window === "all" ? "Nobody is ranked yet." : `No points were posted ${when}.`}{showJoinOnEmpty && <> Points post after a verified outcome: <a href="/join/">how to join</a>.</>}</p>
     : (
       <>
-      <div class="table-scroll" tabindex="0" role="region" aria-label={label} aria-describedby={split ? "lb-other-note" : undefined}>
+      <div class="table-scroll lb-scroll" tabindex="0" role="region" aria-label={label} aria-describedby={split ? "lb-other-note" : undefined}>
         <table class:list={["bd-table lb-table", split && "lb-main"]} data-leaderboard={`${board}/${window}`}>
           <thead>
             <tr>
