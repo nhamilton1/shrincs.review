@@ -346,6 +346,46 @@ describe("external-repo campaigns and depth-bounded follow-up fan-out", () => {
     expect(grandchildren).toEqual([]);
   });
 
+  it("deduplicates parent task pins when synthesizing depth-1 follow-up tasks", () => {
+    const env = makeEnv({ root: CONTENT, policy: autoTaskPolicy(1) });
+    const base = loadRepo(CONTENT);
+    const seed = seedTaskRecord("TASK-045903");
+    const extPin = { path: "baseline/external/PIN-EXT-ext-demo.md", data: sampleExtPin(), body: "" };
+    const pin = { pin: "PIN-EXT-ext-demo", path: "src/lib.rs" };
+    seed.data.pins = [pin, { ...pin }, { ...pin }];
+    const repo: RepoContent = {
+      ...base,
+      pins: [...base.pins, extPin],
+      campaigns: [sampleCampaign()],
+      tasks: [...base.tasks, seed],
+      findings: base.findings.map((b) =>
+        b.finding.data.id === "FND-000004"
+          ? {
+              ...b,
+              finding: {
+                ...b.finding,
+                data: {
+                  ...b.finding.data,
+                  task: "TASK-045903",
+                  follow_ups: [
+                    { title: "Deduped follow-up", question: "Is the inherited parent pin list deduplicated?", why: "Lease packets should list each pin once.", targets: ["SPC-shrincs-md"] },
+                  ],
+                },
+              },
+            }
+          : b,
+      ),
+    };
+    importRepo(env.ctx, "r1", "system:import", repo);
+    expect(JSON.parse(taskRow(env.ctx, "TASK-045903")!.pins)).toEqual(["PIN-EXT-ext-demo"]);
+    const children = all<{ pins: string }>(
+      env.ctx.db,
+      "SELECT pins FROM tasks WHERE synthetic = 1 AND subject LIKE 'LEAD-auto-FND-000004-%'",
+    );
+    expect(children).toHaveLength(1);
+    expect(JSON.parse(children[0]!.pins)).toEqual(["PIN-EXT-ext-demo"]);
+  });
+
   it("excludes campaigns with replenish_auto_source=false from ADR-0040 area ranking", () => {
     const base = loadRepo(CONTENT);
     const extPin = { path: "baseline/external/PIN-EXT-ext-demo.md", data: sampleExtPin(), body: "" };

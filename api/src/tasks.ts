@@ -571,7 +571,7 @@ export function ensureSynthetic(ctx: Ctx, spec: SynthSpec, requestId: string, ac
     }
     // The subject moves to a new baseline or new pins after its task was made (a baseline-update PR, issue 948): an
     // open task follows it, so a lease names what the reviewer must check now. A done task keeps what it was reviewed at.
-    const pins = spec.pins ? JSON.stringify(spec.pins) : existing.pins;
+    const pins = spec.pins ? JSON.stringify(uniquePinIds(spec.pins)) : existing.pins;
     if (existing.base_state === "open" && (existing.baseline !== spec.baseline || existing.pins !== pins)) {
       writeSql(ctx.db, (sql) => sql`UPDATE tasks SET baseline = ${spec.baseline}, pins = ${pins} WHERE id = ${existing.id}`);
       appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.rebaseline", object: existing.id, prior_state: "open", new_state: "open", request_id: requestId, reason: "subject baseline or pins changed", data: { baseline: spec.baseline, pins: parseJson<string[]>(pins, []), prior: { baseline: existing.baseline, pins: parseJson<string[]>(existing.pins, []) } } });
@@ -605,7 +605,7 @@ export function ensureSynthetic(ctx: Ctx, spec: SynthSpec, requestId: string, ac
   // Active task window (ADR 0041): a generated question enters the backlog when the active set is full.
   const backlog = placeNewTask(ctx, { kind: spec.kind, synthetic: 1, subject: spec.subject, slots: spec.slots, unwindowed: spec.unwindowed });
   const targetsJson = JSON.stringify(spec.targets);
-  const pinsJson = JSON.stringify(spec.pins ?? []);
+  const pinsJson = JSON.stringify(uniquePinIds(spec.pins ?? []));
   const priority = spec.priority ?? 0;
   const deliverable = spec.deliverable ?? (spec.kind === "finding-review" ? "One review file: findings/<FND>/reviews/<REV>.md" : "One review file: reviews/<REV>.md");
   const authorsJson = JSON.stringify(spec.authors);
@@ -689,7 +689,7 @@ export function importRepo(ctx: Ctx, requestId: string, actor = "system:import",
       const d = f.data;
       seen.add(d.id);
       const pinRefs = d.pins ?? [];
-      const cited = pinRefs.map((p) => p.pin);
+      const cited = uniquePinIds(pinRefs.map((p) => p.pin));
       const missingPin = cited.some((p) => !pinIds.has(p));
       const baselineDiffers = d.baseline !== undefined && d.baseline !== repo.baselineCurrent;
       const compatibleCarry = !missingPin && baselineDiffers && pinRefs.length > 0 && pinRefs.every(isPinCompatibleWithCurrent);
@@ -1062,9 +1062,14 @@ function synthesize(ctx: Ctx, repo: RepoContent, requestId: string, actor: strin
   return n;
 }
 
-/** The pin IDs a record cites in its `pins` front matter. */
+/** Deduplicated pin IDs in first-seen order, for task scope and lease packets. */
+export function uniquePinIds(pins: readonly string[]): string[] {
+  return [...new Set(pins)];
+}
+
+/** The pin IDs a record cites in its `pins` front matter, deduplicated. */
 function pinIdsOf(data: { pins?: unknown }): string[] {
-  return (Array.isArray(data.pins) ? data.pins : []).map((p) => (p as { pin?: unknown })?.pin).filter((p): p is string => typeof p === "string");
+  return uniquePinIds((Array.isArray(data.pins) ? data.pins : []).map((p) => (p as { pin?: unknown })?.pin).filter((p): p is string => typeof p === "string"));
 }
 
 /** Audit reason of a review task the import closed because its subject no longer needs reviews. */
@@ -1268,8 +1273,8 @@ function synthesizeFollowUps(ctx: Ctx, repo: RepoContent, requestId: string, act
     if (campaign?.fan_out.bypass_daily_asker_cap) {
       bypassDailyCapIds.add(d.id);
     }
-    const parentPins = parent ? parseJson<string[]>(parent.pins, []) : [];
-    const pins = parentPins.length > 0 ? parentPins : (o?.pins ?? []);
+    const parentPins = parent ? uniquePinIds(parseJson<string[]>(parent.pins, [])) : [];
+    const pins = parentPins.length > 0 ? parentPins : uniquePinIds(o?.pins ?? []);
     metaByLeadId.set(d.id, {
       campaign,
       parent,

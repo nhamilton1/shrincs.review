@@ -44,7 +44,7 @@ import { lintText } from "./lint.ts";
 import {
   effectiveTier, isBadge, isConflicted, limits, newAccountAllowance, onProbation, personRow, requirePerson, syncException, throughput, type Capability, type PersonRow,
 } from "./people.ts";
-import { LIVE_LEASE_SQL, UNBOUNDED, UNSOLICITED, allSlotCounts, answerOf, answerRecordAuthors, answerRecordLease, answeredDuplicateIndex, answeredOrPendingTaskIds, deriveCtx, hasPendingAnswer, liveState, memoizedReads, nextId, questionPickEmbargo, recordReviewHistory, settleAnswered, taskDisplayTitle, taskDuplicateTexts, taskRow, singleAnswerKinds, withheld, withheldSets, type SlotCounts, type TaskRow, type Withheld } from "./tasks.ts";
+import { LIVE_LEASE_SQL, UNBOUNDED, UNSOLICITED, allSlotCounts, answerOf, answerRecordAuthors, answerRecordLease, answeredDuplicateIndex, answeredOrPendingTaskIds, deriveCtx, hasPendingAnswer, liveState, memoizedReads, nextId, questionPickEmbargo, recordReviewHistory, settleAnswered, taskDisplayTitle, taskDuplicateTexts, taskRow, singleAnswerKinds, uniquePinIds, withheld, withheldSets, type SlotCounts, type TaskRow, type Withheld } from "./tasks.ts";
 import { ApiError, DAY, HOUR, MIN, SEV_RANK, TIER_RANK, addMs, canonical, iso, isStringArray, parseJson, randomToken, sha256, utcDay } from "./util.ts";
 import { isSchnitzel } from "./throughput.ts";
 import { BACKLOG_REFUSAL, WINDOW_OBJECT, WINDOW_PROMOTE, isBacklogged, refillWindow, taskWindow } from "./window.ts";
@@ -2145,7 +2145,7 @@ export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
       return yield* sql<{ id: string }>`SELECT id FROM lease_ids WHERE lease = ${l.id} ORDER BY id`;
     }),
   ).map((r) => r.id);
-  const pins = parseJson<string[]>(t.pins, []);
+  const pins = uniquePinIds(parseJson<string[]>(t.pins, []));
   const snapshot = leaseAtlas(ctx);
   const knowledge_context = buildLeaseKnowledgeContext(snapshot?.atlas ?? null, {
     taskId: t.id, targets, pins, subject: t.subject, siteOrigin: ctx.config.siteOrigin, independent, builtAt: snapshot?.builtAt,
