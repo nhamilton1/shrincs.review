@@ -13,6 +13,12 @@ import { loadPolicy } from "./policy.ts";
 import { NOT_CHECKED, PresubmitUsageError, presubmitFromGit } from "./presubmit.ts";
 import { loadValidatedRepoAsync } from "./validate-cache.ts";
 import { validateContent } from "./validate.ts";
+import {
+  parseValidateScopeFlags,
+  resolveValidateScopePaths,
+  scopeValidationFlags,
+  ValidateScopeUsageError,
+} from "./validate-scope.ts";
 
 class CommandError extends Error {
   constructor(message: string, readonly code: 1 | 2) {
@@ -23,6 +29,8 @@ class CommandError extends Error {
 /** `validate`: the record rules on the whole tree at `root`. Resolves to the exit code. */
 async function runValidate(root: string, args: string[], flags: Set<string>): Promise<number> {
   const started = performance.now();
+  const scopeFlags = parseValidateScopeFlags(args);
+  const scopePaths = scopeFlags ? resolveValidateScopePaths(root, scopeFlags) : undefined;
   const icArg = args.find((a) => a.startsWith("--implementer-context="));
   let implementerContext: ImplementerContextIndex | undefined;
   if (icArg) {
@@ -36,14 +44,23 @@ async function runValidate(root: string, args: string[], flags: Set<string>): Pr
   issues.push(...validateContent(repo, policy, { implementerContext, prechecked, pinIssuesByPath }));
   const errors = issues.filter((i) => i.level === "error");
   const warnings = issues.filter((i) => i.level === "flag");
+  const { visible: scopedFlags, outsideScope } = scopePaths
+    ? scopeValidationFlags(warnings, scopePaths)
+    : { visible: warnings, outsideScope: 0 };
   if (flags.has("--json")) {
-    console.log(JSON.stringify({ errors, flags: warnings }, null, 2));
+    const payload = scopePaths
+      ? { errors, flags: scopedFlags, flags_outside_scope: outsideScope }
+      : { errors, flags: warnings };
+    console.log(JSON.stringify(payload, null, 2));
   } else {
     for (const i of errors) console.error(`error ${i.path}: [${i.rule}] ${i.message}`);
-    if (!flags.has("--quiet-flags")) for (const i of warnings) console.warn(`flag  ${i.path}: [${i.rule}] ${i.message}`);
+    if (!flags.has("--quiet-flags")) for (const i of scopedFlags) console.warn(`flag  ${i.path}: [${i.rule}] ${i.message}`);
     const ms = Math.round(performance.now() - started);
+    const flagSummary = scopePaths
+      ? `${scopedFlags.length} of ${warnings.length} flag(s) shown (${outsideScope} outside scope)`
+      : `${warnings.length} flag(s)`;
     console.log(
-      `${errors.length ? "FAIL" : "ok"}: ${errors.length} error(s), ${warnings.length} flag(s); ` +
+      `${errors.length ? "FAIL" : "ok"}: ${errors.length} error(s), ${flagSummary}; ` +
         `${repo.tasks.length} tasks, ${repo.findings.length} findings, ${repo.pins.length} pins, ${repo.nodes.length} nodes (${ms} ms)`,
     );
   }
@@ -153,6 +170,6 @@ export async function runCli(args: string[]): Promise<number> {
     }
   } catch (error) {
     console.error((error as Error).message);
-    return error instanceof CommandError ? error.code : 1;
+    return error instanceof CommandError || error instanceof ValidateScopeUsageError ? 2 : 1;
   }
 }

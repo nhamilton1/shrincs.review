@@ -99,6 +99,8 @@ bun install --frozen-lockfile
 bun run validate
 ```
 
+To focus on the record you are changing, `bun run validate --changed` still validates the whole repository but prints only flags for paths changed since `origin/main` (falling back to `main`, then `HEAD`), including untracked files, and summarises the rest as a count. Use `--changed=<base>` for another ref or `--path=<path>` for a file or directory; both options combine. All errors are always printed.
+
 For a draft PR body, see [Check locally first](CONTRIBUTING.md#check-locally-first).
 For the full suite on a new machine, make sure `npx` is available for the [fixture build](scripts/e2e-build.sh).
 Both [browser projects](playwright.config.ts) use Chromium. After installing the packages above, install

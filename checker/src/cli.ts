@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 // Local checker (REQ-565). Same rules CI uses.
 // Usage: bun checker/src/cli.ts validate [repoRoot] [--json] [--quiet-flags] [--implementer-context=<file>]
+//          [--changed[=<base>]] [--path=<path>]  (scoped output: full validation, flags only for matching paths;
+//          flags outside the scope are summarised as a count and all errors are still printed; both flags combine)
 //        (<file>: the JSON of GET /api/v1/implementer/context-index; ADR 0025)
 //        bun checker/src/cli.ts derive [repoRoot]      (prints derived outcomes as JSON, REQ-5101)
 //        bun checker/src/cli.ts lint-pr-body <file> [repoRoot] [--json]
