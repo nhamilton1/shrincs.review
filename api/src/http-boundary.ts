@@ -158,11 +158,20 @@ export function jsonReply(body: unknown, status = 200) {
   return HttpServerResponse.raw(JSON.stringify(body), { status, contentType: "application/json" });
 }
 
+/** True for the public single-lease detail path (`GET /api/v1/leases/:id`), which bypasses the snapshot cache. */
+export function isLeaseDetailPath(path: string): boolean {
+  const prefix = "/api/v1/leases/";
+  if (!path.startsWith(prefix)) return false;
+  const id = path.slice(prefix.length);
+  return id.length > 0 && !id.includes("/");
+}
+
 function responseHeaders({ request, requestId, path, query }: TaskRequest): Record<string, string> {
   const headers: Record<string, string> = { "X-Request-Id": requestId, "X-Content-Type-Options": "nosniff" };
   const privatePath = path.startsWith("/api/v1/auth") || path.startsWith("/auth") || path.startsWith("/internal")
     || path.startsWith("/api/v1/missions/graveyard")
-    || (path === "/api/v1/leases" && query.get("include_grace") === "1");
+    || (path === "/api/v1/leases" && query.get("include_grace") === "1")
+    || (request.method === "GET" && isLeaseDetailPath(path));
   if (privatePath || path.startsWith("/api/v1/me") || path.startsWith("/api/v1/admin")) {
     headers["Cache-Control"] = "no-store";
     headers["X-Frame-Options"] = "DENY";

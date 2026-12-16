@@ -10,7 +10,7 @@ import type { Ctx } from "./context.ts";
 import { mode, pauses } from "./controls.ts";
 import type { Db } from "./db.ts";
 import { readQueue } from "./internal.ts";
-import { stuckState, type LeaseRow } from "./leases.ts";
+import { effectiveLastHeartbeatAt, stuckState, type LeaseRow } from "./leases.ts";
 import { queuePolicy } from "./questions.ts";
 import { releaseVersion } from "./release.ts";
 import { protocolInfo } from "./snapshot.ts";
@@ -779,10 +779,12 @@ const readLiveStatus = Effect.fn("LiveStatus.read")(function* (ctx: Ctx) {
   }
 
   // 2) Stale, stuck, overdue, or soon-expiring active leases
-  const activeLeaseRows = yield* sql<LeaseRow & { holder_login: string | null; has_sub: number }>`SELECT l.*, p.login AS holder_login,
-       EXISTS(SELECT 1 FROM submissions s WHERE s.lease = l.id) AS has_sub
+  const activeLeaseRows = yield* sql<LeaseRow & { holder_login: string | null; has_sub: number; outage_grace_at: string | null }>`SELECT l.*, p.login AS holder_login,
+       EXISTS(SELECT 1 FROM submissions s WHERE s.lease = l.id) AS has_sub,
+       m.value AS outage_grace_at
      FROM leases l
      LEFT JOIN people p ON p.id = l.holder
+     LEFT JOIN meta m ON m.key = 'outage_grace:' || l.id
      WHERE l.state = 'active'`;
   const hbStaleMs = 2 * ctx.policy.leases.heartbeat_interval_minutes * MIN;
   let overdueLeasesCount = 0;
@@ -790,7 +792,7 @@ const readLiveStatus = Effect.fn("LiveStatus.read")(function* (ctx: Ctx) {
   for (const l of activeLeaseRows) {
     const dueIso = l.expires_at < l.hard_deadline ? l.expires_at : l.hard_deadline;
     const dueMs = Date.parse(dueIso);
-    const hbMs = Date.parse(l.last_heartbeat_at);
+    const hbMs = Date.parse(effectiveLastHeartbeatAt(l.last_heartbeat_at, l.outage_grace_at, now));
     const hbAgeMs = Number.isFinite(hbMs) ? Math.max(0, nowMs - hbMs) : 0;
     const st = stuckState(ctx, l, now);
     let reason: StaleLeaseReason | null = null;

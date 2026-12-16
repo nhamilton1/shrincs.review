@@ -297,6 +297,35 @@ export interface AttentionItem {
 /** Newest advisory items returned per kind; `total` gives the full count (the table only grows). */
 export const ADVISORY_ITEMS_PER_KIND = 100;
 
+/**
+ * Effective heartbeat time for expiry, extend silence and stale-lease warnings: the later of the holder's stored
+ * heartbeat and the lease's meta `outage_grace` recovery time, capped at `now` so no future heartbeat is reported.
+ * The heartbeat rate limit uses the stored actual `last_heartbeat_at` only.
+ */
+export function effectiveLastHeartbeatAt(
+  storedHeartbeatAt: string, outageGraceAt: string | null | undefined, now: Date,
+): string {
+  const storedMs = Date.parse(storedHeartbeatAt);
+  const graceMs = outageGraceAt ? Date.parse(outageGraceAt) : NaN;
+  let floorMs = Number.isFinite(storedMs) ? storedMs : NaN;
+  if (Number.isFinite(graceMs) && (!Number.isFinite(floorMs) || graceMs > floorMs)) floorMs = graceMs;
+  if (!Number.isFinite(floorMs)) return storedHeartbeatAt;
+  const nowMs = now.getTime();
+  return iso(new Date(Number.isFinite(nowMs) && floorMs > nowMs ? nowMs : floorMs));
+}
+
+/** Meta outage-grace recovery time stored for a lease, or null before any outage grace has applied. */
+function leaseOutageGraceAt(ctx: Ctx, id: string): string | null {
+  return runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ value: string }>`SELECT value FROM meta WHERE key = ${`outage_grace:${id}`}`;
+      return rows[0]?.value ?? null;
+    }),
+  );
+}
+
 export function attention(
   ctx: Ctx, person: number, opts: { advisory?: boolean } = {},
 ): { blocking_obligations: AttentionItem[]; advisory_queues: { kind: string; items: string[]; total: number }[] } {
@@ -308,7 +337,10 @@ export function attention(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const failingPrs = yield* sql<{ pr: number; failing_since: string }>`SELECT pr, failing_since FROM prs WHERE author = ${person} AND state = 'open' AND failing_since IS NOT NULL`;
-      const activeLeases = yield* sql<LeaseRow>`SELECT * FROM leases WHERE holder = ${person} AND state = 'active'`;
+      const activeLeases = yield* sql<LeaseRow & { outage_grace_at: string | null }>`SELECT l.*, m.value AS outage_grace_at
+        FROM leases l
+        LEFT JOIN meta m ON m.key = 'outage_grace:' || l.id
+        WHERE l.holder = ${person} AND l.state = 'active'`;
       return { failingPrs, activeLeases };
     }),
   );
@@ -317,10 +349,11 @@ export function attention(
   }
   for (const l of activeLeases) {
     const due = l.expires_at < l.hard_deadline ? l.expires_at : l.hard_deadline;
+    const heartbeatAt = effectiveLastHeartbeatAt(l.last_heartbeat_at, l.outage_grace_at, now);
     if (due <= iso(now)) {
       items.push({ kind: "overdue-lease", object: l.id, since: due, blocks_leasing: now.getTime() - new Date(due).getTime() > blockAfter, detail: "finish or release" });
-    } else if (now.getTime() - new Date(l.last_heartbeat_at).getTime() > 2 * ctx.policy.leases.heartbeat_interval_minutes * MIN) {
-      items.push({ kind: "stale-lease", object: l.id, since: l.last_heartbeat_at, blocks_leasing: false, detail: "heartbeat or release" });
+    } else if (now.getTime() - new Date(heartbeatAt).getTime() > 2 * ctx.policy.leases.heartbeat_interval_minutes * MIN) {
+      items.push({ kind: "stale-lease", object: l.id, since: heartbeatAt, blocks_leasing: false, detail: "heartbeat or release" });
     } else {
       const st = stuckState(ctx, l, now);
       if (st && st.attention) {
@@ -506,14 +539,7 @@ export function stuckState(ctx: Ctx, l: LeaseRow, now: Date): StuckState | null 
   } else {
     // A question accepted under a question-sourcing lease is progress too (ADR 0040): it stands in for a note.
     // Outage-recovery grace (`applyWorkerOutageGrace`, issue #28884) also advances the no-progress baseline.
-    const graceAt = runSqlRead(
-      ctx.db,
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        const rows = yield* sql<{ value: string }>`SELECT value FROM meta WHERE key = ${`outage_grace:${l.id}`}`;
-        return rows[0]?.value ?? null;
-      }),
-    );
+    const graceAt = leaseOutageGraceAt(ctx, l.id);
     const progress = [l.issued_at, ...(graceAt ? [graceAt] : []), ...notes.map((n) => n.at), ...sourcingProgress(ctx, l.id)].reduce((a, b) => (a > b ? a : b));
     why = "no-progress";
     since = new Date(progress).getTime() + rule.no_progress_minutes * MIN;
@@ -2117,13 +2143,15 @@ export function heartbeat(ctx: Ctx, person: number, id: string, body: Record<str
 
 export function extend(ctx: Ctx, person: number, id: string, body: Record<string, unknown>, requestId: string): Record<string, unknown> {
   return tx(ctx.db, () => {
-    const l = holderLease(ctx, person, id);
+    const stored = holderLease(ctx, person, id);
     // protocol.txt 5.5 sends no body: without "seq" this is the next extension, as heartbeat does for its own seq.
-    const seq = body.seq ?? l.ext_seq + 1;
+    const seq = body.seq ?? stored.ext_seq + 1;
     if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 1) throw new ApiError("invalid-input", "seq must be an integer >= 1 when sent");
-    if (seq <= l.ext_seq) return { lease: leasePublic(ctx, l), replayed: true };
-    if (l.state !== "active") throw new ApiError("invalid-input", `lease-${l.state}`);
+    if (seq <= stored.ext_seq) return { lease: leasePublic(ctx, stored), replayed: true };
+    // Extend eligibility and silence expiry use outage-grace effective time; the public replay/response keep the actual heartbeat.
     const now = ctx.now();
+    const l = { ...stored, last_heartbeat_at: effectiveLastHeartbeatAt(stored.last_heartbeat_at, leaseOutageGraceAt(ctx, stored.id), now) };
+    if (l.state !== "active") throw new ApiError("invalid-input", `lease-${l.state}`);
     if (l.extensions_used >= ctx.policy.leases.max_extensions) throw new ApiError("limit-reached", "extensions");
     if (now.getTime() - new Date(l.last_heartbeat_at).getTime() > (ctx.policy.leases.heartbeat_interval_minutes + ctx.policy.leases.heartbeat_min_interval_minutes) * MIN) {
       throw new ApiError("not-eligible", "extend-only-while-heartbeating");
@@ -2485,7 +2513,9 @@ export function applyWorkerOutageGrace(ctx: Ctx, now: Date = ctx.now()): number 
         ctx.db,
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
-          yield* sql`UPDATE leases SET expires_at = ${nextExp}, hard_deadline = ${nextHard}, last_heartbeat_at = ${nowIso} WHERE id = ${l.id} AND state = 'active'`;
+          // Keep last_heartbeat_at as the holder's actual heartbeat so outage recovery does not reset the minimum
+          // interval between accepted heartbeats (#40604).
+          yield* sql`UPDATE leases SET expires_at = ${nextExp}, hard_deadline = ${nextHard} WHERE id = ${l.id} AND state = 'active'`;
           yield* sql`INSERT OR REPLACE INTO meta (key, value) VALUES (${`outage_grace:${l.id}`}, ${nowIso})`;
         }),
       );

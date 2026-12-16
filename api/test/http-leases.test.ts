@@ -63,11 +63,12 @@ it("uses the first include_grace value for both cache bypass and HMAC authentica
   expect(await signed.text()).toBe('{"leases":[]}');
 });
 
-it("caches detail misses and preserves stored declaration order, list-only notes and public reasons", async () => {
+it("does not cache detail misses and preserves stored declaration order, list-only notes and public reasons", async () => {
   const env = makeEnv();
   const path = "/api/v1/leases/LSE-000001";
   const miss = await env.req("GET", path);
   expect(miss.status).toBe(404);
+  expect(miss.headers.get("cache-control")).toBe("no-store");
   expect(await miss.text()).toBe('{"error":"invalid-input","reason":"not-found: lease"}');
 
   const at = env.clock.now().toISOString();
@@ -79,20 +80,26 @@ it("caches detail misses and preserves stored declaration order, list-only notes
   run(env.ctx.db, `INSERT INTO notes (lease, task, author, type, content, at)
     VALUES ('LSE-000001', 'TASK-000001', 42, 'progress', 'update', ?)`, at);
   env.clock.advance(5_000);
-  const cached = await env.req("GET", path);
-  expect(cached.status).toBe(404);
-  expect(cached.headers.get("cache-control")).toBe("public, max-age=10");
-  env.clock.advance(10_000);
+  const detail = await env.req("GET", path);
+  expect(detail.status).toBe(200);
+  expect(detail.headers.get("cache-control")).toBe("no-store");
   const lease = {
     id: "LSE-000001", task: "TASK-000001", slot: 1, holder: 42, holder_login: "", kind: "review",
     agent_declared: agent, issued_at: at, last_heartbeat_at: at, expires_at: at, hard_deadline: at,
     extensions_used: 0, points_locked: null, state: "active", release_reason: null, reserved_ids: [], submissions: [],
   };
-  expect(await (await env.req("GET", path)).text()).toBe(JSON.stringify({ ...lease, public_reason: "reason" }));
+  expect(await detail.text()).toBe(JSON.stringify({ ...lease, public_reason: "reason" }));
   const notes = [{ type: "progress", at, content: "update" }];
-  expect(await (await env.req("GET", "/api/v1/leases")).text()).toBe(JSON.stringify({
+  const listBody = JSON.stringify({
     generated_at: env.clock.now().toISOString(), leases: [{ ...lease, notes, public_reason: "reason" }],
-  }));
+  });
+  const list = await env.req("GET", "/api/v1/leases");
+  expect(list.headers.get("cache-control")).toBe("public, max-age=15");
+  expect(await list.text()).toBe(listBody);
+  env.clock.advance(10_000);
+  const cached = await env.req("GET", "/api/v1/leases");
+  expect(cached.headers.get("cache-control")).toBe("public, max-age=5");
+  expect(await cached.text()).toBe(listBody);
 });
 
 it("tolerates legacy partial agent declarations and large points_locked values across lease reads", async () => {

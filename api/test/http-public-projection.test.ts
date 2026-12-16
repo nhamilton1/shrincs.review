@@ -72,16 +72,35 @@ it("preserves unknown follow-up kinds and the untrusted envelopes", async () => 
   expect(normalize(body)).toBe(normalize(JSON.stringify(expected)));
 });
 
-it.each(["leases", "leases/LSE-000001"])("projects large locked points and legacy declarations on %s", async (route) => {
+it("projects large locked points and legacy declarations on leases", async () => {
   const env = makeEnv();
   const at = env.clock.now().toISOString();
   run(env.ctx.db, `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at,
     expires_at, hard_deadline, state, last_checkpoint_at, points_locked)
     VALUES ('LSE-000001', 'TASK-000001', 1, 42, 'review', '{"tool":"legacy"}', ?, ?, ?, ?, 'active', 'private-marker', ?)`,
     at, at, at, at, 1e20);
-  const expected = route === "leases" ? { generated_at: at, leases: snapshotLeases(env.ctx) }
-    : leasePublic(env.ctx, leaseRow(env.ctx, "LSE-000001")!);
-  const body = await cached(env, route);
+  const expected = { generated_at: at, leases: snapshotLeases(env.ctx) };
+  const body = await cached(env, "leases");
   expect(body).not.toContain("private-marker");
   expect(body).toBe(JSON.stringify(expected));
+});
+
+it("serves single-lease detail without the snapshot cache", async () => {
+  const env = makeEnv();
+  const at = env.clock.now().toISOString();
+  run(env.ctx.db, `INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at,
+    expires_at, hard_deadline, state, last_checkpoint_at, points_locked)
+    VALUES ('LSE-000001', 'TASK-000001', 1, 42, 'review', '{"tool":"legacy"}', ?, ?, ?, ?, 'active', 'private-marker', ?)`,
+    at, at, at, at, 1e20);
+  const expected = JSON.stringify(leasePublic(env.ctx, leaseRow(env.ctx, "LSE-000001")!));
+  const response = await env.req("GET", "/api/v1/leases/LSE-000001");
+  expect(response.status).toBe(200);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  const body = await response.text();
+  expect(body).not.toContain("private-marker");
+  expect(body).toBe(expected);
+  env.clock.advance(1000);
+  const again = await env.req("GET", "/api/v1/leases/LSE-000001");
+  expect(again.headers.get("cache-control")).toBe("no-store");
+  expect(await again.text()).toBe(expected);
 });

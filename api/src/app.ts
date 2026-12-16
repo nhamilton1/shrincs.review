@@ -18,7 +18,7 @@ import { mutationLayer } from "./mutation-boundary.ts";
 import { readPublicBoard } from "./board.ts";
 import { runSqlRead, sqliteReadLayer } from "./sqlite-reads.ts";
 import { BoardApi } from "./http-board.ts";
-import { CurrentRequest, attemptSync, readBody, requestPath, requiredPathParams, taskHandler, taskMiddleware, type TaskRequest } from "./http-boundary.ts";
+import { CurrentRequest, attemptSync, isLeaseDetailPath, readBody, requestPath, requiredPathParams, taskHandler, taskMiddleware, type TaskRequest } from "./http-boundary.ts";
 import { authenticate, type Auth } from "./auth.ts";
 import { makeCtx, type Ctx, type Deps } from "./context.ts";
 import type { Db } from "./db.ts";
@@ -349,6 +349,8 @@ export function createApp(deps: Deps): App {
     const path = requestPath(pathname);
     if (path === "/api/v1/leases" && query.get("include_grace") === "1") return yield* next;
     publicRead(c);
+    // A single-lease read always reflects the latest write; the list and every other public read stay cached (REQ-604).
+    if (isLeaseDetailPath(path)) return yield* next;
     if (snapshotService && path === "/api/v1/snapshot") {
       const ready = yield* Effect.tryPromise(() => snapshotService.get()).pipe(Effect.option);
       if (ready._tag === "Some") return snapshotResponse(ready.value, c.headers["accept-encoding"], nowMs());
