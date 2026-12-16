@@ -11,7 +11,7 @@ import type { Ctx } from "./context.ts";
 import { protocolInfo } from "./snapshot.ts";
 import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
-import { ApiError, iso, randomToken, utcDay } from "./util.ts";
+import { ApiError, DAY, iso, randomToken, utcDay } from "./util.ts";
 import { ISSUE_FILING_BUDGET_MS } from "./issuefiler.ts";
 import { GITHUB_LOGIN_RE, activeTrustedReporter } from "@shrincs/checker";
 
@@ -294,7 +294,7 @@ export function formatBody(b: BugInput, facts: ServerFacts, removed: { field: st
   // `recorded` quotes audit rows, and some of those hold text the reporter wrote earlier (a profile update).
   for (const r of facts.requests) parts.push(`| \`${r.id}\` | ${text(r.recorded).replace(/\|/g, "\\|").replace(/\n/g, " ")} |`);
   if (removed.length) parts.push("", `_Redacted before filing: ${removed.map((r) => `${r.count} ${r.kind} in ${r.field}`).join("; ")}._`);
-  const labelsNote = kind === "feature" ? "`kind:platform`, `enhancement`" : "`bug`, `reported-via-api`";
+  const labelsNote = kind === "feature" ? "`kind:platform`, `enhancement`" : "`kind:platform`, `bug`, `reported-via-api`";
   parts.push("", `<sub>Filed with \`report_bug\` / \`POST /api/v1/reports/bug\` (labels ${labelsNote}).</sub>`);
   return parts.join("\n");
 }
@@ -380,9 +380,15 @@ function similar(a: string, b: string): boolean {
 export const issueLabels = (component: string, kind: BugKind = "bug", opts?: { trustedReporter?: boolean }) => {
   const base = kind === "feature"
     ? ["kind:platform", "enhancement", `component:${component}`]
-    : ["bug", "reported-via-api", `component:${component}`];
+    : ["kind:platform", "bug", "reported-via-api", `component:${component}`];
   return opts?.trustedReporter ? [...base, TRUSTED_REPORTER_LABEL] : base;
 };
+
+/** Whole seconds until the next UTC midnight, when the bug-report daily caps reset. */
+export function secondsUntilUtcDayReset(now: Date): number {
+  const nextMidnight = new Date(`${utcDay(now)}T00:00:00.000Z`).getTime() + DAY;
+  return Math.ceil((nextMidnight - now.getTime()) / 1000);
+}
 
 // Do not carry provider errors (which may contain credentials) into the response or trace.
 class FilingFailure extends Schema.TaggedError<FilingFailure>()("BugReport.FilingFailure", {
@@ -643,7 +649,7 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
       );
       return null;
     });
-    if (limit) return yield* Effect.fail(new ApiError("rate-limited", limit, 3600));
+    if (limit) return yield* Effect.fail(new ApiError("rate-limited", limit, secondsUntilUtcDayReset(ctx.now())));
     /**
      * The total-per-day limit bounds new issues only. A report that matches an open issue becomes a +1 comment and is
      * never refused by this limit, so a problem many people hit at once can still be reported after the day's
@@ -684,7 +690,7 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
           })
         : Effect.void,
     );
-    const record = (outcome: "manual" | "filed" | "plus-one", issue: string | null) => tx(ctx.db, () => {
+    const record = (outcome: "manual" | "filed" | "plus-one", issue: string | null, data: Record<string, unknown> = {}) => tx(ctx.db, () => {
       const now = iso(ctx.now());
       const updated = runSqlSync(
         ctx.db,
@@ -694,11 +700,16 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
         }),
       );
       if (!Number(updated.changes)) throw new Error("Bug report reservation missing");
-      appendAudit(ctx.db, { at: now, actor: `u${person}`, op: `report.bug.${outcome}`, object: id, new_state: outcome, request_id: requestId, data: { kind, component, severity: clean.severity, issue, redacted: removed.length } });
+      appendAudit(ctx.db, { at: now, actor: `u${person}`, op: `report.bug.${outcome}`, object: id, new_state: outcome, request_id: requestId, data: { kind, component, severity: clean.severity, issue, redacted: removed.length, ...data } });
     });
-    const manual = (reason: string, operator_step: string, extra: Record<string, unknown> = {}) => {
-      record("manual", null);
-      return { report: id, filed: false, reason, operator_step, ...extra, title, body: md, redacted: removed, ...manualFiling(ctx, title, component, kind, clean) };
+    const manual = (reason: string, operator_step: string, opts: { uncertain?: boolean; check_url?: string } = {}) => {
+      const outcome_uncertain = opts.uncertain === true;
+      record("manual", null, { outcome_uncertain });
+      return {
+        report: id, filed: false, reason, operator_step, outcome_uncertain,
+        ...(opts.check_url ? { check_url: opts.check_url } : {}),
+        title, body: md, redacted: removed, ...manualFiling(ctx, title, component, kind, clean),
+      };
     };
     switch (issues.status) {
       case "disabled": return manual("issue-filer-disabled", "the operator turned the issue filer off (ISSUE_FILER=0); file this report by hand");
@@ -729,8 +740,8 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
     );
     if (Result.isFailure(result)) {
       const { reason } = result.failure;
-      // Nothing was filed and nothing is recorded: the caller gets the same 429 as before and can retry tomorrow.
-      if (reason === "bug-reports-global-per-day") return yield* Effect.fail(new ApiError("rate-limited", reason, 3600));
+      // Nothing was filed and nothing is recorded: the caller gets a 429 that names seconds until the UTC-day reset.
+      if (reason === "bug-reports-global-per-day") return yield* Effect.fail(new ApiError("rate-limited", reason, secondsUntilUtcDayReset(ctx.now())));
       if (reason === "github-app-lacks-issues-write") {
         return manual(reason, `grant the shrincs.review GitHub App 'issues: write' on ${ctx.config.contentRepo}`);
       }
@@ -739,10 +750,10 @@ export const fileBugEffect = Effect.fn("BugReport.fileBug")(function* (
         return manual(
           reason,
           `the bot request to GitHub was dispatched before failing or timing out and may have already succeeded; check ${check_url} before filing by hand to avoid duplicates`,
-          { outcome_uncertain: true, check_url },
+          { uncertain: true, check_url },
         );
       }
-      return manual(reason, "the reporter broker or GitHub did not answer; file this report by hand");
+      return manual(reason, "nothing was written to GitHub; the reporter broker or GitHub did not answer, so file this report by hand");
     }
     const { outcome, issue } = result.success;
     // Retry only local settlement. Keep the reservation and return the known GitHub result on failure.

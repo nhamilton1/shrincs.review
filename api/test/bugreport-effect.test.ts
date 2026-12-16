@@ -232,7 +232,7 @@ it("still adds a +1 to an open issue once the day's new-issue limit is reached, 
   expect(fresh._tag).toBe("Failure");
   expect(fresh._tag === "Failure" && (fresh.failure as ApiError).reason).toBe("bug-reports-global-per-day");
   expect(fresh._tag === "Failure" && (fresh.failure as ApiError).category).toBe("rate-limited");
-  expect(fresh._tag === "Failure" && (fresh.failure as ApiError).retryAfter).toBe(3600);
+  expect(fresh._tag === "Failure" && (fresh.failure as ApiError).retryAfter).toBe(43200);
   expect(create).not.toHaveBeenCalled();
   expect(all(ctx.db, `SELECT outcome FROM bug_reports WHERE reporter >= ${base} ORDER BY reporter`)).toEqual([{ outcome: "plus-one" }, { outcome: "plus-one" }]);
   ctx.db.close();

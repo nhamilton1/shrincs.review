@@ -201,7 +201,7 @@ describe("POST /api/v1/reports/bug", () => {
     const j = (await r.json()) as Record<string, unknown>;
     expect(j).toMatchObject({ filed: true, issue_number: 1 });
     const issue = filer.issues[0];
-    expect(issue?.labels).toEqual(["bug", "reported-via-api", "component:leases"]);
+    expect(issue?.labels).toEqual(["kind:platform", "bug", "reported-via-api", "component:leases"]);
     expect(issue?.title).toBe("bug: leases: POST /api/v1/leases/claim returns 500 for review tasks");
     expect(issue?.body).toContain("`reporter1`");
     expect(issue?.body).toContain("req_Ab12Cd34Ef");
@@ -432,9 +432,9 @@ describe("MCP report_bug", () => {
     expect(beforeWrite).toMatchObject({
       filed: false,
       reason: "issue-filer-unavailable",
-      operator_step: "the reporter broker or GitHub did not answer; file this report by hand",
+      operator_step: "nothing was written to GitHub; the reporter broker or GitHub did not answer, so file this report by hand",
     });
-    expect(beforeWrite.outcome_uncertain).toBeUndefined();
+    expect(beforeWrite.outcome_uncertain).toBe(false);
     expect(beforeWrite.check_url).toBeUndefined();
 
     // 2. Failure after issues.create is dispatched: outcome_uncertain: true + check_url + warning in operator_step.
@@ -596,7 +596,7 @@ describe("reporter attribution (bug credits)", () => {
     // Bug and feature reports carry the `trusted-reporter` label.
     const bugRes = await env.req("POST", "/api/v1/reports/bug", { token: trustedTok, body: BUG });
     expect(bugRes.status).toBe(200);
-    expect(filer.issues[0]?.labels).toEqual(["bug", "reported-via-api", "component:leases", "trusted-reporter"]);
+    expect(filer.issues[0]?.labels).toEqual(["kind:platform", "bug", "reported-via-api", "component:leases", "trusted-reporter"]);
 
     const featRes = await env.req("POST", "/api/v1/reports/bug", { token: trustedTok, body: FEATURE });
     expect(featRes.status).toBe(200);
@@ -638,6 +638,6 @@ describe("reporter attribution (bug credits)", () => {
       body: { ...BUG, title: "Regular reporter issue without trusted label" },
     });
     expect(normalRes.status).toBe(200);
-    expect(filer.issues.at(-1)?.labels).toEqual(["bug", "reported-via-api", "component:leases"]);
+    expect(filer.issues.at(-1)?.labels).toEqual(["kind:platform", "bug", "reported-via-api", "component:leases"]);
   });
 });

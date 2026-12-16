@@ -51,7 +51,7 @@ it("allows a duplicate comment at the new-issue cap and rejects a new issue with
   ctx.issueFiler = { hasIssuesWrite: async () => true, searchOpenBugs: async () => [issue], create, comment };
   expect(await report(ctx, { person: 501, requestId: "match" })).toMatchObject({ duplicate_of: issue.url, comment_url: "comment/1" });
   expect(await report(ctx, { person: 501, requestId: "new" }, { ...bug, component: "site" })).toEqual({
-    code: -32000, message: "MCP error -32000: rate-limited: bug-reports-global-per-day", data: { retry_after: 3600 },
+    code: -32000, message: "MCP error -32000: rate-limited: bug-reports-global-per-day", data: { retry_after: 43200 },
   });
   expect(comment).toHaveBeenCalledOnce();
   expect(create).not.toHaveBeenCalled();

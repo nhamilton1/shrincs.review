@@ -79,7 +79,7 @@ describe("BrokerIssueFiler", () => {
       `POST https://api.github.com/repos/${REPO}/issues`,
     ]);
     expect(calls.every((c) => c.auth === "Bearer ghs_stubtoken")).toBe(true);
-    expect((calls[1]!.body as { labels: string[] }).labels).toEqual(["bug", "reported-via-api", "component:merge-queue"]);
+    expect((calls[1]!.body as { labels: string[] }).labels).toEqual(["kind:platform", "bug", "reported-via-api", "component:merge-queue"]);
     const sent = String((calls[1]!.body as { body: string }).body).split("\n");
     expect(sent[0]).toBe(`**Reported by:** [\`reporter2\`](https://github.com/reporter2) (GitHub ID \`601\`) · report \`${String(j.report)}\``);
     expect(sent.at(-1)).toBe(`<!-- shrincs-report: v1 report=${String(j.report)} reporter_id=601 login=reporter2 kind=bug -->`);
