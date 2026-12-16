@@ -5,8 +5,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   compareSourcePin, isCurrentTopic, researchSourcePreview,
-  ALL_SUBLAYER_IDS, STRATA, buildFindingWeb, buildPinMap, checkNodePinCitations, checkPlainWriting, envelope, extractMentionedPriorIds, followUpPolicy, jaccard, lineageTree as buildLineageTree, lintContent, lintQuotes, neutralizeForContext, newBoundary, nodeKindOf, normaliseText, parseFrontMatter, prefixOfRecordId, recordTargetAnchors, requiresGuardrailDisclosure, requiresPriorWorkCitation, seqOfRecordId, tokens, validateRecord,
-  type Issue, type LineageTreeNode, type PinFrontMatter, type PinRef, type QuotesPolicy, type RecordKind, type Severity, type Stratum, type TopicCluster,
+  ALL_SUBLAYER_IDS, NODE_TYPES, STRATA, buildFindingWeb, buildPinMap, checkFollowUpTaskBounds, checkGraveyardTaskRequired, checkNodePinCitations, checkPlainWriting, checkRecordTaskBinding, envelope, extractMentionedPriorIds, followUpPolicy, followUpTaskBounds, isUrl, jaccard, lineageTree as buildLineageTree, linkAllowed, lintContent, lintQuotes, neutralizeForContext, newBoundary, nodeKindOf, normaliseText, parseBranch, parseFrontMatter, prefixOfRecordId, recordTargetAnchors, requiresGuardrailDisclosure, requiresPriorWorkCitation, seqOfRecordId, tokens, typeOfId, validateRecord,
+  type BranchInfo, type Issue, type LineageTreeNode, type NodeType, type PinFrontMatter, type PinRef, type PrFile, type QuotesPolicy, type RecordKind, type Severity, type Stratum, type TopicCluster,
 } from "@shrincs/checker";
 import { Effect } from "effect";
 import { SqlClient } from "effect/sql";
@@ -803,12 +803,70 @@ export function kindForPath(path: string): RecordKind | null {
   return null;
 }
 
+const isNodeType = (v: string): v is NodeType => Object.hasOwn(NODE_TYPES, v);
+
+/** Single-record link type, URL-target and self-link checks matching checker/src/links.ts checkLinks. Missing targets stay flags because they may be added in the same PR. */
+function checkDraftLinkTypes(ctx: Ctx, c: Corpus, path: string, kind: RecordKind, draftId: string, links: unknown[]): Issue[] {
+  const issues: Issue[] = [];
+  const srcType: NodeType | undefined = isNodeType(kind) ? kind : typeOfId(draftId);
+  if (!srcType) return issues;
+  const types = ctx.policy.linkTypes.types;
+  links.forEach((raw, i) => {
+    if (!raw || typeof raw !== "object") return;
+    const l = raw as { type?: unknown; target?: unknown };
+    if (typeof l.type !== "string" || typeof l.target !== "string") return;
+    const where = `links[${i}] (${l.type} → ${l.target})`;
+    const rule = Object.hasOwn(types, l.type) ? types[l.type] : undefined;
+    if (!rule) {
+      issues.push({ path, rule: "link.unknown-type", message: `${where}: unknown link type`, level: "error" });
+      return;
+    }
+    if (isUrl(l.target)) {
+      if (!rule.to.includes("url")) issues.push({ path, rule: "link.url-target", message: `${where}: only cites may point at an external URL`, level: "error" });
+      return;
+    }
+    if (draftId && l.target === draftId) {
+      issues.push({ path, rule: "link.self", message: `${where}: a node cannot link to itself`, level: "error" });
+      return;
+    }
+    const entry = c.entries.get(l.target);
+    const targetType: NodeType | undefined = entry && isNodeType(entry.type) ? entry.type : typeOfId(l.target);
+    if (!targetType) return;
+    const declaredOnTarget = rule.declared_on === "target";
+    const fromT = declaredOnTarget ? targetType : srcType;
+    const toT = declaredOnTarget ? srcType : targetType;
+    if (linkAllowed(rule, fromT, toT)) return;
+    const swapped = declaredOnTarget ? linkAllowed(rule, srcType, targetType) : linkAllowed(rule, targetType, srcType);
+    if (swapped) {
+      issues.push({ path, rule: "link.wrong-end", message: `${where}: ${l.type} must be declared on the ${declaredOnTarget ? "target (the proof or vector set)" : "source"} node (REQ-1103)`, level: "error" });
+    } else {
+      issues.push({ path, rule: "link.type-mismatch", message: `${where}: ${l.type} does not allow ${fromT} → ${toT}`, level: "error" });
+    }
+  });
+  return issues;
+}
+
+/** Optional branch or task context for PR-diff front-matter binding checks (graveyard.task-required, record.task-mismatch). */
+function draftBranchContext(a: Record<string, unknown>): BranchInfo | undefined {
+  const branchArg = a.branch as string | undefined;
+  const taskArg = a.task as string | undefined;
+  if (!branchArg && !taskArg) return undefined;
+  if (branchArg) {
+    const branch = parseBranch(branchArg);
+    if (!branch) throw new InvalidParams("branch: not a recognised PR branch (protocol 7.2)");
+    if (taskArg && branch.task !== taskArg) throw new InvalidParams(`task: ${taskArg} does not match branch task ${branch.task ?? "none"}`);
+    return branch;
+  }
+  return { kind: taskArg === "unsolicited-finding" ? "finding" : "deliverable", task: taskArg };
+}
+
 function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
   const path = a.path as string;
   const content = a.content as string;
   if (Buffer.byteLength(content) > DRAFT_MAX_BYTES) throw new InvalidParams(`content: larger than ${DRAFT_MAX_BYTES} bytes`);
   const kind = kindForPath(path);
   if (!kind) throw new InvalidParams("path: not a record path (e.g. findings/FND-000123/finding.md, findings/coverage/COV-LSE-000123.md, leads/LEAD-000001.md)");
+  const branch = draftBranchContext(a);
   const issues: Issue[] = [];
   let parsed: { data: Record<string, unknown>; body: string } | null = null;
   try {
@@ -842,6 +900,8 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
       issues.push(...checkPlainWriting(path, created, title, parsed.body));
     }
     issues.push(...lintContent(parsed.body, path, ctx.policy.contentLint));
+    const taskBounds = followUpTaskBounds(ctx.repo?.tasks ?? []);
+    if (taskBounds.size > 0) issues.push(...checkFollowUpTaskBounds(path, kind, parsed.data, taskBounds));
     const c = corpus(ctx);
     const pins: PinFrontMatter[] = ctx.repo
       ? ctx.repo.pins.map((p) => p.data)
@@ -863,6 +923,14 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
     const refs = [...links.map((l) => l?.target), ...(Array.isArray(parsed.data.targets) ? parsed.data.targets : []), ...(Array.isArray(parsed.data.pins) ? (parsed.data.pins as { pin?: unknown }[]).map((p) => p?.pin) : [])];
     for (const r of refs) {
       if (typeof r === "string" && /^[A-Z]+-/.test(r) && !c.entries.has(r) && !r.startsWith("LSE-")) issues.push({ path, rule: "link.unknown-target", message: `${r} is not a merged record (it may be new in your PR)`, level: "flag" });
+    }
+    const draftId = typeof parsed.data.id === "string" ? parsed.data.id : "";
+    issues.push(...checkDraftLinkTypes(ctx, c, path, kind, draftId, links));
+    if (branch) {
+      const prFile: PrFile = { path, status: "added", bytes: Buffer.byteLength(content) };
+      const contents = { [path]: content };
+      issues.push(...checkGraveyardTaskRequired(branch, [prFile], contents));
+      issues.push(...checkRecordTaskBinding(branch, [prFile], contents));
     }
     if (kind === "review") {
       const id = typeof parsed.data.id === "string" && parsed.data.id ? parsed.data.id : path;
@@ -972,7 +1040,7 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
     ok: !issues.some((i) => i.level === "error"),
     errors: issues.filter((i) => i.level === "error").length,
     issues: issues.slice(0, 200).map((i) => ({ level: i.level, rule: i.rule, message: i.message })),
-    note: "Single-record checks only (schema, front matter, plain writing, pin citations, content and quote lints, link targets, required graveyard subject link). The PR gate also runs repo-wide rules (links, cycles, follow-up caps, paths per task kind): bun run validate locally (protocol 6.8).",
+    note: "Single-record checks only (schema, front matter, plain writing, pin citations, content and quote lints, link types and targets, required graveyard subject link, task-bound follow-up min/max against the current tasks, and branch/task binding when branch or task is given). The PR gate also runs repo-wide rules (cycles, duplicate links, per-PR follow-up caps, paths per task kind): bun run validate locally (protocol 6.8).",
   };
 }
 
@@ -1504,10 +1572,12 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: "validate_draft", title: "Validate a draft record",
-    description: "Runs the checker's schema, front-matter, plain-writing, pin-citation, content-lint, quote-lint and single-record link rules on a pasted draft record and returns the issues. No side effects: nothing is stored.",
+    description: "Runs the checker's schema, front-matter, plain-writing, pin-citation, content-lint, quote-lint and single-record link rules (including link types) on a pasted draft record and returns the issues. With branch or task it also runs the PR gate's branch/task front-matter binding checks (graveyard.task-required, record.task-mismatch). No side effects: nothing is stored.",
     inputSchema: obj({
       path: { type: "string", description: "Repo-relative path the record would have, e.g. findings/FND-000123/finding.md.", minLength: 1, maxLength: 200, pattern: "^[A-Za-z0-9._/-]+\\.md$" },
       content: { type: "string", description: `The whole file: --- front matter --- then the body (at most ${DRAFT_MAX_BYTES} bytes).`, minLength: 1, maxLength: DRAFT_MAX_BYTES },
+      branch: { type: "string", description: "Optional PR head branch (e.g. t/TASK-900123/42) for the PR gate's branch/task binding checks.", minLength: 1, maxLength: 200 },
+      task: { type: "string", description: "Optional task ID (or unsolicited-finding) when branch is not given, for the PR gate's task binding checks.", pattern: "^(?:TASK-\\d{6,}|unsolicited-finding)$" },
     }, ["path", "content"]),
     run: (ctx, a) => validateDraft(ctx, a),
   },

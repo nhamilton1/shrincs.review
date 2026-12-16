@@ -205,7 +205,7 @@ function draftContext(ctx: Ctx, title: string, body: string): { candidate_target
   let candidate_targets: unknown = [];
   let near_duplicates: unknown = [];
   try {
-    candidate_targets = parsed(callTool(ctx, "search", { query: `${title} ${body}`.slice(0, 300), kinds: ["node", "pin", "finding"], limit: 8 })).items ?? [];
+    candidate_targets = parsed(callTool(ctx, "search", { query: `${title} ${body}`.slice(0, 300), kinds: ["node", "pin", "finding"], limit: 8 })).results ?? [];
   } catch (e) {
     if (!(e instanceof InvalidParams)) throw e;
   }

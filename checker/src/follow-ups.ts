@@ -11,7 +11,7 @@ import { indexRepo } from "./graph.ts";
 import { err, type Issue } from "./issues.ts";
 import { lintContent } from "./lint-content.ts";
 import type {
-  AgentDeclaration, FollowUp, LeadFrontMatter, RecordFile, RepoContent, Severity, TaskKind, Tier,
+  AgentDeclaration, FollowUp, LeadFrontMatter, RecordFile, RepoContent, Severity, TaskFrontMatter, TaskKind, Tier,
 } from "./model.ts";
 import type { Policy } from "./policy.ts";
 import type { RecordCache } from "./record-cache.ts";
@@ -593,6 +593,56 @@ function sameNodeIds(index: ReadonlyMap<string, unknown>, prev: readonly string[
 
 const DAY_MS = 86_400_000;
 
+/** Per-task `follow_up_min` / `follow_up_max` bounds for campaign and fan-out tasks, keyed by task ID. */
+export interface TaskFollowUpBounds {
+  id: string;
+  min?: number;
+  max?: number;
+}
+
+/** Collect each task's `follow_up_min` / `follow_up_max` bounds so draft and gate validation share one rule. */
+export function followUpTaskBounds(tasks: readonly RecordFile<TaskFrontMatter>[]): Map<string, TaskFollowUpBounds> {
+  const out = new Map<string, TaskFollowUpBounds>();
+  for (const t of tasks) {
+    const min = typeof t.data.follow_up_min === "number" ? t.data.follow_up_min : undefined;
+    const max = typeof t.data.follow_up_max === "number" ? t.data.follow_up_max : undefined;
+    if (min !== undefined || max !== undefined) out.set(t.data.id, { id: t.data.id, min, max });
+  }
+  return out;
+}
+
+/**
+ * Check one deliverable's front-matter `follow_ups` count against its task's `follow_up_min` / `follow_up_max`.
+ * Findings, graveyards (including a `TASK-` subject fallback) and coverage notes answer tasks; duplicate and
+ * out-of-scope graveyards are exempt from the minimum. Shared between `validateFollowUps` and MCP `validate_draft`.
+ */
+export function checkFollowUpTaskBounds(
+  path: string,
+  kind: RecordKind,
+  data: Record<string, unknown>,
+  bounds: ReadonlyMap<string, TaskFollowUpBounds>,
+): Issue[] {
+  if (kind !== "finding" && kind !== "graveyard" && kind !== "coverage") return [];
+  const taskId = typeof data.task === "string"
+    ? data.task
+    : kind === "graveyard" && typeof data.subject === "string" && data.subject.startsWith("TASK-")
+      ? data.subject
+      : undefined;
+  if (taskId === undefined) return [];
+  const b = bounds.get(taskId);
+  if (!b) return [];
+  const count = Array.isArray(data.follow_ups) ? data.follow_ups.length : 0;
+  const out: Issue[] = [];
+  if (b.max !== undefined && count > b.max) {
+    out.push(err(path, "follow-up.max", `follow_ups: task ${b.id} allows at most ${b.max} follow-ups (has ${count})`));
+  }
+  const exemptMin = kind === "graveyard" && (data.reason_code === "duplicate" || data.reason_code === "out-of-scope");
+  if (!exemptMin && b.min !== undefined && b.min > 0 && count < b.min) {
+    out.push(err(path, "follow-up.min", `follow_ups: task ${b.id} requires at least ${b.min} follow-ups in front matter (has ${count})`));
+  }
+  return out;
+}
+
 /**
  * Repo-wide follow-up rules (ADR 0016), run by `bun run validate` and by the gate on the PR's merged tree:
  * allowed kinds, per-record cap, target resolution, dedupe, per-person rolling rate limit, content lint of the text,
@@ -657,40 +707,18 @@ export function validateFollowUps(
   }
 
   // Per-task bounded follow-up counts (`follow_up_min` / `follow_up_max`) for campaign & fan-out tasks.
-  const boundedTasks = new Map<string, { id: string; min?: number; max?: number }>();
-  for (const t of repo.tasks) {
-    const min = typeof t.data.follow_up_min === "number" ? t.data.follow_up_min : undefined;
-    const max = typeof t.data.follow_up_max === "number" ? t.data.follow_up_max : undefined;
-    if (min !== undefined || max !== undefined) boundedTasks.set(t.data.id, { id: t.data.id, min, max });
-  }
+  const boundedTasks = followUpTaskBounds(repo.tasks);
   if (boundedTasks.size > 0) {
-    const checkTaskBounds = (path: string, taskId: unknown, followUps: unknown, exemptMin = false) => {
-      if (typeof taskId !== "string") return;
-      const bounds = boundedTasks.get(taskId);
-      if (!bounds) return;
-      const count = Array.isArray(followUps) ? followUps.length : 0;
-      if (bounds.max !== undefined && count > bounds.max) {
-        out.push(err(path, "follow-up.max", `follow_ups: task ${bounds.id} allows at most ${bounds.max} follow-ups (has ${count})`));
-      }
-      if (!exemptMin && bounds.min !== undefined && bounds.min > 0 && count < bounds.min) {
-        out.push(err(path, "follow-up.min", `follow_ups: task ${bounds.id} requires at least ${bounds.min} follow-ups in front matter (has ${count})`));
-      }
-    };
     for (const b of repo.findings) {
       const redacted = b.decisions.some((d) => d.data.kind === "redaction" || d.data.outcome === "redacted");
       if (redacted || b.withdrawal) continue;
-      checkTaskBounds(b.finding.path, b.finding.data.task, b.finding.data.follow_ups);
+      out.push(...checkFollowUpTaskBounds(b.finding.path, "finding", b.finding.data as unknown as Record<string, unknown>, boundedTasks));
     }
     for (const g of repo.graveyard) {
-      const taskId = typeof g.data.task === "string"
-        ? g.data.task
-        : (typeof g.data.subject === "string" && g.data.subject.startsWith("TASK-") ? g.data.subject : undefined);
-      const reason = String(g.data.reason_code ?? "");
-      const exemptMin = reason === "duplicate" || reason === "out-of-scope";
-      checkTaskBounds(g.path, taskId, g.data.follow_ups, exemptMin);
+      out.push(...checkFollowUpTaskBounds(g.path, "graveyard", g.data as unknown as Record<string, unknown>, boundedTasks));
     }
     for (const c of repo.coverage) {
-      checkTaskBounds(c.path, c.data.task, c.data.follow_ups);
+      out.push(...checkFollowUpTaskBounds(c.path, "coverage", c.data, boundedTasks));
     }
   }
 

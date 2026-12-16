@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import { defaultContext, deriveAll, isAmnestyPromotedGraveyard, type DeriveContext, type FindingOutcome } from "./derive.ts";
 import { envelope, type Envelope } from "./envelope.ts";
-import { deriveFollowUps, type DerivedLead } from "./follow-ups.ts";
+import { deriveFollowUps, tokens, type DerivedLead } from "./follow-ups.ts";
 import { err, flag, type Issue } from "./issues.ts";
 import { neutralizeForContext } from "./lint-content.ts";
 import { buildPinMap, checkNodePinCitations, type IndexedPin } from "./pins.ts";
@@ -2335,6 +2335,55 @@ export function researchSourcePreview(atlas: KnowledgeAtlas, fact: LiveRecordFac
   };
 }
 
+const HOLD_QUERY_TOKEN_LIMIT = 16;
+
+function isAsciiWordChar(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 97 && code <= 122);
+}
+
+function textHasWord(lower: string, tok: string): boolean {
+  let pos = lower.indexOf(tok);
+  while (pos >= 0) {
+    const leftOk = pos === 0 || !isAsciiWordChar(lower.charCodeAt(pos - 1));
+    const end = pos + tok.length;
+    const rightOk = end === lower.length || !isAsciiWordChar(lower.charCodeAt(end));
+    if (leftOk && rightOk) return true;
+    pos = lower.indexOf(tok, pos + 1);
+  }
+  return false;
+}
+
+/**
+ * Question/lemma relevance of one prior hold. Matches capped lowercase tokens against title (weight 3) and
+ * summary/boundary text (weight 1), the same cheap word check as MCP search without tokenising every record.
+ */
+function scoreHoldQueryRelevance(hold: LiveRecordFact, queryTokens: readonly string[]): number {
+  if (queryTokens.length === 0) return 0;
+  const title = hold.title.toLowerCase();
+  const detail = `${hold.summary}\n${hold.boundary_tested ?? ""}`.toLowerCase();
+  let score = 0;
+  for (const tok of queryTokens) {
+    if (title && textHasWord(title, tok)) score += 3;
+    else if (detail && textHasWord(detail, tok)) score += 1;
+  }
+  return score;
+}
+
+/** Query text for a lease: the task (and a finding subject when present) title and summary. */
+function leaseHoldQueryTokens(
+  atlas: KnowledgeAtlas,
+  input: { taskId: string; subject?: string | null },
+): string[] {
+  const parts: string[] = [];
+  for (const id of [input.taskId, input.subject?.split("#")[0]]) {
+    if (!id) continue;
+    const fact = atlas.records.get(id);
+    if (fact) parts.push(fact.title, fact.summary);
+  }
+  if (parts.length === 0) return [];
+  return [...tokens(parts.join(" "))].slice(0, HOLD_QUERY_TOKEN_LIMIT);
+}
+
 /**
  * Build an enveloped Knowledge Web briefing for an active lease (`workPacket` in `api/src/leases.ts`) so every agent
  * claiming a task sees its stratum, matching topic syntheses, prior findings ("What Breaks"), prior null results
@@ -2450,10 +2499,22 @@ export function buildLeaseKnowledgeContext(
     }
   }
 
+  const queryTokens = leaseHoldQueryTokens(atlas, input);
+  const relevanceById = new Map<string, number>();
+  if (queryTokens.length > 0) {
+    for (const gid of candidateHoldIds) {
+      const fact = atlas.records.get(gid);
+      if (fact) relevanceById.set(gid, scoreHoldQueryRelevance(fact, queryTokens));
+    }
+  }
   const sortedHoldIds = [...candidateHoldIds].sort((a, b) => {
     const da = directHoldIds.has(a) ? 1 : 0;
     const db = directHoldIds.has(b) ? 1 : 0;
-    return db - da || compareHoldFactsNewestFirst(atlas.records.get(a), atlas.records.get(b), a, b);
+    return (
+      db - da ||
+      (relevanceById.get(b) ?? 0) - (relevanceById.get(a) ?? 0) ||
+      compareHoldFactsNewestFirst(atlas.records.get(a), atlas.records.get(b), a, b)
+    );
   });
 
   const totalHolds = sortedHoldIds.length;

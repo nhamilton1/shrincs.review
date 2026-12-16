@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  checkFollowUpCap, checkFollowUpCreated, deriveFollowUps, followUpPolicy, followUpViews, normaliseText, similar, validateFollowUps,
+  checkFollowUpCap, checkFollowUpCreated, checkFollowUpTaskBounds, deriveFollowUps, followUpPolicy, followUpTaskBounds, followUpViews, normaliseText, similar, validateFollowUps,
 } from "../src/follow-ups.ts";
-import type { FollowUp, LeadFrontMatter, RepoContent } from "../src/model.ts";
+import type { FollowUp, LeadFrontMatter, RepoContent, TaskFrontMatter } from "../src/model.ts";
 import { pointsForOutcomes } from "../src/points.ts";
 import { deriveFinding } from "../src/derive.ts";
 import { RecordCache } from "../src/record-cache.ts";
@@ -28,6 +28,31 @@ function repoWith(follow: FollowUp[], extra: Partial<RepoContent> = {}, fid = "F
 }
 
 const rules = (repo: RepoContent) => validateFollowUps(repo, policy).filter((i) => i.level === "error").map((i) => i.rule);
+
+describe("task-bound follow-up min/max shared rule", () => {
+  const bounded = followUpTaskBounds([
+    rec("tasks/TASK-046016.md", { id: "TASK-046016", follow_up_min: 2, follow_up_max: 2 } as unknown as TaskFrontMatter),
+  ]);
+  const check = (kind: "finding" | "graveyard" | "coverage" | "review", data: Record<string, unknown>) =>
+    checkFollowUpTaskBounds("p.md", kind, data, bounded).map((i) => i.rule);
+
+  it("enforces min/max on findings, graveyards and coverage answering a bounded task", () => {
+    expect(check("finding", { task: "TASK-046016" })).toEqual(["follow-up.min"]);
+    expect(check("finding", { task: "TASK-046016", follow_ups: [fu(1), fu(2), fu(3)] })).toEqual(["follow-up.max"]);
+    expect(check("finding", { task: "TASK-046016", follow_ups: [fu(1), fu(2)] })).toEqual([]);
+    expect(check("coverage", { task: "TASK-046016" })).toEqual(["follow-up.min"]);
+    expect(check("graveyard", { subject: "TASK-046016" })).toEqual(["follow-up.min"]);
+    expect(check("graveyard", { task: "TASK-046016" })).toEqual(["follow-up.min"]);
+    expect(check("review", { task: "TASK-046016" })).toEqual([]);
+  });
+
+  it("exempts duplicate and out-of-scope graveyards from the minimum only", () => {
+    expect(check("graveyard", { subject: "TASK-046016", reason_code: "duplicate" })).toEqual([]);
+    expect(check("graveyard", { subject: "TASK-046016", reason_code: "out-of-scope" })).toEqual([]);
+    expect(check("graveyard", { subject: "TASK-046016", reason_code: "duplicate", follow_ups: [fu(1), fu(2), fu(3)] })).toEqual(["follow-up.max"]);
+    expect(check("graveyard", { subject: "TASK-046016", reason_code: "claim-survived" })).toEqual(["follow-up.min"]);
+  });
+});
 
 function promotingLead(id: string, from: string[], extra: Partial<LeadFrontMatter> = {}) {
   return rec(`leads/${id}.md`, {
