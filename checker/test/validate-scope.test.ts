@@ -120,7 +120,8 @@ describe("validate scoped output (--changed / --path)", () => {
 
     const json = validate(root, "--changed", "--json");
     expect(json.status).toBe(0);
-    expect(json.stderr).toBe("");
+    expect(json.stderr).toContain("checker: validate: starting (");
+    expect(json.stderr).not.toContain("flag ");
     const payload = JSON.parse(json.stdout) as { errors: unknown[]; flags: { path: string }[]; flags_outside_scope: number };
     expect(payload.errors).toEqual([]);
     expect(payload.flags.map((f) => f.path)).toEqual(["graph/concepts/CON-new.md"]);

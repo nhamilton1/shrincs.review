@@ -7,7 +7,7 @@ import type { Issue } from "./issues.ts";
 import { buildKnowledgeAtlas, planDigestShards, rankGraveyardForReverification } from "./knowledge-web.ts";
 import { STRATA, type Stratum } from "./model.ts";
 import { deriveAll, defaultContext } from "./derive.ts";
-import { startProgress } from "./cli-progress.ts";
+import { type ProgressReporter, startProgress } from "./cli-progress.ts";
 import { lintNotifications } from "./lint-notify.ts";
 import { loadRepo } from "./loader.ts";
 import { loadPolicy } from "./policy.ts";
@@ -28,11 +28,11 @@ class CommandError extends Error {
 }
 
 /** `validate`: the record rules on the whole tree at `root`. Resolves to the exit code. */
-async function runValidate(root: string, args: string[], flags: Set<string>): Promise<number> {
+async function runValidate(root: string, args: string[], flags: Set<string>, sharedProgress?: ProgressReporter): Promise<number> {
   const started = performance.now();
-  const progress = startProgress("validate");
+  const progress = sharedProgress ?? startProgress("validate");
   try {
-    progress.phase("reading options and policy");
+    progress.phase("reading options and policy", true);
     const scopeFlags = parseValidateScopeFlags(args);
     const scopePaths = scopeFlags ? resolveValidateScopePaths(root, scopeFlags) : undefined;
     const icArg = args.find((a) => a.startsWith("--implementer-context="));
@@ -41,16 +41,27 @@ async function runValidate(root: string, args: string[], flags: Set<string>): Pr
       const text = readFileSync(icArg.slice("--implementer-context=".length), "utf8");
       implementerContext = (JSON.parse(text) as { context?: ImplementerContextIndex }).context ?? {};
     }
+    progress.phase("loading policy", true);
     const policy = loadPolicy(root);
     const issues: Issue[] = [];
     // Bounded async I/O + cross-worktree SQLite cache (when enabled) + streamed per-record checks & compaction.
-    progress.phase(`loading repository records from ${root}`);
-    const { repo, prechecked, pinIssuesByPath } = await loadValidatedRepoAsync(root, policy, issues);
+    progress.phase(`loading repository records from ${root}`, true);
+    const { repo, prechecked, pinIssuesByPath } = await loadValidatedRepoAsync(root, policy, issues, {
+      onProgress: (phase) => progress.phase(phase),
+    });
     progress.phase(
       `loaded ${repo.tasks.length} tasks, ${repo.findings.length} findings, ${repo.nodes.length} nodes; running validation checks`,
+      true,
     );
-    issues.push(...validateContent(repo, policy, { implementerContext, prechecked, pinIssuesByPath }));
-    progress.phase("writing result");
+    issues.push(
+      ...validateContent(repo, policy, {
+        implementerContext,
+        prechecked,
+        pinIssuesByPath,
+        onProgress: (phase) => progress.phase(phase, true),
+      }),
+    );
+    progress.phase("writing result", true);
     const errors = issues.filter((i) => i.level === "error");
     const warnings = issues.filter((i) => i.level === "flag");
     const { visible: scopedFlags, outsideScope } = scopePaths
@@ -80,7 +91,7 @@ async function runValidate(root: string, args: string[], flags: Set<string>): Pr
 }
 
 /** Run one checker command; resolves to the process exit code. */
-export async function runCli(args: string[]): Promise<number> {
+export async function runCli(args: string[], sharedProgress?: ProgressReporter): Promise<number> {
   try {
     const flags = new Set(args.filter((a) => a.startsWith("--")));
     const positional = args.filter((a) => !a.startsWith("--"));
@@ -89,27 +100,27 @@ export async function runCli(args: string[]): Promise<number> {
     const root = resolve((cmd === "lint-pr-body" ? positional[2] : positional[1]) ?? ".");
 
     if (cmd === "validate") {
-      return await runValidate(root, args, flags);
+      return await runValidate(root, args, flags, sharedProgress);
     } else if (cmd === "derive") {
-      const progress = startProgress("derive");
+      const progress = sharedProgress ?? startProgress("derive");
       try {
-        progress.phase("loading policy and repository records");
+        progress.phase("loading policy and repository records", true);
         const policy = loadPolicy(root);
         const repo = loadRepo(root);
-        progress.phase(`derived input loaded (${repo.tasks.length} tasks, ${repo.findings.length} findings); deriving outcomes`);
+        progress.phase(`derived input loaded (${repo.tasks.length} tasks, ${repo.findings.length} findings); deriving outcomes`, true);
         console.log(JSON.stringify(deriveAll(repo, defaultContext(policy, repo)), null, 2));
         return 0;
       } finally {
         progress.stop();
       }
     } else if (cmd === "lint-pr-body") {
-      const progress = startProgress("lint-pr-body");
+      const progress = sharedProgress ?? startProgress("lint-pr-body");
       try {
         const file = positional[1];
         if (!file) {
           throw new CommandError("usage: bun checker/src/cli.ts lint-pr-body <file> [repoRoot] [--json]", 2);
         }
-        progress.phase(`reading policy and ${file}`);
+        progress.phase(`reading policy and ${file}`, true);
         let body: string;
         try {
           body = readFileSync(file, "utf8");
@@ -117,7 +128,7 @@ export async function runCli(args: string[]): Promise<number> {
           throw new CommandError(`cannot read ${file}: ${(e as Error).message}`, 2);
         }
         const errors = lintNotifications(body, "PR body", loadPolicy(root).contentLint.upstream_orgs);
-        progress.phase("writing result");
+        progress.phase("writing result", true);
         if (flags.has("--json")) {
           console.log(JSON.stringify({ errors }, null, 2));
         } else {
@@ -144,11 +155,13 @@ export async function runCli(args: string[]): Promise<number> {
       } catch (e) {
         throw new CommandError(`cannot read ${bodyFile}: ${(e as Error).message}`, 2);
       }
-      const progress = startProgress("presubmit");
+      const progress = sharedProgress ?? startProgress("presubmit");
       let result;
       try {
-        progress.phase("checking branch, commits and changed files");
-        result = presubmitFromGit({ root, title, body, branch: value("branch"), base: value("base"), kind: value("kind"), progress }, loadPolicy(root));
+        progress.phase("loading policy");
+        const policy = loadPolicy(root);
+        progress.phase("checking branch, commits and changed files", true);
+        result = presubmitFromGit({ root, title, body, branch: value("branch"), base: value("base"), kind: value("kind"), progress }, policy);
         progress.phase("writing result");
       } catch (e) {
         if (e instanceof PresubmitUsageError) throw new CommandError(e.message, 2);
@@ -170,7 +183,7 @@ export async function runCli(args: string[]): Promise<number> {
       const tree = validated ? await runValidate(root, args, flags) : 0;
       return result.errors.length || tree ? 1 : 0;
     } else if (cmd === "rank-graveyard") {
-      const progress = startProgress("rank-graveyard");
+      const progress = sharedProgress ?? startProgress("rank-graveyard");
       try {
         const value = (name: string) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
         const strataArg = value("strata");
@@ -178,12 +191,12 @@ export async function runCli(args: string[]): Promise<number> {
           ? strataArg.split(",").map((s) => s.trim()).filter((s): s is Stratum => (STRATA as readonly string[]).includes(s))
           : undefined;
         const limit = value("limit") ? Number(value("limit")) : undefined;
-        progress.phase("loading policy and repository records");
+        progress.phase("loading policy and repository records", true);
         const policy = loadPolicy(root);
         const repo = loadRepo(root);
-        progress.phase(`building knowledge atlas over ${repo.nodes.length} nodes`);
+        progress.phase(`building knowledge atlas over ${repo.nodes.length} nodes`, true);
         const atlas = buildKnowledgeAtlas(repo, { policy, computeAllShas: flags.has("--shards") });
-        progress.phase("ranking graveyard records");
+        progress.phase("ranking graveyard records", true);
         const ranked = rankGraveyardForReverification(repo, atlas, { strata, limit });
         if (flags.has("--jsonl")) {
           for (const r of ranked) console.log(JSON.stringify(r));
@@ -195,14 +208,14 @@ export async function runCli(args: string[]): Promise<number> {
         progress.stop();
       }
     } else if (cmd === "atlas") {
-      const progress = startProgress("atlas");
+      const progress = sharedProgress ?? startProgress("atlas");
       try {
         const value = (name: string) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
         const only = value("stratum") as Stratum | undefined;
-        progress.phase("loading policy and repository records");
+        progress.phase("loading policy and repository records", true);
         const policy = loadPolicy(root);
         const repo = loadRepo(root);
-        progress.phase(`building knowledge atlas over ${repo.nodes.length} nodes`);
+        progress.phase(`building knowledge atlas over ${repo.nodes.length} nodes`, true);
         const atlas = buildKnowledgeAtlas(repo, { policy, computeAllShas: flags.has("--shards") });
         const strataOut = only && (STRATA as readonly string[]).includes(only) ? { [only]: atlas.strata[only] } : atlas.strata;
         const shards = flags.has("--shards") ? planDigestShards(atlas) : undefined;

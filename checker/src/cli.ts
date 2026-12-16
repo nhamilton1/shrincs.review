@@ -26,23 +26,34 @@ const positional = args.filter((a) => !a.startsWith("--"));
 const cmd = positional[0] ?? "validate";
 
 async function main(): Promise<number> {
-  const versionWarning = bunVersionWarning((process.versions as Record<string, string | undefined>).bun);
+  const bun = (process.versions as Record<string, string | undefined>).bun;
+  const versionWarning = bunVersionWarning(bun);
   if (versionWarning) writeStderrLine(versionWarning);
+  // Start the reporter before the validation slot and the heavy checker imports so a stalled startup (npm exec,
+  // Bun compile, a slow slot holder) still leaves a timestamped diagnostic on stderr, never stdout.
+  const { startProgress } = await import("./cli-progress.ts");
+  const progress = startProgress(cmd);
+  const rootArg = positional[cmd === "lint-pr-body" ? 2 : 1];
+  const root = resolve(rootArg ?? ".");
+  progress.announce(`starting (pid ${process.pid}, ${bun ? `bun ${bun}` : `node ${process.version}`}, root ${root})`);
   let slot: ValidationSlot | undefined;
   const fullLoad = cmd === "validate" || cmd === "derive" || cmd === "atlas" || cmd === "rank-graveyard";
-  if (fullLoad || (cmd === "presubmit" && args.includes("--validate") && !args.includes("--json"))) {
-    try {
-      slot = await acquireValidationSlot(resolve(positional[1] ?? "."), cmd === "presubmit" ? "validate" : cmd);
-    } catch (e) {
-      if (!(e instanceof ValidationSlotError)) throw e;
-      writeStderrLine(e.message);
-      return e.code;
-    }
-  }
   try {
+    if (fullLoad || (cmd === "presubmit" && args.includes("--validate") && !args.includes("--json"))) {
+      progress.phase("checking validation slot (SHRINCS_VALIDATE_CONCURRENCY; use off to skip)");
+      try {
+        slot = await acquireValidationSlot(root, cmd === "presubmit" ? "validate" : cmd);
+      } catch (e) {
+        if (!(e instanceof ValidationSlotError)) throw e;
+        writeStderrLine(e.message);
+        return e.code;
+      }
+    }
+    progress.phase("loading checker modules");
     const { runCli } = await import("./cli-commands.ts");
-    return await runCli(args);
+    return await runCli(args, progress);
   } finally {
+    progress.stop();
     slot?.release();
   }
 }

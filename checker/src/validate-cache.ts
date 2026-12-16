@@ -373,8 +373,9 @@ export async function loadValidatedRepoAsync(
   root: string,
   policy: Policy,
   issues: Issue[],
-  { env = process.env }: { env?: Env } = {},
+  { env = process.env, onProgress }: { env?: Env; onProgress?: (phase: string) => void } = {},
 ): Promise<ValidatedLoadResult> {
+  const report = (phase: string) => onProgress?.(phase);
   // 1. Discover every file in exact `loadRepo` order (without reading bodies yet; skip findings/*/evidence).
   const items: WalkItem[] = [];
   const addWalk = (dir: string, re: RegExp, kindOf: RecordKind | ((rel: string) => RecordKind | undefined), strict = false) => {
@@ -451,8 +452,11 @@ export async function loadValidatedRepoAsync(
   const [coverageStart, coverageEnd] = addWalk("findings/coverage", /^COV-.+\.md$/, "coverage");
   const [peopleStart, peopleEnd] = addWalk("people", /^u\d+\.md$/, "person");
 
+  report(`discovered ${items.length} record files (${pinsEnd - pinsStart} baseline pins)`);
+
   // 2. Read baseline pins first (few files, needed for quote lint, pin citations, and context_sha).
   const pinItems = items.slice(pinsStart, pinsEnd);
+  report(`reading ${pinItems.length} baseline pins`);
   const pinBuffers: (Buffer | undefined)[] = Array.from({ length: pinItems.length });
   const pinData: PinFrontMatter[] = [];
   await runPool(pinItems.length, IO_CONCURRENCY, async (i) => {
@@ -475,6 +479,7 @@ export async function loadValidatedRepoAsync(
   const streamed = streamChecksWhileLoading(pinData, policy);
   const loaded: (RecordFile<unknown> | undefined)[] = Array.from({ length: items.length });
   const cacheDir = resolveCacheDir(root, env);
+  report(cacheDir ? `opening validation cache at ${cacheDir}` : "loading records without cache");
   const db = cacheDir ? await openCacheDb(cacheDir) : undefined;
   let cacheStats: { l1Hits: number; l2Hits: number; misses: number } | undefined;
 
@@ -565,6 +570,7 @@ export async function loadValidatedRepoAsync(
 
       const toRead: number[] = [];
       for (let i = 0; i < items.length; i++) if (!hitMask[i]) toRead.push(i);
+      report(`cache: ${l1Hits} up-to-date file(s), reading and checking ${toRead.length}`);
 
       // Queue DB writes to flush in one transaction.
       const l1Writes: [string, string, number, number, number, string, string, string, Buffer][] = [];
@@ -573,6 +579,7 @@ export async function loadValidatedRepoAsync(
       // Process misses in bounded chunks so we never hold all raw file buffers in RAM at once.
       for (let offset = 0; offset < toRead.length; offset += UNCACHED_CHUNK) {
         const chunkIndices = toRead.slice(offset, offset + UNCACHED_CHUNK);
+        report(`reading and checking records: ${offset}/${toRead.length} changed files (${l1Hits} cached, ${l2Hits} content hits, ${misses} new)`);
         const chunkStats: (StatInfo | undefined)[] = Array.from({ length: chunkIndices.length });
         for (let k = 0; k < chunkIndices.length; k++) {
           const it = items[chunkIndices[k]!]!;
@@ -651,6 +658,7 @@ export async function loadValidatedRepoAsync(
         }
       }
 
+      report(`read and checked ${items.length} files (${l1Hits} cached, ${l2Hits} content hits, ${misses} new); writing cache`);
       // Flush writes in one transaction (fail-open on busy/error).
       if (l1Writes.length > 0 || l2Writes.length > 0) {
         try {
@@ -678,13 +686,15 @@ export async function loadValidatedRepoAsync(
       if ((e as Error).message?.includes("ADP-")) throw e;
       loaded.fill(undefined);
       issues.length = 0;
-      await loadUncachedAsync(items, loaded, issues, streamed.onRecord);
+      report("cache unavailable; loading records uncached");
+      await loadUncachedAsync(items, loaded, issues, streamed.onRecord, report);
     } finally {
       try { db.close(); } catch { /* ignore */ }
     }
   } else {
-    await loadUncachedAsync(items, loaded, issues, streamed.onRecord);
+    await loadUncachedAsync(items, loaded, issues, streamed.onRecord, report);
   }
+  report("assembling repository records");
 
   // 3. Assemble RepoContent in exact `loadRepo` bucket order.
   const sliceLoaded = <F>(start: number, end: number): RecordFile<F>[] => {
@@ -745,6 +755,7 @@ async function loadUncachedAsync(
   loaded: (RecordFile<unknown> | undefined)[],
   issues: Issue[],
   onRecord: (rec: RecordFile<unknown>, kind: RecordKind | undefined) => void,
+  report: (phase: string) => void = () => {},
 ): Promise<void> {
   const readChunk = async (offset: number): Promise<(string | Error)[]> => {
     const end = Math.min(offset + UNCACHED_CHUNK, items.length);
@@ -760,6 +771,7 @@ async function loadUncachedAsync(
   };
   let nextPromise = items.length > 0 ? readChunk(0) : undefined;
   for (let offset = 0; offset < items.length; offset += UNCACHED_CHUNK) {
+    report(`reading and checking records: ${offset}/${items.length} files`);
     const texts = await nextPromise!;
     const nextOffset = offset + UNCACHED_CHUNK;
     // Overlap I/O for the next chunk with synchronous parsing/validation of the current chunk.

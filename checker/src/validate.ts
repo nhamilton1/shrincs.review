@@ -406,11 +406,14 @@ export interface ValidateOptions {
   prechecked?: WeakMap<RecordFile<unknown>, PrecheckedRecord>;
   /** Pin-citation issues already computed during streaming load (keyed by repo-relative path). */
   pinIssuesByPath?: ReadonlyMap<string, Issue[]>;
+  /** Optional phase callback for long local CLI runs (written to stderr by the caller, never stdout). */
+  onProgress?: (phase: string) => void;
 }
 
 /** All checks over loaded content. Pure apart from `checkBaselineCurrent`'s directory probe. */
 export function validateContent(repo: RepoContent, policy: Policy, opts: ValidateOptions = {}): Issue[] {
   const issues: Issue[] = [];
+  const report = (phase: string) => opts.onProgress?.(phase);
   const cache = opts.cache;
   const quotes = policy.quotes as unknown as QuotesPolicy;
   // With a cache, the pin list keeps its identity while every pin record does, so it can key the quote lint.
@@ -419,6 +422,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   const contentKey = cache ? JSON.stringify(policy.contentLint ?? null) : "";
   const quotesKey = cache ? JSON.stringify(quotes ?? null) : "";
   const allRecords = recordsWithKinds(repo);
+  report(`checking ${allRecords.length} record(s) for schema, content and quotes`);
   for (const [kind, rec] of allRecords) {
     const done = opts.prechecked?.get(rec);
     if (done) {
@@ -436,6 +440,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
     issues.push(...lintRecordContent(rec, policy.contentLint));
     issues.push(...lintQuotes(rec.body, rec.path, pins, quotes));
   }
+  report("checking agent guardrail disclosure");
   for (const [kind, rec] of allRecords) {
     if (kind === "person" || kind === "withdrawal") continue;
     const d = rec.data as { id?: unknown; created?: unknown; agent?: unknown } | undefined;
@@ -448,6 +453,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
       issues.push(err(rec.path, "agent.guardrail_encountered.required", "agent.guardrail_encountered (true | false) is required from protocol 0.3.5 / 2026-12-15"));
     }
   }
+  report("checking tasks, decisions and findings");
   const campaignsById = campaignById(repo.campaigns);
   for (const t of repo.tasks) {
     const n = /^TASK-(\d+)$/.exec(String(t.data.id ?? ""));
@@ -530,11 +536,13 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   } else {
     issues.push(...checkPlainWritingAll(repo));
   }
+  report("checking governance, campaigns, points and throughput policy");
   issues.push(...validateGovernance(repo.governance));
   issues.push(...validateCampaigns(repo.campaigns, repo.pins));
   issues.push(...validatePointsPolicy(policy));
   issues.push(...validateThroughput(policy, repo.governance));
   issues.push(...checkBaselineCurrent(repo));
+  report(`indexing repository graph (${allRecords.length} records, ${repo.nodes.length} nodes)`);
   const index = indexRepo(repo);
   issues.push(...index.issues);
   if (opts.pinIssuesByPath) {
@@ -546,6 +554,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   } else {
     issues.push(...checkPinCitations(repo, index));
   }
+  report("checking links, cycles, required links, follow-ups and implementer context");
   {
     const { issues: linkIssues, links } = checkLinks(index, policy);
     issues.push(...linkIssues);
@@ -572,7 +581,9 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   } else if (designation) {
     streamOpts = { designation };
   }
+  report(`checking knowledge web (${repo.nodes.length} nodes)`);
   issues.push(...validateKnowledgeWeb(repo, policy, streamOpts));
+  report("checking prior-work citations");
   issues.push(...checkPriorWorkCitations(repo, opts.prechecked));
   return issues;
 }

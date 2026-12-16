@@ -13,8 +13,10 @@ const PHASE_THROTTLE_MS = 1_000;
 type Env = Record<string, string | undefined>;
 
 export interface ProgressReporter {
-  /** Set the current phase. Prints immediately only after the delay and at most once per second. */
-  phase(text: string): void;
+  /** Write an immediate diagnostic line (used once at startup before slow imports or a slot wait). */
+  announce(text: string): void;
+  /** Set the current phase. Prints immediately only after the delay and at most once per second; `force` bypasses the throttle for stage boundaries. */
+  phase(text: string, force?: boolean): void;
   /** Stop the heartbeat timer. Safe to call more than once. */
   stop(): void;
 }
@@ -36,7 +38,7 @@ export function startProgress(
   }: { env?: Env; now?: () => number; write?: (line: string) => void } = {},
 ): ProgressReporter {
   const delayMs = progressDelayMs(env);
-  if (delayMs === undefined) return { phase() {}, stop() {} };
+  if (delayMs === undefined) return { announce() {}, phase() {}, stop() {} };
 
   const started = now();
   let current = "";
@@ -75,11 +77,17 @@ export function startProgress(
 
   schedule();
   return {
-    phase(text: string) {
+    announce(text: string) {
+      if (stopped) return;
+      write(`checker: ${command}: ${text}`);
+      lastEmit = now();
+      emitted = true;
+    },
+    phase(text: string, force = false) {
       if (stopped) return;
       current = text;
       if (elapsed() < delayMs) return;
-      if (emitted && delayMs > 0 && now() - lastEmit < PHASE_THROTTLE_MS) return;
+      if (!force && emitted && delayMs > 0 && now() - lastEmit < PHASE_THROTTLE_MS) return;
       clearTimer();
       emit();
       schedule();

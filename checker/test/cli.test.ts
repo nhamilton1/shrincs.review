@@ -28,17 +28,26 @@ describe("validate (REQ-565)", () => {
       writeFileSync(join(root, path), "bad");
     }
     const result = spawnSync("bun", [join(ROOT, "checker/src/cli.ts"), "derive", root], { encoding: "utf8" });
-    expect(result).toMatchObject({ status: 1, stdout: "", stderr: "graph/spec/SPC-bad.md: missing front matter\n" });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("checker: derive: starting (");
+    expect(result.stderr).toContain("graph/spec/SPC-bad.md: missing front matter\n");
   });
   it("keeps command errors out of JSON output and distinguishes usage from bad input", () => {
     const root = tempRepo();
     const run = (...args: string[]) => spawnSync("bun", [join(ROOT, "checker/src/cli.ts"), ...args, "--json"], { encoding: "utf8" });
-    expect(run("unknown")).toMatchObject({ status: 2, stdout: "", stderr: "unknown command: unknown (expected validate, derive, lint-pr-body, presubmit, rank-graveyard or atlas)\n" });
+    const unknown = run("unknown");
+    expect(unknown.status).toBe(2);
+    expect(unknown.stdout).toBe("");
+    expect(unknown.stderr).toContain("checker: unknown: starting (");
+    expect(unknown.stderr).toContain("unknown command: unknown (expected validate, derive, lint-pr-body, presubmit, rank-graveyard or atlas)\n");
     const context = join(root, "context.json");
     writeFileSync(context, "{");
     expect(run("validate", root, `--implementer-context=${context}`)).toMatchObject({ status: 1, stdout: "", stderr: expect.stringMatching(/JSON/i) });
     writeFileSync(context, "{}");
-    expect(run("validate", root, `--implementer-context=${context}`)).toMatchObject({ status: 0, stderr: "" });
+    const ok = run("validate", root, `--implementer-context=${context}`);
+    expect(ok.status).toBe(0);
+    expect(ok.stderr).toContain("checker: validate: starting (");
   });
   it("passes on an empty repo", () => {
     expect(validateRepo(tempRepo()).issues.filter((i) => i.level === "error")).toEqual([]);

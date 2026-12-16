@@ -52,15 +52,19 @@ describe("cli progress (unbuffered stderr, never stdout)", () => {
     });
     p.phase("loading records");
     expect(lines).toEqual([]);
+    p.announce("starting (pid 1, bun 1.4.0, root /x)");
+    expect(lines).toEqual(["checker: validate: starting (pid 1, bun 1.4.0, root /x)"]);
     t += 2_000;
     p.phase("checking records");
-    expect(lines).toEqual(["checker: validate: checking records (2.0 s)"]);
+    expect(lines).toEqual(["checker: validate: starting (pid 1, bun 1.4.0, root /x)", "checker: validate: checking records (2.0 s)"]);
     t += 100;
     p.phase("writing result");
-    expect(lines).toHaveLength(1); // throttled
+    expect(lines).toHaveLength(2); // throttled
+    p.phase("writing result", true);
+    expect(lines[2]).toBe("checker: validate: writing result (2.1 s)"); // forced stage boundary
     t += 1_000;
-    p.phase("writing result");
-    expect(lines[1]).toBe("checker: validate: writing result (3.1 s)");
+    p.phase("finishing");
+    expect(lines[3]).toBe("checker: validate: finishing (3.1 s)");
     p.stop();
 
     const immediate: string[] = [];
@@ -73,13 +77,14 @@ describe("cli progress (unbuffered stderr, never stdout)", () => {
     expect(immediate).toEqual(["checker: presubmit: reading branch (0.0 s)"]);
   });
 
-  it("disables progress with off", () => {
+  it("disables progress and the startup notice with off", () => {
     const lines: string[] = [];
     const p = startProgress("validate", {
       env: { SHRINCS_CHECKER_PROGRESS_SECONDS: "off" },
       now: () => 0,
       write: (line) => lines.push(line),
     });
+    p.announce("starting");
     p.phase("loading");
     p.stop();
     expect(lines).toEqual([]);
@@ -106,8 +111,17 @@ describe("cli progress (unbuffered stderr, never stdout)", () => {
     });
     expect(r.status, r.stderr).toBe(0);
     expect(JSON.parse(r.stdout)).toEqual({ errors: [], flags: [] });
+    expect(r.stdout).not.toContain("checker: validate:");
+    expect(r.stderr).toMatch(/^checker: validate: starting \(pid \d+, bun [^)]+, root .+\)$/m);
     expect(r.stderr).toContain("checker: validate: reading options and policy");
+    expect(r.stderr).toContain("checker: validate: loading policy");
     expect(r.stderr).toContain("checker: validate: loading repository records");
+    expect(r.stderr).toContain("checker: validate: discovered 0 record files");
+    expect(r.stderr).toContain("checker: validate: checking 0 record(s)");
+    expect(r.stderr).toContain("checker: validate: indexing repository graph");
+    expect(r.stderr).toContain("checker: validate: checking knowledge web");
+    expect(r.stderr).toContain("checker: validate: checking prior-work citations");
+    expect(r.stderr).toContain("checker: validate: writing result");
   });
 
   it("lint-pr-body --json keeps stdout clean with progress on stderr", () => {
@@ -120,7 +134,9 @@ describe("cli progress (unbuffered stderr, never stdout)", () => {
     });
     expect(r.status, r.stderr).toBe(0);
     expect(JSON.parse(r.stdout)).toEqual({ errors: [] });
-    expect(r.stderr).toContain("checker: lint-pr-body:");
+    expect(r.stderr).toContain("checker: lint-pr-body: starting (");
+    expect(r.stderr).toContain("checker: lint-pr-body: reading policy and");
+    expect(r.stderr).toContain("checker: lint-pr-body: writing result");
   });
 
   it("a held slot reports waiting/timeout guidance and exits 75 within the configured wait", async () => {
@@ -142,11 +158,11 @@ describe("cli progress (unbuffered stderr, never stdout)", () => {
           SHRINCS_VALIDATE_CONCURRENCY: "1",
           SHRINCS_VALIDATE_LOCK_DIR: lockDir,
           SHRINCS_VALIDATE_WAIT: "0.3",
-          SHRINCS_CHECKER_PROGRESS_SECONDS: "off",
         }),
       });
       expect(r.status).toBe(75);
       expect(r.stdout).toBe("");
+      expect(r.stderr).toContain("checker: validate: starting (");
       expect(r.stderr).toContain("validation slot: waiting");
       expect(r.stderr).toContain("timeout in");
       expect(r.stderr).toContain("SHRINCS_VALIDATE_WAIT=<seconds>");
@@ -184,7 +200,11 @@ describe("cli progress (unbuffered stderr, never stdout)", () => {
     );
     expect(r.status, r.stderr).toBe(0);
     expect(JSON.parse(r.stdout)).toMatchObject({ errors: [] });
+    expect(r.stderr).toContain("checker: presubmit: starting (");
+    expect(r.stderr).toContain("checker: presubmit: loading policy");
     expect(r.stderr).toContain("checker: presubmit: reading branch and merge base");
     expect(r.stderr).toContain("checker: presubmit: reading changed files");
+    expect(r.stderr).toContain("checker: presubmit: checking pull request rules");
+    expect(r.stderr).toContain("checker: presubmit: writing result");
   });
 });
