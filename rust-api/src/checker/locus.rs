@@ -374,6 +374,9 @@ impl<'a> Strata<'a> {
             return first_pin().unwrap_or(Ok("auxiliary-apps"));
         }
         if let Some(key) = id.strip_prefix("IMP-") {
+            if let Some(s) = first_pin() {
+                return s;
+            }
             return Ok(self.classify_pin_key(key, "", ""));
         }
         if id.starts_with("SPC-") || id.starts_with("PRF-") {
@@ -745,4 +748,67 @@ pub fn classify_curated_node(node: &RecordFile, policy: &Policy) -> Res<Stratum>
 /// A question's stratum from one target ID.
 pub fn classify_target_id_stratum(target: &str, policy: &Policy) -> Res<Stratum> {
     Ok(Strata::of(policy)?.classify_target_id_stratum(target))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    fn pin(pin: &str, path: &str) -> Value {
+        json!({ "pin": pin, "path": path })
+    }
+
+    fn node(id: &str, pins: Value) -> RecordFile {
+        RecordFile { path: format!("graph/implementations/{id}.md"), data: json!({ "id": id, "type": "implementation", "pins": pins }), body: String::new() }
+    }
+
+    #[test]
+    fn imp_node_stratum_follows_first_pin_with_bare_id_fallback() {
+        let policy = Policy::default();
+        let strata = Strata::of(&policy).unwrap();
+        let cases = [
+            (node("IMP-bdk-hashcover", json!([pin("PIN-EXT-ext-bdk-hashcover", "src/p2mr/mod.rs"), pin("PIN-EXT-ext-bdk-hashcover-miniscript", "src/descriptor/mr.rs")])), "auxiliary-apps"),
+            (node("IMP-famc-quip", json!([pin("PIN-R1-famC-quip", ".")])), "auxiliary-apps"),
+            (node("IMP-famc-quip", json!([pin("PIN-R1-FAMC-QUIP", ".")])), "auxiliary-apps"),
+            (node("IMP-net-node", json!([pin("PIN-R1-net-node", "src/crypto/shrincs.cpp")])), "core-consensus"),
+            (node("IMP-net-node", json!([pin("PIN-R1-net-node", "src/wallet/wallet.cpp")])), "core-node"),
+            (node("IMP-libshrincs", json!([pin("PIN-R4-libshrincs", "impl/shrincs.c")])), "core-protocol"),
+            (node("IMP-famc-quip", json!([])), "auxiliary-apps"),
+            (node("IMP-bdk-hashcover", json!([])), "core-protocol"),
+        ];
+        for (n, want) in cases {
+            assert_eq!(strata.classify_curated_node(&n).unwrap(), want, "{}", n.id());
+        }
+    }
+
+    #[test]
+    fn locus_index_uses_imp_pins_for_stratum_and_inventory_tier() {
+        let policy = Policy::default();
+        let strata = Strata::of(&policy).unwrap();
+        let repo = RepoContent {
+            nodes: vec![
+                Arc::new(node("IMP-bdk-hashcover", json!([pin("PIN-EXT-ext-bdk-hashcover", "src/p2mr/mod.rs"), pin("PIN-EXT-ext-bdk-hashcover-miniscript", "src/descriptor/mr.rs")]))),
+                Arc::new(node("IMP-famc-quip", json!([pin("PIN-R1-famC-quip", ".")]))),
+                Arc::new(node("IMP-net-node", json!([pin("PIN-R1-net-node", "src/crypto/shrincs.cpp")]))),
+            ],
+            ..Default::default()
+        };
+        let ix = strata.build_locus_index(&repo).unwrap();
+        let meta = ix.node_meta.get("IMP-bdk-hashcover").unwrap();
+        assert_eq!(meta.stratum, "auxiliary-apps");
+        assert_eq!(meta.pin_keys.iter().map(String::as_str).collect::<Vec<_>>(), ["ext-bdk-hashcover", "ext-bdk-hashcover-miniscript"]);
+        let cls = |targets: Vec<String>, pins: Vec<Value>| {
+            strata.classify_record_mission(&MissionInput { targets, pins, ..Default::default() }, Some(&ix), None).unwrap()
+        };
+        let c = cls(vec!["IMP-bdk-hashcover".into()], vec![]);
+        assert_eq!((c.stratum, c.mission_tier), ("auxiliary-apps", "auxiliary-apps"));
+        let c = cls(vec!["IMP-famc-quip".into()], vec![]);
+        assert_eq!((c.stratum, c.mission_tier), ("auxiliary-apps", "inventory-only"));
+        let c = cls(vec!["IMP-net-node".into()], vec![json!({ "pin": "PIN-R4-net-node", "path": "src/wallet/wallet.cpp" })]);
+        assert_eq!(c.stratum, "core-node");
+        let c = cls(vec!["IMP-net-node".into()], vec![json!({ "pin": "PIN-R4-net-node", "path": "src/script/interpreter.cpp" })]);
+        assert_eq!(c.stratum, "core-consensus");
+    }
 }

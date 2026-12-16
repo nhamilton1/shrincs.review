@@ -340,6 +340,14 @@ export function classifyCuratedNode(n: RecordFile<CommonFrontMatter>, sp: Strata
     return "auxiliary-apps";
   }
   if (id.startsWith("IMP-")) {
+    if (pins[0]) {
+      return classifyPinKey(
+        pins[0].pin.replace(/^PIN-(?:R\d+|EXT)-/, ""),
+        pins[0].path ?? "",
+        sp,
+        pins[0].symbol ?? "",
+      );
+    }
     return classifyPinKey(id.replace(/^IMP-/, ""), "", sp);
   }
   if (id.startsWith("SPC-") || id.startsWith("PRF-")) {
