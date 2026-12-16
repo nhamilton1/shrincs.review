@@ -253,6 +253,40 @@ A record PR may touch only the paths its task kind allows ([policy/paths.yaml](p
 (`protocol/`, `policy/`, `governance/`, `baseline/`, `site/`, `api/`, `checker/`, `infra/`, `orchestrator/`, `.github/`,
 root files) need a maintainer-approved platform PR.
 
+### Waiting to merge
+
+Record-only PRs merge through the merge train, not GitHub's merge queue
+([merge-train runbook](docs/runbooks/merge-train.md), [ADR 5098](docs/adr/5098-merge-train-host.md)); GitHub's merge
+queue keeps platform and code PRs ([merge-queue runbook](docs/runbooks/merge-queue.md)), and a maintainer adds
+platform PRs. The train considers open, non-draft PRs against `main` outside the `m/` namespace that are not
+already in GitHub's queue. It checks that `shrincs-gate` is green on the current head, no check on the head has
+failed (a failed `record-pr` is not exempt), no hold label is present, the PR is not `CONFLICTING` (`mergeStateStatus`
+need not be `CLEAN`), only new record-path files are added, and `record-pr` has passed. A PR with zero GitHub Actions
+runs on the head is accepted once its successful gate is at least 10 minutes old. The train wakes on GitHub events and
+scans every 60 seconds: it batches up to 100 eligible PRs, runs the record-group checks once on the combined tree,
+and pushes `main` once per batch with one merge commit per PR, after which GitHub closes each PR as merged. GitHub
+builds up to 50 merge groups at once, about two minutes each, and removing a PR ahead rebuilds the trailing groups
+behind it. A train push to `main` bypasses the queue and restarts
+every running merge group, so by default the train yields once the entry at the head of GitHub's queue has waited 20
+minutes. A PR can still wait: the train holds while its GitHub GraphQL budget is low or it reaches its hourly cap,
+and in a busy period a PR can wait 30 minutes or more after its checks pass.
+
+Public status documents for the merge train are
+[`status.json`](https://shrincs.review/data/api/merge-train/status.json),
+[`prs.json`](https://shrincs.review/data/api/merge-train/prs.json) and
+[`batches.json`](https://shrincs.review/data/api/merge-train/batches.json); they show its mode, hold reason, eligible
+count, per-PR state and skip or drop reasons, and recent batches. The
+[live status page](https://shrincs.review/status/live/) shows rolling merge counts, failing PRs and aging finding
+intake, but not record PRs or queue depth; GitHub merge-queue position is not public. Check the PR itself
+(`shrincs-gate` success on the current head, no failed check on the head, none of the hold labels
+`hygiene:lease-unverified`, `hygiene:author-unverified`, `hygiene:conflict`, `hygiene:superseded`, and not
+`CONFLICTING`; `mergeStateStatus` need not be `CLEAN`). `hygiene:author-unverified` is a separate author-account
+verification hold from `hygiene:lease-unverified`. If those hold, leave the PR open: do not push or open a duplicate
+PR just to make it move, because a new head waits for the gate again and a newer PR closes the older one. Protocol 6.11 still asks you to file
+a platform issue right away (component `gate` or `merge-queue`, protocol 9.5) with the PR URL and exact check output
+if `shrincs-gate` or CI fails with a check that contradicts this protocol or your template, stays stuck on
+`lease-unverified` while `GET /api/v1/status` is healthy, or stalls in the merge train or merge queue.
+
 A PR whose `shrincs-gate` fails only with `approval-required` or `platform-approval-required` (zero errors) waits on
 reviewers, not on you: a new commit cannot supply an independent approval. It is not on your attention list
 (`GET /me/attention`, protocol 5.2) and the sweeper does not close it as stale. Leave it open and go on with other

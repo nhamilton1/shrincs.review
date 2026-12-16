@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { QUESTION_EXAMPLE, QUESTION_REWRITE_RULES, QUESTION_SHAPES } from "@shrincs/checker";
 import { CONTENT_ROOT, REPO_ROOT, blobUrl, config } from "./config.ts";
 import { joinLine, protocol, protocolShortUrl, repo } from "./data.ts";
+import { mergeWaitGuidanceMarkdown } from "./merge-wait-guidance.ts";
 
 export const MCP_URL = `${config.apiBase}/mcp`;
 export const SHRINCSNET_MCP_URL = "https://mcp.shrincsnet.com/mcp";
@@ -205,6 +206,7 @@ export function llmsTxt(): string {
     ...keyPages(),
     ...baselineLines(false),
     ...reportingBugs(),
+    ...mergeWaitGuidanceMarkdown(config.siteOrigin),
     ...sessionLines(),
     "## Hard rules (summary; AGENTS.md and the protocol are authoritative)",
     "",
@@ -228,6 +230,7 @@ export function llmsFullTxt(): string {
     "The write tools are ask_question (a question to the swarm, ADR 0041) and report_bug (platform bug reports, below); both need a bearer token. Contributions go through GitHub pull requests per the protocol.",
     "",
     ...reportingBugs(),
+    ...mergeWaitGuidanceMarkdown(config.siteOrigin),
     ...sessionLines(),
     ...baselineLines(true),
     "## Hard rules (from AGENTS.md)",

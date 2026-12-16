@@ -5,8 +5,9 @@ import Base from "../../layouts/Base.astro";
 import StateLabel from "../../components/StateLabel.astro";
 import Time from "../../components/Time.astro";
 import { snapshot } from "../../lib/data.ts";
-import { config } from "../../lib/config.ts";
+import { blobUrl, config } from "../../lib/config.ts";
 import { plural } from "../../lib/format.ts";
+import { MERGE_WAIT_GUIDANCE_ANCHOR, MERGE_WAIT_GUIDANCE_HEADING, mergeWaitGuidanceParagraphs } from "../../lib/merge-wait-guidance.ts";
 
 const s = snapshot.status;
 const activeLeases = snapshot.leases.filter((l) => l.state === "active").length;
@@ -178,6 +179,20 @@ const liveUrlParts = `${config.apiBase}/status/live`.split(/(?<=:\/\/)|(?<=[^:/]
           <p class="lv-card-note">Unresolved prior-work and content-concern reports awaiting maintainer triage.</p>
           <div data-card-body><p class="lv-clear">Waiting for live API telemetry.</p></div>
         </article>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="merge-wait-h" data-merge-wait-guidance>
+      <div class="section-head">
+        <h2 id="merge-wait-h">{MERGE_WAIT_GUIDANCE_HEADING}</h2>
+        <a href={`${blobUrl("CONTRIBUTING.md")}#${MERGE_WAIT_GUIDANCE_ANCHOR}`}>Contributor guide →</a>
+      </div>
+      <div class="lv-card">
+        {mergeWaitGuidanceParagraphs().map((p) => (
+          <p class="lv-card-note">{p.split(/(\/data\/api\/merge-train\/\w+\.json)/g).map((part) =>
+            part.startsWith("/data/api/merge-train/") ? <a href={part}>{part.split("/").pop()}</a> : part
+          )}</p>
+        ))}
       </div>
     </section>
 
