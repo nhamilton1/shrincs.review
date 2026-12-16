@@ -8,7 +8,7 @@ import { readErrors } from "./http-read-errors.ts";
 import {
   allEntries, contextIndex, ENTRY_KINDS, IMPLEMENTER_LABEL, readIndex, snapshotSection, subjectView,
 } from "./implementers.ts";
-import { howToAsk, QUESTION_LABEL, questionViews } from "./questions.ts";
+import { howToAsk, QUESTION_LABEL, questionViewById, questionViewsPage } from "./questions.ts";
 import { followUpItems, followUpItemsPage } from "./snapshot.ts";
 import { iso } from "./util.ts";
 
@@ -69,12 +69,13 @@ const Subject = Schema.Struct({
   }),
   note: Schema.String,
 });
-const Questions = Schema.Array(Schema.Struct({
+const Question = Schema.Struct({
   id: Schema.String, label: Schema.Literal(QUESTION_LABEL), asker: Schema.Int, asker_login: nullableText,
   at: Schema.String, targets: strings, task: nullableText, task_state: nullableText,
   state: Schema.Literals(["open", "closed"]), priority: Schema.NullOr(Schema.Number),
   title: Envelope, question: Envelope, why: Schema.NullOr(Envelope),
-}));
+});
+const Questions = Schema.Array(Question);
 const Ask = Schema.Struct({
   route: Schema.String, mcp: Schema.String, auth: Schema.String, who: Schema.String,
   body: Schema.Struct({ title: Schema.String, question: Schema.String, why: Schema.String, targets: Schema.String, lease: Schema.String }),
@@ -94,14 +95,25 @@ const InvalidFollowUpsQuery = Schema.Struct({
   error: Schema.Literal("invalid-input"),
   reason: Schema.String,
 }).pipe(HttpApiSchema.status(400));
+const QuestionNotFound = Schema.Struct({
+  error: Schema.Literal("invalid-input"),
+  reason: Schema.Literal("not-found: question"),
+}).pipe(HttpApiSchema.status(404));
 const parameter = Schema.optionalKey(Schema.Union([Schema.String, Schema.Array(Schema.String)]));
 
 for (const rows of [Entries, FollowUps, PriorityProposals, Questions]) SchemaJITCompiler.enable(rows.ast);
+SchemaJITCompiler.enable(Question.ast);
 
 /** Default page size for opt-in GET /api/v1/follow-ups pagination when `offset` is given without `limit`. */
 export const FOLLOW_UPS_PAGE_DEFAULT = 100;
 /** Maximum accepted `limit` for opt-in GET /api/v1/follow-ups pagination. */
 export const FOLLOW_UPS_PAGE_MAX = 500;
+/** Default page size for opt-in GET /api/v1/questions pagination when `offset` is given without `limit`. */
+export const QUESTIONS_PAGE_DEFAULT = 100;
+/** Maximum accepted `limit` for opt-in GET /api/v1/questions pagination. */
+export const QUESTIONS_PAGE_MAX = 500;
+/** A public question ID (ASK-000001). */
+const QUESTION_ID = /^ASK-\d{6,}$/;
 
 /** Public community reads (ADRs 0016, 0025, 0039). An unknown subject still has an empty public view. */
 export const api = HttpApi.make("CommunityApi").add(
@@ -116,9 +128,12 @@ export const api = HttpApi.make("CommunityApi").add(
       params: { id: Schema.String }, success: Subject, error: readErrors,
     }),
     HttpApiEndpoint.get("questions", "/api/v1/questions", {
-      query: { target: parameter },
+      query: { target: parameter, id: parameter, limit: parameter, offset: parameter },
       success: Schema.Struct({ generated_at: Schema.String, questions: Questions, ask: Ask }),
       error: [InvalidFollowUpsQuery, ...readErrors],
+    }),
+    HttpApiEndpoint.get("question", "/api/v1/questions/:id", {
+      params: { id: Schema.String }, success: Question, error: [QuestionNotFound, ...readErrors],
     }),
     HttpApiEndpoint.get("focus", "/api/v1/implementer/focus", { success: Schema.Struct({ proposals: Entries }), error: readErrors }),
     HttpApiEndpoint.get("contextIndex", "/api/v1/implementer/context-index", {
@@ -141,18 +156,26 @@ function parseTarget(query: URLSearchParams) {
   return { ok: true, target: raw } as const;
 }
 
-/** Parse opt-in follow-up pagination; absent or empty parameters keep the full unpaginated read. */
-function parseFollowUpPage(query: URLSearchParams) {
+/** Optional `id` filter (a question ID); absent or empty keeps the full list. */
+function parseQuestionId(query: URLSearchParams) {
+  const raw = query.get("id");
+  if (raw === null || raw === "") return { ok: true, id: undefined } as const;
+  if (!QUESTION_ID.test(raw)) return { ok: false, reason: "id: a question ID (ASK-000001)" } as const;
+  return { ok: true, id: raw } as const;
+}
+
+/** Parse opt-in pagination; absent or empty parameters keep the full unpaginated read. */
+function parsePage(query: URLSearchParams, defaultLimit: number, maxLimit: number) {
   const rawLimit = query.get("limit");
   const rawOffset = query.get("offset");
   const limitGiven = rawLimit !== null && rawLimit !== "";
   const offsetGiven = rawOffset !== null && rawOffset !== "";
   if (!limitGiven && !offsetGiven) return { ok: true, page: undefined } as const;
-  let limit = FOLLOW_UPS_PAGE_DEFAULT;
+  let limit = defaultLimit;
   if (limitGiven) {
     const n = /^\d+$/.test(rawLimit) ? Number(rawLimit) : NaN;
-    if (!Number.isInteger(n) || n < 1 || n > FOLLOW_UPS_PAGE_MAX) {
-      return { ok: false, reason: `limit: integer 1..${FOLLOW_UPS_PAGE_MAX}` } as const;
+    if (!Number.isInteger(n) || n < 1 || n > maxLimit) {
+      return { ok: false, reason: `limit: integer 1..${maxLimit}` } as const;
     }
     limit = n;
   }
@@ -164,6 +187,11 @@ function parseFollowUpPage(query: URLSearchParams) {
   }
   return { ok: true, page: { offset, limit } } as const;
 }
+
+/** Parse opt-in follow-up pagination; absent or empty parameters keep the full unpaginated read. */
+const parseFollowUpPage = (query: URLSearchParams) => parsePage(query, FOLLOW_UPS_PAGE_DEFAULT, FOLLOW_UPS_PAGE_MAX);
+/** Parse opt-in question pagination; absent or empty parameters keep the full unpaginated read. */
+const parseQuestionPage = (query: URLSearchParams) => parsePage(query, QUESTIONS_PAGE_DEFAULT, QUESTIONS_PAGE_MAX);
 
 /** Reuse the snapshot projections so public reads share their ordering, live state and envelope boundaries. */
 export const layer = (ctx: Ctx) => HttpApiBuilder.group(api, "community", (handlers) => handlers.handleAll({
@@ -188,11 +216,22 @@ export const layer = (ctx: Ctx) => HttpApiBuilder.group(api, "community", (handl
   subject: ({ endpoint, params }) => Effect.sync(() => publicProjectionJson(endpoint, subjectView(ctx, params.id))),
   questions: ({ endpoint }) => Effect.gen(function* () {
     const { query } = yield* CurrentRequest;
+    const p = parseQuestionPage(query);
+    if (!p.ok) return yield* invalidFollowUpsQuery(p.reason);
     const t = parseTarget(query);
     if (!t.ok) return yield* invalidFollowUpsQuery(t.reason);
+    const q = parseQuestionId(query);
+    if (!q.ok) return yield* invalidFollowUpsQuery(q.reason);
     return publicProjectionJson(endpoint, {
-      generated_at: iso(ctx.now()), questions: questionViews(ctx, undefined, t.target), ask: howToAsk(ctx),
+      generated_at: iso(ctx.now()),
+      questions: questionViewsPage(ctx, undefined, { target: t.target, id: q.id, ...(p.page ?? {}) }),
+      ask: howToAsk(ctx),
     });
+  }),
+  question: ({ endpoint, params }) => Effect.gen(function* () {
+    const question = questionViewById(ctx, params.id);
+    if (!question) return yield* Effect.fail({ error: "invalid-input", reason: "not-found: question" } as const);
+    return publicProjectionJson(endpoint, question);
   }),
   focus: ({ endpoint }) => Effect.sync(() => publicProjectionJson(endpoint, { proposals: allEntries(ctx, "kind = 'focus'") })),
   contextIndex: () => Effect.sync(() => ({ generated_at: iso(ctx.now()), context: contextIndex(ctx) })),

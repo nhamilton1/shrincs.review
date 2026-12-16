@@ -3,7 +3,7 @@
 use crate::{
     app::{Lane, Route, cached, plain, public_read}, context::Ctx, http_boundary::{Reply, TaskRequest}, js,
     implementers::{EntryFilter, all_entries, context_index as context_ids, paginate_watch_items, parse_scope, parse_watch_filter, read_index, snapshot_section, subject_view, watch_items, watch_rss},
-    questions::{how_to_ask, question_views, queue_view}, snapshot::{follow_up_items, follow_up_items_page}, util::{Object, Res},
+    questions::{how_to_ask, question_view_by_id, question_views_page, queue_view}, snapshot::{follow_up_items, follow_up_items_page}, util::{Object, Res},
 };
 use serde_json::{Value, json};
 
@@ -12,6 +12,7 @@ pub const ROUTES: &[Route] = &[
     cached("/api/v1/implementer", Lane::Read, implementer),
     cached("/api/v1/implementer/subjects/:id", Lane::Read, subject),
     cached("/api/v1/questions", Lane::Read, questions),
+    cached("/api/v1/questions/:id", Lane::Read, question),
     cached("/api/v1/implementer/focus", Lane::Read, focus),
     cached("/api/v1/implementer/context-index", Lane::Read, context_index),
     cached("/api/v1/questions/queue", Lane::Read, question_queue),
@@ -33,24 +34,45 @@ fn generated(ctx: &Ctx, body: Value) -> Object {
 const FOLLOW_UPS_PAGE_DEFAULT: usize = 100;
 /// Maximum accepted `limit` for opt-in GET /api/v1/follow-ups pagination.
 const FOLLOW_UPS_PAGE_MAX: usize = 500;
+/// Default page size for opt-in GET /api/v1/questions pagination when `offset` is given without `limit`.
+pub const QUESTIONS_PAGE_DEFAULT: usize = 100;
+/// Maximum accepted `limit` for opt-in GET /api/v1/questions pagination.
+pub const QUESTIONS_PAGE_MAX: usize = 500;
 
-/// Opt-in follow-up pagination, (offset, limit); absent or empty parameters keep the full unpaginated read. Or why it is refused.
-fn follow_up_page(c: &TaskRequest) -> Result<Option<(usize, usize)>, String> {
+/// Opt-in pagination, (offset, limit); absent or empty parameters keep the full unpaginated read. Or why it is refused.
+fn page_params(c: &TaskRequest, default_limit: usize, max_limit: usize) -> Result<Option<(usize, usize)>, String> {
     let given = |k: &str| c.query(k).filter(|v| !v.is_empty());
     let whole = |v: &str| if v.bytes().all(|b| b.is_ascii_digit()) { js::to_number(v) } else { f64::NAN };
     let (limit, offset) = (given("limit"), given("offset"));
     if limit.is_none() && offset.is_none() {
         return Ok(None);
     }
-    let limit = limit.map_or(FOLLOW_UPS_PAGE_DEFAULT as f64, whole);
-    if !(1.0..=FOLLOW_UPS_PAGE_MAX as f64).contains(&limit) {
-        return Err(format!("limit: integer 1..{FOLLOW_UPS_PAGE_MAX}"));
+    let limit = limit.map_or(default_limit as f64, whole);
+    if !(1.0..=max_limit as f64).contains(&limit) {
+        return Err(format!("limit: integer 1..{max_limit}"));
     }
     let offset = offset.map_or(0.0, whole);
     if !(0.0..=9_007_199_254_740_991.0).contains(&offset) {
         return Err("offset: integer >= 0".into());
     }
     Ok(Some((offset as usize, limit as usize)))
+}
+
+/// Opt-in follow-up pagination, (offset, limit); absent or empty parameters keep the full unpaginated read. Or why it is refused.
+fn follow_up_page(c: &TaskRequest) -> Result<Option<(usize, usize)>, String> {
+    page_params(c, FOLLOW_UPS_PAGE_DEFAULT, FOLLOW_UPS_PAGE_MAX)
+}
+
+/// Opt-in question pagination, (offset, limit); absent or empty parameters keep the full unpaginated read. Or why it is refused.
+fn question_page(c: &TaskRequest) -> Result<Option<(usize, usize)>, String> {
+    page_params(c, QUESTIONS_PAGE_DEFAULT, QUESTIONS_PAGE_MAX)
+}
+
+/// Optional `id` filter (a question ID); absent or empty keeps the full list.
+fn question_id_filter(c: &TaskRequest) -> Result<Option<&str>, String> {
+    let Some(id) = c.query("id").filter(|id| !id.is_empty()) else { return Ok(None) };
+    let digits = id.strip_prefix("ASK-").unwrap_or("");
+    if digits.len() >= 6 && digits.bytes().all(|b| b.is_ascii_digit()) { Ok(Some(id)) } else { Err("id: a question ID (ASK-000001)".into()) }
 }
 
 /// Optional `target` filter; absent or empty keeps the full list. A record or graph node ID, up to 126 characters: the longest
@@ -90,8 +112,14 @@ fn subject(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     Ok(Reply::json(200, &subject_view(ctx, c.param("id"), None)?))
 }
 fn questions(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+    let page = match question_page(c) { Ok(page) => page, Err(reason) => return refused(&reason) };
     let target = match target_filter(c) { Ok(target) => target, Err(reason) => return refused(&reason) };
-    Ok(Reply::json(200, &generated(ctx, json!({ "questions": question_views(ctx, None, target)?, "ask": how_to_ask(ctx)? })).into()))
+    let id = match question_id_filter(c) { Ok(id) => id, Err(reason) => return refused(&reason) };
+    let (offset, limit) = page.map_or((0, None), |(offset, limit)| (offset, Some(limit)));
+    Ok(Reply::json(200, &generated(ctx, json!({ "questions": question_views_page(ctx, None, target, id, offset, limit)?, "ask": how_to_ask(ctx)? })).into()))
+}
+fn question(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+    Ok(question_view_by_id(ctx, c.param("id"), None)?.map_or_else(|| Reply::json(404, &json!({ "error": "invalid-input", "reason": "not-found: question" })), |q| Reply::json(200, &q)))
 }
 fn focus(ctx: &Ctx, _: &TaskRequest) -> Res<Reply> {
     Ok(Reply::json(200, &json!({ "proposals": all_entries(ctx, EntryFilter::Kind("focus"))? })))
@@ -118,4 +146,38 @@ fn watch(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
         })).into())
     };
     Ok(reply.header("cache-control", "public, max-age=60"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http_boundary::RawRequest;
+
+    fn request(query: &[(&str, &str)]) -> TaskRequest {
+        TaskRequest {
+            raw: RawRequest { method: "GET".into(), path: "/api/v1/questions".into(), query: String::new(), headers: vec![], body: vec![] },
+            path: "/api/v1/questions".into(),
+            query: query.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+            request_id: String::new(), params: vec![], charged: false, again: false, claim: None,
+        }
+    }
+
+    #[test]
+    fn question_reads_have_filters_and_pagination() {
+        assert!(ROUTES.iter().any(|r| r.method == "GET" && r.path == "/api/v1/questions/:id"));
+        assert_eq!(question_page(&request(&[])).unwrap(), None);
+        assert_eq!(question_page(&request(&[("limit", ""), ("offset", "")])).unwrap(), None);
+        assert_eq!(question_page(&request(&[("limit", "1")])).unwrap(), Some((0, 1)));
+        assert_eq!(question_page(&request(&[("limit", "2"), ("offset", "3")])).unwrap(), Some((3, 2)));
+        assert_eq!(question_page(&request(&[("offset", "3")])).unwrap(), Some((3, QUESTIONS_PAGE_DEFAULT)));
+        assert_eq!(question_page(&request(&[("limit", "0")])).unwrap_err(), "limit: integer 1..500");
+        assert_eq!(question_page(&request(&[("limit", "501")])).unwrap_err(), "limit: integer 1..500");
+        assert_eq!(question_page(&request(&[("offset", "-1")])).unwrap_err(), "offset: integer >= 0");
+        assert_eq!(question_page(&request(&[("offset", "9007199254740992")])).unwrap_err(), "offset: integer >= 0");
+
+        assert_eq!(question_id_filter(&request(&[])).unwrap(), None);
+        assert_eq!(question_id_filter(&request(&[("id", "")])).unwrap(), None);
+        assert_eq!(question_id_filter(&request(&[("id", "ASK-000001")])).unwrap(), Some("ASK-000001"));
+        assert_eq!(question_id_filter(&request(&[("id", "ASK-1")])).unwrap_err(), "id: a question ID (ASK-000001)");
+    }
 }

@@ -1,7 +1,8 @@
 //! Public lease reads. Mirrors api/src/http-leases.ts. The detail never includes notes.
 use crate::{
-    app::{Lane, Route, cached, unauth_call}, context::Ctx, http_boundary::{Reply, TaskRequest}, http_internal::verify_request, js, snapshot::{LeaseSelection, read_leases},
-    util::{Error, MIN, Res, iso},
+    app::{Lane, Route, cached, unauth_call}, auth, context::Ctx, http_boundary::{Reply, TaskRequest}, http_internal::verify_request, js,
+    leases::{lease_row, work_packet}, snapshot::{LeaseSelection, read_leases},
+    util::{ApiError, Category, Error, MIN, Res, iso},
 };
 use serde_json::{Value, json};
 
@@ -37,9 +38,28 @@ fn signed_list(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
 }
 
 fn detail(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+    // Opt-in recovery read for a holder whose `/leases/next` reply was lost (issues 51930, 51776, 51501, 40184, 52198).
+    if c.query("include_packet") == Some("1") {
+        return holder_packet(ctx, c);
+    }
     let Some(Value::Object(mut lease)) = read_leases(ctx, LeaseSelection::Id(c.param("id")))?.pop() else {
         return Ok(Reply::json(404, &json!({ "error": "invalid-input", "reason": "not-found: lease" })));
     };
     lease.shift_remove("notes");
     Ok(Reply::json(200, &lease.into()))
+}
+
+/// The authenticated holder's recovery read of an active, unexpired lease's work packet. Read only: no settlement or sweep.
+/// Missing, non-holder, inactive and overdue leases share the public 404.
+fn holder_packet(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+    let Some(a) = auth::authenticate(ctx, c.header("authorization").as_deref(), c.header("cookie").as_deref())? else {
+        return Err(ApiError::bare(Category::Unauthenticated).into());
+    };
+    let now = ctx.now_iso();
+    let Some(lease) = lease_row(ctx, c.param("id"))?.filter(|l| {
+        l.holder == a.person && l.state == "active" && l.expires_at > now && l.hard_deadline > now
+    }) else {
+        return Ok(Reply::json(404, &json!({ "error": "invalid-input", "reason": "not-found: lease" })));
+    };
+    Ok(Reply::json_reply(&work_packet(ctx, &lease)?))
 }

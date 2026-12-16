@@ -242,19 +242,56 @@ export function questionView(ctx: Ctx, r: EntryRow, b = newBoundary()): Snapshot
 }
 
 /**
- * Every question on the formal list, oldest first, one envelope boundary per response (GET /api/v1/questions,
- * snapshot, export). A question waiting in the review queue or rejected there is not on it (ADR 0041).
+ * One page of the formal question list, oldest first, one envelope boundary per response (GET /api/v1/questions).
+ * Filters and offset/limit run in SQL before rows are materialized, so only the kept page is projected. A question
+ * waiting in the review queue or rejected there is not on the formal list (ADR 0041).
  */
-export function questionViews(ctx: Ctx, boundary = newBoundary(), target?: string): SnapshotQuestion[] {
+export function questionViewsPage(
+  ctx: Ctx,
+  boundary = newBoundary(),
+  filter: { target?: string; id?: string; offset?: number; limit?: number } = {},
+): SnapshotQuestion[] {
+  const offset = filter.offset ?? 0;
+  const target = filter.target;
   const rows = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      return yield* sql<EntryRow>`SELECT * FROM implementer_entries WHERE kind = 'question' AND id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved') ORDER BY at, id`;
+      const where = [
+        sql`kind = 'question'`,
+        sql`id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved')`,
+      ];
+      if (filter.id !== undefined) where.push(sql`id = ${filter.id}`);
+      if (target) where.push(sql`(instr(${target}, ',') = 0 AND instr(',' || link || ',', ',' || ${target} || ',') > 0)`);
+      const page = filter.limit === undefined
+        ? sql`LIMIT -1 OFFSET ${offset}`
+        : sql`LIMIT ${filter.limit} OFFSET ${offset}`;
+      return yield* sql<EntryRow>`SELECT * FROM implementer_entries WHERE ${sql.and(where)} ORDER BY at, id ${page}`;
     }),
   );
-  const kept = target ? rows.filter((r) => (r.link ? r.link.split(",") : []).includes(target)) : rows;
-  return kept.map((r) => questionView(ctx, r, boundary));
+  return rows.map((r) => questionView(ctx, r, boundary));
+}
+
+/**
+ * Every question on the formal list, oldest first, one envelope boundary per response (snapshot, export); the
+ * unfiltered GET /api/v1/questions contract. A question waiting in the review queue or rejected there is not on it
+ * (ADR 0041).
+ */
+export function questionViews(ctx: Ctx, boundary = newBoundary(), target?: string): SnapshotQuestion[] {
+  return questionViewsPage(ctx, boundary, { target });
+}
+
+/** One public question by ID, or null when absent, queued or rejected (GET /api/v1/questions/:id). */
+export function questionViewById(ctx: Ctx, id: string, boundary = newBoundary()): SnapshotQuestion | null {
+  const row = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<EntryRow>`SELECT * FROM implementer_entries WHERE kind = 'question' AND id = ${id} AND id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved')`;
+      return rows[0];
+    }),
+  );
+  return row ? questionView(ctx, row, boundary) : null;
 }
 
 // ---- the review queue (ADR 0041) -------------------------------------------------------------------------------

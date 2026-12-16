@@ -4,10 +4,11 @@ import { Effect, Layer, Schema, Struct } from "effect";
 import { HttpServerResponse } from "effect/http";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
 import { SchemaJITCompiler } from "effect/schema";
+import { authenticate } from "./auth.ts";
 import type { Ctx } from "./context.ts";
 import { CurrentRequest, type TaskRequest } from "./http-boundary.ts";
 import { checkPublicProjection, publicProjectionJson } from "./http-public-projection.ts";
-import { LeaseRow } from "./leases.ts";
+import { LeaseRow, leaseRow, workPacket } from "./leases.ts";
 import { verifyHmac } from "./ops.ts";
 import { TaskReads, taskReadLayer } from "./task-reads.ts";
 import { readErrors } from "./http-read-errors.ts";
@@ -46,6 +47,9 @@ const GraceList = Schema.Struct({ leases: SnapshotLeases });
 const MissingLease = Schema.Struct({
   error: Schema.Literal("invalid-input"), reason: Schema.Literal("not-found: lease"),
 }).pipe(HttpApiSchema.status(404));
+const Unauthenticated = Schema.Struct({
+  error: Schema.Literal("unauthenticated"), reason: Schema.optionalKey(Schema.String),
+}).pipe(HttpApiSchema.status(401));
 const InvalidSignature = Schema.Struct({
   error: Schema.Literal("unauthenticated"),
   reason: Schema.Literals(INTERNAL_VERIFY_FAILURE_REASONS),
@@ -66,7 +70,9 @@ export const api = HttpApi.make("LeasesApi").add(
       success: [PublicList, GraceList], error: [InvalidSignature, ...readErrors],
     }),
     HttpApiEndpoint.get("detail", "/api/v1/leases/:id", {
-      params: { id: LeaseRow.fields.id }, success: LeaseDetail, error: [MissingLease, ...readErrors],
+      params: { id: LeaseRow.fields.id },
+      query: { include_packet: Schema.optionalKey(Schema.Union([Schema.String, Schema.Array(Schema.String)])) },
+      success: LeaseDetail, error: [MissingLease, Unauthenticated, ...readErrors],
     }),
   ),
 );
@@ -104,6 +110,20 @@ export const layer = (ctx: Ctx, limitInternal: (c: TaskRequest) => void) =>
         return publicProjectionJson(endpoint, body);
       }))
       .handle("detail", ({ endpoint, params }) => Effect.gen(function* () {
+        const c = yield* CurrentRequest;
+        // Opt-in recovery read for a holder whose `/leases/next` reply was lost (issues 51930, 51776, 51501, 40184, 52198).
+        if (c.query.get("include_packet") === "1") {
+          const auth = yield* Effect.orDie(Effect.sync(() => authenticate(ctx, c.headers.authorization, c.headers.cookie)));
+          if (!auth) return yield* Effect.fail({ error: "unauthenticated" } as const);
+          const lease = yield* Effect.orDie(Effect.sync(() => leaseRow(ctx, params.id)));
+          const now = iso(ctx.now());
+          if (!lease || lease.holder !== auth.person || lease.state !== "active"
+            || lease.expires_at <= now || lease.hard_deadline <= now) {
+            return yield* Effect.fail({ error: "invalid-input", reason: "not-found: lease" } as const);
+          }
+          const packet = yield* Effect.orDie(Effect.sync(() => workPacket(ctx, lease)));
+          return HttpServerResponse.raw(JSON.stringify(packet), { contentType: "application/json" });
+        }
         const [lease] = yield* Effect.orDie(reads.leases({ id: params.id }));
         if (!lease) return yield* Effect.fail({ error: "invalid-input", reason: "not-found: lease" } as const);
         const { notes: _, ...body } = lease;

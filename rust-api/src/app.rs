@@ -448,7 +448,7 @@ pub fn cache_key(c: &TaskRequest) -> String {
         "/api/v1/audit" => &["after", "limit", "object", "op"],
         "/api/v1/misalignments" => &["state"],
         "/api/v1/follow-ups" => &["limit", "offset", "target"],
-        "/api/v1/questions" => &["target"],
+        "/api/v1/questions" => &["id", "limit", "offset", "target"],
         _ => &[],
     };
     let parts: Vec<String> = allowed.iter().filter_map(|p| {

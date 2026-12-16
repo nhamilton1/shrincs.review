@@ -9,6 +9,7 @@ use crate::{
     audit::{AuditInput, append_audit},
     checker::{envelope::{envelope, new_boundary}, follow_ups::{derive_follow_ups, follow_up_policy, similar}},
     context::Ctx,
+    db::Args,
     implementers::{AskInput, AskKind, EntryRow, ask_policy, asks_today, contributor_text, is_implementer, open_ask_task, store_ask},
     js::{self, DAY, number_text},
     people::{PersonRow, effective_tier, is_maintainer, require_person, sync_exception},
@@ -237,16 +238,54 @@ pub fn question_view(ctx: &Ctx, r: &EntryRow, boundary: Option<&str>) -> Res<Val
     }))
 }
 
-/// Every question on the formal list, oldest first, one envelope boundary per response (GET /api/v1/questions,
-/// snapshot, export). A question waiting in the review queue or rejected there is not on it (ADR 0041).
-/// `boundary`: None draws one. `target`: only the questions about this record or graph node.
-pub fn question_views(ctx: &Ctx, boundary: Option<&str>, target: Option<&str>) -> Res<Vec<Value>> {
+/// One page of the formal question list, oldest first, one envelope boundary per response (GET /api/v1/questions).
+/// Filters and offset/limit run in SQL before rows are materialized, so only the kept page is projected. A question
+/// waiting in the review queue or rejected there is not on the formal list (ADR 0041). `boundary`: None draws one.
+/// `target`: only the questions about this record or graph node. `id`: only this question. `limit`: None keeps every
+/// row from `offset` on.
+pub fn question_views_page(
+    ctx: &Ctx, boundary: Option<&str>, target: Option<&str>, id: Option<&str>, offset: usize, limit: Option<usize>,
+) -> Res<Vec<Value>> {
     let boundary = boundary.map_or_else(|| new_boundary(ctx), str::to_owned);
-    let rows = ctx.db.all::<EntryRow>(
-        "SELECT * FROM implementer_entries WHERE kind = 'question' AND id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved') ORDER BY at, id", [],
+    let mut args = Args::default();
+    let mut filter = String::from(
+        "kind = 'question' AND id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved')",
+    );
+    if let Some(id) = id {
+        filter.push_str(" AND id = ");
+        filter.push_str(&args.put(id.to_owned()));
+    }
+    if let Some(target) = target {
+        let target = args.put(target.to_owned());
+        filter.push_str(&format!(
+            " AND (instr({target}, ',') = 0 AND instr(',' || link || ',', ',' || {target} || ',') > 0)"
+        ));
+    }
+    let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+    let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+    let sql = format!(
+        "SELECT * FROM implementer_entries WHERE {filter} ORDER BY at, id LIMIT {} OFFSET {}",
+        args.put(limit),
+        args.put(offset),
+    );
+    let rows = ctx.db.all::<EntryRow>(&sql, args.params())?;
+    rows.iter().map(|r| question_view(ctx, r, Some(&boundary))).collect()
+}
+
+/// Every question on the formal list, oldest first, one envelope boundary per response (snapshot, export); the
+/// unfiltered GET /api/v1/questions contract. A question waiting in the review queue or rejected there is not on it
+/// (ADR 0041). `boundary`: None draws one. `target`: only the questions about this record or graph node.
+pub fn question_views(ctx: &Ctx, boundary: Option<&str>, target: Option<&str>) -> Res<Vec<Value>> {
+    question_views_page(ctx, boundary, target, None, 0, None)
+}
+
+/// One public question by ID, or None when absent, queued or rejected (GET /api/v1/questions/:id). `boundary`: None draws one.
+pub fn question_view_by_id(ctx: &Ctx, id: &str, boundary: Option<&str>) -> Res<Option<Value>> {
+    let boundary = boundary.map_or_else(|| new_boundary(ctx), str::to_owned);
+    let row = ctx.db.get::<EntryRow>(
+        "SELECT * FROM implementer_entries WHERE kind = 'question' AND id = ? AND id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved')", [id],
     )?;
-    let about = |r: &&EntryRow| target.is_none_or(|t| r.link.as_deref().is_some_and(|l| l.split(',').any(|x| x == t)));
-    rows.iter().filter(about).map(|r| question_view(ctx, r, Some(&boundary))).collect()
+    row.map(|r| question_view(ctx, &r, Some(&boundary))).transpose()
 }
 
 // ---- the review queue (ADR 0041) ---------------------------------------------------------------------------------------------

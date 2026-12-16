@@ -55,7 +55,7 @@ const CACHE_PARAMS_BY_PATH = new Map<string, readonly string[]>([
   ["/api/v1/audit", ["after", "limit", "object", "op"]],
   ["/api/v1/misalignments", ["state"]],
   ["/api/v1/follow-ups", ["limit", "offset", "target"]],
-  ["/api/v1/questions", ["target"]],
+  ["/api/v1/questions", ["id", "limit", "offset", "target"]],
 ]);
 
 /** Route path plus only the parameters this route reads, in a fixed order, so ignored query strings share one entry. */

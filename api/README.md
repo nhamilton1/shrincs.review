@@ -56,7 +56,14 @@ a Promise or a lazy Effect from a transaction callback.
 Public (15 s cached, per-address rate limit): `GET /api/v1/protocol/:version`, `/status`, `/board`, `/tasks`, `/tasks/:id`,
 `/leases` (`?include_grace=1` HMAC only), `/leases/:id`, `/audit?after=&limit=&object=&op=`, `/audit/verify`,
 `/questions`, `/questions/queue`, `/guardrails`, `/snapshot`; `GET /findings/:id` (intake HTML, CSP, noindex). The signed grace-period lease listing
-uses the internal HMAC check and skips the public snapshot cache.
+uses the internal HMAC check and skips the public snapshot cache. `GET /leases/:id?include_packet=1` is the authenticated holder's read-only
+recovery read for an active lease's work packet after a lost `POST /leases/next` response. It rebuilds the packet from current data
+and is never cached. To replay the original request, retry with the same `Idempotency-Key` and identical request body.
+
+`GET /api/v1/questions/ASK-000001` returns one public question. Missing, queued and rejected questions return 404.
+For the list response, use `/api/v1/questions?id=ASK-000001` or page through `/api/v1/questions?limit=100&offset=0`
+(oldest first, maximum 500 per page). The `target` and `id` filters apply before pagination. Without `limit` or `offset`
+the list remains unpaginated.
 
 `GET /api/v1/board` returns `{schema:"shrincs-board/1", generated_at, tasks}`. Each task has only `id`, live
 `state`, `slots`, `active`, `fulfilled`, and `holders` (active holder login strings; no lease or person IDs).
