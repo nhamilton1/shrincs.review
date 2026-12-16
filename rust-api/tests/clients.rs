@@ -6,7 +6,7 @@ use futures_util::{FutureExt, future::BoxFuture};
 use serde_json::{Value, json};
 use shrincs_api::{
     aws::{KeySource, Keys, Lambda}, context::CallError, contentsync::{CommitInfo, ContentFetcher, GitHubContentFetcher}, github::HttpGitHubClient, http_client::{Base, Http, Stop},
-    issuefiler::{Broker, BrokerIssueFiler, Invoker, ReadCredential}, pr_reconcile::GitHubPullReader,
+    issuefiler::{Broker, BrokerIssueFiler, Invoker, MAX_OPEN_ISSUE_PAGES, ReadCredential}, pr_reconcile::GitHubPullReader,
 };
 use std::{collections::HashMap, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::{Duration, Instant}};
 
@@ -323,6 +323,56 @@ async fn searches_files_and_comments() {
         (format!("POST /repos/{REPO}/issues"), json!({ "title": "T", "body": "B", "labels": ["bug"] })), (format!("POST /repos/{REPO}/issues/7/comments"), json!({ "body": "+1" })),
     ]);
     assert_eq!(a.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn searches_older_issue_pages_and_bounds_them() {
+    let filler = |n: i64| json!({ "number": n, "html_url": format!("u{n}"), "title": format!("Bug: Filler {n}"), "labels": ["bug"] });
+    let page1: Value = (1000..1100).map(filler).collect();
+    let old = json!({ "number": 7, "html_url": "u7", "title": "Bug: old", "labels": ["bug"] });
+    let page2: Value = std::iter::once(old.clone()).chain((2000..2049).map(filler)).collect();
+    let f = Fake::new(move |r| {
+        if r.method == "GET" {
+            if r.path.ends_with("&page=2") { ok(page2.clone()) } else { ok(page1.clone()) }
+        } else { status(500) }
+    }).await;
+    let a = minting();
+    let c = filer(&f, &a);
+    let got = c.call("searchOpenBugs", &[], None).await.done();
+    let rows = got.as_array().unwrap();
+    assert_eq!(rows.len(), 150);
+    assert_eq!(rows[100], json!({ "number": 7, "url": "u7", "title": "Bug: old", "labels": ["bug"] }));
+    let seen = f.requests();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].path, format!("/repos/{REPO}/issues?state=open&labels=bug&per_page=100"));
+    assert_eq!(seen[1].path, format!("/repos/{REPO}/issues?state=open&labels=bug&per_page=100&page=2"));
+
+    let page: Value = (1..=100).map(|n| json!({ "number": n, "html_url": format!("u{n}"), "title": "Bug", "labels": ["bug"] })).collect();
+    let f = Fake::new(move |_| ok(page.clone())).await;
+    let c = filer(&f, &a);
+    let got = c.call("searchOpenBugs", &[], None).await.done();
+    assert_eq!(got.as_array().unwrap().len(), MAX_OPEN_ISSUE_PAGES * 100);
+    let seen = f.requests();
+    assert_eq!(seen.len(), MAX_OPEN_ISSUE_PAGES);
+    assert!(seen[MAX_OPEN_ISSUE_PAGES - 1].path.ends_with(&format!("per_page=100&page={MAX_OPEN_ISSUE_PAGES}")));
+}
+
+#[tokio::test]
+async fn shares_the_deadline_across_issue_pages() {
+    let page: Value = (1..=100).map(|n| json!({ "number": n, "html_url": format!("u{n}"), "title": "Bug", "labels": ["bug"] })).collect();
+    let f = Fake::new(move |r| {
+        if r.method == "GET" {
+            if r.path.ends_with("&page=2") { Answer::Hang }
+            else { Answer::After(Duration::from_millis(60), Box::new(ok(page.clone()))) }
+        } else { status(500) }
+    }).await;
+    let a = minting();
+    let c = filer(&f, &a);
+    let t = Instant::now();
+    assert_eq!(reason(c.call("searchOpenBugs", &[], Some(t + Duration::from_millis(100))).await), "pending");
+    assert!(t.elapsed() < Duration::from_millis(1000));
+    assert_eq!(f.requests().len(), 2);
+    f.wait_cut(1).await;
 }
 
 #[tokio::test]

@@ -61,6 +61,54 @@ it.effect("times out a hanging GitHub fetch at ISSUE_FILER_TIMEOUT_MS on TestClo
   }),
 );
 
+it.effect("shares one timeout across open issue pages and aborts the next page at the deadline", () =>
+  Effect.gen(function* () {
+    const page1Started = yield* Latch.make();
+    const page2Started = yield* Latch.make();
+    let finishPage1!: () => void;
+    const page1 = new Promise<Response>((resolve) => {
+      finishPage1 = () => resolve(Response.json(Array.from({ length: 100 }, (_, i) => ({
+        number: 1000 + i,
+        html_url: `https://github.com/${REPO}/issues/${1000 + i}`,
+        title: `Bug: other: Filler issue ${1000 + i}`,
+        labels: [{ name: "bug" }, { name: "component:other" }],
+      }))));
+    });
+    let page2Signal: AbortSignal | null | undefined;
+    const send = vi.fn<typeof fetch>()
+      .mockImplementationOnce(async () => {
+        page1Started.openUnsafe();
+        return await page1;
+      })
+      .mockImplementationOnce(async (_url, init) => {
+        page2Signal = init?.signal;
+        page2Started.openUnsafe();
+        return await new Promise<Response>(() => {});
+      });
+    const invoke = vi.fn<Invoker["invoke"]>(async () => validToken());
+    const filer = new BrokerIssueFiler({ invoke }, "broker", REPO, { fetch: send, timeoutMs: 250 });
+    const fiber = yield* filer.searchOpenBugsEffect().pipe(Effect.exit, Effect.forkScoped);
+
+    yield* page1Started.await;
+    yield* TestClock.adjust(200);
+    finishPage1();
+    yield* page2Started.await;
+    expect(String(send.mock.calls[1]?.[0])).toContain("&page=2");
+    expect(page2Signal?.aborted).toBe(false);
+    yield* TestClock.adjust(49);
+    expect(fiber.pollUnsafe()).toBeUndefined();
+    yield* TestClock.adjust(1);
+
+    const exit = yield* Fiber.join(fiber);
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit)) {
+      expect(Cause.isTimeoutError(Cause.squash(exit.cause))).toBe(true);
+    }
+    expect(page2Signal?.aborted).toBe(true);
+    expect(send).toHaveBeenCalledTimes(2);
+  }),
+);
+
 it.effect("times out a hanging broker invoke on TestClock, aborts its signal, and recovers on retry", () =>
   Effect.gen(function* () {
     const started = yield* Latch.make();

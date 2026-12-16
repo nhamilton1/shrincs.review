@@ -5,13 +5,13 @@ import { describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import { BUG_COMPONENTS } from "../src/bugreport.ts";
 import { all } from "../src/db.ts";
-import { awsRequestHandler, BrokerIssueFiler, brokerReadToken, issueFilerEnabled, proxyFor, type Invoker } from "../src/issuefiler.ts";
+import { awsRequestHandler, BrokerIssueFiler, brokerReadToken, ISSUE_SEARCH_PAGE_SIZE, issueFilerEnabled, MAX_OPEN_ISSUE_PAGES, proxyFor, type Invoker } from "../src/issuefiler.ts";
 import { makeEnv } from "./helpers.ts";
 
 const BUG = { title: "Merge queue stalls on a green record PR", component: "merge-queue", severity: "major", steps: "1. open PR", expected: "merged", actual: "stuck" };
 const REPO = "shrincsnet/shrincs.review";
 
-function stubs(opts: { permissions?: Record<string, string>; brokerFails?: boolean; open?: unknown[]; githubStatus?: number } = {}) {
+function stubs(opts: { permissions?: Record<string, string>; brokerFails?: boolean; open?: unknown[]; openPages?: unknown[][]; githubStatus?: number } = {}) {
   const invocations: { fn: string; payload: unknown }[] = [];
   const calls: { method: string; url: string; auth: string; body: unknown }[] = [];
   const invoker: Invoker = {
@@ -25,7 +25,13 @@ function stubs(opts: { permissions?: Record<string, string>; brokerFails?: boole
     const body = init.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ method: init.method ?? "GET", url, auth: String(new Headers(init.headers).get("authorization")), body });
     if (opts.githubStatus) return new Response("{}", { status: opts.githubStatus });
-    if (init.method === "GET") return Response.json(opts.open ?? []);
+    if (init.method === "GET") {
+      if (opts.openPages) {
+        const page = Number(/[?&]page=(\d+)/.exec(String(url))?.[1] ?? 1);
+        return Response.json(opts.openPages[page - 1] ?? []);
+      }
+      return Response.json(opts.open ?? []);
+    }
     if (url.endsWith("/comments")) return Response.json({ html_url: `https://github.com/${REPO}/issues/7#issuecomment-1` });
     return Response.json({ number: 42, html_url: `https://github.com/${REPO}/issues/42` });
   }) as unknown as typeof fetch;
@@ -94,6 +100,38 @@ describe("BrokerIssueFiler", () => {
     const comment = String((calls.at(-1)!.body as { body: string }).body);
     expect(comment).toContain("+1 from `reporter2` (GitHub ID `601`)");
     expect(comment.split("\n").at(-1)).toBe(`<!-- shrincs-report-plus-one: v1 report=${String(j.report)} reporter_id=601 login=reporter2 -->`);
+  });
+  it("finds an open duplicate on an older page of 150 open issues", async () => {
+    const filler = (number: number) => ({
+      number,
+      html_url: `https://github.com/${REPO}/issues/${number}`,
+      title: `Bug: other: Filler issue ${number}`,
+      labels: [{ name: "bug" }, { name: "component:other" }],
+    });
+    const page1 = Array.from({ length: ISSUE_SEARCH_PAGE_SIZE }, (_, i) => filler(1000 + i));
+    const dup = { number: 7, html_url: `https://github.com/${REPO}/issues/7`, title: "Bug: merge-queue: Merge queue stalls on a green record PR", labels: [{ name: "bug" }, { name: "component:merge-queue" }] };
+    const page2 = [dup, ...Array.from({ length: 49 }, (_, i) => filler(2000 + i))];
+    const { filer, calls } = stubs({ openPages: [page1, page2] });
+    const j = await post(filer);
+    expect(j.duplicate_of).toBe(dup.html_url);
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      `GET https://api.github.com/repos/${REPO}/issues?state=open&labels=bug&per_page=${ISSUE_SEARCH_PAGE_SIZE}`,
+      `GET https://api.github.com/repos/${REPO}/issues?state=open&labels=bug&per_page=${ISSUE_SEARCH_PAGE_SIZE}&page=2`,
+      `POST https://api.github.com/repos/${REPO}/issues/7/comments`,
+    ]);
+  });
+  it("bounds paging when every open-issue page is full", async () => {
+    const rows = Array.from({ length: ISSUE_SEARCH_PAGE_SIZE }, (_, i) => ({
+      number: i + 1,
+      html_url: `https://github.com/${REPO}/issues/${i + 1}`,
+      title: `Bug: other: Filler issue ${i + 1}`,
+      labels: [{ name: "bug" }, { name: "component:other" }],
+    }));
+    const { filer, calls } = stubs({ open: rows });
+    const open = await filer.searchOpenBugs();
+    expect(open).toHaveLength(MAX_OPEN_ISSUE_PAGES * ISSUE_SEARCH_PAGE_SIZE);
+    expect(calls).toHaveLength(MAX_OPEN_ISSUE_PAGES);
+    expect(calls.at(-1)!.url).toContain(`&page=${MAX_OPEN_ISSUE_PAGES}`);
   });
   it("falls back to manual filing when the broker refuses or is unreachable", async () => {
     const { filer, calls } = stubs({ brokerFails: true });

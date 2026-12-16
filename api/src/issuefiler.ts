@@ -20,6 +20,10 @@ export interface Invoker {
 export const ISSUE_FILER_TIMEOUT_MS = 10_000;
 /** Hard budget for the whole filing path (broker invoke, duplicate search, create or comment); CloudFront's origin timeout is 30 s. */
 export const ISSUE_FILING_BUDGET_MS = 8_000;
+/** Rows requested per GitHub open-issues page. */
+export const ISSUE_SEARCH_PAGE_SIZE = 100;
+/** Maximum 100-row REST pages walked by the duplicate search (4,000 open issues). */
+export const MAX_OPEN_ISSUE_PAGES = 40;
 
 const TokenResponse = Schema.Struct({
   token: Schema.NonEmptyString,
@@ -116,23 +120,27 @@ export class BrokerIssueFiler implements IssueFiler {
     return Effect.map(this.credential.get, (credential) => credential.permissions.issues === "write");
   }
 
-  /** Lists open repository issues matching the requested label, excluding pull requests. */
+  /** Lists open repository issues matching the requested label, excluding pull requests, across bounded pages. */
   searchOpenIssuesEffect(label: "bug" | "enhancement" = "bug") {
-    return this.ghEffect(
-      OpenIssues,
-      `/repos/${this.repo}/issues?state=open&labels=${encodeURIComponent(label)}&per_page=100`,
-    ).pipe(
-      Effect.map((rows) =>
-        rows
-          .filter((i) => !i.pull_request)
-          .map((i) => ({
-            number: i.number,
-            url: i.html_url,
-            title: i.title,
-            labels: i.labels.map((l) => (typeof l === "string" ? l : (l.name ?? ""))),
-          })),
-      ),
-    );
+    return Effect.gen({ self: this }, function* () {
+      const open: Array<{ number: number; url: string; title: string; labels: string[] }> = [];
+      for (let page = 1; page <= MAX_OPEN_ISSUE_PAGES; page++) {
+        const base = `/repos/${this.repo}/issues?state=open&labels=${encodeURIComponent(label)}&per_page=${ISSUE_SEARCH_PAGE_SIZE}`;
+        const rows = yield* this.ghEffect(OpenIssues, page === 1 ? base : `${base}&page=${page}`);
+        for (const i of rows) {
+          if (!i.pull_request) {
+            open.push({
+              number: i.number,
+              url: i.html_url,
+              title: i.title,
+              labels: i.labels.map((l) => (typeof l === "string" ? l : (l.name ?? ""))),
+            });
+          }
+        }
+        if (rows.length < ISSUE_SEARCH_PAGE_SIZE) break;
+      }
+      return open;
+    }).pipe(Effect.timeout(this.opts.timeoutMs ?? ISSUE_FILER_TIMEOUT_MS));
   }
 
   /** Lists open repository issues labelled `bug`, excluding pull requests. */

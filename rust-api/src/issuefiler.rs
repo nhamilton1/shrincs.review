@@ -16,6 +16,10 @@ use std::{sync::Arc, time::{Duration, Instant}};
 /// The client gets the deadline with each call and returns `CallError::Pending` by then (`Outbound::call_until`). An answer that
 /// comes later than the deadline counts as none, as in TypeScript.
 pub const FILING_BUDGET: Duration = Duration::from_millis(8_000);
+/// Rows requested per GitHub open-issues page.
+pub const ISSUE_SEARCH_PAGE_SIZE: usize = 100;
+/// Maximum 100-row REST pages walked by the duplicate search (4,000 open issues).
+pub const MAX_OPEN_ISSUE_PAGES: usize = 40;
 
 #[derive(Deserialize)]
 pub struct Issue {
@@ -228,7 +232,6 @@ impl BrokerIssueFiler {
     }
 
     async fn search_open_issues(&self, label: &str) -> Result<Value, CallError> {
-        let rows = self.gh(format!("/repos/{}/issues?state=open&labels={}&per_page=100", self.repo, js::encode_uri_component(label)), None).await?;
         let issue = |i: &Value| {
             let labels = i.get("labels")?.as_array()?.iter().map(|l| match l {
                 Value::String(s) => Some(s.clone()),
@@ -239,8 +242,20 @@ impl BrokerIssueFiler {
             // A pull request is an issue too.
             Some((!js::truthy(i.get("pull_request"))).then_some(shown))
         };
-        let rows = rows.as_array().and_then(|r| r.iter().map(issue).collect::<Option<Vec<_>>>()).ok_or_else(|| failed("github: malformed issues"))?;
-        Ok(rows.into_iter().flatten().collect())
+        let mut open = Vec::new();
+        for page in 1..=MAX_OPEN_ISSUE_PAGES {
+            let base = format!("/repos/{}/issues?state=open&labels={}&per_page={ISSUE_SEARCH_PAGE_SIZE}", self.repo, js::encode_uri_component(label));
+            let path = if page == 1 { base } else { format!("{base}&page={page}") };
+            let rows = self.gh(path, None).await?;
+            let rows = rows.as_array().ok_or_else(|| failed("github: malformed issues"))?;
+            for row in rows {
+                open.extend(issue(row).ok_or_else(|| failed("github: malformed issues"))?);
+            }
+            if rows.len() < ISSUE_SEARCH_PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(Value::Array(open))
     }
 
     async fn run(&self, function: &str, args: &[Value]) -> Result<Value, CallError> {
