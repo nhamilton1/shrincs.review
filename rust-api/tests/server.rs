@@ -451,15 +451,26 @@ async fn claims_during_imports() {
                 let (status, body) = api.post(&format!("/api/v1/leases/{lease}/notes"), Some(&token), json!({ "type": "progress", "text": format!("Step {i}: read the signing code of section {i}.") })).await;
                 assert_eq!(status, 200, "{body}");
             }
-            lease
+            let started = Instant::now();
+            let (status, body) = api.post(&format!("/api/v1/leases/{lease}/heartbeat"), Some(&token), json!({ "seq": 1 })).await;
+            assert_eq!(status, 200, "{body}");
+            (lease, started.elapsed())
         })
     }).collect();
     let mut leases = HashSet::new();
-    for w in work { assert!(leases.insert(w.await.unwrap())) }
+    let mut beats = Vec::with_capacity(PEOPLE);
+    for w in work {
+        let (lease, elapsed) = w.await.unwrap();
+        assert!(leases.insert(lease));
+        beats.push(elapsed);
+    }
+    beats.sort_unstable();
+    eprintln!("{} heartbeats during imports: median {:?}, max {:?}", beats.len(), beats[PEOPLE / 2], beats[PEOPLE - 1]);
     done.store(true, Ordering::SeqCst);
     let n = syncs.await.unwrap();
     assert_eq!(leases.len(), PEOPLE);
     assert_eq!(api.rows("SELECT COUNT(*) AS n FROM leases WHERE state = 'active'"), [json!({ "n": PEOPLE })]);
+    assert_eq!(api.rows("SELECT COUNT(*) AS n FROM leases WHERE hb_seq = 1"), [json!({ "n": PEOPLE })]);
     assert_eq!(api.rows("SELECT COUNT(*) AS n FROM audit WHERE op = 'content.sync' AND new_state = 'imported'"), [json!({ "n": n })]);
     // The audit log is one chain, whoever wrote in between.
     assert_eq!(api.rows("SELECT COUNT(*) AS n FROM audit a JOIN audit b ON b.seq = a.seq + 1 WHERE b.prev_hash != a.hash"), [json!({ "n": 0 })]);

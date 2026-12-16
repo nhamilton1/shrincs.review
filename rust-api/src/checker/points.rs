@@ -8,7 +8,7 @@ use super::{
     },
     governance::{active_trusted_reporter, bug_credit_subject},
     locus::{Deprioritization, LocusIndex, MissionClassification, MissionInput, Strata, list}, model::{FindingBundle, RecordFile, Records, RepoContent, SEVERITIES, STRATA},
-    text::locale_cmp,
+    policy::Policy, text::locale_cmp,
 };
 use crate::{js::{self, DAY, Folded, HOUR}, util::{Error, Res}};
 use indexmap::{IndexMap, IndexSet};
@@ -215,11 +215,93 @@ fn owned(r: &RecordFile, key: &str) -> Option<String> {
     r.str(key).map(str::to_owned)
 }
 
-fn classify_finding(f: &RecordFile, locus: Option<&LocusIndex>, sp: &Strata, pp: &PointsPolicy) -> Res<MissionClassification> {
-    sp.classify_record_mission(&MissionInput {
+/// What the mission classification of a finding looks at.
+fn finding_mission_input(f: &RecordFile) -> MissionInput {
+    MissionInput {
         id: owned(f, "id"), targets: f.strings("targets"), pins: list(f, "pins").to_vec(), links: list(f, "links").to_vec(), finding_type: owned(f, "finding_type"),
         subject: owned(f, "task").filter(|t| t.starts_with("TASK-")), title: owned(f, "title"), summary: owned(f, "summary"), claim: owned(f, "claim"), explicit_stratum: None,
-    }, locus, Some(pp))
+    }
+}
+
+/// What the mission classification of a node or graveyard record looks at in `object_points`. `record`: None for an ID that
+/// no record has.
+fn object_mission_input(id: &str, record: Option<&RecordFile>) -> MissionInput {
+    let text = |key: &str| owned(record?, key);
+    let values = |key: &str| record.map(|r| list(r, key).to_vec()).unwrap_or_default();
+    MissionInput {
+        id: Some(id.into()), targets: record.map(|r| r.strings("targets")).unwrap_or_default(), pins: values("pins"), links: values("links"), finding_type: None,
+        subject: text("subject"), title: text("title"), summary: text("summary"), claim: text("claim"),
+        explicit_stratum: text("stratum").filter(|s| STRATA.contains(&s.as_str())),
+    }
+}
+
+/// What the mission classification of an accepted proof looks at for the breadth bonus: no claim and no stratum of its own.
+fn proof_mission_input(id: &str, n: &RecordFile) -> MissionInput {
+    MissionInput {
+        id: Some(id.into()), targets: n.strings("targets"), pins: list(n, "pins").to_vec(), links: list(n, "links").to_vec(),
+        subject: owned(n, "subject"), title: owned(n, "title"), summary: owned(n, "summary"), ..MissionInput::default()
+    }
+}
+
+/// Node and graveyard records by ID; the last record of an ID counts.
+fn object_records_by_id(repo: &RepoContent) -> HashMap<&str, &Arc<RecordFile>> {
+    repo.nodes.iter().chain(&repo.graveyard).filter_map(|r| Some((r.str("id")?, r))).collect()
+}
+
+/// The address of a record that a content owns: a key for as long as that content lives.
+fn record_address(r: &RecordFile) -> usize {
+    std::ptr::from_ref(r) as usize
+}
+
+/// The mission classification of every record of one content, made before a content import takes the writer
+/// (`prepare_mission_classifications`, called while the content is verified). Settlement classified every accepted record
+/// again in each import, while every other write waited. A classification depends on the records, on `policy.strata` and on
+/// two lists of the points policy, and on no row of the database, so it can be made early. It is used only under the policy
+/// values it was made from (`prepared_mission_classifications`); otherwise, and for a record it does not have, the caller
+/// classifies as before.
+pub struct PreparedMissionClassifications {
+    strata_policy: Option<Value>,
+    core_library_pins: Option<Value>,
+    inventory_only_pins: Option<Value>,
+    locus: LocusIndex,
+    /// Nodes and graveyard records, by ID.
+    objects: HashMap<String, Arc<MissionClassification>>,
+    /// Findings, by `record_address`.
+    findings: HashMap<usize, Arc<MissionClassification>>,
+    /// `PRF-*` nodes as the breadth bonus classifies them, by `record_address`.
+    proofs: HashMap<usize, Arc<MissionClassification>>,
+}
+
+/// Classifies every record of `repo` under `policy` and keeps the result with the content. A record whose classification
+/// fails is left out: the import then fails on it where it did before.
+pub fn prepare_mission_classifications(repo: &RepoContent, policy: &Policy) {
+    let pp = policy.at(&["points"]).unwrap_or(&Value::Null);
+    let Ok(sp) = Strata::of(policy) else { return };
+    let Ok(locus) = sp.build_locus_index(repo) else { return };
+    let classify = |input: MissionInput| sp.classify_record_mission(&input, Some(&locus), Some(pp)).ok().map(Arc::new);
+    let objects = object_records_by_id(repo).into_iter().filter_map(|(id, r)| Some((id.to_owned(), classify(object_mission_input(id, Some(r)))?))).collect();
+    let findings = repo.findings.iter().filter_map(|b| Some((record_address(&b.finding), classify(finding_mission_input(&b.finding))?))).collect();
+    let proofs = repo.nodes.iter().filter(|n| n.id().starts_with("PRF-")).filter_map(|n| Some((record_address(n), classify(proof_mission_input(n.id(), n))?))).collect();
+    let made_from = |v: Option<&Value>| v.cloned();
+    repo.memo.set(PreparedMissionClassifications {
+        strata_policy: made_from(policy.at(&["strata"])), core_library_pins: made_from(pp.get("core_library_pins")), inventory_only_pins: made_from(pp.get("inventory_only_pins")),
+        locus, objects, findings, proofs,
+    });
+}
+
+/// The classifications prepared for `repo`, when they were made from this policy.
+fn prepared_mission_classifications(repo: &RepoContent, policy: &Policy, pp: &PointsPolicy) -> Option<Arc<PreparedMissionClassifications>> {
+    repo.memo.peek::<PreparedMissionClassifications>().filter(|p| {
+        p.strata_policy.as_ref() == policy.at(&["strata"]) && p.core_library_pins.as_ref() == pp.get("core_library_pins") && p.inventory_only_pins.as_ref() == pp.get("inventory_only_pins")
+    })
+}
+
+/// `prepared`: Some only when `locus` is the index it was made with.
+fn classify_finding(f: &RecordFile, locus: Option<&LocusIndex>, sp: &Strata, pp: &PointsPolicy, prepared: Option<&PreparedMissionClassifications>) -> Res<Arc<MissionClassification>> {
+    if let Some(known) = prepared.and_then(|p| p.findings.get(&record_address(f))) {
+        return Ok(known.clone());
+    }
+    sp.classify_record_mission(&finding_mission_input(f), locus, Some(pp)).map(Arc::new)
 }
 
 /// Whether an accepted finding directly addresses a Bitcoin SHRINCS upgrade blocker:
@@ -477,9 +559,13 @@ pub fn points_for_outcomes(bundles: &[FindingBundle], outcomes: &[FindingOutcome
     let by_id: HashMap<&str, &FindingBundle> = bundles.iter().map(|b| (b.finding.id(), b)).collect();
     let sp = Strata::of(&opts.dctx.policy)?;
     let built;
-    let locus = match (opts.locus_index, opts.repo) {
-        (None, Some(repo)) => { built = sp.build_locus_index(repo)?; Some(&built) }
-        (given, _) => given,
+    // Only without an index of the caller's: the prepared classifications belong to the prepared index.
+    let prepared = match (opts.locus_index, opts.repo) { (None, Some(repo)) => prepared_mission_classifications(repo, &opts.dctx.policy, pp), _ => None };
+    let prepared = prepared.as_deref();
+    let locus = match (opts.locus_index, opts.repo, prepared) {
+        (None, Some(_), Some(p)) => Some(&p.locus),
+        (None, Some(repo), None) => { built = sp.build_locus_index(repo)?; Some(&built) }
+        (given, ..) => given,
     };
     let mut prior_low = HashMap::new();
     let mut duplicates: HashMap<i64, Vec<f64>> = HashMap::new();
@@ -492,7 +578,7 @@ pub fn points_for_outcomes(bundles: &[FindingBundle], outcomes: &[FindingOutcome
         let at = date_ms(b.finding.str("created"));
         let canon = o.duplicate_of.as_deref().and_then(|id| by_id.get(id)).map_or(f64::NAN, |c| date_ms(c.finding.str("created")));
         let corroborates = (at - canon).abs() <= raw(pp, &["corroboration_window_hours"]) * HOUR as f64;
-        let cls = classify_finding(&b.finding, locus, &sp, pp)?;
+        let cls = classify_finding(&b.finding, locus, &sp, pp, prepared)?;
         out.extend(finding_points(b, o, pp, FindingPointsOptions {
             history: opts.history,
             duplicates_30d: &|person| {
@@ -810,24 +896,22 @@ impl DailyCap {
 /// rebuilding from the same inputs gives the same entries.
 pub fn object_points(repo: &RepoContent, dctx: &DeriveContext, pp: &PointsPolicy, facts: ObjectPointsFacts) -> Res<Vec<LedgerDraft>> {
     let sp = Strata::of(&dctx.policy)?;
-    let locus = sp.build_locus_index(repo)?;
+    let prepared = prepared_mission_classifications(repo, &dctx.policy, pp);
+    let prepared = prepared.as_deref();
+    let built;
+    let locus = match prepared { Some(p) => &p.locus, None => { built = sp.build_locus_index(repo)?; &built } };
     let objects = Objects::new(repo, dctx)?;
-    let record_by_id: HashMap<&str, &Arc<RecordFile>> = repo.nodes.iter().chain(&repo.graveyard).filter_map(|r| Some((r.str("id")?, r))).collect();
-    let classify = |id: &str| {
-        let text = |key: &str| owned(record_by_id.get(id)?, key);
-        let values = |key: &str| record_by_id.get(id).map(|r| list(r, key).to_vec()).unwrap_or_default();
-        sp.classify_record_mission(&MissionInput {
-            id: Some(id.into()), targets: record_by_id.get(id).map(|r| r.strings("targets")).unwrap_or_default(), pins: values("pins"), links: values("links"), finding_type: None,
-            subject: text("subject"), title: text("title"), summary: text("summary"), claim: text("claim"),
-            explicit_stratum: text("stratum").filter(|s| STRATA.contains(&s.as_str())),
-        }, Some(&locus), Some(pp))
+    let record_by_id = object_records_by_id(repo);
+    let classify = |id: &str| match prepared.and_then(|p| p.objects.get(id)) {
+        Some(known) => Ok(known.clone()),
+        None => sp.classify_record_mission(&object_mission_input(id, record_by_id.get(id).map(|r| &***r)), Some(locus), Some(pp)).map(Arc::new),
     };
     let draft = |person: i64, centipoints: f64, event: &str, subject: &str, note: Option<&str>| LedgerDraft {
         person, centipoints, event: event.into(), subject: subject.into(), policy_version: version(pp), note: note.map(str::to_owned),
     };
 
     let accepted = objects.accepted()?;
-    let mut class: HashMap<&str, MissionClassification> = HashMap::new();
+    let mut class: HashMap<&str, Arc<MissionClassification>> = HashMap::new();
     for a in &accepted {
         class.insert(&a.subject, classify(&a.subject)?);
     }
@@ -970,7 +1054,7 @@ pub fn object_points(repo: &RepoContent, dctx: &DeriveContext, pp: &PointsPolicy
     out.extend(mismatched_drafts);
     out.extend(rejected_drafts);
     out.extend(bug_credit_points(&repo.governance.bug_credits, pp, &repo.governance.trusted_reporters));
-    out.extend(breadth_bonus_points(&objects, pp, &accepted, &class, &sp, &locus, &facts)?);
+    out.extend(breadth_bonus_points(&objects, pp, &accepted, &class, &sp, (locus, prepared), &facts)?);
     Ok(out)
 }
 
@@ -978,7 +1062,9 @@ pub fn object_points(repo: &RepoContent, dctx: &DeriveContext, pp: &PointsPolicy
 /// (accepted findings, vectors, adapters, explainers, syntheses, curated graph nodes — excluding routine graveyard holds)
 /// across 2, 3, and all 4 architectural strata rather than camping in a single bucket.
 fn breadth_bonus_points(
-    objects: &Objects, pp: &PointsPolicy, accepted: &[AcceptedObject], class: &HashMap<&str, MissionClassification>, sp: &Strata, locus: &LocusIndex, facts: &ObjectPointsFacts,
+    objects: &Objects, pp: &PointsPolicy, accepted: &[AcceptedObject], class: &HashMap<&str, Arc<MissionClassification>>, sp: &Strata,
+    // The index of the content, and the classifications prepared with that index, if any.
+    (locus, prepared): (&LocusIndex, Option<&PreparedMissionClassifications>), facts: &ObjectPointsFacts,
 ) -> Res<Vec<LedgerDraft>> {
     let Some(cfg) = pp.get("breadth_bonus").filter(|c| js::truthy(Some(c))) else { return Ok(vec![]) };
     let mut per_person: BTreeMap<i64, [usize; 4]> = BTreeMap::new();
@@ -1014,10 +1100,10 @@ fn breadth_bonus_points(
         if !is_accepted_proof {
             continue;
         }
-        let cls = sp.classify_record_mission(&MissionInput {
-            id: Some(id.into()), targets: n.strings("targets"), pins: list(n, "pins").to_vec(), links: list(n, "links").to_vec(),
-            subject: owned(n, "subject"), title: owned(n, "title"), summary: owned(n, "summary"), ..MissionInput::default()
-        }, Some(locus), Some(pp))?;
+        let cls = match prepared.and_then(|p| p.proofs.get(&record_address(n))) {
+            Some(known) => known.clone(),
+            None => Arc::new(sp.classify_record_mission(&proof_mission_input(id, n), Some(locus), Some(pp))?),
+        };
         if cls.mission_tier != "deprioritized" {
             clean_authors(n).into_iter().for_each(|author| add_output(author, cls.stratum));
         }
@@ -1037,7 +1123,7 @@ fn breadth_bonus_points(
         if sev_rank(verified).unwrap_or(0) < min_finding_rank {
             continue;
         }
-        let cls = classify_finding(f, Some(locus), sp, pp)?;
+        let cls = classify_finding(f, Some(locus), sp, pp, prepared)?;
         if cls.mission_tier == "deprioritized" {
             continue;
         }

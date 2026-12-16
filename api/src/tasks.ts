@@ -977,9 +977,12 @@ function synthesize(ctx: Ctx, repo: RepoContent, requestId: string, actor: strin
     } else {
       // Decided: close open synthetic finding-review & escalation tasks only (never #second-look).
       const escalationSubject = `${f.id}${ESCALATION_SUFFIX}`;
+      // By subject, never by state: since the index on open tasks (migration v26) SQLite read every open task for each
+      // decided finding here, which was most of an import. `+` keeps that index out, `IS NOT NULL` lets the index on
+      // subjects in, and the order is the one the index on open tasks gave.
       for (const t of readAll<{ id: string }>(
         ctx.db,
-        (sql) => sql`SELECT id FROM tasks WHERE synthetic = 1 AND subject IN ${sql.in([f.id, escalationSubject])} AND base_state = 'open'`,
+        (sql) => sql`SELECT id FROM tasks WHERE synthetic = 1 AND subject IN ${sql.in([f.id, escalationSubject])} AND subject IS NOT NULL AND +base_state = 'open' ORDER BY id`,
       )) {
         writeSql(ctx.db, (sql) => sql`UPDATE tasks SET base_state = 'done' WHERE id = ${t.id}`);
         appendAudit(ctx.db, { at: iso(ctx.now()), actor, op: "task.state", object: t.id, prior_state: "open", new_state: "done", request_id: requestId, reason: SUBJECT_DECIDED });

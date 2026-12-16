@@ -109,8 +109,11 @@ impl Db {
             let mut s = c.prepare_cached(sql)?;
             params.bind(&mut s)?;
             let (mut rows, mut out) = (s.raw_query(), vec![]);
+            // Found at the first row, as before: a statement without rows never looks for its columns.
+            let mut columns = None;
             while let Some(r) = rows.next()? {
-                out.push(T::from_row(&Row(r))?);
+                let columns = match &columns { Some(c) => c, None => columns.insert(T::column_indexes(r.as_ref())?) };
+                out.push(T::from_row_at(&Row(r), columns)?);
             }
             Ok(out)
         })
@@ -311,6 +314,15 @@ impl<'a> AsRef<Statement<'a>> for Row<'a> {
 /// and the structs made with `row!` (by column name).
 pub trait FromRow: Sized {
     fn from_row(r: &Row) -> rusqlite::Result<Self>;
+    /// Where the columns of a `row!` struct are in the result, in the order of its fields. Looking a column up by name
+    /// compares it with every column of the statement, so `Db::all` does it once per statement, not once per row.
+    fn column_indexes(_statement: &Statement) -> rusqlite::Result<Vec<usize>> {
+        Ok(vec![])
+    }
+    /// `from_row` with the answer of `column_indexes` for the statement of this row.
+    fn from_row_at(r: &Row, _column_indexes: &[usize]) -> rusqlite::Result<Self> {
+        Self::from_row(r)
+    }
 }
 
 macro_rules! single {
@@ -365,6 +377,14 @@ macro_rules! row {
         impl $crate::db::FromRow for $name {
             fn from_row(r: &$crate::db::Row) -> rusqlite::Result<Self> {
                 Ok(Self { $($f: r.get(stringify!($f).trim_start_matches("r#"))?),* })
+            }
+            fn column_indexes(statement: &rusqlite::Statement) -> rusqlite::Result<Vec<usize>> {
+                [$(stringify!($f).trim_start_matches("r#")),*].into_iter().map(|name| statement.column_index(name)).collect()
+            }
+            fn from_row_at(r: &$crate::db::Row, column_indexes: &[usize]) -> rusqlite::Result<Self> {
+                // Fields are read in the order they are written, which is the order of `column_indexes`.
+                let mut at = column_indexes.iter().copied();
+                Ok(Self { $($f: r.get(at.next().expect("row!: one column index per field"))?),* })
             }
         }
     )* };

@@ -31,6 +31,16 @@ No content import ran during these runs. Rust is slower at building the full sna
 - **Outside services:** the GitHub, Lambda and auto-review clients only ever ran against fake servers.
 - **Review:** no person has reviewed the code.
 
+## Test offline
+
+From `rust-api/`, with Rust installed, warm Cargo's cache once while online:
+
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+
+Then run `cargo test --frozen` offline, or `cargo test --frozen --test contentsync --test server`
+for sync and HTTP integration tests. The tests use local fixtures and loopback servers.
+The separate oracle replay needs recordings (see PORTING.md).
+
 ## Run it
 
     cd rust-api && cargo build --release

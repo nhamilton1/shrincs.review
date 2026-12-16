@@ -173,7 +173,10 @@ async fn imports_the_latest_main_then_swaps_current() {
     assert_eq!((entry["prior_state"].as_str(), entry["request_id"].as_str(), entry["actor"].as_str()), (Some(A), Some("content-sync"), Some("system:content-sync")));
     let line = js::parse(&s.lines()[0]).unwrap();
     assert_eq!((line["msg"].as_str(), line["imported"].as_i64()), (Some("content-sync.imported"), Some(1)));
-    assert!(line["duration_ms"].is_number() && line["memory_mib"]["loaded"]["rss"].as_u64().unwrap() > 0);
+    let rss = line["memory_mib"]["loaded"]["rss"].as_u64().unwrap();
+    // resident_mib reads Linux's /proc/self/status and reports zero without it.
+    if cfg!(target_os = "linux") { assert!(rss > 0) } else { assert_eq!(rss, 0) }
+    assert!(line["writer_ms"].as_u64().unwrap() <= line["duration_ms"].as_u64().unwrap());
 }
 
 #[tokio::test]
@@ -244,7 +247,9 @@ async fn refuses_bad_content() {
     for (name, tar, message, reason) in cases {
         s.f.tar(B, tar);
         let out = s.sync.sync(None).await;
-        assert!(error(&out).starts_with(message), "{name}: {out:?}");
+        // BSD tar accepts an empty input, so the top-directory check rejects it instead.
+        let empty = name == "nothing" && error(&out) == "tarball must have one top directory, got 0";
+        assert!(empty || error(&out).starts_with(message), "{name}: {out:?}");
         s.untouched();
         assert_eq!(s.names(), [""; 0], "{name}");
         assert_eq!(s.env.syncs().last(), Some(&failed(B, reason, None)), "{name}");
@@ -607,6 +612,8 @@ async fn reclaims_only_the_workspaces_of_dead_processes() {
     symlink(s.tmp.join("target"), s.state(&keep[8])).unwrap();
     fs::write(s.state(&keep[9]), "keep").unwrap();
     assert_eq!(s.sync.sync(None).await.status(), "unchanged");
+    // Without procfs we cannot establish that a workspace owner has exited.
+    if !Path::new("/proc/self").exists() { keep.extend(stale); }
     keep.sort();
     assert_eq!(s.names(), keep);
     assert_eq!(fs::read_to_string(s.tmp.join("target/keep")).unwrap(), "untouched");

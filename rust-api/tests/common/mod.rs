@@ -262,6 +262,16 @@ impl Env {
         self.rows("SELECT object, new_state, reason, json_extract(data, '$.detail') AS detail FROM audit WHERE op = 'content.sync' ORDER BY seq")
     }
 }
+/// One hash over every row of every table, in rowid order: equal for two databases with the same rows.
+pub fn hash_of_all_tables(db: &Db) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for table in db.all::<String>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", []).unwrap() {
+        hash.update(table.as_bytes());
+        hash.update(serde_json::to_vec(&db.all::<Value>(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"), []).unwrap()).unwrap());
+    }
+    format!("{:x}", hash.finalize())
+}
 pub fn failed(object: &str, reason: &str, detail: Option<&str>) -> Value {
     json!({ "object": object, "new_state": "failed", "reason": reason, "detail": detail })
 }

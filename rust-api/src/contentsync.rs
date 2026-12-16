@@ -9,7 +9,7 @@
 //! (`Ctx::staged`), and the new rows and the new content come into force together (`App::publish`).
 use crate::{
     audit::{AuditInput, append_audit}, checker::{loader, model::RepoContent, policy::Policy}, context::App, db::{Db, Shared}, http_client::{Base, Fault, Http, Stop, read_json, send, within},
-    issuefiler::ReadCredential, js, tasks::{ImportResult, forget_answered_duplicates, import_repo}, util::{Error, Object},
+    issuefiler::ReadCredential, js, tasks::{ImportResult, forget_answered_duplicates, import_repo, prepare_content_for_import}, util::{Error, Object},
 };
 use futures_util::{FutureExt, StreamExt, future::{BoxFuture, Shared as SharedFuture}};
 use parking_lot::Mutex;
@@ -610,12 +610,12 @@ impl ContentSync {
         at.stage = "publish";
         let this = self.clone();
         let commit = target.clone();
-        let Some(result) = ok!(blocking(move || this.import_and_swap(verified, &commit)).await) else { return Err(Cancelled) };
+        let Some((result, writer_ms)) = ok!(blocking(move || this.import_and_swap(verified, &commit)).await) else { return Err(Cancelled) };
         if let Some(tell) = self.imported.get() {
             tell();
         }
         let mut line = json!({
-            "msg": "content-sync.imported", "sha": target.sha, "duration_ms": started.elapsed().as_millis() as u64,
+            "msg": "content-sync.imported", "sha": target.sha, "duration_ms": started.elapsed().as_millis() as u64, "writer_ms": writer_ms,
             "memory_mib": { "before": { "rss": before }, "loaded": { "rss": loaded }, "imported": { "rss": resident_mib() } },
         });
         let result = json!(result);
@@ -691,6 +691,8 @@ impl ContentSync {
             let policy = loader::load_policy(&root)?;
             let now = this.app.content.read().repo.clone();
             let repo = (this.opts.load)(&root, now.as_deref())?;
+            // Off the writer: what the import would otherwise work out while it holds every other write up.
+            prepare_content_for_import(&repo, &policy);
             Ok((root, policy, repo))
         }).await;
         self.check()?;
@@ -767,13 +769,15 @@ impl ContentSync {
     }
 
     /// Import first; swap `current` and state.json only after the import succeeded. None: the server stopped before it began.
-    fn import_and_swap(&self, v: Verified, target: &CommitInfo) -> Result<Option<ImportResult>, SyncError> {
+    /// With the result, the milliseconds for which it held the writer: every other write waited that long.
+    fn import_and_swap(&self, v: Verified, target: &CommitInfo) -> Result<Option<(ImportResult, u64)>, SyncError> {
         let db = Db::hold(&self.writer);
+        let held = Instant::now();
         // The wait for the writer can be long.
         if self.stop.stopped() {
             return Ok(None);
         }
-        let ctx = &self.app.ctx(db).staged();
+        let ctx = self.app.ctx(db).staged();
         let io = |e: std::io::Error| SyncError::io(&e);
         let state_dir = &self.opts.state_dir;
         let (link, state_file) = (state_dir.join("current"), state_dir.join("state.json"));
@@ -818,7 +822,7 @@ impl ContentSync {
                 s.date = Some(target.date.clone());
             }
         } else {
-            forget_answered_duplicates(ctx);
+            forget_answered_duplicates(&ctx);
             for (published, backup, destination, label) in [(link_published, &prior_link, &link, "current"), (state_published, &prior_state, &state_file, "state.json")] {
                 if published && (if fs::symlink_metadata(backup).is_ok() { fs::rename(backup, destination) } else { fs::remove_file(destination) }).is_err() {
                     rollback_failed = true;
@@ -826,10 +830,13 @@ impl ContentSync {
                 }
             }
         }
+        // The writer is free from here on.
+        drop(ctx);
+        let writer_ms = held.elapsed().as_millis() as u64;
         if !rollback_failed {
             self.remove(&stage);
         }
-        result.map(Some).map_err(|e| failed.unwrap_or(e))
+        result.map(|r| Some((r, writer_ms))).map_err(|e| failed.unwrap_or(e))
     }
 
     /// Keeps the content in use and the two newest others.

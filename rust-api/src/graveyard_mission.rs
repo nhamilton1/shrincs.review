@@ -240,12 +240,32 @@ pub fn enroll_graveyard_mission(ctx: &Ctx, repo: Option<&RepoContent>) -> Res<i6
           AND priority > ?1", params![number(MISALIGNMENT_PRIORITY), format!("%{MISALIGNMENT_SUFFIX}")],
     )?;
     let excluded = excluded_pin_keys(ctx);
+    // The enrolled items as they are, so that a record whose item would be written back unchanged costs no statement: an
+    // import wrote one row per graveyard record, tens of thousands, while it held the writer.
+    type Enrolled = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+    let mut enrolled: HashMap<String, Enrolled> = ctx.db.all::<(String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)>(
+        "SELECT grv_id, kind, subject, authors, original_model, state FROM graveyard_mission_items", [],
+    )?.into_iter().map(|(id, kind, subject, authors, model, state)| (id, (kind, subject, authors, model, state))).collect();
     let mut added = 0;
     for (num, g) in sorted {
         let Some(id) = g.str("id") else { continue };
         let authors: Vec<&Value> = g.get("authors").and_then(Value::as_array).into_iter().flatten().filter(|a| a.is_number()).collect();
         let own = authors.iter().any(|a| js::integer(Some(a)) == Some(SCHNITZEL_ID));
         let model = g.get("agent").and_then(|a| a.get("model")).and_then(Value::as_str);
+        let (kind, authors_json) = (g.str("kind").unwrap_or("null-result"), js::stringify(&json!(authors)));
+        let new_state = if own { "excluded_own" } else { open_state(g, &excluded) };
+        // Unchanged: the same four values, and a state that the statement below would leave as it is. It keeps every state
+        // but `pending` and `excluded_scope`, and gives those two the new one.
+        let unchanged = enrolled.get(id).is_some_and(|(k, s, a, m, state)| {
+            k.as_deref() == Some(kind) && s.as_deref() == g.str("subject") && a.as_deref() == Some(authors_json.as_str()) && m.as_deref() == model
+                && state.as_deref().is_some_and(|state| state == new_state || !matches!(state, "pending" | "excluded_scope"))
+        });
+        if unchanged {
+            added += 1;
+            continue;
+        }
+        // Written now: another record of this ID is compared with nothing.
+        enrolled.remove(id);
         added += i64::from(ctx.db.run(
             "INSERT INTO graveyard_mission_items (grv_id, grv_num, kind, subject, authors, original_model, state, enrolled_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -259,7 +279,7 @@ pub fn enroll_graveyard_mission(ctx: &Ctx, repo: Option<&RepoContent>) -> Res<i6
                  ELSE graveyard_mission_items.state
                END",
             params![
-                id, num, g.str("kind").unwrap_or("null-result"), g.str("subject"), js::stringify(&json!(authors)), model, if own { "excluded_own" } else { open_state(g, &excluded) }, now,
+                id, num, kind, g.str("subject"), authors_json, model, new_state, now,
             ],
         )? > 0);
     }

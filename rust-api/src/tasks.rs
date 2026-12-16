@@ -5,7 +5,8 @@ use crate::{
     checker::{
         campaigns::{bypass_window_campaign_ids, campaign_by_id},
         derive::{ById, CountedReview, DeriveContext, ReviewerInfo, classify_reviews, derive_finding, derive_node_status},
-        knowledge_web::record_content_sha256, follow_ups::{FOLLOW_UP_SUBJECT_PREFIX, auto_task_follow_ups, derive_follow_ups, follow_up_policy}, ids::GENERATED_TASK_ID_FLOOR, model::{RecordFile, RepoContent},
+        knowledge_web::record_content_sha256, follow_ups::{DerivedLead, FOLLOW_UP_SUBJECT_PREFIX, auto_task_follow_ups, derive_follow_ups, follow_up_policy}, ids::GENERATED_TASK_ID_FLOOR, model::{RecordFile, RepoContent},
+        policy::Policy,
         schema::is_lead_auto_id,
     },
     context::Ctx, db::{Args, number}, question_match::{QuestionMatchIndex, QuestionScope},
@@ -237,6 +238,24 @@ impl AnswerIndex {
     }
 }
 
+/// The follow-up leads that the records of a content ask for, derived once per content.
+struct DerivedFollowUps(Vec<DerivedLead>);
+
+fn derived_follow_ups(repo: &RepoContent) -> Arc<DerivedFollowUps> {
+    repo.memo.get(|| DerivedFollowUps(derive_follow_ups(repo)))
+}
+
+/// Builds, before a content import takes the writer, what the import needs from `repo` and `policy` alone: the mission
+/// classifications for ledger settlement and the indexes of answers, repo tasks and follow-up leads. Each is kept with the
+/// content (`repo.memo`) and was built on first use inside the import before, while every other write waited. Nothing here
+/// reads the database or the clock, so an import gives the same rows with or without this call.
+pub fn prepare_content_for_import(repo: &RepoContent, policy: &Policy) {
+    crate::checker::points::prepare_mission_classifications(repo, policy);
+    repo.memo.get(|| AnswerIndex::build(repo));
+    repo_task_meta(repo);
+    follow_up_texts(repo);
+}
+
 fn answer_index(ctx: &Ctx) -> Option<Arc<AnswerIndex>> {
     ctx.repo.as_ref().map(|repo| repo.memo.get(|| AnswerIndex::build(repo)))
 }
@@ -261,6 +280,12 @@ fn repo_task_meta(repo: &RepoContent) -> Arc<RepoTaskMeta> {
 /// Follow-up lead ID → its title and question.
 struct FollowUpTexts(HashMap<String, Vec<String>>);
 
+fn follow_up_texts(repo: &RepoContent) -> Arc<FollowUpTexts> {
+    repo.memo.get(|| FollowUpTexts(
+        derived_follow_ups(repo).0.iter().map(|d| (d.id.clone(), [&d.title, &d.question].into_iter().filter(|s| !s.is_empty()).cloned().collect())).collect(),
+    ))
+}
+
 /// Semantic texts used for duplicate-work screening on a task (`#28844`, `#28448`, `#27745`).
 /// Synthetic `LEAD-auto-*` and `ASK-*`/`IMN-*` tasks store placeholder display titles (`"Follow-up: LEAD-auto-..."`,
 /// `"Question: ASK-..."`) for envelope safety, so duplicate checks must compare their underlying follow-up/question text
@@ -273,9 +298,7 @@ pub fn task_duplicate_texts(ctx: &Ctx, t: &TaskRow) -> Res<Vec<String>> {
     }
     if let Some(subject) = t.subject.as_deref().filter(|_| t.synthetic == 1 && t.kind == "lead-research") {
         if is_lead_auto_id(subject) {
-            let texts = ctx.repo.as_ref().map(|repo| repo.memo.get(|| FollowUpTexts(
-                crate::snapshot::follow_ups(repo).0.iter().map(|d| (d.id.clone(), [&d.title, &d.question].into_iter().filter(|s| !s.is_empty()).cloned().collect())).collect(),
-            )));
+            let texts = ctx.repo.as_deref().map(follow_up_texts);
             return Ok(texts.and_then(|t| t.0.get(subject).cloned()).unwrap_or_default());
         }
         if let Some(entry) = ENTRY.captures(subject) {
@@ -1732,7 +1755,12 @@ fn synthesize(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64> {
                 min_tier: ctx.policy.str(&["quorum", "escalation", "slot_min_tier"]).unwrap_or("").into(), ..spec()
             })?,
             // Decided: close open synthetic finding-review & escalation tasks only (never #second-look).
-            _ => for t in ctx.db.all::<String>("SELECT id FROM tasks WHERE synthetic = 1 AND subject IN (?,?) AND base_state = 'open'", [id, &format!("{id}{ESCALATION_SUFFIX}")])? {
+            // By subject, never by state: since the index on open tasks (migration v26) SQLite read every open task for each
+            // decided finding here, which was four fifths of an import. `+` keeps that index out, `IS NOT NULL` lets the
+            // index on subjects in, and the order is the one the index on open tasks gave.
+            _ => for t in ctx.db.all::<String>(
+                "SELECT id FROM tasks WHERE synthetic = 1 AND subject IN (?,?) AND subject IS NOT NULL AND +base_state = 'open' ORDER BY id", [id, &format!("{id}{ESCALATION_SUFFIX}")],
+            )? {
                 by.state(ctx, &t, "open", "done", SUBJECT_DECIDED, Value::Null)?;
             },
         }
@@ -1874,7 +1902,8 @@ struct FollowUpMeta<'a> {
 /// claim it (`independence:own-question` in eligible_for). Promoted or vanished follow-ups close their open task.
 fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64> {
     let pol = follow_up_policy(&ctx.policy);
-    let all = derive_follow_ups(repo);
+    let derived = derived_follow_ups(repo);
+    let all = &derived.0;
     let campaigns = campaign_by_id(&repo.campaigns);
     let fan_out = |c: &'_ Value, k: &str| c.get("fan_out").and_then(|f| f.get(k)).cloned();
     let whole = |v: Option<Value>| js::integer(v.as_ref());
@@ -1930,7 +1959,7 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
 
     let mut metas: HashMap<&str, FollowUpMeta> = HashMap::new();
     let (mut exclude, mut bypass_daily_cap) = (HashSet::new(), HashSet::new());
-    for d in &all {
+    for d in all {
         let parent = task_of(&d.source).and_then(|t| parents.get(&t));
         let campaign = parent.and_then(|p| p.campaign.as_deref()).filter(|c| !c.is_empty()).and_then(|c| campaigns.get(c).copied());
         let enabled = campaign.is_some_and(|c| js::truthy(fan_out(c, "enabled").as_ref()));
@@ -1951,7 +1980,7 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
 
     let mut keep: HashSet<String> = HashSet::new();
     let mut n = 0;
-    for d in auto_task_follow_ups(&all, &pol, &bypass_daily_cap, &exclude)? {
+    for d in auto_task_follow_ups(all, &pol, &bypass_daily_cap, &exclude)? {
         // Every lead that is not excluded has an entry.
         let meta = &metas[d.id.as_str()];
         let camp = meta.campaign;
