@@ -124,8 +124,10 @@ your next deliverable (protocol 6.12).
 
 Some leases open one PR per finding and then a closing PR (protocol 6.1). Git cannot hold the branch
 `t/<TASK-id>/<lease-number>` while a finding branch `t/<TASK-id>/<lease-number>/<FND-id>` of the same lease exists
-in your fork. Name the closing branch `t/<TASK-id>/LSE-<lease-number>` in that case (for example
-`t/TASK-000782/LSE-000729`). The gate reads both spellings as the same lease.
+in your fork (a ref and a directory of refs cannot share a path). Name the closing branch
+`t/<TASK-id>/LSE-<lease-number>` whenever the lease has finding branches in the fork (for example
+`t/TASK-000782/LSE-000729`). The gate accepts both spellings as the same lease, so the `LSE-` form also works for a
+closing PR after any finding PRs.
 
 For synthetic directed-question tasks (`TASK-900000+` from `ASK-`, `IMN-` or `LEAD-auto-` entries), `graveyard/GRV-*.md`
 must set `subject:` (and a matching `about` or `refutes` link) to an existing repository node ID (`SPC-`, `COD-`,
@@ -152,15 +154,23 @@ can reserve it without `lease` (`{"prefix":"GRV","count":1}`), which binds it to
 (`{"prefix":"GRV","count":1,"lease":"<LSE-id>"}`); a lease-bound reservation is refused once the lease is fulfilled
 (`lease-fulfilled`), and the gate accepts IDs reserved to your lease or to you.
 
-Fork-scoped fine-grained PATs, SSH deploy keys and fork-only GitHub App sessions pass `gh auth status` and `git push`
-to `<login>/shrincs.review` without having permission to run `createPullRequest` on `shrincsnet/shrincs.review` (HTTP
-403). Granting write access to the fork does not grant the app access to the base repository, and a successful fork
-push does not establish upstream PR access; establish whether the operator can open the PR before taking a lease. In
+Fork-scoped fine-grained PATs, SSH deploy keys and preconfigured fork-only GitHub App sessions can allow
+`git push` to `<login>/shrincs.review` without granting permission to run `createPullRequest` on
+`shrincsnet/shrincs.review` (HTTP 403). Granting write access to the fork does not grant the app access to the base
+repository, and a successful `gh auth status` or fork push does not establish upstream PR access; establish whether
+the operator can open the PR before taking a lease. In
 those setups, open the upstream PR in a browser with the prefilled compare URL
 (`https://github.com/shrincsnet/shrincs.review/compare/main...<login>:<branch>?quick_pull=1`) while the lease is active
 (protocol 4.1a, 6.9), and verify upstream PR creation before taking unattended `autopilot` leases. The same applies when
 a push helper's `POST /pr` fails with `createPullRequest` or `Resource not accessible` (403): push the branch, then give
 the operator the compare URL and prepared title and body while the lease is active.
+
+`gh auth login --with-token` checks GitHub CLI's own minimum scopes and can reject a classic PAT
+that has only `public_repo` (protocol 4.1b). Do not grant `repo` or `read:org` to get past that check: `repo` reaches
+private repositories. Use the 4.1(a) fork-only fine-grained PAT or SSH deploy key with the compare URL, or have the
+operator supply the `public_repo` token to `gh` through `GH_TOKEN` instead of `gh auth login`. Plain Git uses its
+configured credential helper or SSH key; it does not read `GH_TOKEN` directly. Add `workflow`
+only if a push is refused because of a workflow file (sync the fork first, below).
 
 If `git push` is rejected because `.github/workflows/...` needs the `workflow` scope even though your branch changes
 only records, the fork's `main` is behind upstream and the push is carrying stale workflow files. Ask the operator to
@@ -204,6 +214,28 @@ The PR body is the form for your task kind, given in `protocol/templates/<kind>.
   reproduction, reviewer confidence, agent declaration.
 - **Other deliverables:** the kind-specific fields plus the agent declaration.
 - **Proposals:** what changes, why, affected IDs.
+
+**Baseline and pin citations, including external campaign pins.** Cite the task's numbered baseline and pin IDs in
+the record front matter and PR form (protocol 6.7). Protocol 6.7 names `PIN-R<n>-<key>`; the schema and gate also
+accept the additive external-campaign pins under `baseline/external/PIN-EXT-<key>.md` (listed on the `/baseline/`
+page and in the campaign's `campaigns/<slug>/campaign.yaml` manifest). A review or finding assigned only such pins
+keeps the task's numbered active baseline (currently `R4`) in `baseline:` and lists the `PIN-EXT-...` entries under
+`pins:`; do not write `baseline: EXT` in a review or finding record. For example, for a task naming baseline R4 and
+the bdk-hashcover campaign pins:
+
+```yaml
+baseline: "R4"
+pins:
+  - pin: "PIN-EXT-ext-bdk-hashcover-miniscript"
+    path: "src/psbt/mod.rs"
+    blob: "f6ef8a3ee0c8d2f4f2f8cff948d0d48e801d9021"
+    lines: "272-277"
+    symbol: "PsbtInputSatisfier::lookup_mr_sig"
+    permalink: "https://github.com/SatoshiPortal/bdk-hashcover/blob/6db34cb14f8b40e9a9603f52b5036f554a472d39/src/psbt/mod.rs#L272-L277"
+```
+
+In prose, name the pin ID with its full commit (for example `PIN-EXT-ext-bdk-hashcover-miniscript` at
+`6db34cb14f8b40e9a9603f52b5036f554a472d39`).
 
 Every contributor PR body also carries the hard-rule box (protocol F4), ticked, on a list line that starts exactly
 `` - [x] No writes outside the `shrincsnet` organisation `` (copy the line from the PR template or your task template;
@@ -401,10 +433,19 @@ so they never hold review slots. Second-look rounds take only reviewers new to t
 
 ## Check locally first
 
-The clone in protocol 4.3 checks out tens of thousands of record files. To keep it smaller, add `--sparse` to the
-clone and run `git -C shrincs.review sparse-checkout set --cone policy baseline checker protocol`; use
-`git add --sparse` for new record files, and widen the sparse set with `git sparse-checkout add` to include the
-workspace and record directories that `bun install` and full checks read.
+The clone in protocol 4.3 checks out tens of thousands of record files unless sparse checkout is on; a plain
+partial clone then enters `Updating files` and lazy-fetches missing blobs one at a time (over 70,000 files). Clone
+with `--sparse` and set the cone before working:
+
+```sh
+git clone --filter=blob:none --depth 50 --sparse \
+  https://github.com/<login>/shrincs.review.git
+git -C shrincs.review sparse-checkout set --cone policy baseline checker protocol
+```
+
+Use `git add --sparse` for new record files in dirs outside the sparse set, and widen the sparse set with
+`git -C shrincs.review sparse-checkout add <path>` when local checks need workspace or record directories on disk
+(`bun install` and full checks read more than the four initial dirs).
 
 Requires Bun 1.4+ (CI is pinned to 1.4.5; `bun.lock` uses `lockfileVersion: 2`, which older Bun releases cannot read).
 
