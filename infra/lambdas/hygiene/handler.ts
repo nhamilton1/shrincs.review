@@ -412,7 +412,7 @@ export function authorChecks(d: GateDecision): "passing" | "failing" {
 const intakeEvent = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, d: GateDecision) {
   const ev: Record<string, unknown> = {
     type: "pr.opened", pr: pr.number, author: pr.author_id, author_login: pr.author_login,
-    lease: parseBranch(pr.head_ref)?.lease ?? null, checks: authorChecks(d),
+    lease: parseBranch(pr.head_ref)?.lease ?? null, checks: authorChecks(d), head_sha: pr.head_sha,
     pr_url: `${deps.repoUrl}/pull/${pr.number}`,
   };
   const intake = d.intake;
@@ -617,12 +617,12 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
     // The reconciler sweeper retries from GitHub state (REQ-741); never fail the check for this.
     const posted = yield* Effect.isSuccess(port(() => deps.api.postEvent(ev)));
     if (posted && ev.submission_gate === "passed") res.intake.push(decision.intake!.finding_id);
-  } else if (!shouldClose && live && kind !== RECHECK_KIND && decision.conclusion === "success") {
-    // Any other run of the gate on an open PR (a review, a label, ready for review) that passes tells the Task API
-    // so. Without this a PR that failed once and passed later, after an approval, stayed
-    // `failing-pr` until its next push and blocked its author's leases (issue 17658). Best effort, like the above.
-    // The open-PR recheck is left out: it runs many PRs against a deadline.
-    yield* Effect.isSuccess(port(() => deps.api.postEvent({ type: "pr.checks", pr: pr.number, conclusion: "success" })));
+  } else if (!shouldClose && live && authorChecks(decision) === "passing") {
+    // Any other run of the gate on an open PR (a review, a label, ready for review, or the bounded open-PR recheck)
+    // that is passing, including wait-only failures such as approval-required, tells the Task API so. Without this a
+    // PR that failed once and later passed or began waiting on approvals stayed `failing-pr` until its next push and
+    // blocked its author's leases (issues 17658, 52123). Best effort, like the above.
+    yield* Effect.isSuccess(port(() => deps.api.postEvent({ type: "pr.checks", pr: pr.number, conclusion: "success", head_sha: pr.head_sha })));
   }
   if (Result.isFailure(tip)) return yield* Effect.fail(tip.failure);
   if (Result.isFailure(reconciliation)) return yield* Effect.fail(reconciliation.failure);

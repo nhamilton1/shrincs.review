@@ -1146,8 +1146,15 @@ export function makeTaskApiPort(
   const postEventEffect = Effect.fn("hygiene.taskApi.postEvent")(function* (
     ev: Parameters<TaskApiPort["postEvent"]>[0],
   ): Effect.fn.Return<void, unknown> {
-    // Same webhook delivery → same internal delivery, so redeliveries are no-ops at the API.
-    const delivery = `${event.delivery}-hyg`.replace(/[^A-Za-z0-9-]/g, "-").slice(0, 100);
+    // Same webhook delivery, event, PR and evaluated head → same internal delivery, so redeliveries are no-ops at the
+    // API. One close webhook can evaluate several waiting PRs, so the source delivery alone is not unique. A digest
+    // suffix keeps distinct events distinct even when the readable prefix is truncated to the 100-character limit.
+    const base = `${event.delivery}-hyg`.replace(/[^A-Za-z0-9-]/g, "-");
+    const digest = createHash("sha256")
+      .update(JSON.stringify([event.delivery, ev.type ?? null, ev.pr ?? null, ev.head_sha ?? null]))
+      .digest("hex")
+      .slice(0, 16);
+    const delivery = `${base.slice(0, 100 - 1 - digest.length)}-${digest}`;
     yield* port(() => writeApi.postEvent(ev, delivery));
   });
 

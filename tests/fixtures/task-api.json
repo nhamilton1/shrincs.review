@@ -610,6 +610,7 @@
      "author_login": "finder",
      "lease": "LSE-000001",
      "checks": "passing",
+     "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
      "pr_url": "https://github.com/shrincsnet/shrincs.review/pull/77",
      "submission_gate": "passed",
      "finding": {
@@ -784,6 +785,7 @@
      "author_login": "finder",
      "lease": "LSE-000001",
      "checks": "failing",
+     "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
      "pr_url": "https://github.com/shrincsnet/shrincs.review/pull/77"
     },
     "status": 200,

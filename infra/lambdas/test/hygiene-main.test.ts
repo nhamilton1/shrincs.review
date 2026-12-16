@@ -1009,7 +1009,7 @@ describe("hygiene main", () => {
     // Differential labels: the stale hygiene label goes; triage:* is never touched.
     expect(s.gh.labels).toEqual([{ remove: "hygiene:lease-unverified" }]);
     expect(s.api.events).toHaveLength(1);
-    expect(s.api.events[0]!.delivery).toBe("4f6c1d7e-0000-1111-2222-333344445555-hyg");
+    expect(s.api.events[0]!.delivery).toMatch(/^4f6c1d7e-0000-1111-2222-333344445555-hyg-[0-9a-f]{16}$/);
     expect(s.api.events[0]!.body).toMatchObject({ type: "pr.opened", pr: 5, submission_gate: "passed", finding: { id: "FND-000005" } });
     // No PR comments, and the token never left the API origin.
     expect(s.f.requests.some((q) => q.url.pathname.endsWith("/comments"))).toBe(false);
@@ -1274,7 +1274,7 @@ None.
     expect(await under.h(closedEvent)).toEqual({ evaluated: [5], closed: [], intake: [] });
     expect(under.gh.checks).toEqual([expect.objectContaining({ head_sha: HEAD, conclusion: "success", external_id: "pr:5" })]);
     expect(under.gh.closed).toEqual([]);
-    expect(under.api.events).toEqual([]);
+    expect(under.api.events.map((e) => e.body)).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success", head_sha: HEAD }]);
     const issueQueries = under.f.requests.filter((r) => r.url.pathname === `/repos/${REPO}/issues`).map((r) => [r.url.searchParams.get("creator"), r.url.searchParams.get("labels")]);
     expect(issueQueries).toEqual([["alice", "hygiene:open-pr-limit"], ["alice", null]]);
     expect(under.f.requests.some((r) => r.url.pathname === "/search/issues")).toBe(false);

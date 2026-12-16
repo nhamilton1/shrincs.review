@@ -287,6 +287,58 @@ describe("open-PR limit: the PR stays open and is evaluated again (owner decisio
     expect(calls.closed).toEqual([]);
   });
 
+  it("the close recheck clears a prior limit failure once the waiting PR passes (#52123)", async () => {
+    let open = limit + 1;
+    const { deps, calls } = fake({
+      api: { person: async () => ({ tier: "T1", open_prs: open }) },
+      gh: { listOpenPrsByAuthor: async () => [5] },
+    });
+    await handleHygiene(ev(), deps);
+    expect(calls.events).toEqual([expect.objectContaining({ type: "pr.opened", pr: 5, checks: "failing", head_sha: "b".repeat(40) })]);
+    open = limit;
+    const r = await handleHygiene({ ...ev("pull_request.closed"), pr: { ...ev().pr!, number: 3, state: "closed" } }, deps);
+    expect(r.evaluated).toEqual([5]);
+    expect(calls.checks.map((c) => (c as { conclusion: string }).conclusion)).toEqual(["failure", "success"]);
+    expect(calls.events).toEqual([
+      expect.objectContaining({ type: "pr.opened", pr: 5, checks: "failing" }),
+      { type: "pr.checks", pr: 5, conclusion: "success", head_sha: "b".repeat(40) },
+    ]);
+  });
+
+  it("a wait-only recheck clears a prior actionable limit failure (#52123, limit -> approval-only)", async () => {
+    const body = "Proposal body\n\n- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n";
+    let open = limit + 1;
+    const { deps, calls } = fake({
+      pr: { head_ref: "p/new-task", title: "proposal: add a task", body },
+      gh: {
+        listCommits: async () => [{ sha: "c".repeat(40), message: "proposal: add a task\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n" }],
+        listFiles: async () => [{ path: "tasks/TASK-000200.md", status: "added", bytes: 400 }],
+        readFile: async (_sha, path) => (path === "tasks/TASK-000200.md" ? "---\nid: TASK-000200\ntype: task\n---\nbody\n" : undefined),
+        listApprovals: async () => [],
+        listOpenPrsByAuthor: async () => [5],
+      },
+      api: {
+        person: async () => ({ tier: "T1", open_prs: open }),
+        heldIds: async (holder) => ({ holder, reserved_ids: ["TASK-000200"] }),
+      },
+    });
+    await handleHygiene(ev(), deps);
+    expect(summaryOf(calls, 0)).toContain("limit-open-prs");
+    expect(summaryOf(calls, 0)).toContain("approval-required");
+    expect(calls.events).toEqual([expect.objectContaining({ type: "pr.opened", pr: 5, checks: "failing" })]);
+    open = limit;
+    await handleHygiene({ ...ev("pull_request.closed"), pr: { ...ev().pr!, number: 3, state: "closed" } }, deps);
+    // The gate still waits on approvals (conclusion failure), but authorChecks treats that as passing, so the old
+    // limit failure must be cleared instead of leaving the author blocked as a failing PR.
+    expect(calls.checks.map((c) => (c as { conclusion: string }).conclusion)).toEqual(["failure", "failure"]);
+    expect(summaryOf(calls, 1)).toContain("approval-required");
+    expect(summaryOf(calls, 1)).not.toContain("limit-open-prs");
+    expect(calls.events).toEqual([
+      expect.objectContaining({ type: "pr.opened", pr: 5, checks: "failing" }),
+      { type: "pr.checks", pr: 5, conclusion: "success", head_sha: "b".repeat(40) },
+    ]);
+  });
+
   it("a merged or closed PR re-runs the gate for the same author's waiting PRs, oldest first, without closing or intake", async () => {
     const asked: [string, string][] = [];
     const evaluated: number[] = [];
@@ -306,7 +358,10 @@ describe("open-PR limit: the PR stays open and is evaluated again (owner decisio
     ]);
     expect(calls.labels).toEqual([expect.objectContaining({ remove: expect.arrayContaining([LABEL]) }), expect.objectContaining({ remove: expect.arrayContaining([LABEL]) })]);
     expect(calls.closed).toEqual([]);
-    expect(calls.events).toEqual([]);
+    expect(calls.events).toEqual([
+      { type: "pr.checks", pr: 7, conclusion: "success", head_sha: "b".repeat(40) },
+      { type: "pr.checks", pr: 9, conclusion: "success", head_sha: "b".repeat(40) },
+    ]);
   });
 
   it("a re-run never closes a waiting PR, even for a reason that closes on the PR's own events", async () => {
@@ -386,7 +441,8 @@ describe("hygiene re-evaluates on review events", () => {
     expect(calls.labels[0]).toMatchObject({ add: ["hygiene:lease-unverified"] });
     expect(calls.checks).toEqual([]);
     expect(calls.closed).toEqual([]);
-    expect(calls.events).toEqual([]);
+    // A wait-only decision is passing for the author's attention list, so it clears any earlier failing obligation.
+    expect(calls.events).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success", head_sha: "b".repeat(40) }]);
   });
 
   it("before the approval the gate reports platform-approval-required; a maintainer approval clears it", async () => {
@@ -836,10 +892,10 @@ describe("what the Task API hears about a PR's checks (issues 4539, 16785, 17658
     const passing = fake();
     expect((await handleHygiene(review(), passing.deps)).evaluated).toEqual([5]);
     expect(passing.calls.checks).toEqual([expect.objectContaining({ conclusion: "success" })]);
-    expect(passing.calls.events).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success" }]);
+    expect(passing.calls.events).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success", head_sha: "b".repeat(40) }]);
     const labeled = fake();
     await handleHygiene(ev("pull_request.labeled"), labeled.deps);
-    expect(labeled.calls.events).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success" }]);
+    expect(labeled.calls.events).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success", head_sha: "b".repeat(40) }]);
     const failing = fake({ api: { verifyLease: async () => ({ valid: false, reason: "expired" }) } });
     await handleHygiene(review(), failing.deps);
     expect(failing.calls.checks).toEqual([expect.objectContaining({ conclusion: "failure" })]);
