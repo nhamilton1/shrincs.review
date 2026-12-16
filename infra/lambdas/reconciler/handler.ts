@@ -229,11 +229,36 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
       // come out of cooldown and fill the next run again, so PRs further down the listing never had a turn
       // (issue 13252).
       const eligible: { pr: number; prevAt: number }[] = [];
+      const savedPage = (label: string) => {
+        const raw = cp.resync_pages?.[label];
+        return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= MAX_ISSUE_PAGES ? raw : 1;
+      };
+      const savedLabel = () => {
+        const raw = cp.resync_next_label;
+        return typeof raw === "string" && UNVERIFIED_LABELS.includes(raw) ? raw : UNVERIFIED_LABELS[0]!;
+      };
+      // Stage cursor moves so a failed page listing leaves the saved start page alone and retries it next run.
+      const nextPages: Record<string, number> = {};
+      for (const label of UNVERIFIED_LABELS) {
+        const page = savedPage(label);
+        if (page > 1) nextPages[label] = page;
+      }
+      const setResyncPage = (label: string, page: number) => {
+        if (page > 1) nextPages[label] = page;
+        else delete nextPages[label];
+      };
+      let nextLabel = savedLabel();
       const pages = yield* Effect.exit(Effect.gen(function* () {
         // Walk both labels a page at a time in lockstep: a full lease-unverified backlog cannot spend the whole
         // shared page budget before any author-unverified hold is read, and exhausting the budget while a label is
         // unfinished (even after a short final page) is reported rather than silently dropping that label.
-        const listings = UNVERIFIED_LABELS.map((label) => ({ label, page: 1, done: false }));
+        // Resume each label from the next unread page so pages past one run's shared budget are reached on later
+        // runs instead of starting at page 1 every time and starving them forever.
+        // Start from the saved label and rotate turns after each page so a one-page budget alternates between labels
+        // instead of always serving the first label first.
+        const start = UNVERIFIED_LABELS.indexOf(savedLabel());
+        const orderedLabels = [...UNVERIFIED_LABELS.slice(start), ...UNVERIFIED_LABELS.slice(0, start)];
+        const listings = orderedLabels.map((label) => ({ label, page: savedPage(label), done: false }));
         const logSkipped = (reason: "pages-capped" | "time") => {
           for (const listing of listings) {
             if (!listing.done) warn("reconciler.resync-label-skipped", { label: listing.label, reason, max_issue_pages: maxIssuePages });
@@ -241,6 +266,7 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
         };
         let pagesLeft = maxIssuePages;
         let timeUp = false;
+        let pageCap = false;
         while (pagesLeft > 0 && !timeUp && listings.some((l) => !l.done)) {
           for (const listing of listings) {
             if (listing.done) continue;
@@ -252,6 +278,8 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
             }
             pagesLeft--;
             const items = yield* port(() => d.broker.listIssues({ state: "open", labels: listing.label, per_page: c.pageSize, page: listing.page }));
+            const labelIndex = UNVERIFIED_LABELS.indexOf(listing.label);
+            nextLabel = UNVERIFIED_LABELS[(labelIndex + 1) % UNVERIFIED_LABELS.length]!;
             for (const i of items) {
               if (!i.pull_request || seenPrs.has(i.number)) continue;
               seenPrs.add(i.number);
@@ -260,18 +288,40 @@ const reconcileRun = Effect.fnUntraced(function* (d: ReconcilerDeps) {
               if (cooldownMs > 0 && now.getTime() - prevAt < cooldownMs) continue;
               eligible.push({ pr: i.number, prevAt });
             }
-            if (items.length < c.pageSize) listing.done = true;
-            else listing.page++;
+            if (items.length < c.pageSize) {
+              listing.done = true;
+              setResyncPage(listing.label, 1);
+            } else if (listing.page >= MAX_ISSUE_PAGES) {
+              // The broker clamps requests to MAX_ISSUE_PAGES; wrap to page 1 next run instead of looping on it.
+              listing.done = true;
+              pageCap = true;
+              setResyncPage(listing.label, 1);
+            } else {
+              listing.page++;
+              setResyncPage(listing.label, listing.page);
+            }
           }
         }
+        let warnedPagesCapped = false;
         if (timeUp) logSkipped("time");
         else if (pagesLeft === 0 && listings.some((l) => !l.done)) {
           res.truncated = true;
           warn("reconciler.resync-pages-capped", { max_issue_pages: maxIssuePages });
+          warnedPagesCapped = true;
           logSkipped("pages-capped");
+        }
+        if (pageCap) {
+          res.truncated = true;
+          if (!warnedPagesCapped) warn("reconciler.resync-pages-capped", { max_issue_pages: maxIssuePages });
         }
       }));
       if (Exit.isFailure(pages) && Cause.hasInterrupts(pages.cause)) return yield* pages;
+      if (Exit.isSuccess(pages)) {
+        if (Object.keys(nextPages).length > 0) cp.resync_pages = nextPages;
+        else delete cp.resync_pages;
+        if (nextLabel !== UNVERIFIED_LABELS[0]) cp.resync_next_label = nextLabel;
+        else delete cp.resync_next_label;
+      }
       // PRs never asked first, then the ones asked longest ago; the listing order breaks ties (the sort is stable).
       eligible.sort((x, y) => x.prevAt - y.prevAt);
       for (const { pr } of eligible) {

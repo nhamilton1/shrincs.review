@@ -43,6 +43,10 @@ export interface ReconcilerCheckpoint {
   redelivered: Record<string, string>;
   /** PR number → ISO time we last triggered a hygiene resync (prevents starving later PRs). */
   resynced?: Record<string, string>;
+  /** Resync label → next GitHub issues page to read, so pages beyond one run's budget are reached across runs. */
+  resync_pages?: Record<string, number>;
+  /** Resync label to read first next run, rotating turns so a one-page shared budget serves both labels. */
+  resync_next_label?: string;
   last_run?: string;
   /** Start of the last successful delivery scan, independent of failed runs. */
   scanned_at?: string;
