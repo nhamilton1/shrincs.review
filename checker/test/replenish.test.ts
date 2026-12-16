@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_REPLENISH_POLICY, areaLabel, batchPay, pickArea, plainQuestionIssue, rankAreas, replenishPolicy, sourcingTasksNeeded, type ReplenishPolicy,
 } from "../src/replenish.ts";
-import type { CommonFrontMatter } from "../src/model.ts";
+import type { CommonFrontMatter, PinFrontMatter } from "../src/model.ts";
 import type { Policy } from "../src/policy.ts";
 import { BLOB, bundle, common, conRec, emptyRepo, findingData, policy, rec, spcRec } from "./fixtures.ts";
 
@@ -129,6 +129,32 @@ describe("rankAreas and pickArea", () => {
       "COD-net-node-p2p-relay",
       "COD-net-wallet-signer",
     ]);
+  });
+  it("keeps only current-baseline parts whose pins are current or external", () => {
+    const pin = (id: string, baseline: string, path: string) => rec<PinFrontMatter>(`baseline/${baseline}/${id}.md`, {
+      id, type: "baseline-pin", title: id, summary: "s", key: "bip-impl", baseline, role: "spec", repo: "example/repo",
+      commit: "a".repeat(40), object_format: "sha1", paths: { [path]: "b".repeat(40) }, license: "MIT", family: "A",
+      bip_window: "x", constant_time_claim: false, date_pinned: "2026-12-10",
+    } as PinFrontMatter);
+    const code = (id: string, baseline: string, pinId: string, path: string, lines: string) => rec(`graph/code/${id}.md`, common(id, "code-location", {
+      baseline, pins: [{ pin: pinId, path, blob: "b".repeat(40), lines }],
+    }) as unknown as CommonFrontMatter);
+    const r = emptyRepo({
+      baselineCurrent: "R4",
+      pins: [
+        pin("PIN-R0-bip-impl", "R0", "impl/shrincs.py"), pin("PIN-R4-bip-impl", "R4", "impl/shrincs.py"),
+        pin("PIN-EXT-demo", "EXT", "src/lib.rs"),
+      ],
+      nodes: [
+        code("COD-old-baseline", "R0", "PIN-R0-bip-impl", "impl/shrincs.py", "1684-1728"),
+        code("COD-stale-pin", "R4", "PIN-R0-bip-impl", "impl/shrincs.py", "1684-1728"),
+        code("COD-current", "R4", "PIN-R4-bip-impl", "impl/shrincs.py", "1744-1785"),
+        code("COD-external", "R4", "PIN-EXT-demo", "src/lib.rs", "1-50"),
+      ],
+    });
+    const ranked = rankAreas(r, [], { minLines: 5 });
+    expect(ranked.map((a) => a.id)).toEqual(["COD-current", "COD-external"]);
+    expect(ranked[0]).toMatchObject({ pins: ["PIN-R4-bip-impl"], where: "impl/shrincs.py lines 1744-1785" });
   });
 });
 

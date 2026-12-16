@@ -606,10 +606,7 @@ export function replenish(ctx: Ctx, requestId: string, opts: { force?: boolean }
     const openAreas = new Set<string>(open.map((t) => String(t.subject).slice(0, -SOURCING_SUFFIX.length)));
     const exclude = new Set<string>([...exhaustedAreas(ctx, pol), ...openAreas]);
     for (let i = 0; i < need; i++) {
-      let area = pickArea(ranked, exclude, pol.area_pool, ctx.random, pol.stratum_weights);
-      if (!area && pol.recycle_productive_areas && out.pool < pol.low_water) {
-        area = pickArea(ranked, openAreas, pol.area_pool, ctx.random, pol.stratum_weights);
-      }
+      const area = pickArea(ranked, exclude, pol.area_pool, ctx.random, pol.stratum_weights);
       if (!area) break; // every part has an open sourcing task or is exhausted
       exclude.add(area.id);
       openAreas.add(area.id);

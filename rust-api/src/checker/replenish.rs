@@ -51,7 +51,7 @@ pub struct ReplenishPolicy {
     /// The pool is counted at most this often.
     #[serde(serialize_with = "js::serialize_num")]
     pub check_interval_seconds: f64,
-    /// When true, areas closed after yielding >=1 accepted question remain eligible for later rounds, and starved pools recycle.
+    /// When true, areas closed after yielding >=1 accepted question remain eligible for later rounds; zero-question areas stay exhausted.
     pub recycle_productive_areas: bool,
     /// Optional mission-aligned target weights across the 4 strata when selecting areas for new sourcing tasks.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -139,6 +139,12 @@ fn pin_key_of(pin: &str) -> &str {
     PREFIX.find(pin).map_or(pin, |m| &pin[m.end()..])
 }
 
+/// Baseline named by a pin ID (`PIN-R4-net-wallet` -> `R4`, `PIN-EXT-foo` -> `EXT`), matching the checker's `PIN-(R\d+|EXT)-` pattern.
+fn pin_baseline(pin: &str) -> Option<&str> {
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PIN-(R[0-9]+|EXT)-").unwrap());
+    PREFIX.captures(pin).and_then(|c| c.get(1)).map(|m| m.as_str())
+}
+
 /// A source path without a leading `/` or `./`, in lower case.
 fn bare_path(p: &str) -> String {
     static LEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\.?/+").unwrap());
@@ -187,13 +193,25 @@ pub fn rank_areas(repo: &RepoContent, extra: &[AreaMention], policy: &Policy, ut
     let excluded: HashSet<&str> = pol.excluded_pin_keys.iter().map(String::as_str).chain(excluded_campaign_pin_keys(&repo.campaigns)).collect();
     let excluded_paths: Vec<String> = pol.excluded_path_prefixes.iter().map(|p| bare_path(p)).filter(|p| !p.is_empty()).collect();
     static PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9 ._/-]{1,200}$").unwrap());
+    let has_current_pins = repo.pins.iter().any(|p| p.str("baseline") == Some(repo.baseline_current.as_str()));
     let mut out = vec![];
     for n in &repo.nodes {
         let Some(id) = n.str("id") else { continue };
         if !pol.area_kinds.iter().any(|k| k == id.split('-').next().unwrap()) || js::truthy(n.get("deprecated")) || parents.contains(id) {
             continue;
         }
+        // Only current-baseline parts: an older node's line span and text describe an earlier baseline.
+        if n.str("baseline").is_some_and(|b| b != repo.baseline_current.as_str()) {
+            continue;
+        }
         let pins = items(n, "pins");
+        // When the checkout carries pins for the current baseline, reject a node that still cites an earlier baseline's pin.
+        if has_current_pins && pins.iter().any(|p| {
+            let Some(pin) = text(p, "pin") else { return false };
+            pin_baseline(&pin).is_some_and(|baseline| baseline != "EXT" && baseline != repo.baseline_current.as_str())
+        }) {
+            continue;
+        }
         let pin_ids: IndexSet<String> = pins.iter().filter_map(|p| text(p, "pin")).collect();
         let excluded_node = id.strip_prefix("IMP-").is_some_and(|k| excluded.contains(k)) || pin_ids.iter().any(|p| excluded.contains(pin_key_of(p)))
             || id.strip_prefix("COD-").is_some_and(|rest| excluded.iter().any(|k| rest.strip_prefix(k).is_some_and(|r| r.is_empty() || r.starts_with('-'))));
@@ -300,6 +318,10 @@ mod tests {
         assert_eq!(area_label(Some(" Section\u{a0}\n 5.2 ")), Some("Section 5.2".into()));
         assert_eq!((area_label(Some("ab")), area_label(Some("a \"quoted\" title"))), (None, None));
         assert_eq!((pin_key_of("PIN-R4-net-wallet"), bare_path("./SRC/qt")), ("net-wallet", "src/qt".into()));
+        assert_eq!(
+            [pin_baseline("PIN-R4-net-wallet"), pin_baseline("PIN-EXT-demo"), pin_baseline("PIN-OLD-demo"), pin_baseline("PIN-demo")],
+            [Some("R4"), Some("EXT"), None, None],
+        );
     }
 
     #[test]
@@ -308,5 +330,41 @@ mod tests {
         assert_eq!(plain_question_issue("Counter after restart", q), None);
         assert!(plain_question_issue("About SPC-x now", q).unwrap().starts_with("project identifier SPC-x "));
         assert_eq!([batch_pay(125.0, 25.0, 25.0), batch_pay(125.0, 50.0, 3.0), batch_pay(0.0, 25.0, 3.0)], [125.0, 6.0, 0.0]);
+    }
+
+    #[test]
+    fn skips_stale_baseline_and_pin_areas() {
+        use std::sync::Arc;
+        let pin = |id: &str, baseline: &str| Arc::new(RecordFile {
+            path: format!("baseline/{baseline}/{id}.md"),
+            data: json!({
+                "id": id, "type": "baseline-pin", "key": "bip-impl", "baseline": baseline, "repo": "example/repo",
+                "commit": "a".repeat(40), "paths": { "impl/shrincs.py": "b".repeat(40), "src/lib.rs": "b".repeat(40) }
+            }),
+            body: String::new(),
+        });
+        let node = |id: &str, baseline: &str, pin_id: &str, path: &str, lines: &str| Arc::new(RecordFile {
+            path: format!("graph/code/{id}.md"),
+            data: json!({
+                "id": id, "type": "code-location", "title": "Part", "summary": "s", "baseline": baseline,
+                "pins": [{ "pin": pin_id, "path": path, "blob": "b".repeat(40), "lines": lines }], "links": []
+            }),
+            body: String::new(),
+        });
+        let repo = RepoContent {
+            baseline_current: "R4".into(),
+            pins: vec![pin("PIN-R0-bip-impl", "R0"), pin("PIN-R4-bip-impl", "R4"), pin("PIN-EXT-demo", "EXT")],
+            nodes: vec![
+                node("COD-old-baseline", "R0", "PIN-R0-bip-impl", "impl/shrincs.py", "1684-1728"),
+                node("COD-stale-pin", "R4", "PIN-R0-bip-impl", "impl/shrincs.py", "1684-1728"),
+                node("COD-current", "R4", "PIN-R4-bip-impl", "impl/shrincs.py", "1744-1785"),
+                node("COD-external", "R4", "PIN-EXT-demo", "src/lib.rs", "1-50"),
+            ],
+            ..Default::default()
+        };
+        let areas = rank_areas(&repo, &[], &Policy::default(), &IndexMap::new()).unwrap();
+        assert_eq!(areas.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["COD-current", "COD-external"]);
+        assert_eq!(areas[0].pins, ["PIN-R4-bip-impl"]);
+        assert_eq!(areas[0].place, "impl/shrincs.py lines 1744-1785");
     }
 }

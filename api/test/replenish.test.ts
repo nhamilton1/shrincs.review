@@ -434,6 +434,26 @@ describe("working a sourcing lease", () => {
     expect(sourcing(env, "base_state = 'open'").map((r) => [areaOf(r), r.subject_round])).toEqual([["SPC-a", 2]]);
   });
 
+  it("recycle_productive_areas does not reopen a part exhausted with zero questions through a low-water fallback", async () => {
+    const env = makeEnv({ policy: policyOn({ max_open_sourcing_tasks: 1, area_pool: 1, recycle_productive_areas: true }) });
+    setup(env, ["a"]);
+    run(env);
+    const task = sourcing(env)[0]!;
+    for (const [id, reason] of [[A, "already-reported"], [B, "out-of-scope"]] as const) {
+      const t = await contributor(env, id);
+      const p = await next(env, t);
+      expect(p.task.id).toBe(task.id);
+      expect((await env.req("POST", `/api/v1/leases/${p.lease.id}/release`, { token: t, body: { reason } })).status).toBe(200);
+    }
+    const r = run(env);
+    expect(r.closed).toEqual([task.id]);
+    expect(r.pool).toBeLessThan(3);
+    expect(r.opened).toEqual([]);
+    expect(sourcing(env, "base_state = 'open'")).toEqual([]);
+    expect(run(env).opened).toEqual([]);
+    expect(sourcing(env)).toHaveLength(1);
+  });
+
   it("a task that two people release with nothing to ask is closed and its part is not chosen again", async () => {
     const env = makeEnv({ policy: policyOn({ max_open_sourcing_tasks: 1, area_pool: 1 }) });
     setup(env, ["a", "b"]);

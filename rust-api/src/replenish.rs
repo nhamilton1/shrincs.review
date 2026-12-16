@@ -633,11 +633,7 @@ pub fn replenish(ctx: &Ctx, request_id: &str, force: bool) -> Res<ReplenishResul
         let mut exclude: HashSet<String> = exhausted_areas(ctx, &pol)?.into_iter().chain(open_areas.iter().cloned()).collect();
         let pick = |exclude: &HashSet<String>| pick_area(&ranked, exclude, pol.area_pool, &|| ctx.random(), pol.stratum_weights.as_ref());
         while (out.opened.len() as f64) < need {
-            let mut area = pick(&exclude);
-            if area.is_none() && pol.recycle_productive_areas && (pool as f64) < pol.low_water {
-                area = pick(&open_areas);
-            }
-            let Some(area) = area else { break }; // every part has an open sourcing task or is exhausted
+            let Some(area) = pick(&exclude) else { break }; // every part has an open sourcing task or is exhausted
             exclude.insert(area.id.clone());
             open_areas.insert(area.id.clone());
             let subject = format!("{}{SOURCING_SUFFIX}", area.id);
@@ -798,4 +794,84 @@ pub fn sourcing_done(ctx: &Ctx, person: i64, lease: &str, request_id: &str) -> R
         let paid = fulfil(ctx, &src, SOURCING_EXHAUSTED, request_id)?;
         Ok(json!({ "lease": src.lease.id, "task": src.task.id, "lease_state": "fulfilled", "accepted_under_lease": mine, "paid_centipoints": js::num(paid) }))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        checker::loader,
+        context::{ApiConfig, ApiSecrets, App, CallError, Content, DiskLoader, Flags, Host, Outbound},
+        db::{Db, open_db},
+    };
+    use rusqlite::params;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    struct Clock;
+    impl Host for Clock {
+        fn now(&self) -> i64 { 1_797_300_000_000 }
+        fn random(&self) -> f64 { 0.0 }
+        fn random_bytes(&self, n: usize) -> Vec<u8> { vec![0; n] }
+    }
+    struct NoOutbound;
+    impl Outbound for NoOutbound {
+        fn call(&self, _: &str, _: &str, _: &[Value]) -> Result<Value, CallError> { unreachable!() }
+    }
+
+    #[test]
+    fn zero_question_exhaustion_is_not_reopened_below_low_water() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut policy = loader::load_policy(root).unwrap();
+        policy.0["dispatch"]["replenish"] = json!({
+            "enabled": true, "low_water": 3, "target": 8, "questions_per_task": 2,
+            "max_open_sourcing_tasks": 1, "per_person_concurrent": 1, "per_person_tasks_per_day": 2,
+            "priority": 96, "area_pool": 1, "area_kinds": ["SPC", "COD"], "min_area_lines": 20,
+            "close_after_declined": 2, "check_interval_seconds": 60, "recycle_productive_areas": true
+        });
+        policy.0["strata"]["synthesis"]["auto_dispatch_digests"] = json!(false);
+        let repo = RepoContent {
+            baseline_current: "R0".into(),
+            pins: vec![Arc::new(RecordFile {
+                path: "baseline/R0/PIN-R0-bip.md".into(),
+                data: json!({ "id": "PIN-R0-bip", "type": "baseline-pin", "baseline": "R0" }),
+                body: String::new(),
+            })],
+            nodes: vec![Arc::new(RecordFile {
+                path: "graph/spec/SPC-a.md".into(),
+                data: json!({
+                    "id": "SPC-a", "type": "spec-section", "title": "Section a", "summary": "s", "baseline": "R0",
+                    "pins": [{ "pin": "PIN-R0-bip", "path": "SHRINCS.md", "blob": "b".repeat(40), "lines": "10-40" }],
+                    "links": []
+                }),
+                body: String::new(),
+            })],
+            ..Default::default()
+        };
+        let content = Content { policy: Arc::new(policy), governance: Default::default(), repo: Some(Arc::new(repo)), repo_root: "test".into() };
+        let app = Arc::new(App::new(Box::new(Clock), Box::new(NoOutbound), Box::new(DiskLoader), ApiConfig::default(), ApiSecrets::default(), Flags::default(), content));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+
+        let first = replenish(&ctx, "req-open", true).unwrap();
+        assert_eq!(first.opened.len(), 1);
+        let task = first.opened[0].clone();
+        let at = "2026-12-15T00:00:00.000Z";
+        for (slot, holder, reason) in [(1_i64, 1_i64, "already-reported"), (2, 2, "out-of-scope")] {
+            ctx.db.run(
+                "INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, last_checkpoint_at, state, release_reason, ended_at)
+                 VALUES (?, ?, ?, ?, 'lead-research', '{}', ?, ?, ?, ?, ?, 'released', ?, ?)",
+                params![format!("LSE-{slot:06}"), task.as_str(), slot, holder, at, at, at, at, at, reason, at],
+            ).unwrap();
+        }
+
+        let closed = replenish(&ctx, "req-close", true).unwrap();
+        assert_eq!(closed.closed, vec![task.clone()]);
+        assert_eq!(closed.pool, Some(0));
+        assert!(closed.opened.is_empty(), "reopened zero-question exhausted area: {:?}", closed.opened);
+        let again = replenish(&ctx, "req-again", true).unwrap();
+        assert!(again.opened.is_empty());
+        let tasks = ctx.db.all::<String>("SELECT id FROM tasks WHERE subject = ? ORDER BY id", [format!("SPC-a{SOURCING_SUFFIX}")]).unwrap();
+        assert_eq!(tasks, vec![task]);
+    }
 }

@@ -190,10 +190,19 @@ export function rankAreas(repo: RepoContent, extra: AreaMention[] = [], opts: Ar
   const excludedPrefixes = (opts.excludedPathPrefixes ?? repPol?.excluded_path_prefixes ?? [])
     .map((p) => p.replace(/^\.?\/+/, "").toLowerCase())
     .filter(Boolean);
+  const currentPins = repo.pins.filter((p) => p.data.baseline === repo.baselineCurrent);
+  const hasCurrentPins = currentPins.length > 0;
   const out: Area[] = [];
   for (const n of repo.nodes) {
     const id = n.data.id;
     if (typeof id !== "string" || !kinds.includes(id.split("-")[0] as string) || n.data.deprecated || parents.has(id)) continue;
+    // Only current-baseline parts: an older node's line span and text describe an earlier baseline.
+    if (typeof n.data.baseline === "string" && n.data.baseline !== repo.baselineCurrent) continue;
+    // When the checkout carries pins for the current baseline, reject a node that still cites an earlier baseline's pin.
+    if (hasCurrentPins && (n.data.pins ?? []).some((p) => {
+      const pin = typeof p?.pin === "string" ? /^PIN-(R\d+|EXT)-/.exec(p.pin) : null;
+      return pin !== null && pin[1] !== "EXT" && pin[1] !== repo.baselineCurrent;
+    })) continue;
     if (excludedPinSet.size > 0) {
       if (id.startsWith("IMP-") && excludedPinSet.has(id.slice(4))) continue;
       if ((n.data.pins ?? []).some((p) => typeof p?.pin === "string" && excludedPinSet.has(pinKeyOf(p.pin)))) continue;
