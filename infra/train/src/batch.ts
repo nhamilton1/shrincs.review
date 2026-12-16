@@ -140,6 +140,31 @@ const pullHead = Effect.fnUntraced(function* (n: number) {
   );
 });
 
+/**
+ * The approved head from GitHub's test merge ref, but only when it is verifiably that exact commit: the ref must be a
+ * two-parent merge commit whose second parent is `approved`, and that parent must resolve to the same commit in the
+ * mirror. GitHub sometimes omits `refs/pull/<n>/head` while still serving `refs/pull/<n>/merge`; its first parent or
+ * any other parent is never used as the PR head.
+ */
+const pullMergeHead = Effect.fnUntraced(function* (n: number, approved: string) {
+  const git = yield* TrainGit.Service;
+  const merge = yield* TrainGit.revParse(`refs/pull/${n}/merge`).pipe(
+    Effect.map(Option.some),
+    Effect.catchTag(["TrainGit.CommandError", "TrainGit.ParseError"], () => Effect.succeed(Option.none<string>())),
+  );
+  if (Option.isNone(merge)) return Option.none<string>();
+  const parents = yield* git.run(["show", "-s", "--format=%P", merge.value]).pipe(
+    Effect.map((r) => r.stdout.trim().split(/\s+/).filter(Boolean)),
+    Effect.catchTag("TrainGit.CommandError", () => Effect.succeed([] as string[])),
+  );
+  if (parents.length !== 2 || parents[1] !== approved) return Option.none<string>();
+  const head = yield* TrainGit.revParse(approved).pipe(
+    Effect.map(Option.some),
+    Effect.catchTag(["TrainGit.CommandError", "TrainGit.ParseError"], () => Effect.succeed(Option.none<string>())),
+  );
+  return Option.isSome(head) && head.value === approved ? Option.some(approved) : Option.none<string>();
+});
+
 export const buildBatch = Effect.fn("TrainBatch.buildBatch")(function* (
   base: string,
   candidates: readonly Candidate[],
@@ -152,14 +177,18 @@ export const buildBatch = Effect.fn("TrainBatch.buildBatch")(function* (
 
   for (const c of candidates) {
     const fetched = yield* pullHead(c.number);
-    if (Option.isNone(fetched)) {
-      dropped.push({ number: c.number, reason: "head-missing" });
-      continue;
-    }
-    // The mirror's ref moved past the gated head: the PR was pushed to. Never merge a head the gate did not see.
-    if (fetched.value !== c.headOid) {
-      dropped.push({ number: c.number, reason: "head-moved", detail: fetched.value });
-      continue;
+    if (Option.isSome(fetched)) {
+      // The mirror's ref moved past the gated head: the PR was pushed to. Never merge a head the gate did not see.
+      if (fetched.value !== c.headOid) {
+        dropped.push({ number: c.number, reason: "head-moved", detail: fetched.value });
+        continue;
+      }
+    } else {
+      const verified = yield* pullMergeHead(c.number, c.headOid);
+      if (Option.isNone(verified)) {
+        dropped.push({ number: c.number, reason: "head-missing" });
+        continue;
+      }
     }
     const treeOpt = yield* TrainGit.mergeTree(tip, c.headOid);
     if (Option.isNone(treeOpt)) {

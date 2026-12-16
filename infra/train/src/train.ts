@@ -609,6 +609,7 @@ export const layer = Layer.effect(
       // 2026-12-15 one such PR (34115) stopped the train for over an hour. Fetch the others; the batch build drops a
       // PR whose head the mirror does not have. git names one missing ref per run, hence the loop.
       let wanted = prs;
+      const missingHeads: number[] = [];
       for (;;) {
         const refspecs = [
           `+refs/heads/${cfg.base}:refs/heads/${cfg.base}`,
@@ -622,7 +623,28 @@ export const layer = Layer.effect(
           }),
         );
         if (missing === undefined) break;
+        missingHeads.push(missing);
         wanted = wanted.filter((n) => n !== missing);
+        // `--prune` on the remaining refspecs does not remove a ref dropped from the fetch list. Clear it, or a later
+        // cycle would read this stale head before a newly fetched merge ref.
+        yield* git.run(["update-ref", "-d", `refs/pull/${missing}/head`]);
+      }
+      // When GitHub omits refs/pull/<n>/head, also fetch its test merge ref from origin; the batch build uses it only
+      // if its second parent is the exact gated head. A missing merge ref must not fail the fetch for the rest either.
+      let mergeWanted = missingHeads;
+      while (mergeWanted.length > 0) {
+        const refspecs = mergeWanted.map((n) => `+refs/pull/${n}/merge:refs/pull/${n}/merge`);
+        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "origin", ...refspecs], { env: gitEnv }).pipe(
+          Effect.as(undefined),
+          Effect.catchTag("TrainGit.CommandError", (e) => {
+            const n = Number(/couldn't find remote ref refs\/pull\/(\d+)\/merge/.exec(e.stderr)?.[1]);
+            return mergeWanted.includes(n) ? Effect.succeed(n) : Effect.fail(e);
+          }),
+        );
+        if (missing === undefined) break;
+        mergeWanted = mergeWanted.filter((n) => n !== missing);
+        // Same for a merge ref that has disappeared remotely: never leave an earlier fetch behind for the fallback.
+        yield* git.run(["update-ref", "-d", `refs/pull/${missing}/merge`]);
       }
       return yield* TrainGit.revParse(`refs/heads/${cfg.base}`).pipe(
         Effect.provideService(TrainGit.Service, git),
