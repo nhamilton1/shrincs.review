@@ -7,7 +7,7 @@
 // read, the public audit entry, the synthetic task, asker-cannot-claim and the daily cap (`policy/rates.yaml`
 // `questions`). Credit follows ADR 0033: `follow_up_credit` only when someone else's finding from the task is accepted
 // (api/src/settle.ts followUpCredit).
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import { SqlClient } from "effect/sql";
 import { deriveFollowUps, envelope, followUpPolicy, newBoundary, QUESTION_TEXT_MAX, QUESTION_TITLE_MAX, QUESTION_WHY_MAX, similar, type SnapshotQuestion } from "@shrincs/checker";
 import type { Ctx } from "./context.ts";
@@ -17,8 +17,8 @@ import { askPolicy, asksToday, contributorText, dailyCap, isImplementer, openAsk
 import { effectiveTier, isMaintainer, requirePerson, syncException, type PersonRow } from "./people.ts";
 import { afterSourcedQuestion, checkSourcedQuestion, requireSourcingRoom, sourcedDuplicateOf, sourcingLeaseFor, SOURCED_SUBJECT_PREFIX } from "./replenish.ts";
 import { runSqlSync } from "./sqlite-client.ts";
-import { runSqlRead } from "./sqlite-reads.ts";
-import { liveState, taskRow } from "./tasks.ts";
+import { decodeSqlRows, runSqlRead } from "./sqlite-reads.ts";
+import { MERGED_LEASE_SQL, liveState, taskRow, type SlotCounts } from "./tasks.ts";
 import { ApiError, iso } from "./util.ts";
 
 export const QUESTION_LABEL = "Question";
@@ -37,7 +37,9 @@ function split(body: string): { title: string; question: string } {
   return cut >= 0 ? { title: body.slice(0, cut), question: body.slice(cut + 2) } : { title: body, question: "" };
 }
 
-function taskStateOf(ctx: Ctx, id: string | null): { state: string | null; priority: number | null } {
+type QuestionTaskView = { state: string | null; priority: number | string | null };
+
+function taskStateOf(ctx: Ctx, id: string | null): QuestionTaskView {
   const t = id ? taskRow(ctx, id) : undefined;
   return t ? { state: liveState(ctx, t), priority: t.priority } : { state: null, priority: null };
 }
@@ -220,8 +222,29 @@ export function askQuestion(ctx: Ctx, person: number, body: Record<string, unkno
   });
 }
 
-export function questionView(ctx: Ctx, r: EntryRow, b = newBoundary()): SnapshotQuestion {
+type QuestionProjectionFields = Pick<EntryRow, "id" | "author" | "body" | "link" | "round_task" | "why" | "at">;
+
+/** Project one question from already-loaded task state and asker login (one boundary per response). */
+function questionProjection(
+  r: QuestionProjectionFields,
+  askerLogin: string | null,
+  t: QuestionTaskView,
+  b: string,
+): SnapshotQuestion {
   const s = split(r.body);
+  return {
+    id: r.id, label: QUESTION_LABEL, asker: r.author,
+    asker_login: askerLogin,
+    at: r.at, targets: r.link ? r.link.split(",") : [], task: r.round_task, task_state: t.state,
+    state: t.state !== null && CLOSED.has(t.state) ? "closed" : "open",
+    // Legacy text drift stays on the raw projection for the public response schema to diagnose.
+    priority: t.priority as SnapshotQuestion["priority"],
+    title: envelope(s.title, r.id, r.author, b), question: envelope(s.question, r.id, r.author, b),
+    why: r.why === null ? null : envelope(r.why, r.id, r.author, b),
+  };
+}
+
+export function questionView(ctx: Ctx, r: EntryRow, b = newBoundary()): SnapshotQuestion {
   const t = taskStateOf(ctx, r.round_task);
   const askerLogin = runSqlRead(
     ctx.db,
@@ -231,20 +254,32 @@ export function questionView(ctx: Ctx, r: EntryRow, b = newBoundary()): Snapshot
       return rows[0]?.login ?? null;
     }),
   );
-  return {
-    id: r.id, label: QUESTION_LABEL, asker: r.author,
-    asker_login: askerLogin,
-    at: r.at, targets: r.link ? r.link.split(",") : [], task: r.round_task, task_state: t.state,
-    state: t.state !== null && CLOSED.has(t.state) ? "closed" : "open", priority: t.priority,
-    title: envelope(s.title, r.id, r.author, b), question: envelope(s.question, r.id, r.author, b),
-    why: r.why === null ? null : envelope(r.why, r.id, r.author, b),
-  };
+  return questionProjection(r, askerLogin, t, b);
 }
+
+const LooseTaskNumber = Schema.Union([Schema.Finite, Schema.String]);
+const QuestionListRow = Schema.Struct({
+  id: Schema.String, author: Schema.Int, body: Schema.String, link: Schema.NullOr(Schema.String),
+  round_task: Schema.NullOr(Schema.String), why: Schema.NullOr(Schema.String), at: Schema.String,
+  asker_login: Schema.NullOr(Schema.String),
+  task_base_state: Schema.NullOr(Schema.String),
+  task_slots: Schema.NullOr(LooseTaskNumber),
+  task_priority: Schema.NullOr(LooseTaskNumber),
+});
+const decodeQuestionListRows = decodeSqlRows(QuestionListRow);
+
+const TaskSlotCountRow = Schema.Struct({
+  task: Schema.String, a: Schema.Finite, f: Schema.Finite, m: Schema.Finite,
+});
+const decodeTaskSlotCountRows = decodeSqlRows(TaskSlotCountRow);
+
+const ZERO_SLOT_COUNTS: SlotCounts = { active: 0, fulfilled: 0, merged: 0 };
 
 /**
  * One page of the formal question list, oldest first, one envelope boundary per response (GET /api/v1/questions).
  * Filters and offset/limit run in SQL before rows are materialized, so only the kept page is projected. A question
- * waiting in the review queue or rejected there is not on the formal list (ADR 0041).
+ * waiting in the review queue or rejected there is not on the formal list (ADR 0041). Task state, asker login and
+ * lease counts are loaded for the whole page in two statements, never per row.
  */
 export function questionViewsPage(
   ctx: Ctx,
@@ -253,23 +288,60 @@ export function questionViewsPage(
 ): SnapshotQuestion[] {
   const offset = filter.offset ?? 0;
   const target = filter.target;
-  const rows = runSqlRead(
+  const { rows, counts } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const where = [
-        sql`kind = 'question'`,
-        sql`id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved')`,
+        sql`e.kind = 'question'`,
+        sql`e.id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved')`,
       ];
-      if (filter.id !== undefined) where.push(sql`id = ${filter.id}`);
-      if (target) where.push(sql`(instr(${target}, ',') = 0 AND instr(',' || link || ',', ',' || ${target} || ',') > 0)`);
+      if (filter.id !== undefined) where.push(sql`e.id = ${filter.id}`);
+      if (target) where.push(sql`(instr(${target}, ',') = 0 AND instr(',' || e.link || ',', ',' || ${target} || ',') > 0)`);
       const page = filter.limit === undefined
         ? sql`LIMIT -1 OFFSET ${offset}`
         : sql`LIMIT ${filter.limit} OFFSET ${offset}`;
-      return yield* sql<EntryRow>`SELECT * FROM implementer_entries WHERE ${sql.and(where)} ORDER BY at, id ${page}`;
+      const rows = yield* decodeQuestionListRows(yield* sql`
+        SELECT e.id, e.author, e.body, e.link, e.round_task, e.why, e.at,
+               p.login AS asker_login,
+               t.base_state AS task_base_state, t.slots AS task_slots, t.priority AS task_priority
+        FROM implementer_entries e
+        LEFT JOIN people p ON p.id = e.author
+        LEFT JOIN tasks t ON t.id = e.round_task
+        WHERE ${sql.and(where)}
+        ORDER BY e.at, e.id ${page}`);
+      const taskIds = [...new Set(rows
+        .filter((r) => r.round_task && r.task_base_state === "open" && r.task_slots !== null && r.task_slots !== 0)
+        .map((r) => r.round_task!))];
+      // Only numeric zero is unbounded; legacy text (including "0") still takes the numeric comparison path.
+      const counts = new Map<string, SlotCounts>();
+      if (taskIds.length > 0) {
+        const countRows = yield* decodeTaskSlotCountRows(yield* sql`
+          SELECT l.task AS task,
+                 SUM(CASE WHEN l.state = 'active' THEN 1 ELSE 0 END) AS a,
+                 SUM(CASE WHEN l.state = 'fulfilled' THEN 1 ELSE 0 END) AS f,
+                 SUM(CASE WHEN ${sql.literal(MERGED_LEASE_SQL)} THEN 1 ELSE 0 END) AS m
+          FROM leases l
+          WHERE l.state IN ('active', 'fulfilled') AND l.task IN (SELECT value FROM json_each(${JSON.stringify(taskIds)}))
+          GROUP BY l.task`);
+        for (const r of countRows) counts.set(r.task, { active: r.a, fulfilled: r.f, merged: r.m });
+      }
+      return { rows, counts };
     }),
   );
-  return rows.map((r) => questionView(ctx, r, boundary));
+  return rows.map((r) => {
+    const task = r.round_task && r.task_base_state !== null
+      ? {
+          state: liveState(
+            ctx,
+            { id: r.round_task, base_state: r.task_base_state, slots: r.task_slots ?? 0 },
+            counts.get(r.round_task) ?? ZERO_SLOT_COUNTS,
+          ),
+          priority: r.task_priority ?? 0,
+        }
+      : { state: null, priority: null };
+    return questionProjection(r, r.asker_login, task, boundary);
+  });
 }
 
 /**

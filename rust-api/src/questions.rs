@@ -14,7 +14,8 @@ use crate::{
     js::{self, DAY, number_text},
     people::{PersonRow, effective_tier, is_maintainer, require_person, sync_exception},
     replenish::{SOURCED_SUBJECT_PREFIX, after_sourced_question, check_sourced_question, require_sourcing_room, sourced_duplicate_of, sourcing_lease_for},
-    tasks::live_state,
+    task_catalog::Loose,
+    tasks::{MERGED_LEASE_SQL, SlotCounts, UNBOUNDED, live_state},
     util::{ApiError, Category, Error, Object, Res, fail, invalid, string_array},
 };
 use indexmap::IndexSet;
@@ -65,11 +66,11 @@ fn split(body: &str) -> (&str, &str) {
     body.split_once("\n\n").unwrap_or((body, ""))
 }
 
-/// Live state and priority of a question's task.
-fn task_state_of(ctx: &Ctx, id: Option<&str>) -> Res<Option<(String, f64)>> {
+/// Live state and raw priority of a question's task; legacy text slots and priority stay loose as in the task catalog.
+fn task_state_of(ctx: &Ctx, id: Option<&str>) -> Res<Option<(String, Loose)>> {
     let Some(id) = id.filter(|id| !id.is_empty()) else { return Ok(None) };
-    let Some((base_state, slots, priority)) = ctx.db.get::<(String, f64, f64)>("SELECT base_state, slots, priority FROM tasks WHERE id = ?", [id])? else { return Ok(None) };
-    Ok(Some((live_state(ctx, id, &base_state, slots, None, None)?, priority)))
+    let Some((base_state, slots, priority)) = ctx.db.get::<(String, Loose, Loose)>("SELECT base_state, slots, priority FROM tasks WHERE id = ?", [id])? else { return Ok(None) };
+    Ok(Some((live_state(ctx, id, &base_state, slots.slots(), None, None)?, priority)))
 }
 
 /// Anyone signed in may ask (ADR 0041); only a suspended account is refused.
@@ -223,25 +224,48 @@ pub fn ask_question(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> 
     })
 }
 
+/// One formal-list row with its asker login and joined task fields, loaded before page-wide lease counts.
+struct QuestionListRow {
+    id: String, kind: String, subject: String, author: i64, version: i64, supersedes: Option<String>,
+    category: Option<String>, body: String, link: Option<String>, round_task: Option<String>, why: Option<String>, at: String,
+    asker_login: Option<String>, task_base_state: Option<String>, task_slots: Option<Loose>, task_priority: Option<Loose>,
+}
+
+impl crate::db::FromRow for QuestionListRow {
+    crate::no_columns!();
+    fn from_row(r: &crate::db::Row, (): &()) -> rusqlite::Result<QuestionListRow> {
+        Ok(QuestionListRow {
+            id: r.get(0)?, kind: r.get(1)?, subject: r.get(2)?, author: r.get(3)?, version: r.get(4)?, supersedes: r.get(5)?,
+            category: r.get(6)?, body: r.get(7)?, link: r.get(8)?, round_task: r.get(9)?, why: r.get(10)?, at: r.get(11)?,
+            asker_login: r.get(12)?, task_base_state: r.get(13)?, task_slots: r.get(14)?, task_priority: r.get(15)?,
+        })
+    }
+}
+
+fn question_projection(ctx: &Ctx, r: &EntryRow, login: Option<String>, task: Option<(String, Loose)>, boundary: &str) -> Value {
+    let (title, question) = split(&r.body);
+    let state = task.as_ref().map(|t| t.0.as_str());
+    let env = |text: &str| envelope(ctx, text, &r.id, Some(r.author), Some(boundary));
+    let targets: Vec<&str> = r.link.as_deref().filter(|l| !l.is_empty()).map(|l| l.split(',').collect()).unwrap_or_default();
+    json!({
+        "id": r.id, "label": QUESTION_LABEL, "asker": r.author, "asker_login": login, "at": r.at, "targets": targets, "task": r.round_task, "task_state": state,
+        "state": if closed(state) { "closed" } else { "open" }, "priority": task.as_ref().map(|t| t.1.to_json()), "title": env(title), "question": env(question),
+        "why": r.why.as_deref().map(env),
+    })
+}
+
 /// A question as the list shows it. `boundary`: None draws one.
 pub fn question_view(ctx: &Ctx, r: &EntryRow, boundary: Option<&str>) -> Res<Value> {
     let boundary = boundary.map_or_else(|| new_boundary(ctx), str::to_owned);
-    let (title, question) = split(&r.body);
     let task = task_state_of(ctx, r.round_task.as_deref())?;
-    let state = task.as_ref().map(|t| t.0.as_str());
     let login = ctx.db.get::<String>("SELECT login FROM people WHERE id = ?", [r.author])?;
-    let env = |text: &str| envelope(ctx, text, &r.id, Some(r.author), Some(&boundary));
-    let targets: Vec<&str> = r.link.as_deref().filter(|l| !l.is_empty()).map(|l| l.split(',').collect()).unwrap_or_default();
-    Ok(json!({
-        "id": r.id, "label": QUESTION_LABEL, "asker": r.author, "asker_login": login, "at": r.at, "targets": targets, "task": r.round_task, "task_state": state,
-        "state": if closed(state) { "closed" } else { "open" }, "priority": task.as_ref().map(|t| js::num(t.1)), "title": env(title), "question": env(question),
-        "why": r.why.as_deref().map(env),
-    }))
+    Ok(question_projection(ctx, r, login, task, &boundary))
 }
 
 /// One page of the formal question list, oldest first, one envelope boundary per response (GET /api/v1/questions).
 /// Filters and offset/limit run in SQL before rows are materialized, so only the kept page is projected. A question
-/// waiting in the review queue or rejected there is not on the formal list (ADR 0041). `boundary`: None draws one.
+/// waiting in the review queue or rejected there is not on the formal list (ADR 0041). Task state, asker login and
+/// lease counts are loaded for the whole page in two statements, never per row. `boundary`: None draws one.
 /// `target`: only the questions about this record or graph node. `id`: only this question. `limit`: None keeps every
 /// row from `offset` on.
 pub fn question_views_page(
@@ -250,27 +274,71 @@ pub fn question_views_page(
     let boundary = boundary.map_or_else(|| new_boundary(ctx), str::to_owned);
     let mut args = Args::default();
     let mut filter = String::from(
-        "kind = 'question' AND id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved')",
+        "e.kind = 'question' AND e.id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved')",
     );
     if let Some(id) = id {
-        filter.push_str(" AND id = ");
+        filter.push_str(" AND e.id = ");
         filter.push_str(&args.put(id.to_owned()));
     }
-    if let Some(target) = target {
+    if let Some(target) = target.filter(|target| !target.is_empty()) {
         let target = args.put(target.to_owned());
         filter.push_str(&format!(
-            " AND (instr({target}, ',') = 0 AND instr(',' || link || ',', ',' || {target} || ',') > 0)"
+            " AND (instr({target}, ',') = 0 AND instr(',' || e.link || ',', ',' || {target} || ',') > 0)"
         ));
     }
     let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
     let offset = i64::try_from(offset).unwrap_or(i64::MAX);
     let sql = format!(
-        "SELECT * FROM implementer_entries WHERE {filter} ORDER BY at, id LIMIT {} OFFSET {}",
+        "SELECT e.id, e.kind, e.subject, e.author, e.version, e.supersedes, e.category, e.body, e.link, e.round_task, e.why, e.at,
+                p.login AS asker_login, t.base_state AS task_base_state, t.slots AS task_slots, t.priority AS task_priority
+         FROM implementer_entries e
+         LEFT JOIN people p ON p.id = e.author
+         LEFT JOIN tasks t ON t.id = e.round_task
+         WHERE {filter} ORDER BY e.at, e.id LIMIT {} OFFSET {}",
         args.put(limit),
         args.put(offset),
     );
-    let rows = ctx.db.all::<EntryRow>(&sql, args.params())?;
-    rows.iter().map(|r| question_view(ctx, r, Some(&boundary))).collect()
+    let rows = ctx.db.all::<QuestionListRow>(&sql, args.params())?;
+    let task_ids: Vec<String> = rows.iter()
+        .filter_map(|r| {
+            let id = r.round_task.as_deref().filter(|id| !id.is_empty())?;
+            (r.task_base_state.as_deref() == Some("open") && r.task_slots.as_ref().is_some_and(|slots| slots.slots() != UNBOUNDED)).then(|| id.to_owned())
+        })
+        .collect::<IndexSet<_>>().into_iter().collect();
+    let counts: HashMap<String, (i64, i64, i64)> = if task_ids.is_empty() {
+        HashMap::new()
+    } else {
+        let mut counts_args = Args::default();
+        let ids = counts_args.put(js::stringify(&json!(task_ids)));
+        let sql = format!(
+            "SELECT l.task, SUM(CASE WHEN l.state = 'active' THEN 1 ELSE 0 END) AS a,
+                    SUM(CASE WHEN l.state = 'fulfilled' THEN 1 ELSE 0 END) AS f,
+                    SUM(CASE WHEN {MERGED_LEASE_SQL} THEN 1 ELSE 0 END) AS m
+             FROM leases l
+             WHERE l.state IN ('active', 'fulfilled') AND l.task IN (SELECT value FROM json_each({ids}))
+             GROUP BY l.task"
+        );
+        ctx.db.all::<(String, i64, i64, i64)>(&sql, counts_args.params())?.into_iter().map(|(task, a, f, m)| (task, (a, f, m))).collect()
+    };
+    rows.into_iter().map(|row| {
+        let task = match (row.round_task.as_deref().filter(|id| !id.is_empty()), row.task_base_state.as_deref()) {
+            (Some(id), Some(base)) => {
+                let (active, fulfilled, merged) = counts.get(id).copied().unwrap_or((0, 0, 0));
+                let slots = row.task_slots.as_ref().map_or(0.0, |slots| slots.slots());
+                let state = live_state(
+                    ctx, id, base, slots,
+                    Some(SlotCounts { active, fulfilled }), Some(merged),
+                )?;
+                Some((state, row.task_priority.unwrap_or(Loose::Number(0.0))))
+            }
+            _ => None,
+        };
+        let entry = EntryRow {
+            id: row.id, kind: row.kind, subject: row.subject, author: row.author, version: row.version, supersedes: row.supersedes,
+            category: row.category, body: row.body, link: row.link, round_task: row.round_task, why: row.why, at: row.at,
+        };
+        Ok(question_projection(ctx, &entry, row.asker_login, task, &boundary))
+    }).collect()
 }
 
 /// Every question on the formal list, oldest first, one envelope boundary per response (snapshot, export); the
