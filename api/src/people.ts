@@ -551,18 +551,55 @@ interface ProbationState {
   condition: boolean;
 }
 
-/** Fourth distinct matched review after a pause start (the early-completion boundary), or null if there are fewer. */
+/**
+ * A matched-review timestamp for the early-completion boundary. Repo review records carry a date-only `created`
+ * (`YYYY-MM-DD`), which cannot prove a same-day review happened after a pause start; only a valid date-only UTC day
+ * strictly after the start day counts, placed at that day's start. Exact ISO timestamps compare directly.
+ */
+function matchedReviewAtMs(at: string, startMs: number): number | null {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(at)) {
+    const dayMs = Date.parse(`${at}T00:00:00.000Z`);
+    if (!Number.isFinite(dayMs) || new Date(dayMs).toISOString().slice(0, 10) !== at) return null;
+    const startDayMs = Math.floor(startMs / DAY) * DAY;
+    return dayMs > startDayMs ? dayMs : null;
+  }
+  const ms = Date.parse(at);
+  return Number.isFinite(ms) && ms >= startMs ? ms : null;
+}
+
+/**
+ * Fourth distinct matched review after a pause start (the early-completion boundary), or null if there are fewer.
+ * Counts only timestamps recorded on the match evidence itself: `review_history` matched rows and non-reversed
+ * `object-review-matched` ledger events (settlement can record an object review's match after a lease row), taking
+ * the earliest qualifying timestamp per subject. Date-only rows count only on a strictly later UTC day; lease or
+ * submission times are never borrowed for a different matched review.
+ */
 function fourthMatchedReviewAt(ctx: Ctx, reviewer: number, startedAt: string, needed: number): string | null {
-  const rows = runSqlRead(
+  const startMs = Date.parse(startedAt);
+  if (!Number.isFinite(startMs)) return null;
+  const { reviews, objects } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      return yield* sql<{ at: string }>`SELECT MIN(at) AS at FROM review_history
-        WHERE reviewer = ${reviewer} AND matched = 1 AND at >= ${startedAt}
-        GROUP BY subject ORDER BY at ASC`;
+      const reviews = yield* sql<{ subject: string; at: string }>`SELECT subject, at FROM review_history
+        WHERE reviewer = ${reviewer} AND matched = 1`;
+      const objects = yield* sql<{ subject: string; at: string }>`SELECT subject, at FROM ledger
+        WHERE person = ${reviewer} AND event = 'object-review-matched' AND reverses IS NULL
+          AND seq NOT IN (SELECT reverses FROM ledger WHERE reverses IS NOT NULL)`;
+      return { reviews, objects };
     }),
   );
-  return rows.length >= needed ? rows[needed - 1]!.at : null;
+  const bySubject = new Map<string, number>();
+  const consider = (subject: string, at: string) => {
+    const ms = matchedReviewAtMs(at, startMs);
+    if (ms === null) return;
+    const prev = bySubject.get(subject);
+    if (prev === undefined || ms < prev) bySubject.set(subject, ms);
+  };
+  for (const row of reviews) consider(row.subject, row.at);
+  for (const row of objects) consider(row.subject, row.at);
+  const times = [...bySubject.values()].sort((a, b) => a - b);
+  return times.length >= needed ? iso(new Date(times[needed - 1]!)) : null;
 }
 
 /** Earliest refutation strictly after a served pause boundary that can start a genuinely new pause. */
