@@ -4,6 +4,7 @@ import type { ResearchBoard, ResearchCouncil } from "./research-whiteboard.ts";
 import type { Envelope } from "./envelope.ts";
 import type { FollowUpView } from "./follow-ups.ts";
 import type { AgentDeclaration, FindingState, Severity, Tier, TaskState } from "./model.ts";
+import type { LedgerReasonCode } from "./ledger-reasons.ts";
 
 export interface SnapshotLease {
   id: string; // LSE-000001
@@ -77,6 +78,10 @@ export interface SnapshotLedgerEntry {
   at: string;
   agent?: AgentDeclaration | null;
   reverses?: number | null;
+  /** Why a reversal or reconcile-adjust row adjusted an earlier entry; additive, absent on ordinary entries. */
+  reason_code?: LedgerReasonCode;
+  /** Human sentence naming the linked original entry; additive. */
+  note?: string;
 }
 
 export interface SnapshotPerson {

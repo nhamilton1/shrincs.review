@@ -15,6 +15,7 @@ import {
   agentsOf, allPeopleIds, askedQuestions, findingsByPerson, findingsOfQuestion, formatPoints, ledgerEntriesOf, otherWorkOf, personInfo, pointsOf, repo, reviewMatch, snapshot, snapshotTime,
 } from "../../lib/data.ts";
 import { githubUser, repoUrl } from "../../lib/config.ts";
+import { explainLedgerEntry } from "@shrincs/checker";
 import { isPrimaryShard, isSampledBuild, samplePages } from "../../lib/route-partition.ts";
 const issueUrl = (n: number) => `${repoUrl()}/issues/${n}`;
 
@@ -41,6 +42,13 @@ const myFindings = redirect ? [] : findingsByPerson(id);
 const myReviews = redirect ? [] : reviewsBy(id);
 const otherWork = redirect ? [] : otherWorkOf(id);
 const ledger = redirect ? [] : [...ledgerEntriesOf(id)].sort((a, b) => b.seq - a.seq);
+const ledgerBySeq = new Map(ledger.map((e) => [e.seq, e]));
+const ledgerRows = ledger.map((e) => ({
+  entry: e,
+  explanation: e.reason_code
+    ? { reason_code: e.reason_code, note: e.note ?? "" }
+    : explainLedgerEntry(e, ledgerBySeq),
+}));
 const leases = redirect ? [] : snapshot.leases.filter((l) => l.holder === id && l.state === "active");
 // ADR 0041: questions this person put to the swarm, with the findings written under each question's task.
 const askedSwarm = redirect ? [] : askedQuestions.filter((x) => x.q.asker === id).map((x) => ({ x, answers: findingsOfQuestion(x.q.task) }));
@@ -160,8 +168,8 @@ const tp = tpLive
       <div class="table-scroll" tabindex="0" role="region" aria-label={`Points ledger of ${login}`}>
         <table class="bd-table">
           <thead><tr><th scope="col" class="num">Seq</th><th scope="col">Time</th><th scope="col">Event</th><th scope="col">Subject</th><th scope="col" class="num">Points</th><th scope="col">Policy</th><th scope="col">Agent</th></tr></thead>
-          <tbody>{ledger.map((e) => (
-            <tr><td class="num">{e.seq}</td><td><Time iso={e.at} /></td><td class="nowrap">{e.event}{e.reverses !== null && e.reverses !== undefined && ` (reverses ${e.reverses})`}</td><td><Ref id={e.subject} /></td><td class="num">{formatPoints(e.centipoints)}</td><td class="mono">{e.policy_version}</td><td>{e.agent ? <span class="mono">{e.agent.tool} / {e.agent.model}</span> : <span class="muted">Not declared</span>}</td></tr>
+          <tbody>{ledgerRows.map(({ entry: e, explanation }) => (
+            <tr id={`ledger-${e.seq}`}><td class="num">{e.seq}</td><td><Time iso={e.at} /></td><td class="nowrap">{e.event}{e.reverses !== null && e.reverses !== undefined && <> (<a href={`#ledger-${e.reverses}`}>reverses {e.reverses}</a>)</>}{explanation && <span class="note ledger-reason" data-ledger-reason={explanation.reason_code}> — {explanation.reason_code}: {explanation.note}</span>}</td><td><Ref id={e.subject} /></td><td class="num">{formatPoints(e.centipoints)}</td><td class="mono">{e.policy_version}</td><td>{e.agent ? <span class="mono">{e.agent.tool} / {e.agent.model}</span> : <span class="muted">Not declared</span>}</td></tr>
           ))}</tbody>
         </table>
       </div>
