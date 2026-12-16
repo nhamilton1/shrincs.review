@@ -4,7 +4,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
-import { parseFrontMatter, validateRecord, type PinFrontMatter, type RecordFile, type TaskFrontMatter } from "../../checker/src/index.ts";
+import { buildPinMap, checkNodePinCitations, parseFrontMatter, validateRecord, type PinFrontMatter, type RecordFile, type TaskFrontMatter } from "../../checker/src/index.ts";
 
 const root = join(import.meta.dirname, "..", "..");
 function loadRecords<F>(base: string, re: RegExp): RecordFile<F>[] {
@@ -69,6 +69,25 @@ describe("baseline R4 (ADR 0046 — libshrincs primary cross-review target)", ()
     expect(pin("libshrincs-hgrind").upstream_pr).toBe("SHRINCS/libshrincs PR 1");
     expect(pin("libshrincs-full").commit).toBe(LIB_FULL);
     expect(pin("libshrincs-full").bip_window).toBe("4fe68e3a68fd58be6b0e19436ff6fb7a3357a291");
+  });
+
+  it("resolves the verified RPC help/result checker paths on PIN-R4-net-node (issue 54672)", () => {
+    const map = buildPinMap(pins.map((p) => p.data));
+    const issues = checkNodePinCitations("graveyard/GRV-045241.md", "R4", [
+      { pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: "5ebd5dcd0372bc3068fd47ce5bacea12c48806e3" },
+      { pin: "PIN-R4-net-node", path: "src/rpc/util.h", blob: "949a2759101c7ad4691bdc708e1a248a128c9c50" },
+    ], map);
+    expect(issues).toEqual([]);
+  });
+
+  it("checks Flockroot citations against the pinned tree and rejects swapped blobs", () => {
+    const map = buildPinMap(pins.map((p) => p.data));
+    const check = (blob: string) => checkNodePinCitations("graveyard/GRV-045242.md", "R4", [
+      { pin: "PIN-R4-impl-flockroot", path: "src/shrincs.rs", blob },
+      { pin: "PIN-R4-impl-flockroot", path: "src/trace.rs", blob: "6631d3c8470292f8afeb9ffa1a84b03da745ee39" },
+    ], map);
+    expect(check("08661ffe45bae8db197291797ce9e998eda3f622")).toEqual([]);
+    expect(check("6631d3c8470292f8afeb9ffa1a84b03da745ee39")).toMatchObject([{ rule: "pin.blob-mismatch" }]);
   });
 
   it("publishes a valid 12-commit spec-version map including 4fe68e3 for PIN-R4-libshrincs-full and aba7b30 for R3/R4 drafting head", () => {

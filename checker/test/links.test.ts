@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { indexRepo } from "../src/graph.ts";
 import { checkCycles, checkDeletions, checkLinks, checkRequiredLinks } from "../src/links.ts";
-import { checkPinCitations } from "../src/pins.ts";
-import type { CommonFrontMatter, RecordFile } from "../src/model.ts";
+import { buildPinMap, checkNodePinCitations, checkPinCitations } from "../src/pins.ts";
+import type { CommonFrontMatter, PinFrontMatter, PinRef, RecordFile } from "../src/model.ts";
 import { validateContent } from "../src/validate.ts";
 import { BLOB, COMMIT, bundle, common, conRec, emptyRepo, findingData, pinRec, policy, rec, reviewRec, spcRec } from "./fixtures.ts";
 
@@ -110,6 +110,93 @@ describe("pin citations (02 §7.4)", () => {
     expect(run([{ pin: "PIN-R0-bip", path: "other.md" }])).toEqual(["pin.path-unknown"]);
     expect(run([{ pin: "PIN-R0-bip", path: "SHRINCS.md", blob: "f".repeat(40) }])).toEqual(["pin.blob-mismatch"]);
     expect(run([{ pin: "PIN-R0-bip", path: "SHRINCS.md", permalink: "https://github.com/SHRINCS/shrincs-bip/blob/main/SHRINCS.md" }])).toEqual(["pin.permalink-commit"]);
+  });
+});
+
+describe("supplementary pin citation fallback (issues #54672, #54673)", () => {
+  const NET_KEY = "net-node";
+  const NET_REPO = "shrincsnet/bitcoin-dev";
+  const NET_COMMIT = "d8b78453361927175ce9c3c4465bd9294659f26a";
+  const UTIL_CPP = "5ebd5dcd0372bc3068fd47ce5bacea12c48806e3";
+  const UTIL_H = "949a2759101c7ad4691bdc708e1a248a128c9c50";
+  const FLOCK_KEY = "impl-flockroot";
+  const FLOCK_REPO = "starius/flockroot";
+  const FLOCK_COMMIT = "246f2559e7447f2471f5b0cddfb625232b7ce00d";
+  const SHRINCS_RS = "08661ffe45bae8db197291797ce9e998eda3f622";
+  const TRACE_RS = "6631d3c8470292f8afeb9ffa1a84b03da745ee39";
+  const OTHER = "a".repeat(40);
+
+  const netPin = (paths: Record<string, string> = {}, extra: Partial<PinFrontMatter> = {}) =>
+    pinRec(NET_KEY, { id: "PIN-R4-net-node", baseline: "R4", repo: NET_REPO, commit: NET_COMMIT, paths, ...extra });
+  const flockPin = (paths: Record<string, string> = {}, extra: Partial<PinFrontMatter> = {}) =>
+    pinRec(FLOCK_KEY, { id: "PIN-R4-impl-flockroot", baseline: "R4", repo: FLOCK_REPO, commit: FLOCK_COMMIT, paths, ...extra });
+  const check = (pins: RecordFile<PinFrontMatter>[], refs: PinRef[]) =>
+    checkNodePinCitations("graveyard/GRV-999999.md", "R4", refs, buildPinMap(pins.map((p) => p.data)))
+      .map((i) => `${i.level}:${i.rule}`);
+
+  it("resolves the four supplementary paths only for the exact key, repo, commit and path", () => {
+    const net = netPin({ "src/existing.cpp": OTHER });
+    const flock = flockPin();
+    expect(check([net], [
+      { pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: UTIL_CPP },
+      { pin: "PIN-R4-net-node", path: "src/rpc/util.h", blob: UTIL_H },
+      { pin: "PIN-R4-net-node", path: "src/rpc/util.h" },
+    ])).toEqual([]);
+    expect(check([flock], [
+      { pin: "PIN-R4-impl-flockroot", path: "src/shrincs.rs", blob: SHRINCS_RS },
+      { pin: "PIN-R4-impl-flockroot", path: "src/trace.rs", blob: TRACE_RS },
+      { pin: "PIN-R4-impl-flockroot", path: "src/shrincs.rs" },
+    ])).toEqual([]);
+  });
+
+  it("rejects wrong blobs for supplementary paths", () => {
+    expect(check([netPin()], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: TRACE_RS }]))
+      .toEqual(["error:pin.blob-mismatch"]);
+    expect(check([flockPin()], [{ pin: "PIN-R4-impl-flockroot", path: "src/trace.rs", blob: SHRINCS_RS }]))
+      .toEqual(["error:pin.blob-mismatch"]);
+  });
+
+  it("does not match another commit, key or repo", () => {
+    for (const extra of [
+      { commit: "f".repeat(40) },
+      { key: "other-key" },
+      { repo: "other/bitcoin-dev" },
+    ] satisfies Partial<PinFrontMatter>[]) {
+      expect(check([netPin({ "src/existing.cpp": OTHER }, extra)], [
+        { pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: UTIL_CPP },
+      ])).toEqual(["error:pin.path-unknown"]);
+      expect(check([flockPin({}, extra)], [
+        { pin: "PIN-R4-impl-flockroot", path: "src/shrincs.rs", blob: SHRINCS_RS },
+      ])).toEqual(["error:pin.path-unknown"]);
+    }
+  });
+
+  it("keeps whole-tree no-blob citations and unknown path handling unchanged", () => {
+    expect(check([flockPin()], [
+      { pin: "PIN-R4-impl-flockroot", path: "." },
+      { pin: "PIN-R4-impl-flockroot", path: "src/other.rs" },
+    ])).toEqual([]);
+    expect(check([flockPin()], [
+      { pin: "PIN-R4-impl-flockroot", path: ".", blob: SHRINCS_RS },
+      { pin: "PIN-R4-impl-flockroot", path: "src/other.rs", blob: SHRINCS_RS },
+    ])).toEqual(["error:pin.path-unknown", "error:pin.path-unknown"]);
+    expect(check([netPin({ "src/existing.cpp": OTHER })], [
+      { pin: "PIN-R4-net-node", path: "." },
+      { pin: "PIN-R4-net-node", path: "src/other.rs", blob: UTIL_CPP },
+    ])).toEqual(["error:pin.path-unknown", "error:pin.path-unknown"]);
+  });
+
+  it("never overrides blobs or directory entries already present in the original maps", () => {
+    const listed = netPin({ "src/rpc/util.cpp": OTHER });
+    expect(check([listed], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: OTHER }])).toEqual([]);
+    expect(check([listed], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: UTIL_CPP }]))
+      .toEqual(["error:pin.blob-mismatch"]);
+    const unverified = netPin({ "src/rpc/util.cpp": "unverified" });
+    expect(check([unverified], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: UTIL_CPP }]))
+      .toEqual(["flag:pin.blob-unverified"]);
+    const directory = netPin({ "src/": "unverified" });
+    expect(check([directory], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: UTIL_CPP }]))
+      .toEqual(["flag:pin.blob-unverified"]);
   });
 });
 

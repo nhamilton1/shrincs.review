@@ -1,0 +1,30 @@
+[
+    {
+      "key": "net-node",
+      "repo": "shrincsnet/bitcoin-dev",
+      "commit": "d8b78453361927175ce9c3c4465bd9294659f26a",
+      "path": "src/rpc/util.cpp",
+      "blob": "5ebd5dcd0372bc3068fd47ce5bacea12c48806e3"
+    },
+    {
+      "key": "net-node",
+      "repo": "shrincsnet/bitcoin-dev",
+      "commit": "d8b78453361927175ce9c3c4465bd9294659f26a",
+      "path": "src/rpc/util.h",
+      "blob": "949a2759101c7ad4691bdc708e1a248a128c9c50"
+    },
+    {
+      "key": "impl-flockroot",
+      "repo": "starius/flockroot",
+      "commit": "246f2559e7447f2471f5b0cddfb625232b7ce00d",
+      "path": "src/shrincs.rs",
+      "blob": "08661ffe45bae8db197291797ce9e998eda3f622"
+    },
+    {
+      "key": "impl-flockroot",
+      "repo": "starius/flockroot",
+      "commit": "246f2559e7447f2471f5b0cddfb625232b7ce00d",
+      "path": "src/trace.rs",
+      "blob": "6631d3c8470292f8afeb9ffa1a84b03da745ee39"
+    }
+]

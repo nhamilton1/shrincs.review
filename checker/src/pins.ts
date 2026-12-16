@@ -3,6 +3,27 @@ import type { RepoIndex } from "./graph.ts";
 import { PIN_ID } from "./ids.ts";
 import { err, flag, type Issue } from "./issues.ts";
 import type { PinFrontMatter, PinRef, RepoContent } from "./model.ts";
+import supplementary from "./pin-citations.json" with { type: "json" };
+
+interface SupplementaryCitation {
+  key: string;
+  repo: string;
+  commit: string;
+  path: string;
+  blob: string;
+}
+
+const SUPPLEMENTARY_CITATIONS: readonly SupplementaryCitation[] = supplementary;
+
+/**
+ * Verified blobs omitted from a pin's own maps (issues #54672, #54673), matched by exact pin identity and path.
+ * Never replaces a listed path or changes whether a pin is treated as a whole-tree reference.
+ */
+function supplementaryBlob(pin: PinFrontMatter, path: string): string | undefined {
+  return SUPPLEMENTARY_CITATIONS.find(
+    (entry) => entry.key === pin.key && entry.repo === pin.repo && entry.commit === pin.commit && entry.path === path,
+  )?.blob;
+}
 
 export interface IndexedPin {
   data: PinFrontMatter;
@@ -62,25 +83,28 @@ export function checkNodePinCitations(path: string, baseline: string | undefined
     if (m && m[1] !== "EXT" && baseline && m[1] !== baseline) {
       issues.push(err(path, "pin.baseline-mismatch", `${where}: pin belongs to ${m[1]}, but the node's baseline is ${baseline} (02 §7.4)`));
     }
-    if (typeof ref.path === "string" && hasPaths) {
-      let recorded = Object.hasOwn(paths, ref.path) ? paths[ref.path] : undefined;
+    if (typeof ref.path === "string") {
+      let recorded = hasPaths && Object.hasOwn(paths, ref.path) ? paths[ref.path] : undefined;
       // Directory entries (`dir/`, value `unverified`) cover every path below them.
-      if (recorded === undefined && dirKeys.length > 0) {
+      if (hasPaths && recorded === undefined && dirKeys.length > 0) {
         const dir = dirKeys.find((k) => ref.path.startsWith(k));
         if (dir !== undefined && Object.hasOwn(paths, dir)) recorded = paths[dir];
       }
-      if (recorded === undefined && Object.hasOwn(sameCommitPaths, ref.path)) {
+      if (hasPaths && recorded === undefined && Object.hasOwn(sameCommitPaths, ref.path)) {
         recorded = sameCommitPaths[ref.path];
       }
+      if (recorded === undefined) recorded = supplementaryBlob(pin, ref.path);
       if (recorded === undefined) {
-        issues.push(err(path, "pin.path-unknown", `${where}: path ${ref.path} is not listed in ${ref.pin}`));
+        if (hasPaths) {
+          issues.push(err(path, "pin.path-unknown", `${where}: path ${ref.path} is not listed in ${ref.pin}`));
+        } else if (ref.blob !== undefined) {
+          issues.push(err(path, "pin.path-unknown", `${where}: ${ref.pin} lists no paths, so blob ${ref.blob} cannot be verified`));
+        }
       } else if (recorded === "unverified") {
         if (ref.blob !== undefined) issues.push(flag(path, "pin.blob-unverified", `${where}: ${ref.pin} records no verified blob for ${ref.path}, so blob ${ref.blob} cannot be checked`));
       } else if (ref.blob !== undefined && ref.blob !== recorded) {
         issues.push(err(path, "pin.blob-mismatch", `${where}: blob ${ref.blob} does not match ${recorded} recorded in ${ref.pin} (02 §7.4)`));
       }
-    } else if (ref.blob !== undefined && typeof ref.path === "string") {
-      issues.push(err(path, "pin.path-unknown", `${where}: ${ref.pin} lists no paths, so blob ${ref.blob} cannot be verified`));
     }
     if (typeof ref.permalink === "string" && /^https:\/\/github\.com\/[^/]+\/[^/]+\/(?:blob|tree)\//.test(ref.permalink)) {
       if (typeof pin.commit === "string" && !ref.permalink.includes(`/${pin.commit}/`)) {
