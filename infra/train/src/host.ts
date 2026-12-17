@@ -16,6 +16,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { TrainAws, type SqsMessage } from "./aws.ts";
@@ -332,42 +333,446 @@ export class LockLost extends Schema.TaggedError<LockLost>()(
 
 /** How often the writer lease is renewed while a cycle runs (the lease is `TrainDynamoState.lock`'s, 300 s). */
 export const LOCK_RENEW_EVERY = Duration.seconds(30);
+/** The lease length `TrainDynamoState.lock` grants by default; a writer without a confirmed renewal stops at expiry. */
+export const LOCK_LEASE_MS = 300_000;
+
+export interface LockHeartbeatOptions {
+  /** How long renewals may fail before the lease is treated as expired (default `LOCK_LEASE_MS`). */
+  readonly leaseMs?: number;
+  /** Clear local ownership before failing with LockLost, so no status write follows a refused or expired lease. */
+  readonly onLost?: () => Effect.Effect<void>;
+  /**
+   * When the lock request that granted this lease started (default: now). `TrainDynamoState.lock` computes expiry
+   * before its request returns, so the deadline runs from this instant, not from when `withLockHeartbeat` starts.
+   */
+  readonly grantRequestedAtMs?: number;
+}
 
 /**
  * Runs `work` while renewing the writer lease every `LOCK_RENEW_EVERY`. A renewal that fails to reach DynamoDB is
- * logged (`train.lock-renew-failed`) and the next one tries again. A renewal DynamoDB refuses means another writer
- * holds the lock: it logs `train.lock-lost` and interrupts `work`, which then fails with `LockLost` (the cycle's push
- * is uninterruptible, so it stops before the push or after it, never inside it).
+ * logged (`train.lock-renew-failed`) and the next one tries again, but no renewal can extend the lease past its
+ * independent deadline: each renewal request races the deadline, so a slow, hung or late-confirming request cannot
+ * extend ownership. Once `leaseMs` has passed since the last timely confirmation (or the grant request started),
+ * the writer logs `train.lock-expired` and interrupts `work` with `LockLost`. A renewal DynamoDB refuses means
+ * another writer holds the lock: it logs `train.lock-lost` and interrupts `work` with `LockLost`. Before failing it
+ * calls `onLost`, so publication stops using a lease this process can no longer confirm. The cycle's push is
+ * uninterruptible, so it stops before the push or after it, never inside it.
  */
 export const withLockHeartbeat = <A, E, R>(
   renew: Effect.Effect<boolean, TrainStateError>,
   owner: string,
   work: Effect.Effect<A, E, R>,
+  options: LockHeartbeatOptions = {},
 ): Effect.Effect<A, E | LockLost | TrainStateError, R> => {
-  const beat = renew.pipe(
-    Effect.catchTag("Train.StateError", (e) =>
-      Effect.logWarning("train.lock-renew-failed").pipe(
-        Effect.annotateLogs({ error: String(e.cause).slice(0, 200) }),
-        Effect.as(true),
-      ),
-    ),
-    Effect.flatMap((ok) =>
-      ok
-        ? Effect.void
-        : Effect.logWarning("train.lock-lost").pipe(
-            Effect.annotateLogs({ owner }),
-            Effect.andThen(Effect.fail(new LockLost({ owner }))),
+  const leaseMs = options.leaseMs ?? LOCK_LEASE_MS;
+  const renewEveryMs = Duration.toMillis(LOCK_RENEW_EVERY);
+  const lost = (msg: string, fields: Record<string, unknown>) =>
+    Effect.logWarning(msg).pipe(
+      Effect.annotateLogs({ owner, ...fields }),
+      Effect.andThen(Effect.suspend(() => options.onLost?.() ?? Effect.void)),
+      Effect.andThen(Effect.fail(new LockLost({ owner }))),
+    );
+  const heartbeat = Effect.gen(function* () {
+    const startMs = options.grantRequestedAtMs ?? (yield* Clock.currentTimeMillis);
+    let confirmedMs = startMs;
+    let nextRenewMs = startMs + renewEveryMs;
+    const expire = (nowMs: number) =>
+      lost("train.lock-expired", { since_last_renewal_ms: nowMs - confirmedMs, lease_ms: leaseMs });
+    for (;;) {
+      const deadlineMs = confirmedMs + leaseMs;
+      const waitUntilMs = Math.min(nextRenewMs, deadlineMs);
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (nowMs < waitUntilMs) yield* Effect.sleep(Duration.millis(waitUntilMs - nowMs));
+      const beatStartedMs = yield* Clock.currentTimeMillis;
+      if (beatStartedMs >= deadlineMs) return yield* expire(beatStartedMs);
+      const outcome = yield* Effect.raceFirst(
+        renew.pipe(
+          Effect.map((ok) => (ok ? ("renewed" as const) : ("refused" as const))),
+          Effect.catchTag("Train.StateError", (e) =>
+            Effect.logWarning("train.lock-renew-failed").pipe(
+              Effect.annotateLogs({ error: String(e.cause).slice(0, 200) }),
+              Effect.as("error" as const),
+            ),
           ),
-    ),
-  );
-  // First renewal one period after the lock was taken, then one every period: never a second wait on top of `spaced`.
-  const heartbeat = beat.pipe(
-    Effect.repeat(Schedule.spaced(LOCK_RENEW_EVERY)),
-    Effect.delay(LOCK_RENEW_EVERY),
-    Effect.andThen(Effect.never),
-  );
+        ),
+        Effect.sleep(Duration.millis(deadlineMs - beatStartedMs)).pipe(Effect.as("expired" as const)),
+      );
+      const confirmedAtMs = yield* Clock.currentTimeMillis;
+      if (outcome === "refused") return yield* lost("train.lock-lost", {});
+      if (outcome === "expired" || confirmedAtMs >= deadlineMs) return yield* expire(confirmedAtMs);
+      if (outcome === "renewed") confirmedMs = beatStartedMs;
+      nextRenewMs = confirmedAtMs + renewEveryMs;
+    }
+  });
   return Effect.raceFirst(work, heartbeat);
 };
+
+/**
+ * Runs `work` under `withLockHeartbeat` with the shared `lockHeld` ref wired as the daemon does: ownership is cleared
+ * when the pass ends (including interruption), a renewal is refused, or the lease expires.
+ */
+export const withHeldLease = <A, E, R>(
+  lockHeld: Ref.Ref<boolean>,
+  renew: Effect.Effect<boolean, TrainStateError>,
+  owner: string,
+  work: Effect.Effect<A, E, R>,
+  options: Omit<LockHeartbeatOptions, "onLost"> = {},
+): Effect.Effect<A, E | LockLost | TrainStateError, R> =>
+  Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    const grantRequestedAtMs = options.grantRequestedAtMs ?? now;
+    const leaseMs = options.leaseMs ?? LOCK_LEASE_MS;
+    // A delayed acquisition can arrive after another writer has taken over.
+    if (now >= grantRequestedAtMs + leaseMs) {
+      yield* Effect.logWarning("train.lock-expired").pipe(
+        Effect.annotateLogs({ owner, since_last_renewal_ms: now - grantRequestedAtMs, lease_ms: leaseMs }),
+      );
+      return yield* Effect.fail(new LockLost({ owner }));
+    }
+    yield* Ref.set(lockHeld, true);
+    return yield* withLockHeartbeat(renew, owner, work, {
+      grantRequestedAtMs, leaseMs,
+      onLost: () => Ref.set(lockHeld, false),
+    });
+  }).pipe(Effect.ensuring(Ref.set(lockHeld, false)));
+
+/** How often a running cycle refreshes status.json while it is in flight. */
+export const STATUS_HEARTBEAT_EVERY = Duration.seconds(30);
+/** A cycle still running after this long is reported as stalled (well above normal cycles and a six-minute full scan). */
+export const STATUS_STALLED_AFTER_MS = 10 * 60_000;
+
+export interface CycleFailure {
+  /** When the cycle failed (ISO). */
+  readonly at: string;
+  /** When that cycle started (ISO). */
+  readonly started_at: string;
+  /** One-line failure summary. */
+  readonly error: string;
+}
+
+export interface PublishFailure {
+  readonly at: string;
+  readonly error: string;
+}
+
+/**
+ * What the public status knows independently of PR data: the start and finish of the current or most recent cycle,
+ * when fresh status/prs/batches data was last successfully published, and the last cycle or publish failure.
+ */
+export interface StatusFreshness {
+  readonly cycleStartedAtMs: number | null;
+  readonly cycleFinishedAtMs: number | null;
+  readonly lastSuccessAtMs: number | null;
+  readonly lastFailure: CycleFailure | null;
+  readonly lastPublishFailure: PublishFailure | null;
+}
+
+export interface StatusFields {
+  readonly mode: string;
+  readonly eligible: number;
+  readonly skips: Record<string, number>;
+  readonly graphqlRemaining?: number;
+}
+
+/** Stable categories allowed in public status documents; detailed errors stay in logs. */
+export const PUBLIC_FAILURE = {
+  lockLost: "lock_lost",
+  state: "state_error",
+  check: "check_error",
+  cycle: "cycle_error",
+  internal: "internal_error",
+  publish: "publish_error",
+} as const;
+
+export type PublicFailureCategory = (typeof PUBLIC_FAILURE)[keyof typeof PUBLIC_FAILURE];
+
+const PUBLIC_FAILURE_VALUES = new Set<string>(Object.values(PUBLIC_FAILURE));
+
+/** Never put an exception message in a public document, even if a caller passes one. */
+export const asPublicFailureCategory = (value: string): PublicFailureCategory =>
+  PUBLIC_FAILURE_VALUES.has(value) ? (value as PublicFailureCategory) : PUBLIC_FAILURE.cycle;
+
+/** Classify a cycle failure for public status while the full cause remains in the log. */
+export const publicFailureCategory = (cause: Cause.Cause<unknown>): PublicFailureCategory => {
+  let category: PublicFailureCategory = PUBLIC_FAILURE.cycle;
+  for (const reason of cause.reasons) {
+    if (Cause.isDieReason(reason)) return PUBLIC_FAILURE.internal;
+    if (Cause.isFailReason(reason)) {
+      const error = reason.error;
+      const tag = typeof error === "object" && error !== null ? (error as { _tag?: unknown })._tag : undefined;
+      if (tag === "Train.LockLost") return PUBLIC_FAILURE.lockLost;
+      if (tag === "Train.StateError") category = PUBLIC_FAILURE.state;
+      else if (tag === "Train.CheckError") category = PUBLIC_FAILURE.check;
+    }
+  }
+  return category;
+};
+
+export interface StatusContext {
+  readonly book: StatusBook;
+  readonly freshness: Ref.Ref<StatusFreshness>;
+  readonly statusBase: Ref.Ref<Record<string, unknown>>;
+  readonly publishDocs: (docs: Record<string, unknown>) => Effect.Effect<void, unknown>;
+  /** The writer lease still belongs to this process; cleared when a renewal is refused or expires, and at pass end. */
+  readonly lockHeld: Ref.Ref<boolean>;
+}
+
+export const initialStatusFreshness = (): StatusFreshness => ({
+  cycleStartedAtMs: null,
+  cycleFinishedAtMs: null,
+  lastSuccessAtMs: null,
+  lastFailure: null,
+  lastPublishFailure: null,
+});
+
+export const beginStatusCycle = (f: StatusFreshness, startedAtMs: number): StatusFreshness => ({
+  ...f,
+  cycleStartedAtMs: startedAtMs,
+  cycleFinishedAtMs: null,
+});
+
+export const failStatusCycle = (
+  f: StatusFreshness,
+  startedAtMs: number,
+  failedAtMs: number,
+  category: string,
+): StatusFreshness => ({
+  ...f,
+  cycleStartedAtMs: startedAtMs,
+  cycleFinishedAtMs: failedAtMs,
+  lastFailure: {
+    at: new Date(failedAtMs).toISOString(),
+    started_at: new Date(startedAtMs).toISOString(),
+    error: asPublicFailureCategory(category),
+  },
+});
+
+const isoOrNull = (ms: number | null): string | null => (ms === null ? null : new Date(ms).toISOString());
+
+/** Freshness fields shared by every status.json write: cycle start/finish, stall, data age and failures. */
+export const statusFreshnessFields = (
+  f: StatusFreshness,
+  nowMs: number,
+  stalledAfterMs = STATUS_STALLED_AFTER_MS,
+): Record<string, unknown> => {
+  const started = f.cycleStartedAtMs;
+  const inProgress = started !== null && f.cycleFinishedAtMs === null;
+  const stalled = started !== null && f.cycleFinishedAtMs === null && nowMs - started >= stalledAfterMs;
+  const stale = f.lastSuccessAtMs === null || f.lastFailure !== null || f.lastPublishFailure !== null || inProgress;
+  return {
+    cycle_started_at: isoOrNull(f.cycleStartedAtMs),
+    cycle_finished_at: isoOrNull(f.cycleFinishedAtMs),
+    cycle_in_progress: inProgress,
+    stalled,
+    stale,
+    last_success_at: isoOrNull(f.lastSuccessAtMs),
+    last_success_age_ms: f.lastSuccessAtMs === null ? null : Math.max(0, nowMs - f.lastSuccessAtMs),
+    last_failure: f.lastFailure,
+    last_publish_failure: f.lastPublishFailure,
+  };
+};
+
+/**
+ * status.json for a cycle start, heartbeat or failure. It keeps the last successful snapshot's updated_at and
+ * never advances PR/batches timestamps: only a fresh successful publish may say old data is new.
+ */
+export const heartbeatStatusDocument = (
+  base: Record<string, unknown>,
+  freshness: StatusFreshness,
+  nowMs: number,
+  stalledAfterMs = STATUS_STALLED_AFTER_MS,
+): Record<string, unknown> => ({
+  ...base,
+  updated_at: isoOrNull(freshness.lastSuccessAtMs),
+  heartbeat_at: new Date(nowMs).toISOString(),
+  ...statusFreshnessFields(freshness, nowMs, stalledAfterMs),
+});
+
+export const makeStatusContext = (opts: {
+  readonly book: StatusBook;
+  readonly mode: Mode;
+  readonly publishDocs: StatusContext["publishDocs"];
+  readonly lockHeld?: Ref.Ref<boolean>;
+}): Effect.Effect<StatusContext> =>
+  Effect.gen(function* () {
+    const base = opts.book.documents({ mode: opts.mode, eligible: 0, skips: {} }, 0) as Record<
+      string,
+      Record<string, unknown>
+    >;
+    const lockHeld = opts.lockHeld ?? (yield* Ref.make(true));
+    return {
+      book: opts.book,
+      freshness: yield* Ref.make(initialStatusFreshness()),
+      statusBase: yield* Ref.make<Record<string, unknown>>(base["status.json"] ?? {}),
+      publishDocs: opts.publishDocs,
+      lockHeld,
+    };
+  });
+
+const skipWithoutLease = (operation: string) =>
+  Effect.logWarning("train.publish-skipped").pipe(Effect.annotateLogs({ operation, reason: "lock_not_held" }));
+
+const logPublishFailed = (error: unknown, extra: Record<string, unknown> = {}) =>
+  Effect.logWarning("train.publish-failed").pipe(
+    Effect.annotateLogs({ category: PUBLIC_FAILURE.publish, error: causeSummary(Cause.fail(error)), ...extra }),
+  );
+
+/** Write status.json only: in-flight, stalled or failed cycles never rewrite prs.json or batches.json. */
+export const publishStatusHeartbeat = (ctx: StatusContext, nowMs: number): Effect.Effect<void> =>
+  Effect.gen(function* () {
+    if (!(yield* Ref.get(ctx.lockHeld))) {
+      yield* skipWithoutLease("heartbeat");
+      return;
+    }
+    const freshness = yield* Ref.get(ctx.freshness);
+    const base = yield* Ref.get(ctx.statusBase);
+    const doc = heartbeatStatusDocument(base, freshness, nowMs);
+    yield* ctx.publishDocs({ "status.json": doc }).pipe(
+      Effect.catch((e) => logPublishFailed(e, { heartbeat: true })),
+    );
+  });
+
+export const publishCycleFailure = (
+  ctx: StatusContext,
+  startedAtMs: number,
+  failedAtMs: number,
+  category: string,
+): Effect.Effect<void> =>
+  Effect.gen(function* () {
+    if (!(yield* Ref.get(ctx.lockHeld))) {
+      yield* skipWithoutLease("cycle-failure");
+      return;
+    }
+    yield* Ref.update(ctx.freshness, (f) => failStatusCycle(f, startedAtMs, failedAtMs, category));
+    yield* publishStatusHeartbeat(ctx, failedAtMs);
+  });
+
+/**
+ * Publish fresh status/prs/batches after a successful cycle. last_success_at advances only after all three puts
+ * succeed; a failed put records last_publish_failure and leaves the old last_success_at in place. The documents are
+ * separate PUTs, so this is not atomic: an interruption or failed put can leave earlier documents written, and an
+ * already-sent PUT cannot be retracted by interrupting this fiber. status.json is written last and only while the
+ * writer still holds a confirmed lease when publication starts.
+ */
+export const publishFreshCycle = (
+  ctx: StatusContext,
+  startedAtMs: number,
+  finishedAtMs: number,
+  fields: StatusFields,
+): Effect.Effect<boolean> =>
+  Effect.gen(function* () {
+    if (!(yield* Ref.get(ctx.lockHeld))) {
+      yield* skipWithoutLease("fresh-cycle");
+      return false;
+    }
+    const prev = yield* Ref.get(ctx.freshness);
+    const freshState: StatusFreshness = {
+      ...prev,
+      cycleStartedAtMs: startedAtMs,
+      cycleFinishedAtMs: finishedAtMs,
+      lastSuccessAtMs: finishedAtMs,
+      lastFailure: null,
+      lastPublishFailure: null,
+    };
+    const all = ctx.book.documents(fields, finishedAtMs) as Record<string, Record<string, unknown>>;
+    const statusDoc = {
+      ...(all["status.json"] ?? {}),
+      updated_at: new Date(finishedAtMs).toISOString(),
+      heartbeat_at: new Date(finishedAtMs).toISOString(),
+      ...statusFreshnessFields(freshState, finishedAtMs),
+    };
+    // Data documents go first: status.json never claims a fresh publish before prs/batches were written.
+    const docs: Record<string, unknown> = {};
+    if (all["prs.json"]) docs["prs.json"] = all["prs.json"];
+    if (all["batches.json"]) docs["batches.json"] = all["batches.json"];
+    docs["status.json"] = statusDoc;
+    return yield* ctx.publishDocs(docs).pipe(
+      Effect.as(true),
+      Effect.tap(() => Ref.set(ctx.freshness, freshState)),
+      Effect.tap(() => Ref.set(ctx.statusBase, statusDoc)),
+      Effect.catch((e) =>
+        Effect.gen(function* () {
+          const nowMs = yield* Clock.currentTimeMillis;
+          yield* logPublishFailed(e);
+          if (!(yield* Ref.get(ctx.lockHeld))) {
+            yield* skipWithoutLease("publish-failure");
+            return false;
+          }
+          yield* Ref.update(ctx.freshness, (f) => ({
+            ...f,
+            cycleStartedAtMs: startedAtMs,
+            cycleFinishedAtMs: finishedAtMs,
+            lastPublishFailure: { at: new Date(nowMs).toISOString(), error: PUBLIC_FAILURE.publish },
+          }));
+          yield* publishStatusHeartbeat(ctx, nowMs);
+          return false;
+        }),
+      ),
+    );
+  });
+
+/** Publish a start heartbeat, then refresh status.json every `every` while `work` runs; always stops the loop. */
+export const withStatusHeartbeat = <A, E, R>(
+  ctx: StatusContext,
+  work: Effect.Effect<A, E, R>,
+  every: Duration.Duration = STATUS_HEARTBEAT_EVERY,
+): Effect.Effect<A, E, R> =>
+  Effect.gen(function* () {
+    yield* publishStatusHeartbeat(ctx, yield* Clock.currentTimeMillis);
+    const fiber = yield* Effect.forkChild(
+      Effect.gen(function* () {
+        for (;;) {
+          yield* Effect.sleep(every);
+          yield* publishStatusHeartbeat(ctx, yield* Clock.currentTimeMillis);
+        }
+      }),
+    );
+    return yield* Effect.ensuring(work, Fiber.interrupt(fiber));
+  });
+
+/** Start a cycle, heartbeat while it runs, publish a failure heartbeat if it fails, and return its exit. */
+export const runMonitoredCycle = <A, E, R>(
+  ctx: StatusContext,
+  startedAtMs: number,
+  work: Effect.Effect<A, E, R>,
+  heartbeatEvery: Duration.Duration = STATUS_HEARTBEAT_EVERY,
+): Effect.Effect<Exit.Exit<A, E>, never, R> =>
+  Effect.gen(function* () {
+    yield* Ref.update(ctx.freshness, (f) => beginStatusCycle(f, startedAtMs));
+    const exit = yield* withStatusHeartbeat(ctx, Effect.exit(work), heartbeatEvery);
+    if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)) {
+      const category = publicFailureCategory(exit.cause);
+      const detail = causeSummary(exit.cause);
+      if (category === PUBLIC_FAILURE.lockLost || !(yield* Ref.get(ctx.lockHeld))) {
+        yield* Effect.logWarning("train.failure-status-skipped").pipe(
+          Effect.annotateLogs({ category, cause: detail, reason: "lock_not_held" }),
+        );
+      } else {
+        const failedAtMs = yield* Clock.currentTimeMillis;
+        yield* Effect.logWarning("train.cycle-failed").pipe(
+          Effect.annotateLogs({ category, cause: detail }),
+        );
+        yield* publishCycleFailure(ctx, startedAtMs, failedAtMs, category);
+      }
+    }
+    return exit;
+  });
+
+/** Retry a daemon pass after any non-interrupt failure, logging it and waiting a minute; interrupts pass through. */
+export const backoffPassFailures = <E, R>(
+  pass: Effect.Effect<void, E, R>,
+): Effect.Effect<void, E, R> =>
+  pass.pipe(
+    Effect.catchCauseIf(
+      (cause) => !Cause.hasInterruptsOnly(cause),
+      (cause) =>
+        Effect.logError("train.error", cause).pipe(
+          Effect.annotateLogs({ error: causeSummary(cause) }),
+          // A failed pass starts over: never retry faster than once a minute.
+          Effect.andThen(Effect.sleep(Duration.seconds(60))),
+        ),
+    ),
+  );
 
 export const runDaemon = (env: Record<string, string | undefined> = process.env) =>
   Effect.gen(function* () {
@@ -479,6 +884,15 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
       const state = yield* TrainDynamoState.Service;
       const train = yield* Train.Service;
 
+      const lockHeld = yield* Ref.make(false);
+      const statusCtx = yield* makeStatusContext({
+        book,
+        mode: cfg.mode,
+        publishDocs: (docs) =>
+          publish(cfg.statusBucket, docs).pipe(Effect.provideService(TrainAws.Service, aws)),
+        lockHeld,
+      });
+
       const startMs = yield* Clock.currentTimeMillis;
       const me = `${cfg.hostname}-${process.pid}-${startMs}`;
 
@@ -486,75 +900,75 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
       yield* Effect.logInfo("train.start").pipe(Effect.annotateLogs({ mode: cfg.mode, owner: me }));
 
       const onePass = Effect.gen(function* () {
+        const grantRequestedAtMs = yield* Clock.currentTimeMillis;
         const locked = yield* state.lock(me);
         if (!locked) {
+          yield* Ref.set(lockHeld, false);
           yield* Effect.logInfo("train.lock-wait");
           yield* state.status({ mode: cfg.mode, waiting: "lock held by another writer" });
           yield* Effect.sleep(Duration.seconds(30));
           return;
         }
-        // Renew the DynamoDB writer lease while a long scan or check batch is in flight; losing it stops the cycle.
-        const r = yield* withLockHeartbeat(state.lock(me), me, train.cycle());
-        const eligible = yield* train.eligibleCount();
-        const skips = yield* train.skipCounts();
-        const ghStats = yield* gh.stats();
+        const cycleStartedMs = yield* Clock.currentTimeMillis;
+        const lockedWork = Effect.gen(function* () {
+          const exit = yield* runMonitoredCycle(
+            statusCtx,
+            cycleStartedMs,
+            Effect.gen(function* () {
+              const r = yield* train.cycle();
+              const eligible = yield* train.eligibleCount();
+              const skips = yield* train.skipCounts();
+              const ghStats = yield* gh.stats();
 
-        yield* state.status({
-          mode: cfg.mode,
-          eligible,
-          skips,
-          last: { at: r.at, held: r.held, pushed: r.pushed?.prs.length ?? 0, dry_run: r.pushed?.dryRun, ms: r.ms },
-          graphql_remaining: ghStats.lastRate?.remaining,
+              yield* state.status({
+                mode: cfg.mode,
+                eligible,
+                skips,
+                last: { at: r.at, held: r.held, pushed: r.pushed?.prs.length ?? 0, dry_run: r.pushed?.dryRun, ms: r.ms },
+                graphql_remaining: ghStats.lastRate?.remaining,
+              });
+
+              const finishedMs = yield* Clock.currentTimeMillis;
+              for (const [num, v] of yield* train.verdicts()) {
+                const prev = book.prs.get(num);
+                if (!prev || prev.state === "eligible" || prev.state === "skipped") {
+                  book.set(num, v.ok ? { state: "eligible", head: v.headOid } : { state: "skipped", reason: v.skip }, finishedMs);
+                }
+              }
+              return { r, eligible, skips, finishedMs, graphqlRemaining: ghStats.lastRate?.remaining };
+            }),
+          );
+          if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause);
+          const { r, eligible, skips, finishedMs, graphqlRemaining } = exit.value;
+          const published = yield* publishFreshCycle(statusCtx, cycleStartedMs, finishedMs, {
+            mode: cfg.mode,
+            eligible,
+            skips,
+            graphqlRemaining,
+          });
+
+          yield* Effect.logInfo("train.cycle").pipe(
+            Effect.annotateLogs({
+              held: r.held,
+              candidates: r.candidates,
+              pushed: r.pushed?.prs.length ?? 0,
+              dropped: r.batch?.dropped.length ?? 0,
+              rebuilds: r.batch?.rebuilds ?? 0,
+              failures: r.batch?.failures?.slice(0, 12),
+              ms: r.ms,
+              points: r.graphqlPoints,
+              published,
+            }),
+          );
+
+          // Pushed or a full batch waiting: go again at once. Otherwise wait for a wake-up (long poll, 20 s).
+          const busy = (r.pushed && !r.pushed.dryRun) || r.candidates >= train.config.maxBatch;
+          yield* drainEvents(cfg.eventsQueueUrl, busy ? 0 : 20, yield* train.lastScanAt());
         });
-
-        const nowMs = yield* Clock.currentTimeMillis;
-        for (const [num, v] of yield* train.verdicts()) {
-          const prev = book.prs.get(num);
-          if (!prev || prev.state === "eligible" || prev.state === "skipped") {
-            book.set(num, v.ok ? { state: "eligible", head: v.headOid } : { state: "skipped", reason: v.skip }, nowMs);
-          }
-        }
-
-        const docs = book.documents(
-          { mode: cfg.mode, eligible, skips, graphqlRemaining: ghStats.lastRate?.remaining },
-          nowMs,
-        );
-        yield* publish(cfg.statusBucket, docs).pipe(
-          Effect.provideService(TrainAws.Service, aws),
-          Effect.catchTag(["TrainPublish.Error", "TrainAws.TransportError"], (e) =>
-            Effect.logWarning("train.publish-failed").pipe(
-              Effect.annotateLogs({ error: String(e).slice(0, 200) }),
-            ),
-          ),
-        );
-
-        yield* Effect.logInfo("train.cycle").pipe(
-          Effect.annotateLogs({
-            held: r.held,
-            candidates: r.candidates,
-            pushed: r.pushed?.prs.length ?? 0,
-            dropped: r.batch?.dropped.length ?? 0,
-            rebuilds: r.batch?.rebuilds ?? 0,
-            failures: r.batch?.failures?.slice(0, 12),
-            ms: r.ms,
-            points: r.graphqlPoints,
-          }),
-        );
-
-        // Pushed or a full batch waiting: go again at once. Otherwise wait for a wake-up (long poll, 20 s).
-        const busy = (r.pushed && !r.pushed.dryRun) || r.candidates >= train.config.maxBatch;
-        yield* drainEvents(cfg.eventsQueueUrl, busy ? 0 : 20, yield* train.lastScanAt());
-      }).pipe(
-        Effect.catchCauseIf(
-          (cause) => !Cause.hasInterruptsOnly(cause),
-          (cause) =>
-            Effect.logError("train.error", cause).pipe(
-              Effect.annotateLogs({ error: causeSummary(cause) }),
-              // A failed cycle starts its scan over: never retry faster than once a minute.
-              Effect.andThen(Effect.sleep(Duration.seconds(60))),
-            ),
-        ),
-      );
+        // Renew throughout the locked pass: initial status heartbeat, cycle, reads, publication and the event drain.
+        // Ownership is cleared when the pass ends, a renewal is refused, or renewals stay unconfirmed past the lease.
+        yield* withHeldLease(lockHeld, state.lock(me), me, lockedWork, { grantRequestedAtMs });
+      }).pipe(backoffPassFailures);
 
       yield* onePass.pipe(Effect.repeat(Schedule.forever));
     }).pipe(Effect.provide(appLayer));
