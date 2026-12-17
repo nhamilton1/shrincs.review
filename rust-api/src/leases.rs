@@ -384,6 +384,12 @@ pub struct Capability {
     pub tools: Vec<String>,
 }
 
+/// The code of a capability refusal reason: `track` or `tools`, with or without `: detail`.
+pub fn capability_reason_code(reason: &str) -> Option<&str> {
+    let code = reason.split_once(':').map_or(reason, |(code, _)| code);
+    matches!(code, "track" | "tools").then_some(code)
+}
+
 /// The stored profile, with the lists of a request's `profile` in place of its own.
 pub fn capability_of(p: &PersonRow, request: Option<&Value>) -> Capability {
     let stored = parse_object(&p.capability);
@@ -487,7 +493,10 @@ pub fn ineligible_with_agent(
         return no("probation");
     }
     if t.skill_track != "general" && !cap.tracks.contains(&t.skill_track) {
-        return no("track");
+        return Ok(Some(format!(
+            "track: {} is not in your capability.tracks (add it with PUT /api/v1/me/profile, or send a per-call \"profile\":{{\"tracks\":[\"{}\"]}}, protocol 3.6)",
+            t.skill_track, t.skill_track,
+        )));
     }
     let have: HashSet<String> = cap.tools.iter().map(|x| tool_key(x)).collect();
     let needed = parse_json_or(&t.tools, json!([]));
@@ -930,7 +939,7 @@ pub fn rank_candidates(ctx: &Ctx, p: &PersonRow, cap: &Capability, fams: &[Strin
         let parsed_agents: Vec<Value> = agents.iter().map(|a| parse_json(Some(a))).collect();
         let caller_agent = fams.first().map(|f| json!({ "model": f }));
         if let Some(why) = ineligible_with_agent(ctx, p, &t, cap, on_probation, false, &preload, caller_agent.as_ref(), Some(&parsed_agents))? {
-            exclude(&why);
+            exclude(capability_reason_code(&why).unwrap_or(&why));
             continue;
         }
         let deprioritized_review = review && is_deprioritized_review_task(ctx, &t);
@@ -1607,7 +1616,7 @@ fn check_pick(ctx: &Ctx, c: &Pick) -> Res {
     let on_probation = c.on_probation;
     let agent_val = c.agent.map(|a| Value::Object(a.clone()));
     if let Some(why) = ineligible_with_agent(ctx, p, t, &c.cap, on_probation, conflicted, &preload_eligibility(ctx, p.id)?, agent_val.as_ref(), None)?
-        && !(c.any_capability && matches!(why.as_str(), "track" | "tools"))
+        && !(c.any_capability && capability_reason_code(&why).is_some())
     {
         return fail(Category::NotEligible, why);
     }
@@ -1657,7 +1666,7 @@ fn named_task(ctx: &Ctx, id: &str) -> Res<TaskRow> {
 
 /// A track/tool gap a profile sent with the claim could fix. Dispatch keeps retrying only on `is_lost_race`.
 fn is_capability_refusal(e: &Error) -> bool {
-    matches!(e, Error::Api(e) if e.category == Category::NotEligible && matches!(e.reason.as_deref(), Some("track" | "tools")))
+    matches!(e, Error::Api(e) if e.category == Category::NotEligible && e.reason.as_deref().and_then(capability_reason_code).is_some())
 }
 
 /// The refusal `e`, with other tasks this person could take, when the one they named is gone.

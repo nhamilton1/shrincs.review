@@ -106,10 +106,59 @@ fn claimability_reports_missing_track_for_anonymous_and_signed_in_callers() {
     match claim_task(&ctx, 9_500_001, claim_body.as_object().unwrap(), "preflight-claim").unwrap_err() {
         Error::Api(e) => {
             assert_eq!(e.category, Category::NotEligible);
-            assert_eq!(e.reason.as_deref(), Some("track"));
+            let reason = e.reason.as_deref().expect("refusal reason");
+            assert!(reason.starts_with("track: "), "{reason}");
+            assert!(reason.contains("cryptography"), "{reason}");
+            assert!(reason.contains("PUT /api/v1/me/profile"), "{reason}");
+            assert!(reason.contains("per-call \"profile\""), "{reason}");
+            assert!(reason.contains("\"tracks\":[\"cryptography\"]"), "{reason}");
             let ids: Vec<&str> = e.alternatives.iter().map(|a| a["id"].as_str().unwrap()).collect();
             assert_eq!(ids, vec!["TASK-951002"]);
         }
         other => panic!("expected not-eligible, got {other:?}"),
     }
+
+    let claim = |task: &str, extra: Value| {
+        let mut body = claim_body.clone();
+        body["task"] = json!(task);
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        body.as_object().unwrap().clone()
+    };
+    // The same refusal applies to reserve and confirm with an agent but no matching profile.
+    let reserve_body = json!({ "task": "TASK-951001", "agent": claim_body["agent"] });
+    match shrincs_api::leases::reserve_task(&ctx, 9_500_001, reserve_body.as_object().unwrap()).unwrap_err() {
+        Error::Api(e) => {
+            assert_eq!(e.category, Category::NotEligible);
+            assert!(e.reason.as_deref().is_some_and(|r| r.starts_with("track: ") && r.contains("cryptography")), "{e:?}");
+        }
+        other => panic!("expected not-eligible, got {other:?}"),
+    }
+    // A browser reservation without an agent or profile still succeeds for the agent to fix at claim time.
+    let browser_body = json!({ "task": "TASK-951001" });
+    let browser_reserve = shrincs_api::leases::reserve_task(&ctx, 9_500_001, browser_body.as_object().unwrap()).unwrap();
+    let reservation_id = browser_reserve["reservation_id"].as_str().unwrap().to_owned();
+    let confirm_body = json!({ "reservation_id": reservation_id, "agent": claim_body["agent"] });
+    match shrincs_api::leases::confirm_reservation(&ctx, 9_500_001, confirm_body.as_object().unwrap(), "preflight-confirm").unwrap_err() {
+        Error::Api(e) => {
+            assert_eq!(e.category, Category::NotEligible);
+            assert!(e.reason.as_deref().is_some_and(|r| r.starts_with("track: ") && r.contains("cryptography")), "{e:?}");
+        }
+        other => panic!("expected not-eligible, got {other:?}"),
+    }
+    // The tools refusal keeps its code and alternatives on the same path.
+    let tools_body = claim("TASK-951003", json!({ "include_alternatives": true }));
+    match claim_task(&ctx, 9_500_001, &tools_body, "preflight-tools").unwrap_err() {
+        Error::Api(e) => {
+            assert_eq!(e.category, Category::NotEligible);
+            assert_eq!(e.reason.as_deref(), Some("tools"));
+            assert!(!e.alternatives.is_empty());
+        }
+        other => panic!("expected not-eligible, got {other:?}"),
+    }
+    // A per-call profile overrides the stored profile for claim.
+    let override_body = claim("TASK-951001", json!({ "profile": { "tracks": ["cryptography"] } }));
+    let packet = claim_task(&ctx, 9_500_001, &override_body, "preflight-override").unwrap();
+    assert_eq!(packet["lease"]["task"], "TASK-951001");
 }

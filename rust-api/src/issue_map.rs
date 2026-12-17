@@ -11,7 +11,7 @@ use crate::{
     context::Ctx, controls::{mode, paused_scopes}, db::Args, question_match::{QuestionMatchIndex, QuestionScope}, graveyard_mission::is_misalignment_task,
     guardrail::{guardrail_held_task_ids, held_from_agent, is_guardrail_held}, implementers::{is_focus_lab_task, is_focus_symposium_task}, js, latch::OneMaker,
     leases::{
-        ABANDONED_LEASE_SQL, Capability, EligibilityPreload, ORG_ADMIN_REFUSAL, allow_backlog_claim, blocking_obligations, capability_of, check_cooldown, claim_command, declined_tasks, dispatchable_tasks, duplicate_withheld,
+        ABANDONED_LEASE_SQL, Capability, EligibilityPreload, ORG_ADMIN_REFUSAL, allow_backlog_claim, blocking_obligations, capability_of, capability_reason_code, check_cooldown, claim_command, declined_tasks, dispatchable_tasks, duplicate_withheld,
         ineligible, ineligible_with_agent, is_counted_self_pick_task, is_directed, is_exclusive_lease_task, is_finding_kind, is_review_kind, open_review_slots_for, org_admin_entry, pick_cooldown,
         preflight, preload_eligibility, review_debt_withholds, seconds_left, tool_key,
     },
@@ -1479,8 +1479,9 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
             reasons.push("review-debt".into());
         }
         if let Some(why) = ineligible(ctx, &k.person, &row, cap, k.on_probation, k.conflicted, &k.preload)? {
-            let overridable = !caller.has_explicit_capability && (why == "tools" || why == "track");
-            note_capability_gap(&mut reasons, &mut override_reasons, &mut needs_profile_override, &why, overridable);
+            let code = capability_reason_code(&why);
+            let overridable = !caller.has_explicit_capability && code.is_some();
+            note_capability_gap(&mut reasons, &mut override_reasons, &mut needs_profile_override, code.unwrap_or(&why), overridable);
         }
     } else {
         // An anonymous caller with no filter still has no declared tools and only the always-eligible general track.
