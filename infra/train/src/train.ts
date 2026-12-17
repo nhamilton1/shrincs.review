@@ -651,16 +651,13 @@ export const layer = Layer.effect(
       );
     });
 
-    const addedPaths = Effect.fn("Train.addedPaths")(function* (batch: Batch) {
+    const addedPaths = (batch: Batch): Map<string, number> => {
       const out = new Map<string, number>();
-      let prev = batch.base;
       for (const e of batch.entries) {
-        const names = (yield* git.run(["diff", "--name-only", "-z", prev, e.commit])).stdout.split("\0").filter(Boolean);
-        for (const n of names) out.set(n, e.number);
-        prev = e.commit;
+        for (const n of e.paths) out.set(n, e.number);
       }
       return out;
-    });
+    };
 
     const buildChecked = Effect.fn("Train.buildChecked")(function* (
       base: string,
@@ -687,7 +684,7 @@ export const layer = Layer.effect(
         report.checks = result.steps.map((s) => ({ name: s.name, ok: s.ok, ms: s.ms }));
         if (result.ok) return Option.some(batch);
         report.rebuilds++;
-        const added = yield* addedPaths(batch);
+        const added = addedPaths(batch);
         const failedSteps = result.steps.filter((x) => !x.ok);
         (report.failures ??= []).push(...failedSteps.map((x) => `${x.name}: ${failureLine(x)}`));
         const named = new Map<number, string>();
