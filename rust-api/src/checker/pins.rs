@@ -19,8 +19,9 @@ static SUPPLEMENTARY_CITATIONS: LazyLock<Vec<SupplementaryCitation>> = LazyLock:
     serde_json::from_str(include_str!("../../../checker/src/pin-citations.json")).expect("checker/src/pin-citations.json")
 });
 
-/// Verified blobs omitted from a pin's own maps (issues #54672, #54673), matched by exact pin identity and path.
-/// Never replaces a listed path or changes whether a pin is treated as a whole-tree reference.
+/// Verified blobs omitted from a pin's own maps (issues #40686, #54672, #54673, #39365), matched by exact pin
+/// identity and path. May fill an omitted path or replace only a directory-level `unverified` entry; never replaces
+/// an explicit listed path or changes whether a pin is treated as a whole-tree reference.
 fn supplementary_blob(pin: &Value, path: &str) -> Option<&'static str> {
     let (key, repo, commit) = (
         pin.get("key").and_then(Value::as_str)?,
@@ -88,17 +89,20 @@ pub fn check_node_pin_citations(path: &str, baseline: Option<&str>, refs: &[&Val
         let written = js::text_of(blob);
         if let Some(file) = file {
             let has_paths = pin.paths().is_some_and(|p| !p.is_empty()) || !pin.same_commit_paths.is_empty();
-            let listed = if has_paths {
-                pin.paths().and_then(|paths| {
-                    // Directory entries (`dir/`, value `unverified`) cover every path below them.
-                    paths.get(file).or_else(|| paths.iter().find(|(dir, _)| dir.ends_with('/') && file.starts_with(dir.as_str())).map(|(_, v)| v))
-                })
+            let exact = if has_paths { pin.paths().and_then(|paths| paths.get(file)) } else { None };
+            // Directory entries (`dir/`, value `unverified`) cover every path below them.
+            let directory = if has_paths && exact.is_none() {
+                pin.paths().and_then(|paths| paths.iter().find(|(dir, _)| dir.ends_with('/') && file.starts_with(dir.as_str())).map(|(_, v)| v))
             } else {
                 None
             };
-            let recorded = listed.map(|v| js::text_of(Some(v)))
+            let mut recorded = exact.or(directory).map(|v| js::text_of(Some(v)))
                 .or_else(|| if has_paths { pin.same_commit_paths.get(file).map(|b| b.into()) } else { None });
-            let recorded = recorded.or_else(|| supplementary_blob(&pin.data, file).map(Cow::Borrowed));
+            if recorded.is_none() || (directory.is_some() && recorded.as_deref() == Some("unverified")) {
+                if let Some(verified) = supplementary_blob(&pin.data, file) {
+                    recorded = Some(Cow::Borrowed(verified));
+                }
+            }
             match recorded.as_deref() {
                 None if has_paths => issues.push(err(path, "pin.path-unknown", format!("{at}: path {file} is not listed in {id}"))),
                 None if blob.is_some() => {
@@ -138,6 +142,11 @@ mod tests {
     const FLOCK_COMMIT: &str = "246f2559e7447f2471f5b0cddfb625232b7ce00d";
     const SHRINCS_RS: &str = "08661ffe45bae8db197291797ce9e998eda3f622";
     const TRACE_RS: &str = "6631d3c8470292f8afeb9ffa1a84b03da745ee39";
+    const LIB_REPO: &str = "SHRINCS/libshrincs";
+    const LIB_MAIN: &str = "e33b4a62a686330f68b043e1c75ff70deeb8db71";
+    const LIB_FULL: &str = "8d3798fe60f03e12ad71669e55e1e993d7737029";
+    const DECL_AWK: &str = "f892433550476735600e45881ef055e6a5f79fbe";
+    const AUDIT_TEST: &str = "acf0e5d576322d940ee55380b26d70c51b82a820";
 
     fn pin(id: &str, key: &str, repo: &str, commit: &str, paths: Value) -> Value {
         json!({ "id": id, "key": key, "repo": repo, "commit": commit, "paths": paths })
@@ -223,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn original_verified_blobs_and_directory_entries_are_not_overridden() {
+    fn original_verified_blobs_and_explicit_unverified_entries_are_not_overridden() {
         let other = "a".repeat(40);
         let listed = net_pin(json!({ "src/rpc/util.cpp": other.as_str() }));
         assert!(check(std::slice::from_ref(&listed), &[
@@ -236,9 +245,71 @@ mod tests {
         assert_eq!(check(&[unverified], &[
             json!({ "pin": "PIN-R4-net-node", "path": "src/rpc/util.cpp", "blob": UTIL_CPP }),
         ]).iter().map(String::as_str).collect::<Vec<_>>(), ["flag:pin.blob-unverified"]);
+    }
+
+    #[test]
+    fn directory_unverified_resolves_only_exact_supplementary_paths() {
         let directory = net_pin(json!({ "src/": "unverified" }));
-        assert_eq!(check(&[directory], &[
+        assert!(check(std::slice::from_ref(&directory), &[
             json!({ "pin": "PIN-R4-net-node", "path": "src/rpc/util.cpp", "blob": UTIL_CPP }),
+        ]).is_empty());
+        assert_eq!(check(&[directory], &[
+            json!({ "pin": "PIN-R4-net-node", "path": "src/other.cpp", "blob": UTIL_CPP }),
+        ]).iter().map(String::as_str).collect::<Vec<_>>(), ["flag:pin.blob-unverified"]);
+    }
+
+    #[test]
+    fn libshrincs_audit_paths_verify_with_exact_pin_identity() {
+        let lib = pin("PIN-R4-libshrincs", "libshrincs", LIB_REPO, LIB_MAIN, json!({
+            "proof/audit/check.sh": "a".repeat(40),
+        }));
+        assert!(check(&[lib], &[
+            json!({ "pin": "PIN-R4-libshrincs", "path": "proof/audit/declarations.awk", "blob": DECL_AWK }),
+            json!({ "pin": "PIN-R4-libshrincs", "path": "proof/audit/test.sh", "blob": AUDIT_TEST }),
+        ]).is_empty());
+        let lib = pin("PIN-R4-libshrincs", "libshrincs", LIB_REPO, LIB_MAIN, json!({}));
+        assert_eq!(check(&[lib], &[
+            json!({ "pin": "PIN-R4-libshrincs", "path": "proof/audit/declarations.awk", "blob": AUDIT_TEST }),
+        ]).iter().map(String::as_str).collect::<Vec<_>>(), ["error:pin.blob-mismatch"]);
+        let other_commit = "f".repeat(40);
+        let other_commit = pin("PIN-R4-libshrincs", "libshrincs", LIB_REPO, other_commit.as_str(), json!({
+            "proof/audit/check.sh": "a".repeat(40),
+        }));
+        assert_eq!(check(&[other_commit], &[
+            json!({ "pin": "PIN-R4-libshrincs", "path": "proof/audit/declarations.awk", "blob": DECL_AWK }),
+        ]).iter().map(String::as_str).collect::<Vec<_>>(), ["error:pin.path-unknown"]);
+    }
+
+    #[test]
+    fn full_ssprove_directory_verifies_only_exact_pinned_paths() {
+        let full = pin("PIN-R4-libshrincs-full", "libshrincs-full", LIB_REPO, LIB_FULL, json!({
+            "proof/internal/ssprove/": "unverified",
+        }));
+        assert!(check(std::slice::from_ref(&full), &[
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "proof/internal/ssprove/fxmss/leaf/chain_pre/reduction.v", "blob": "d68159d4d29f167be49c69c03c14ff32367b1670" }),
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "proof/internal/ssprove/fxmss/theorem.v", "blob": "081ee5e110f0844bff59a243c5ce9a1c3ad1a829" }),
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "proof/internal/ssprove/wots/scheme.v", "blob": "8472f55f3ae6000db4dd458df0e92fd1d029b7fe" }),
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "proof/internal/ssprove/rom/dspr_instances.v", "blob": "edc900f4788c916b7ccb91176e89982961d983be" }),
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "proof/internal/ssprove/lib/chain/core.v", "blob": "0b877d256c7e4940836b4dd9baf338debcd760d3" }),
+        ]).is_empty());
+        assert_eq!(check(std::slice::from_ref(&full), &[
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "proof/internal/ssprove/not-listed.v", "blob": "f".repeat(40) }),
+        ]).iter().map(String::as_str).collect::<Vec<_>>(), ["flag:pin.blob-unverified"]);
+        assert_eq!(check(&[full], &[
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "proof/internal/ssprove/fxmss/theorem.v", "blob": "f".repeat(40) }),
+        ]).iter().map(String::as_str).collect::<Vec<_>>(), ["error:pin.blob-mismatch"]);
+        let explicit = pin("PIN-R4-libshrincs-full", "libshrincs-full", LIB_REPO, LIB_FULL, json!({
+            "proof/internal/ssprove/fxmss/theorem.v": "unverified",
+        }));
+        assert_eq!(check(&[explicit], &[
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "proof/internal/ssprove/fxmss/theorem.v", "blob": "081ee5e110f0844bff59a243c5ce9a1c3ad1a829" }),
+        ]).iter().map(String::as_str).collect::<Vec<_>>(), ["flag:pin.blob-unverified"]);
+        let other_commit = "f".repeat(40);
+        let other_commit = pin("PIN-R4-libshrincs-full", "libshrincs-full", LIB_REPO, other_commit.as_str(), json!({
+            "proof/internal/ssprove/": "unverified",
+        }));
+        assert_eq!(check(&[other_commit], &[
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "proof/internal/ssprove/fxmss/theorem.v", "blob": "081ee5e110f0844bff59a243c5ce9a1c3ad1a829" }),
         ]).iter().map(String::as_str).collect::<Vec<_>>(), ["flag:pin.blob-unverified"]);
     }
 }

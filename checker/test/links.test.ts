@@ -186,7 +186,7 @@ describe("supplementary pin citation fallback (issues #54672, #54673)", () => {
     ])).toEqual(["error:pin.path-unknown", "error:pin.path-unknown"]);
   });
 
-  it("never overrides blobs or directory entries already present in the original maps", () => {
+  it("never overrides explicit blobs or explicit unverified paths, and fills only exact supplementary paths under unverified directories", () => {
     const listed = netPin({ "src/rpc/util.cpp": OTHER });
     expect(check([listed], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: OTHER }])).toEqual([]);
     expect(check([listed], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: UTIL_CPP }]))
@@ -195,8 +195,62 @@ describe("supplementary pin citation fallback (issues #54672, #54673)", () => {
     expect(check([unverified], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: UTIL_CPP }]))
       .toEqual(["flag:pin.blob-unverified"]);
     const directory = netPin({ "src/": "unverified" });
-    expect(check([directory], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: UTIL_CPP }]))
+    expect(check([directory], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: UTIL_CPP }])).toEqual([]);
+    expect(check([directory], [{ pin: "PIN-R4-net-node", path: "src/other.cpp", blob: UTIL_CPP }]))
       .toEqual(["flag:pin.blob-unverified"]);
+  });
+
+  const LIB_MAIN = "e33b4a62a686330f68b043e1c75ff70deeb8db71";
+  const LIB_FULL = "8d3798fe60f03e12ad71669e55e1e993d7737029";
+  const DECL_AWK = "f892433550476735600e45881ef055e6a5f79fbe";
+  const AUDIT_TEST = "acf0e5d576322d940ee55380b26d70c51b82a820";
+  const libPin = (paths: Record<string, string> = {}, extra: Partial<PinFrontMatter> = {}) =>
+    pinRec("libshrincs", { id: "PIN-R4-libshrincs", baseline: "R4", repo: "SHRINCS/libshrincs", commit: LIB_MAIN, paths, ...extra });
+  const fullPin = (paths: Record<string, string> = {}, extra: Partial<PinFrontMatter> = {}) =>
+    pinRec("libshrincs-full", { id: "PIN-R4-libshrincs-full", baseline: "R4", repo: "SHRINCS/libshrincs", commit: LIB_FULL, paths, ...extra });
+
+  it("verifies the two task-named libshrincs audit paths with exact key, repo, commit and path (#40686)", () => {
+    expect(check([libPin({ "proof/audit/check.sh": OTHER })], [
+      { pin: "PIN-R4-libshrincs", path: "proof/audit/declarations.awk", blob: DECL_AWK },
+      { pin: "PIN-R4-libshrincs", path: "proof/audit/test.sh", blob: AUDIT_TEST },
+    ])).toEqual([]);
+    expect(check([libPin()], [
+      { pin: "PIN-R4-libshrincs", path: "proof/audit/declarations.awk", blob: AUDIT_TEST },
+    ])).toEqual(["error:pin.blob-mismatch"]);
+    expect(check([libPin({ "proof/audit/check.sh": OTHER }, { commit: "f".repeat(40) })], [
+      { pin: "PIN-R4-libshrincs", path: "proof/audit/declarations.awk", blob: DECL_AWK },
+    ])).toEqual(["error:pin.path-unknown"]);
+  });
+
+  it("verifies proof/internal/ssprove/ paths only for exact pinned entries while an unverified directory remains a flag (#39365)", () => {
+    const pin = fullPin({ "proof/internal/ssprove/": "unverified" });
+    expect(check([pin], [
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/fxmss/leaf/chain_pre/reduction.v", blob: "d68159d4d29f167be49c69c03c14ff32367b1670" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/fxmss/theorem.v", blob: "081ee5e110f0844bff59a243c5ce9a1c3ad1a829" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/wots/scheme.v", blob: "8472f55f3ae6000db4dd458df0e92fd1d029b7fe" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/wots/hop/grind.v", blob: "61ac9391baaf8ad1b5b5f84215583b498fc26870" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/rom/dspr_instances.v", blob: "edc900f4788c916b7ccb91176e89982961d983be" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/lib/chain/core.v", blob: "0b877d256c7e4940836b4dd9baf338debcd760d3" },
+    ])).toEqual([]);
+    expect(check([pin], [
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/fxmss/theorem.v", blob: "f".repeat(40) },
+    ])).toEqual(["error:pin.blob-mismatch"]);
+    expect(check([pin], [
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/not-listed.v", blob: "f".repeat(40) },
+    ])).toEqual(["flag:pin.blob-unverified"]);
+    const explicit = fullPin({ "proof/internal/ssprove/fxmss/theorem.v": "unverified" });
+    expect(check([explicit], [
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/fxmss/theorem.v", blob: "081ee5e110f0844bff59a243c5ce9a1c3ad1a829" },
+    ])).toEqual(["flag:pin.blob-unverified"]);
+    for (const extra of [
+      { commit: "f".repeat(40) },
+      { key: "other-key" },
+      { repo: "other/libshrincs" },
+    ] satisfies Partial<PinFrontMatter>[]) {
+      expect(check([fullPin({ "proof/internal/ssprove/": "unverified" }, extra)], [
+        { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/fxmss/theorem.v", blob: "081ee5e110f0844bff59a243c5ce9a1c3ad1a829" },
+      ])).toEqual(["flag:pin.blob-unverified"]);
+    }
   });
 });
 

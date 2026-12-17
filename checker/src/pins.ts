@@ -16,8 +16,9 @@ interface SupplementaryCitation {
 const SUPPLEMENTARY_CITATIONS: readonly SupplementaryCitation[] = supplementary;
 
 /**
- * Verified blobs omitted from a pin's own maps (issues #54672, #54673), matched by exact pin identity and path.
- * Never replaces a listed path or changes whether a pin is treated as a whole-tree reference.
+ * Verified blobs omitted from a pin's own maps (issues #40686, #54672, #54673, #39365), matched by exact pin
+ * identity and path. May fill an omitted path or replace only a directory-level `unverified` entry; never replaces
+ * an explicit listed path or changes whether a pin is treated as a whole-tree reference.
  */
 function supplementaryBlob(pin: PinFrontMatter, path: string): string | undefined {
   return SUPPLEMENTARY_CITATIONS.find(
@@ -85,15 +86,24 @@ export function checkNodePinCitations(path: string, baseline: string | undefined
     }
     if (typeof ref.path === "string") {
       let recorded = hasPaths && Object.hasOwn(paths, ref.path) ? paths[ref.path] : undefined;
+      let directoryUnverified = false;
       // Directory entries (`dir/`, value `unverified`) cover every path below them.
       if (hasPaths && recorded === undefined && dirKeys.length > 0) {
         const dir = dirKeys.find((k) => ref.path.startsWith(k));
-        if (dir !== undefined && Object.hasOwn(paths, dir)) recorded = paths[dir];
+        if (dir !== undefined && Object.hasOwn(paths, dir)) {
+          recorded = paths[dir];
+          directoryUnverified = true;
+        }
       }
       if (hasPaths && recorded === undefined && Object.hasOwn(sameCommitPaths, ref.path)) {
         recorded = sameCommitPaths[ref.path];
       }
-      if (recorded === undefined) recorded = supplementaryBlob(pin, ref.path);
+      if (recorded === undefined) {
+        recorded = supplementaryBlob(pin, ref.path);
+      } else if (directoryUnverified && recorded === "unverified") {
+        const verified = supplementaryBlob(pin, ref.path);
+        if (verified !== undefined) recorded = verified;
+      }
       if (recorded === undefined) {
         if (hasPaths) {
           issues.push(err(path, "pin.path-unknown", `${where}: path ${ref.path} is not listed in ${ref.pin}`));

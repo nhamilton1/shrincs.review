@@ -90,6 +90,26 @@ describe("baseline R4 (ADR 0046 — libshrincs primary cross-review target)", ()
     expect(check("6631d3c8470292f8afeb9ffa1a84b03da745ee39")).toMatchObject([{ rule: "pin.blob-mismatch" }]);
   });
 
+  it("resolves missing libshrincs audit blobs and pinned proof/internal/ssprove blobs (issues 40686, 39365)", () => {
+    const map = buildPinMap(pins.map((p) => p.data));
+    expect(checkNodePinCitations("graveyard/GRV-045243.md", "R4", [
+      { pin: "PIN-R4-libshrincs", path: "proof/audit/declarations.awk", blob: "f892433550476735600e45881ef055e6a5f79fbe" },
+      { pin: "PIN-R4-libshrincs", path: "proof/audit/test.sh", blob: "acf0e5d576322d940ee55380b26d70c51b82a820" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/fxmss/leaf/chain_pre/reduction.v", blob: "d68159d4d29f167be49c69c03c14ff32367b1670" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/fxmss/theorem.v", blob: "081ee5e110f0844bff59a243c5ce9a1c3ad1a829" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/wots/scheme.v", blob: "8472f55f3ae6000db4dd458df0e92fd1d029b7fe" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/wots/hop/grind.v", blob: "61ac9391baaf8ad1b5b5f84215583b498fc26870" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/rom/dspr_instances.v", blob: "edc900f4788c916b7ccb91176e89982961d983be" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/lib/chain/core.v", blob: "0b877d256c7e4940836b4dd9baf338debcd760d3" },
+    ], map)).toEqual([]);
+    expect(checkNodePinCitations("graveyard/GRV-045243.md", "R4", [
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/fxmss/theorem.v", blob: "f".repeat(40) },
+    ], map)).toMatchObject([{ rule: "pin.blob-mismatch" }]);
+    expect(checkNodePinCitations("graveyard/GRV-045243.md", "R4", [
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/not-listed.v", blob: "f".repeat(40) },
+    ], map)).toMatchObject([{ rule: "pin.blob-unverified" }]);
+  });
+
   it("publishes a valid 12-commit spec-version map including 4fe68e3 for PIN-R4-libshrincs-full and aba7b30 for R3/R4 drafting head", () => {
     const sv = JSON.parse(readFileSync(join(root, "baseline/R4/spec-versions.json"), "utf8")) as {
       chain: { commit: string; used_by: string[]; commits_to_next: number | null; commits_behind_r1: number }[];
