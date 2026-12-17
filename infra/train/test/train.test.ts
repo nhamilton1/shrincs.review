@@ -960,4 +960,50 @@ describe("Train.cycle (ADR 5098)", () => {
     // Only 2 checks.run calls (initial 2-PR batch + rebuilt 1-PR batch); no solo recheck of PR 2.
     expect(calls).toBe(2);
   });
+
+  it("drops main-proven follow-up.duplicate and prior-work.citation-required failures without solo checks", async () => {
+    setup([1, 2, 3, 4]);
+    let calls = 0;
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) => Effect.sync(() => {
+          calls++;
+          if (batch.entries.length === 4) {
+            return {
+              ok: false,
+              steps: [{
+                name: "validate" as const,
+                ok: false,
+                code: 1,
+                ms: 1,
+                tail: [
+                  "error reviews/REV-000002.md: [follow-up.duplicate] follow_ups[0] (LEAD-auto-REV-000002-1) duplicates LEAD-auto-GRV-050001-1; link to it in your notes instead",
+                  "error reviews/REV-000003.md: [prior-work.citation-required] target IMP-ext-fiat-crypto already has prior swarm records (GRV-049975); cite at least one",
+                  "error reviews/REV-000004.md: [follow-up.duplicate] follow_ups[0] (LEAD-auto-REV-000004-1) duplicates LEAD-auto-REV-000001-1; link to it in your notes instead",
+                ].join("\n"),
+              }],
+            };
+          }
+          return passOutcome;
+        }),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2), pull(3), pull(4)]), { checks: checksLayer });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r.pushed?.prs).toEqual([1]);
+    // PR 2 (dup on main) and PR 3 (prior-work on main) dropped directly; PR 4 (intra-batch dup with PR 1) deferred.
+    expect((r.batch?.dropped ?? []).map((d) => ({ number: d.number, reason: d.reason }))).toEqual([
+      { number: 2, reason: "checks-failed" },
+      { number: 3, reason: "checks-failed" },
+    ]);
+    // Exactly 2 checks.run calls (initial 4-PR batch + rebuilt 1-PR batch): ZERO solo rechecks!
+    expect(calls).toBe(2);
+  });
 });
