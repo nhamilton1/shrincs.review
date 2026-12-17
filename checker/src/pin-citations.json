@@ -4373,5 +4373,33 @@
       "commit": "8d3798fe60f03e12ad71669e55e1e993d7737029",
       "path": "proof/internal/ssprove/wots/theorem.v",
       "blob": "d10362b40f32e25b8300ced3956307bea0712201"
+    },
+    {
+      "key": "libshrincs-full",
+      "repo": "SHRINCS/libshrincs",
+      "commit": "8d3798fe60f03e12ad71669e55e1e993d7737029",
+      "path": "proof/audit/check.sh",
+      "blob": "c4a83d195542692803df1045d1b24eb4627b772e"
+    },
+    {
+      "key": "libshrincs-full",
+      "repo": "SHRINCS/libshrincs",
+      "commit": "8d3798fe60f03e12ad71669e55e1e993d7737029",
+      "path": "proof/audit/declarations.awk",
+      "blob": "e42e5260b200a6de093784cdf9b26733a2b1cf38"
+    },
+    {
+      "key": "libshrincs-tutorial",
+      "repo": "SHRINCS/libshrincs",
+      "commit": "0c572e747430af5a4fa7ddd7d3089fdffeb59d7d",
+      "path": "proof/ssprove/lib/games/smud.v",
+      "blob": "842f23d4d807a96c4f24bd6e2953465a367b57ce"
+    },
+    {
+      "key": "libshrincs",
+      "repo": "SHRINCS/libshrincs",
+      "commit": "e33b4a62a686330f68b043e1c75ff70deeb8db71",
+      "path": "test/spec/kat_to_v.awk",
+      "blob": "fda1b80cd0bb5d1f733baf094a7f617cd3b3b484"
     }
 ]
