@@ -39,8 +39,9 @@ export function checkRequest(raw: string, workDir: string): Result.Result<Valida
     }
     const root = resolve(workDir);
     const tree = resolve(r.tree);
-    if (dirname(tree) !== root || !/^batch-[0-9a-f]{12}$/.test(tree.slice(root.length + 1))) {
-      return yield* Result.fail(new CheckerRequestError({ message: "tree must be WORK_DIR/batch-<sha12>" }));
+    const name = tree.slice(root.length + 1);
+    if (dirname(tree) !== root || !/^(?:batch-[0-9a-f]{12}|batch-current)$/.test(name)) {
+      return yield* Result.fail(new CheckerRequestError({ message: "tree must be WORK_DIR/batch-<sha12> or WORK_DIR/batch-current" }));
     }
     if (!existsSync(tree) || !statSync(tree).isDirectory()) {
       return yield* Result.fail(new CheckerRequestError({ message: "tree does not exist" }));
@@ -116,5 +117,10 @@ const checkerEnvConfig = Config.all({
 
 if (process.argv[1] && /(?:checker-main\.ts|checker\.js)$/.test(process.argv[1])) {
   const { socket, workDir } = Effect.runSync(checkerEnvConfig);
-  serve(socket, workDir, process.env as Record<string, string>);
+  const childEnv: Record<string, string> = { ...(process.env as Record<string, string>) };
+  if (childEnv.SHRINCS_VALIDATE_CACHE === undefined && childEnv.HOME) {
+    childEnv.SHRINCS_VALIDATE_CACHE = "1";
+    childEnv.SHRINCS_VALIDATE_CACHE_DIR ??= resolve(childEnv.HOME, "validate-cache");
+  }
+  serve(socket, workDir, childEnv);
 }

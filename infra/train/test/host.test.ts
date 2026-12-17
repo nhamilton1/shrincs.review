@@ -255,7 +255,10 @@ describe("host helpers (ADR 5098)", () => {
   it("checker accepts only WORK_DIR/batch-<sha12> trees and its own context file", () => {
     const work = join(dir, "work");
     mkdirSync(join(work, "batch-0123456789ab"), { recursive: true });
+    mkdirSync(join(work, "batch-current"), { recursive: true });
     const ok = checkRequest(JSON.stringify({ tree: join(work, "batch-0123456789ab"), context: join(work, "implementer-context.json") }), work);
+    const okCurrent = checkRequest(JSON.stringify({ tree: join(work, "batch-current"), context: join(work, "implementer-context.json") }), work);
+    expect(Result.isSuccess(okCurrent)).toBe(true);
     expect(Result.isSuccess(ok)).toBe(true);
     if (Result.isSuccess(ok)) {
       expect(ok.success).toMatchObject({ context: join(work, "implementer-context.json") });

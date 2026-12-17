@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Effect from "effect/Effect";
 import { afterAll, describe, expect, it } from "vitest";
-import { materialize } from "../src/workspace.ts";
+import { materialize, materializeIncremental } from "../src/workspace.ts";
 
 const root = mkdtempSync(join(tmpdir(), "train-workspace-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -59,5 +59,48 @@ describe("materialize", () => {
   it("fails when git is cut off even though tar exits 0", async () => {
     const err = await run(tip, join(root, "cut-off"), withTar("bin-cut", "exit 0"));
     expect(err).toMatchObject({ operation: "git-archive" });
+  });
+});
+
+describe("materializeIncremental", () => {
+  it("updates added, modified, and deleted files in place while preserving unchanged inodes", async () => {
+    const dir = join(root, "inc");
+    const r1 = await Effect.runPromise(materializeIncremental(repo, tip, dir, { dir: deps }, ["package.json"], env));
+    expect(r1.incremental).toBe(false);
+    const bigInoBefore = lstatSync(join(dir, "big.txt")).ino;
+
+    // Commit 2: add a file and modify package.json
+    writeFileSync(join(repo, "graveyard.md"), "v1\n");
+    writeFileSync(join(repo, "package.json"), "{\"v\":1}\n");
+    sh("add", "-A");
+    sh("commit", "-qm", "add");
+    const tip2 = sh("rev-parse", "HEAD");
+
+    const r2 = await Effect.runPromise(materializeIncremental(repo, tip2, dir, { dir: deps }, ["package.json"], env));
+    expect(r2).toEqual({ incremental: true, changed: 2 });
+    expect(readFileSync(join(dir, "graveyard.md"), "utf8")).toBe("v1\n");
+    expect(readFileSync(join(dir, "package.json"), "utf8")).toBe("{\"v\":1}\n");
+    expect(lstatSync(join(dir, "big.txt")).ino).toBe(bigInoBefore);
+
+    // Same commit is a zero-work no-op
+    const rSame = await Effect.runPromise(materializeIncremental(repo, tip2, dir, { dir: deps }, ["package.json"], env));
+    expect(rSame).toEqual({ incremental: true, changed: 0 });
+
+    // Commit 3: delete the added file
+    rmSync(join(repo, "graveyard.md"));
+    sh("add", "-A");
+    sh("commit", "-qm", "del");
+    const tip3 = sh("rev-parse", "HEAD");
+
+    const r3 = await Effect.runPromise(materializeIncremental(repo, tip3, dir, { dir: deps }, ["package.json"], env));
+    expect(r3).toEqual({ incremental: true, changed: 1 });
+    expect(existsSync(join(dir, "graveyard.md"))).toBe(false);
+    expect(lstatSync(join(dir, "big.txt")).ino).toBe(bigInoBefore);
+
+    // Missing state file falls back cleanly to a full materialize
+    rmSync(`${dir}.state.json`, { force: true });
+    const r4 = await Effect.runPromise(materializeIncremental(repo, tip3, dir, { dir: deps }, ["package.json"], env));
+    expect(r4.incremental).toBe(false);
+    expect(existsSync(join(dir, "big.txt"))).toBe(true);
   });
 });

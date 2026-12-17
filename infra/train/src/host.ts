@@ -2,7 +2,7 @@
 // Configuration is /etc/shrincs/train.env (infra/train-host/README.md). GitHub tokens come from broker-train, the
 // merge-group verdict from hygiene, the checks from the checker over a Unix socket (it has no network). State goes to
 // DynamoDB: a single-writer lock, per-PR states and the cycle history the status API reads.
-import { chmodSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import * as Cause from "effect/Cause";
@@ -40,7 +40,7 @@ import {
   type PrRecordState,
   type VerdictDecision,
 } from "./train.ts";
-import { ensureDeps, manifestPaths, materialize } from "./workspace.ts";
+import { ensureDeps, manifestPaths, materializeIncremental } from "./workspace.ts";
 
 const RepoSlug = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/));
 const PositiveIntFromString = Schema.FiniteFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1));
@@ -832,16 +832,11 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
                 const d = yield* ensureDeps(batch.tip, deps, env).pipe(
                   Effect.provideService(TrainGit.Service, git),
                 );
-                const tree = join(cfg.workDir, `batch-${batch.tip.slice(0, 12)}`);
-                // Register cleanup before materializing so a partial or interrupted extraction never leaks on disk.
-                yield* Effect.acquireRelease(
-                  Effect.succeed(tree),
-                  (dir) => Effect.sync(() => rmSync(dir, { recursive: true, force: true })),
-                );
+                const tree = join(cfg.workDir, "batch-current");
                 const manifests = yield* manifestPaths(batch.tip).pipe(
                   Effect.provideService(TrainGit.Service, git),
                 );
-                yield* materialize(cfg.mirrorDir, batch.tip, tree, d, manifests, env);
+                yield* materializeIncremental(cfg.mirrorDir, batch.tip, tree, d, manifests, env);
                 const ctx = yield* fetchContextIndex(cfg.taskApiBase, contextFile, cfg.httpsProxy);
                 return yield* askChecker(cfg.checkerSocket, { tree, context: ctx });
               }),

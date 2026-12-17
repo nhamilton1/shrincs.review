@@ -21,6 +21,8 @@ Environment=HOME=/var/lib/shrincs-validate
 Environment=CHECKER_SOCKET=/run/shrincs-train/checker.sock
 Environment=WORK_DIR=/var/lib/shrincs-train/work
 Environment=NODE_ENV=test
+Environment=SHRINCS_VALIDATE_CACHE=1
+Environment=SHRINCS_VALIDATE_CACHE_DIR=/var/lib/shrincs-validate/validate-cache
 ExecStart=/opt/shrincs-train/current/bin/bun /opt/shrincs-train/current/app/checker.js
 Restart=always
 RestartSec=2
