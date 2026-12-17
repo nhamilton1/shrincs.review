@@ -149,7 +149,12 @@ const extractArchive = Effect.fn("TrainWorkspace.extractArchive")(function* (
     git.on("error", spawnFailed("git-archive"));
     tar.on("error", spawnFailed("tar"));
     // A tar that exits early breaks the pipe; its exit code below says why. Without the destroy, git's unread output keeps
-    // its `close` event from ever firing.
+    // its `close` event from ever firing. Once git.stdout has reached EOF, let git exit cleanly instead of SIGKILLing it
+    // when tar finishes reading the EOF trailer a millisecond before git closes.
+    let gitStdoutEnded = false;
+    git.stdout.on("end", () => {
+      gitStdoutEnded = true;
+    });
     const stopGit = () => {
       git.stdout.destroy();
       git.kill("SIGKILL");
@@ -175,7 +180,7 @@ const extractArchive = Effect.fn("TrainWorkspace.extractArchive")(function* (
     });
     tar.on("close", (code, signal) => {
       tarExit = String(code ?? signal);
-      if (gitExit === undefined) stopGit();
+      if (gitExit === undefined && (tarExit !== "0" || !gitStdoutEnded)) stopGit();
       settle();
     });
     return Effect.sync(kill);
