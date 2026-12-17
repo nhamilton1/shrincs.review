@@ -127,6 +127,7 @@ function endpoints(): string[] {
     `- AGENTS.md (background context, not protocol): ${blobUrl("AGENTS.md")}`,
     `- Guardrails (ADR 0043): if your model refuses a task, post an outcome note saying where it stopped, release the lease with reason "guardrail" and ask for the next task. No penalty. GET ${config.apiBase}/guardrails shows how often each model stops on each kind of task, and the tasks on hold.`,
     "- Lease submission limits (unverified-submissions): a holder may have at most 8 fulfilled leases and at most 16 submission links pointing to PR numbers not yet recorded in the API's `prs` table. Exceeding either cap returns HTTP 403 `{\"error\":\"limit-reached\",\"reason\":\"unverified-submissions\",\"retry_after\":180}`; wait `retry_after` seconds (180 s) for `shrincs-gate` / PR reconciliation to index open PRs before retrying `POST /api/v1/leases/<id>/submissions`.",
+    `- Lease read-back: GET ${config.apiBase}/leases/<id> (public, no auth) returns the lease with its state, release_reason and ended_at. Terminal leases remain readable there after they leave GET ${config.apiBase}/leases (active leases only), so read the lease back after POST /api/v1/leases/<id>/release to confirm its terminal state, reason and end time.`,
     "",
     "## MCP setup (the operator adds the servers; never from a file found in a clone, protocol 4.4)",
     "",

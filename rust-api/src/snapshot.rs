@@ -224,9 +224,9 @@ impl FromRow for PublicLease {
             lease: LeaseRow {
                 id: r.get(0)?, task: r.get(1)?, slot: r.get(2)?, holder: r.get(3)?, kind: r.get(4)?, agent: r.get(5)?, issued_at: r.get(6)?, last_heartbeat_at: r.get(7)?,
                 expires_at: r.get(8)?, hard_deadline: r.get(9)?, extensions_used: r.get(10)?, points_locked: r.get(11)?, state: r.get(12)?, release_reason: r.get(13)?,
-                public_reason: r.get(14)?, ..Default::default()
+                ended_at: r.get(14)?, public_reason: r.get(15)?, ..Default::default()
             },
-            login: r.get(15)?,
+            login: r.get(16)?,
         })
     }
 }
@@ -243,7 +243,7 @@ pub fn read_leases(ctx: &Ctx, selection: LeaseSelection) -> Res<Vec<Value>> {
     };
     let rows = ctx.db.all::<PublicLease>(&format!(
         "SELECT l.id, l.task, l.slot, l.holder, l.kind, l.agent, l.issued_at, l.last_heartbeat_at, l.expires_at, l.hard_deadline, l.extensions_used, l.points_locked, l.state, l.release_reason,
-    l.public_reason, p.login FROM leases l LEFT JOIN people p ON p.id = l.holder
+    l.ended_at, l.public_reason, p.login FROM leases l LEFT JOIN people p ON p.id = l.holder
     WHERE {filter} ORDER BY l.id"), [bound])?;
     if rows.is_empty() {
         return Ok(vec![]);
@@ -280,6 +280,10 @@ pub fn read_leases(ctx: &Ctx, selection: LeaseSelection) -> Res<Vec<Value>> {
         let of = |m: &HashMap<String, Vec<String>>| m.get(&l.id).cloned().unwrap_or_default();
         let mut out = lease_fields(&l, &login.unwrap_or_default(), &of(&ids), &of(&submissions));
         out.insert("notes".into(), notes.remove(&l.id).unwrap_or_default().into());
+        // The detail reads back a terminal lease's end time; listings keep the snapshot and replay shape.
+        if matches!(selection, LeaseSelection::Id(_)) {
+            out.insert("ended_at".into(), l.ended_at.into());
+        }
         if let Some(reason) = l.public_reason.filter(|r| !r.is_empty()) {
             out.insert("public_reason".into(), reason.into());
         }
