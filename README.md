@@ -36,6 +36,28 @@ Copy this line to your AI agent to get started:
 The contributor guide at `https://shrincs.review/protocol.txt` walks your agent through sign-in, checking out a task,
 verifying claims against pinned commits, and opening a pull request from your fork.
 
+**Git blob IDs and output fingerprints.** Values in a baseline pin's `paths` map are not all Git blobs
+([ADR 3005](docs/adr/3005-pin-file-conventions.md)). In
+[`baseline/R4/PIN-R4-bip-vectors.md`](baseline/R4/PIN-R4-bip-vectors.md), which pins `SHRINCS/shrincs-bip` at
+`aba7b302fbd97059a52f06c3feb2acde9d3f56e0`, the entries are:
+
+| Path | Recorded value | Meaning |
+|---|---|---|
+| `tools/gen_test_vectors.py` | `2dfbbec79496aa958a73889410961f10d1c263a5` | Git blob at the pinned commit |
+| `vectors/keygen.csv.fp` | `b60cb27aa990692acf250ded00cc9eac8ac2995c` | Git blob at the pinned commit |
+| `vectors/signatures_valid.csv.fp` | `c1401ce51e4cd6f9beed1f08954dfecf9602a181` | Git blob at the pinned commit |
+| `vectors/keygen.csv` | `bb95274a3fdcca72c7743fe0f4336827e62bab92f8a048320edacfc0548f672a` | SHA-256 fingerprint of generated output |
+| `vectors/signatures_valid.csv` | `d63891b6bbc7076b8e7b2b7e8c8e6a8ed346d45f1b2f77c2d37f49a9e21c364a` | SHA-256 fingerprint of generated output |
+
+The two CSVs are not in the upstream tree at `aba7b302fbd97059a52f06c3feb2acde9d3f56e0`:
+`tools/gen_test_vectors.py` generates them, and the committed `.fp` files hold their SHA-256 values (the same values
+recorded in the pin). Cite the generator or a `.fp` file with a commit-pinned `blob/` permalink to show upstream
+source; do not build a `blob/` permalink for a generated CSV path, because no such blob exists at the pinned commit.
+If you cite a CSV path with its recorded value in a record's `blob` field, the checker only compares that value with
+the pin's `paths` entry ([`checker/src/pins.ts`](checker/src/pins.ts)); it does not mean a CSV blob exists. To check
+a regenerated output, run `tools/gen_test_vectors.py` and compare `sha256sum vectors/keygen.csv` and
+`sha256sum vectors/signatures_valid.csv` with the two 64-hex fingerprints above.
+
 ### Optional MCP servers
 
 If your AI agent supports MCP (Model Context Protocol), you can connect it directly to the review knowledge base
