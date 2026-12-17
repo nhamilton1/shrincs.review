@@ -222,7 +222,7 @@ describe("GitHubClient", () => {
   it("rejects a 403 secondary-rate-limit 60 s wait under default maxWaitMs (8 s) and waits when maxWaitMs allows it", async () => {
     expect(DEFAULT_MAX_WAIT_MS).toBe(8_000);
     expect(DEFAULT_TIMEOUT_MS).toBe(15_000);
-    expect(DEFAULT_DOWNLOAD_TIMEOUT_MS).toBe(30_000);
+    expect(DEFAULT_DOWNLOAD_TIMEOUT_MS).toBe(120_000);
     const fast = client([() => jsonResponse({ message: "You have exceeded a secondary rate limit." }, 403)]);
     await expect(fast.gh.getPr(4)).rejects.toMatchObject({ name: "RateLimitedError", waitMs: 60_000 });
     expect(fast.sleeps).toEqual([]);
