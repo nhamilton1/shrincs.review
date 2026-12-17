@@ -237,6 +237,34 @@ pins:
 In prose, name the pin ID with its full commit (for example `PIN-EXT-ext-bdk-hashcover-miniscript` at
 `6db34cb14f8b40e9a9603f52b5036f554a472d39`).
 
+**Whole-tree pins (`paths: {}`).** Some pin files list no individual paths (`paths: {}`); the whole repository at the
+pinned commit is the reference. For example, [`baseline/R4/PIN-R4-impl-gsr.md`](baseline/R4/PIN-R4-impl-gsr.md)
+pins `bitcoin-gsr/shrincs-gsr` at `83ec6cc7f2028736796c44b8cb67019930792ebb` with `paths: {}` and no supplementary
+path entries. To cite a file in a whole-tree pin, give its path relative to the repository root, optional `lines` and
+`symbol`, and a commit-pinned `blob/` permalink, but leave out `blob`: the pin records no file blobs, so the checker
+accepts the path as a whole-tree reference and rejects any `blob` with `pin.path-unknown`.
+
+```yaml
+pins:
+  - pin: "PIN-R4-impl-gsr"
+    path: "gsr/verifiers.py"
+    lines: "226-296"
+    symbol: "WOTS_TW_DIGITS, stateless_macros, stage4"
+    permalink: "https://github.com/bitcoin-gsr/shrincs-gsr/blob/83ec6cc7f2028736796c44b8cb67019930792ebb/gsr/verifiers.py#L226-L296"
+```
+
+To cite the repository as a whole, use `path: "."` with a `tree/` permalink at the full commit:
+
+```yaml
+pins:
+  - pin: "PIN-R4-impl-gsr"
+    path: "."
+    permalink: "https://github.com/bitcoin-gsr/shrincs-gsr/tree/83ec6cc7f2028736796c44b8cb67019930792ebb/"
+```
+
+Every `blob/` or `tree/` permalink must be pinned to the pin's full commit (`pin.permalink-commit`). Whole-tree pins
+are read-only like every other pin: link and pin, never copy upstream material.
+
 Every contributor PR body also carries the hard-rule box (protocol F4), ticked, on a list line that starts exactly
 `` - [x] No writes outside the `shrincsnet` organisation `` (copy the line from the PR template or your task template;
 the gate reports `pr.org-only-tick` without it). The gate reads the `task`, `lease`, `finding`, `review` and
@@ -465,7 +493,7 @@ notifications when the PR opens (protocol F5). It does not submit anything or ch
 bun checker/src/cli.ts lint-pr-body /path/to/pr-body.md
 ```
 
-For the full suite and browser setup, see [Running the checks](README.md#running-the-checks).
+For the full suite and browser setup, see [Running checks locally](README.md#running-checks-locally).
 
 Before you open the PR, with your one commit checked out and the PR body in a file:
 
