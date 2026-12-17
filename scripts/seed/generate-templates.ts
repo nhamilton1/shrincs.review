@@ -226,7 +226,7 @@ const TEMPLATES: Tpl[] = [
   },
   {
     kind: "explainer-module", purpose: "Draft one explainer module (published only after review and badge approval).",
-    steps: ["Teach in plain language, linking every term to a CON- node.", "Draw nothing from upstream figures; describe or make your own.", QUOTE],
+    steps: ["Teach in plain language, linking every term to a CON- node.", "Draw nothing from upstream figures; describe or make your own.", "Reserve the `EXP-` prefix with `POST /api/v1/ids/reserve` (`{\"prefix\":\"EXP\",\"count\":1}`) before opening the PR; the returned `EXP-<nnn>` prefix plus `-<slug>` is the module's `id` and file name (`explainer/modules/EXP-<nnn>-<slug>.md`). Do not choose a number by hand. If the reservation fails, leave the PR unopened and report the failure (protocol 9.5).", QUOTE],
     paths: ["explainer/modules/EXP-*.md"], form: deliverableForm("explainer-module", ["EXP- id:", "explains (CON-/SPC- ids):", "learning goal:", "pins cited:"]),
   },
   {

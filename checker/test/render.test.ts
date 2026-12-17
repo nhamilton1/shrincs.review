@@ -62,6 +62,19 @@ describe("renderMarkdown record ID cross-linking", () => {
     expect(html).not.toContain("<a ");
   });
 
+  it("links explainer IDs with both historical 2-digit and reserved 3-digit prefixes", () => {
+    const ids = ["EXP-01-intro", "EXP-003-intro", "EXP-999-intro"];
+    const segs = splitTextWithRecordLinks(ids.join(" "), (id) => `/explainer/${id}/`);
+    expect(segs).toEqual([
+      { text: "EXP-01-intro", href: "/explainer/EXP-01-intro/" },
+      { text: " ", href: null },
+      { text: "EXP-003-intro", href: "/explainer/EXP-003-intro/" },
+      { text: " ", href: null },
+      { text: "EXP-999-intro", href: "/explainer/EXP-999-intro/" },
+    ]);
+    expect(splitTextWithRecordLinks("EXP-0003-too-long", (id) => `/explainer/${id}/`)).toEqual([{ text: "EXP-0003-too-long", href: null }]);
+  });
+
   it("splits plain text cleanly for UntrustedText inline/plain rendering", () => {
     const segs = splitTextWithRecordLinks("Follow-up to TASK-902757 (ASK-000468) and unknown ASK-888888", resolveHref);
     expect(segs).toEqual([

@@ -44,6 +44,14 @@ describe("templates: reserve record IDs before opening the PR", () => {
     }
   });
 
+  it("explainer-module reserves EXP IDs with POST /api/v1/ids/reserve", () => {
+    const text = read("explainer-module.md");
+    expect(text).toMatch(/POST \/api\/v1\/ids\/reserve.*"prefix":"EXP"/);
+    expect(text).toMatch(/before opening the PR/i);
+    expect(text).toMatch(/do not choose a number by hand/i);
+    expect(text).toContain("EXP-<nnn>");
+  });
+
   it("triage reserves TASK and LEAD IDs and keeps proposals unsubmitted when reservation fails", () => {
     const text = read("triage.md");
     expect(text).toContain("POST /api/v1/ids/reserve");

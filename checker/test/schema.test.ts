@@ -14,12 +14,17 @@ describe("ID formats (01 §3)", () => {
     expect(isValidId("CON-wots-chain")).toBe(true);
     expect(isValidId("PIN-R0-bip-impl")).toBe(true);
     expect(isValidId("EXP-01-intro")).toBe(true);
+    expect(isValidId("EXP-003-intro")).toBe(true);
+    expect(isValidId("EXP-999-intro")).toBe(true);
   });
   it("rejects short numbers, uppercase slugs and bad pins", () => {
     expect(isValidId("FND-123")).toBe(false);
     expect(isValidId("CON-Wots")).toBe(false);
     expect(isValidId("PIN-0-bip")).toBe(false);
     expect(isValidId("EXP-intro")).toBe(false);
+    expect(isValidId("EXP-1-intro")).toBe(false);
+    expect(isValidId("EXP-0003-intro")).toBe(false);
+    expect(isValidId("EXP-003-Intro")).toBe(false);
     expect(typeOfId("XYZ-1")).toBeUndefined();
   });
 });
@@ -270,6 +275,7 @@ describe("deliverable nodes", () => {
     expect(rules("adapter", "crosstest/adapters/ADP-000001/ADP-000001.md", adp)).toEqual([]);
     expect(rules("adapter", "crosstest/adapters/ADP-000002/ADP-000001.md", adp)).toContain("id.file-name");
     expect(rules("explainer", "explainer/modules/EXP-01-intro.md", common("EXP-01-intro", "explainer"))).toEqual([]);
+    expect(rules("explainer", "explainer/modules/EXP-003-intro.md", common("EXP-003-intro", "explainer"))).toEqual([]);
     const qst = { ...common("QST-000001", "question"), discussion_url: "https://github.com/o/r/discussions/1", asker: 5 };
     expect(rules("question", "graph/questions/QST-000001.md", qst)).toEqual([]);
     const cov = { id: "COV-LSE-000001", task: "TASK-000001", lease: "LSE-000001", targets: ["SPC-a"], authors: [1], created: "2026-12-01" };

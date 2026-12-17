@@ -2979,7 +2979,7 @@ pub fn void_foreign_submissions(ctx: &Ctx, pr: i64, author: i64, request_id: &st
 
 // ---- reserve IDs ----------------------------------------------------------------------------------------------------------------
 
-pub const RESERVABLE: [&str; 8] = ["FND", "TASK", "LEAD", "PRF", "TVS", "ADP", "QST", "GRV"];
+pub const RESERVABLE: [&str; 9] = ["FND", "TASK", "LEAD", "PRF", "TVS", "ADP", "QST", "GRV", "EXP"];
 
 /// TASK IDs one person may reserve in a UTC day. Task files take their numbers from a finite range (below
 /// `GENERATED_TASK_ID_FLOOR`), a reservation is never given back, and reserving needs no lease: without a limit a

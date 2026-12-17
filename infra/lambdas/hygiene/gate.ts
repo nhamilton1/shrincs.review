@@ -3,7 +3,7 @@
 // The check-run output carries only structured fields generated here (REQ-577) — never free text from the PR.
 import { checkPr, type CommitInput, type PrFile, type PrForm } from "../../../checker/src/pr.ts";
 import { parseFrontMatter } from "../../../checker/src/frontmatter.ts";
-import { SEQ_ID } from "../../../checker/src/ids.ts";
+import { EXP_ID, SEQ_ID } from "../../../checker/src/ids.ts";
 import { checkFindingMissionScope } from "../../../checker/src/finding-scope.ts";
 import { checkFollowUpCap, checkFollowUpCreated } from "../../../checker/src/follow-ups.ts";
 import { BUG_CREDITS_PATH, checkBugCreditChanges } from "../../../checker/src/governance.ts";
@@ -205,7 +205,7 @@ const LEASE_FREE_KINDS = new Set(["withdrawal", "amendment", "proposal", "mainta
 /** Rule of a new record whose sequential ID is not reserved to the PR's lease or author (issue 1166). */
 export const ID_NOT_RESERVED = "gate.id-not-reserved";
 /** Prefixes of the sequential IDs the Task API hands out per lease or person (`POST /ids/reserve`, lease issue). */
-const RESERVED_PREFIXES = new Set(["FND", "REV", "GRV", "LEAD", "TASK", "PRF", "TVS", "ADP", "QST"]);
+const RESERVED_PREFIXES = new Set(["FND", "REV", "GRV", "LEAD", "TASK", "PRF", "TVS", "ADP", "QST", "EXP"]);
 
 /**
  * New records (added or renamed files) whose front-matter `id` is a sequential ID of a reserved prefix that is not in
@@ -224,8 +224,18 @@ export function unreservedRecordIds(files: PrFile[], contents: Record<string, st
     } catch {
       continue; // not a record (evidence, notes); the validator reports broken records
     }
-    if (typeof id !== "string" || !SEQ_ID.test(id) || !RESERVED_PREFIXES.has(id.split("-")[0] ?? "")) continue;
-    if (!reserved.has(id)) out.push({ path: f.path, id });
+    if (typeof id !== "string") continue;
+    let reservedKey: string;
+    if (EXP_ID.test(id)) {
+      // The API reserves an explainer's `EXP-<nnn>` prefix; the record ID adds `-<slug>`.
+      reservedKey = id.split("-").slice(0, 2).join("-");
+    } else if (SEQ_ID.test(id) && RESERVED_PREFIXES.has(id.split("-")[0] ?? "")) {
+      reservedKey = id;
+    } else {
+      continue;
+    }
+    if (!RESERVED_PREFIXES.has(reservedKey.split("-")[0] ?? "")) continue;
+    if (!reserved.has(reservedKey)) out.push({ path: f.path, id });
   }
   return out;
 }

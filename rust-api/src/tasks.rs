@@ -741,6 +741,10 @@ pub fn next_id(ctx: &Ctx, prefix: &str) -> Res<String> {
     if prefix == "TASK" && n > GENERATED_TASK_ID_FLOOR {
         return fail(Category::LimitReached, "task-id-range-exhausted");
     }
+    // Explainer IDs use three digits (`EXP-003` .. `EXP-999`).
+    if prefix == "EXP" && n > 999 {
+        return fail(Category::LimitReached, "exp-id-range-exhausted");
+    }
     ctx.db.run("INSERT INTO counters (prefix, next) VALUES (?, ?) ON CONFLICT(prefix) DO UPDATE SET next = excluded.next", params![prefix, n + 1])?;
     Ok(format_id(prefix, n))
 }

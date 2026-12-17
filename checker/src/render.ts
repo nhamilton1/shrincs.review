@@ -22,7 +22,7 @@ const schema = {
  * match greedily before shorter numeric prefixes.
  */
 export const RECORD_ID_RE =
-  /\b(?:ASK-\d{6,}|FND-\d{6,}|TASK-\d{6,}|REV-\d{6,}|DEC-\d{6,}|QST-\d{6,}|PRF-\d{6,}|TVS-\d{6,}|ADP-\d{6,}|COV-(?:LSE-)?\d{6,}|LEAD-(?:auto-[A-Za-z0-9-]+|\d{6,})|GRV-(?:auto-[A-Za-z0-9-]+|\d{6,})|PIN-(?:R\d+|EXT)-[A-Za-z0-9][A-Za-z0-9-]*|EXP-\d{2}-[A-Za-z0-9][A-Za-z0-9-]*|NTC-\d{4}-\d{2}-\d{2}-[A-Za-z0-9][A-Za-z0-9-]*|(?:DIG|TOP|SPC|COD|CON|IMP)-[A-Za-z0-9][A-Za-z0-9-]*)\b/g;
+  /\b(?:ASK-\d{6,}|FND-\d{6,}|TASK-\d{6,}|REV-\d{6,}|DEC-\d{6,}|QST-\d{6,}|PRF-\d{6,}|TVS-\d{6,}|ADP-\d{6,}|COV-(?:LSE-)?\d{6,}|LEAD-(?:auto-[A-Za-z0-9-]+|\d{6,})|GRV-(?:auto-[A-Za-z0-9-]+|\d{6,})|PIN-(?:R\d+|EXT)-[A-Za-z0-9][A-Za-z0-9-]*|EXP-\d{2,3}-[A-Za-z0-9][A-Za-z0-9-]*|NTC-\d{4}-\d{2}-\d{2}-[A-Za-z0-9][A-Za-z0-9-]*|(?:DIG|TOP|SPC|COD|CON|IMP)-[A-Za-z0-9][A-Za-z0-9-]*)\b/g;
 
 export type RecordHrefResolver = (id: string) => string | null;
 

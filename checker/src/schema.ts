@@ -484,7 +484,7 @@ const SCHEMAS: Record<RecordKind, Record<string, FieldSpec>> = {
   "code-location": { ...common("code-location", pattern(/^COD-[a-z0-9-]+$/, "COD-<slug>"), true), baseline: req(BASELINE), ...FOLLOW_UPS },
   implementation: { ...common("implementation", pattern(/^IMP-[a-z0-9-]+$/, "IMP-<key>"), true), baseline: req(BASELINE), ...FOLLOW_UPS },
   question: QUESTION,
-  explainer: common("explainer", pattern(EXP_ID, "EXP-<nn>-<slug>")),
+  explainer: common("explainer", pattern(EXP_ID, "EXP-<2 or 3 digits>-<slug>")),
   proof: PROOF,
   "test-vector-set": VECTORS,
   adapter: ADAPTER,

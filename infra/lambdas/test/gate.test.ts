@@ -539,6 +539,40 @@ describe("shrincs-gate: cyber-guardrail disclosure and automatic PR flagging", (
   });
 });
 
+describe("shrincs-gate: explainer EXP ID reservations (issue #36060)", () => {
+  const expMsg = "TASK-001001 explainer-module: explain two leaves\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-001001\nSigned-off-by: A <a@users.noreply.github.com>\n";
+  const exp = (id: string, reserved: string[] | undefined, status: "added" | "modified" = "added"): GateInput => base({
+    pr: { number: 1201, head_sha: "b".repeat(40), branch: "t/TASK-001001/933", title: "TASK-001001 explainer-module: explain two leaves", body: "form\n- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n", author_id: 42, author_login: "alice" },
+    commits: [{ sha: "c".repeat(40), message: expMsg }],
+    files: [{ path: `explainer/modules/${id}.md`, status, bytes: 500 }],
+    contents: { [`explainer/modules/${id}.md`]: `---\nid: ${id}\ntype: explainer\n---\nbody\n` },
+    lease: { status: "active", lease: "LSE-000933", task_kind: "explainer-module", reserved_ids: reserved },
+  });
+
+  it("accepts a 3-digit EXP-<nnn>-<slug> record whose EXP-<nnn> prefix is reserved", () => {
+    expect(evaluateGate(exp("EXP-003-two-leaves", ["EXP-003"]), policy)).toMatchObject({ conclusion: "success", close: null });
+    expect(evaluateGate(exp("EXP-999-two-leaves", ["EXP-999"]), policy)).toMatchObject({ conclusion: "success", close: null });
+  });
+
+  it("fails with id-not-reserved for an unreserved 3-digit or 2-digit EXP ID, and tells how to reserve EXP", () => {
+    for (const [id, reserved] of [["EXP-003-two-leaves", ["EXP-002"]], ["EXP-003-two-leaves", ["EXP-003-other-slug"]], ["EXP-02-two-leaves", ["EXP-002"]]] as const) {
+      const d = evaluateGate(exp(id, [...reserved]), policy);
+      expect(d.conclusion, id).toBe("failure");
+      expect(d.reasons, id).toEqual(["id-not-reserved"]);
+      expect(d.close).toBeNull();
+      expect(d.issues).toEqual([{ path: `explainer/modules/${id}.md`, rule: "gate.id-not-reserved" }]);
+      expect(d.notes).toEqual([
+        `id-not-reserved: ${id} is not reserved to lease LSE-000933 or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"EXP"}, use the ID it returns for the record's file name and id, and push again.`,
+      ]);
+    }
+  });
+
+  it("grandfathers existing 2-digit explainer records (edits pass) while enforcing reservations on new ones", () => {
+    expect(evaluateGate(exp("EXP-02-two-leaves", ["EXP-002"], "modified"), policy)).toMatchObject({ conclusion: "success", close: null });
+    expect(evaluateGate(exp("EXP-02-two-leaves", ["EXP-02"]), policy)).toMatchObject({ conclusion: "success", close: null });
+  });
+});
+
 describe("shrincs-gate: lease-free proposal ID reservations (issue #36053)", () => {
   const proposal = (over: Partial<GateInput> = {}): GateInput => base({
     pr: { ...base().pr, branch: "p/add-task", title: "proposal: add a task" },

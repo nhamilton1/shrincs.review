@@ -453,7 +453,7 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Spec>> = LazyLock::new(|| {
             opt("answer_state", V::OneOf(&["unanswered", "answered", "captured-in-graph"])),
             opt("triage_state", V::OneOf(&["asked", "triaged", "off-topic", "duplicate-question", "lead-proposed", "promoted", "resolved", "lead-dropped"])),
         ])),
-        ("explainer", common("explainer", pattern(r"^EXP-\d{2}-[a-z0-9-]+$", "EXP-<nn>-<slug>"), false, unchecked_pin())),
+        ("explainer", common("explainer", pattern(r"^EXP-\d{2,3}-[a-z0-9-]+$", "EXP-<2 or 3 digits>-<slug>"), false, unchecked_pin())),
         ("proof", extend(common("proof", ids("PRF"), true, unchecked_pin()), vec![
             req("baseline", baseline()), req("system", V::OneOf(&["lean", "rocq"])), opt("toolchain", V::Str), req("statement_ref", V::Str), opt("kernel_type_hash", hash("a 64-hex hash")),
             req("model_scope", V::OneOf(&["correctness-only", "KOTS-non-adaptive", "ROM", "QROM", "conditional-on-hypotheses", "dual-verified", "stale-spec-commit"])),
