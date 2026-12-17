@@ -481,7 +481,7 @@ struct CachedReply {
     body: Arc<[u8]>,
     /// The same compressed, when it is large.
     gzip: Option<Arc<[u8]>>,
-    /// Weak validator for task catalog pages, over their semantic JSON without `generated_at`.
+    /// Weak validator for task catalog pages over semantic JSON, and for the snapshot over exact bytes.
     etag: Option<String>,
 }
 
@@ -579,7 +579,7 @@ fn etag_for(bytes: &[u8]) -> String {
     format!("W/\"{}\"", crate::util::hex(&Sha256::digest(bytes)))
 }
 
-/// Only task catalog pages carry conditional validators; other cached public reads keep their old headers.
+/// Task catalog pages use a semantic validator; the snapshot uses exact bytes without parsing JSON.
 fn page_etag_path(path: &str) -> bool {
     matches!(path, "/api/v1/tasks" | "/api/v1/tasks/summary")
 }
@@ -601,13 +601,16 @@ fn weak_etag(value: &str) -> &str {
     trimmed.strip_prefix("W/").unwrap_or(trimmed)
 }
 
-fn if_none_match(c: &TaskRequest, etag: &str) -> bool {
-    let Some(header) = c.header("if-none-match") else { return false };
+pub(crate) fn if_none_match(header: Option<&str>, etag: &str) -> bool {
+    let Some(header) = header else { return false };
     let target = weak_etag(etag);
     header.split(',').any(|part| {
         let token = part.trim();
         token == "*" || weak_etag(token) == target
     })
+}
+fn if_none_match_request(c: &TaskRequest, etag: &str) -> bool {
+    if_none_match(c.header("if-none-match").as_deref(), etag)
 }
 
 /// `serveCachedResponse`
@@ -619,7 +622,7 @@ fn shared_reply(c: &TaskRequest, r: CachedReply, age: i64) -> Reply {
     ];
     if let Some(etag) = &r.etag {
         headers.push(("etag".into(), etag.clone()));
-        if if_none_match(c, etag) {
+        if if_none_match_request(c, etag) {
             if vary {
                 headers.push(("vary".into(), "Accept-Encoding".into()));
             }
@@ -651,7 +654,7 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
         return handler(ctx, c);
     }
     if c.path == SNAPSHOT_PATH && ctx.app.snapshots.get().is_some() {
-        let body = |s: &BuiltSnapshot| Ok(snapshot_service::reply(s, c.header("accept-encoding").as_deref(), ctx.now()));
+        let body = |s: &BuiltSnapshot| Ok(snapshot_service::reply(s, c.header("accept-encoding").as_deref(), c.header("if-none-match").as_deref(), ctx.now()));
         let mut waited = c.again;
         loop {
             match SnapshotService::look(&ctx.app, waited) {
@@ -696,7 +699,11 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
         return Ok(r);
     }
     let gzip = if r.body.len() < GZIP_CACHE_MIN_BYTES { None } else { Some(snapshot_service::gzip(&r.body)?) };
-    let etag = (r.status == 200 && page_etag_path(&c.path)).then(|| semantic_etag(r.body.as_ref()));
+    let etag = (r.status == 200).then(|| {
+        if page_etag_path(&c.path) { Some(semantic_etag(r.body.as_ref())) }
+        else if c.path == SNAPSHOT_PATH { Some(etag_for(r.body.as_ref())) }
+        else { None }
+    }).flatten();
     let r = CachedReply { status: r.status, body: r.body, gzip, etag };
     ctx.app.cache.lock().set(&key, r.clone(), ctx.now());
     Ok(shared_reply(c, r, CACHE_MS / 1000))

@@ -776,6 +776,45 @@ async fn the_first_snapshot_is_built_at_the_start() {
     api.stop().await;
 }
 
+/// Cached snapshots answer conditional GET with 304; plain and gzip share the validator, with and without read workers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_answers_conditional_get_with_304() {
+    for workers in [None, Some("0")] {
+        let start = Start::new(0);
+        let mut api = match workers { Some(v) => start.set("READ_WORKERS", v).go().await, None => start.go().await };
+        let first = api.get("/api/v1/snapshot").await;
+        assert_eq!(first.status().as_u16(), 200, "{workers:?}");
+        let etag = first.headers()["etag"].to_str().unwrap().to_owned();
+        assert!(etag.starts_with("W/\"") && etag.len() == 68 && etag.ends_with('"'), "{workers:?} {etag}");
+        assert!(first.headers()["cache-control"].to_str().unwrap().starts_with("public, max-age="));
+        let body = first.bytes().await.unwrap();
+        if workers.is_none() {
+            let zipped = api.request(Method::GET, "/api/v1/snapshot", None, None).header("accept-encoding", "gzip").send().await.unwrap();
+            assert_eq!(zipped.headers()["etag"].to_str().unwrap(), etag);
+            assert_eq!(zipped.headers()["content-encoding"].to_str().unwrap(), "gzip");
+        }
+        let listed = format!("\"other\", {etag}");
+        for header in [etag.as_str(), listed.as_str(), "*"] {
+            let cached = api.request(Method::GET, "/api/v1/snapshot", None, None).header("if-none-match", header).send().await.unwrap();
+            assert_eq!(cached.status().as_u16(), 304, "{workers:?} {header}");
+            assert_eq!(cached.headers()["etag"].to_str().unwrap(), etag);
+            assert!(cached.headers().get("content-encoding").is_none());
+            assert!(cached.bytes().await.unwrap().is_empty());
+        }
+        if workers.is_none() {
+            let zipped = api.request(Method::GET, "/api/v1/snapshot", None, None).header("accept-encoding", "gzip").header("if-none-match", &etag).send().await.unwrap();
+            assert_eq!(zipped.status().as_u16(), 304);
+            assert!(zipped.headers().get("content-encoding").is_none());
+            assert!(zipped.bytes().await.unwrap().is_empty());
+        }
+        let mismatch = api.request(Method::GET, "/api/v1/snapshot", None, None).header("if-none-match", "\"other\"").send().await.unwrap();
+        assert_eq!(mismatch.status().as_u16(), 200);
+        assert_eq!(mismatch.headers()["etag"].to_str().unwrap(), etag);
+        assert_eq!(mismatch.bytes().await.unwrap(), body);
+        api.stop().await;
+    }
+}
+
 /// Whoever waits for a snapshot holds no reader: the other reads go on while it is built.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn waiting_for_a_snapshot_takes_no_reader() {

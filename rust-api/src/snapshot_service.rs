@@ -2,7 +2,7 @@
 //! exists.
 //!
 //! A thread builds over the readers. What the build finds missing in the audit log is written afterwards, over the writer.
-use crate::{app::share_large_body, context::{App, Ctx}, db::{Db, Shared}, http_boundary::{Reply, log_failure}, js::{self, Ms}, latch::Latch, people::record_throughput_changes, snapshot_build::{self, Beside, Body, Built, Kept}, util::{Error, Res}};
+use crate::{app::{if_none_match as if_none_match_header, share_large_body}, context::{App, Ctx}, db::{Db, Shared}, http_boundary::{Reply, log_failure}, js::{self, Ms}, latch::Latch, people::record_throughput_changes, snapshot_build::{self, Beside, Body, Built, Kept}, util::{Error, Res}};
 use flate2::{Compression, write::GzEncoder};
 use parking_lot::{Condvar, Mutex};
 use std::{io::Write, sync::{Arc, OnceLock}, time::Duration};
@@ -193,12 +193,17 @@ fn build(app: &Arc<App>, service: &SnapshotService, now: Ms) -> Res<BuiltSnapsho
 }
 
 /// `snapshotResponse`
-pub fn reply(s: &BuiltSnapshot, accept_encoding: Option<&str>, now: Ms) -> Reply {
+pub fn reply(s: &BuiltSnapshot, accept_encoding: Option<&str>, if_none_match: Option<&str>, now: Ms) -> Reply {
     let gzip = accepts_gzip(accept_encoding.unwrap_or(""));
     // While an older body is served during a rebuild, CloudFront keeps it for 5 s, so that its requests do not all come here.
     let max_age = (TTL - (now - s.built_at)).div_euclid(1000).max(5);
+    let etag = s.body.etag();
+    if if_none_match_header(if_none_match, etag) {
+        return Reply::new(304, "application/json", "")
+            .header("cache-control", format!("public, max-age={max_age}")).header("vary", "Accept-Encoding").header("etag", etag);
+    }
     let r = Reply { body: if gzip { s.body.gzip.clone() } else { s.body.raw() }, ..Reply::new(200, "application/json", "") }
-        .header("cache-control", format!("public, max-age={max_age}")).header("vary", "Accept-Encoding");
+        .header("cache-control", format!("public, max-age={max_age}")).header("vary", "Accept-Encoding").header("etag", etag);
     share_large_body(if gzip { r.header("content-encoding", "gzip") } else { r })
 }
 

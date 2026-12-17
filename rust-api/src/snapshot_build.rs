@@ -11,10 +11,11 @@ use crate::{
     attestations::all_execution_attestations, audit::{AuditRow, audit_tail}, autoreview::all_designations, checker::ledger_reasons::explain_ledger_entry, context::{App, Ctx, Seed, Together}, db::{Db, Shared}, guardrail::guardrail_stats,
     implementers::snapshot_section, js::{self, Ms}, lease_totals, mirror_feedback::mirror_snapshot_data, people::{PersonRow, public_person}, questions::question_views, research::read_research_board,
     snapshot::{follow_up_items, intake_items, status_object}, task_catalog::write_task_summaries, tasks::{closed_escalations, require_final_auto_review}, throughput::preload_earned_activity,
-    util::{DAY, Error, Res, iso, parse_json, parse_json_or},
+    util::{DAY, Error, Res, hex, iso, parse_json, parse_json_or},
 };
 use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use parking_lot::{Condvar, Mutex};
+use sha2::{Digest, Sha256};
 use serde_json::{Value, json};
 use std::{collections::{HashMap, VecDeque}, fmt::Write, sync::{Arc, OnceLock, Weak}, time::{Duration, Instant}};
 
@@ -110,6 +111,8 @@ pub struct Body {
     pieces: Vec<Piece>,
     pub gzip: Arc<[u8]>,
     len: usize,
+    /// Weak validator over the uncompressed JSON bytes, without parsing them.
+    etag: String,
     /// The whole text, while somebody uses it. Few ask for it: whoever does not take gzip.
     whole: Mutex<Weak<[u8]>>,
 }
@@ -134,7 +137,9 @@ impl Body {
         let mut out = Vec::with_capacity(size + 32);
         out.extend([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
         let mut crc = Crc::new();
+        let mut digest = Sha256::new();
         for p in &pieces {
+            digest.update(p.raw());
             match p {
                 // Stored as it is.
                 Piece::Glue(s) => for part in s.as_bytes().chunks(0xffff) {
@@ -151,7 +156,12 @@ impl Body {
         out.extend([1, 0, 0, 0xff, 0xff]); // The last block, empty.
         out.extend(crc.sum().to_le_bytes());
         out.extend((len as u32).to_le_bytes());
-        Body { pieces, gzip: out.into(), len, whole: Mutex::new(Weak::<[u8; 0]>::new()) }
+        let etag = format!("W/\"{}\"", hex(&digest.finalize()));
+        Body { pieces, gzip: out.into(), len, etag, whole: Mutex::new(Weak::<[u8; 0]>::new()) }
+    }
+
+    pub fn etag(&self) -> &str {
+        &self.etag
     }
 
     pub fn raw(&self) -> Arc<[u8]> {
