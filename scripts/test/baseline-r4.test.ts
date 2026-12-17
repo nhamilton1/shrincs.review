@@ -80,6 +80,32 @@ describe("baseline R4 (ADR 0046 — libshrincs primary cross-review target)", ()
     expect(issues).toEqual([]);
   });
 
+  it("resolves the verified net-node verify-commits path without editing the pin manifest (issue 50331)", () => {
+    const map = buildPinMap(pins.map((p) => p.data));
+    expect(pin("net-node").paths["contrib/verify-commits/verify-commits.py"]).toBeUndefined();
+    const issues = checkNodePinCitations("findings/FND-057133/finding.md", "R4", [
+      { pin: "PIN-R4-net-node", path: "contrib/verify-commits/verify-commits.py", blob: "12c0101952e8af3d8808996fb6ef01bc4fbf597c" },
+    ], map);
+    expect(issues).toEqual([]);
+    expect(checkNodePinCitations("findings/FND-057133/finding.md", "R4", [
+      { pin: "PIN-R4-net-node", path: "contrib/verify-commits/verify-commits.py", blob: "de2d8e3762af3155a0559ca99213f4ae6ec93c40" },
+    ], map)).toMatchObject([{ rule: "pin.blob-mismatch" }]);
+  });
+
+  it("resolves the verified libshrincs-full flake paths without editing the pin manifest (issue 37832)", () => {
+    const map = buildPinMap(pins.map((p) => p.data));
+    expect(pin("libshrincs-full").paths["flake.nix"]).toBeUndefined();
+    expect(pin("libshrincs-full").paths["flake.lock"]).toBeUndefined();
+    const issues = checkNodePinCitations("graveyard/GRV-029607.md", "R4", [
+      { pin: "PIN-R4-libshrincs-full", path: "flake.nix", blob: "de2d8e3762af3155a0559ca99213f4ae6ec93c40" },
+      { pin: "PIN-R4-libshrincs-full", path: "flake.lock", blob: "53db5909b812eeb4ad69141d8436322a35535032" },
+    ], map);
+    expect(issues).toEqual([]);
+    expect(checkNodePinCitations("graveyard/GRV-029607.md", "R4", [
+      { pin: "PIN-R4-libshrincs-full", path: "flake.lock", blob: "de2d8e3762af3155a0559ca99213f4ae6ec93c40" },
+    ], map)).toMatchObject([{ rule: "pin.blob-mismatch" }]);
+  });
+
   it("checks Flockroot citations against the pinned tree and rejects swapped blobs", () => {
     const map = buildPinMap(pins.map((p) => p.data));
     const check = (blob: string) => checkNodePinCitations("graveyard/GRV-045242.md", "R4", [

@@ -14,6 +14,27 @@
       "blob": "949a2759101c7ad4691bdc708e1a248a128c9c50"
     },
     {
+      "key": "net-node",
+      "repo": "shrincsnet/bitcoin-dev",
+      "commit": "d8b78453361927175ce9c3c4465bd9294659f26a",
+      "path": "contrib/verify-commits/verify-commits.py",
+      "blob": "12c0101952e8af3d8808996fb6ef01bc4fbf597c"
+    },
+    {
+      "key": "libshrincs-full",
+      "repo": "SHRINCS/libshrincs",
+      "commit": "8d3798fe60f03e12ad71669e55e1e993d7737029",
+      "path": "flake.nix",
+      "blob": "de2d8e3762af3155a0559ca99213f4ae6ec93c40"
+    },
+    {
+      "key": "libshrincs-full",
+      "repo": "SHRINCS/libshrincs",
+      "commit": "8d3798fe60f03e12ad71669e55e1e993d7737029",
+      "path": "flake.lock",
+      "blob": "53db5909b812eeb4ad69141d8436322a35535032"
+    },
+    {
       "key": "impl-flockroot",
       "repo": "starius/flockroot",
       "commit": "246f2559e7447f2471f5b0cddfb625232b7ce00d",

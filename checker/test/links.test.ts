@@ -200,6 +200,58 @@ describe("supplementary pin citation fallback (issues #54672, #54673)", () => {
   });
 });
 
+describe("supplementary pin citation fallback for PIN-R4-libshrincs-full flake paths (issue #37832)", () => {
+  const KEY = "libshrincs-full";
+  const REPO = "SHRINCS/libshrincs";
+  const COMMIT = "8d3798fe60f03e12ad71669e55e1e993d7737029";
+  const FLAKE_NIX = "de2d8e3762af3155a0559ca99213f4ae6ec93c40";
+  const FLAKE_LOCK = "53db5909b812eeb4ad69141d8436322a35535032";
+  const OTHER = "a".repeat(40);
+
+  const fullPin = (paths: Record<string, string> = {}, extra: Partial<PinFrontMatter> = {}) =>
+    pinRec(KEY, { id: "PIN-R4-libshrincs-full", baseline: "R4", repo: REPO, commit: COMMIT, paths, ...extra });
+  const check = (pins: RecordFile<PinFrontMatter>[], refs: PinRef[]) =>
+    checkNodePinCitations("graveyard/GRV-999999.md", "R4", refs, buildPinMap(pins.map((p) => p.data)))
+      .map((i) => `${i.level}:${i.rule}`);
+
+  it("resolves flake.nix and flake.lock only for the exact key, repo, commit and path", () => {
+    expect(check([fullPin({ "proof/internal/ssprove/": "unverified" })], [
+      { pin: "PIN-R4-libshrincs-full", path: "flake.nix", blob: FLAKE_NIX },
+      { pin: "PIN-R4-libshrincs-full", path: "flake.lock", blob: FLAKE_LOCK },
+      { pin: "PIN-R4-libshrincs-full", path: "flake.lock" },
+    ])).toEqual([]);
+    expect(check([fullPin({ "proof/internal/ssprove/": "unverified" })], [
+      { pin: "PIN-R4-libshrincs-full", path: "flake.nix", blob: FLAKE_LOCK },
+      { pin: "PIN-R4-libshrincs-full", path: "flake.lock", blob: FLAKE_NIX },
+    ])).toEqual(["error:pin.blob-mismatch", "error:pin.blob-mismatch"]);
+  });
+
+  it("does not match another commit, key or repo", () => {
+    for (const extra of [
+      { commit: "f".repeat(40) },
+      { key: "libshrincs" },
+      { repo: "other/libshrincs" },
+    ] satisfies Partial<PinFrontMatter>[]) {
+      expect(check([fullPin({ "README.md": OTHER }, extra)], [
+        { pin: "PIN-R4-libshrincs-full", path: "flake.nix", blob: FLAKE_NIX },
+        { pin: "PIN-R4-libshrincs-full", path: "flake.lock", blob: FLAKE_LOCK },
+      ])).toEqual(["error:pin.path-unknown", "error:pin.path-unknown"]);
+    }
+  });
+
+  it("never overrides listed or unverified entries and leaves unknown paths rejected", () => {
+    const listed = fullPin({ "flake.lock": OTHER });
+    expect(check([listed], [{ pin: "PIN-R4-libshrincs-full", path: "flake.lock", blob: OTHER }])).toEqual([]);
+    expect(check([listed], [{ pin: "PIN-R4-libshrincs-full", path: "flake.lock", blob: FLAKE_LOCK }]))
+      .toEqual(["error:pin.blob-mismatch"]);
+    const unverified = fullPin({ "flake.lock": "unverified" });
+    expect(check([unverified], [{ pin: "PIN-R4-libshrincs-full", path: "flake.lock", blob: FLAKE_LOCK }]))
+      .toEqual(["flag:pin.blob-unverified"]);
+    expect(check([fullPin()], [{ pin: "PIN-R4-libshrincs-full", path: "flake.other", blob: FLAKE_LOCK }]))
+      .toEqual(["error:pin.path-unknown"]);
+  });
+});
+
 describe("deletions (REQ-1105) and uniqueness", () => {
   it("refuses to delete a linked node", () => {
     const repo = emptyRepo({ nodes: [conRec("a", { links: [{ type: "refines", target: "CON-b" }] })] });

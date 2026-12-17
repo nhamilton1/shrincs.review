@@ -5,7 +5,7 @@
 //      Uses bounded async stat() with a 2 s racy-mtime/ctime guard; symlinks always bypass L1.
 //   L2 (shared across all worktrees): (content_sha, rel_path, kind, context_sha) -> (parse_error, issues_json, compact_json)
 //      Keyed by full 32-byte SHA-256 of file bytes + context_sha (schema version, runtime/yaml versions, all
-//      checker/src/*.ts, policy/content-lint.yaml, policy/quotes.yaml, and ordered baseline pin files).
+//      checker/src/*.ts, pin-citations.json, policy/content-lint.yaml, policy/quotes.yaml, and ordered baseline pin files).
 //
 // Cross-record checks (links, cycles, required links, follow-ups, governance, throughput, baseline/CURRENT,
 // --implementer-context, UTC-date activeException) ALWAYS run live over the full compacted set.
@@ -261,10 +261,10 @@ function computeContextSha(root: string, pinItems: WalkItem[], pinBuffers: (Buff
   const pkgPath = resolve(srcDir, "..", "package.json");
   if (existsSync(pkgPath)) h.update(readFileSync(pkgPath));
   h.update("\0");
-  const tsFiles = readdirSync(srcDir)
-    .filter((f) => f.endsWith(".ts"))
+  const checkerFiles = readdirSync(srcDir)
+    .filter((f) => f.endsWith(".ts") || f === "pin-citations.json")
     .sort();
-  for (const f of tsFiles) {
+  for (const f of checkerFiles) {
     h.update(f);
     h.update("\0");
     h.update(readFileSync(join(srcDir, f)));

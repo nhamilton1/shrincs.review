@@ -206,6 +206,52 @@ mod tests {
     }
 
     #[test]
+    fn supplementary_flake_paths_require_exact_pin_identity() {
+        const FULL_KEY: &str = "libshrincs-full";
+        const FULL_REPO: &str = "SHRINCS/libshrincs";
+        const FULL_COMMIT: &str = "8d3798fe60f03e12ad71669e55e1e993d7737029";
+        const FLAKE_NIX: &str = "de2d8e3762af3155a0559ca99213f4ae6ec93c40";
+        const FLAKE_LOCK: &str = "53db5909b812eeb4ad69141d8436322a35535032";
+        let full = |paths: Value| pin("PIN-R4-libshrincs-full", FULL_KEY, FULL_REPO, FULL_COMMIT, paths);
+        assert!(check(&[full(json!({ "proof/internal/ssprove/": "unverified" }))], &[
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "flake.nix", "blob": FLAKE_NIX }),
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "flake.lock", "blob": FLAKE_LOCK }),
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "flake.lock" }),
+        ]).is_empty());
+        assert_eq!(check(&[full(json!({ "proof/internal/ssprove/": "unverified" }))], &[
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "flake.nix", "blob": FLAKE_LOCK }),
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "flake.lock", "blob": FLAKE_NIX }),
+        ]).iter().map(String::as_str).collect::<Vec<_>>(), ["error:pin.blob-mismatch", "error:pin.blob-mismatch"]);
+        let other_commit = "f".repeat(40);
+        for (key, repo, commit) in [
+            (FULL_KEY, FULL_REPO, other_commit.as_str()),
+            ("libshrincs", FULL_REPO, FULL_COMMIT),
+            (FULL_KEY, "other/libshrincs", FULL_COMMIT),
+        ] {
+            let wrong = pin("PIN-R4-libshrincs-full", key, repo, commit, json!({ "README.md": "a".repeat(40) }));
+            assert_eq!(check(&[wrong], &[
+                json!({ "pin": "PIN-R4-libshrincs-full", "path": "flake.nix", "blob": FLAKE_NIX }),
+                json!({ "pin": "PIN-R4-libshrincs-full", "path": "flake.lock", "blob": FLAKE_LOCK }),
+            ]).iter().map(String::as_str).collect::<Vec<_>>(), ["error:pin.path-unknown", "error:pin.path-unknown"]);
+        }
+        let other = "a".repeat(40);
+        let listed = pin("PIN-R4-libshrincs-full", FULL_KEY, FULL_REPO, FULL_COMMIT, json!({ "flake.lock": other.as_str() }));
+        assert!(check(std::slice::from_ref(&listed), &[
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "flake.lock", "blob": other.as_str() }),
+        ]).is_empty());
+        assert_eq!(check(&[listed], &[
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "flake.lock", "blob": FLAKE_LOCK }),
+        ]).iter().map(String::as_str).collect::<Vec<_>>(), ["error:pin.blob-mismatch"]);
+        let unverified = pin("PIN-R4-libshrincs-full", FULL_KEY, FULL_REPO, FULL_COMMIT, json!({ "flake.lock": "unverified" }));
+        assert_eq!(check(&[unverified], &[
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "flake.lock", "blob": FLAKE_LOCK }),
+        ]).iter().map(String::as_str).collect::<Vec<_>>(), ["flag:pin.blob-unverified"]);
+        assert_eq!(check(&[pin("PIN-R4-libshrincs-full", FULL_KEY, FULL_REPO, FULL_COMMIT, json!({}))], &[
+            json!({ "pin": "PIN-R4-libshrincs-full", "path": "flake.other", "blob": FLAKE_LOCK }),
+        ]).iter().map(String::as_str).collect::<Vec<_>>(), ["error:pin.path-unknown"]);
+    }
+
+    #[test]
     fn whole_tree_no_blob_citations_and_unknown_paths_are_unchanged() {
         assert!(check(&[flock_pin()], &[
             json!({ "pin": "PIN-R4-impl-flockroot", "path": "." }),
