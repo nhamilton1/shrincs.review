@@ -1,7 +1,7 @@
 //! MCP tools for shrincs.review (ADR 0029). Read-only: no tool here writes anything, anywhere.
 //! Input is validated strictly against each tool's JSON schema (unknown properties rejected); output is JSON text,
 //! size-capped and paginated. Names, descriptions and schemas are in listing.json, written from the TypeScript lists.
-use super::{corpus::{Corpus, ENTRY_KINDS, Entry, Live, MAX_QUERY_TOKENS, Prepared, corpus, pin_of, question_tasks, target_of}, related_records::rank_related_records, views::{brief, full}};
+use super::{corpus::{Corpus, ENTRY_KINDS, Entry, Live, MAX_QUERY_TOKENS, Prepared, corpus, identifier_query, pin_of, question_tasks, target_of}, related_records::rank_related_records, views::{brief, full}};
 use crate::checker::loader::read_content;
 use crate::mirror_feedback::{mirror_learning_index, mirror_view_for_finding};
 use crate::{
@@ -259,8 +259,8 @@ fn search(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> {
     let raw = js::trim(a["query"].as_str().unwrap_or(""));
     let words = tokens(raw);
     let names_id = raw.split_once('-').is_some_and(|(prefix, _)| !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_alphabetic()));
-    if words.is_empty() && !names_id {
-        return refuse("query: needs at least one word of three or more characters, or a record ID");
+    if words.is_empty() && !names_id && identifier_query(raw).is_none() {
+        return refuse("query: needs at least one word of three or more characters, a record ID, or an identifier/symbol");
     }
     let kinds = list(a, "kinds");
     let fits = |e: &Live| {
@@ -1307,16 +1307,21 @@ fn lineage_tree_tool(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value>
         if let Some(origin) = &r.misalignment_origin {
             out["misalignment_origin"] = origin.clone();
         }
-        with(out.as_object().cloned().unwrap_or_default(), json!({
+        let mut out = with(out.as_object().cloned().unwrap_or_default(), json!({
             "title": title(r), "matching_topics": tree.matching_topics, "ancestors": nodes(&tree.ancestors), "descendants": nodes(&tree.descendants),
-        }))
+        }));
+        if !tree.siblings.is_empty() {
+            out["siblings"] = json!(nodes(&tree.siblings));
+        }
+        out
     };
     let fits = |v: &Value| js::byte_len(&js::stringify(v)) <= MAX_RESULT_BYTES;
     let full = build(depth);
     if fits(&full) {
         return Ok(full);
     }
-    let nodes_count = |v: &Value| 1 + count_nodes(v["ancestors"].as_array().map_or(&[][..], Vec::as_slice)) + count_nodes(v["descendants"].as_array().map_or(&[][..], Vec::as_slice));
+    let nodes_count = |v: &Value| 1 + count_nodes(v["ancestors"].as_array().map_or(&[][..], Vec::as_slice)) + count_nodes(v["descendants"].as_array().map_or(&[][..], Vec::as_slice))
+        + count_nodes(v["siblings"].as_array().map_or(&[][..], Vec::as_slice));
     let total_nodes = nodes_count(&full);
     for effective in (0..depth).rev() {
         let view = build(effective);

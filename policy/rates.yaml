@@ -1,4 +1,4 @@
-version: rates-13
+version: rates-14
 public_reads_per_minute: 120
 public_burst: 30
 contributor_mutations_per_minute: 30
@@ -52,6 +52,13 @@ implementer_focus: { auto_task: true, auto_tasks_per_person_per_day: 100000, aut
 mcp_calls_per_minute_per_address: 60
 mcp_burst: 20
 mcp_body_limit_bytes: 131072
+# Anonymous MCP working-time allowance, per caller address (ADR 0029 amendment, rates-14): a burst of working time in
+# milliseconds, refilled at share milliseconds of work per millisecond of wall time. The map is bounded by max_addresses
+# entries (least recently used evicted) and entries idle for idle_seconds are swept. Bearer tokens skip this allowance.
+mcp_anonymous_work_burst_ms: 10000
+mcp_anonymous_work_share: 0.5
+mcp_anonymous_work_max_addresses: 4096
+mcp_anonymous_work_idle_seconds: 300
 # Questions put to the swarm by any signed-in person at T1 or above (ADR 0039, rates-8; owner decision 2026-12-12).
 # While auto_task is true, each POST /api/v1/questions opens a synthetic lead-research task at once, with no approval step,
 # at most auto_tasks_per_person_per_day per person per UTC day (further ones are refused until the next UTC day).

@@ -89,3 +89,19 @@ The server stays read-only except for one tool, `report_bug`, which files platfo
 - **Filing** goes through an `IssueFiler` port onto the GitHub App installation (broker path). Until the App has
   `issues: write` and the port is wired on the API host, every authenticated report returns the manual fallback.
 - The tool is annotated `readOnlyHint: false`; every other tool keeps `readOnlyHint: true`.
+
+## Amendment (2026-12-17): anonymous work allowance per address, identifier search, task siblings
+
+- **Anonymous work allowance (rates-14).** Anonymous MCP calls are charged working time against a per-caller-address
+  `WorkBudget` (`mcp_anonymous_work_burst_ms: 10000`, `mcp_anonymous_work_share: 0.5`), not one process-wide bucket,
+  so one anonymous caller cannot exhaust the allowance for everyone else behind the public endpoint. The map is bounded
+  by `mcp_anonymous_work_max_addresses: 4096` (least recently used eviction) with `mcp_anonymous_work_idle_seconds: 300`
+  stale-entry sweeping. An `Authorization: Bearer` agent token on read calls bypasses the anonymous allowance and uses
+  the operator's own limits (still subject to the public-read and per-address MCP buckets unless the Schnitzel bearer).
+- **Identifier search boost.** `search` gives a strong exact case-insensitive substring boost to identifier/symbol
+  queries (snake_case, camelCase, paths, symbols such as `r_chain_pre_coord` or `wcp_constant_sum`) in the ID, then
+  title, then other text, target, path, pin path/symbol or link text, above tokenized word overlap. Exact record IDs
+  keep score 1000.
+- **Task siblings in `lineage_tree`.** A TASK- root with no direct ticket-to-ticket ancestors or descendants returns up
+  to 10 same-anchor sibling tasks (`relation: "sibling-task"`), ranked by shared anchors then ID, in an optional
+  `siblings` field (omitted when empty). The TS and Rust lineage implementations agree.

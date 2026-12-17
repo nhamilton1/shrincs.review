@@ -107,5 +107,5 @@ fn shown(t: &LineageTree) -> Value {
         json!({ "id": r.id, "kind": r.kind, "stratum": r.stratum, "state": r.state, "severity": r.severity, "title": r.title, "relation_from_parent": n.relation_from_parent, "children": n.children.iter().map(node).collect::<Vec<_>>() })
     }
     let all = |l: &[LineageTreeNode]| l.iter().map(node).collect::<Vec<_>>();
-    json!({ "root": t.root.id, "ancestors": all(&t.ancestors), "descendants": all(&t.descendants), "matching_topics": t.matching_topics })
+    json!({ "root": t.root.id, "ancestors": all(&t.ancestors), "descendants": all(&t.descendants), "siblings": all(&t.siblings), "matching_topics": t.matching_topics })
 }

@@ -5,7 +5,7 @@
 //! - `Ctx` lives as long as one request (or one background job): the content as it was when the request began, and the
 //!   database connection it holds. Handlers take `&Ctx` where TypeScript takes `ctx`.
 use crate::{
-    app::SnapshotCache, checker::{loader, minisign::MinisignKey, model::{GovernanceRoster, RepoContent}, policy::Policy}, db::Db, http_boundary::WAITS, js, latch::Latch, ratelimit::{RateLimiter, WorkBudget}, snapshot_service::SnapshotService,
+    app::SnapshotCache, checker::{loader, minisign::MinisignKey, model::{GovernanceRoster, RepoContent}, policy::Policy}, db::Db, http_boundary::WAITS, js, latch::Latch, ratelimit::{RateLimiter, WorkBudgets}, snapshot_service::SnapshotService,
     util::{ApiError, Category, Error, Ms, Res, base64url, hex},
 };
 use parking_lot::{Mutex, RwLock};
@@ -222,7 +222,8 @@ pub struct App {
     pub limiter: Mutex<RateLimiter>,
     /// Buckets of addresses.
     pub ip_limiter: Mutex<RateLimiter>,
-    pub mcp_work: Mutex<WorkBudget>,
+    /// Anonymous MCP working-time allowances, bounded and keyed by caller address.
+    pub mcp_work: Mutex<WorkBudgets>,
     pub cache: Mutex<SnapshotCache>,
     /// Set when snapshots are built beside the requests (`readWorkers`), as in production.
     pub snapshots: OnceLock<SnapshotService>,

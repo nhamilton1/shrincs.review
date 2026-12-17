@@ -1184,7 +1184,8 @@ export type LineageRelation =
   | "depends-on"
   | "contradicts"
   | "refutes"
-  | "related-ticket";
+  | "related-ticket"
+  | "sibling-task";
 
 export interface LineageEdge {
   from: string;
@@ -2174,7 +2175,7 @@ function lineageTreeFromRoot(
   root: LiveRecordFact,
   maxDepth: number,
   syntheticParent?: { id: string; relation: LineageEdge["relation"] },
-): { root: LiveRecordFact; ancestors: LineageTreeNode[]; descendants: LineageTreeNode[]; matching_topics: string[] } {
+): { root: LiveRecordFact; ancestors: LineageTreeNode[]; descendants: LineageTreeNode[]; siblings: LineageTreeNode[]; matching_topics: string[] } {
   const depth = Math.max(1, Math.min(5, maxDepth));
   const recordOf = (id: string) => (id === root.id ? root : atlas.records.get(id));
   const edgesFor = (id: string, dir: "in" | "out"): readonly LineageEdge[] => {
@@ -2223,10 +2224,29 @@ function lineageTreeFromRoot(
     if (t.finding_ids.includes(root.id) || t.hold_ids.includes(root.id) || t.task_ids.includes(root.id)) topicIds.add(t.id);
   }
 
+  const ancestors = inNode?.children ?? [];
+  const descendants = outNode?.children ?? [];
+  const siblings: LineageTreeNode[] = [];
+  if (root.kind === "task" && ancestors.length === 0 && descendants.length === 0) {
+    const anchors = new Set(root.targets.filter((t) => t.length > 0));
+    if (anchors.size > 0) {
+      const found: { shared: number; rec: LiveRecordFact }[] = [];
+      for (const rec of atlas.records.values()) {
+        if (rec.kind !== "task" || rec.id === root.id) continue;
+        const shared = rec.targets.filter((t) => anchors.has(t)).length;
+        if (shared > 0) found.push({ shared, rec });
+      }
+      found.sort((a, b) => b.shared - a.shared || (a.rec.id < b.rec.id ? -1 : a.rec.id > b.rec.id ? 1 : 0));
+      for (const { rec } of found.slice(0, 10)) {
+        siblings.push({ id: rec.id, kind: rec.kind, stratum: rec.stratum, state: rec.state, severity: rec.severity, title: rec.title, relation_from_parent: "sibling-task", children: [] });
+      }
+    }
+  }
   return {
     root,
-    ancestors: inNode?.children ?? [],
-    descendants: outNode?.children ?? [],
+    ancestors,
+    descendants,
+    siblings,
     matching_topics: [...topicIds].slice(0, 10),
   };
 }
@@ -2236,7 +2256,7 @@ export function lineageTree(
   atlas: KnowledgeAtlas,
   id: string,
   maxDepth = 3,
-): { root: LiveRecordFact; ancestors: LineageTreeNode[]; descendants: LineageTreeNode[]; matching_topics: string[] } | null {
+): { root: LiveRecordFact; ancestors: LineageTreeNode[]; descendants: LineageTreeNode[]; siblings: LineageTreeNode[]; matching_topics: string[] } | null {
   const root = atlas.records.get(id);
   if (!root) return null;
   return lineageTreeFromRoot(atlas, root, maxDepth);
@@ -2265,7 +2285,7 @@ export function syntheticTaskLineageTree(
   atlas: KnowledgeAtlas,
   task: SyntheticTaskLineageInput,
   maxDepth = 3,
-): { root: LiveRecordFact; ancestors: LineageTreeNode[]; descendants: LineageTreeNode[]; matching_topics: string[] } | null {
+): { root: LiveRecordFact; ancestors: LineageTreeNode[]; descendants: LineageTreeNode[]; siblings: LineageTreeNode[]; matching_topics: string[] } | null {
   const indexed = atlas.records.get(task.id);
   if (indexed) return lineageTreeFromRoot(atlas, indexed, maxDepth);
   const subject = task.subject?.trim() ?? "";

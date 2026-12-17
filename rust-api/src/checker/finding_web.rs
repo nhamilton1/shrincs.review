@@ -21,7 +21,24 @@ pub struct LineageTree<'a> {
     pub root: Cow<'a, LiveRecordFact>,
     pub ancestors: Vec<LineageTreeNode<'a>>,
     pub descendants: Vec<LineageTreeNode<'a>>,
+    /// Same-anchor sibling tasks of a task node without direct ticket-to-ticket edges (bounded).
+    pub siblings: Vec<LineageTreeNode<'a>>,
     pub matching_topics: Vec<&'a str>,
+}
+
+/// At most this many sibling tasks are returned for a task node without ticket-to-ticket edges.
+const MAX_SIBLINGS: usize = 10;
+
+/// Other task records sharing at least one target with `root`, most shared anchors first, then by ID.
+fn sibling_tasks<'a>(atlas: &'a KnowledgeAtlas, root: &LiveRecordFact) -> Vec<LineageTreeNode<'a>> {
+    let targets: HashSet<&str> = root.targets.iter().map(String::as_str).filter(|t| !t.is_empty()).collect();
+    if targets.is_empty() {
+        return vec![];
+    }
+    let mut found: Vec<(usize, &LiveRecordFact)> = atlas.records.values().filter(|r| r.kind == "task" && r.id != root.id && r.targets.iter().any(|t| targets.contains(t.as_str())))
+        .map(|r| (r.targets.iter().filter(|t| targets.contains(t.as_str())).count(), r)).collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| js::cmp(&a.1.id, &b.1.id)));
+    found.into_iter().take(MAX_SIBLINGS).map(|(_, r)| LineageTreeNode { record: r, relation_from_parent: "sibling-task", children: vec![] }).collect()
 }
 
 fn edges<'a>(atlas: &'a KnowledgeAtlas, id: &str, out: bool) -> &'a [Arc<LineageEdge>] {
@@ -60,7 +77,8 @@ fn tree_from_root<'a>(atlas: &'a KnowledgeAtlas, root: Cow<'a, LiveRecordFact>, 
     let holding = atlas.topics.values().filter(|t| [&t.finding_ids, &t.hold_ids, &t.task_ids].iter().any(|l| l.iter().any(|x| x == id))).map(|t| t.id.as_str());
     let topics: IndexSet<&str> = by_target.chain(holding).collect();
     let (ancestors, descendants) = (children(atlas, id, parent, false, depth, &mut vec![]), children(atlas, id, None, true, depth, &mut vec![]));
-    LineageTree { matching_topics: topics.into_iter().take(10).collect(), ancestors, descendants, root }
+    let siblings = if root.kind == "task" && ancestors.is_empty() && descendants.is_empty() { sibling_tasks(atlas, &root) } else { vec![] };
+    LineageTree { matching_topics: topics.into_iter().take(10).collect(), ancestors, descendants, siblings, root }
 }
 
 /// The public projection of a task that only the API has.

@@ -1060,7 +1060,7 @@
         }
        },
        "rates": {
-        "version": "rates-13",
+        "version": "rates-14",
         "public_reads_per_minute": 120,
         "public_burst": 30,
         "contributor_mutations_per_minute": 30,
@@ -1103,6 +1103,10 @@
         "mcp_calls_per_minute_per_address": 60,
         "mcp_burst": 20,
         "mcp_body_limit_bytes": 131072,
+        "mcp_anonymous_work_burst_ms": 10000,
+        "mcp_anonymous_work_share": 0.5,
+        "mcp_anonymous_work_max_addresses": 4096,
+        "mcp_anonymous_work_idle_seconds": 300,
         "questions": {
          "auto_task": true,
          "auto_tasks_per_person_per_day": 25,

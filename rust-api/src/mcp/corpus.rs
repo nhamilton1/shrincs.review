@@ -4,8 +4,8 @@
 //! An entry keeps the record, and reads texts, links,
 //! pins and facts from it when a tool asks.
 //!
-//! The word index is a map in memory. It only says which entries hold a word: it ranks nothing. A word in the title counts 3, anywhere else 1, and equal scores come in the order of
-//! the IDs (`search` in tools.rs).
+//! The word index is a map in memory. It only says which entries hold a word: it ranks nothing. A word in the title counts 3, anywhere else 1, an exact identifier/symbol query
+//! gets a strong case-insensitive boost above tokenized overlap, and equal scores come in the order of the IDs (`search` in tools.rs).
 use super::related_records::{RelatedIndex, RelatedView, Retired};
 use crate::checker::loader::read_content;
 use crate::{
@@ -340,7 +340,8 @@ impl Corpus {
     }
 
     /// `score` for every entry that scores above zero: 1000 for the entry with the ID `raw`; otherwise, for each of the first
-    /// 16 words of the query, 3 when the title holds it and 1 when another text or the ID does.
+    /// 16 words of the query, 3 when the title holds it and 1 when another text or the ID does, plus a strong exact
+    /// case-insensitive boost when `raw` is an identifier/symbol query (see `identifier_query`).
     pub fn scores(&self, words: &[String], raw: &str) -> Vec<(u32, Live<'_>)> {
         let words = &words[..words.len().min(MAX_QUERY_TOKENS)];
         let index = || self.base.words.get_or_init(|| WordIndex::build(&self.base.entries));
@@ -359,9 +360,16 @@ impl Corpus {
             let found: Vec<u32> = (from as u32..self.len() as u32).into_par_iter().map(|i| self.at(i).entry.score_word(w)).collect();
             score[from..].iter_mut().zip(found).for_each(|(s, f)| *s += f);
         }
+        if let Some(ident) = identifier_query(raw) {
+            score.par_iter_mut().enumerate().for_each(|(i, s)| *s = s.saturating_add(self.at(i as u32).entry.identifier_boost(ident)));
+        }
         if !raw.is_empty() {
-            let raw = raw.to_lowercase();
-            self.entries().filter(|e| e.id.len() == raw.len() && e.id.to_lowercase() == raw).for_each(|e| score[e.at as usize] = 1000);
+            if raw.is_ascii() {
+                self.entries().filter(|e| e.id.eq_ignore_ascii_case(raw)).for_each(|e| score[e.at as usize] = EXACT_ID_SCORE);
+            } else {
+                let raw = raw.to_lowercase();
+                self.entries().filter(|e| e.id.len() == raw.len() && e.id.to_lowercase() == raw).for_each(|e| score[e.at as usize] = EXACT_ID_SCORE);
+            }
         }
         score.into_iter().enumerate().filter(|(_, s)| *s > 0).map(|(i, s)| (s, self.at(i as u32))).collect()
     }
@@ -661,6 +669,41 @@ fn build(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> Res<Corpus> {
 /// Query tokens scored per entry. The MCP tools are unauthenticated, and each token costs time.
 pub const MAX_QUERY_TOKENS: usize = 16;
 
+/// Exact record-ID score (case-insensitive).
+const EXACT_ID_SCORE: u32 = 1000;
+/// Identifier/symbol boosts, each above the maximum tokenized word score (`MAX_QUERY_TOKENS * 3`).
+const IDENTIFIER_ID_BOOST: u32 = 400;
+const IDENTIFIER_TITLE_BOOST: u32 = 240;
+const IDENTIFIER_FIELD_BOOST: u32 = 120;
+
+/// Whether `raw` is a single identifier/symbol-like query (snake_case, camelCase, path, symbol or ID), and its trimmed
+/// form. Plain multi-word prose and plain single lowercase words take tokenized search only.
+pub fn identifier_query(raw: &str) -> Option<&str> {
+    let mut s = raw.trim();
+    for q in ['"', '`', '\''] {
+        s = s.strip_prefix(q).and_then(|x| x.strip_suffix(q)).unwrap_or(s);
+    }
+    if s.len() < 3 || !s.is_ascii() || s.bytes().any(|b| b.is_ascii_whitespace()) || !s.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let separator = s.bytes().any(|b| matches!(b, b'_' | b'-' | b'/' | b'.' | b':' | b'+' | b'$' | b'@'));
+    let mixed_case = s.bytes().any(|b| b.is_ascii_lowercase()) && s.bytes().any(|b| b.is_ascii_uppercase());
+    (separator || mixed_case).then_some(s)
+}
+
+/// Case-insensitive substring match without per-document allocations for ASCII identifiers.
+pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() {
+        let (hay, needle) = (haystack.as_bytes(), needle.as_bytes());
+        return hay.len() >= needle.len() && hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+    }
+    let needle = needle.to_lowercase();
+    haystack.to_lowercase().contains(&needle)
+}
+
 impl Entry {
     /// What one word adds to the score.
     fn score_word(&self, word: &str) -> u32 {
@@ -668,6 +711,25 @@ impl Entry {
             return 3;
         }
         u32::from(has_word(&self.id.to_lowercase(), word) || self.texts().filter(|(k, _)| *k != "title").any(|(_, t)| has_word(&t.to_lowercase(), word)))
+    }
+
+    /// Exact identifier/symbol boost when this entry names `needle` (ASCII case-insensitive substring): the ID weighs
+    /// most, then the title, then any other text, target, path, pin path/symbol or link text.
+    fn identifier_boost(&self, needle: &str) -> u32 {
+        if contains_ignore_case(&self.id, needle) {
+            return IDENTIFIER_ID_BOOST;
+        }
+        if contains_ignore_case(self.title(), needle) {
+            return IDENTIFIER_TITLE_BOOST;
+        }
+        let field = |s: &str| !s.is_empty() && contains_ignore_case(s, needle);
+        let checks = self.texts().any(|(k, t)| k != "title" && field(t))
+            || self.path.as_deref().is_some_and(field)
+            || self.targets.iter().any(|t| field(t))
+            || self.pins().any(|p| ["path", "symbol"].iter().any(|k| p.get(*k).and_then(Value::as_str).is_some_and(field)))
+            || self.links().any(|l| ["target", "note"].iter().any(|k| l.get(*k).and_then(Value::as_str).is_some_and(field)))
+            || self.pinned_paths().any(|p| contains_ignore_case(p, needle));
+        if checks { IDENTIFIER_FIELD_BOOST } else { 0 }
     }
 }
 
@@ -813,5 +875,34 @@ impl DupIndex {
             }
         }
         found.into_iter().map(|(i, (best, dup))| (i, best, dup)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{contains_ignore_case, identifier_query};
+
+    #[test]
+    fn identifier_queries_are_single_identifier_like_tokens() {
+        assert_eq!(identifier_query(" r_chain_pre_coord "), Some("r_chain_pre_coord"));
+        assert_eq!(identifier_query("`WCP_CONSTANT_SUM`"), Some("WCP_CONSTANT_SUM"));
+        assert_eq!(identifier_query("\"MemPoolAccept\""), Some("MemPoolAccept"));
+        assert_eq!(identifier_query("src/script/interpreter.cpp"), Some("src/script/interpreter.cpp"));
+        assert_eq!(identifier_query("TASK-042059"), Some("TASK-042059"));
+        assert_eq!(identifier_query("chain sum counter"), None);
+        assert_eq!(identifier_query("signer"), None);
+        assert_eq!(identifier_query("ab"), None);
+        assert_eq!(identifier_query("*"), None);
+        assert_eq!(identifier_query("naïve_field"), None);
+        assert_eq!(identifier_query(""), None);
+    }
+
+    #[test]
+    fn contains_ignore_case_is_case_fold_without_allocating_for_ascii() {
+        assert!(contains_ignore_case("calls R_CHAIN_PRE_COORD here", "r_chain_pre_coord"));
+        assert!(contains_ignore_case("src/script/interpreter.cpp", "SRC/SCRIPT/INTERPRETER.CPP"));
+        assert!(contains_ignore_case("abc", "abc") && !contains_ignore_case("ab", "abc"));
+        assert!(!contains_ignore_case("chain_pre_coord", "r_chain_pre_coord"));
+        assert!(contains_ignore_case("é", ""));
     }
 }

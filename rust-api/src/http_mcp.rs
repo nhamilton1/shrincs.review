@@ -49,23 +49,27 @@ fn mcp(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     }
     // ask_question and report_bug write only with a bearer (agent session); cookies are not accepted here.
     let auth = authenticate(ctx, c.header("authorization").as_deref(), None)?;
-    // Calls without a session share one allowance of working time, because the per-address buckets do not bound many
-    // addresses together. It counts real time, not the clock of `ctx`.
+    // Calls without a session each have their own allowance of working time, keyed by caller address, so one anonymous
+    // caller cannot exhaust the allowance for everyone else. It counts real time, not the clock of `ctx`.
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
     let now = || START.elapsed().as_secs_f64() * 1000.0;
     let (burst, share) = (ctx.policy.rate("mcp_anonymous_work_burst_ms", 10_000.0), ctx.policy.rate("mcp_anonymous_work_share", 0.5));
     let started = now();
-    if auth.is_none() {
-        let wait = ctx.app.mcp_work.lock().retry_after(burst, share, started);
+    let key = auth.is_none().then(|| addr_key(ctx, c));
+
+    if let Some(key) = &key {
+        let wait = ctx.app.mcp_work.lock().retry_after(key, burst, share, started);
         if wait > 0.0 {
-            return Ok(rpc_error(429, -32000, "rate-limited: mcp-anonymous-work (sign in for your own allowance)", Some(wait)));
+            return Ok(rpc_error(429, -32000, "rate-limited: mcp-anonymous-work (sign in for your own allowance; bearer tokens on read calls bypass the anonymous budget)", Some(wait)));
         }
     }
     let caller = McpAuth { person: auth.as_ref().filter(|a| a.session.role != "orchestrator").map(|a| a.person), request_id: c.request_id.clone() };
     let reply = handle_mcp(ctx, c, &parsed, &caller)?;
-    if auth.is_none() {
+    if let Some(key) = &key {
         let ended = now();
-        ctx.app.mcp_work.lock().charge(ended - started, burst, share, ended);
+        let max_entries = ctx.policy.rate("mcp_anonymous_work_max_addresses", 4_096.0).max(1.0) as usize;
+        let idle_ms = ctx.policy.rate("mcp_anonymous_work_idle_seconds", 300.0).max(0.0) * 1000.0;
+        ctx.app.mcp_work.lock().charge(key, ended - started, burst, share, ended, max_entries, idle_ms);
     }
     Ok(reply.header("cache-control", "no-store"))
 }
