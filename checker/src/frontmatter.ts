@@ -89,9 +89,139 @@ function isBlockScalarIndicator(s: string, start: number, end: number): boolean 
   return c1 === 45 || c1 === 43; // - or +
 }
 
+/**
+ * Single-pass validator for a single-line JSON-style flow value (`{...}` or `[...]`) so common
+ * inline objects like `agent: {"tool":"codex",...}` and `subagents: [{"model":"...",...}]` stay on
+ * `Bun.YAML.parse` instead of falling back to the ~40x slower JS `yaml` parser. Only accepts strict
+ * JSON syntax (double-quoted keys/strings, JSON primitives, balanced `{}`/`[]`) with verified-unique
+ * keys inside every object; anything else (aliases, anchors, tags, unquoted/duplicate keys) returns
+ * false and falls back to `yaml`.
+ */
+function isSafeJsonFlowValue(s: string, start: number, end: number): boolean {
+  let k = start;
+  const skipWs = () => {
+    while (k < end) {
+      const c = s.charCodeAt(k);
+      if (c === 32 || c === 9) k++;
+      else break;
+    }
+  };
+  const readJsonString = (): string | null => {
+    if (k >= end || s.charCodeAt(k) !== 34) return null;
+    const contentStart = k + 1;
+    k++;
+    let hasEscape = false;
+    while (k < end) {
+      const c = s.charCodeAt(k);
+      if (c === 92) { // '\'
+        hasEscape = true;
+        k += 2;
+        if (k > end) return null;
+        continue;
+      }
+      if (c === 34) {
+        const raw = s.slice(contentStart, k);
+        k++;
+        if (!hasEscape) return raw;
+        try {
+          return JSON.parse(`"${raw}"`) as string;
+        } catch {
+          return null;
+        }
+      }
+      if (c < 32) return null;
+      k++;
+    }
+    return null;
+  };
+  const parseValue = (depth: number): boolean => {
+    if (depth > 6) return false;
+    skipWs();
+    if (k >= end) return false;
+    const c = s.charCodeAt(k);
+    if (c === 34) return readJsonString() !== null;
+    if (c === 123) { // '{'
+      k++;
+      skipWs();
+      if (k < end && s.charCodeAt(k) === 125) { k++; return true; }
+      const keys = new Set<string>();
+      while (k < end) {
+        skipWs();
+        const key = readJsonString();
+        if (key === null || keys.has(key)) return false;
+        keys.add(key);
+        skipWs();
+        if (k >= end || s.charCodeAt(k) !== 58) return false; // ':'
+        k++;
+        if (!parseValue(depth + 1)) return false;
+        skipWs();
+        if (k >= end) return false;
+        const sep = s.charCodeAt(k);
+        if (sep === 125) { k++; return true; } // '}'
+        if (sep !== 44) return false; // ','
+        k++;
+      }
+      return false;
+    }
+    if (c === 91) { // '['
+      k++;
+      skipWs();
+      if (k < end && s.charCodeAt(k) === 93) { k++; return true; }
+      while (k < end) {
+        if (!parseValue(depth + 1)) return false;
+        skipWs();
+        if (k >= end) return false;
+        const sep = s.charCodeAt(k);
+        if (sep === 93) { k++; return true; } // ']'
+        if (sep !== 44) return false; // ','
+        k++;
+      }
+      return false;
+    }
+    if (c === 116 && s.startsWith("true", k)) { k += 4; return true; }
+    if (c === 102 && s.startsWith("false", k)) { k += 5; return true; }
+    if (c === 110 && s.startsWith("null", k)) { k += 4; return true; }
+    // JSON number: optional '-', digits, optional '.digits', optional exponent
+    if (c === 45 || (c >= 48 && c <= 57)) {
+      if (c === 45) k++;
+      if (k >= end) return false;
+      const d0 = s.charCodeAt(k);
+      if (d0 === 48) {
+        k++;
+      } else if (d0 >= 49 && d0 <= 57) {
+        k++;
+        while (k < end && s.charCodeAt(k) >= 48 && s.charCodeAt(k) <= 57) k++;
+      } else {
+        return false;
+      }
+      if (k < end && s.charCodeAt(k) === 46) {
+        k++;
+        if (k >= end || s.charCodeAt(k) < 48 || s.charCodeAt(k) > 57) return false;
+        while (k < end && s.charCodeAt(k) >= 48 && s.charCodeAt(k) <= 57) k++;
+      }
+      if (k < end && (s.charCodeAt(k) === 101 || s.charCodeAt(k) === 69)) {
+        k++;
+        if (k < end && (s.charCodeAt(k) === 43 || s.charCodeAt(k) === 45)) k++;
+        if (k >= end || s.charCodeAt(k) < 48 || s.charCodeAt(k) > 57) return false;
+        while (k < end && s.charCodeAt(k) >= 48 && s.charCodeAt(k) <= 57) k++;
+      }
+      return true;
+    }
+    return false;
+  };
+  if (!parseValue(0)) return false;
+  skipWs();
+  if (k === end) return true;
+  // Allow trailing `# comment` preceded by whitespace
+  return s.charCodeAt(k) === 35 && k > start && (s.charCodeAt(k - 1) === 32 || s.charCodeAt(k - 1) === 9);
+}
+
 function isSafeValueSpan(s: string, start: number, end: number): boolean {
   if (start >= end) return true;
   const vc = s.charCodeAt(start);
+  if (vc === 123 || vc === 91) {
+    if (isSafeJsonFlowValue(s, start, end)) return true;
+  }
   if (vc === 38 || vc === 42 || vc === 33 || vc === 123) return false; // &, *, !, {
   let bracketDepth = 0;
   let inSingle = false;

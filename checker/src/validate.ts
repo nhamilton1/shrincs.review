@@ -315,6 +315,12 @@ export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<strin
       copy("lease");
       copy("task");
       break;
+    case "coverage":
+      copy("pins");
+      copy("targets");
+      copy("created");
+      copy("lease");
+      break;
     default:
       copy("pins");
       copy("targets");
@@ -592,6 +598,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
 
 interface PriorAnchorEntry {
   id: string;
+  prefix: string;
   kind: "finding" | "graveyard" | "coverage";
   date: string;
   seq: number;
@@ -655,12 +662,37 @@ export function checkPriorWorkCitations(
   if (candidates.length === 0) return [];
 
   const byAnchor = new Map<string, PriorAnchorEntry[]>();
+  // Sentinel meaning an ID appeared under more than one lease on this anchor (cannot be excluded by a single lease).
+  const MULTI_LEASE = Symbol("multi-lease");
+  const acceptableByAnchor = new Map<string, Map<string, string | null | typeof MULTI_LEASE>>();
+  const getAcceptable = (anchor: string): Map<string, string | null | typeof MULTI_LEASE> | undefined => {
+    let acc = acceptableByAnchor.get(anchor);
+    if (acc) return acc;
+    const entries = byAnchor.get(anchor);
+    if (!entries) return undefined;
+    acc = new Map();
+    for (const e of entries) {
+      const prev = acc.get(e.id);
+      if (prev === undefined) acc.set(e.id, e.lease);
+      else if (prev !== e.lease) acc.set(e.id, MULTI_LEASE);
+    }
+    acceptableByAnchor.set(anchor, acc);
+    return acc;
+  };
   const addEntry = (data: Record<string, unknown>, kind: PriorAnchorEntry["kind"]) => {
     const id = typeof data.id === "string" ? data.id : "";
     if (!id) return;
     const date = typeof data.created === "string" ? data.created.slice(0, 10) : "";
     const lease = typeof data.lease === "string" && data.lease ? data.lease : null;
-    const entry: PriorAnchorEntry = { id, kind, date, seq: seqOfRecordId(id), lease, leaseSeq: citationLeaseSequence(lease) };
+    const entry: PriorAnchorEntry = {
+      id,
+      prefix: prefixOfRecordId(id),
+      kind,
+      date,
+      seq: seqOfRecordId(id),
+      lease,
+      leaseSeq: citationLeaseSequence(lease),
+    };
     for (const a of allAnchorsForIndex(data)) {
       let arr = byAnchor.get(a);
       if (!arr) {
@@ -689,57 +721,69 @@ export function checkPriorWorkCitations(
     const leaseSeq = citationLeaseSequence(recLease);
     const snapshot = submissionPaths !== undefined && !submissionPaths.has(rec.path);
 
-    const priorOlderDayIds = new Set<string>();
-    const ambiguousPriorIds = new Set<string>();
-    const priorAcceptableIds = new Set<string>();
+    // Fast path: if the record already cites any non-self, non-same-lease indexed record on any of its anchors,
+    // no error or flag can be emitted — skip scanning the anchor lists completely.
+    const mentioned = prechecked?.get(rec)?.mentionedPriorIds ?? extractMentionedPriorIds(d, rec.body);
+    let citedAny = false;
+    if (mentioned.length > 0) {
+      outerCite: for (const m of mentioned) {
+        if (m === id) continue;
+        for (const a of anchors) {
+          const acc = getAcceptable(a);
+          if (!acc) continue;
+          const entryLease = acc.get(m);
+          if (entryLease !== undefined && (entryLease === MULTI_LEASE || !recLease || entryLease !== recLease)) {
+            citedAny = true;
+            break outerCite;
+          }
+        }
+      }
+    }
+    if (citedAny) continue;
+
+    const priorOlderDayIds: string[] = [];
+    const ambiguousPriorIds: string[] = [];
     let firstOlderAnchor: string | null = null;
     let firstAmbiguousAnchor: string | null = null;
-    for (const a of anchors) {
+    outerScan: for (const a of anchors) {
       for (const e of byAnchor.get(a) ?? []) {
         if (e.id === id) continue;
         if (recLease && e.lease === recLease) continue;
+        if (e.kind !== "finding" && e.kind !== "graveyard") continue;
         const isOlderDay = Boolean(e.date && recDate && e.date < recDate);
-        const sameDay = Boolean(e.date && recDate && e.date === recDate);
-        const samePrefix = prefixOfRecordId(e.id) === recPrefix;
-        const isSameDayEarlierSeq = sameDay && samePrefix && e.seq < recSeq;
-        const isSameDayCrossPrefix = sameDay && !samePrefix;
-        // Any indexed record on the anchor can satisfy the citation, including one whose local `created` date is later
-        // than this record's; dates and sequence numbers only decide which records trigger the requirement.
-        priorAcceptableIds.add(e.id);
-        if (!isOlderDay && !isSameDayEarlierSeq && !isSameDayCrossPrefix) continue;
-        if (e.kind === "finding" || e.kind === "graveyard") {
-          // A later lease can arrive with yesterday's local date. In a combined train tree that
-          // must not retroactively block an earlier lease. The PR gate checks changed paths
-          // in submission mode, where an older date still counts regardless of lease order.
-          const reversed = snapshot && leaseSeq !== undefined && e.leaseSeq !== undefined && e.leaseSeq > leaseSeq;
-          if (isOlderDay && !reversed) {
-            priorOlderDayIds.add(e.id);
+        // A later lease can arrive with yesterday's local date. In a combined train tree that
+        // must not retroactively block an earlier lease. The PR gate checks changed paths
+        // in submission mode, where an older date still counts regardless of lease order.
+        const reversed = snapshot && leaseSeq !== undefined && e.leaseSeq !== undefined && e.leaseSeq > leaseSeq;
+        if (isOlderDay && !reversed) {
+          if (!priorOlderDayIds.includes(e.id)) {
+            priorOlderDayIds.push(e.id);
             firstOlderAnchor ??= a;
-          } else if (isOlderDay || isSameDayEarlierSeq) {
-            ambiguousPriorIds.add(e.id);
+            if (priorOlderDayIds.length >= 5) break outerScan;
+          }
+        } else if (priorOlderDayIds.length === 0 && ambiguousPriorIds.length < 5) {
+          const isSameDayEarlierSeq = Boolean(e.date && recDate && e.date === recDate) && e.prefix === recPrefix && e.seq < recSeq;
+          if ((isOlderDay || isSameDayEarlierSeq) && !ambiguousPriorIds.includes(e.id)) {
+            ambiguousPriorIds.push(e.id);
             firstAmbiguousAnchor ??= a;
           }
         }
       }
     }
-    if (priorOlderDayIds.size === 0 && ambiguousPriorIds.size === 0) continue;
+    if (priorOlderDayIds.length === 0 && ambiguousPriorIds.length === 0) continue;
 
-    const mentioned = prechecked?.get(rec)?.mentionedPriorIds ?? extractMentionedPriorIds(d, rec.body);
-    const citedAny = mentioned.some((m) => m !== id && priorAcceptableIds.has(m));
-    if (!citedAny) {
-      const strictOlder = priorOlderDayIds.size > 0;
-      const examples = [...(strictOlder ? priorOlderDayIds : ambiguousPriorIds)].slice(0, 5);
-      const anchor = (strictOlder ? firstOlderAnchor : firstAmbiguousAnchor) ?? anchors[0];
-      const where = kind === "finding" ? "front-matter links (type cites or refines) or prior_art" : "front-matter links (type cites or refines) or the graveyard summary/body";
-      const issueFn = strictOlder ? err : flag;
-      issues.push(
-        issueFn(
-          rec.path,
-          "prior-work.citation-required",
-          `target ${anchor} already has prior swarm records (${examples.join(", ")}); cite at least one in ${where} and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)`,
-        ),
-      );
-    }
+    const strictOlder = priorOlderDayIds.length > 0;
+    const examples = strictOlder ? priorOlderDayIds : ambiguousPriorIds;
+    const anchor = (strictOlder ? firstOlderAnchor : firstAmbiguousAnchor) ?? anchors[0];
+    const where = kind === "finding" ? "front-matter links (type cites or refines) or prior_art" : "front-matter links (type cites or refines) or the graveyard summary/body";
+    const issueFn = strictOlder ? err : flag;
+    issues.push(
+      issueFn(
+        rec.path,
+        "prior-work.citation-required",
+        `target ${anchor} already has prior swarm records (${examples.join(", ")}); cite at least one in ${where} and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)`,
+      ),
+    );
   }
   return issues;
 }

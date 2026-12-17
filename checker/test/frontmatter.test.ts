@@ -34,4 +34,15 @@ describe("parseFrontMatter", () => {
     const pins = r.data.pins as Array<{ lines: unknown }>;
     expect(pins[0]?.lines).toBe("298-309");
   });
+  it("parses single-line JSON flow values and still rejects duplicate keys or aliases", () => {
+    const ok = parseFrontMatter(
+      '---\nid: GRV-000001\nagent: {"tool":"codex","model":"gpt-6","operator_reviewed":false}\nsubagents: [{"model":"gpt-6","role":"a: b"}]\n---\nbody\n',
+    );
+    expect(ok.data.agent).toEqual({ tool: "codex", model: "gpt-6", operator_reviewed: false });
+    expect(ok.data.subagents).toEqual([{ model: "gpt-6", role: "a: b" }]);
+
+    expect(() => parseFrontMatter('---\nid: GRV-000001\nagent: {"a":1,"a":2}\n---\n')).toThrow(/unique|duplicate/i);
+    expect(() => parseFrontMatter('---\nid: GRV-000001\nagent: {"a":1,"\\u0061":2}\n---\n')).toThrow(/unique|duplicate/i);
+    expect(() => parseFrontMatter('---\nid: GRV-000001\nx: &a {"k":1}\ny: *a\n---\n')).toThrow(/alias/i);
+  });
 });

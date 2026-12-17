@@ -43,11 +43,10 @@ import { nodeKindOf, type RecordKind } from "./schema.ts";
 import { type PrecheckedRecord, streamChecksWhileLoading } from "./validate.ts";
 import { gitCommonDir } from "./validation-slot.ts";
 
-const CACHE_SCHEMA_VERSION = "v3";
-const IO_CONCURRENCY = 64;
-const UNCACHED_CHUNK = 128;
+const CACHE_SCHEMA_VERSION = "v4";
+const IO_CONCURRENCY = 128;
+const UNCACHED_CHUNK = 512;
 const RACY_NS = 2_000_000_000n; // 2 s racy-mtime/ctime safety margin
-const PRUNE_THRESHOLD = 100_000;
 const PRUNE_AGE_S = 14 * 86_400;
 
 type Env = Record<string, string | undefined>;
@@ -310,10 +309,20 @@ async function openCacheDb(dir: string): Promise<SqliteDatabase | undefined> {
     const db = new mod.Database(join(dir, "cache.sqlite"), { create: true });
     db.exec(`
       PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
+      PRAGMA synchronous = OFF;
       PRAGMA busy_timeout = 5000;
       PRAGMA temp_store = MEMORY;
-      PRAGMA cache_size = -4000;
+      PRAGMA cache_size = -64000;
+    `);
+    const userVer = (db.query("PRAGMA user_version").get() as { user_version?: number } | null)?.user_version ?? 0;
+    if (userVer < 4) {
+      db.exec(`
+        DROP TABLE IF EXISTS l1_stat;
+        DROP TABLE IF EXISTS l2_record;
+        PRAGMA user_version = 4;
+      `);
+    }
+    db.exec(`
       CREATE TABLE IF NOT EXISTS l1_stat (
         worktree_id TEXT NOT NULL,
         rel_path TEXT NOT NULL,
@@ -327,15 +336,15 @@ async function openCacheDb(dir: string): Promise<SqliteDatabase | undefined> {
         PRIMARY KEY (worktree_id, rel_path)
       ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS l2_record (
-        content_sha BLOB NOT NULL,
+        context_sha BLOB NOT NULL,
         rel_path TEXT NOT NULL,
         kind TEXT NOT NULL,
-        context_sha BLOB NOT NULL,
+        content_sha BLOB NOT NULL,
         parse_error TEXT,
         issues_json TEXT,
         compact_json TEXT,
         last_used_s INTEGER NOT NULL,
-        PRIMARY KEY (content_sha, rel_path, kind, context_sha)
+        PRIMARY KEY (context_sha, rel_path, kind, content_sha)
       ) WITHOUT ROWID;
     `);
     return db;
@@ -505,7 +514,7 @@ export async function loadValidatedRepoAsync(
         ctimeNs: bigint;
       }
 
-      const getL2 = db.query("SELECT parse_error, issues_json, compact_json FROM l2_record WHERE content_sha = ? AND rel_path = ? AND kind = ? AND context_sha = ?");
+      const getL2 = db.query("SELECT parse_error, issues_json, compact_json FROM l2_record WHERE context_sha = ? AND rel_path = ? AND kind = ? AND content_sha = ?");
 
       let l1Hits = 0;
       let l2Hits = 0;
@@ -614,7 +623,7 @@ export async function loadValidatedRepoAsync(
           }
           const contentSha = sha256Bytes(raw);
           const kindStr = it.kind ?? "";
-          const l2 = getL2.get(contentSha, it.rel, kindStr, contextSha) as L2Row | null;
+          const l2 = getL2.get(contextSha, it.rel, kindStr, contentSha) as L2Row | null;
           if (l2) {
             if (it.parentFindingIdx !== undefined || l2.parse_error !== null) pendingRows.set(idx, l2);
             else applyRow(idx, it, l2);
@@ -629,13 +638,13 @@ export async function loadValidatedRepoAsync(
               const issuesJson = serializePrechecked(pre);
               const compactJson = JSON.stringify(rec.data);
               loaded[idx] = rec;
-              l2Writes.push([contentSha, it.rel, kindStr, contextSha, null, issuesJson, compactJson, nowS]);
+              l2Writes.push([contextSha, it.rel, kindStr, contentSha, null, issuesJson, compactJson, nowS]);
             } catch (e) {
               const msg = (e as Error).message;
               if (it.strict) throw e;
               const stripped = msg.replace(`${it.rel}: `, "");
               pendingRows.set(idx, { parse_error: stripped, issues_json: null, compact_json: null });
-              l2Writes.push([contentSha, it.rel, kindStr, contextSha, stripped, null, null, nowS]);
+              l2Writes.push([contextSha, it.rel, kindStr, contentSha, stripped, null, null, nowS]);
             }
           }
           const st = chunkStats[k];
@@ -666,14 +675,13 @@ export async function loadValidatedRepoAsync(
             "INSERT OR REPLACE INTO l1_stat (worktree_id, rel_path, dev, ino, size, mtime_ns, ctime_ns, written_ns, content_sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
           );
           const putL2 = db.query(
-            "INSERT OR REPLACE INTO l2_record (content_sha, rel_path, kind, context_sha, parse_error, issues_json, compact_json, last_used_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO l2_record (context_sha, rel_path, kind, content_sha, parse_error, issues_json, compact_json, last_used_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
           );
           db.exec("BEGIN IMMEDIATE");
           for (const w of l1Writes) putL1.run(...w);
           for (const w of l2Writes) putL2.run(...w);
           if (l2Writes.length > 0) {
-            const cnt = (db.query("SELECT COUNT(*) AS n FROM l2_record").get() as { n: number } | null)?.n ?? 0;
-            if (cnt > PRUNE_THRESHOLD) db.query("DELETE FROM l2_record WHERE last_used_s < ?").run(nowS - PRUNE_AGE_S);
+            db.query("DELETE FROM l2_record WHERE context_sha != ? AND last_used_s < ?").run(contextSha, nowS - PRUNE_AGE_S);
           }
           db.exec("COMMIT");
         } catch {
