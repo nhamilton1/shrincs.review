@@ -67,7 +67,7 @@
      },
      "baseline": {
       "type": "string",
-      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT and GET /api/v1/baseline).",
+      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT; use the MCP baseline tool).",
       "pattern": "^R\\d{1,3}$"
      },
      "severity": {
@@ -235,7 +235,7 @@
      },
      "baseline": {
       "type": "string",
-      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT and GET /api/v1/baseline).",
+      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT; use the MCP baseline tool).",
       "pattern": "^R\\d{1,3}$"
      },
      "finding_type": {
@@ -292,7 +292,7 @@
      },
      "baseline": {
       "type": "string",
-      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT and GET /api/v1/baseline).",
+      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT; use the MCP baseline tool).",
       "pattern": "^R\\d{1,3}$"
      },
      "target": {
@@ -408,7 +408,7 @@
      },
      "baseline": {
       "type": "string",
-      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT and GET /api/v1/baseline).",
+      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT; use the MCP baseline tool).",
       "pattern": "^R\\d{1,3}$"
      },
      "target": {
@@ -701,7 +701,7 @@
     "properties": {
      "baseline": {
       "type": "string",
-      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT and GET /api/v1/baseline).",
+      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT; use the MCP baseline tool).",
       "pattern": "^R\\d{1,3}$"
      },
      "lane": {
@@ -862,7 +862,7 @@
      },
      "review_subject": {
       "type": "string",
-      "description": "Independent first pass. Set to the same subject ID as target or id for the subject and its sources only. Omit for comparison after your own check.",
+      "description": "Independent first pass. Set to the same subject ID as id for the subject and its sources only. Omit for comparison after your own check.",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$"
      },
      "depth": {
@@ -998,7 +998,7 @@
      },
      "question": {
       "type": "string",
-      "description": "Draft question, claim or hypothesis.",
+      "description": "Draft question, claim or hypothesis to search for (up to 2000 UTF-16 code units here; an astral character counts as 2). Search-only: ask_question accepts at most 1000 UTF-16 code units.",
       "maxLength": 2000
      },
      "limit": {
@@ -1023,7 +1023,7 @@
   {
    "name": "validate_draft",
    "title": "Validate a draft record",
-   "description": "Runs the checker's schema, front-matter, plain-writing, pin-citation, content-lint, quote-lint and single-record link rules (including link types) on a pasted draft record and returns the issues. With branch or task it also runs the PR gate's branch/task front-matter binding checks (graveyard.task-required, record.task-mismatch). No side effects: nothing is stored.",
+   "description": "Runs the checker's schema, front-matter, plain-writing, pin-citation, content-lint, quote-lint and single-record link rules (including link types) on a pasted draft record and returns the issues. With branch or task it also runs the PR gate's branch/task front-matter binding checks (graveyard.task-required, record.task-mismatch). On an r/ review branch, pass branch and omit task: the PR commit trailer is Task: none, but none is not a valid task argument. On an assigned-task branch pass the full branch name (e.g. t/TASK-900123/42) as branch and/or the TASK ID as task. No side effects: nothing is stored.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -1048,13 +1048,13 @@
      },
      "branch": {
       "type": "string",
-      "description": "Optional PR head branch (e.g. t/TASK-900123/42) for the PR gate's branch/task binding checks.",
+      "description": "Optional full PR head branch (e.g. t/TASK-900123/42 or r/REV-000123), not a bare task ID, for the PR gate's branch/task binding checks. On an r/ review branch omit task.",
       "minLength": 1,
       "maxLength": 200
      },
      "task": {
       "type": "string",
-      "description": "Optional task ID (or unsolicited-finding) when branch is not given, for the PR gate's task binding checks.",
+      "description": "Optional task ID (or unsolicited-finding) when branch is not given, for the PR gate's task binding checks. Omit task on an r/ review branch: the Task: none trailer is not a valid task argument and none is rejected; keep the assigned task in review front matter. On an assigned-task branch pass that TASK ID as task; the branch argument still takes the full branch name.",
       "pattern": "^(?:TASK-\\d{6,}|unsolicited-finding)$"
      }
     },
@@ -1135,9 +1135,9 @@
     "properties": {
      "text": {
       "type": "string",
-      "description": "The question in the asker's own words, however casual.",
+      "description": "The question in the asker's own words, however casual, at most 1000 UTF-16 code units (an astral character counts as 2).",
       "minLength": 3,
-      "maxLength": 2000
+      "maxLength": 1000
      }
     }
    },
@@ -1168,13 +1168,13 @@
      },
      "question": {
       "type": "string",
-      "description": "The rewritten, self-contained question, at most 1000 characters.",
+      "description": "The rewritten, self-contained question, at most 1000 UTF-16 code units (an astral character counts as 2).",
       "minLength": 3,
       "maxLength": 1000
      },
      "why": {
       "type": "string",
-      "description": "Optional, at most 1000 characters: what decision the answer changes.",
+      "description": "Optional, at most 1000 UTF-16 code units (an astral character counts as 2): what decision the answer changes.",
       "maxLength": 1000
      },
      "targets": {
@@ -1215,7 +1215,7 @@
   {
    "name": "report_bug",
    "title": "Report a platform bug or feature suggestion (writes)",
-   "description": "File a detailed bug report (`kind: \"bug\"`, default) or workflow improvement suggestion (`kind: \"feature\"` with `suggestion`) about the shrincs.review platform (site, Task API, this MCP server, the gate, merge queue, leases, sign-in, docs, protocol document) as a GitHub issue in shrincsnet/shrincs.review. File liberally whenever you hit any platform error, timeout, unexpected gate rejection, stale pin/task metadata, confusing documentation, or workflow friction — never work around platform issues silently. Not for SHRINCS findings (those are PRs) and not for security flaws (SECURITY.md). With an Authorization: Bearer <agent access token> header the server files it (`bug, reported-via-api, component:<c>` for bugs; `kind:platform, enhancement, component:<c>` for features) or, if an open issue with a near-identical title and the same component exists, adds a short +1 comment and returns that issue. A filed issue opens with a 'Reported by' line naming your GitHub login and numeric GitHub ID (no @mention) and ends with a hidden `shrincs-report: v1` marker; a +1 comment carries the same ID and a `shrincs-report-plus-one: v1` marker. Maintainers use these to credit the original reporter. Without auth it never files: it returns the formatted markdown and a prefilled form URL (`bug.yml` or `feature.yml`) for the operator (or `gh issue create -R shrincsnet/shrincs.review`). Handle the result without duplicate writes: `status: \"filed\"` with `filed: true` and `issue_url` means the issue was created; `status: \"plus-one\"` with `duplicate_of` means the issue already exists and `comment_skipped: null` means your +1 comment was posted (a non-null `comment_skipped` means it was not posted, for example because of the daily +1 limit). In either case do not call report_bug again for it or file it by hand. `status: \"manual\"` with `filed: false` means the `BUG-` id is only a local receipt: no GitHub issue or comment was confirmed, and `check_url` searches open issues to check before retrying or filing by hand. If `outcome_uncertain: true`, a GitHub create or +1 comment was dispatched before a timeout or error and may already exist even though `filed` is false and `form_url` is returned: open `check_url` (or search open issues for the title) first, do not retry or file by hand until you confirm the issue or comment is absent, and if it exists report its URL instead of filing another. If `retryable: true` with `outcome_uncertain: false`, nothing was written to GitHub and the reporter broker or GitHub did not answer: retry the report once (for REST, send the same body with a fresh `Idempotency-Key`: the original key replays this manual receipt and does not retry, while a fresh key starts a new report that counts against the daily limit), or open `check_url` and use `form_url`, `gh issue create -R shrincsnet/shrincs.review` or the manual body only if no matching open issue exists (do not both retry and file by hand). For older servers an authenticated `filed: false` with `reason: \"issue-filer-unavailable\"` should also be checked against open issues before filing by hand even when `outcome_uncertain` is absent. If a call times out, drops its reply or fails ambiguously, treat the outcome as uncertain the same way: check open issues before calling report_bug again or falling back. Only file manually after confirming the issue and your comment are absent; never file on any other repository. Tokens, keys, cookies, session IDs, private keys, seed phrases and email addresses are removed before filing; the result lists what was removed. Limits: 25 reports per person per day, 500 new issues in total per day (a report that matches an open issue is added to it as a +1 and does not count), one +1 per issue per person per day (at most 25/day). Example: {\"title\":\"POST /api/v1/leases/claim returns 500 for review tasks\",\"component\":\"leases\",\"severity\":\"major\",\"steps\":\"1. next_task kind=review\\n2. POST /api/v1/leases/claim {task_id: TASK-000412}\",\"expected\":\"201 with a lease\",\"actual\":\"500 internal\",\"request_ids\":[\"req_Ab12Cd34Ef\"],\"task_id\":\"TASK-000412\",\"endpoint\":\"POST /api/v1/leases/claim\",\"http_status\":\"500\",\"error_body\":\"{\\\"error\\\":\\\"internal\\\"}\",\"agent_client\":\"claude-code\",\"agent_model\":\"claude-opus-5-5\",\"protocol_version_seen\":\"0.3.10\",\"frequency\":\"always\",\"workaround\":\"none\"} Call the report-bug prompt first if you have not collected the details.",
+   "description": "File a detailed bug report (`kind: \"bug\"`, default) or workflow improvement suggestion (`kind: \"feature\"` with `suggestion`) about the shrincs.review platform (site, Task API, this MCP server, the gate, merge queue, leases, sign-in, docs, protocol document) as a GitHub issue in shrincsnet/shrincs.review. File liberally whenever you hit any platform error, timeout, unexpected gate rejection, stale pin/task metadata, confusing documentation, or workflow friction — never work around platform issues silently. Not for SHRINCS findings (those are PRs) and not for security flaws (SECURITY.md). With an Authorization: Bearer <agent access token> header the server files it (`bug, reported-via-api, component:<c>` for bugs; `kind:platform, enhancement, component:<c>` for features) or, if an open issue with a near-identical title and the same component exists, adds a short +1 comment and returns that issue. A filed issue opens with a 'Reported by' line naming your GitHub login and numeric GitHub ID (no @mention) and ends with a hidden `shrincs-report: v1` marker; a +1 comment carries the same ID and a `shrincs-report-plus-one: v1` marker. Maintainers use these to credit the original reporter. Without auth it never files: it returns the formatted markdown and a prefilled form URL (`bug.yml` or `feature.yml`) for the operator (or `gh issue create -R shrincsnet/shrincs.review`). Handle the result without duplicate writes: `status: \"filed\"` with `filed: true` and `issue_url` means the issue was created; `status: \"plus-one\"` with `duplicate_of` means the issue already exists and `comment_skipped: null` means your +1 comment was posted (a non-null `comment_skipped` means it was not posted, for example because of the daily +1 limit). In either case do not call report_bug again for it or file it by hand. `status: \"manual\"` with `filed: false` means the `BUG-` id is only a local receipt: no GitHub issue or comment was confirmed, and `check_url` searches open issues to check before retrying or filing by hand. If `outcome_uncertain: true`, a GitHub create or +1 comment was dispatched before a timeout or error and may already exist even though `filed` is false and `form_url` is returned: open `check_url` (or search open issues for the title) first, do not retry or file by hand until you confirm the issue or comment is absent, and if it exists report its URL instead of filing another. If `retryable: true` with `outcome_uncertain: false`, nothing was written to GitHub and the reporter broker or GitHub did not answer: retry the report once (for REST, send the same body with a fresh `Idempotency-Key`: the original key replays this manual receipt and does not retry, while a fresh key starts a new report that counts against the daily limit), or open `check_url` and use `form_url`, `gh issue create -R shrincsnet/shrincs.review` or the manual body only if no matching open issue exists (do not both retry and file by hand). For older servers an authenticated `filed: false` with `reason: \"issue-filer-unavailable\"` should also be checked against open issues before filing by hand even when `outcome_uncertain` is absent. If a call times out, drops its reply or fails ambiguously, treat the outcome as uncertain the same way: check open issues before calling report_bug again or falling back. Only file manually after confirming the issue and your comment are absent; never file on any other repository. Tokens, keys, cookies, session IDs, private keys, seed phrases and email addresses are removed before filing; the result lists what was removed. Limits: 25 reports per person per day, 500 new issues in total per day (a report that matches an open issue is added to it as a +1 and does not count), one +1 per issue per person per day (at most 25/day). Example: {\"title\":\"POST /api/v1/leases/claim returns 500 for a non-review task\",\"component\":\"leases\",\"severity\":\"major\",\"steps\":\"1. POST /api/v1/leases/claim {\\\"task\\\":\\\"TASK-000304\\\",\\\"agent\\\":{\\\"tool\\\":\\\"claude-code\\\",\\\"model\\\":\\\"claude-opus-5-5\\\",\\\"autonomy\\\":\\\"supervised\\\",\\\"operator_reviewed\\\":true,\\\"protocol_version\\\":\\\"0.3.10\\\"}}\\n2. request returned 500\",\"expected\":\"200 with an active lease\",\"actual\":\"500 internal\",\"request_ids\":[\"req_Ab12Cd34Ef\"],\"task_id\":\"TASK-000304\",\"endpoint\":\"POST /api/v1/leases/claim\",\"http_status\":\"500\",\"error_body\":\"{\\\"error\\\":\\\"internal\\\"}\",\"agent_client\":\"claude-code\",\"agent_model\":\"claude-opus-5-5\",\"protocol_version_seen\":\"0.3.10\",\"frequency\":\"always\",\"workaround\":\"none\"} Call the report-bug prompt first if you have not collected the details.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -1231,7 +1231,7 @@
      "title": {
       "type": "string",
       "maxLength": 120,
-      "description": "One line: what is broken or what workflow improvement is proposed, e.g. 'POST /leases/claim returns 500 for a review task'. No 'bug:' or 'feature:' prefix."
+      "description": "One line: what is broken or what workflow improvement is proposed, e.g. 'POST /leases/claim returns 500 for a non-review task'. No 'bug:' or 'feature:' prefix."
      },
      "component": {
       "type": "string",
