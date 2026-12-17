@@ -191,7 +191,7 @@ day still apply), and their bug/feature credits granted during the active window
 **Platform security reports.** A security flaw in the platform goes to GitHub Private Vulnerability
 Reporting, never a public issue. An accepted report earns `security_report_accepted` points, 0.25 to 5 pts by grade
 (`info` 25, `low` 100, `medium` 200, `high` 300, `critical` 500 cp) and uncapped (rubric in
-[SECURITY.md](SECURITY.md#credit)). The entry has `kind: security` and names the GitHub advisory
+[SECURITY.md](SECURITY.md#recognition-and-credit)). The entry has `kind: security` and names the GitHub advisory
 (`advisory: GHSA-xxxx-xxxx-xxxx`) instead of an issue. It is recorded only after the advisory is published, never
 before, so the ledger never leaks an open flaw.
 
