@@ -52,6 +52,18 @@ pub struct PointsHistory {
     pub answer_points_today: Option<Rc<dyn Fn(i64, &str) -> Res<f64>>>,
 }
 
+/// The explicit object-review half of one joint finding+object pair-cap plan. It is scoped to the shared paid state
+/// that produced it, validated against the object plan on use, and applied at most once.
+pub struct ReviewPairPlan {
+    objects: Vec<(ReviewCandidate, bool)>,
+    applied: bool,
+    pair_cap: f64,
+    history_pairs: HashMap<(i64, i64), f64>,
+    history_linked: HashMap<(i64, i64), bool>,
+    in_call: HashMap<(i64, i64), f64>,
+    timestamps: HashMap<(i64, i64), Vec<f64>>,
+}
+
 /// Counters that one settlement shares between finding reviews and object reviews. Pass the same one to both functions.
 #[derive(Default)]
 pub struct PaidSoFar {
@@ -59,6 +71,8 @@ pub struct PaidSoFar {
     pub in_call: RefCell<HashMap<(i64, i64), f64>>,
     /// `paidTimestamps`: sliding 30-day payout times by (reviewer, author) (`points-10`).
     pub timestamps: RefCell<HashMap<(i64, i64), Vec<f64>>>,
+    /// The pending or already-applied joint review pair-cap plan shared by both settlement passes.
+    pub review_pair_plan: RefCell<Option<ReviewPairPlan>>,
 }
 
 /// `opts` of `pointsForOutcomes`. `paid`, `locusIndex` and `repo` are fields or are derived from them.
@@ -401,36 +415,174 @@ fn is_linked(history: &PointsHistory, reviewer: i64, authors: &[i64]) -> Res<boo
     Ok(false)
 }
 
-impl PaidSoFar {
-    /// Whether a payout to `reviewer` is allowed: not linked to an author, and within the sliding 30-day pair window
-    /// (REQ-909). An allowed one is recorded against every co-author pair. Capped or linked shares are simply not paid.
-    fn may_pay(&self, history: &PointsHistory, reviewer: i64, authors: &[i64], at: f64, pair_cap: f64) -> Res<bool> {
-        if is_linked(history, reviewer, authors)? {
+/// One review payout that the rolling 30-day pair cap may withhold.
+#[derive(Clone)]
+struct ReviewCandidate {
+    at: f64,
+    subject: String,
+    review: String,
+    reviewer: i64,
+    authors: Vec<i64>,
+    linked: bool,
+    event: String,
+    draft: Option<LedgerDraft>,
+}
+
+/// A zero-pay review row is not emitted and must not consume a paid pair-cap slot.
+fn payable_review_candidate(c: &ReviewCandidate) -> bool {
+    c.draft.as_ref().is_some_and(|d| d.centipoints != 0.0)
+}
+
+fn same_f64(a: f64, b: f64) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+fn same_review_candidate(a: &ReviewCandidate, b: &ReviewCandidate) -> bool {
+    if a.subject != b.subject || a.review != b.review || a.reviewer != b.reviewer || a.linked != b.linked || a.event != b.event {
+        return false;
+    }
+    if !same_f64(a.at, b.at) || a.authors != b.authors {
+        return false;
+    }
+    match (&a.draft, &b.draft) {
+        (None, None) => true,
+        (Some(da), Some(db)) => {
+            da.person == db.person && same_f64(da.centipoints, db.centipoints) && da.event == db.event && da.subject == db.subject
+                && da.policy_version == db.policy_version && da.note == db.note
+        }
+        _ => false,
+    }
+}
+
+/// Chronological pair-cap order: (atMs, subject, reviewId, reviewer), with invalid dates last.
+fn candidate_order(a: &ReviewCandidate, b: &ReviewCandidate) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.at.is_finite(), b.at.is_finite()) {
+        (true, false) => return Ordering::Less,
+        (false, true) => return Ordering::Greater,
+        _ => {}
+    }
+    let by_time = if a.at.is_finite() { a.at.partial_cmp(&b.at).unwrap_or(Ordering::Equal) } else { Ordering::Equal };
+    by_time.then_with(|| locale_cmp(&a.subject, &b.subject))
+        .then_with(|| locale_cmp(&a.review, &b.review))
+        .then(a.reviewer.cmp(&b.reviewer))
+        .then_with(|| locale_cmp(&a.event, &b.event))
+}
+
+fn target_authors(authors: &[i64]) -> &[i64] {
+    if authors.is_empty() { &[0] } else { authors }
+}
+
+fn snapshot_history(candidates: &[ReviewCandidate], history: &PointsHistory) -> Res<(HashMap<(i64, i64), f64>, HashMap<(i64, i64), bool>)> {
+    let mut pairs = HashMap::new();
+    let mut linked = HashMap::new();
+    for c in candidates {
+        for a in target_authors(&c.authors) {
+            let key = (c.reviewer, *a);
+            if let std::collections::hash_map::Entry::Vacant(entry) = pairs.entry(key) {
+                entry.insert(match &history.pair_paid { Some(f) => f(key)?, None => 0.0 });
+            }
+        }
+        for a in &c.authors {
+            let key = (c.reviewer, *a);
+            if let std::collections::hash_map::Entry::Vacant(entry) = linked.entry(key) {
+                entry.insert(match &history.linked { Some(f) => f(key)?, None => false });
+            }
+        }
+    }
+    Ok((pairs, linked))
+}
+
+fn same_paid_counts(a: &HashMap<(i64, i64), f64>, b: &HashMap<(i64, i64), f64>) -> bool {
+    a.len() == b.len() && a.iter().all(|(key, value)| b.get(key).is_some_and(|other| same_f64(*value, *other)))
+}
+
+fn same_paid_timestamps(a: &HashMap<(i64, i64), Vec<f64>>, b: &HashMap<(i64, i64), Vec<f64>>) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(key, times)| {
+            b.get(key).is_some_and(|other| times.len() == other.len() && times.iter().zip(other).all(|(x, y)| same_f64(*x, *y)))
+        })
+}
+
+impl ReviewPairPlan {
+    fn matches(&self, pair_cap: f64, history: &PointsHistory, in_call: &HashMap<(i64, i64), f64>, timestamps: &HashMap<(i64, i64), Vec<f64>>) -> Res<bool> {
+        if !same_f64(self.pair_cap, pair_cap) || !same_paid_counts(&self.in_call, in_call) || !same_paid_timestamps(&self.timestamps, timestamps) {
             return Ok(false);
         }
-        let authors = if authors.is_empty() { &[0] } else { authors };
-        let (mut in_call, mut timestamps) = (self.in_call.borrow_mut(), self.timestamps.borrow_mut());
-        for a in authors {
-            let key = (reviewer, *a);
-            let mut count = in_call.get(&key).copied().unwrap_or(0.0);
-            if at.is_finite() {
-                let times = timestamps.get(&key).map_or(&[][..], Vec::as_slice);
-                count = (count - times.len() as f64).max(0.0) + within_30d(times, at);
-            }
-            let prior = match &history.pair_paid { Some(f) => f(key)?, None => 0.0 } + count;
-            if prior >= pair_cap {
+        for (key, expected) in &self.history_pairs {
+            let prior = match &history.pair_paid { Some(f) => f(*key)?, None => 0.0 };
+            if !same_f64(prior, *expected) {
                 return Ok(false);
             }
         }
-        for a in authors {
-            let key = (reviewer, *a);
-            *in_call.entry(key).or_default() += 1.0;
-            if at.is_finite() {
-                timestamps.entry(key).or_default().push(at);
+        for (key, expected) in &self.history_linked {
+            let linked = match &history.linked { Some(f) => f(*key)?, None => false };
+            if linked != *expected {
+                return Ok(false);
             }
         }
         Ok(true)
     }
+}
+
+fn record_pair_payout(in_call: &mut HashMap<(i64, i64), f64>, timestamps: &mut HashMap<(i64, i64), Vec<f64>>, reviewer: i64, authors: &[i64], at: f64) {
+    for a in target_authors(authors) {
+        let key = (reviewer, *a);
+        *in_call.entry(key).or_default() += 1.0;
+        if at.is_finite() {
+            timestamps.entry(key).or_default().push(at);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_pair_payout(
+    in_call: &mut HashMap<(i64, i64), f64>,
+    timestamps: &mut HashMap<(i64, i64), Vec<f64>>,
+    history: &PointsHistory,
+    reviewer: i64,
+    authors: &[i64],
+    at: f64,
+    pair_cap: f64,
+    linked: bool,
+) -> Res<bool> {
+    if linked {
+        return Ok(false);
+    }
+    for a in target_authors(authors) {
+        let key = (reviewer, *a);
+        let mut count = in_call.get(&key).copied().unwrap_or(0.0);
+        if at.is_finite() {
+            let times = timestamps.get(&key).map_or(&[][..], Vec::as_slice);
+            count = (count - times.len() as f64).max(0.0) + within_30d(times, at);
+        }
+        let prior = match &history.pair_paid { Some(f) => f(key)?, None => 0.0 } + count;
+        if prior >= pair_cap {
+            return Ok(false);
+        }
+    }
+    record_pair_payout(in_call, timestamps, reviewer, authors, at);
+    Ok(true)
+}
+
+fn admit_review_candidates(
+    candidates: &[ReviewCandidate],
+    in_call: &mut HashMap<(i64, i64), f64>,
+    timestamps: &mut HashMap<(i64, i64), Vec<f64>>,
+    history: &PointsHistory,
+    pair_cap: f64,
+) -> Res<Vec<bool>> {
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|&a, &b| candidate_order(&candidates[a], &candidates[b]));
+    let mut admitted = vec![false; candidates.len()];
+    for i in order {
+        let c = &candidates[i];
+        if !payable_review_candidate(c) {
+            continue;
+        }
+        admitted[i] = admit_pair_payout(in_call, timestamps, history, c.reviewer, &c.authors, c.at, pair_cap, c.linked)?;
+    }
+    Ok(admitted)
 }
 
 struct FindingPointsOptions<'a> {
@@ -442,7 +594,11 @@ struct FindingPointsOptions<'a> {
     cls: &'a MissionClassification,
     /// Counter of prior accepted informational/low findings by (author, anchor target) (`points-9`).
     prior_low: &'a mut HashMap<(i64, String), f64>,
-    paid: &'a PaidSoFar,
+}
+
+enum FindingSlot {
+    Draft(LedgerDraft),
+    Review(usize),
 }
 
 /// Anchors of a record, for the decay per target.
@@ -450,10 +606,32 @@ fn anchors(cls: &MissionClassification) -> &[String] {
     if cls.anchor_targets.is_empty() { std::slice::from_ref(&cls.anchor_target) } else { &cls.anchor_targets }
 }
 
-/// Ledger drafts for one decided finding (§9.2). Non-terminal states yield nothing (REQ-901).
-/// Pair cap and linked-people rules (REQ-909) apply to every review/refutation payout; the per-pair counts
-/// include payouts made earlier in the same call through `paid`.
-fn finding_points(bundle: &FindingBundle, outcome: &FindingOutcome, pp: &PointsPolicy, opts: FindingPointsOptions) -> Res<Vec<LedgerDraft>> {
+#[allow(clippy::too_many_arguments)]
+fn push_review_slot(
+    candidates: &mut Vec<ReviewCandidate>,
+    slots: &mut Vec<FindingSlot>,
+    subject: &str,
+    at: f64,
+    r: &CountedReview,
+    authors: &[i64],
+    linked: bool,
+    event: &str,
+    draft: Option<LedgerDraft>,
+) {
+    let index = candidates.len();
+    candidates.push(ReviewCandidate {
+        at, subject: subject.into(), review: r.id.clone(), reviewer: r.reviewer, authors: authors.to_vec(), linked, event: event.into(), draft,
+    });
+    slots.push(FindingSlot::Review(index));
+}
+
+fn collect_finding_slots(
+    bundle: &FindingBundle,
+    outcome: &FindingOutcome,
+    pp: &PointsPolicy,
+    opts: &mut FindingPointsOptions,
+    candidates: &mut Vec<ReviewCandidate>,
+) -> Res<Vec<FindingSlot>> {
     let f = &bundle.finding;
     let authors = raw_authors(f);
     let claimed = f.str("claimed_severity").unwrap_or("");
@@ -461,11 +639,10 @@ fn finding_points(bundle: &FindingBundle, outcome: &FindingOutcome, pp: &PointsP
     let draft = |person: i64, centipoints: f64, event: &str, note: Option<&CountedReview>| LedgerDraft {
         person, centipoints, event: event.into(), subject: f.id().into(), policy_version: version(pp), note: note.map(|r| r.id.clone()),
     };
-    let mut out: Vec<LedgerDraft> = vec![];
+    let mut slots: Vec<FindingSlot> = vec![];
 
     let created: HashMap<&str, &str> = bundle.reviews.iter().filter_map(|r| Some((r.str("id")?, r.str("created")?))).collect();
-    let pair_cap = raw(pp, &["pair_cap_per_30d"]);
-    let may_pay = |r: &CountedReview| opts.paid.may_pay(opts.history, r.reviewer, &authors, date_ms(created.get(r.id.as_str()).copied().or(f.str("created"))), pair_cap);
+    let review_at = |r: &CountedReview| date_ms(created.get(r.id.as_str()).copied().or(f.str("created")));
     let counted = || outcome.reviews.iter().filter(|r| r.counted);
     let supporters: Vec<&CountedReview> = counted().filter(|r| matches!(r.verdict.as_str(), "valid" | "valid-narrower")).collect();
     let refuters: Vec<&CountedReview> = counted().filter(|r| matches!(r.verdict.as_str(), "invalid" | "not-reproducible" | "out-of-scope" | "trivial")).collect();
@@ -501,7 +678,7 @@ fn finding_points(bundle: &FindingBundle, outcome: &FindingOutcome, pp: &PointsP
                     cp = round_half_even(base * low_finding_decay_multiplier(prior, pp));
                 }
                 if cp != 0.0 {
-                    out.push(draft(person, cp, "finding-accepted", None));
+                    slots.push(FindingSlot::Draft(draft(person, cp, "finding-accepted", None)));
                 }
             }
             if !supporters.is_empty() {
@@ -509,18 +686,20 @@ fn finding_points(bundle: &FindingBundle, outcome: &FindingOutcome, pp: &PointsP
                 let pool_mult = positive(pp, "accept_review_pool_max_multiples").map_or(n, |max| n.min(max));
                 let review_shares = split_half_even(pool_mult * base_review_award, &vec![1.0; supporters.len()]);
                 for (r, share) in supporters.iter().zip(review_shares) {
-                    if may_pay(r)? {
-                        let calibrated = overclaimed && (r.verdict == "valid-narrower" || r.level.as_deref() == Some(s));
-                        let award = share + if calibrated { calib_bonus } else { 0.0 };
-                        if award != 0.0 {
-                            out.push(draft(r.reviewer, award, "review-matched", Some(r)));
-                        }
+                    let calibrated = overclaimed && (r.verdict == "valid-narrower" || r.level.as_deref() == Some(s));
+                    let award = share + if calibrated { calib_bonus } else { 0.0 };
+                    if award == 0.0 {
+                        continue;
                     }
+                    let linked = is_linked(opts.history, r.reviewer, &authors)?;
+                    push_review_slot(candidates, &mut slots, f.id(), review_at(r), r, &authors, linked, "review-matched", Some(draft(r.reviewer, award, "review-matched", Some(r))));
                 }
             }
             let wrong_refute_penalty = num(pp, &["review_mismatched_refute", s]).unwrap_or(0.0);
             if wrong_refute_penalty < 0.0 {
-                out.extend(refuters.iter().map(|r| draft(r.reviewer, wrong_refute_penalty, "review-mismatched", Some(r))));
+                for r in &refuters {
+                    slots.push(FindingSlot::Draft(draft(r.reviewer, wrong_refute_penalty, "review-mismatched", Some(r))));
+                }
             }
         }
         state if state == "refuted" || (state == "withdrawn" && outcome.withdrawn_after_refutation == Some(true)) => {
@@ -529,9 +708,8 @@ fn finding_points(bundle: &FindingBundle, outcome: &FindingOutcome, pp: &PointsP
                 let pay = num(pp, &["review_matched_trivial"]).unwrap_or(50.0);
                 if pay > 0.0 {
                     for r in counted().filter(|r| r.verdict == "trivial") {
-                        if may_pay(r)? {
-                            out.push(draft(r.reviewer, pay, "review-matched", Some(r)));
-                        }
+                        let linked = is_linked(opts.history, r.reviewer, &authors)?;
+                        push_review_slot(candidates, &mut slots, f.id(), review_at(r), r, &authors, linked, "review-matched", Some(draft(r.reviewer, pay, "review-matched", Some(r))));
                     }
                 }
             } else {
@@ -541,13 +719,13 @@ fn finding_points(bundle: &FindingBundle, outcome: &FindingOutcome, pp: &PointsP
                 // the submitter without their consent, so splitting by co_finder_shares would let a finder hand the whole
                 // penalty to someone else.
                 if let Some(submitter) = authors.first() && penalty != 0.0 {
-                    out.push(draft(*submitter, penalty, "finding-refuted", None));
+                    slots.push(FindingSlot::Draft(draft(*submitter, penalty, "finding-refuted", None)));
                 }
                 let wrong_accept_penalty = num(pp, &["review_mismatched_accept", claimed]).unwrap_or(0.0);
                 let mut wrong_accept_total = 0.0;
                 if wrong_accept_penalty < 0.0 {
                     for r in &supporters {
-                        out.push(draft(r.reviewer, wrong_accept_penalty, "review-mismatched", Some(r)));
+                        slots.push(FindingSlot::Draft(draft(r.reviewer, wrong_accept_penalty, "review-mismatched", Some(r))));
                         wrong_accept_total += wrong_accept_penalty;
                     }
                 }
@@ -560,27 +738,31 @@ fn finding_points(bundle: &FindingBundle, outcome: &FindingOutcome, pp: &PointsP
                 let pool = js::min(max_zero_sum_pool, outcome.quorum_needed * per_refuter + supporters.len() as f64 * overturn_bonus);
                 if !refuters.is_empty() && (pool > 0.0 || pool.is_nan()) {
                     for (r, part) in refuters.iter().zip(split_half_even(pool, &vec![1.0; refuters.len()])) {
-                        // Capped or linked shares are simply not paid: the pool is never redistributed, so the sum stays ≤ 0.
-                        if may_pay(r)? {
-                            out.push(draft(r.reviewer, part, "refutation-correct", Some(r)));
+                        if part == 0.0 {
+                            continue;
                         }
+                        // Capped, linked or zero shares are simply not paid: the pool is never redistributed, so the sum stays ≤ 0.
+                        let linked = is_linked(opts.history, r.reviewer, &authors)?;
+                        push_review_slot(candidates, &mut slots, f.id(), review_at(r), r, &authors, linked, "refutation-correct", Some(draft(r.reviewer, part, "refutation-correct", Some(r))));
                     }
                 }
             }
         }
         "duplicate" => {
-            for r in counted().filter(|r| r.verdict == "duplicate-of" && r.duplicate_of == outcome.duplicate_of) {
-                if may_pay(r)? {
-                    out.push(draft(r.reviewer, raw(pp, &["review_matched_duplicate"]), "review-matched", Some(r)));
+            let duplicate_review_award = raw(pp, &["review_matched_duplicate"]);
+            if duplicate_review_award != 0.0 {
+                for r in counted().filter(|r| r.verdict == "duplicate-of" && r.duplicate_of == outcome.duplicate_of) {
+                    let linked = is_linked(opts.history, r.reviewer, &authors)?;
+                    push_review_slot(candidates, &mut slots, f.id(), review_at(r), r, &authors, linked, "review-matched", Some(draft(r.reviewer, duplicate_review_award, "review-matched", Some(r))));
                 }
             }
             if let Some(finder) = authors.first() && !opts.corroborates && (opts.duplicates_30d)(*finder)? >= raw(pp, &["duplicate_free_count_30d"]) {
-                out.push(draft(*finder, raw(pp, &["duplicate_spam_penalty"]), "finding-duplicate-spam", None));
+                slots.push(FindingSlot::Draft(draft(*finder, raw(pp, &["duplicate_spam_penalty"]), "finding-duplicate-spam", None)));
             }
         }
         _ => {}
     }
-    Ok(out)
+    Ok(slots)
 }
 
 fn version(pp: &PointsPolicy) -> String {
@@ -607,14 +789,15 @@ pub fn points_for_outcomes(bundles: &[FindingBundle], outcomes: &[FindingOutcome
     let created = |id: &str| by_id.get(id).and_then(|b| b.finding.str("created")).unwrap_or("");
     let mut ordered: Vec<&FindingOutcome> = outcomes.iter().collect();
     ordered.sort_by(|a, b| locale_cmp(created(&a.id), created(&b.id)).then_with(|| locale_cmp(&a.id, &b.id)));
-    let mut out = vec![];
+    let mut candidates: Vec<ReviewCandidate> = vec![];
+    let mut finding_slots: Vec<Vec<FindingSlot>> = vec![];
     for o in ordered {
         let Some(b) = by_id.get(o.id.as_str()) else { continue };
         let at = date_ms(b.finding.str("created"));
         let canon = o.duplicate_of.as_deref().and_then(|id| by_id.get(id)).map_or(f64::NAN, |c| date_ms(c.finding.str("created")));
         let corroborates = (at - canon).abs() <= raw(pp, &["corroboration_window_hours"]) * HOUR as f64;
         let cls = missions.finding(&b.finding)?;
-        out.extend(finding_points(b, o, pp, FindingPointsOptions {
+        finding_slots.push(collect_finding_slots(b, o, pp, &mut FindingPointsOptions {
             history: opts.history,
             duplicates_30d: &|person| {
                 let base = match &opts.history.duplicates_30d { Some(f) => f(person)?, None => 0.0 };
@@ -624,10 +807,69 @@ pub fn points_for_outcomes(bundles: &[FindingBundle], outcomes: &[FindingOutcome
             corroborates,
             cls: &cls,
             prior_low: &mut prior_low,
-            paid: opts.paid,
-        })?);
+        }, &mut candidates)?);
         if o.state == "duplicate" && !corroborates && let Some(finder) = raw_authors(&b.finding).first() {
             duplicates.entry(*finder).or_default().push(if at.is_finite() { at } else { 0.0 });
+        }
+    }
+    let finding_count = candidates.len();
+    let mut object_candidates: Option<Vec<ReviewCandidate>> = None;
+    if let Some(repo) = opts.repo {
+        let objects = Objects::new(repo, opts.dctx)?;
+        let record_by_id = object_records_by_id(repo);
+        let ObjectReviewPlan { candidates: planned_objects, .. } = object_review_plan(&objects, &record_by_id, &missions, pp, opts.history)?;
+        candidates.extend(planned_objects.iter().cloned());
+        object_candidates = Some(planned_objects);
+    }
+    let pair_cap = raw(pp, &["pair_cap_per_30d"]);
+    let (mut work_in_call, mut work_timestamps) = {
+        let in_call = opts.paid.in_call.borrow();
+        let timestamps = opts.paid.timestamps.borrow();
+        (in_call.clone(), timestamps.clone())
+    };
+    let admitted = admit_review_candidates(&candidates, &mut work_in_call, &mut work_timestamps, opts.history, pair_cap)?;
+    {
+        let mut in_call = opts.paid.in_call.borrow_mut();
+        let mut timestamps = opts.paid.timestamps.borrow_mut();
+        for i in 0..finding_count {
+            if admitted[i] {
+                let c = &candidates[i];
+                record_pair_payout(&mut in_call, &mut timestamps, c.reviewer, &c.authors, c.at);
+            }
+        }
+    }
+    match object_candidates {
+        Some(planned_objects) => {
+            let objects: Vec<(ReviewCandidate, bool)> = planned_objects
+                .into_iter()
+                .enumerate()
+                .map(|(i, c)| (c, admitted[finding_count + i]))
+                .collect();
+            let (history_pairs, history_linked) = snapshot_history(&candidates, opts.history)?;
+            let (in_call, timestamps) = {
+                let in_call = opts.paid.in_call.borrow();
+                let timestamps = opts.paid.timestamps.borrow();
+                (in_call.clone(), timestamps.clone())
+            };
+            *opts.paid.review_pair_plan.borrow_mut() = Some(ReviewPairPlan {
+                objects, applied: false, pair_cap, history_pairs, history_linked, in_call, timestamps,
+            });
+        }
+        None => *opts.paid.review_pair_plan.borrow_mut() = None,
+    }
+    let mut out = vec![];
+    for slots in finding_slots {
+        for slot in slots {
+            match slot {
+                FindingSlot::Draft(d) => out.push(d),
+                FindingSlot::Review(i) => {
+                    if admitted[i] {
+                        if let Some(d) = &candidates[i].draft {
+                            out.push(d.clone());
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(out)
@@ -900,6 +1142,139 @@ impl<'a> Objects<'a> {
     }
 }
 
+struct ObjectReviewPlan {
+    candidates: Vec<ReviewCandidate>,
+    mismatched_drafts: Vec<LedgerDraft>,
+    rejected_drafts: Vec<LedgerDraft>,
+}
+
+fn push_object_review_candidate(
+    candidates: &mut Vec<ReviewCandidate>,
+    record_by_id: &HashMap<&str, &Arc<RecordFile>>,
+    history: &PointsHistory,
+    pp: &PointsPolicy,
+    m: &MatchedObjectReview,
+    cp: f64,
+) -> Res<()> {
+    let rec = record_by_id.get(m.subject.as_str()).copied();
+    let authors = rec.map(|r| clean_authors(r)).unwrap_or_default();
+    let linked = is_linked(history, m.reviewer, &authors)?;
+    let at = date_ms(m.at.as_deref().or_else(|| rec.and_then(|r| r.str("created"))));
+    candidates.push(ReviewCandidate {
+        at,
+        subject: m.subject.clone(),
+        review: m.review.clone(),
+        reviewer: m.reviewer,
+        authors,
+        linked,
+        event: OBJECT_REVIEW_MATCHED_EVENT.into(),
+        draft: Some(LedgerDraft {
+            person: m.reviewer,
+            centipoints: cp,
+            event: OBJECT_REVIEW_MATCHED_EVENT.into(),
+            subject: m.subject.clone(),
+            policy_version: version(pp),
+            note: Some(m.review.clone()),
+        }),
+    });
+    Ok(())
+}
+
+/// Matched-object review payout candidates and the non-pair-capped object penalties, shared by `object_points` and settlement precomputation.
+fn object_review_plan(
+    objects: &Objects,
+    record_by_id: &HashMap<&str, &Arc<RecordFile>>,
+    missions: &MissionClassifier,
+    pp: &PointsPolicy,
+    history: &PointsHistory,
+) -> Res<ObjectReviewPlan> {
+    let draft = |person: i64, centipoints: f64, event: &str, subject: &str, note: Option<&str>| LedgerDraft {
+        person, centipoints, event: event.into(), subject: subject.into(), policy_version: version(pp), note: note.map(str::to_owned),
+    };
+    let mut candidates = vec![];
+
+    // Compute rejected-object author penalties and mismatched-review penalties first so refutation bounties on each
+    // rejected object can be strictly zero-sum bounded by |authorPenalty| + |mismatchedSupporterPenalties| (points-10).
+    let mut rejected_pool: HashMap<String, f64> = HashMap::new();
+    let mut rejected_drafts = vec![];
+    let rejection_penalty = pp.get("object_rejected_penalty").filter(|p| js::truthy(Some(p)));
+    if let Some(penalties) = rejection_penalty {
+        for (subject, authors) in objects.rejected()? {
+            let kind = if is_high_effort_deliverable(subject) { "deliverable" } else if subject.starts_with("GRV-") { "graveyard" } else { "graph" };
+            let scale = if js::truthy(pp.get("scale_refutation_penalty_by_mission")) {
+                let cls = missions.object(subject, record_by_id.get(subject).map(|r| &***r))?;
+                mission_multiplier(pp, cls.mission_tier).max(1.0)
+            } else {
+                1.0
+            };
+            let penalty = num(penalties, &[kind]).filter(|p| *p < 0.0).map_or(0.0, |p| round_half_even(p * scale));
+            // As for refuted findings: only the submitter (authors[0]) carries the penalty, never unconsenting co-authors.
+            if penalty < 0.0 {
+                rejected_drafts.push(draft(authors[0], penalty, OBJECT_REJECTED_EVENT, subject, None));
+            }
+            rejected_pool.insert(subject.into(), penalty.abs());
+        }
+    }
+
+    let mismatch_penalty = num(pp, &["review_mismatched_object"]).unwrap_or(0.0);
+    let base_review = num(pp, &["review_matched_object"]).unwrap_or(0.0);
+    let mut mismatched_drafts = vec![];
+    if mismatch_penalty < 0.0 && base_review > 0.0 {
+        for m in objects.mismatched_reviews()? {
+            mismatched_drafts.push(draft(m.reviewer, mismatch_penalty, OBJECT_REVIEW_MISMATCHED_EVENT, &m.subject, Some(&m.review)));
+            if !m.accepted && rejection_penalty.is_some() {
+                *rejected_pool.entry(m.subject).or_default() += mismatch_penalty.abs();
+            }
+        }
+    }
+
+    let deliverable_review = positive(pp, "review_matched_deliverable").unwrap_or(base_review);
+    let base_refute = positive(pp, "review_matched_object_refute").unwrap_or(base_review);
+    let deliverable_refute = positive(pp, "review_matched_deliverable_refute").or(positive(pp, "review_matched_object_refute")).unwrap_or(deliverable_review);
+    if [base_review, deliverable_review, base_refute, deliverable_refute].iter().any(|r| *r > 0.0) {
+        let mut rejected_by_subject: IndexMap<String, Vec<MatchedObjectReview>> = IndexMap::new();
+        for m in objects.matched_reviews()? {
+            if !m.accepted {
+                rejected_by_subject.entry(m.subject.clone()).or_default().push(m);
+                continue;
+            }
+            let cp = if base_review == 0.0 && num(pp, &["review_matched_deliverable"]).is_none() {
+                0.0
+            } else if is_high_effort_deliverable(&m.subject) {
+                deliverable_review
+            } else {
+                base_review
+            };
+            if cp > 0.0 {
+                push_object_review_candidate(&mut candidates, record_by_id, history, pp, &m, cp)?;
+            }
+        }
+        for (subject, refuters) in &rejected_by_subject {
+            let rate = if is_high_effort_deliverable(subject) { deliverable_refute } else { base_refute };
+            let per_refuter = if base_review == 0.0 && num(pp, &["review_matched_object_refute"]).is_none() {
+                0.0
+            } else {
+                let cls = missions.object(subject, record_by_id.get(subject.as_str()).map(|r| &***r))?;
+                round_half_even(rate * mission_multiplier(pp, cls.mission_tier).max(1.0))
+            };
+            if per_refuter <= 0.0 {
+                continue;
+            }
+            let uncapped_pool = refuters.len() as f64 * per_refuter;
+            let pool = if rejection_penalty.is_some() { uncapped_pool.min(rejected_pool.get(subject).copied().unwrap_or(0.0)) } else { uncapped_pool };
+            if pool <= 0.0 {
+                continue;
+            }
+            for (m, cp) in refuters.iter().zip(split_half_even(pool, &vec![1.0; refuters.len()])) {
+                if cp > 0.0 {
+                    push_object_review_candidate(&mut candidates, record_by_id, history, pp, m, cp)?;
+                }
+            }
+        }
+    }
+    Ok(ObjectReviewPlan { candidates, mismatched_drafts, rejected_drafts })
+}
+
 /// Centipoints that one person may still earn on one UTC day.
 struct DailyCap {
     cap: f64,
@@ -1003,89 +1378,80 @@ pub fn object_points(repo: &RepoContent, dctx: &DeriveContext, pp: &PointsPolicy
         deliverable_cap.pay(a, round_half_even(base * multiplier(&a.subject)), pp, &mut out);
     }
 
-    let pair_cap = cap(pp, "pair_cap_per_30d");
-    let may_pay = |m: &MatchedObjectReview| {
-        let rec = record_by_id.get(m.subject.as_str());
-        let at = date_ms(m.at.as_deref().or_else(|| rec?.str("created")));
-        facts.paid.may_pay(facts.history, m.reviewer, &rec.map(|r| clean_authors(r)).unwrap_or_default(), at, pair_cap)
-    };
-    let class_of = |id: &str| match class.get(id) { Some(c) => Ok(c.clone()), None => classify(id) };
-
-    // Compute rejected-object author penalties and mismatched-review penalties first so refutation bounties on each
-    // rejected object can be strictly zero-sum bounded by |authorPenalty| + |mismatchedSupporterPenalties| (points-10).
-    let mut rejected_pool: HashMap<String, f64> = HashMap::new();
-    let mut rejected_drafts = vec![];
-    let rejection_penalty = pp.get("object_rejected_penalty").filter(|p| js::truthy(Some(p)));
-    if let Some(penalties) = rejection_penalty {
-        for (subject, authors) in objects.rejected()? {
-            let kind = if is_high_effort_deliverable(subject) { "deliverable" } else if subject.starts_with("GRV-") { "graveyard" } else { "graph" };
-            let scale = if js::truthy(pp.get("scale_refutation_penalty_by_mission")) { mission_multiplier(pp, class_of(subject)?.mission_tier).max(1.0) } else { 1.0 };
-            let penalty = num(penalties, &[kind]).filter(|p| *p < 0.0).map_or(0.0, |p| round_half_even(p * scale));
-            // As for refuted findings: only the submitter (authors[0]) carries the penalty, never unconsenting co-authors.
-            if penalty < 0.0 {
-                rejected_drafts.push(draft(authors[0], penalty, OBJECT_REJECTED_EVENT, subject, None));
+    let plan = object_review_plan(&objects, &record_by_id, &missions, pp, facts.history)?;
+    let pair_cap = raw(pp, &["pair_cap_per_30d"]);
+    let scoped_plan = facts.paid.review_pair_plan.borrow_mut().take();
+    match scoped_plan {
+        Some(mut scope) => {
+            if scope.objects.len() != plan.candidates.len()
+                || !scope.objects.iter().zip(&plan.candidates).all(|((a, _), b)| same_review_candidate(a, b))
+            {
+                *facts.paid.review_pair_plan.borrow_mut() = Some(scope);
+                return Err(Error::Internal("review pair cap plan scope mismatch".into()));
             }
-            rejected_pool.insert(subject.into(), penalty.abs());
-        }
-    }
-
-    let mismatch_penalty = num(pp, &["review_mismatched_object"]).unwrap_or(0.0);
-    let base_review = num(pp, &["review_matched_object"]).unwrap_or(0.0);
-    let mut mismatched_drafts = vec![];
-    if mismatch_penalty < 0.0 && base_review > 0.0 {
-        for m in objects.mismatched_reviews()? {
-            mismatched_drafts.push(draft(m.reviewer, mismatch_penalty, OBJECT_REVIEW_MISMATCHED_EVENT, &m.subject, Some(&m.review)));
-            if !m.accepted && rejection_penalty.is_some() {
-                *rejected_pool.entry(m.subject).or_default() += mismatch_penalty.abs();
-            }
-        }
-    }
-
-    let deliverable_review = positive(pp, "review_matched_deliverable").unwrap_or(base_review);
-    let base_refute = positive(pp, "review_matched_object_refute").unwrap_or(base_review);
-    let deliverable_refute = positive(pp, "review_matched_deliverable_refute").or(positive(pp, "review_matched_object_refute")).unwrap_or(deliverable_review);
-    if [base_review, deliverable_review, base_refute, deliverable_refute].iter().any(|r| *r > 0.0) {
-        let mut rejected_by_subject: IndexMap<String, Vec<MatchedObjectReview>> = IndexMap::new();
-        for m in objects.matched_reviews()? {
-            if !m.accepted {
-                rejected_by_subject.entry(m.subject.clone()).or_default().push(m);
-                continue;
-            }
-            let cp = if base_review == 0.0 && num(pp, &["review_matched_deliverable"]).is_none() {
-                0.0
-            } else if is_high_effort_deliverable(&m.subject) {
-                deliverable_review
-            } else {
-                base_review
+            let inputs_match = {
+                let in_call = facts.paid.in_call.borrow();
+                let timestamps = facts.paid.timestamps.borrow();
+                scope.matches(pair_cap, facts.history, &in_call, &timestamps)
             };
-            if cp > 0.0 && may_pay(&m)? {
-                out.push(draft(m.reviewer, cp, OBJECT_REVIEW_MATCHED_EVENT, &m.subject, Some(&m.review)));
-            }
-        }
-        for (subject, refuters) in &rejected_by_subject {
-            let rate = if is_high_effort_deliverable(subject) { deliverable_refute } else { base_refute };
-            let per_refuter = if base_review == 0.0 && num(pp, &["review_matched_object_refute"]).is_none() {
-                0.0
-            } else {
-                round_half_even(rate * mission_multiplier(pp, class_of(subject)?.mission_tier).max(1.0))
-            };
-            if per_refuter <= 0.0 {
-                continue;
-            }
-            let uncapped_pool = refuters.len() as f64 * per_refuter;
-            let pool = if rejection_penalty.is_some() { uncapped_pool.min(rejected_pool.get(subject).copied().unwrap_or(0.0)) } else { uncapped_pool };
-            if pool <= 0.0 {
-                continue;
-            }
-            for (m, cp) in refuters.iter().zip(split_half_even(pool, &vec![1.0; refuters.len()])) {
-                if cp > 0.0 && may_pay(m)? {
-                    out.push(draft(m.reviewer, cp, OBJECT_REVIEW_MATCHED_EVENT, subject, Some(&m.review)));
+            match inputs_match {
+                Ok(true) => {}
+                Ok(false) => {
+                    *facts.paid.review_pair_plan.borrow_mut() = Some(scope);
+                    return Err(Error::Internal("review pair cap plan scope mismatch".into()));
+                }
+                Err(e) => {
+                    *facts.paid.review_pair_plan.borrow_mut() = Some(scope);
+                    return Err(e);
                 }
             }
+            if !scope.applied {
+                {
+                    let mut in_call = facts.paid.in_call.borrow_mut();
+                    let mut timestamps = facts.paid.timestamps.borrow_mut();
+                    for (cand, admitted) in &scope.objects {
+                        if !*admitted {
+                            continue;
+                        }
+                        record_pair_payout(&mut in_call, &mut timestamps, cand.reviewer, &cand.authors, cand.at);
+                        if let Some(draft) = &cand.draft {
+                            out.push(draft.clone());
+                        }
+                    }
+                    scope.in_call = in_call.clone();
+                    scope.timestamps = timestamps.clone();
+                }
+                scope.applied = true;
+            }
+            *facts.paid.review_pair_plan.borrow_mut() = Some(scope);
+        }
+        None => {
+            let (history_pairs, history_linked) = snapshot_history(&plan.candidates, facts.history)?;
+            let admitted = {
+                let mut in_call = facts.paid.in_call.borrow_mut();
+                let mut timestamps = facts.paid.timestamps.borrow_mut();
+                admit_review_candidates(&plan.candidates, &mut in_call, &mut timestamps, facts.history, pair_cap)?
+            };
+            for (cand, ok) in plan.candidates.iter().zip(admitted.iter()) {
+                if *ok {
+                    if let Some(draft) = &cand.draft {
+                        out.push(draft.clone());
+                    }
+                }
+            }
+            let (in_call, timestamps) = {
+                let in_call = facts.paid.in_call.borrow();
+                let timestamps = facts.paid.timestamps.borrow();
+                (in_call.clone(), timestamps.clone())
+            };
+            *facts.paid.review_pair_plan.borrow_mut() = Some(ReviewPairPlan {
+                objects: plan.candidates.iter().cloned().zip(admitted).collect(),
+                applied: true, pair_cap, history_pairs, history_linked, in_call, timestamps,
+            });
         }
     }
-    out.extend(mismatched_drafts);
-    out.extend(rejected_drafts);
+    out.extend(plan.mismatched_drafts);
+    out.extend(plan.rejected_drafts);
     out.extend(bug_credit_points(&repo.governance.bug_credits, pp, &repo.governance.trusted_reporters));
     out.extend(breadth_bonus_points(&objects, pp, &accepted, &class, &missions, &facts)?);
     Ok(out)
