@@ -29,6 +29,23 @@ pub struct Issue {
     pub title: String,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+/// The final non-empty line of an issue body when it is a well-formed report attribution marker (ADR 0047).
+/// Only that line is needed to recognise a reporter's own issue on retry.
+fn final_marker(body: &str) -> Option<&str> {
+    let line = body.lines().rev().map(str::trim).find(|line| !line.is_empty())?;
+    js::regex(
+        r"^<!-- shrincs-report: v1 report=BUG-[A-Za-z0-9_-]+ reporter_id=[1-9][0-9]{0,15} login=\S+ kind=(bug|feature) -->$",
+        "",
+    )?.is_match(line).then_some(line)
+}
+
+/// The reporter ID named by a well-formed final attribution marker, if the body has one.
+pub(crate) fn marker_reporter(body: &str) -> Option<i64> {
+    final_marker(body)?.split_whitespace().find_map(|field| field.strip_prefix("reporter_id=")).and_then(|id| id.parse().ok())
 }
 
 /// Why nothing was filed, or may not have been. Never carries the provider's error, which may hold credentials.
@@ -238,7 +255,11 @@ impl BrokerIssueFiler {
                 Value::Object(o) => match o.get("name") { None => Some(String::new()), Some(n) => n.as_str().map(str::to_owned) },
                 _ => None,
             }).collect::<Option<Vec<_>>>()?;
-            let shown = json!({ "number": i.get("number")?.as_number()?, "url": i.get("html_url")?.as_str()?, "title": i.get("title")?.as_str()?, "labels": labels });
+            let mut shown = json!({ "number": i.get("number")?.as_number()?, "url": i.get("html_url")?.as_str()?, "title": i.get("title")?.as_str()?, "labels": labels });
+            // A search can span many pages. Only the final attribution marker is needed for retries.
+            if let Some(marker) = i.get("body").and_then(Value::as_str).and_then(final_marker) {
+                shown["body"] = marker.into();
+            }
             // A pull request is an issue too.
             Some((!js::truthy(i.get("pull_request"))).then_some(shown))
         };

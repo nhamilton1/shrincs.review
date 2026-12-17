@@ -653,11 +653,27 @@ struct Filing<'a> {
     new_issue: Option<NewIssue>,
 }
 
+/// What happened to the +1 comment on a matched open issue.
+enum PlusOne {
+    /// Posted, with the URL of the comment.
+    Posted(String),
+    /// Not posted: the daily limit or an earlier +1 on this issue.
+    Skipped,
+    /// Not posted or reserved: the matched issue already belongs to this reporter.
+    OwnIssue,
+}
+
 /// What GitHub has after a successful filing.
 struct Filed {
     issue: Issue,
-    /// None for a new issue. Otherwise the URL of the +1 comment, or None when it was not allowed.
-    plus_one: Option<Option<String>>,
+    /// None for a new issue. Otherwise what happened to the +1 comment.
+    plus_one: Option<PlusOne>,
+}
+
+/// Whether an open issue's final attribution marker names this reporter (ADR 0047). The marker must be the
+/// last non-empty line, so text a reporter typed above it cannot claim another person's issue.
+fn belongs_to_reporter(issue: &Issue, person: i64) -> bool {
+    issue.body.as_deref().and_then(issuefiler::marker_reporter) == Some(person)
 }
 
 impl Filing<'_> {
@@ -726,12 +742,15 @@ impl Filing<'_> {
             let issue = answer!(issuefiler::create(ctx, &self.title, &self.body, &issue_labels(self.component(), kind, self.trusted), deadline));
             return Ok(Ok(Filed { issue, plus_one: None }));
         };
+        if belongs_to_reporter(&issue, self.person) {
+            return Ok(Ok(Filed { issue, plus_one: Some(PlusOne::OwnIssue) }));
+        }
         if !reserve_comment(ctx, &self.id, self.person, &self.day, &issue.url, self.trusted)? {
-            return Ok(Ok(Filed { issue, plus_one: Some(None) }));
+            return Ok(Ok(Filed { issue, plus_one: Some(PlusOne::Skipped) }));
         }
         self.write_dispatched = true;
         let comment = answer!(issuefiler::comment(ctx, issue.number, &self.reporter.plus_one_body(&self.id, &self.clean), deadline));
-        Ok(Ok(Filed { issue, plus_one: Some(Some(comment)) }))
+        Ok(Ok(Filed { issue, plus_one: Some(PlusOne::Posted(comment)) }))
     }
 }
 
@@ -797,24 +816,34 @@ pub fn file_bug(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> Res<
     };
     // Retry only local settlement. Keep the reservation and return the known GitHub result on failure.
     let outcome = if plus_one.is_some() { "plus-one" } else { "filed" };
-    // Skipped +1s posted no comment, so leave issue_url NULL so they do not consume the daily +1 comment budget.
-    let skipped = matches!(plus_one, Some(None));
+    // Skipped +1s and own-issue matches posted no comment, so leave issue_url NULL so they do not consume the daily +1 comment budget.
+    let skipped = matches!(plus_one, Some(PlusOne::Skipped | PlusOne::OwnIssue));
     let more = if skipped { json!({ "duplicate_of": issue.url, "comment_skipped": true }) } else { json!({}) };
     let record = || f.record(outcome, Some(issue.url.as_str()).filter(|_| !skipped), more.clone());
     if record().or_else(|_| record()).is_err() {
         eprintln!("ALERT bug-report-record-failed: {} ({outcome}, issue {})", f.id, js::number_text(issue.number));
     }
     let number = js::num(issue.number);
-    let Some(comment) = plus_one else {
+    let Some(plus_one) = plus_one else {
         return Ok(json!({ "status": "filed", "report": f.id, "filed": true, "issue_url": issue.url, "issue_number": number, "title": f.title, "redacted": f.removed }));
     };
-    let skipped = match &comment {
-        Some(c) if !c.is_empty() => None,
-        _ if trusted => Some("rate-limited: one +1 per issue per day".to_owned()),
-        _ => Some(format!("rate-limited: one +1 per issue per day, at most {PLUS_ONE_PER_PERSON_PER_DAY} a day")),
+    let (comment_url, skipped) = match plus_one {
+        PlusOne::Posted(url) => {
+            let skipped = if url.is_empty() {
+                Some(if trusted { "rate-limited: one +1 per issue per day".to_owned() } else { format!("rate-limited: one +1 per issue per day, at most {PLUS_ONE_PER_PERSON_PER_DAY} a day") })
+            } else {
+                None
+            };
+            (Some(url), skipped)
+        }
+        PlusOne::Skipped => (
+            None,
+            Some(if trusted { "rate-limited: one +1 per issue per day".to_owned() } else { format!("rate-limited: one +1 per issue per day, at most {PLUS_ONE_PER_PERSON_PER_DAY} a day") }),
+        ),
+        PlusOne::OwnIssue => (None, Some("own issue: the matched issue belongs to this reporter; no self +1 was posted".to_owned())),
     };
     Ok(json!({
-        "status": "plus-one", "report": f.id, "filed": false, "duplicate_of": issue.url, "issue_number": number, "comment_url": comment, "comment_skipped": skipped, "redacted": f.removed,
+        "status": "plus-one", "report": f.id, "filed": false, "duplicate_of": issue.url, "issue_number": number, "comment_url": comment_url, "comment_skipped": skipped, "redacted": f.removed,
     }))
 }
 
@@ -879,5 +908,29 @@ mod tests {
             assert!(body.contains(text), "{text} is not in {body}");
         }
         assert!(!js::regex(r"(^|[^`])https://github\.com/bitcoin", "m").unwrap().is_match(&body), "{body}");
+    }
+
+    #[test]
+    fn own_issue_marker_must_be_well_formed_and_final() {
+        let issue = |body: Option<String>| Issue { number: 1.0, url: "u".into(), title: String::new(), labels: vec![], body };
+        let marker = "<!-- shrincs-report: v1 report=BUG-example reporter_id=501 login=user kind=bug -->";
+        assert!(belongs_to_reporter(&issue(Some(format!("Details\n\n{marker}"))), 501));
+        assert!(belongs_to_reporter(&issue(Some(format!("Details\n\n  {marker}  \n\n"))), 501));
+        assert!(belongs_to_reporter(&issue(Some("<!-- shrincs-report: v1 report=BUG-x reporter_id=5012 login=u5012 kind=feature -->".into())), 5012));
+        assert!(!belongs_to_reporter(&issue(Some(format!("Details\n\n{marker}"))), 502));
+        assert!(!belongs_to_reporter(&issue(Some(format!("Details\n\n{marker}"))), 5012));
+        assert!(!belongs_to_reporter(&issue(Some(format!("Details {marker}"))), 501));
+        assert!(!belongs_to_reporter(&issue(Some(format!("{marker}\nmore"))), 501));
+        assert!(!belongs_to_reporter(&issue(None), 501));
+        for bad in [
+            "<!-- shrincs-report: v1 report=BUG-example reporter_id=501 login=user -->",
+            "<!-- shrincs-report: v1 report=example reporter_id=501 login=user kind=bug -->",
+            "<!-- shrincs-report: v1 report=BUG-example reporter_id=0 login=user kind=bug -->",
+            "<!-- shrincs-report: v1 report=BUG-example reporter_id=501 login= kind=bug -->",
+            "<!-- shrincs-report: v1 report=BUG-example reporter_id=501 login=user kind=other -->",
+            "<!-- shrincs-report: v1 report=BUG-example reporter_id=501 login=user kind=bug --> trailing",
+        ] {
+            assert!(!belongs_to_reporter(&issue(Some(bad.into())), 501), "{bad}");
+        }
     }
 }

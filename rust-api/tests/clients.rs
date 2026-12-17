@@ -302,14 +302,15 @@ impl Done for Result<Value, CallError> {
 
 #[tokio::test]
 async fn searches_files_and_comments() {
-    let issue = json!({ "number": 7, "html_url": "u7", "title": "Bug", "labels": [{ "name": "bug" }, "plain", {}] });
+    let marker = "<!-- shrincs-report: v1 report=BUG-example reporter_id=501 login=user kind=bug -->";
+    let issue = json!({ "number": 7, "html_url": "u7", "title": "Bug", "labels": [{ "name": "bug" }, "plain", {}], "body": format!("Details\n\n{marker}\n") });
     let mut pull = issue.clone();
     pull["pull_request"] = json!({});
     let (a, list) = (minting(), json!([pull, issue]));
     let f = Fake::new(move |r| if r.method == "GET" { ok(list.clone()) } else if r.path.ends_with("/comments") { ok(json!({ "html_url": "c1" })) } else { ok(json!({ "number": 42, "html_url": "u42", "more": 1 })) }).await;
     let c = filer(&f, &a);
     assert_eq!(c.call("hasIssuesWrite", &[], None).await.done(), json!(true));
-    assert_eq!(c.call("searchOpenBugs", &[], None).await.done(), json!([{ "number": 7, "url": "u7", "title": "Bug", "labels": ["bug", "plain", ""] }]));
+    assert_eq!(c.call("searchOpenBugs", &[], None).await.done(), json!([{ "number": 7, "url": "u7", "title": "Bug", "labels": ["bug", "plain", ""], "body": marker }]));
     c.call("searchOpenIssues", &[json!("enhancement")], None).await.done();
     assert_eq!(c.call("create", &[json!("T"), json!("B"), json!(["bug"])], None).await.done(), json!({ "number": 42, "url": "u42" }));
     assert_eq!(c.call("comment", &[json!(7), json!("+1")], None).await.done(), json!({ "url": "c1" }));
