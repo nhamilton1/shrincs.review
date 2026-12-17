@@ -11,16 +11,16 @@ use crate::{
     context::Ctx, controls::{mode, paused_scopes}, db::Args, question_match::{QuestionMatchIndex, QuestionScope}, graveyard_mission::is_misalignment_task,
     guardrail::{guardrail_held_task_ids, held_from_agent, is_guardrail_held}, implementers::{is_focus_lab_task, is_focus_symposium_task}, js, latch::OneMaker,
     leases::{
-        ABANDONED_LEASE_SQL, Capability, EligibilityPreload, ORG_ADMIN_REFUSAL, allow_backlog_claim, blocking_obligations, capability_of, claim_command, declined_tasks, duplicate_withheld,
-        ineligible, is_counted_self_pick_task, is_directed, is_exclusive_lease_task, is_finding_kind, open_review_slots_for, org_admin_entry, pick_cooldown,
-        preload_eligibility, review_debt_withholds, seconds_left, tool_key,
+        ABANDONED_LEASE_SQL, Capability, EligibilityPreload, ORG_ADMIN_REFUSAL, allow_backlog_claim, blocking_obligations, capability_of, check_cooldown, claim_command, declined_tasks, dispatchable_tasks, duplicate_withheld,
+        ineligible, ineligible_with_agent, is_counted_self_pick_task, is_directed, is_exclusive_lease_task, is_finding_kind, is_review_kind, open_review_slots_for, org_admin_entry, pick_cooldown,
+        preflight, preload_eligibility, review_debt_withholds, seconds_left, tool_key,
     },
     people::{PersonRow, effective_tier, is_conflicted, limits, new_account_allowance, on_probation, person_row}, replenish::is_sourcing,
     tasks::{
-        answered_duplicates, digest_task_duplicate_text, LIVE_LEASE_SQL, SlotCounts, TaskRow, UNBOUNDED, UNSOLICITED, answered_duplicate_index, answered_or_pending_task_ids, live_state, question_pick_embargo,
-        single_answer_kinds, task_display_title, task_row,
+        all_slot_counts, answered_duplicates, digest_task_duplicate_text, LIVE_LEASE_SQL, SlotCounts, TaskRow, UNBOUNDED, UNSOLICITED, answered_duplicate_index, answered_or_pending_task_ids, live_state,
+        question_pick_embargo, single_answer_kinds, task_display_title, task_row, withheld,
     },
-    throughput::{is_schnitzel, throughput}, util::{MIN, Ms, Object, Res, iso, numbers, parse_json, strings, tier_rank}, window::{is_backlogged, task_window},
+    throughput::{is_schnitzel, throughput}, util::{Error, MIN, Ms, Object, Res, iso, numbers, parse_json, strings, tier_rank}, window::{is_backlogged, task_window},
 };
 use indexmap::{IndexMap, IndexSet};
 use parking_lot::Mutex;
@@ -503,6 +503,7 @@ struct CallerOverlay {
     known: Option<KnownCaller>,
     /// None for an anonymous caller who sent no filter.
     cap: Option<Capability>,
+    model: Option<String>,
     have_tool_keys: HashSet<String>,
     has_explicit_capability: bool,
     guardrail_held: Option<IndexSet<String>>,
@@ -532,7 +533,7 @@ fn caller_overlay(ctx: &Ctx, live: &LiveOverlay, input: &CallerFilterInput) -> R
         let cap = has_explicit_capability.then(|| Capability {
             tools: input.tools.clone().or_else(|| sent("tools")).unwrap_or_default(), tracks: input.tracks.clone().or_else(|| sent("tracks")).unwrap_or_else(|| vec!["general".into()]),
         });
-        return Ok(CallerOverlay { known: None, have_tool_keys: cap.as_ref().map(keys).unwrap_or_default(), cap, has_explicit_capability, guardrail_held });
+        return Ok(CallerOverlay { known: None, model: model.map(str::to_owned), have_tool_keys: cap.as_ref().map(keys).unwrap_or_default(), cap, has_explicit_capability, guardrail_held });
     };
 
     let base = capability_of(&p, profile);
@@ -593,7 +594,7 @@ fn caller_overlay(ctx: &Ctx, live: &LiveOverlay, input: &CallerFilterInput) -> R
         "can_pick_more": blocked.is_none(), "pick_blocked_reason": blocked,
     });
     Ok(CallerOverlay {
-        have_tool_keys: keys(&cap), cap: Some(cap), has_explicit_capability, guardrail_held,
+        have_tool_keys: keys(&cap), cap: Some(cap), model: model.map(str::to_owned), has_explicit_capability, guardrail_held,
         known: Some(KnownCaller {
             standing, pick_blocked_reason: blocked, tier_rank: tier_rank(tier), clusters: preload.clusters_of(p.id), on_probation, conflicted, preload, declined, cooldown_tasks,
             review_debt_blocks_findings, person: p,
@@ -942,6 +943,84 @@ struct Bucket<'a> {
 }
 
 /// `boundary`: None draws one.
+/// Whether at least one review task passes the dispatcher's eligibility checks at the map's generated_at: open and
+/// dispatchable, not paused, declined or guardrail-held, with a free slot and no pending reservation, and the caller
+/// allowed by the account/cooldown/capability/independence checks of next-task (`ineligible_with_agent`). Returns None
+/// only when the answer depends on the caller's declared model and the request supplied none. Exposes no task details.
+fn has_eligible_review_for_map(ctx: &Ctx, live: &LiveOverlay, caller: &CallerOverlay) -> Res<Option<bool>> {
+    let Some(k) = &caller.known else { return Ok(None) };
+    let Some(cap) = &caller.cap else { return Ok(None) };
+    if live.global_paused {
+        return Ok(Some(false));
+    }
+    let p = &k.person;
+    match preflight(ctx, p, false, k.on_probation) {
+        Ok(()) => {}
+        Err(Error::Api(_)) => return Ok(Some(false)),
+        Err(e) => return Err(e),
+    }
+    match check_cooldown(ctx, p) {
+        Ok(()) => {}
+        Err(Error::Api(_)) => return Ok(Some(false)),
+        Err(e) => return Err(e),
+    }
+    if is_conflicted(ctx, p)? {
+        return Ok(Some(false));
+    }
+    let tasks = dispatchable_tasks(ctx)?;
+    let counts_map = all_slot_counts(ctx)?;
+    let mut ambiguous = false;
+    let mut held: Option<IndexSet<String>> = None;
+    for t in tasks {
+        if !is_review_kind(ctx, &t.kind)? {
+            continue;
+        }
+        if k.declined.contains(&t.id) {
+            continue;
+        }
+        if caller.model.is_some() && caller.guardrail_held.as_ref().is_some_and(|h| h.contains(t.id.as_str())) {
+            continue;
+        }
+        let counts = counts_map.get(&t.id).copied().unwrap_or_default();
+        if t.slots != UNBOUNDED && (counts.active + counts.fulfilled) as f64 >= t.slots {
+            continue;
+        }
+        let open_slots = if t.slots == UNBOUNDED { f64::INFINITY } else { (t.slots - (counts.active + counts.fulfilled) as f64).max(0.0) };
+        let reserved_count = live.reservations(&t.id).len() as f64;
+        let reserved_out = if is_focus_lab_task(&t) { reserved_count >= open_slots } else { reserved_count > 0.0 };
+        if reserved_out {
+            continue;
+        }
+        if live.strict_kinds.contains(&t.kind) && !is_misalignment_task(&t) && !is_focus_lab_task(&t) && withheld(ctx, &t, None)?.is_some() {
+            continue;
+        }
+        if live.strict_kinds.contains(&t.kind) && !is_sourcing(&t) && !is_misalignment_task(&t) && !is_focus_symposium_task(&t) && duplicate_withheld(ctx, &t)?.is_some() {
+            continue;
+        }
+        let agent = caller.model.as_ref().map(|m| json!({ "model": m }));
+        if ineligible_with_agent(ctx, p, &t, cap, k.on_probation, false, &k.preload, agent.as_ref(), None)?.is_some() {
+            continue;
+        }
+        if caller.model.is_some() {
+            return Ok(Some(true));
+        }
+        // Without a declared model, a focus task's model-family rule and guardrail holds are unknown. Answer true if an
+        // otherwise eligible task is free of both; None when only model-dependent candidates remain.
+        if is_focus_lab_task(&t) {
+            ambiguous = true;
+            continue;
+        }
+        if held.is_none() {
+            held = Some(guardrail_held_task_ids(ctx)?);
+        }
+        if !held.as_ref().is_some_and(|h| h.contains(t.id.as_str())) {
+            return Ok(Some(true));
+        }
+        ambiguous = true;
+    }
+    Ok(if ambiguous { None } else { Some(false) })
+}
+
 pub fn build_open_tasks_map(ctx: &Ctx, caller: &CallerFilterInput, boundary: Option<&str>) -> Res<Value> {
     let index = static_open_task_index(ctx)?;
     let live = live_overlay(ctx, &index)?;
@@ -1025,7 +1104,14 @@ pub fn build_open_tasks_map(ctx: &Ctx, caller: &CallerFilterInput, boundary: Opt
         },
         "areas": STRATA.iter().map(area_json).collect::<Vec<_>>(), "review_counts": review_counts(ctx, &live)?,
     });
-    caller.add_standing(&mut out);
+    if let Some(k) = &caller.known {
+        let mut standing = k.standing.clone();
+        standing["has_eligible_review"] = match has_eligible_review_for_map(ctx, &live, &caller)? {
+            Some(v) => Value::Bool(v),
+            None => Value::Null,
+        };
+        out["caller_standing"] = standing;
+    }
     Ok(out)
 }
 
