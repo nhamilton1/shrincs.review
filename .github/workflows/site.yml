@@ -155,12 +155,20 @@ jobs:
           set -euo pipefail
           cp "$BUNDLE" site.tgz.sigstore.json
           printf '{"sha":"%s","run_id":%s,"digest":"sha256:%s"}\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$DIGEST" > site-current.json
-          if assets="$(gh release view site-current --repo "$REPO" --json assets --jq '.assets | length')"; then
+          if assets="$(gh release view site-current --repo "$REPO" --json assets --jq '.assets | map(.name) | sort | join(",")')"; then
             # Only move forward: publish when this commit is ahead of the published one, or is the same commit
             # rebuilt with a different site.tgz (e.g. a workflow_dispatch after SITE_ORIGIN changed). Refuse
             # anything behind or diverged (a newer run won the race).
-            # A maintainer can bootstrap an empty release under T1. A partial release must have a valid pointer.
-            if [ "$assets" != 0 ]; then
+            # A maintainer can bootstrap an empty release under T1. A populated release without a pointer is a
+            # partial upload, not a first publish: fail with recovery instructions instead of gh's pattern error.
+            if [ -n "$assets" ]; then
+              case ",$assets," in
+                *,site-current.json,*) ;;
+                *)
+                  echo "::error::site-current release has assets (${assets}) but no site-current.json pointer; restore the last verified pointer from the corresponding attested run before dispatching again (see .github/workflows/README.md, The site-current release)"
+                  exit 1
+                  ;;
+              esac
               gh release download site-current --repo "$REPO" --pattern site-current.json --output previous.json --clobber
               jq -se 'length == 1 and (.[0] |
                 (.sha | test("^[0-9a-f]{40}$")) and
