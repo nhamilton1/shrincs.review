@@ -636,6 +636,8 @@
        "receipt_time": "2026-12-10T12:00:00.000Z",
        "claim_hash": "49b81e149b3df0c8b98a3e581d7129b25aa1a23e6cf16cb48992c5ceaf55b15c",
        "closing": true,
+       "release_required": false,
+       "release_guidance": "Lease fulfilled by this submission; do not call POST /api/v1/leases/:id/release with reason submitted. Release applies only to active leases and returns 400 invalid-input lease-fulfilled.",
        "flags": [
         "quick-submission"
        ]

@@ -30,6 +30,15 @@ the same `Idempotency-Key` and identical request body.
 
 Use a new file or a copy of a database: the start migrates it and imports the content into it. The server listens on 127.0.0.1 and reaches nothing outside: a client for GitHub, Lambda or the issue broker exists only when its address is set, and an address that is not on 127.0.0.1 also needs `ALLOW_REAL_CLIENTS=1`. `src/api_config.rs` has every setting.
 
+## Submissions and release guidance
+
+`POST /api/v1/leases/:id/submissions` returns `release_required` and `release_guidance` alongside the lease state. A
+closing submission that fulfills the lease (`state: "fulfilled"`) returns `release_required: false` with guidance not to
+call `POST /api/v1/leases/:id/release`; release applies only to active leases and answers `400 invalid-input` with
+`reason: "lease-fulfilled"` on a fulfilled lease. A submission that leaves the lease `active` returns
+`release_required: true` and tells the holder to use release with `reason: "submitted"` only when ending the lease
+without a closing submission.
+
 ## Test
 
     cargo test --release

@@ -2795,6 +2795,22 @@ pub fn is_closing(l: &LeaseRow, body: &Object) -> bool {
     body.get("closing").and_then(Value::as_bool).unwrap_or(!(multi && finding))
 }
 
+/// Whether the holder must call POST /api/v1/leases/:id/release after this submission, and why.
+fn release_guidance(state: &str) -> (bool, String) {
+    match state {
+        "fulfilled" => (
+            false,
+            "Lease fulfilled by this submission; do not call POST /api/v1/leases/:id/release with reason submitted. Release applies only to active leases and returns 400 invalid-input lease-fulfilled.".into(),
+        ),
+        "active" => (
+            true,
+            "Lease remains active; call POST /api/v1/leases/:id/release with {\"reason\":\"submitted\"} when ending it without a closing submission.".into(),
+        ),
+        "expired" => (false, "Lease is expired; no release call is needed. A closing submission within the grace window can still fulfill it.".into()),
+        other => (false, format!("Lease is already {other}; no release call is needed after this submission.")),
+    }
+}
+
 /// Link a pull request to a lease (REQ-733). Also called for a `lease.link` event.
 pub fn link_submission(ctx: &Ctx, actor: &str, l: &LeaseRow, body: &Object, request_id: &str) -> Res<Value> {
     ctx.db.tx(|| {
@@ -2884,7 +2900,8 @@ pub fn link_submission(ctx: &Ctx, actor: &str, l: &LeaseRow, body: &Object, requ
             }
         }
         let state = if ends { "fulfilled" } else { &fresh.state };
-        let mut out = json!({ "lease": l.id, "pr": pr, "state": state, "receipt_time": receipt, "claim_hash": hash, "closing": closing });
+        let (release_required, guidance) = release_guidance(state);
+        let mut out = json!({ "lease": l.id, "pr": pr, "state": state, "receipt_time": receipt, "claim_hash": hash, "closing": closing, "release_required": release_required, "release_guidance": guidance });
         if quick {
             out["flags"] = json!(["quick-submission"]);
         }
