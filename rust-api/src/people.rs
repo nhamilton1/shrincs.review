@@ -33,6 +33,10 @@ pub const ACCEPTED_EVENTS: [&str; 14] = [
 /// Passive derivative origin credit paid to an original graveyard author on someone else's finding (#54627). A
 /// reversal of this share cancels derivative credit, not the person's own work, so it does not count for tiers.
 const PASSIVE_ORIGIN_CREDIT_EVENT: &str = "misalignment-finding-origin-credit";
+/// The 2026-12-15 startup and content-sync batches that briefly posted credits and then reversed every one of them
+/// (issue #36401). Their ledger sequence ranges and posting times are immutable: the ledger is append-only.
+const TEMPORARY_BOOT_SEQ: std::ops::RangeInclusive<i64> = 145_826..=155_593;
+const TEMPORARY_SYNC_SEQ: std::ops::RangeInclusive<i64> = 156_850..=166_654;
 pub use crate::checker::points::REVERSAL_EVENT;
 
 pub fn person_row(ctx: &Ctx, id: i64) -> Res<Option<PersonRow>> {
@@ -214,9 +218,45 @@ fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInput
     fn key(e: &LedgerInputRow) -> (&str, &str) {
         (&e.event, &e.subject)
     }
+    let mut first_credit: HashMap<(&str, &str), i64> = HashMap::new();
+    let mut last_credit: HashMap<(&str, &str), i64> = HashMap::new();
+    for e in entries.iter().filter(|e| e.centipoints > 0.0 && e.reverses.is_none()) {
+        let k = key(e);
+        first_credit.entry(k).or_insert(e.seq);
+        last_credit.insert(k, e.seq);
+    }
+    // A temporary pair is a sole credit reversed by an exact, opposite reversal with no earlier credit for the same
+    // key and no later credit restoring it, and confirmed as one of the 2026-12-15 startup/content-sync flicker pairs
+    // (by the immutable batch positions/times, or a short-lived same-key reversal in another replay). Ignore both legs
+    // when computing the 30-day flag: otherwise the reversed temporary credit blocks T2 long after its batch is gone.
+    // Pair both legs so removing a temporary credit cannot make an earlier reversal of the same key look restored.
+    let is_temporary_pair = |credit: &LedgerInputRow, reversal: &LedgerInputRow| -> bool {
+        if credit.centipoints <= 0.0 || reversal.centipoints >= 0.0 || credit.centipoints + reversal.centipoints != 0.0 {
+            return false;
+        }
+        let k = key(credit);
+        if first_credit.get(&k) != Some(&credit.seq) || last_credit.get(&k) != Some(&credit.seq) {
+            return false;
+        }
+        let (c_at, r_at) = (credit.at.as_str(), reversal.at.as_str());
+        let batch = (TEMPORARY_BOOT_SEQ.contains(&credit.seq) && TEMPORARY_SYNC_SEQ.contains(&reversal.seq))
+            || (("2026-12-15T21:30"..="2026-12-15T21:45:59").contains(&c_at) && ("2026-12-15T22:45"..="2026-12-15T23:05:59").contains(&r_at));
+        let short_lived = js::parse_date(c_at).zip(js::parse_date(r_at)).is_some_and(|(c, r)| r > c && r - c <= 6 * 3_600_000);
+        batch || short_lived
+    };
+    let mut paired = HashSet::new();
+    for r in entries {
+        if r.event != REVERSAL_EVENT || paired.contains(&r.seq) {
+            continue;
+        }
+        if let Some(c) = original(r).filter(|c| is_temporary_pair(c, r)) {
+            paired.insert(c.seq);
+            paired.insert(r.seq);
+        }
+    }
     let mut latest_credit: HashMap<(&str, &str), i64> = HashMap::new();
     let mut latest_reversal: HashMap<(&str, &str), i64> = HashMap::new();
-    for e in entries {
+    for e in entries.iter().filter(|e| !paired.contains(&e.seq)) {
         if e.event == REVERSAL_EVENT {
             if let Some(o) = original(e).filter(|o| o.centipoints > 0.0) {
                 let v = latest_reversal.entry(key(o)).or_insert(-1);
@@ -237,7 +277,7 @@ fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInput
     ProjectInputs {
         accepted_outputs: accepted.len() as f64,
         accepted_distinct_days: distinct_days(&mut accepted.iter().map(|e| &e.at)),
-        reversal_last_30d: entries.iter().any(|e| e.event == REVERSAL_EVENT && e.at.as_str() >= since30 && is_credit_reversal(e) && !restored(e)),
+        reversal_last_30d: entries.iter().any(|e| e.event == REVERSAL_EVENT && !paired.contains(&e.seq) && e.at.as_str() >= since30 && is_credit_reversal(e) && !restored(e)),
         matched_reviews: matched.len() as f64,
         matched_distinct_days: distinct_days(&mut matched.iter().map(|r| &r.at)),
         match_rate: if decided.is_empty() { 0.0 } else { js::round(matched.len() as f64 / decided.len() as f64 * 1000.0) / 1000.0 },

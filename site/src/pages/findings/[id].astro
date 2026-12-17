@@ -22,7 +22,7 @@ import FindingTerms from "../../components/FindingTerms.astro";
 import ReadingNote from "../../components/ReadingNote.astro";
 import UntrustedText from "../../components/UntrustedText.astro";
 import { readingNotes } from "../../lib/reading-notes.ts";
-import { NOINDEX_STATES, askedByTask, designationFor, envelopeText, executionAttestationsFor, findings, graveyardOf, implementerEntriesFor, isMisalignmentPendingReview, mirrorForFinding, nodeIndex, personInfo, policy, reviewMatch, subjectsOfFinding, type FindingRow } from "../../lib/data.ts";
+import { NOINDEX_STATES, askedByTask, designationFor, envelopeText, executionAttestationsFor, findings, graveyardOf, implementerEntriesFor, isMisalignmentPendingReview, mirrorForFinding, nodeIndex, personInfo, policy, reviewMatch, reviewMatchLabel, subjectsOfFinding, type FindingRow } from "../../lib/data.ts";
 import { partitionShardedRoute, sampleFindingRows } from "../../lib/route-partition.ts";
 import { SUBJECTS, aboutSentence, isCore } from "../../lib/subject.ts";
 import { blobUrl, discussionSearchUrl, historyUrl } from "../../lib/config.ts";
@@ -331,7 +331,7 @@ const pendingHumanReview = isMisalignmentPendingReview(f);
                     <div><dt>Reviewer confidence</dt><dd>{rv.reviewer_confidence}</dd></div>
                     <div><dt>Round</dt><dd>{rv.review_round}{o && rv.review_round !== o.review_round && " (earlier round, not counted now)"}</dd></div>
                     <div><dt>Independence</dt><dd data-independence>{c ? (c.counted ? "counted toward quorum" : `not counted (${c.reason ?? "rule"})`) : "not evaluated"}{c?.human_badge && "; counts as the human expert review"}{rv.human_confirmed && "; confirmed in the browser by the reviewer"}</dd></div>
-                    <div><dt>Matches final outcome</dt><dd>{m}</dd></div>
+                    <div><dt>Matches final outcome</dt><dd>{reviewMatchLabel(m)}</dd></div>
                   </dl>
                   {rv.narrower_claim && <><h4>Narrower claim</h4><Md text={rv.narrower_claim} /></>}
                   <h4>Reasoning</h4>

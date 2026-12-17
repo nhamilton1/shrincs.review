@@ -12,7 +12,7 @@ import StateLabel from "../../components/StateLabel.astro";
 import SnapshotNote from "../../components/SnapshotNote.astro";
 import Time from "../../components/Time.astro";
 import {
-  agentsOf, allPeopleIds, askedQuestions, findingsByPerson, findingsOfQuestion, formatPoints, ledgerEntriesOf, otherWorkOf, personInfo, pointsOf, repo, reviewMatch, snapshot, snapshotTime,
+  agentsOf, allPeopleIds, askedQuestions, findingsByPerson, findingsOfQuestion, formatPoints, ledgerEntriesOf, otherWorkOf, personInfo, pointsOf, repo, reviewMatch, reviewMatchLabel, snapshot, snapshotTime,
 } from "../../lib/data.ts";
 import { githubUser, repoUrl } from "../../lib/config.ts";
 import { explainLedgerEntry } from "@shrincs/checker";
@@ -138,7 +138,7 @@ const tp = tpLive
               <td>{finding ? <a href={`/findings/${finding}/#${review.id}`} class="mono">{review.id}</a> : <Ref id={review.id} />}</td>
               <td><Ref id={finding ?? review.subject} /></td>
               <td class="nowrap">{review.verdict}</td>
-              <td class="nowrap">{finding ? reviewMatch(finding, review.id) : "Not applicable"}</td>
+              <td class="nowrap">{finding ? reviewMatchLabel(reviewMatch(finding, review.id)) : "Not applicable"}</td>
             </tr>
           ))}</tbody>
         </table>

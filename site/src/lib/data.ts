@@ -25,6 +25,7 @@ import {
   deriveProofStatus,
   type ProofDesignationLike, type ProofDisplayStatus, type ProofStatusInput,
 } from "./proof-status.ts";
+import { classifyOutcomeMatch, classifyReviewMatch, type MatchResult } from "./review-match.ts";
 export { TRACKS } from "./leaderboard-telemetry.ts";
 export {
   VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, type TrackKey, type WorkSplit,
@@ -1348,12 +1349,10 @@ export function velocityBoard(window: WindowKey): RisingRow[] {
 
 // ---------------------------------------------------------------- review match results
 
-const SUPPORT = new Set(["valid", "valid-narrower"]);
-const REFUTE = new Set(["invalid", "not-reproducible", "out-of-scope", "trivial"]);
-export type MatchResult = "matched" | "mismatched" | "pending" | "not-counted";
+export { classifyOutcomeMatch, classifyReviewMatch, reviewMatchLabel, type MatchResult, type ReviewMatchOutcome, type ReviewPenaltyPolicy } from "./review-match.ts";
 
 const findingById = new Map(repo.findings.map((x) => [x.finding.data.id, x]));
-/** Whether a review matched its finding's final outcome (§3.7.1 matched_final), from the checker's counted flags. */
+/** Whether a review matched its finding's final outcome (§3.7.1 matched_final) or is penalty-exempt under checker/src/points.ts. */
 export function reviewMatch(findingId: string, reviewId: string): MatchResult {
   const o = outcomes.get(findingId);
   if (!o) return "pending";
@@ -1362,11 +1361,19 @@ export function reviewMatch(findingId: string, reviewId: string): MatchResult {
   const b = findingById.get(findingId);
   const rev = b?.reviews.find((r) => r.data.id === reviewId);
   if (!rev) return "pending";
-  const v = rev.data.verdict;
-  if (o.state === "accepted") return SUPPORT.has(v) ? "matched" : "mismatched";
-  if (o.state === "refuted") return REFUTE.has(v) ? "matched" : "mismatched";
-  if (o.state === "duplicate") return v === "duplicate-of" && rev.data.duplicate_of === o.duplicate_of ? "matched" : "mismatched";
-  return "pending";
+  return classifyReviewMatch(o, rev.data.verdict, rev.data.duplicate_of, policy.points);
+}
+
+/** Outcome match for reviewer match-rate statistics, aligned with rust-api review_history/mark_matched. */
+export function reviewOutcomeMatch(findingId: string, reviewId: string): "matched" | "mismatched" | "pending" {
+  const o = outcomes.get(findingId);
+  if (!o) return "pending";
+  const cr = o.reviews.find((r) => r.id === reviewId);
+  if (cr && !cr.counted) return "pending";
+  const b = findingById.get(findingId);
+  const rev = b?.reviews.find((r) => r.data.id === reviewId);
+  if (!rev) return "pending";
+  return classifyOutcomeMatch(o, rev.data.verdict, rev.data.duplicate_of);
 }
 
 export interface ReviewerRow {
@@ -1384,8 +1391,8 @@ export function reviewerBoard(window: WindowKey): ReviewerRow[] {
   for (const b of repo.findings) {
     for (const r of b.reviews) {
       if (Date.parse(String(r.data.created)) < since) continue;
-      const m = reviewMatch(b.finding.data.id, r.data.id);
-      if (m !== "matched" && m !== "mismatched") continue;
+      const m = reviewOutcomeMatch(b.finding.data.id, r.data.id);
+      if (m === "pending") continue;
       const reviewer = r.data.authors?.[0];
       if (typeof reviewer !== "number" || !isRanked(reviewer)) continue;
       const row = rows.get(reviewer) ?? { id: reviewer, matched: 0, decided: 0, rate: 0, agents: agentsOf(reviewer) };
