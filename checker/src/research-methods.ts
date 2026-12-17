@@ -66,10 +66,14 @@ export function researchMethod(kind: string, targets: readonly string[]) {
     case "graph-curation": id = "synthesis"; break;
     case "model-section": id = "specification"; break;
     case "lead-research": case "area-review":
-      id = proof ? "proof-scope" : targets.some((t) => t.startsWith("SPC-")) ? "specification" : "prior-work";
+      id = proof ? "proof-scope"
+        : targets.some((t) => t.startsWith("SPC-")) ? "specification"
+        : targets.length > 0 && targets.every((t) => t.startsWith("COD-") || t.startsWith("IMP-")) ? "controls"
+        : "prior-work";
       break;
     case "triage": id = "source-check"; break;
-    case "explainer-module": case "unsolicited-finding": id = "plain-language"; break;
+    case "explainer-module": id = "plain-language"; break;
+    case "unsolicited-finding": id = "claim-scope"; break;
     default: return undefined;
   }
   const [title, question, format] = methods[id];

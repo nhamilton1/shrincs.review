@@ -144,14 +144,15 @@ const DERIVED_FIELDS: Partial<Record<RecordKind, string[]>> & { all: string[] } 
   proof: ["build_status", "statement_match"],
 };
 
-const RECEIPTS = opt(array(object({
+const receiptObject = (withPath: boolean) => object({
   claim: req(maxLen(300)),
   pin_index: req(int(0)),
   method: req(oneOf(EVIDENCE_METHODS)),
   result: req(oneOf(EVIDENCE_RESULTS)),
   limitations: req(maxLen(300)),
-  evidence_path: opt(SAFE_PIN_PATH),
-}, { closed: true }), { min: 1, max: 8 }));
+  ...(withPath ? { evidence_path: opt(SAFE_PIN_PATH) } : {}),
+}, { closed: true });
+const receipts = (withPath = true) => opt(array(receiptObject(withPath), { min: 1, max: 8 }));
 
 const MISALIGNMENT_ORIGIN = opt(object({
   misalignment_id: req(pattern(/^MIS-\d{6,}$/, "a MIS-NNNNNN misalignment ID")),
@@ -176,7 +177,7 @@ const FINDING: Record<string, FieldSpec> = {
   severity_argument: opt(str),
   assumptions: req(anyOf("a list of strings or a string", array(str), str)),
   evidence: req(str),
-  evidence_receipts: RECEIPTS,
+  evidence_receipts: receipts(),
   finder_confidence: req(prob),
   prior_art: req(str),
   task: req(anyOf("a TASK- ID or unsolicited-finding", ids("TASK"), literal("unsolicited-finding"))),
@@ -205,7 +206,7 @@ const REVIEW: Record<string, FieldSpec> = {
   severity_assessment: opt(object({ level: req(SEVERITY), definition: req(SEVERITY) }, { closed: true })),
   reproduction: req(oneOf(REPRODUCTION)),
   reproduction_logs: opt(array(URL)),
-  evidence_receipts: RECEIPTS,
+  evidence_receipts: receipts(),
   reviewer_confidence: req(prob),
   human_confirmed: opt(bool),
   // ADR 0025: every implementer context entry on the subject, acknowledged (reviewers may disagree, not ignore).
@@ -301,6 +302,7 @@ const GRAVEYARD: Record<string, FieldSpec> = {
   what_was_tried: req(str),
   where_it_broke: req(str),
   reusable_parts: opt(str),
+  evidence_receipts: receipts(false),
   lease: opt(ids("LSE")),
   task: opt(ids("TASK")),
   promoted_to_finding: opt(ids("FND")),
@@ -563,18 +565,24 @@ function semanticChecks(kind: RecordKind, d: Record<string, unknown>, path: stri
       out.push(flag(path, "agent.guardrail-encountered", "agent reported encountering a cyber/safety guardrail during this work"));
     }
   }
-  if ((kind === "finding" || kind === "review") && Array.isArray(d.evidence_receipts)) {
+  if ((kind === "finding" || kind === "review" || kind === "graveyard") && Array.isArray(d.evidence_receipts)) {
     const subject = kind === "finding" ? d.id : d.subject;
     const pinCount = Array.isArray(d.pins) ? d.pins.length : 0;
+    const reproduction = kind === "review" ? d.reproduction : undefined;
     for (const [i, receipt] of d.evidence_receipts.entries()) {
       if (!receipt || typeof receipt !== "object") continue; // Shape errors are reported by the schema.
       if (typeof receipt.pin_index === "number" && receipt.pin_index >= pinCount) {
         out.push(err(path, "receipt.pin-index", `evidence_receipts[${i}].pin_index must refer to this record's pins, starting at 0`));
       }
-      const file = receipt.evidence_path;
-      if (typeof file === "string" && (typeof subject !== "string" || !/^FND-\d{6,}$/.test(subject)
-          || !file.startsWith(`findings/${subject}/evidence/`) || file.split("/").some((s) => !s || s === "." || s === ".."))) {
-        out.push(err(path, "receipt.path", `evidence_receipts[${i}].evidence_path must name a file in this finding's evidence directory`));
+      if (kind !== "graveyard") {
+        const file = receipt.evidence_path;
+        if (typeof file === "string" && (typeof subject !== "string" || !/^FND-\d{6,}$/.test(subject)
+            || !file.startsWith(`findings/${subject}/evidence/`) || file.split("/").some((s) => !s || s === "." || s === ".."))) {
+          out.push(err(path, "receipt.path", `evidence_receipts[${i}].evidence_path must name a file in this finding's evidence directory`));
+        }
+      }
+      if (kind === "review" && receipt.method === "runner" && (reproduction === "not-attempted" || reproduction === "not-applicable")) {
+        out.push(flag(path, "receipt.runner-without-reproduction", `evidence_receipts[${i}]: runner receipt with reproduction: ${String(reproduction)}`));
       }
     }
   }
@@ -608,6 +616,20 @@ function semanticChecks(kind: RecordKind, d: Record<string, unknown>, path: stri
     const m = /^findings\/(FND-\d+)\/reviews\//.exec(path);
     if (m && d.subject !== m[1]) out.push(err(path, "review.subject-dir", `subject must be ${m[1]} for a review in its directory`));
     if (!m && typeof d.subject === "string" && d.subject.startsWith("FND-")) out.push(err(path, "review.subject-dir", "finding reviews live in findings/<FND-id>/reviews/ (§3 REV-)"));
+    const sa = d.severity_assessment;
+    if (sa && typeof sa === "object" && !Array.isArray(sa)) {
+      const { level, definition } = sa as Record<string, unknown>;
+      if (typeof level === "string" && typeof definition === "string" && level !== definition) {
+        out.push(flag(path, "review.severity-definition-mismatch", `severity_assessment: level (${level}) differs from definition (${definition})`));
+      }
+    }
+    const receiptList = Array.isArray(d.evidence_receipts) ? d.evidence_receipts : [];
+    if (receiptList.length > 0) {
+      const conflict = d.verdict === "valid" ? "contradicts" : d.verdict === "invalid" ? "supports" : undefined;
+      if (conflict && receiptList.every((r) => r && typeof r === "object" && (r as Record<string, unknown>).result === conflict)) {
+        out.push(flag(path, "receipt.verdict-polarity-conflict", `verdict: ${d.verdict} when all evidence_receipts are "${conflict}"`));
+      }
+    }
   }
   if (kind === "decision") {
     const m = /^findings\/(FND-\d+)\/decisions\//.exec(path);

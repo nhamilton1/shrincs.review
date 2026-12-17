@@ -286,6 +286,7 @@ export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<strin
       copy("subject");
       copy("kind");
       copy("reason_code");
+      copy("evidence_receipts");
       copy("targets");
       copy("pins");
       copy("lease");

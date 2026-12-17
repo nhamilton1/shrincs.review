@@ -64,6 +64,27 @@ describe("templates: reserve record IDs before opening the PR", () => {
   });
 });
 
+describe("templates: optional research_method and evidence_path notes", () => {
+  const receiptTemplates = [
+    "area-review.md", "finding-review.md", "lead-research.md", "object-review.md",
+    "refute-attempt.md", "reproduce.md", "statement-check.md", "unsolicited-finding.md",
+  ];
+
+  it("every receipt-bearing template mentions the optional research_method worksheet and evidence_path", () => {
+    for (const file of receiptTemplates) {
+      const text = read(file);
+      expect(text, file).toContain("`research_method`");
+      expect(text, file).toContain("`evidence_path`");
+    }
+  });
+
+  it("protocol docs mention the optional evidence_path on finding and review receipts", () => {
+    const text = readFileSync(join(ROOT, "protocol", "README.md"), "utf8");
+    expect(text).toContain("`evidence_path`");
+    expect(text).toContain("`evidence_receipts`");
+  });
+});
+
 describe("template version headers", () => {
   it("all 17 templates name the current protocol version", () => {
     const protocol = readFileSync(join(ROOT, "protocol", "protocol.txt"), "utf8");

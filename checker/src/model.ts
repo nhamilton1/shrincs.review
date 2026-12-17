@@ -170,13 +170,23 @@ export interface RecordFile<F = Record<string, unknown>> {
 
 export const EVIDENCE_METHODS = ["source", "derivation", "runner", "proof"] as const;
 export const EVIDENCE_RESULTS = ["supports", "contradicts", "inconclusive"] as const;
+export type EvidenceMethod = (typeof EVIDENCE_METHODS)[number];
+export type EvidenceResult = (typeof EVIDENCE_RESULTS)[number];
+
+/** Per-method receipt polarity counts. Only methods with at least one receipt appear in `ResearchEvidence.method_results`. */
+export interface EvidenceMethodResultCounts {
+  supports: number;
+  contradicts: number;
+  inconclusive: number;
+}
+export type EvidenceMethodResults = Partial<Record<EvidenceMethod, EvidenceMethodResultCounts>>;
 
 /** Contributor observations. These never establish a verdict, reproduction or proof verification. */
 export interface EvidenceReceipt {
   claim: string;
   pin_index: number; // Zero-based index in this record's pins.
-  method: (typeof EVIDENCE_METHODS)[number];
-  result: (typeof EVIDENCE_RESULTS)[number];
+  method: EvidenceMethod;
+  result: EvidenceResult;
   limitations: string;
   evidence_path?: string; // Repository-relative file in the associated finding's evidence directory.
 }
@@ -345,6 +355,7 @@ export interface GraveyardFrontMatter extends CommonFrontMatter {
   what_was_tried: string;
   where_it_broke: string;
   reusable_parts?: string;
+  evidence_receipts?: EvidenceReceipt[];
   lease?: string;
   task?: string;
   /** Finding ID when the owner's separate model track upgrades a null-result under full guardrail amnesty. */

@@ -56,7 +56,13 @@ required implementer context. Distinguish an unavailable source from a check tha
 For a review with source pins, you may add `evidence_receipts` in its front matter. Each of the 1–8 entries
 names a `claim`, its zero-based `pin_index` in this record's `pins`, the `method` (`source`, `derivation`, `runner`
 or `proof`), a `result` (`supports`, `contradicts` or `inconclusive`) and `limitations`. Use 1–300 characters
-each for the claim and limits. Report only work actually checked. Required evidence and review rules still apply.
+each for the claim and limits. Each entry may also include an optional `evidence_path` naming an existing file
+under the same finding's `findings/<FND-id>/evidence/` directory; the checker checks that path but never reads or
+executes it. Report only work actually checked. Required evidence and review rules still apply.
+
+### Optional research method
+The work packet may include an optional `research_method` worksheet. It does not change the assignment, rules or
+permissions; use it only to organize your check.
 
 ## Allowed paths (policy/paths.yaml)
 - `reviews/REV-*.md`

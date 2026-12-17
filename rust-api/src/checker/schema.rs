@@ -334,11 +334,14 @@ fn common(kind: &str, id: V, pins_required: bool, pin_ref: V) -> Spec {
 }
 
 /// Contributor observations. These never establish a verdict, reproduction or proof verification.
-fn receipts() -> Field {
-    opt("evidence_receipts", V::Array(Box::new(V::Closed(spec(vec![
+fn receipts(with_path: bool) -> Field {
+    let mut fields = vec![
         req("claim", V::MaxLen(300)), req("pin_index", int(0)), req("method", V::OneOf(&EVIDENCE_METHODS)), req("result", V::OneOf(EVIDENCE_RESULTS)), req("limitations", V::MaxLen(300)),
-        opt("evidence_path", V::SafePinPath),
-    ]))), 1, 8))
+    ];
+    if with_path {
+        fields.push(opt("evidence_path", V::SafePinPath));
+    }
+    opt("evidence_receipts", V::Array(Box::new(V::Closed(spec(fields))), 1, 8))
 }
 
 /// Provenance when promoted from an overturned graveyard misalignment, naming the original model.
@@ -376,7 +379,7 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Spec>> = LazyLock::new(|| {
     HashMap::from([
         ("finding", extend(common("finding", ids("FND"), false, unchecked_pin()), vec![
             req("baseline", baseline()), req("finding_type", V::OneOf(FINDING_TYPES)), req("claim", V::Str), req("targets", array(target_id(), 1)), req("claimed_severity", severity()),
-            opt("severity_argument", V::Str), req("assumptions", any_of("a list of strings or a string", vec![array(V::Str, 0), V::Str])), req("evidence", V::Str), receipts(), req("finder_confidence", V::Prob),
+            opt("severity_argument", V::Str), req("assumptions", any_of("a list of strings or a string", vec![array(V::Str, 0), V::Str])), req("evidence", V::Str), receipts(true), req("finder_confidence", V::Prob),
             req("prior_art", V::Str), req("task", any_of("a TASK- ID or unsolicited-finding", vec![ids("TASK"), literal("unsolicited-finding")])), req("lease", ids("LSE")), req("links", array(link(), 1)),
             opt("co_finder_shares", V::Record(r"^\d+$", Box::new(V::Prob), "a numeric GitHub ID")),
             opt("upstream_status", pattern(format!(r"^(?:unknown|acknowledged|disputed-by-author|fixed-at PIN-(?:R\d+|EXT)-{PIN_KEY})$"), "unknown, acknowledged, disputed-by-author or fixed-at <PIN>")),
@@ -388,7 +391,7 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Spec>> = LazyLock::new(|| {
             req("authors", V::Array(Box::new(int(1)), 1, 1)), req("subject", target_id()), req("subject_blob_sha", hex()), req("review_round", int(1)), opt("task", ids("TASK")), req("lease", ids("LSE")),
             req("verdict", V::OneOf(VERDICTS)), opt("duplicate_of", ids("FND")), opt("narrower_claim", V::Str),
             opt("severity_assessment", V::Closed(spec(vec![req("level", severity()), req("definition", severity())]))), req("reproduction", V::OneOf(REPRODUCTION)),
-            opt("reproduction_logs", array(V::Url, 0)), receipts(), req("reviewer_confidence", V::Prob), opt("human_confirmed", V::Bool),
+            opt("reproduction_logs", array(V::Url, 0)), receipts(true), req("reviewer_confidence", V::Prob), opt("human_confirmed", V::Bool),
             // ADR 0025: every implementer context entry on the subject, acknowledged (reviewers may disagree, not ignore).
             opt("implementer_context", array(V::Closed(spec(vec![
                 req("id", pattern(r"^IMN-\d{6}$", "an IMN-NNNNNN implementer context ID")), req("response", V::OneOf(&["agree", "disagree", "partly"])), req("note", V::Str),
@@ -422,7 +425,7 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Spec>> = LazyLock::new(|| {
         ])),
         ("graveyard", extend(common("graveyard", ids("GRV"), false, unchecked_pin()), vec![
             req("kind", V::OneOf(GRAVEYARD_KINDS)), req("subject", target_id()), req("reason_code", V::OneOf(GRAVEYARD_REASONS)), req("what_was_tried", V::Str), req("where_it_broke", V::Str),
-            opt("reusable_parts", V::Str), opt("lease", ids("LSE")), opt("task", ids("TASK")), opt("promoted_to_finding", ids("FND")), follow_ups(),
+            opt("reusable_parts", V::Str), receipts(false), opt("lease", ids("LSE")), opt("task", ids("TASK")), opt("promoted_to_finding", ids("FND")), follow_ups(),
         ])),
         ("baseline-pin", spec(vec![
             req("id", pattern(format!(r"^PIN-(R\d+|EXT)-({PIN_KEY})$"), "PIN-R<n>-<key> or PIN-EXT-<key>")), req("type", literal("baseline-pin")), req("title", V::Line), req("summary", V::MaxLen(300)),
@@ -580,20 +583,28 @@ fn semantic_checks(kind: &str, d: &Object, path: &str, non_finite: &HashMap<*con
             out.push(flag(path, "agent.guardrail-encountered", "agent reported encountering a cyber/safety guardrail during this work"));
         }
     }
-    let mut error = |rule: &str, message: String| out.push(err(path, rule, message));
-    if matches!(kind, "finding" | "review") {
+    if matches!(kind, "finding" | "review" | "graveyard") {
         let subject = text(if kind == "finding" { "id" } else { "subject" });
         for (i, receipt) in d.get("evidence_receipts").and_then(Value::as_array).into_iter().flatten().enumerate() {
             if receipt.get("pin_index").and_then(number).is_some_and(|n| n >= items("pins") as f64) {
-                error("receipt.pin-index", format!("evidence_receipts[{i}].pin_index must refer to this record's pins, starting at 0"));
+                out.push(err(path, "receipt.pin-index", format!("evidence_receipts[{i}].pin_index must refer to this record's pins, starting at 0")));
             }
-            if let Some(file) = receipt.get("evidence_path").and_then(Value::as_str)
+            if kind != "graveyard"
+                && let Some(file) = receipt.get("evidence_path").and_then(Value::as_str)
                 && (!subject.is_some_and(|s| matches(r"^FND-\d{6,}$", s) && file.starts_with(&format!("findings/{s}/evidence/"))) || file.split('/').any(|s| matches!(s, "" | "." | "..")))
             {
-                error("receipt.path", format!("evidence_receipts[{i}].evidence_path must name a file in this finding's evidence directory"));
+                out.push(err(path, "receipt.path", format!("evidence_receipts[{i}].evidence_path must name a file in this finding's evidence directory")));
+            }
+            if kind == "review"
+                && receipt.get("method").and_then(Value::as_str) == Some("runner")
+                && let Some(reproduction) = text("reproduction").filter(|r| matches!(*r, "not-attempted" | "not-applicable"))
+            {
+                out.push(flag(path, "receipt.runner-without-reproduction", format!("evidence_receipts[{i}]: runner receipt with reproduction: {reproduction}")));
             }
         }
     }
+    let mut error = |rule: &str, message: String| out.push(err(path, rule, message));
+    let mut deferred: Vec<Issue> = vec![];
     match kind {
         "finding" => {
             if text("claimed_severity").is_some_and(|s| s != "informational") && text("severity_argument").is_none_or(|s| js::trim(s).is_empty()) {
@@ -639,6 +650,23 @@ fn semantic_checks(kind: &str, d: &Object, path: &str, non_finite: &HashMap<*con
                 None if on_finding => error("review.subject-dir", "finding reviews live in findings/<FND-id>/reviews/ (§3 REV-)".into()),
                 _ => {}
             }
+            if let Some(sa) = d.get("severity_assessment").and_then(Value::as_object)
+                && let (Some(level), Some(definition)) = (sa.get("level").and_then(Value::as_str), sa.get("definition").and_then(Value::as_str))
+                && level != definition
+            {
+                deferred.push(flag(path, "review.severity-definition-mismatch", format!("severity_assessment: level ({level}) differs from definition ({definition})")));
+            }
+            if let Some(receipts) = d.get("evidence_receipts").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                let all = |result: &str| receipts.iter().all(|r| r.get("result").and_then(Value::as_str) == Some(result));
+                let conflict = match text("verdict") {
+                    Some("valid") => Some("contradicts"),
+                    Some("invalid") => Some("supports"),
+                    _ => None,
+                };
+                if let Some(conflict) = conflict.filter(|c| all(c)) {
+                    deferred.push(flag(path, "receipt.verdict-polarity-conflict", format!("verdict: {} when all evidence_receipts are \"{conflict}\"", text("verdict").unwrap_or(""))));
+                }
+            }
         }
         "decision" => {
             if let Some(dir) = dir_id(path, "findings/", "FND-", "decisions/").filter(|dir| text("subject") != Some(dir)) {
@@ -676,6 +704,7 @@ fn semantic_checks(kind: &str, d: &Object, path: &str, non_finite: &HashMap<*con
         }
         _ => {}
     }
+    out.extend(deferred);
 }
 
 fn pin_checks(d: &Object, path: &str, error: &mut dyn FnMut(&str, String)) {
@@ -730,4 +759,157 @@ pub fn is_lead_auto_id(s: &str) -> bool {
     !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_uppercase())
         && !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REVIEW_PATH: &str = "findings/FND-000001/reviews/REV-000001.md";
+    const GRAVEYARD_PATH: &str = "graveyard/GRV-000001.md";
+
+    fn receipt(method: &str, result: &str) -> Value {
+        json!({ "claim": "Only the first entry is considered.", "pin_index": 0, "method": method, "result": result, "limitations": "Second page unchecked." })
+    }
+
+    fn review_data() -> Value {
+        json!({
+            "id": "REV-000001", "type": "review", "title": "Title", "summary": "Summary.", "authors": [2],
+            "agent": { "tool": "test-tool", "model": "test/model", "autonomy": "supervised", "operator_reviewed": true, "protocol_version": "0.1.0" },
+            "created": "2026-12-01", "updated": "2026-12-01", "baseline": "R0",
+            "pins": [{ "pin": "PIN-R0-bip", "path": "guide.md", "lines": "6-7" }], "links": [{ "type": "reviews", "target": "FND-000001" }], "license": "MIT",
+            "subject": "FND-000001", "subject_blob_sha": "a".repeat(40), "review_round": 1, "lease": "LSE-000001",
+            "verdict": "valid", "severity_assessment": { "level": "medium", "definition": "medium" },
+            "reproduction": "not-applicable", "reviewer_confidence": 0.8,
+        })
+    }
+
+    fn review_with(mutate: impl FnOnce(&mut crate::util::Object)) -> Value {
+        let mut data = review_data();
+        mutate(data.as_object_mut().unwrap());
+        data
+    }
+
+    fn issues(kind: &str, path: &str, data: &Value) -> Vec<Issue> {
+        validate_record(kind, path, data.as_object().unwrap())
+    }
+
+    fn rules(issues: &[Issue]) -> Vec<(&str, &str)> {
+        issues.iter().map(|i| (i.rule.as_str(), i.level.text())).collect()
+    }
+
+    #[test]
+    fn flags_review_severity_definition_mismatch_without_blocking() {
+        assert!(issues("review", REVIEW_PATH, &review_data()).is_empty());
+        let mismatch = review_with(|o| {
+            o.insert("severity_assessment".into(), json!({ "level": "medium", "definition": "low" }));
+        });
+        let found = issues("review", REVIEW_PATH, &mismatch);
+        assert_eq!(rules(&found), [("review.severity-definition-mismatch", "flag")]);
+        assert!(found[0].message.contains("level (medium)"));
+        assert!(found[0].message.contains("definition (low)"));
+        let equal = review_with(|o| {
+            o.insert("severity_assessment".into(), json!({ "level": "low", "definition": "low" }));
+        });
+        assert!(issues("review", REVIEW_PATH, &equal).is_empty());
+    }
+
+    #[test]
+    fn flags_runner_receipts_when_reproduction_was_not_attempted_or_not_applicable() {
+        for reproduction in ["not-attempted", "not-applicable"] {
+            let data = review_with(|o| {
+                o.insert("reproduction".into(), json!(reproduction));
+                o.insert("evidence_receipts".into(), json!([receipt("runner", "supports")]));
+            });
+            let found = issues("review", REVIEW_PATH, &data);
+            assert_eq!(rules(&found), [("receipt.runner-without-reproduction", "flag")]);
+            assert!(found[0].message.contains("evidence_receipts[0]"));
+            assert!(found[0].message.contains(reproduction));
+        }
+        for reproduction in ["reproduced", "not-reproduced"] {
+            let data = review_with(|o| {
+                o.insert("reproduction".into(), json!(reproduction));
+                o.insert("evidence_receipts".into(), json!([receipt("runner", "supports")]));
+            });
+            assert_eq_no_rule(&issues("review", REVIEW_PATH, &data), "receipt.runner-without-reproduction");
+        }
+        let source = review_with(|o| {
+            o.insert("evidence_receipts".into(), json!([receipt("source", "supports")]));
+        });
+        assert!(issues("review", REVIEW_PATH, &source).is_empty());
+
+        let twice = review_with(|o| {
+            o.insert("reproduction".into(), json!("not-attempted"));
+            o.insert("evidence_receipts".into(), json!([receipt("runner", "supports"), receipt("runner", "inconclusive")]));
+        });
+        let flags: Vec<Issue> = issues("review", REVIEW_PATH, &twice).into_iter().filter(|i| i.rule == "receipt.runner-without-reproduction").collect();
+        assert_eq!(flags.len(), 2);
+        assert!(flags[0].message.contains("evidence_receipts[0]"));
+        assert!(flags[1].message.contains("evidence_receipts[1]"));
+    }
+
+    fn assert_eq_no_rule(found: &[Issue], rule: &str) {
+        assert!(found.iter().all(|i| i.rule != rule), "unexpected {rule}");
+    }
+
+    #[test]
+    fn flags_verdict_polarity_conflicts_only_when_every_receipt_is_opposite() {
+        let conflict = |verdict: &str, results: &[&str]| -> Vec<Issue> {
+            let data = review_with(|o| {
+                o.insert("verdict".into(), json!(verdict));
+                o.insert("reproduction".into(), json!("not-applicable"));
+                o.insert("evidence_receipts".into(), json!(results.iter().map(|r| receipt("source", r)).collect::<Vec<_>>()));
+            });
+            issues("review", REVIEW_PATH, &data).into_iter().filter(|i| i.rule == "receipt.verdict-polarity-conflict").collect()
+        };
+        assert_eq!(conflict("valid", &["contradicts", "contradicts"]).iter().map(|i| i.level.text()).collect::<Vec<_>>(), ["flag"]);
+        assert_eq!(conflict("invalid", &["supports"]).iter().map(|i| i.level.text()).collect::<Vec<_>>(), ["flag"]);
+        assert!(conflict("valid", &["supports", "contradicts"]).is_empty());
+        assert!(conflict("invalid", &["contradicts", "supports"]).is_empty());
+        assert!(conflict("valid", &["inconclusive", "contradicts"]).is_empty());
+        assert!(conflict("invalid", &["contradicts", "contradicts"]).is_empty());
+        assert!(conflict("valid", &[]).is_empty());
+
+        let narrower = review_with(|o| {
+            o.insert("verdict".into(), json!("valid-narrower"));
+            o.insert("narrower_claim".into(), json!("narrower"));
+            o.insert("evidence_receipts".into(), json!([receipt("source", "contradicts")]));
+        });
+        assert_eq_no_rule(&issues("review", REVIEW_PATH, &narrower), "receipt.verdict-polarity-conflict");
+    }
+
+    fn graveyard_data() -> Value {
+        json!({
+            "id": "GRV-000001", "type": "graveyard", "title": "Title", "summary": "Summary.", "authors": [1],
+            "agent": { "tool": "test-tool", "model": "test/model", "autonomy": "supervised", "operator_reviewed": true, "protocol_version": "0.1.0" },
+            "created": "2026-12-01", "updated": "2026-12-01", "baseline": "R0",
+            "pins": [{ "pin": "PIN-R0-bip", "path": "guide.md", "lines": "6-7" }], "license": "MIT",
+            "kind": "null-result", "subject": "SPC-root", "reason_code": "claim-survived",
+            "what_was_tried": "First entry.", "where_it_broke": "No other pages.",
+            "evidence_receipts": [receipt("source", "supports")],
+        })
+    }
+
+    #[test]
+    fn accepts_receipts_on_graveyard_but_keeps_evidence_path_disallowed() {
+        let valid = graveyard_data();
+        assert!(issues("graveyard", GRAVEYARD_PATH, &valid).is_empty());
+
+        let mut with_path = graveyard_data();
+        with_path["evidence_receipts"][0]["evidence_path"] = json!("findings/FND-000001/evidence/check.txt");
+        let found = issues("graveyard", GRAVEYARD_PATH, &with_path);
+        assert_eq!(rules(&found), [("schema.unknown-field", "error")]);
+
+        let mut bad_pin = graveyard_data();
+        bad_pin["evidence_receipts"][0]["pin_index"] = json!(1);
+        assert_eq!(rules(&issues("graveyard", GRAVEYARD_PATH, &bad_pin)), [("receipt.pin-index", "error")]);
+
+        let mut empty = graveyard_data();
+        empty["evidence_receipts"] = json!([]);
+        assert_eq!(rules(&issues("graveyard", GRAVEYARD_PATH, &empty)), [("schema.min-items", "error")]);
+
+        let mut too_many = graveyard_data();
+        too_many["evidence_receipts"] = json!(vec![receipt("source", "supports"); 9]);
+        assert_eq!(rules(&issues("graveyard", GRAVEYARD_PATH, &too_many)), [("schema.max-items", "error")]);
+    }
 }

@@ -4,8 +4,9 @@ import {
   type DeriveContext, type FindingOutcome, type NodeAssessment,
 } from "./derive.ts";
 import {
-  EVIDENCE_METHODS, GRAVEYARD_REASONS,
-  type EvidenceReceipt, type FindingBundle, type FindingState, type GraveyardFrontMatter,
+  EVIDENCE_METHODS, EVIDENCE_RESULTS, GRAVEYARD_REASONS,
+  type EvidenceMethod, type EvidenceMethodResultCounts, type EvidenceMethodResults,
+  type EvidenceReceipt, type EvidenceResult, type FindingBundle, type FindingState, type GraveyardFrontMatter,
   type GraveyardReason, type NodeStatus, type RecordFile, type RepoContent, type ReviewFrontMatter,
 } from "./model.ts";
 
@@ -21,10 +22,14 @@ export interface ResearchEvidence {
   excluded_reproductions?: number;
   /** Methods declared by current counted reviewers. Never inferred from prose, file names or links. */
   methods?: EvidenceReceipt["method"][];
+  /** Per-method receipt polarity from current counted reviewers; methods with no receipts are left out. */
+  method_results?: EvidenceMethodResults;
   reason_code?: GraveyardReason;
 }
 
 const CLOSED = new Set<FindingState>(["intake-rejected", "refuted", "duplicate", "withdrawn", "rescoped", "redacted"]);
+const METHOD_SET = new Set<string>(EVIDENCE_METHODS);
+const RESULT_SET = new Set<string>(EVIDENCE_RESULTS);
 
 /** Current scope and reproducibility are distinct from a finding's disposition. */
 export function findingEvidence(bundle: FindingBundle, outcome?: FindingOutcome): ResearchEvidence {
@@ -38,6 +43,7 @@ export function findingEvidence(bundle: FindingBundle, outcome?: FindingOutcome)
   const round = outcome?.review_round ?? bundle.finding.data.review_round ?? 1;
   const narrowed: NonNullable<ResearchEvidence["narrower_claims"]> = [];
   const methods = new Set<EvidenceReceipt["method"]>();
+  const resultCounts = new Map<EvidenceMethod, EvidenceMethodResultCounts>();
   const attempts = new Set<ReviewFrontMatter["reproduction"]>();
   let historical = 0;
   let excluded = 0;
@@ -53,11 +59,29 @@ export function findingEvidence(bundle: FindingBundle, outcome?: FindingOutcome)
     }
     attempts.add(review.reproduction);
     if (Array.isArray(review.evidence_receipts)) {
-      for (const receipt of review.evidence_receipts) if (receipt) methods.add(receipt.method);
+      for (const receipt of review.evidence_receipts) {
+        if (!receipt) continue;
+        methods.add(receipt.method);
+        const method = receipt.method as unknown;
+        const result = receipt.result as unknown;
+        if (typeof method === "string" && METHOD_SET.has(method) && typeof result === "string" && RESULT_SET.has(result)) {
+          let counts = resultCounts.get(method as EvidenceMethod);
+          if (!counts) {
+            counts = { supports: 0, contradicts: 0, inconclusive: 0 };
+            resultCounts.set(method as EvidenceMethod, counts);
+          }
+          counts[result as EvidenceResult]++;
+        }
+      }
     }
     if (review.verdict === "valid-narrower" && typeof review.narrower_claim === "string" && review.narrower_claim.trim()) {
       narrowed.push({ review_id: review.id, claim: review.narrower_claim });
     }
+  }
+  const methodResults: EvidenceMethodResults = {};
+  for (const method of EVIDENCE_METHODS) {
+    const counts = resultCounts.get(method);
+    if (counts) methodResults[method] = counts;
   }
   const yes = attempts.has("reproduced");
   const no = attempts.has("not-reproduced");
@@ -71,6 +95,7 @@ export function findingEvidence(bundle: FindingBundle, outcome?: FindingOutcome)
       : attempts.size === 1 && attempts.has("not-applicable") ? "not-applicable" : "not-attempted",
     historical_reproductions: historical, excluded_reproductions: excluded,
     methods: EVIDENCE_METHODS.filter((m) => methods.has(m)),
+    method_results: methodResults,
   };
 }
 

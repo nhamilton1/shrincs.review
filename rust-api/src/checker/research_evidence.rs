@@ -5,6 +5,7 @@ use super::{
     model::{EVIDENCE_METHODS, FindingBundle, RecordFile, RepoContent}, schema::GRAVEYARD_REASONS, text::locale_cmp,
 };
 use crate::{js, util::Res};
+use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::Value;
 use std::{collections::{HashMap, HashSet}, sync::Arc};
@@ -14,6 +15,14 @@ pub struct NarrowerClaim {
     pub review_id: String,
     /// Reviewer text. Envelope before sending to an agent.
     pub claim: String,
+}
+
+/// Per-method receipt polarity counts. Mirrors `EvidenceMethodResultCounts` in model.ts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MethodResultCounts {
+    pub supports: usize,
+    pub contradicts: usize,
+    pub inconclusive: usize,
 }
 
 /// An absent field is left out. The order of the fields is that of the JSON.
@@ -39,6 +48,9 @@ pub struct ResearchEvidence {
     /// Methods declared by current counted reviewers. Never inferred from prose, file names or links.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub methods: Option<Vec<&'static str>>,
+    /// Per-method receipt polarity from current counted reviewers; methods with no receipts are left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method_results: Option<IndexMap<&'static str, MethodResultCounts>>,
 }
 
 /// Current scope and reproducibility are distinct from a finding's disposition.
@@ -65,6 +77,7 @@ pub fn finding_evidence(bundle: &FindingBundle, outcome: Option<&FindingOutcome>
     }
     let round = outcome.map_or_else(|| review_round(&bundle.finding), |o| o.review_round);
     let (mut narrowed, mut methods, mut attempts) = (vec![], HashSet::new(), HashSet::new());
+    let mut result_counts = [[0usize; 3]; EVIDENCE_METHODS.len()];
     let (mut historical, mut excluded) = (0, 0);
     for r in bundle.reviews.iter().filter(|r| r.str("subject") == Some(bundle.finding.id())) {
         let reproduced = usize::from(r.str("reproduction") == Some("reproduced"));
@@ -77,13 +90,28 @@ pub fn finding_evidence(bundle: &FindingBundle, outcome: Option<&FindingOutcome>
             continue;
         }
         attempts.insert(r.str("reproduction"));
-        methods.extend(r.get("evidence_receipts").and_then(Value::as_array).into_iter().flatten().filter_map(|x| x.get("method")?.as_str()));
+        for receipt in r.get("evidence_receipts").and_then(Value::as_array).into_iter().flatten() {
+            let Some(method) = receipt.get("method").and_then(Value::as_str) else { continue };
+            methods.insert(method);
+            let Some(result) = receipt.get("result").and_then(Value::as_str) else { continue };
+            let Some(method_index) = EVIDENCE_METHODS.iter().position(|m| *m == method) else { continue };
+            let result_index = match result {
+                "supports" => 0,
+                "contradicts" => 1,
+                "inconclusive" => 2,
+                _ => continue,
+            };
+            result_counts[method_index][result_index] += 1;
+        }
         if let Some(claim) = r.str("narrower_claim").filter(|c| r.str("verdict") == Some("valid-narrower") && !js::trim(c).is_empty()) {
             narrowed.push(NarrowerClaim { review_id: r.id().to_owned(), claim: claim.to_owned() });
         }
     }
     narrowed.sort_by(|a, b| locale_cmp(&a.review_id, &b.review_id));
     let (yes, no) = (attempts.contains(&Some("reproduced")), attempts.contains(&Some("not-reproduced")));
+    let method_results: IndexMap<&'static str, MethodResultCounts> = EVIDENCE_METHODS.iter().zip(result_counts).filter_map(|(method, [supports, contradicts, inconclusive])| {
+        (supports + contradicts + inconclusive > 0).then_some((*method, MethodResultCounts { supports, contradicts, inconclusive }))
+    }).collect();
     // Full and narrower support both support the finding. Preserve the narrower text separately.
     let positions = outcome.map_or(0, |o| usize::from(o.support > 0) + usize::from(o.refute > 0) + o.duplicate.len());
     ResearchEvidence {
@@ -95,7 +123,8 @@ pub fn finding_evidence(bundle: &FindingBundle, outcome: Option<&FindingOutcome>
             _ if attempts.len() == 1 && attempts.contains(&Some("not-applicable")) => "not-applicable",
             _ => "not-attempted",
         }),
-        historical_reproductions: Some(historical), excluded_reproductions: Some(excluded), methods: Some(EVIDENCE_METHODS.into_iter().filter(|m| methods.contains(m)).collect()), ..base
+        historical_reproductions: Some(historical), excluded_reproductions: Some(excluded), methods: Some(EVIDENCE_METHODS.into_iter().filter(|m| methods.contains(m)).collect()),
+        method_results: Some(method_results), ..base
     }
 }
 
@@ -138,5 +167,116 @@ impl<'a> GraveyardEvidence<'a> {
             group: if state == Some("rejected") || (!accepted && disputed) { "disputed" } else if supported { "verified" } else { "reported" },
             basis, counted_reviews: assessment.map_or(0, |a| a.counted_reviews), reason_code: Some(reason), conflicting_verdicts: (accepted && disputed).then_some(true), ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checker::derive::CountedReview;
+
+    fn receipts(items: &[(&str, &str)]) -> Value {
+        Value::Array(items.iter().map(|(method, result)| serde_json::json!({ "method": method, "result": result })).collect())
+    }
+
+    fn review(id: &str, round: i64, reproduction: &str, evidence_receipts: Value) -> Arc<RecordFile> {
+        Arc::new(RecordFile {
+            path: format!("findings/FND-000001/reviews/{id}.md"),
+            body: String::new(),
+            data: serde_json::json!({
+                "id": id, "type": "review", "subject": "FND-000001", "review_round": round,
+                "reproduction": reproduction, "verdict": "valid", "evidence_receipts": evidence_receipts,
+            }),
+        })
+    }
+
+    fn finding_bundle(reviews: Vec<Arc<RecordFile>>) -> FindingBundle {
+        FindingBundle {
+            dir: "findings/FND-000001".into(),
+            finding: Arc::new(RecordFile {
+                path: "findings/FND-000001/finding.md".into(),
+                body: String::new(),
+                data: serde_json::json!({ "id": "FND-000001", "type": "finding" }),
+            }),
+            reviews,
+            decisions: vec![],
+            withdrawal: None,
+            evidence: vec![],
+        }
+    }
+
+    fn outcome(ids: &[&str], round: i64) -> FindingOutcome {
+        FindingOutcome {
+            id: "FND-000001".into(),
+            state: "in-review".into(),
+            review_round: round,
+            reviews: ids.iter().enumerate().map(|(i, id)| CountedReview {
+                id: (*id).to_owned(),
+                verdict: "valid".into(),
+                duplicate_of: None,
+                level: Some("medium".into()),
+                counted: true,
+                reason: None,
+                reviewer: i as i64 + 2,
+                tier: "T2".into(),
+                badge: false,
+                human_badge: false,
+                created: None,
+                review_round: Some(round),
+            }).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn counts_receipt_polarity_per_method_for_current_counted_reviews() {
+        let historical = review("REV-000001", 1, "reproduced", receipts(&[("derivation", "supports")]));
+        let first = review("REV-000002", 2, "reproduced", receipts(&[
+            ("runner", "contradicts"), ("source", "supports"), ("runner", "inconclusive"),
+        ]));
+        let second = review("REV-000003", 2, "not-reproduced", receipts(&[("runner", "supports"), ("proof", "inconclusive")]));
+        let excluded = review("REV-000004", 2, "reproduced", receipts(&[("source", "contradicts")]));
+        let bundle = finding_bundle(vec![historical, first.clone(), second.clone(), excluded]);
+        let evidence = finding_evidence(&bundle, Some(&outcome(&[first.id(), second.id()], 2)));
+        assert_eq!(evidence.methods, Some(vec!["source", "runner", "proof"]));
+        let results = evidence.method_results.as_ref().unwrap();
+        assert_eq!(results.keys().copied().collect::<Vec<_>>(), ["source", "runner", "proof"]);
+        assert_eq!(results["source"], MethodResultCounts { supports: 1, contradicts: 0, inconclusive: 0 });
+        assert_eq!(results["runner"], MethodResultCounts { supports: 1, contradicts: 1, inconclusive: 1 });
+        assert_eq!(results["proof"], MethodResultCounts { supports: 0, contradicts: 0, inconclusive: 1 });
+        assert_eq!(
+            serde_json::to_string(&evidence).unwrap(),
+            r#"{"group":"pending","basis":"none","counted_reviews":2,"conflicting_verdicts":false,"narrower_claims":[],"reproduction":"mixed","historical_reproductions":1,"excluded_reproductions":1,"methods":["source","runner","proof"],"method_results":{"source":{"supports":1,"contradicts":0,"inconclusive":0},"runner":{"supports":1,"contradicts":1,"inconclusive":1},"proof":{"supports":0,"contradicts":0,"inconclusive":1}}}"#,
+        );
+    }
+
+    #[test]
+    fn omits_zero_methods_and_ignores_unknown_methods_or_results() {
+        let empty = review("REV-000001", 1, "reproduced", receipts(&[]));
+        let none = finding_evidence(&finding_bundle(vec![empty.clone()]), Some(&outcome(&[empty.id()], 1)));
+        assert_eq!(none.methods, Some(vec![]));
+        assert_eq!(serde_json::to_value(&none).unwrap()["method_results"], serde_json::json!({}));
+
+        let unknown = review("REV-000002", 1, "reproduced", receipts(&[("bogus", "supports"), ("source", "bogus")]));
+        let evidence = finding_evidence(&finding_bundle(vec![unknown.clone()]), Some(&outcome(&[unknown.id()], 1)));
+        assert_eq!(evidence.methods, Some(vec!["source"]));
+        assert_eq!(serde_json::to_value(&evidence).unwrap()["method_results"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn graveyard_evidence_has_no_method_results_or_methods() {
+        let repo = RepoContent::default();
+        let entry = RecordFile {
+            path: "graveyard/GRV-000001.md".into(),
+            body: String::new(),
+            data: serde_json::json!({
+                "id": "GRV-000001", "type": "graveyard", "kind": "null-result", "subject": "SPC-root", "reason_code": "claim-survived",
+                "evidence_receipts": [{ "method": "source", "result": "supports" }],
+            }),
+        };
+        let evidence = GraveyardEvidence::of(&repo, None, None).evidence(&entry, Some("accepted")).unwrap();
+        let value = serde_json::to_value(&evidence).unwrap();
+        assert!(value.get("method_results").is_none());
+        assert!(value.get("methods").is_none());
     }
 }

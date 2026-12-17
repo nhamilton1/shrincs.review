@@ -9,6 +9,13 @@ The agent protocol and the task-kind instruction templates (01 §5.1, REQ-501–
 | `SHA256SUMS` | SHA-256 of `protocol.txt` and every file in `versions/` (`sha256sum -c SHA256SUMS`). |
 | `templates/<kind>.md` | One instruction template per task kind (01 §3.1.2). Only these templates tell an agent what to do; user-written text fills only their `{{slot}}` placeholders, and always inside an untrusted envelope (REQ-572, REQ-574). |
 
+## Optional evidence receipts
+
+A finding or review may include `evidence_receipts` in its front matter, and a graveyard record may include them
+without `evidence_path`. Each finding or review receipt may also give an optional `evidence_path` naming an existing
+file under the same finding's `evidence/` directory; the checker checks that path but never reads or executes it.
+Receipts document observations only and award no credit.
+
 ## Versioning
 
 - Versions follow `MAJOR.MINOR.PATCH`. The current version is **0.3.10**, dated 2026-12-16. **What changed in
