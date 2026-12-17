@@ -1393,8 +1393,11 @@ pub fn issue_lease(ctx: &Ctx, p: &PersonRow, task: &str, agent: &Object, request
         let t = task_of(ctx, task)?;
         let now = ctx.now();
         let state = live_state(ctx, &t.id, &t.base_state, t.slots, None, None)?;
-        if state != "open" || t.available_at > iso(now) {
+        if state != "open" {
             return fail(Category::TaskNotOpen, state);
+        }
+        if t.available_at > iso(now) {
+            return fail(Category::TaskNotOpen, "not-yet-available");
         }
         // Active task window (ADR 0041): a backlog task is issued to nobody. Checked inside the inserting transaction.
         if is_backlogged(ctx, &t) {
@@ -1632,8 +1635,11 @@ fn check_pick(ctx: &Ctx, c: &Pick) -> Res {
     if state == "full" {
         return Err(ApiError::bare(Category::SlotTaken).into());
     }
-    if state != "open" || t.available_at > iso(c.now) {
+    if state != "open" {
         return fail(Category::TaskNotOpen, state);
+    }
+    if t.available_at > iso(c.now) {
+        return fail(Category::TaskNotOpen, "not-yet-available");
     }
     Ok(())
 }

@@ -231,7 +231,7 @@ pub struct TaskCatalogQuery {
     pub kind: Option<String>,
     /// Live task state; an empty or omitted value does not filter.
     pub state: Option<String>,
-    /// Keep only open tasks without a withheld reason and outside `leases.review_kinds`.
+    /// Keep only available open tasks without a withheld reason and outside `leases.review_kinds`.
     pub claimable: bool,
     /// Keep only tasks whose numeric priority is at least this value.
     pub min_priority: Option<f64>,
@@ -403,6 +403,7 @@ pub fn read_task_catalog_page(ctx: &Ctx, query: &TaskCatalogQuery) -> Res<(usize
         return Ok((0, vec![]));
     }
     let pre = list_preload(ctx, window, &tasks)?;
+    let now_iso = ctx.now_iso();
     let nobody = Occupancy::default();
     let set = |v: &'_ Option<String>| v.clone().filter(|v| !v.is_empty());
     let (kind, wanted, campaign) = (set(&query.kind), set(&query.state), set(&query.campaign));
@@ -427,7 +428,7 @@ pub fn read_task_catalog_page(ctx: &Ctx, query: &TaskCatalogQuery) -> Res<(usize
         if wanted.as_ref().is_some_and(|w| *w != state) {
             return Ok(false);
         }
-        Ok(!query.claimable || (state == "open" && !ctx.policy.lists(&["leases", "review_kinds"], &t.task.kind) && public_withheld(ctx, &t.task, &state, &pre)?.is_none()))
+        Ok(!query.claimable || (state == "open" && t.task.available_at.as_str() <= now_iso.as_str() && !ctx.policy.lists(&["leases", "review_kinds"], &t.task.kind) && public_withheld(ctx, &t.task, &state, &pre)?.is_none()))
     };
     let mut filtered = vec![];
     for t in &tasks {
