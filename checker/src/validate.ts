@@ -395,6 +395,8 @@ export function streamChecksWhileLoading(pins: PinFrontMatter[], policy: Policy)
 }
 
 export interface ValidateOptions {
+  /** Strict prior-work checks: all paths by default (gate), changed paths for presubmit, empty for a snapshot. */
+  citationSubmissionPaths?: ReadonlySet<string>;
   implementerContext?: ImplementerContextIndex;
   /** Live effective tiers from the Task API (person id → Tier), overriding the governance-only fallback (issue 2890). */
   tiers?: ReadonlyMap<number, Tier>;
@@ -584,7 +586,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   report(`checking knowledge web (${repo.nodes.length} nodes)`);
   issues.push(...validateKnowledgeWeb(repo, policy, streamOpts));
   report("checking prior-work citations");
-  issues.push(...checkPriorWorkCitations(repo, opts.prechecked));
+  issues.push(...checkPriorWorkCitations(repo, opts.prechecked, opts.citationSubmissionPaths));
   return issues;
 }
 
@@ -594,6 +596,13 @@ interface PriorAnchorEntry {
   date: string;
   seq: number;
   lease: string | null;
+  leaseSeq: number | undefined;
+}
+
+function citationLeaseSequence(lease: string | null): number | undefined {
+  if (!lease || !/^LSE-\d{6,}$/.test(lease)) return undefined;
+  const seq = Number(lease.slice(4));
+  return Number.isSafeInteger(seq) ? seq : undefined;
 }
 
 export function prefixOfRecordId(id: string): string {
@@ -629,6 +638,7 @@ function allAnchorsForIndex(data: Record<string, unknown>): string[] {
 export function checkPriorWorkCitations(
   repo: RepoContent,
   prechecked?: WeakMap<RecordFile<unknown>, PrecheckedRecord>,
+  submissionPaths?: ReadonlySet<string>,
 ): Issue[] {
   const candidates: { kind: "finding" | "graveyard"; rec: RecordFile<unknown> }[] = [];
   for (const b of repo.findings) {
@@ -650,7 +660,7 @@ export function checkPriorWorkCitations(
     if (!id) return;
     const date = typeof data.created === "string" ? data.created.slice(0, 10) : "";
     const lease = typeof data.lease === "string" && data.lease ? data.lease : null;
-    const entry: PriorAnchorEntry = { id, kind, date, seq: seqOfRecordId(id), lease };
+    const entry: PriorAnchorEntry = { id, kind, date, seq: seqOfRecordId(id), lease, leaseSeq: citationLeaseSequence(lease) };
     for (const a of allAnchorsForIndex(data)) {
       let arr = byAnchor.get(a);
       if (!arr) {
@@ -676,12 +686,14 @@ export function checkPriorWorkCitations(
     const recPrefix = prefixOfRecordId(id);
     const recSeq = seqOfRecordId(id);
     const recLease = typeof d.lease === "string" && d.lease ? d.lease : null;
+    const leaseSeq = citationLeaseSequence(recLease);
+    const snapshot = submissionPaths !== undefined && !submissionPaths.has(rec.path);
 
     const priorOlderDayIds = new Set<string>();
-    const priorSameDayIds = new Set<string>();
+    const ambiguousPriorIds = new Set<string>();
     const priorAcceptableIds = new Set<string>();
     let firstOlderAnchor: string | null = null;
-    let firstSameDayAnchor: string | null = null;
+    let firstAmbiguousAnchor: string | null = null;
     for (const a of anchors) {
       for (const e of byAnchor.get(a) ?? []) {
         if (e.id === id) continue;
@@ -696,24 +708,28 @@ export function checkPriorWorkCitations(
         priorAcceptableIds.add(e.id);
         if (!isOlderDay && !isSameDayEarlierSeq && !isSameDayCrossPrefix) continue;
         if (e.kind === "finding" || e.kind === "graveyard") {
-          if (isOlderDay) {
+          // A later lease can arrive with yesterday's local date. In a combined train tree that
+          // must not retroactively block an earlier lease. The PR gate checks changed paths
+          // in submission mode, where an older date still counts regardless of lease order.
+          const reversed = snapshot && leaseSeq !== undefined && e.leaseSeq !== undefined && e.leaseSeq > leaseSeq;
+          if (isOlderDay && !reversed) {
             priorOlderDayIds.add(e.id);
             firstOlderAnchor ??= a;
-          } else if (isSameDayEarlierSeq) {
-            priorSameDayIds.add(e.id);
-            firstSameDayAnchor ??= a;
+          } else if (isOlderDay || isSameDayEarlierSeq) {
+            ambiguousPriorIds.add(e.id);
+            firstAmbiguousAnchor ??= a;
           }
         }
       }
     }
-    if (priorOlderDayIds.size === 0 && priorSameDayIds.size === 0) continue;
+    if (priorOlderDayIds.size === 0 && ambiguousPriorIds.size === 0) continue;
 
     const mentioned = prechecked?.get(rec)?.mentionedPriorIds ?? extractMentionedPriorIds(d, rec.body);
     const citedAny = mentioned.some((m) => m !== id && priorAcceptableIds.has(m));
     if (!citedAny) {
       const strictOlder = priorOlderDayIds.size > 0;
-      const examples = [...(strictOlder ? priorOlderDayIds : priorSameDayIds)].slice(0, 5);
-      const anchor = (strictOlder ? firstOlderAnchor : firstSameDayAnchor) ?? anchors[0];
+      const examples = [...(strictOlder ? priorOlderDayIds : ambiguousPriorIds)].slice(0, 5);
+      const anchor = (strictOlder ? firstOlderAnchor : firstAmbiguousAnchor) ?? anchors[0];
       const where = kind === "finding" ? "front-matter links (type cites or refines) or prior_art" : "front-matter links (type cites or refines) or the graveyard summary/body";
       const issueFn = strictOlder ? err : flag;
       issues.push(
@@ -763,6 +779,6 @@ export function validateRepo(root: string, opts: ValidateOptions = {}): { repo: 
   const issues: Issue[] = [];
   const policy = loadPolicy(root);
   const repo = loadRepo(root, issues);
-  issues.push(...validateContent(repo, policy, opts));
+  issues.push(...validateContent(repo, policy, { citationSubmissionPaths: new Set(), ...opts }));
   return { repo, issues };
 }

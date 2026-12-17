@@ -37,6 +37,26 @@ function graveyard(id: string, created: string, lease: string, links: Link[]): R
 }
 
 describe("prior-work.citation-required dates (#40580)", () => {
+  it("flags rather than blocks a full tree when later leases carry yesterday's date", () => {
+    const merged = graveyard("GRV-047807", "2026-12-17", "LSE-077305", []);
+    const incoming = graveyard("GRV-047910", "2026-12-16", "LSE-077463", []);
+    const repo = emptyRepo({ graveyard: [merged, incoming] });
+    expect(checkPriorWorkCitations(repo, undefined, new Set())).toMatchObject([
+      { path: merged.path, level: "flag", rule: "prior-work.citation-required" },
+    ]);
+    // Submission checks have a known candidate and must still reject a missing citation.
+    expect(checkPriorWorkCitations(repo)).toMatchObject([{ path: merged.path, level: "error" }]);
+    expect(checkPriorWorkCitations(repo, undefined, new Set([merged.path]))).toMatchObject([{ path: merged.path, level: "error" }]);
+    expect(checkPriorWorkCitations(repo, undefined, new Set([incoming.path]))).toMatchObject([{ path: merged.path, level: "flag" }]);
+
+    const prior = graveyard("GRV-047700", "2026-12-16", "LSE-077200", []);
+    const mixed = emptyRepo({ graveyard: [incoming, prior, merged] });
+    expect(checkPriorWorkCitations(mixed, undefined, new Set()).find((i) => i.path === merged.path)).toMatchObject({
+      level: "error",
+      message: expect.stringContaining("GRV-047700"),
+    });
+  });
+
   it("accepts a citation of a merged prior record dated later than the citing record", () => {
     const older = bundle(findingData("FND-000900", {
       created: "2026-12-14",

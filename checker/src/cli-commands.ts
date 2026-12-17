@@ -15,6 +15,7 @@ import { NOT_CHECKED, PresubmitUsageError, presubmitFromGit } from "./presubmit.
 import { loadValidatedRepoAsync } from "./validate-cache.ts";
 import { validateContent } from "./validate.ts";
 import {
+  changedRepoPaths,
   parseValidateScopeFlags,
   resolveValidateScopePaths,
   scopeValidationFlags,
@@ -55,6 +56,9 @@ async function runValidate(root: string, args: string[], flags: Set<string>, sha
     );
     issues.push(
       ...validateContent(repo, policy, {
+        citationSubmissionPaths: new Set(flags.has("--validate")
+          ? changedRepoPaths(root, args.find((a) => a.startsWith("--base="))?.slice("--base=".length))
+          : []),
         implementerContext,
         prechecked,
         pinIssuesByPath,
