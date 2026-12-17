@@ -108,6 +108,54 @@ pub fn round_half_even(x: f64) -> f64 {
     js::round(x)
 }
 
+// Compare written decimal weights as integers only when a residue must be assigned.
+// Use the same shortest decimal representation as the checker. Keep the previous
+// ordering for inputs outside the checked integer range.
+fn decimal_remainders(total: f64, weights: &[f64]) -> Option<Vec<i128>> {
+    if !total.is_finite() || total.fract() != 0.0 || total.abs() > MAX_SAFE_INTEGER {
+        return None;
+    }
+    let mut decimals = Vec::with_capacity(weights.len());
+    let mut scale = 0_i32;
+    for &weight in weights {
+        if !weight.is_finite() || weight < 0.0 {
+            return None;
+        }
+        let s = js::number_text(weight);
+        let (mantissa, exp) = s.split_once('e').unwrap_or((&s, "0"));
+        let (whole, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let places = frac.len() as i32 - exp.parse::<i32>().ok()?;
+        let digits = format!("{whole}{frac}").parse::<i128>().ok()?;
+        if digits != 0 {
+            scale = scale.max(places);
+        }
+        decimals.push((digits, places));
+    }
+    let units = decimals
+        .into_iter()
+        .map(|(digits, places)| {
+            if digits == 0 {
+                return Some(0);
+            }
+            if scale - places > 38 {
+                return None;
+            }
+            digits.checked_mul(10_i128.checked_pow((scale - places) as u32)?)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let sum = units
+        .iter()
+        .try_fold(0_i128, |sum, &w| sum.checked_add(w))?;
+    if sum <= 0 {
+        return None;
+    }
+    let magnitude = total.abs() as i128;
+    units
+        .into_iter()
+        .map(|w| Some(w.checked_mul(magnitude)?.rem_euclid(sum)))
+        .collect()
+}
+
 /// Split an integer total by weights. Each share is rounded half-even; any residue from rounding is then
 /// assigned ±1 centipoint at a time by largest remainder (ties: earlier index), so the parts always sum
 /// exactly to the total (REQ-906: a split never raises the total). ADR-1004. Zero-weight shares get 0, and
@@ -120,9 +168,26 @@ pub fn split_half_even(total: f64, weights: &[f64]) -> Vec<f64> {
     let raw: Vec<f64> = weights.iter().map(|w| total * w / sum).collect();
     let mut parts: Vec<f64> = raw.iter().map(|r| round_half_even(*r)).collect();
     let mut diff = total - parts.iter().sum::<f64>();
+    let exact = if diff == 0.0 {
+        None
+    } else {
+        decimal_remainders(total, weights)
+    };
     let rem = |i: usize| raw[i] - raw[i].floor();
     let mut order: Vec<usize> = (0..raw.len()).collect();
-    order.sort_by(|a, b| if diff > 0.0 { rem(*b).total_cmp(&rem(*a)) } else { rem(*a).total_cmp(&rem(*b)) }.then(a.cmp(b)));
+    let descending = match &exact {
+        // Order residuals by the magnitude of the total so negative splits mirror positive ones, including
+        // integral shares whose remainder is zero.
+        Some(_) => (if total >= 0.0 { diff } else { -diff }) > 0.0,
+        None => diff > 0.0,
+    };
+    order.sort_by(|&a, &b| {
+        let cmp = match &exact {
+            Some(r) => r[a].cmp(&r[b]),
+            None => rem(a).total_cmp(&rem(b)),
+        };
+        (if descending { cmp.reverse() } else { cmp }).then(a.cmp(&b))
+    });
     for i in order.iter().chain(&order) {
         if diff == 0.0 {
             break;
@@ -130,7 +195,7 @@ pub fn split_half_even(total: f64, weights: &[f64]) -> Vec<f64> {
         if weights[*i] <= 0.0 || weights[*i].is_nan() {
             continue;
         }
-        if diff < 0.0 && total >= 0.0 && parts[*i] <= 0.0 {
+        if (diff < 0.0 && total >= 0.0 && parts[*i] <= 0.0) || (diff > 0.0 && total < 0.0 && parts[*i] >= 0.0) {
             continue;
         }
         let step = if diff > 0.0 { 1.0 } else { -1.0 };

@@ -64,6 +64,26 @@ export function roundHalfEven(x: number): number {
   return Math.round(x);
 }
 
+/** Exact decimal remainders as integers, or null when inputs are outside the checked range. */
+function decimalRemainders(total: number, weights: number[]): bigint[] | null {
+  if (!Number.isSafeInteger(total)) return null;
+  const decimals: { digits: bigint; places: number }[] = [];
+  for (const weight of weights) {
+    if (!Number.isFinite(weight) || weight < 0) return null;
+    const [mantissa = "0", exp = "0"] = String(weight).split("e");
+    const [whole = "0", fraction = ""] = mantissa.split(".");
+    decimals.push({ digits: BigInt(whole + fraction), places: fraction.length - Number(exp) });
+  }
+  const scale = decimals.reduce((n, w) => (w.digits === 0n ? n : Math.max(n, w.places)), 0);
+  if (decimals.some((w) => w.digits !== 0n && scale - w.places > 38)) return null;
+  const max = (1n << 127n) - 1n;
+  const units = decimals.map((w) => (w.digits === 0n ? 0n : w.digits * 10n ** BigInt(scale - w.places)));
+  const denom = units.reduce((a, b) => a + b, 0n);
+  const magnitude = BigInt(Math.abs(total));
+  if (denom <= 0n || denom > max || units.some((unit) => unit < 0n || unit * magnitude > max)) return null;
+  return units.map((unit) => (unit * magnitude) % denom);
+}
+
 /**
  * Split an integer total by weights. Each share is rounded half-even; any residue from rounding is then
  * assigned ±1 centipoint at a time by largest remainder (ties: earlier index), so the parts always sum
@@ -76,11 +96,28 @@ export function splitHalfEven(total: number, weights: number[]): number[] {
   const raw = weights.map((w) => (total * w) / sum);
   const parts = raw.map(roundHalfEven);
   let diff = total - parts.reduce((a, b) => a + b, 0);
-  const order = raw.map((r, i) => ({ i, rem: r - Math.floor(r) })).sort((a, b) => (diff > 0 ? b.rem - a.rem : a.rem - b.rem) || a.i - b.i);
+  if (diff === 0) return parts.map((p) => (p === 0 ? 0 : p));
+  // Compare written decimal remainders as integers. Equivalent decimal weights can
+  // have unequal binary fractions after multiplication (e.g. 75 × 0.18 and 75 × 0.82).
+  const order = raw.map((r, i) => ({ i, rem: r - Math.floor(r) }));
+  const exact = decimalRemainders(total, weights);
+  if (exact) {
+    // Order residuals by the magnitude of the total so negative splits mirror positive ones, including
+    // integral shares whose remainder is zero.
+    const descending = (total >= 0 ? diff : -diff) > 0;
+    order.sort((a, b) => {
+      const ra = exact[a.i] ?? 0n;
+      const rb = exact[b.i] ?? 0n;
+      return ra === rb ? a.i - b.i : (ra < rb ? -1 : 1) * (descending ? -1 : 1);
+    });
+  } else {
+    order.sort((a, b) => (diff > 0 ? b.rem - a.rem : a.rem - b.rem) || a.i - b.i);
+  }
   for (let k = 0; diff !== 0 && k < order.length * 2; k++) {
     const idx = order[k % order.length]?.i ?? 0;
     if (!((weights[idx] ?? 0) > 0)) continue;
-    if (diff < 0 && total >= 0 && (parts[idx] ?? 0) <= 0) continue;
+    if ((diff < 0 && total >= 0 && (parts[idx] ?? 0) <= 0)
+      || (diff > 0 && total < 0 && (parts[idx] ?? 0) >= 0)) continue;
     const step = diff > 0 ? 1 : -1;
     parts[idx] = (parts[idx] ?? 0) + step;
     diff -= step;
