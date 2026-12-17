@@ -29,6 +29,7 @@ function tempRepo(branch: string): string {
 interface RpcRequest {
   method: string;
   args?: Record<string, unknown>;
+  headers: Record<string, string | string[] | undefined>;
 }
 
 interface MockOptions {
@@ -45,7 +46,7 @@ async function mockMcp(
     let raw = "";
     for await (const chunk of req) raw += chunk;
     const rpc = JSON.parse(raw) as { id: number; method: string; params?: { arguments?: Record<string, unknown> } };
-    requests.push({ method: rpc.method, args: rpc.params?.arguments });
+    requests.push({ method: rpc.method, args: rpc.params?.arguments, headers: req.headers });
     if (rpc.method === "tools/list" && options.listResponse !== undefined) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(options.listResponse);
@@ -118,6 +119,41 @@ describe("bin/api mcp-validate", () => {
     expect(call?.args?.content).toBe(record);
     expect(call?.args?.branch).toBe("t/TASK-910045/052773");
     expect(call?.args).not.toHaveProperty("task");
+  });
+
+  it("sends both Accept media types and Content-Type on every MCP request (#54248)", async () => {
+    const repo = tempRepo("t/TASK-910045/052773");
+    writeFileSync(join(repo, "graveyard", "GRV-033015.md"), record);
+    const { url, requests } = await mockMcp({ path: { type: "string" }, content: { type: "string" }, branch: { type: "string" } });
+
+    const r = await runCli(["mcp-validate", repo, "graveyard/GRV-033015.md"], url);
+    expect(r.status, r.stderr).toBe(0);
+    expect(requests.length).toBeGreaterThan(0);
+    for (const req of requests) {
+      expect(req.headers["content-type"]).toBe("application/json");
+      expect(req.headers["accept"]).toBe("application/json, text/event-stream");
+    }
+  });
+
+  it("gives HTTP 406 Accept recovery on a Not Acceptable error response (#54248)", async () => {
+    const repo = tempRepo("t/TASK-910045/052773");
+    writeFileSync(join(repo, "graveyard", "GRV-033015.md"), record);
+    const { url } = await mockMcp(
+      { path: { type: "string" }, content: { type: "string" }, branch: { type: "string" } },
+      {
+        callResponse: JSON.stringify({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32000, message: "Not Acceptable: Client must accept both application/json and text/event-stream" },
+        }),
+      },
+    );
+
+    const r = await runCli(["mcp-validate", repo, "graveyard/GRV-033015.md"], url);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("Not Acceptable");
+    expect(r.stderr).toContain("Accept: application/json, text/event-stream");
+    expect(r.stderr).toContain("406");
   });
 
   it("accepts an absolute record path inside REPO_PATH and resolves it to a repository-relative path (#42605)", async () => {

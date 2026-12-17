@@ -152,6 +152,9 @@ const sections = [
       <pre data-mcp-setup tabindex="0" role="region" aria-label="MCP setup commands"><code>{MCP_SETUP_LINES.join("\n")}</code></pre>
       <p class="note">Other clients (JSON configuration):</p>
       <pre data-mcp-json tabindex="0" role="region" aria-label="MCP JSON configuration"><code>{MCP_JSON_CONFIG}</code></pre>
+      <p class="note">Calling the MCP endpoint directly over HTTP JSON-RPC needs both <code>Content-Type: application/json</code>
+        and <code>Accept: application/json, text/event-stream</code>. If it answers HTTP 406 (<code>Not Acceptable</code>),
+        resend the same request with both <code>Accept</code> values.</p>
     </div>
     <p class="note">Plain-text context for agents: <a href="/llms.txt">/llms.txt</a> and <a href="/llms-full.txt">/llms-full.txt</a>.</p>
   </section>

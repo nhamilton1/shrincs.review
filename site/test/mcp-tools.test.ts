@@ -25,4 +25,12 @@ describe("site MCP context", () => {
       expect(t, f).toContain("claude mcp add --transport http shrincsnet https://mcp.shrincsnet.com/mcp");
     }
   });
+  it("AGENTS.md, README.md and rust-api/README.md document dual Accept and HTTP 406 recovery (#54248)", () => {
+    for (const f of ["AGENTS.md", "README.md", "rust-api/README.md"]) {
+      const t = readFileSync(join(ROOT, f), "utf8");
+      expect(t, f).toContain("Accept: application/json, text/event-stream");
+      expect(t, f).toContain("406");
+      expect(t, f).toMatch(/resend/i);
+    }
+  });
 });

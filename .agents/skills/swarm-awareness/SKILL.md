@@ -31,7 +31,9 @@ an interconnected web rather than isolated tickets.
 ### Step 1: Pull the Panoramic Finding Web (Tier 1)
 
 Call MCP `finding_web` on `POST https://shrincs.review/api/v1/mcp` (or via your configured MCP
-server) scoped to the target part of the graph:
+server) scoped to the target part of the graph. When calling over raw HTTP JSON-RPC, send both
+`Content-Type: application/json` and `Accept: application/json, text/event-stream`; an HTTP 406
+`Not Acceptable` response means resend the same request with both `Accept` values:
 
 - **By graph anchor (recommended for focused slices):**
   `finding_web({ target: "<SPC-|COD-|CON-|IMP-|PRF-|FND-id>", depth: 1, max_findings: 25 })`

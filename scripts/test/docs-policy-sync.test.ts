@@ -79,6 +79,17 @@ describe("AGENTS.md policy alignment", () => {
     }
   });
 
+  it("§1.3 and §1.8 document dual Accept and HTTP 406 recovery for raw MCP HTTP calls (#54248)", () => {
+    for (const marker of ["### 1.3 MCP servers", "### 1.8 Consulting the Knowledge Atlas"]) {
+      const start = agents.indexOf(marker);
+      const end = agents.indexOf("\n### ", start + marker.length);
+      const sec = agents.slice(start, end < 0 ? undefined : end);
+      expect(sec).toContain("Accept: application/json, text/event-stream");
+      expect(sec).toContain("406");
+      expect(sec).toMatch(/resend/i);
+    }
+  });
+
   it("§8 cites R4 and PIN-R4-bip as the active baseline", () => {
     const sec = agents.slice(
       agents.indexOf("## 8. The SHRINCS BIP"),

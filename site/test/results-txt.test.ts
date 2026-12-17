@@ -60,6 +60,14 @@ describe("results.txt, the read line's guide", () => {
     }
   });
 
+  it("raw HTTP MCP guidance specifies both Accept values and HTTP 406 recovery (#54248)", () => {
+    for (const t of [text, ctx.askTxt(), ctx.llmsTxt(), ctx.llmsFullTxt()]) {
+      expect(t).toContain("Accept: application/json, text/event-stream");
+      expect(t).toContain("406");
+      expect(t).toMatch(/resend/i);
+    }
+  });
+
   it("writes no count, so it is never out of date", () => {
     // Numbers in it are versions of the API, the JSON-RPC id and the like, never a count of records.
     expect(text).not.toMatch(/\b\d{1,3}(?:,\d{3})+\b/);

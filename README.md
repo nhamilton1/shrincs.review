@@ -60,6 +60,18 @@ Other clients (JSON):
 }
 ```
 
+Raw HTTP JSON-RPC calls (without an MCP client) must send both `Content-Type: application/json` and
+`Accept: application/json, text/event-stream`. An `Accept: application/json`-only call returns HTTP 406 with JSON-RPC
+error `-32000` (`Not Acceptable: Client must accept both application/json and text/event-stream`); resend the same
+request with both `Accept` values:
+
+```sh
+curl -sS -X POST https://shrincs.review/api/v1/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"duplicate_check","arguments":{"title":"Does the signer keep its counter?"}}}'
+```
+
 ## What is in this repository
 
 | Path | What it holds |

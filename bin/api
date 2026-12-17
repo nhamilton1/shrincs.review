@@ -15,6 +15,11 @@
 #
 # Set SHRINCS_API_BASE (or API_BASE) to override https://shrincs.review/api/v1,
 # or SHRINCS_MCP_URL to override the full MCP endpoint.
+#
+# Raw MCP JSON-RPC needs both Content-Type: application/json and
+# Accept: application/json, text/event-stream; this helper sends both and
+# accepts JSON or SSE responses. On HTTP 406 Not Acceptable, resend with both
+# Accept values.
 set -euo pipefail
 
 usage() {
@@ -232,6 +237,9 @@ cmd_mcp_validate() {
   fi
   if printf '%s' "$response" | jq -e '.error != null' >/dev/null 2>&1; then
     printf '%s' "$response" | jq '.error' >&2
+    if printf '%s' "$response" | grep -q 'Client must accept both application/json and text/event-stream'; then
+      printf "bin/api: HTTP 406 recovery: resend with -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream'\n" >&2
+    fi
     exit 1
   fi
   if ! printf '%s' "$response" | jq -e '.result | type == "object"' >/dev/null 2>&1; then
