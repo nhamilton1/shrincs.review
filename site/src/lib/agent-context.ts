@@ -147,7 +147,13 @@ function baselineLines(withPins: boolean): string[] {
   const out = ["## Current baseline", "", `Baseline ${repo.baselineCurrent} (baseline/CURRENT): ${currentPins().length} pins. Details: ${config.siteOrigin}/baseline/`, ""];
   if (sv) {
     out.push("Spec-version map (SHRINCS/shrincs-bip commits, oldest first):", "");
-    for (const c of sv.chain) out.push(`- ${c.commit.slice(0, 7)}: ${c.label}${c.commits_behind_r1 ? ` (${c.commits_behind_r1} commits behind the canonical pin)` : ""}; used by ${c.used_by.join(", ")}`);
+    // commits_behind_r1 is measured to the chain's reference row (the one with distance 0, normally the last commit).
+    const distanceReference = (sv.chain.find((c) => c.commits_behind_r1 === 0) ?? sv.chain[sv.chain.length - 1])?.commit.slice(0, 7);
+    for (const c of sv.chain) {
+      const label = c.label.replace("baseline R0 (canonical pin)", "baseline R0 (canonical at R0)");
+      const behind = c.commits_behind_r1 && distanceReference ? ` (${c.commits_behind_r1} commits behind ${distanceReference})` : "";
+      out.push(`- ${c.commit.slice(0, 7)}: ${label}${behind}; used by ${c.used_by.join(", ")}`);
+    }
     out.push("");
   }
   if (withPins) {
