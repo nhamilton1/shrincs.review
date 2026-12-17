@@ -14,8 +14,8 @@ use crate::{
         follow_ups::FOLLOW_UP_SUBJECT_PREFIX,
         model::{FindingBundle, RecordFile, RepoContent},
         points::{
-            LedgerDraft, OBJECT_POINT_EVENTS, ObjectPointsFacts, OutcomePointsOptions, PaidSoFar, PointsHistory, PointsPolicy, is_reversal_event, object_points, points_for_outcomes,
-            reconcile_ledger, split_half_even,
+            LedgerDraft, OBJECT_POINT_EVENTS, ObjectPointsFacts, OutcomePointsOptions, PaidSoFar, PointsHistory, PointsPolicy, finder_shares, is_reversal_event, object_points,
+            points_for_outcomes, reconcile_ledger, split_half_even,
         },
     },
     context::Ctx, graveyard_mission::{misalignment_finding_origin_credit, misalignment_origin_bonus_drafts}, implementers::QUESTION_SUFFIX, js, linked_accounts::linked_accounts,
@@ -145,7 +145,7 @@ fn points_policy(ctx: &Ctx) -> &PointsPolicy {
 
 /// Everything the published rules assign right now, for the given repo content. Pure read: posts nothing.
 pub fn desired_ledger(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Vec<LedgerDraft>> {
-    desired_for(ctx, repo, points_policy(ctx))
+    Ok(desired_for(ctx, repo, points_policy(ctx))?.0)
 }
 
 /// The (person, event, subject) keys whose outcome stands, whatever the caps now pay: the desired ledger with the
@@ -170,7 +170,20 @@ pub fn standing_keys(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<HashSet<String>>
         b["min_finding_severity"] = "informational".into();
         pp["breadth_bonus"] = b;
     }
-    Ok(desired_for(ctx, repo, &pp)?.iter().filter(|d| d.centipoints != 0.0).map(ledger_key).collect())
+    let (drafts, outcomes) = desired_for(ctx, repo, &pp)?;
+    let mut keys: HashSet<_> = drafts.iter().filter(|d| d.centipoints != 0.0).map(ledger_key).collect();
+    // A positive share can round to zero after repricing. Keep its acceptance for ADR 4004
+    // classification only. The ledger still receives no zero-value payment.
+    for (bundle, outcome) in repo.findings.iter().zip(outcomes) {
+        if outcome.state == "accepted" {
+            for (person, weight) in finder_shares(&bundle.finding) {
+                if weight > 0.0 {
+                    keys.insert(key(person, "finding-accepted", &outcome.id));
+                }
+            }
+        }
+    }
+    Ok(keys)
 }
 
 fn key(person: i64, event: &str, subject: &str) -> String {
@@ -181,7 +194,7 @@ fn ledger_key(d: &LedgerDraft) -> String {
     key(d.person, &d.event, &d.subject)
 }
 
-fn desired_for(ctx: &Ctx, repo: &Arc<RepoContent>, pp: &PointsPolicy) -> Res<Vec<LedgerDraft>> {
+fn desired_for(ctx: &Ctx, repo: &Arc<RepoContent>, pp: &PointsPolicy) -> Res<(Vec<LedgerDraft>, Vec<FindingOutcome>)> {
     let base = memoized_reads(derive_ctx(ctx, Some(repo))?);
     let since = accepted_since(ctx)?;
     // Full guardrail amnesty: a promoted MISALIGNMENT disputes the GRV-* record as a "What Holds" claim on the site,
@@ -198,10 +211,13 @@ fn desired_for(ctx: &Ctx, repo: &Arc<RepoContent>, pp: &PointsPolicy) -> Res<Vec
     let links = linked_accounts(ctx, Some(repo))?;
     let history = PointsHistory { linked: Some(Rc::new(move |(a, b)| Ok(links.linked(a, b)))), ..Default::default() };
     let paid = PaidSoFar::default();
+    // object_points derives current proof awards, including withdrawals in this settlement.
+    // Only independent rechecks need to be read from the posted ledger.
     let accepted_proofs: HashSet<String> = ctx.db.all::<String>(
-        "SELECT subject FROM ledger
-        WHERE event IN ('proof-accepted', 'proof-recheck-accepted') AND subject LIKE 'PRF-%'
-        GROUP BY subject HAVING SUM(centipoints) > 0", [],
+        "SELECT p.subject FROM ledger p
+        WHERE p.event = 'proof-recheck-accepted' AND p.subject LIKE 'PRF-%'
+          AND NOT EXISTS (SELECT 1 FROM ledger r WHERE r.reverses = p.seq)
+        GROUP BY p.subject HAVING SUM(p.centipoints) > 0", [],
     )?.into_iter().collect();
     let locked = points_locked(ctx)?;
     let mut out = points_for_outcomes(&repo.findings, &outcomes, pp, OutcomePointsOptions { dctx: &dctx, history: &history, repo: Some(repo), locus_index: None, paid: &paid })?;
@@ -213,7 +229,7 @@ fn desired_for(ctx: &Ctx, repo: &Arc<RepoContent>, pp: &PointsPolicy) -> Res<Vec
         accepted_proof_subjects: Some(&accepted_proofs),
     })?);
     out.retain(is_settled);
-    Ok(out)
+    Ok((out, outcomes))
 }
 
 /// Borrow only keys in this settlement. The first matching row is authoritative even if its agent is null (#47281).
