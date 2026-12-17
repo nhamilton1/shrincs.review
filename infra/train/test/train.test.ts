@@ -1006,4 +1006,61 @@ describe("Train.cycle (ADR 5098)", () => {
     // Exactly 2 checks.run calls (initial 4-PR batch + rebuilt 1-PR batch): ZERO solo rechecks!
     expect(calls).toBe(2);
   });
+
+  it("defers 30-minute full rescan while a full batch is already ready, then rescans at the 2-hour cap", async () => {
+    setup([1, 2, 3]);
+    const allPulls = [
+      pull(1, { updatedAt: "2026-12-14T10:00:03Z" }),
+      pull(2, { updatedAt: "2026-12-14T10:00:02Z" }),
+      pull(3, { updatedAt: "2026-12-14T10:00:01Z" }),
+    ];
+    let scanPages = 0;
+    const ghLayer = Layer.succeed(
+      TrainGitHub.Service,
+      TrainGitHub.Service.of({
+        graphql: ((q: string, vars?: Record<string, unknown>) => {
+          if (q.includes("mergeQueue")) return Effect.succeed({ repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } } } });
+          if (q.includes("pullRequests(")) {
+            scanPages++;
+            const after = vars?.after as string | null | undefined;
+            if (!after) {
+              return Effect.succeed({
+                repository: { pullRequests: { nodes: [allPulls[0]!, allPulls[1]!], pageInfo: { hasNextPage: true, endCursor: "p2" } } },
+              });
+            }
+            return Effect.succeed({
+              repository: { pullRequests: { nodes: [allPulls[2]!], pageInfo: { hasNextPage: false, endCursor: null } } },
+            });
+          }
+          const repoObj: Record<string, GqlPull | null> = {};
+          for (const p of allPulls) repoObj[`p${p.number}`] = p;
+          return Effect.succeed({ repository: repoObj });
+        }) as never,
+        rest: () => Effect.succeed({ check_runs: [] }) as never,
+        gitEnv: () => Effect.succeed(ENV),
+        stats: () => Effect.succeed({ spent: 0, restCalls: 0, lastRate: { remaining: 5000, resetAt: "2099-01-01T00:00:00Z" } } as never),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live", { maxBatch: 1 }), ghLayer).pipe(Layer.merge(TestClock.layer()));
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // Cycle 1: initial full scan reads both pages (2 pages) and merges PR 1 (leaving 2 >= maxBatch=1 ready).
+        const r1 = yield* t.cycle();
+        expect(r1.pushed?.prs).toEqual([1]);
+        expect(scanPages).toBe(2);
+        // +35 min: still >= maxBatch ready, so scan stays incremental and stops on page 1 (+1 page, not +2).
+        yield* TestClock.adjust(Duration.minutes(35));
+        const r2 = yield* t.cycle();
+        expect(r2.pushed?.prs).toEqual([2]);
+        expect(scanPages).toBe(3);
+        // +90 min (total 125 min >= 120 min cap): full rescan fires even with ready PRs (+2 pages).
+        yield* TestClock.adjust(Duration.minutes(90));
+        const r3 = yield* t.cycle();
+        expect(r3.pushed?.prs).toEqual([3]);
+        expect(scanPages).toBe(5);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
 });

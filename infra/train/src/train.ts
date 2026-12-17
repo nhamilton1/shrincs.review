@@ -455,12 +455,20 @@ export const layer = Layer.effect(
     const catchUp = Effect.fn("Train.catchUp")(function* () {
       const nowMs = yield* Clock.currentTimeMillis;
       const st = yield* Ref.get(stRef);
-      if (nowMs - st.lastFullScan >= 30 * 60_000) {
+      const readyCount = pick(st, nowMs).length;
+      const fullScanDue =
+        !st.scanCheckpoint ||
+        nowMs - st.lastFullScan >= 120 * 60_000 ||
+        (nowMs - st.lastFullScan >= 30 * 60_000 && readyCount < cfg.maxBatch);
+      if (fullScanDue) {
         st.scanCheckpoint = "";
         st.lastFullScan = nowMs;
       }
       yield* scan();
-      if (nowMs - st.lastWaitingRefresh >= 5 * 60_000) {
+      const waitingDue =
+        nowMs - st.lastWaitingRefresh >= 30 * 60_000 ||
+        (nowMs - st.lastWaitingRefresh >= 5 * 60_000 && pick(st, nowMs).length < cfg.maxBatch);
+      if (waitingDue) {
         st.lastWaitingRefresh = nowMs;
         const waiting = [...st.skips.values()]
           .filter((v) => WAITING.has(v.skip))
@@ -621,8 +629,11 @@ export const layer = Layer.effect(
      * pushed) has already left `pendingCloses` in `applyPull`.
      */
     const retryPendingCloses = Effect.fn("Train.retryPendingCloses")(function* () {
-      // Deleting the current entry while iterating a Map is safe.
-      for (const [n, p] of pendingCloses) yield* sendClose(n, p);
+      yield* Effect.forEach(
+        [...pendingCloses],
+        ([n, p]) => sendClose(n, p),
+        { concurrency: 6, discard: true },
+      );
     });
 
     const fetchMirror = Effect.fn("Train.fetchMirror")(function* (prs: readonly number[]) {
@@ -998,15 +1009,21 @@ export const layer = Layer.effect(
           b.prs = batch.entries.map((e) => e.number);
           b.rebuilds++;
         }
-        for (const e of batch.entries) {
-          yield* stateSink.prState(e.number, "merged", { commit: e.commit, tip: batch.tip });
-        }
+        yield* Effect.forEach(
+          batch.entries,
+          (e) => stateSink.prState(e.number, "merged", { commit: e.commit, tip: batch.tip }),
+          { concurrency: 16, discard: true },
+        );
         ms.push = pushedAt - t;
       } else {
         for (const e of batch.entries) {
           yield* park(e.number, "would-merge");
-          yield* stateSink.prState(e.number, "would-merge", { commit: e.commit, tip: batch.tip, at: report.at });
         }
+        yield* Effect.forEach(
+          batch.entries,
+          (e) => stateSink.prState(e.number, "would-merge", { commit: e.commit, tip: batch.tip, at: report.at }),
+          { concurrency: 16, discard: true },
+        );
         const batchTime = yield* Clock.currentTimeMillis;
         for (let i = 0; i < batch.entries.length; i++) st.batchedAt.push(batchTime);
         ms.push = batchTime - t;
