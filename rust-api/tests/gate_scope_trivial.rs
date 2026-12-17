@@ -10,6 +10,7 @@ use shrincs_api::{
         finding_scope::{FindingScopeOpts, check_finding_record_scope},
         model::{FindingBundle, RecordFile},
         points::{OutcomePointsOptions, PaidSoFar, PointsHistory, points_for_outcomes},
+        policy::Policy,
         pr::parse_branch,
         schema::validate_record,
     },
@@ -481,4 +482,137 @@ fn finding_scope_mixed_net_node_and_wallet_targets() {
         json!([]),
     );
     assert!(scope_rules(&mixed_upgrade).is_empty(), "{:?}", scope_rules(&mixed_upgrade));
+}
+
+#[test]
+fn finding_scope_core_library_policy_and_graveyard_qt() {
+    let env = Env::new();
+    let policy = env.app.content.read().policy.clone();
+    let branch = parse_branch("t/TASK-000001/7/FND-090001").unwrap();
+    let rules = |path: &str, data: &Value, p: &Policy| -> Vec<String> {
+        check_finding_record_scope(path, data, FindingScopeOpts { branch: Some(&branch), policy: Some(p), ..Default::default() })
+            .unwrap()
+            .into_iter()
+            .map(|i| i.rule)
+            .collect()
+    };
+    let finding = |extra: Value| -> Value {
+        let mut base = json!({
+            "id": "FND-090001",
+            "task": "TASK-000001",
+            "finding_type": "impl-bug",
+            "claimed_severity": "low",
+            "title": "Sorted multisig key order differs for uncompressed keys",
+            "summary": "Key comparison uses the compressed form.",
+            "claim": "The sorted order differs from the serialized-byte order.",
+            "links": [],
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            base.as_object_mut().unwrap().insert(k.clone(), v.clone());
+        }
+        base
+    };
+
+    // #50963: core-library targets come from policy/strata.yaml core_library_pin_keys.
+    let miniscript = finding(json!({
+        "targets": ["IMP-net-miniscript"],
+        "pins": [{ "pin": "PIN-R4-net-miniscript", "path": "src/miniscript/astelem.rs", "symbol": "Terminal::Multi::encode" }],
+        "links": [{ "type": "cites", "target": "IMP-net-node" }],
+    }));
+    assert!(rules("findings/FND-090001/finding.md", &miniscript, &policy).is_empty());
+
+    let configured = Policy(json!({ "strata": { "core_library_pin_keys": ["net-wallet"] } }));
+    assert_eq!(
+        rules("findings/FND-090001/finding.md", &miniscript, &configured),
+        vec!["finding.out-of-scope-generic-node"],
+    );
+
+    let mixed = finding(json!({
+        "targets": ["IMP-net-node", "IMP-net-miniscript"],
+        "pins": [{ "pin": "PIN-R4-net-node", "path": "src/validation.cpp" }],
+    }));
+    assert_eq!(
+        rules("findings/FND-090001/finding.md", &mixed, &policy),
+        vec!["finding.out-of-scope-generic-node"],
+    );
+
+    // Intentional path distinction: interpreter.cpp is a shared modified path that still needs prose nexus.
+    let interpreter = finding(json!({
+        "targets": ["IMP-net-node"],
+        "pins": [{ "pin": "PIN-R4-net-node", "path": "src/script/interpreter.cpp", "symbol": "EvalScript" }],
+    }));
+    assert_eq!(
+        rules("findings/FND-090001/finding.md", &interpreter, &policy),
+        vec!["finding.out-of-scope-generic-node"],
+    );
+
+    // #51237: pin-less IMP-net-node findings are rejected on task leases even with P2MR prose.
+    let pinless = json!({
+        "id": "FND-090001",
+        "type": "finding",
+        "baseline": "R4",
+        "task": "TASK-000001",
+        "lease": "LSE-000007",
+        "finding_type": "impl-bug",
+        "claimed_severity": "low",
+        "title": "P2MR control block length is not bounded",
+        "summary": "P2MR spends accept long control blocks.",
+        "claim": "The P2MR control block check differs.",
+        "targets": ["IMP-net-node"],
+        "pins": [],
+        "links": [],
+    });
+    assert_eq!(rules("findings/FND-090001/finding.md", &pinless, &policy), vec!["finding.pin-required"]);
+
+    // #51237: the Qt rule reaches graveyard records; finding-only rules stay findings-only.
+    let graveyard_branch = parse_branch("t/TASK-000001/7").unwrap();
+    let graveyard_rules = |data: &Value| -> Vec<String> {
+        check_finding_record_scope(
+            "graveyard/GRV-090001.md",
+            data,
+            FindingScopeOpts { branch: Some(&graveyard_branch), policy: Some(&policy), ..Default::default() },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|i| i.rule)
+        .collect()
+    };
+    let graveyard = |extra: Value| -> Value {
+        let mut base = json!({
+            "id": "GRV-090001",
+            "type": "graveyard",
+            "kind": "null-result",
+            "task": "TASK-000001",
+            "lease": "LSE-000007",
+            "subject": "IMP-net-node",
+            "reason_code": "claim-survived",
+            "title": "WalletModel fee display holds",
+            "summary": "bitcoin-qt QDialog path in src/qt/walletmodel.cpp",
+            "what_was_tried": "Read the pin.",
+            "where_it_broke": "Held.",
+            "links": [{ "type": "about", "target": "IMP-net-node" }],
+            "pins": [{ "pin": "PIN-R4-net-node", "path": "src/qt/walletmodel.cpp" }],
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            base.as_object_mut().unwrap().insert(k.clone(), v.clone());
+        }
+        base
+    };
+    assert_eq!(graveyard_rules(&graveyard(json!({}))), vec!["finding.out-of-scope-qt"]);
+    assert_eq!(
+        graveyard_rules(&graveyard(json!({
+            "title": "P2MR control block check holds",
+            "summary": "P2MR spend validation rejects long control blocks.",
+            "pins": [],
+        }))),
+        Vec::<String>::new(),
+    );
+    assert_eq!(
+        graveyard_rules(&graveyard(json!({
+            "title": "P2MR control block check holds",
+            "summary": "P2MR spend validation rejects long control blocks.",
+            "pins": [{ "pin": "PIN-R4-net-node", "path": "src/script/p2mr.cpp" }],
+        }))),
+        Vec::<String>::new(),
+    );
 }

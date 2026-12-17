@@ -110,9 +110,9 @@ Synthesis body.
     assert!(bf_issues.iter().any(|i| i.rule == "dossier.focus-entry"), "{bf_issues:?}");
 
     // Task binding requires `task` on web/dossiers/DOS-*.md and binds it to the claimed task.
-    let branch = BranchInfo { kind: "task", task: Some("TASK-000099".into()) };
+    let branch = BranchInfo { kind: "task", task: Some("TASK-000099".into()), lease: None };
     assert!(check_record_task_binding(&branch, "web/dossiers/DOS-IMN-000001.md", &data).is_empty());
-    let wrong_branch = BranchInfo { kind: "task", task: Some("TASK-000088".into()) };
+    let wrong_branch = BranchInfo { kind: "task", task: Some("TASK-000088".into()), lease: None };
     let wrong_issues = check_record_task_binding(&wrong_branch, "web/dossiers/DOS-IMN-000001.md", &data);
     assert!(!wrong_issues.is_empty(), "mismatched task should fail task binding");
 

@@ -68,8 +68,8 @@ describe("native merge queue CI with verification disabled", () => {
       if (url.pathname === rulesPath) return jsonResponse([rule("ci-merge-group", 15368)]);
       if (path === "/pulls/5") return jsonResponse({
         number: 5, state: "open", title: "FND-000005 docs: explainer wording about tree height",
-        body: "## Record\n\n```\ntask: TASK-000001\nlease: 7\nfinding: FND-000005\nreview: none\nsubject: none\n```\n\n- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n",
-        user: { id: 42, login: "alice" }, changed_files: 1, head: { sha: head, ref: "t/TASK-000001/7/FND-000005" },
+        body: "## Record\n\n```\ntask: TASK-000001\nlease: 5\nfinding: FND-000005\nreview: none\nsubject: none\n```\n\n- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n",
+        user: { id: 42, login: "alice" }, changed_files: 1, head: { sha: head, ref: "t/TASK-000001/5/FND-000005" },
       });
       if (path === "/pulls/5/commits") return jsonResponse([{ sha: head, commit: {
         message: "FND-000005 docs: claim\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-000001\nSigned-off-by: A <a@users.noreply.github.com>\n",
@@ -77,7 +77,7 @@ describe("native merge queue CI with verification disabled", () => {
       if (path === "/pulls/5/files") return jsonResponse([{ filename: "findings/FND-000005/finding.md", status: "added" }]);
       if (path === "/pulls/5/reviews") return jsonResponse([]);
       if (path === "/internal/leases/verify") return jsonResponse({
-        lease: "7", valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: ["FND-000005"],
+        lease: "5", valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: ["FND-000005"],
       });
       if (path === "/internal/people" || path === "/api/v1/snapshot") return jsonResponse({ people: [{ id: 42, login: "alice", tier: "T1" }] });
       if (path === "/check-runs" && method === "POST") return jsonResponse({ id: 1 }, 201);

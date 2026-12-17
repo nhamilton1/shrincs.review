@@ -543,10 +543,13 @@ export function checkGraveyardTaskRequired(
 const TASK_BOUND_RECORD_RE = /^(?:findings\/FND-[^/]+\/finding\.md|findings\/coverage\/COV-[^/]+\.md|graveyard\/GRV-[^/]+\.md|web\/dossiers\/DOS-[^/]+\.md)$/;
 
 /**
- * A new finding, coverage or graveyard record answers the task of the branch it comes on. Its front-matter `task`
- * (and a graveyard `subject` naming a task) must be that task: settlement pays follow-up credit to the task's asker
- * and marks single-answer tasks answered from these fields, so pointing them at any other open task would retire it
- * or mint credit for it.
+ * A new finding, coverage, graveyard or dossier record answers the task and lease of the branch it comes on. Its
+ * front-matter `task` (and a graveyard `subject` naming a task) must be that task: settlement pays follow-up credit
+ * to the task's asker and marks single-answer tasks answered from these fields, so pointing them at any other open
+ * task would retire it or mint credit for it. When the record also names a `lease`, that must be the branch's lease:
+ * the prior-work citation check exempts records of the same lease, so naming an earlier record's lease would switch
+ * that requirement off. The `lease` field is optional on graveyard and dossier records, so an omitted value is left
+ * to the schema; only added records are checked, keeping merged legacy records valid.
  */
 export function checkRecordTaskBinding(branch: BranchInfo | undefined, files: PrFile[], contents: Record<string, string> | undefined): Issue[] {
   if (!branch?.task || !contents) return [];
@@ -578,6 +581,9 @@ export function checkRecordTaskBinding(branch: BranchInfo | undefined, files: Pr
       if (String(v) !== branch.task) {
         out.push(err(f.path, "record.task-mismatch", `this record names task ${String(v)}, but the branch is for ${branch.task}`));
       }
+    }
+    if (branch.lease && typeof data.lease === "string" && data.lease !== "" && data.lease !== branch.lease) {
+      out.push(err(f.path, "record.lease-mismatch", `this record names lease ${data.lease}, but the branch is for ${branch.lease}`));
     }
   }
   return out;

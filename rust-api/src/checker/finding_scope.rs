@@ -22,7 +22,7 @@ use std::{
 static PIN_ID_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PIN-(?:R[0-9]+|EXT)-").unwrap());
 static NET_NODE_REF_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:IMP-net-node|PIN-[A-Za-z0-9_-]+-net-node|COD-net-node-[^\n\r\x{2028}\x{2029}]+)$").unwrap());
 static NET_NODE_PIN_ID_RE: LazyLock<Folded> = LazyLock::new(|| Folded::new(r"^PIN-[A-Za-z0-9_-]+-net-node$"));
-static NET_WALLET_TARGET_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:IMP-net-wallet|COD-net-wallet-[^\n\r\x{2028}\x{2029}]+)$").unwrap());
+static GRAVEYARD_MD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^graveyard/GRV-[^/]+\.md$").unwrap());
 static LINE_PIN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]+(?:-[0-9]+)?$").unwrap());
 static STRIP_ORG_NAMES_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u)shrincsnet/[A-Za-z0-9_.-]+|shrincs\.review").unwrap());
 
@@ -134,6 +134,48 @@ fn extract_links(raw: Option<&Value>) -> Vec<LinkEntry<'_>> {
         .collect()
 }
 
+fn check_qt_scope(file_path: &str, title: &str, summary: &str, claim: &str, pins: &[PinEntry<'_>]) -> Vec<Issue> {
+    let has_qt_pin_path = pins.iter().any(|p| {
+        let norm = normalize_pin_path(p.path);
+        !norm.is_empty() && QT_GUI_PIN_PATH_RE.is_match(norm)
+    });
+    let qt_text_re = qt_gui_text_re();
+    let has_qt_text = [title, summary, claim]
+        .into_iter()
+        .chain(pins.iter().map(|p| p.symbol.unwrap_or("")))
+        .any(|s| !s.is_empty() && qt_text_re.is_match(s));
+    if !(has_qt_pin_path || has_qt_text) {
+        return vec![];
+    }
+    vec![err(
+        file_path,
+        "finding.out-of-scope-qt",
+        "desktop Qt / GUI components (src/qt/, src/gui/, *.ui, bitcoin-qt, WalletModel, QDialog) are out of scope for the Bitcoin SHRINCS upgrade audit",
+    )]
+}
+
+/// Core-library keys from `policy/strata.yaml` `core_library_pin_keys` (defaults to `DEFAULT_STRATA_POLICY`).
+fn resolve_core_library_pin_keys(policy: Option<&Policy>) -> Vec<String> {
+    let from_strata = policy
+        .and_then(|p| p.at(&["strata", "core_library_pin_keys"]))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).filter(|k| !k.is_empty()).map(str::to_owned).collect::<Vec<_>>());
+    from_strata.unwrap_or_else(|| ["net-wallet", "net-miniscript"].iter().map(|k| (*k).to_owned()).collect())
+}
+
+/// Core-library targets (`IMP-<key>` / `COD-<key>-*`) from the policy's `core_library_pin_keys`.
+fn is_core_library_target(target: &str, keys: &[String]) -> bool {
+    if let Some(key) = target.strip_prefix("IMP-") {
+        return keys.iter().any(|k| k == key);
+    }
+    if let Some(rest) = target.strip_prefix("COD-") {
+        return keys
+            .iter()
+            .any(|key| rest.strip_prefix(key.as_str()).is_some_and(|after| after.starts_with('-') && after.len() > 1));
+    }
+    false
+}
+
 fn resolve_excluded_pin_keys(policy: Option<&Policy>) -> IndexSet<String> {
     let from_strata = policy
         .and_then(|p| p.at(&["strata", "inventory_only_pin_keys"]))
@@ -201,14 +243,31 @@ pub struct FindingScopeOpts<'a> {
     pub amendment: bool,
 }
 
-/// Check one parsed `finding.md` front-matter object against the mission-scope rules.
+/// Check one parsed record front matter against the mission-scope rules.
+/// Findings get Rules 0/A/B1/B2/C/U1; graveyard records get only Rule A (Qt/GUI out of scope), preserving the
+/// finding-only distinctions for pins, RPC paths, net-node scope, excluded pins and unsolicited informationals.
+///
+/// Issue limits (#50963): core-library targets come from `policy/strata.yaml` `core_library_pin_keys` and are exempt
+/// from Rule B2 unless the finding explicitly targets `net-node`, which still enforces B2. The points classifier's
+/// treatment of `src/script/interpreter` as a core SHRINCS path is NOT a gate exemption: an interpreter pin still
+/// needs a SHRINCS upgrade nexus here. AGENTS.md section 1.9 is context, not protocol, and `policy/points.yaml`
+/// tiers describe scoring, not a blanket ban on all null results. No #51444 decision is encoded in this helper.
 pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingScopeOpts<'_>) -> Res<Vec<Issue>> {
     if opts.branch.is_some_and(|b| b.kind == "maintainer") {
         return Ok(vec![]);
     }
     let str_field = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
-    let targets: Vec<&str> = data.get("targets").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let pins = extract_pins(data.get("pins"));
+    if GRAVEYARD_MD_RE.is_match(file_path) {
+        return Ok(check_qt_scope(
+            file_path,
+            str_field("title"),
+            str_field("summary"),
+            str_field("claim"),
+            &pins,
+        ));
+    }
+    let targets: Vec<&str> = data.get("targets").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let links = extract_links(data.get("links"));
     let task = str_field("task");
     let effective_task = if !task.is_empty() { task } else { opts.branch.and_then(|b| b.task.as_deref()).unwrap_or("") };
@@ -233,22 +292,7 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
     }
 
     // Rule A: Hard reject `bitcoin-qt` / desktop Qt GUI findings (`src/qt/**`, `src/gui/**`, `*.ui`, or Qt/GUI symbols).
-    let has_qt_pin_path = pins.iter().any(|p| {
-        let norm = normalize_pin_path(p.path);
-        !norm.is_empty() && QT_GUI_PIN_PATH_RE.is_match(norm)
-    });
-    let qt_text_re = qt_gui_text_re();
-    let has_qt_text = [title, summary, claim]
-        .into_iter()
-        .chain(pins.iter().map(|p| p.symbol.unwrap_or("")))
-        .any(|s| !s.is_empty() && qt_text_re.is_match(s));
-    if has_qt_pin_path || has_qt_text {
-        issues.push(err(
-            file_path,
-            "finding.out-of-scope-qt",
-            "desktop Qt / GUI components (src/qt/, src/gui/, *.ui, bitcoin-qt, WalletModel, QDialog) are out of scope for the Bitcoin SHRINCS upgrade audit",
-        ));
-    }
+    issues.extend(check_qt_scope(file_path, title, summary, claim, &pins));
 
     // Rule B1: Hard reject non-SHRINCS `src/rpc/**` paths and unpinned references to the 3 SHRINCS-touched RPC files.
     let mut line_pinned_allowed_rpc_paths: HashSet<String> = HashSet::new();
@@ -310,8 +354,9 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
         .chain(pins.iter().map(|p| p.pin.unwrap_or("")))
         .any(|r| NET_NODE_REF_RE.is_match(r));
     let targets_net_node = targets.iter().any(|t| NET_NODE_REF_RE.is_match(t));
-    let targets_net_wallet = targets.iter().any(|t| NET_WALLET_TARGET_RE.is_match(t));
-    if references_net_node && (targets_net_node || !targets_net_wallet) {
+    let core_library_keys = resolve_core_library_pin_keys(opts.policy);
+    let targets_core_library = targets.iter().any(|t| is_core_library_target(t, &core_library_keys));
+    if references_net_node && (targets_net_node || !targets_core_library) {
         let net_node_pins: Vec<&PinEntry<'_>> = concrete_pins.iter().copied().filter(|p| p.pin.is_none_or(|id| NET_NODE_PIN_ID_RE.is_match(id))).collect();
         let has_dedicated_upgrade_pin = net_node_pins.iter().any(|p| PINNED_SHRINCS_UPGRADE_PATH_RE.is_match(normalize_pin_path(p.path)));
         let has_modified_core_pin = net_node_pins.iter().any(|p| {

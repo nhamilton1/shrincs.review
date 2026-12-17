@@ -981,7 +981,7 @@ fn check_draft_link_types(ctx: &Ctx, c: &Corpus, path: &str, kind: &str, draft_i
 fn draft_branch_context(a: &Object) -> ToolResult<Option<BranchInfo>> {
     let task = text(a, "task");
     let Some(name) = text(a, "branch") else {
-        return Ok(task.map(|t| BranchInfo { kind: if t == "unsolicited-finding" { "finding" } else { "deliverable" }, task: Some(t.to_owned()) }));
+        return Ok(task.map(|t| BranchInfo { kind: if t == "unsolicited-finding" { "finding" } else { "deliverable" }, task: Some(t.to_owned()), lease: None }));
     };
     let Some(branch) = parse_branch(name) else { return refuse("branch: not a recognised PR branch (protocol 7.2)") };
     match task.filter(|t| branch.task.as_deref() != Some(*t)) {
@@ -1006,7 +1006,10 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
     if kind == "finding" {
         let created = data.get("created").filter(|c| !c.is_null()).map(|c| js::string_of(Some(c))).or_else(|| non_finite.field("created").map(js::number_text)).unwrap_or_default();
         issues.extend(check_plain_writing(path, &created, string("title").unwrap_or(""), &body));
-        let amendment = ctx.repo.as_ref().is_some_and(|r| r.findings.iter().any(|b| b.finding.path == path));
+    }
+    if matches!(kind, "finding" | "graveyard") {
+        let amendment = kind == "finding"
+            && ctx.repo.as_ref().is_some_and(|r| r.findings.iter().any(|b| b.finding.path == path));
         issues.extend(check_finding_record_scope(path, &data, FindingScopeOpts {
             branch,
             body: Some(&body),
@@ -1037,7 +1040,14 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
     issues.extend(check_draft_link_types(ctx, &c, path, kind, string("id").unwrap_or(""), links));
     if let Some(branch) = branch {
         issues.extend(check_graveyard_task_required(branch, path, &data));
-        issues.extend(check_record_task_binding(branch, path, &data));
+        // The gate binds only newly added records. Amendments retain the original task and lease.
+        let on_main = ctx.repo.as_ref().is_some_and(|repo| {
+            repo.findings.iter().any(|b| b.finding.path == path)
+                || repo.graveyard.iter().chain(&repo.coverage).chain(&repo.nodes).any(|r| r.path == path)
+        });
+        if !on_main {
+            issues.extend(check_record_task_binding(branch, path, &data));
+        }
     }
     let id = string("id").filter(|id| !id.is_empty()).unwrap_or(path);
     let subject = string("subject").unwrap_or("");
