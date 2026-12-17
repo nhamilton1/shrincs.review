@@ -162,7 +162,12 @@ reporter. The first line of the body reads ``**Reported by:** [`<login>`](https:
 duplicate carries the same kind of marker (`shrincs-report-plus-one: v1`) with the `+1`er's ID. The ID is the GitHub
 numeric user ID of the signed-in person, the same ID the Task API uses for `people.id`, so a later login change does not
 move the credit. An issue opened by hand through the issue forms has no trusted marker (anyone can type one); its
-GitHub author is the reporter, and the maintainer passes that person's ID and login to the grant helper.
+GitHub author is the reporter. For an issue opened directly by a GitHub user account other than the reporter App,
+the grant helper can take that account's numeric ID and login from GitHub's own `user` object with
+`--from-issue-author`; a maintainer may also pass them explicitly with `--reporter` and `--login`. Issues filed by
+hand through the Protocol 9.5 c fallback are labelled automatically by the hygiene App with `kind:platform`,
+`bug` (or `enhancement` for `feature:`) and `component:<component>` derived from the title or the form's Component
+field, so the same `kind:platform` triage queries find manual and API-filed issues alike.
 
 **The grade is the maintainer's.** The `severity` a reporter picks (`blocker`, `major`, `minor`, `cosmetic`) is their
 triage claim and pays nothing. The maintainer grades the issue by its impact on the review platform and the people who
@@ -207,10 +212,20 @@ bun scripts/bug-credit/grant.ts --advisory GHSA-xxxx-xxxx-xxxx --reporter <githu
 
 For an issue, the helper reads the issue with a read-only `gh api` call, takes the reporter, login and kind from the
 marker (the last line of an issue the API's GitHub App filed), and appends the entry to `governance/bug-credits.yaml`.
-It refuses an issue with no trusted marker (unless `--reporter`, and ideally `--login`, are given), a second credit for
-the same issue and reporter, and an unknown grade. `--dry-run` prints the entry without writing it. Without a trusted
-marker, take the reporter from something you can check (the issue's GitHub author, or its `BUG-…` report ID in the
-API's `bug_reports` record), never from the visible "Reported by" line, which anyone filing by hand can type.
+It refuses an issue with no trusted marker (unless `--reporter`, and ideally `--login`, are given, or
+`--from-issue-author` is given for an issue opened directly by a GitHub user account other than the reporter App), a
+contradicting `--reporter`/`--login`, a second credit for the same issue and reporter, and an unknown grade.
+`--from-issue-author` reads the reporter ID and login from the issue's GitHub `user` object (only when `user.type` is
+`User` and the author is not the reporter App), still ignoring any marker typed into that hand-filed issue.
+`--dry-run` prints the entry without writing it. Without a trusted marker or `--from-issue-author`, take the reporter
+from something you can check (the issue's GitHub author, or its `BUG-…` report ID in the API's `bug_reports` record),
+never from the visible "Reported by" line, which anyone filing by hand can type.
+
+To find issues awaiting a grade, `bun scripts/bug-credit/pending.ts [--json]` is a read-only sweep of closed-as-COMPLETED
+platform issues (labelled `kind:platform`, or still-unlabeled manual issues titled `bug: …` / `feature: …` from before
+auto-labelling) that are not yet in `governance/bug-credits.yaml`. It prints each issue's reporter ID and login, dates,
+closing PR when linked, and a copy-pasteable `grant.ts ... --dry-run` command template. It never writes a credit or
+changes GitHub; the maintainer grades and runs the grant helper.
 
 **No backdating.** The helper always sets `granted_at` to the current UTC date; it has no option to choose another
 date. Entries in `governance/bug-credits.yaml` must be in non-decreasing `granted_at` order, so a new entry may not be

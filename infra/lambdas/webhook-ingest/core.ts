@@ -53,6 +53,16 @@ export interface NormalizedEvent {
   check?: { head_sha: string; status: string; conclusion: string | null; app_slug: string | null; name: string | null; pull_requests: number[]; external_id?: string | null };
   review?: { pr: number; state: string; user_id: number | null; commit_id: string | null };
   discussion?: { number: number; category: string | null; author_id: number | null };
+  /** `issues.*` payload reduced to what the hygiene App's manual-issue labelling needs. */
+  issue?: {
+    number: number;
+    title: string;
+    body: string | null;
+    labels: string[];
+    author_id: number | null;
+    author_login: string | null;
+    author_type: string | null;
+  };
 }
 
 /**
@@ -195,6 +205,24 @@ export function normalize(eventName: string, delivery: string, p: Json): Normali
   }
   if ((eventName === "discussion" || eventName === "discussion_comment") && p.discussion) {
     ev.discussion = { number: num(p.discussion.number) ?? 0, category: str(p.discussion.category?.slug), author_id: num(p.discussion.user?.id) };
+  }
+  if (eventName === "issues" && p.issue) {
+    const issue = p.issue;
+    const rawLabels: unknown[] = Array.isArray(issue.labels) ? issue.labels : [];
+    const labels = rawLabels.flatMap((l): string[] => {
+      if (typeof l === "string") return l.trim() === "" ? [] : [l.trim()];
+      const name = l && typeof l === "object" ? str((l as Json).name) : null;
+      return name ? [name] : [];
+    });
+    ev.issue = {
+      number: num(issue.number) ?? 0,
+      title: str(issue.title) ?? "",
+      body: str(issue.body),
+      labels,
+      author_id: num(issue.user?.id),
+      author_login: str(issue.user?.login),
+      author_type: str(issue.user?.type),
+    };
   }
   return ev;
 }

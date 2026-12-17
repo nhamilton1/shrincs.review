@@ -52,6 +52,25 @@ describe("webhook-ingest", () => {
     expect(r.status).toBe(413);
   });
 
+  it("normalizes an issues event and fans it out to hygiene only", async () => {
+    const { d, sent } = deps();
+    const r = await ingest(req("issues", {
+      action: "opened",
+      repository: { full_name: "shrincsnet/shrincs.review", default_branch: "main" },
+      sender: { id: 7, login: "alice" },
+      issue: {
+        number: 42, title: "bug: api: broken gate", body: "### Component\n\napi", labels: [{ name: "kind:platform" }],
+        user: { id: 7, login: "alice", type: "User" },
+      },
+    }, "d-issue-1"), d);
+    expect(r.routes).toEqual(["hygiene"]);
+    expect(sent[0]!.route).toBe("hygiene");
+    expect(sent[0]!.ev).toMatchObject({
+      kind: "issues.opened",
+      issue: { number: 42, title: "bug: api: broken gate", body: "### Component\n\napi", labels: ["kind:platform"], author_id: 7, author_login: "alice", author_type: "User" },
+    });
+  });
+
   it("normalizes and fans out a PR event, deduplicating deliveries", async () => {
     const { d, sent } = deps();
     const r1 = await ingest(req("pull_request", pr), d);

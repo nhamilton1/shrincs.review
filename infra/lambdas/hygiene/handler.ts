@@ -16,6 +16,7 @@ import { BudgetExhaustedError } from "../lib/github.ts";
 import { HttpPortFailure } from "../lib/http-attempt.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import { OPEN_PR_LIMIT_LABEL, evaluateGate, formatGateCloseComment, formatRecordPrCloseComment, gatePassedCleanly, unreservedRecordIds, waitsOnOthers, type Approval, type GateDecision, type GateInput, type LeaseVerification } from "./gate.ts";
+import { isManualIssueAuthor, manualIssueLabelAdditions } from "./issue-labels.ts";
 
 export const CHECK_NAME = "shrincs-gate";
 
@@ -494,6 +495,15 @@ export function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): Promis
 
 export const handleHygieneEffect = Effect.fnUntraced(function* (event: NormalizedEvent, deps: HygieneDeps) {
   const res: HygieneResult = { evaluated: [], closed: [], intake: [] };
+  if (event.issue && /^issues\.(?:opened|edited)$/.test(event.kind)) {
+    const n = event.issue.number;
+    if (Number.isInteger(n) && n > 0 &&
+        isManualIssueAuthor({ authorType: event.issue.author_type, authorLogin: event.issue.author_login })) {
+      const add = manualIssueLabelAdditions(event.issue);
+      if (add.length > 0) yield* port(() => deps.github.setLabels(n, { add, remove: [] }));
+    }
+    return res;
+  }
   if (event.review && REVIEW_REEVALUATE.test(event.kind)) {
     // A maintainer approval (or a dismissal) changes the approvals the gate counts: re-post `shrincs-gate` and the
     // labels for the PR's current head. No close and no intake here; those stay on pull_request events.

@@ -90,6 +90,20 @@ describe("webhook-ingest main", () => {
   });
 
 
+  it("invokes hygiene for manual issue opened/edited events but not other issue actions", async () => {
+    const issuePayload = (action: string) => ({
+      action, repository, sender: { id: 7, login: "alice" },
+      issue: { number: 42, title: "bug: api: broken gate", body: "### Component\n\napi", labels: [], user: { id: 7, login: "alice", type: "User" } },
+    });
+    const w = world();
+    expect((await w.h(event("issues", issuePayload("opened"), "d-issue-open"))).statusCode).toBe(202);
+    expect((await w.h(event("issues", issuePayload("edited"), "d-issue-edit"))).statusCode).toBe(202);
+    expect((await w.h(event("issues", issuePayload("labeled"), "d-issue-label"))).statusCode).toBe(202);
+    expect(w.invoker.calls.map((c) => c.name)).toEqual([env.HYGIENE_FUNCTION_NAME, env.HYGIENE_FUNCTION_NAME]);
+    expect(w.invoker.calls.map((c) => (c.payload as { kind: string }).kind)).toEqual(["issues.opened", "issues.edited"]);
+    expect((w.invoker.calls[0]!.payload as { issue: { number: number; title: string } }).issue).toMatchObject({ number: 42, title: "bug: api: broken gate" });
+  });
+
   it("merged PR reaches the API as pr.merged", async () => {
     const w = world();
     await w.h(event("pull_request", pr("closed", { merged: true }), "d-close-1"));

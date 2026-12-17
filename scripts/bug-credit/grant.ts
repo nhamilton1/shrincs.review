@@ -1,12 +1,13 @@
 // `bun scripts/bug-credit/grant.ts --issue N --severity S --granted-by LOGIN --reason "..." [--pr N] [--kind bug|feature]
-//   [--reporter ID --login L] [--dry-run]`
+//   [--from-issue-author] [--reporter ID] [--login L] [--dry-run]`
 // `bun scripts/bug-credit/grant.ts --advisory GHSA-... --reporter ID --login L --kind security --severity S ...`
 // Records a maintainer's platform bug, feature or security credit in governance/bug-credits.yaml (spec: track D).
 // Run it only once the fixing PR is merged (security: once the advisory is published). granted_at is always today's
 // UTC date from Clock; there is no backdating, and the checker's bug-credit.order rule refuses an out-of-order entry.
 // For an issue it reads the body with `gh api repos/shrincsnet/shrincs.review/issues/N` (read-only), takes the reporter
-// from the API's `shrincs-report: v1` marker, appends the entry as text (header comments stay) and checks the result
-// with the checker's validateBugCredits before writing. It never writes to GitHub.
+// from the API's `shrincs-report: v1` marker (or, with --from-issue-author, from a hand-filed issue's GitHub user),
+// appends the entry as text (header comments stay) and checks the result with the checker's validateBugCredits before
+// writing. It never writes to GitHub.
 // Exit status: 0 written (or printed with --dry-run), 1 refused or failed, 2 bad usage.
 import { execFile } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { main, type Interface } from "../bug-credit/grant.ts";
-import { REPORTER_APP_LOGIN, appendEntry, buildEntry, parseArgs, parseReportMarker, renderEntry, type GrantArgs, type GrantEntry, type IssueView } from "../bug-credit/parse.ts";
+import { REPORTER_APP_LOGIN, appendEntry, buildEntry, issueViewFromJson, parseArgs, parseReportMarker, renderEntry, type GrantArgs, type GrantEntry, type IssueView } from "../bug-credit/parse.ts";
 import type { GovernanceRoster } from "../../checker/src/model.ts";
 
 const MARKER = "<!-- shrincs-report: v1 report=BUG-AbC_12-x reporter_id=261454507 login=TrueNorthMedia kind=bug -->";
@@ -72,6 +72,23 @@ describe("parseArgs", () => {
     expect(r.ok && r.value.kind).toBe("security");
   });
 
+  it("parses --from-issue-author as an opt-in flag for issue grants", () => {
+    const r = parseArgs(["--issue", "42", "--from-issue-author", "--dry-run", ...base]);
+    expect(r).toEqual({ ok: true, value: { issue: 42, fromIssueAuthor: true, dryRun: true, severity: "medium", grantedBy: "Rob1Ham", reason: "Fixed the gate" } });
+  });
+
+  it("allows --login to override the derived login with --from-issue-author and no --reporter", () => {
+    const r = parseArgs(["--issue", "42", "--from-issue-author", "--login", "alice", ...base]);
+    expect(r).toEqual({
+      ok: true,
+      value: { issue: 42, fromIssueAuthor: true, login: "alice", dryRun: false, severity: "medium", grantedBy: "Rob1Ham", reason: "Fixed the gate" },
+    });
+    // Without the opt-in flag a lone --login still has no source for the numeric reporter ID.
+    const bad = parseArgs(["--issue", "42", "--login", "alice", ...base]);
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.error).toContain("--login needs --reporter");
+  });
+
   it.each([
     [["--issue", "1", "--severity", "major", "--granted-by", "a", "--reason", "r"], "--severity must be one of"],
     [["--issue", "1", "--severity", "blocker", "--granted-by", "a", "--reason", "r"], "--severity must be one of"],
@@ -87,6 +104,8 @@ describe("parseArgs", () => {
     [["--issue", "1", "--issue", "2", ...base], "given twice"],
     [["--issue", "1", "--bogus", "x", ...base], "unknown option"],
     [["--issue", "1", "--severity", "low", "--granted-by", "a"], "--reason is required"],
+    [["--issue", "1", "--from-issue-author", "--from-issue-author", ...base], "given twice"],
+    [["--advisory", "GHSA-2c3f-gh4j-mpqr", "--reporter", "1", "--login", "a", "--from-issue-author", ...base], "only for issue credits"],
   ])("refuses %j", (argv, message) => {
     const r = parseArgs(argv);
     expect(r.ok).toBe(false);
@@ -94,8 +113,33 @@ describe("parseArgs", () => {
   });
 });
 
+describe("issueViewFromJson", () => {
+  it("captures user.id and user.type along with the login of a manual issue author", () => {
+    const r = issueViewFromJson({ number: 7, body: "typed marker", user: { id: 987654, login: "alice", type: "User" }, labels: [] });
+    expect(r).toEqual({ ok: true, value: { number: 7, body: "typed marker", authorId: 987654, authorLogin: "alice", authorType: "User", isPullRequest: false } });
+  });
+
+  it("captures a bot author and omits an invalid or missing id", () => {
+    const bot = issueViewFromJson({ number: 8, body: MARKER, user: { id: 41898282, login: REPORTER_APP_LOGIN, type: "Bot" }, pull_request: { url: "x" } });
+    expect(bot.ok && bot.value).toMatchObject({ authorId: 41898282, authorLogin: REPORTER_APP_LOGIN, authorType: "Bot", isPullRequest: true });
+    for (const id of [0, -1, 1.5, "123", null]) {
+      const r = issueViewFromJson({ number: 9, body: null, user: { id, login: "alice", type: "User" } });
+      expect(r.ok && r.value.authorId).toBeUndefined();
+      expect(r.ok && r.value.authorLogin).toBe("alice");
+    }
+  });
+
+  it("rejects values that are not an issue object with a number", () => {
+    expect(issueViewFromJson(null).ok).toBe(false);
+    expect(issueViewFromJson({ body: "x" }).ok).toBe(false);
+  });
+});
+
 const issueArgs = (extra: Partial<GrantArgs> = {}): GrantArgs => ({ issue: 42, severity: "low", reason: "Fixed", grantedBy: "Rob1Ham", dryRun: false, ...extra });
 const botIssue = (body: string | null, extra: Partial<IssueView> = {}): IssueView => ({ number: 42, body, authorLogin: REPORTER_APP_LOGIN, isPullRequest: false, ...extra });
+const userIssue = (body: string | null = "opened by hand", extra: Partial<IssueView> = {}): IssueView => ({
+  number: 42, body, authorId: 987654, authorLogin: "alice", authorType: "User", isPullRequest: false, ...extra,
+});
 
 describe("buildEntry", () => {
   it("derives reporter, login and kind from the marker", () => {
@@ -136,6 +180,55 @@ describe("buildEntry", () => {
   it("builds a security entry without reading an issue", () => {
     const r = buildEntry({ advisory: "GHSA-2c3f-gh4j-mpqr", reporter: 7, login: "alice", kind: "security", severity: "high", reason: "Auth bypass", grantedBy: "Rob1Ham", dryRun: false }, undefined, "2026-12-15");
     expect(r).toEqual({ ok: true, value: { advisory: "GHSA-2c3f-gh4j-mpqr", reporter: 7, login: "alice", kind: "security", severity: "high", reason: "Auth bypass", granted_by: "Rob1Ham", granted_at: "2026-12-15" } });
+  });
+
+  it("--from-issue-author takes reporter ID and login from a GitHub User issue author", () => {
+    const r = buildEntry(issueArgs({ fromIssueAuthor: true }), userIssue(), "2026-12-15");
+    expect(r.ok && [r.value.reporter, r.value.login, r.value.kind]).toEqual([987654, "alice", "bug"]);
+    const feature = buildEntry(issueArgs({ fromIssueAuthor: true, kind: "feature" }), userIssue(), "2026-12-15");
+    expect(feature.ok && feature.value.kind).toBe("feature");
+  });
+
+  it("ignores a spoofed marker in a manual issue even with --from-issue-author", () => {
+    // The marker claims another reporter and kind=feature; the GitHub author is the only trusted source.
+    const spoofed = `**Reported by:** bob\n${MARKER}`;
+    const r = buildEntry(issueArgs({ fromIssueAuthor: true }), userIssue(spoofed), "2026-12-15");
+    expect(r.ok && [r.value.reporter, r.value.login, r.value.kind]).toEqual([987654, "alice", "bug"]);
+    // Without the opt-in flag the spoofed marker is still refused.
+    const noFlag = buildEntry(issueArgs(), userIssue(spoofed), "2026-12-15");
+    expect(noFlag.ok).toBe(false);
+    if (!noFlag.ok) expect(noFlag.error).toContain("not filed through the API");
+  });
+
+  it("--from-issue-author refuses non-User authors, the reporter App and missing author fields", () => {
+    for (const issue of [
+      userIssue("x", { authorType: "Bot" }),
+      userIssue("x", { authorType: undefined }),
+      userIssue("x", { authorLogin: REPORTER_APP_LOGIN, authorType: "User" }),
+      botIssue(MARKER),
+      userIssue("x", { authorId: undefined }),
+      userIssue("x", { authorId: 0 }),
+      userIssue("x", { authorLogin: undefined }),
+      userIssue("x", { authorLogin: "-not-a-login-" }),
+    ]) {
+      const r = buildEntry(issueArgs({ fromIssueAuthor: true }), issue, "2026-12-15");
+      expect(r.ok).toBe(false);
+    }
+    const missing = buildEntry(issueArgs({ fromIssueAuthor: true }), userIssue("x", { authorId: undefined }), "2026-12-15");
+    expect(!missing.ok && missing.error).toContain("author ID");
+    const nonUser = buildEntry(issueArgs({ fromIssueAuthor: true }), userIssue("x", { authorType: "Bot" }), "2026-12-15");
+    expect(!nonUser.ok && nonUser.error).toContain("GitHub user account");
+  });
+
+  it("--from-issue-author accepts matching explicit overrides and refuses contradictory ones", () => {
+    const ok = buildEntry(issueArgs({ fromIssueAuthor: true, reporter: 987654, login: "ALICE" }), userIssue(), "2026-12-15");
+    expect(ok.ok && [ok.value.reporter, ok.value.login]).toEqual([987654, "ALICE"]);
+    const loginOnly = buildEntry(issueArgs({ fromIssueAuthor: true, login: "ALICE" }), userIssue(), "2026-12-15");
+    expect(loginOnly.ok && [loginOnly.value.reporter, loginOnly.value.login]).toEqual([987654, "ALICE"]);
+    const wrongId = buildEntry(issueArgs({ fromIssueAuthor: true, reporter: 1 }), userIssue(), "2026-12-15");
+    expect(!wrongId.ok && wrongId.error).toContain("contradicts the issue author");
+    const wrongLogin = buildEntry(issueArgs({ fromIssueAuthor: true, login: "bob", reporter: 987654 }), userIssue(), "2026-12-15");
+    expect(!wrongLogin.ok && wrongLogin.error).toContain("contradicts the issue author");
   });
 });
 
@@ -299,5 +392,26 @@ describe("grant (Effect shell)", () => {
     const rt: Interface = { ...f.rt, ghApi: async () => { throw new Error("gh api repos/x failed: HTTP 404"); } };
     expect(await main(ARGV, rt)).toBe(1);
     expect(f.err.join("")).toContain("HTTP 404");
+  });
+
+  it("records a manual issue's reporter with --from-issue-author from user.id and user.login", async () => {
+    const manualJson = {
+      number: 42,
+      body: `typed text\n<!-- shrincs-report: v1 report=BUG-Spoof reporter_id=1 login=mallory kind=feature -->`,
+      user: { id: 987654, login: "alice", type: "User" },
+    };
+    const f = fakeRuntime(manualJson);
+    expect(await main([...ARGV, "--from-issue-author"], f.rt)).toBe(0);
+    expect(f.err.join("")).not.toContain("would not validate");
+    expect(f.writes).toHaveLength(1);
+    expect(f.out.join("")).toContain("    reporter: 987654\n    login: alice\n    kind: bug\n");
+
+    const noFlag = fakeRuntime(manualJson);
+    expect(await main(ARGV, noFlag.rt)).toBe(1);
+    expect(noFlag.writes).toHaveLength(0);
+
+    const bot = fakeRuntime({ ...manualJson, user: { id: 5, login: "some-bot", type: "Bot" } });
+    expect(await main([...ARGV, "--from-issue-author"], bot.rt)).toBe(1);
+    expect(bot.writes).toHaveLength(0);
   });
 });

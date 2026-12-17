@@ -317,6 +317,7 @@ interface HeadOpts {
 function github(opts: HeadOpts = {}) {
   const checks: Record<string, unknown>[] = [];
   const labels: { add?: string[]; remove?: string }[] = [];
+  const issueLabels: { number: number; add: string[] }[] = [];
   const closed: number[] = [];
   const comments: string[] = [];
   // The PR head tree: the checker's fixture content repo (valid on its own), which already holds FND-000005.
@@ -362,8 +363,11 @@ function github(opts: HeadOpts = {}) {
       checks.push(JSON.parse(r.body));
       return jsonResponse({ id: 1 }, 201);
     }
-    if (p === "/issues/5/labels" && r.method === "POST") {
-      labels.push({ add: JSON.parse(r.body).labels });
+    const issueLabel = /^\/issues\/(\d+)\/labels$/.exec(p);
+    if (issueLabel && r.method === "POST") {
+      const add = JSON.parse(r.body).labels as string[];
+      if (issueLabel[1] === "5") labels.push({ add });
+      else issueLabels.push({ number: Number(issueLabel[1]), add });
       return jsonResponse([]);
     }
     if (p.startsWith("/issues/5/labels/") && r.method === "DELETE") {
@@ -381,7 +385,7 @@ function github(opts: HeadOpts = {}) {
     }
     return undefined;
   };
-  return { route, checks, labels, closed, comments };
+  return { route, checks, labels, issueLabels, closed, comments };
 }
 
 function taskApi(leaseValid = true) {
@@ -927,6 +931,53 @@ describe("hygiene main", () => {
     const s = setup();
     expect(await s.h({ ...prEvent(), kind })).toMatchObject({ evaluated: [], closed: [], intake: [] });
     expect(s.broker.calls).toHaveLength(0);
+  });
+
+  it("auto-labels a manual Protocol 9.5 c issue without loading trusted policy", async () => {
+    const s = setup();
+    const ev = normalize("issues", "d-manual-issue-1", {
+      action: "opened", repository: { full_name: REPO }, sender: { id: 7, login: "alice" },
+      issue: {
+        number: 12, title: "bug: api: POST /api/v1/leases/claim returns 500", body: "### Component\n\napi\n\n### Steps to reproduce\n\n1. call it",
+        labels: [], user: { id: 7, login: "alice", type: "User" },
+      },
+    });
+    expect(await s.h(ev)).toEqual({ evaluated: [], closed: [], intake: [] });
+    expect(s.gh.issueLabels).toEqual([{ number: 12, add: ["kind:platform", "bug", "component:api"] }]);
+    expect(s.f.requests.filter((r) => r.url.pathname.includes("/contents/"))).toHaveLength(0);
+  });
+
+  it("adds only missing labels on a manual feature form issue and ignores bot/titled-other issues", async () => {
+    const s = setup();
+    const base = { action: "opened", repository: { full_name: REPO }, sender: { id: 7, login: "alice" } };
+    await s.h(normalize("issues", "d-manual-issue-2", {
+      ...base,
+      issue: {
+        number: 13, title: "feature: merge-queue: reduce queue latency", body: "### Component\n\nmerge-queue\n",
+        labels: [{ name: "kind:platform" }, { name: "enhancement" }], user: { id: 7, login: "alice", type: "User" },
+      },
+    }));
+    await s.h(normalize("issues", "d-manual-issue-3", {
+      ...base,
+      issue: {
+        number: 14, title: "bug: docs: typo", body: "### Component\n\ndocs\n",
+        labels: [{ name: "kind:platform" }, { name: "bug" }, { name: "component:docs" }], user: { id: 7, login: "alice", type: "User" },
+      },
+    }));
+    await s.h(normalize("issues", "d-manual-issue-4", {
+      ...base,
+      issue: {
+        number: 15, title: "question: unrelated", body: "hello", labels: [], user: { id: 7, login: "alice", type: "User" },
+      },
+    }));
+    await s.h(normalize("issues", "d-manual-issue-5", {
+      ...base,
+      issue: {
+        number: 16, title: "bug: api: app filed", body: "### Component\n\napi", labels: [],
+        user: { id: 999, login: "shrincs-review-bot[bot]", type: "Bot" },
+      },
+    }));
+    expect(s.gh.issueLabels).toEqual([{ number: 13, add: ["component:merge-queue"] }]);
   });
 
   it.each([

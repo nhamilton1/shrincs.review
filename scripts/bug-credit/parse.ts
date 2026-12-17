@@ -51,6 +51,7 @@ export interface GrantArgs {
   advisory?: string;
   reporter?: number;
   login?: string;
+  fromIssueAuthor?: boolean;
   kind?: BugCreditKind;
   severity: BugCreditGrade;
   pr?: number;
@@ -65,7 +66,7 @@ const fail = <T>(error: string): ParseResult<T> => ({ ok: false, error });
 
 export const USAGE = [
   "usage: bun scripts/bug-credit/grant.ts --issue N --severity S --granted-by LOGIN --reason \"...\"",
-  "         [--pr N] [--kind bug|feature] [--reporter ID --login L] [--dry-run] [--file PATH]",
+  "         [--pr N] [--kind bug|feature] [--from-issue-author] [--reporter ID] [--login L] [--dry-run] [--file PATH]",
   "       bun scripts/bug-credit/grant.ts --advisory GHSA-xxxx-xxxx-xxxx --reporter ID --login L --kind security",
   "         --severity S --granted-by LOGIN --reason \"...\" [--issue N] [--pr N] [--dry-run]",
   `severity: ${BUG_CREDIT_GRADES.join(" | ")} (the maintainer's grade, docs rubric)`,
@@ -93,6 +94,11 @@ export function parseArgs(argv: readonly string[]): ParseResult<GrantArgs> {
     const k = args[i]!;
     if (k === "--dry-run") {
       o.dryRun = true;
+      continue;
+    }
+    if (k === "--from-issue-author") {
+      if (o.fromIssueAuthor) return fail(`${k} given twice`);
+      o.fromIssueAuthor = true;
       continue;
     }
     if (!k.startsWith("--")) return fail(`unexpected argument ${k}`);
@@ -151,11 +157,12 @@ export function parseArgs(argv: readonly string[]): ParseResult<GrantArgs> {
   if (o.advisory !== undefined || o.kind === "security") {
     if (o.advisory === undefined) return fail("--kind security needs --advisory");
     if (o.kind !== undefined && o.kind !== "security") return fail("--advisory is only for --kind security");
+    if (o.fromIssueAuthor) return fail("--from-issue-author is only for issue credits");
     if (o.reporter === undefined || o.login === undefined) return fail("a security credit needs --reporter and --login");
     o.kind = "security";
   } else {
     if (o.issue === undefined) return fail("--issue N is required (or --advisory for a security credit)");
-    if (o.login !== undefined && o.reporter === undefined) return fail("--login needs --reporter");
+    if (o.login !== undefined && o.reporter === undefined && !o.fromIssueAuthor) return fail("--login needs --reporter");
   }
   return { ok: true, value: o as GrantArgs };
 }
@@ -178,7 +185,9 @@ export interface GrantEntry {
 export interface IssueView {
   number: number;
   body: string | null;
+  authorId?: number;
   authorLogin?: string;
+  authorType?: string;
   isPullRequest: boolean;
 }
 
@@ -187,12 +196,15 @@ export function issueViewFromJson(json: unknown): ParseResult<IssueView> {
   const j = json as Record<string, unknown>;
   if (typeof j.number !== "number") return fail("gh returned an issue without a number");
   const user = j.user && typeof j.user === "object" ? (j.user as Record<string, unknown>) : undefined;
+  const authorId = typeof user?.id === "number" && Number.isSafeInteger(user.id) && user.id > 0 ? user.id : undefined;
   return {
     ok: true,
     value: {
       number: j.number,
       body: typeof j.body === "string" ? j.body : null,
+      ...(authorId !== undefined ? { authorId } : {}),
       ...(typeof user?.login === "string" ? { authorLogin: user.login } : {}),
+      ...(typeof user?.type === "string" ? { authorType: user.type } : {}),
       isPullRequest: j.pull_request !== undefined && j.pull_request !== null,
     },
   };
@@ -200,8 +212,11 @@ export function issueViewFromJson(json: unknown): ParseResult<IssueView> {
 
 /**
  * Build the entry from the arguments and (for issue credits) the fetched issue. Refuses when no reporter can be
- * derived or when explicit --reporter/--login contradict the marker. The marker is trusted only on an issue the API's
- * GitHub App (`REPORTER_APP_LOGIN`) opened: anyone can type it into an issue they open by hand.
+ * derived or when explicit --reporter/--login contradict the marker or author. The marker is trusted only on an issue
+ * the API's GitHub App (`REPORTER_APP_LOGIN`) opened: anyone can type it into an issue they open by hand.
+ * With `--from-issue-author`, a hand-filed issue may take its reporter from GitHub's own `user` object instead, and
+ * only when that account is a User (`user.type === "User"`) other than the reporter App. Any marker in a hand-filed
+ * issue is still ignored, so a typed marker cannot redirect the credit.
  * `granted_at` is always `today` (the shell's UTC date): there is no backdating.
  */
 export function buildEntry(args: GrantArgs, issue: IssueView | undefined, today: string): ParseResult<GrantEntry> {
@@ -225,23 +240,43 @@ export function buildEntry(args: GrantArgs, issue: IssueView | undefined, today:
   if (issue.isPullRequest) return fail(`#${args.issue} is a pull request, not an issue`);
   const fromApi = issue.authorLogin === REPORTER_APP_LOGIN;
   const marker = fromApi ? parseReportMarker(issue.body) : undefined;
-  if (!marker && args.reporter === undefined) {
+  let author: { reporter: number; login: string } | undefined;
+  if (args.fromIssueAuthor) {
+    if (issue.authorType !== "User" || fromApi) {
+      return fail(
+        `--from-issue-author needs an issue opened by a GitHub user account other than ${REPORTER_APP_LOGIN} ` +
+          `(author is ${issue.authorLogin ?? "unknown"}${issue.authorType ? `, type ${issue.authorType}` : ""})`,
+      );
+    }
+    if (issue.authorId === undefined || !Number.isSafeInteger(issue.authorId) || issue.authorId < 1) {
+      return fail(`issue #${args.issue} has no usable GitHub author ID for --from-issue-author`);
+    }
+    if (issue.authorLogin === undefined || !GITHUB_LOGIN_RE.test(issue.authorLogin)) {
+      return fail(`issue #${args.issue} has no usable GitHub author login for --from-issue-author`);
+    }
+    author = { reporter: issue.authorId, login: issue.authorLogin };
+  }
+  if (!marker && !author && args.reporter === undefined) {
     const why = fromApi
       ? "has no shrincs-report: v1 marker"
       : `was not filed through the API (author is not ${REPORTER_APP_LOGIN}), so its marker, if any, is not trusted`;
     return fail(
       `issue #${args.issue} ${why}; to grant anyway, take the reporter from the issue's GitHub author or its BUG-… ` +
-        "report ID in the API's bug_reports record (never the \"Reported by\" line) and pass --reporter ID (ideally --login L)",
+        "report ID in the API's bug_reports record (never the \"Reported by\" line) and pass --reporter ID (ideally --login L)" +
+        (issue.authorType === "User" && !fromApi ? ", or pass --from-issue-author" : ""),
     );
   }
-  if (marker && args.reporter !== undefined && args.reporter !== marker.reporter) {
-    return fail(`--reporter ${args.reporter} contradicts the issue marker (reporter_id=${marker.reporter})`);
+  const derived = marker ?? author;
+  if (derived && args.reporter !== undefined && args.reporter !== derived.reporter) {
+    const what = marker ? "marker" : "issue author";
+    return fail(`--reporter ${args.reporter} contradicts the ${what} (reporter_id=${derived.reporter})`);
   }
-  if (marker && args.login !== undefined && marker.login !== undefined && args.login.toLowerCase() !== marker.login.toLowerCase()) {
-    return fail(`--login ${args.login} contradicts the issue marker (login=${marker.login})`);
+  if (derived && args.login !== undefined && derived.login !== undefined && args.login.toLowerCase() !== derived.login.toLowerCase()) {
+    const what = marker ? "marker" : "issue author";
+    return fail(`--login ${args.login} contradicts the ${what} (login=${derived.login})`);
   }
-  const reporter = marker?.reporter ?? args.reporter!;
-  const login = args.login ?? marker?.login;
+  const reporter = derived?.reporter ?? args.reporter!;
+  const login = args.login ?? derived?.login;
   const kind = (args.kind ?? marker?.kind ?? "bug") as "bug" | "feature";
   return {
     ok: true,

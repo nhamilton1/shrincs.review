@@ -1047,3 +1047,17 @@ describe("hygiene logs a failed PR comment and carries on", () => {
     expect(logs.map((l) => l.fields)).toEqual([{ pr: 5, stage: "record-pr-feedback", error_tag: "TypeError", error: "fetch failed" }]);
   }));
 });
+
+it("labels a manual Protocol 9.5 c issue through the handler port too", async () => {
+  const { deps, calls } = fake();
+  const event: NormalizedEvent = {
+    kind: "issues.opened", delivery: "d-issue", repo: "example/repo", sender: { id: 7, login: "alice" },
+    issue: {
+      number: 42, title: "bug: api: broken gate", body: "### Component\n\napi", labels: [],
+      author_id: 7, author_login: "alice", author_type: "User",
+    },
+  };
+  expect(await handleHygiene(event, deps)).toEqual({ evaluated: [], closed: [], intake: [] });
+  expect(calls.labels).toEqual([{ add: ["kind:platform", "bug", "component:api"], remove: [] }]);
+  expect(calls.checks).toEqual([]);
+});

@@ -31,6 +31,7 @@ import {
   type SnapshotPerson,
 } from "./adapters.ts";
 import { handleHygieneEffect, PR_REEVALUATE, REVIEW_REEVALUATE, type HygieneDeps, type HygieneResult } from "./handler.ts";
+import { isManualIssueAuthor, manualIssueLabelAdditions } from "./issue-labels.ts";
 import type { QueueCheckpoint } from "./queue-attempt.ts";
 import {
   reconcileQueueEligibilityEffect,
@@ -207,6 +208,22 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
         if (event.merge_group && event.kind !== "merge_group.checks_requested") return { evaluated: [], closed: [], intake: [] };
         if (event.workflow_run && !checkpoint) return { evaluated: [], closed: [], intake: [] };
         if (event.merge_group && !verifyCi) yield* requireNativeQueueCiEffect(gh);
+        // Manual Protocol 9.5 c issues: add missing kind/component labels without loading the trusted policy.
+        if (event.issue && /^issues\.(?:opened|edited)$/.test(event.kind)) {
+          const n = event.issue.number;
+          if (Number.isInteger(n) && n > 0 &&
+              isManualIssueAuthor({ authorType: event.issue.author_type, authorLogin: event.issue.author_login })) {
+            const add = manualIssueLabelAdditions(event.issue);
+            if (add.length > 0) {
+              yield* Effect.tryPromise({
+                try: () => gh.addLabels(n, add),
+                catch: (error) => error,
+              });
+              log.info("hygiene.issue-labels", { delivery: event.delivery, issue: n, added: add });
+            }
+          }
+          return { evaluated: [], closed: [], intake: [] };
+        }
         // Queue notifications must fence older attempts even when policy is unavailable.
         const loadDepsEffect = Effect.fn("hygiene.loadDeps")(function* (): Effect.fn.Return<HygieneDeps, unknown> {
           const trusted = yield* loadTrustedEffect(gh);
@@ -320,8 +337,10 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
     }
     // Queue notifications and unrelated webhooks must not trigger a cold policy reload.
     // Workflow and group events have their own checkpoint handling below.
+    const isManualIssueEvent = event.issue !== undefined && /^issues\.(?:opened|edited)$/.test(event.kind);
     if (!event.merge_group && !event.workflow_run && !REVIEW_REEVALUATE.test(event.kind)
-      && event.kind !== "pull_request.closed" && !PR_REEVALUATE.test(event.kind) && !isFailedRecordPrCheck) {
+      && event.kind !== "pull_request.closed" && !PR_REEVALUATE.test(event.kind) && !isFailedRecordPrCheck
+      && !isManualIssueEvent) {
       return { evaluated: [], closed: [], intake: [] };
     }
     return yield* runNormalizedEventEffect(event);
