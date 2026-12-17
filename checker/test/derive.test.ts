@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { defaultContext, deriveAll, deriveFinding, deriveGraveyard, deriveNodeStatus, nodeAcceptedAt } from "../src/derive.ts";
+import { defaultContext, deriveAll, deriveFinding, deriveGraveyard, deriveNodeStatus, nodeAcceptedAt, type DeriveContext } from "../src/derive.ts";
 import type { CommonFrontMatter, GraveyardFrontMatter, RecordFile, ReviewFrontMatter } from "../src/model.ts";
+import { findingPoints, type PointsPolicy } from "../src/points.ts";
 import { bundle, common, conRec, ctx, decisionRec, emptyRepo, findingData, policy, rec, reviewRec } from "./fixtures.ts";
 
 const F = "FND-000001";
@@ -349,5 +350,67 @@ describe("node status (REQ-1108) and graveyard (REQ-341, REQ-342)", () => {
       }),
     });
     expect(nodeAcceptedAt(node, [], advisoryVerifiedCtx)).toBe("2026-12-05T14:00:00.000Z");
+  });
+});
+
+describe("needs-info designation falls back to the normal quorum rule after the policy window (issue #43896)", () => {
+  const G = "FND-000910";
+  const hours = policy.quorum.needs_info_fallback_hours ?? 24;
+  const des = (at: string) => ({
+    object: G, verdict: "needs-info" as const, severity: null, duplicate_of: null,
+    effect: "decides" as const, confirmed: false, at,
+  });
+  const validReviews = () => [
+    reviewRec(G, 2, "valid", "medium"),
+    reviewRec(G, 3, "valid", "medium"),
+    reviewRec(G, 4, "valid", "medium"),
+  ];
+  const twoStage = (at: string, extra: Partial<DeriveContext> = {}) =>
+    ctx({}, { requireFinalAutoReview: true, designation: () => des(at), ...extra });
+  const finding = findingData(G, { claimed_severity: "medium" });
+
+  it("stalls while the window has not elapsed, then accepts the unanimous quorum outcome", () => {
+    // des.at = 2026-12-10T00:00:00Z, ctx.now = 2026-12-10T00:00:00Z -> not elapsed
+    expect(deriveFinding(bundle(finding, validReviews()), twoStage("2026-12-10T00:00:00Z")).state).toBe("in-review");
+    const later = ctx({}, {
+      requireFinalAutoReview: true, designation: () => des("2026-12-08T00:00:00Z"),
+      now: new Date("2026-12-10T00:00:00Z"),
+    });
+    const b = bundle(finding, validReviews());
+    const out = deriveFinding(b, later);
+    expect(out.state).toBe("accepted");
+    expect(out.verified_severity).toBe("medium");
+    expect(out.designation?.verdict).toBe("needs-info");
+    expect(out.designation?.applied).toBe(false);
+    expect(out.explanation).toContain(`after ${hours} hours with unanimous counted reviews`);
+    // Once the fallback accepts it, the normal ledger pays the finder and matched valid reviewers.
+    const paid = findingPoints(b, out, policy.points as unknown as PointsPolicy, { ctx: later });
+    expect(paid.some((p) => p.event === "finding-accepted" && p.centipoints > 0)).toBe(true);
+    expect(paid.some((p) => p.event === "review-matched" && p.centipoints > 0)).toBe(true);
+  });
+
+  it("does not fall back without unanimous counted reviews or when the policy disables it", () => {
+    const split = [...validReviews().slice(0, 2), reviewRec(G, 4, "invalid", "medium")];
+    const c = ctx({}, { requireFinalAutoReview: true, designation: () => des("2026-12-08T00:00:00Z"), now: new Date("2026-12-10T00:00:00Z") });
+    expect(deriveFinding(bundle(finding, split), c).state).toBe("escalated-review");
+
+    const disabledContext: DeriveContext = {
+      ...ctx(),
+      policy: { ...policy, quorum: { ...policy.quorum, needs_info_fallback_hours: 0 } },
+      requireFinalAutoReview: true,
+      designation: () => des("2026-12-08T00:00:00Z"),
+      now: new Date("2026-12-10T00:00:00Z"),
+    };
+    expect(deriveFinding(bundle(finding, validReviews()), disabledContext).state).toBe("in-review");
+  });
+
+  it("falls back to unanimous refutations and duplicates too", () => {
+    const c = ctx({}, { requireFinalAutoReview: true, designation: () => des("2026-12-08T00:00:00Z"), now: new Date("2026-12-10T00:00:00Z") });
+    const refute = [reviewRec(G, 2, "invalid", "medium"), reviewRec(G, 3, "invalid", "medium")];
+    expect(deriveFinding(bundle(finding, refute), c).state).toBe("refuted");
+    const dup = [reviewRec(G, 2, "duplicate-of", "medium"), reviewRec(G, 3, "duplicate-of", "medium")];
+    const dupOut = deriveFinding(bundle(finding, dup), c);
+    expect(dupOut.state).toBe("duplicate");
+    expect(dupOut.duplicate_of).toBe("FND-000009");
   });
 });

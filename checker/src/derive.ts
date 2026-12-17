@@ -213,6 +213,33 @@ function tally(reviews: CountedReview[]): Tally {
 /** Supporting reviews at level ≥ s. A supporting review without a severity assessment supports `informational` only. */
 const supportAt = (S: CountedReview[], s: Severity) => S.filter((r) => RANK[r.level ?? "informational"] >= RANK[s]);
 
+/** All counted reviews point the same way (all support, all refute, or all duplicate the same finding). */
+function unanimousCountedReviews(reviews: CountedReview[]): boolean {
+  const counted = reviews.filter((r) => r.counted);
+  if (counted.length === 0) return false;
+  const first = counted[0]!;
+  if (SUPPORT.has(first.verdict)) return counted.every((r) => SUPPORT.has(r.verdict));
+  if (REFUTE.has(first.verdict)) return counted.every((r) => REFUTE.has(r.verdict));
+  if (first.verdict === "duplicate-of" && first.duplicate_of) {
+    return counted.every((r) => r.verdict === "duplicate-of" && r.duplicate_of === first.duplicate_of);
+  }
+  return false;
+}
+
+function needsInfoFallbackHours(ctx: DeriveContext): number {
+  const hours = Number(ctx.policy.quorum.needs_info_fallback_hours ?? 24);
+  return Number.isFinite(hours) && hours > 0 ? hours : 0;
+}
+
+/** A `needs-info` designation falls back to the normal counted-review quorum rule after this many hours. */
+function needsInfoFallbackElapsed(des: Designation, ctx: DeriveContext): boolean {
+  const hours = needsInfoFallbackHours(ctx);
+  if (hours <= 0) return false;
+  const desMs = Date.parse(des.at);
+  const nowMs = ctx.now.getTime();
+  return Number.isFinite(desMs) && Number.isFinite(nowMs) && nowMs - desMs >= hours * 3_600_000;
+}
+
 interface Decided {
   state: FindingState;
   verified?: Severity;
@@ -389,10 +416,24 @@ export function deriveFinding(bundle: FindingBundle, ctx: DeriveContext): Findin
     });
     const byReviews = evaluateRound(f.id, f.claimed_severity, round, inWindow, ctx);
     const reviewsDecided = TERMINAL_BY_REVIEW.has(byReviews.state);
+    // ADR 0035 amendment (issue #43896): a needs-info designation that has waited its fallback window no longer
+    // stalls a finding whose counted reviews are unanimous and reach the normal quorum rule.
+    const fallback =
+      !reviewsDecided && des.verdict === "needs-info" && needsInfoFallbackElapsed(des, ctx) && unanimousCountedReviews(reviews)
+        ? evaluateRound(f.id, f.claimed_severity, round, reviews, ctx)
+        : undefined;
+    const fallbackDecided = fallback && TERMINAL_BY_REVIEW.has(fallback.state) ? fallback : undefined;
     let applied = false;
     if (reviewsDecided) {
       decided = byReviews;
       refutationReviews = inWindow.filter((r) => r.counted && REFUTE.has(r.verdict));
+    } else if (fallbackDecided) {
+      const hours = needsInfoFallbackHours(ctx);
+      decided = {
+        ...fallbackDecided,
+        explanation: `${fallbackDecided.explanation}; automatic designation needs-info fell back to the normal quorum rule after ${hours} hours with unanimous counted reviews`,
+      };
+      refutationReviews = reviews.filter((r) => r.counted && REFUTE.has(r.verdict));
     } else if (dstate) {
       decided = {
         state: dstate,

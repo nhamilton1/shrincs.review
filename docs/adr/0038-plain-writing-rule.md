@@ -35,8 +35,10 @@ a finding about the scheme from a finding about the software around it.
    (ADR 0035) are told to judge it and to list what they could not follow under "Unclear terms:". The automatic
    review answers `needs-info` only when unclear terms keep it from checking the claim.
 5. **Existing findings** are not rewritten: an accepted record is what was reviewed, and the rules have no
-   amendment after quorum. The maintainers add a reading note with the same four sections to each of them, shown on
-   the site above the record and labelled as not part of it. **[design choice.]**
+   content amendment after quorum. A pins-only amendment (only `pins` and `updated`, keeping the body and
+   `review_round`; ADR 0035 amendment, issue #43896) may correct a citation without rewriting the finding. The
+   maintainers add a reading note with the same four sections to each of them, shown on the site above the record
+   and labelled as not part of it. **[design choice.]**
 6. **Site.** Each finding says what it is about (specification, reference code, analysis, CHECKSIGMUX draft,
    SHRINCSNET software, independent implementation), derived from its targets; the list can be filtered by it; the
    finding page explains the project's terms.

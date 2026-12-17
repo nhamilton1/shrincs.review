@@ -83,3 +83,32 @@ becomes a draft again, for example when the designation is cleared (reason `subj
   counted reviews can only come from leases issued before the close. After that, an
   appeal, a maintainer decision or clearing the designation are the ways to reopen review. This is the same position
   findings were already in.
+
+## Amendment 2026-12-16 (issue #43896: PDF cites, mis-pinned findings and the needs-info stall)
+
+Owner-reported platform bugs (issue #43896) showed three ways a finding with quorum-many unanimous counted valid
+reviews could still end `needs-info` and stay unpaid:
+
+1. **PDF pins.** `PIN-R1-sa` pins files such as `SHRINCS-Security-Analysis.pdf`. The Lambda now extracts page text
+   from the pinned PDF (no external package: object/object-stream parsing, FlateDecode and simple ASCII filter chains
+   with hard per-stream and total decompression caps, ToUnicode CMaps and content text operators) in a worker thread,
+   off the event loop, with a hard time limit and a bounded parser. Paths ending in `.pdf` or bytes carrying a real
+   PDF header and structure are extracted before UTF-8 decoding; text files that merely mention `%PDF-` are not. The
+   API passes page numbers parsed from the pin's `symbol` page hints (`pp. 7-8, 12`, `p. 109`) as `pages`, and the
+   Lambda selects those pages; otherwise a PDF excerpt covers all extracted pages (up to 600k characters) instead of
+   the 40k/400-line code cap. Scanned, corrupt or unsupported PDFs still produce the explicit fallback note.
+2. **Needs-info fallback.** A `needs-info` designation still decides nothing while fresh. After
+   `policy/quorum.yaml` `needs_info_fallback_hours` (24; `0` disables), if the counted reviews in the current round
+   are unanimous (all support, all refute, or all name the same duplicate) and reach an outcome under the normal
+   quorum rule (steps 2–4 of §5.11), that outcome decides the finding. The designation remains recorded as
+   `needs-info` with `applied: false`, and the explanation records the fallback. Rule version: `quorum-4`.
+3. **Pins-only amendment after reviews.** The rule that an `a/<FND-id>` amendment is allowed only once before quorum
+   remains for content changes: after reviews a content amendment could cut the claimed severity under a refutation
+   or raise `review_round` to set counted reviews aside. After quorum-many reviews the finding's author may still
+   open a **pins-only** amendment that changes only `pins` (for example correcting a mis-pinned code file or adding
+   the cited path) and `updated`, leaving the body, `review_round`, title, claim and every other field unchanged.
+   The gate (`gate.amendment-after-review`) enforces that diff; the counted reviews stay valid in the same round, the
+   finding content hash changes, and the automatic review re-runs against the corrected pins. Decisions or a
+   withdrawal still end this route.
+
+`GOVERNANCE.md` and `docs/adr/1002-outcome-rule-interpretations.md` describe the same rule.

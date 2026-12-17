@@ -108,7 +108,7 @@ describe("finding points (§9.2)", () => {
     const w = rec(`findings/${F}/withdrawal.md`, { id: F, reason_code: "x", authors: [1], created: "2026-12-05" });
     const b = { ...bundle(findingData(F), [reviewRec(F, 2, "invalid", "medium", { created: "2026-12-02" })]), withdrawal: w };
     const e = findingPoints(b, deriveFinding(b, ctx()), pp, { ctx: ctx() });
-    // With quorum.medium = 2 (quorum-3), a single refuter gets the medium refutation share (400 centipoints).
+    // With quorum.medium = 2 (quorum-4), a single refuter gets the medium refutation share (400 centipoints).
     expect(of(e)).toEqual([[1, "finding-refuted", -600], [2, "refutation-correct", 400]]);
   });
   it("pointsForOutcomes shares one pair counter", () => {

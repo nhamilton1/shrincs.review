@@ -616,3 +616,33 @@ fn finding_scope_core_library_policy_and_graveyard_qt() {
         Vec::<String>::new(),
     );
 }
+
+#[test]
+fn needs_info_designation_falls_back_after_the_policy_window_with_unanimous_reviews() {
+    let env = Env::new();
+    let policy = env.app.content.read().policy.clone();
+    let id = "FND-900077";
+    let finding = finding_record(id, "low", 10);
+    let reviews = vec![
+        review_record("REV-900701", id, 21, "valid", "2026-12-13"),
+        review_record("REV-900702", id, 22, "valid", "2026-12-13"),
+    ];
+    let bundle = FindingBundle { dir: format!("findings/{id}"), finding, reviews, decisions: vec![], withdrawal: None, evidence: vec![] };
+    let base = test_dctx(policy.clone(), None);
+    let with_des = |hours_ago: i64| DeriveContext {
+        require_final_auto_review: true,
+        designation: Some(Rc::new(move |_: &str| Ok(Some(Designation {
+            object: id.into(), verdict: "needs-info".into(), effect: "decides".into(), confirmed: false,
+            at: js::iso(common::NOW - hours_ago * 3_600_000), ..Default::default()
+        })))),
+        ..base.clone()
+    };
+    // Fresh needs-info still stalls.
+    assert_eq!(derive_finding(&bundle, &with_des(1)).unwrap().state, "in-review");
+    // After the 24-hour window, unanimous counted reviews apply the normal quorum rule.
+    let out = derive_finding(&bundle, &with_des(25)).unwrap();
+    assert_eq!(out.state, "accepted");
+    assert_eq!(out.designation.as_ref().unwrap()["verdict"], "needs-info");
+    assert_eq!(out.designation.as_ref().unwrap()["applied"], false);
+    assert!(out.explanation.contains("after 24 hours with unanimous counted reviews"), "{}", out.explanation);
+}

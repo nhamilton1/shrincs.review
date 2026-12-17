@@ -84,6 +84,38 @@ export interface GateInput {
   now?: string;
 }
 
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(record[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/**
+ * ADR 0035 amendment (issue #43896): after reviews, an author may correct only the finding's `pins` (and the
+ * `updated` date), keeping the body, `review_round` and every other metadata field unchanged, so the existing
+ * counted reviews stay valid and the automatic review re-runs against the corrected pins.
+ */
+export function isPinsOnlyAmendment(baseText: string, headText: string): boolean {
+  let base: ReturnType<typeof parseFrontMatter>;
+  let head: ReturnType<typeof parseFrontMatter>;
+  try {
+    base = parseFrontMatter(baseText);
+    head = parseFrontMatter(headText);
+  } catch {
+    return false;
+  }
+  if (base.body !== head.body) return false;
+  const relevant = (data: Record<string, unknown>) => {
+    const { pins: _pins, updated: _updated, ...rest } = data;
+    return { ...rest, review_round: rest.review_round ?? 1 };
+  };
+  return canonicalJson(relevant(base.data)) === canonicalJson(relevant(head.data));
+}
+
 export interface GateDecision {
   conclusion: "success" | "failure";
   reasons: ReasonCode[];
@@ -394,14 +426,25 @@ function checkRecordOwnershipAndImmutability(
               level: "error",
             });
           } else if (kind === "amendment" && input.amendmentBase && (input.amendmentBase.reviews > 0 || input.amendmentBase.decisions > 0 || input.amendmentBase.withdrawn)) {
-            // ADR-1002: one amendment, before review. Afterwards it could cut the claimed severity under a refutation
-            // (shrinking the penalty) or raise review_round to set every counted review aside.
-            out.push({
-              path: fndPath,
-              rule: "gate.amendment-after-review",
-              message: "a finding can only be amended before it has reviews, decisions or a withdrawal",
-              level: "error",
-            });
+            // ADR-1002: before review one amendment is allowed. After reviews only a pins-only correction is allowed
+            // (ADR 0035 amendment, issue #43896): it keeps review_round and every other field/body unchanged, so the
+            // counted reviews stay valid and the automatic review re-runs against the corrected pins. Otherwise an
+            // amendment could cut the claimed severity under a refutation or raise review_round to set reviews aside.
+            const base = input.amendmentBase;
+            const headText = input.contents[fndPath];
+            const pinsOnly = base.reviews > 0 && base.decisions === 0 && !base.withdrawn && headText !== undefined
+              && isPinsOnlyAmendment(baseText, headText)
+              && input.files.every((file) => file.path === fndPath);
+            if (!pinsOnly) {
+              out.push({
+                path: fndPath,
+                rule: "gate.amendment-after-review",
+                message: base.reviews > 0 && base.decisions === 0 && !base.withdrawn
+                  ? "after reviews, an amendment may only change the finding's pins and updated date, keeping the body and review_round unchanged"
+                  : "a finding can only be amended before it has reviews, decisions or a withdrawal",
+                level: "error",
+              });
+            }
           } else if (kind === "amendment" && input.contents[fndPath] !== undefined) {
             const headData = parseFrontMatter(input.contents[fndPath]!, fndPath).data;
             if (

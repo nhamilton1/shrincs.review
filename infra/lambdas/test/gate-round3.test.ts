@@ -77,6 +77,31 @@ describe("gate round 3: record ownership and immutability", () => {
       expect(rules(amend(clarified, { reviews: 0, decisions: 0, withdrawn: false }), FND)).not.toContain("gate.amendment-after-review");
     });
 
+    it("allows a pins-only amendment after quorum-many reviews while keeping review_round and the body (issue #43896)", () => {
+      const basePins = baseFinding.replace("created: 2026-12-10\n", "created: 2026-12-10\npins:\n  - pin: PIN-R1-sa\n    path: old.pdf\n");
+      const corrected = basePins.replace("path: old.pdf", "path: SHRINCS-Security-Analysis.pdf");
+      const afterReviews = { reviews: 3, decisions: 0, withdrawn: false };
+      const pins = (head: string, files: { path: string; status: "added" | "modified"; bytes: number }[] = [{ path: FND, status: "modified", bytes: 200 }], base = afterReviews) => mkInput({
+        pr: { ...mkInput().pr, branch: "a/FND-000010", title: "FND-000010 amend: correct pins" },
+        commits: [{ sha: "c".repeat(40), message: trailers("FND-000010 amend: correct pins") }],
+        files,
+        contents: { [FND]: head },
+        baseContents: { [FND]: basePins },
+        amendmentBase: base,
+      });
+      expect(rules(pins(corrected), FND)).not.toContain("gate.amendment-after-review");
+      // Updating `updated` is metadata, not a semantic change.
+      const dated = corrected.replace("created: 2026-12-10\n", "created: 2026-12-10\nupdated: 2026-12-15\n");
+      expect(rules(pins(dated), FND)).not.toContain("gate.amendment-after-review");
+      // review_round cannot be raised, the body cannot change, and no other metadata may move after reviews.
+      expect(rules(pins(corrected.replace("created: 2026-12-10\n", "created: 2026-12-10\nreview_round: 2\n")), FND)).toContain("gate.amendment-after-review");
+      expect(rules(pins(corrected.replace("body", "changed body")), FND)).toContain("gate.amendment-after-review");
+      expect(rules(pins(corrected.replace("body", "changed body"), [{ path: FND, status: "modified", bytes: 200 }, { path: "findings/FND-000010/evidence/x.txt", status: "added" as const, bytes: 1 }]), FND)).toContain("gate.amendment-after-review");
+      expect(rules(pins(corrected, undefined, { reviews: 0, decisions: 0, withdrawn: false }), FND)).not.toContain("gate.amendment-after-review");
+      expect(rules(pins(corrected, undefined, { reviews: 3, decisions: 1, withdrawn: false }), FND)).toContain("gate.amendment-after-review");
+      expect(rules(pins(corrected, undefined, { reviews: 3, decisions: 0, withdrawn: true }), FND)).toContain("gate.amendment-after-review");
+    });
+
     it("refuses an amendment that changes co_finder_shares", () => {
       const shares = clarified.replace("created: 2026-12-10\n", "created: 2026-12-10\nco_finder_shares:\n  100: 1\n");
       expect(rules(amend(shares, { reviews: 0, decisions: 0, withdrawn: false }), FND)).toContain("gate.immutable-metadata");

@@ -49,7 +49,7 @@ describe("the shipped policy", () => {
   });
 
   it("asks for two reviews of the swarm before the automatic one", () => {
-    expect(policy.quorum).toMatchObject({ auto_review_min_swarm_reviews: 2, quorum: { medium: 2 } });
+    expect(policy.quorum).toMatchObject({ version: "quorum-4", auto_review_min_swarm_reviews: 2, needs_info_fallback_hours: 24, quorum: { medium: 2 } });
   });
 
   it("publishes throughput profiles: the climb, and `unrestricted` at or above `partner` in every limit", () => {

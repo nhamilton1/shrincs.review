@@ -47,6 +47,8 @@ export interface CitationRef {
   path: string;
   /** "a-b" or "a"; absent = whole file (capped). */
   lines?: string;
+  /** For PDF pins: selected page numbers/ranges parsed from the pin's page hints (e.g. "7-8,12,109"). */
+  pages?: string;
 }
 
 /** A fetched excerpt (Lambda side). `found: false` when the path or line range does not exist at the commit. */
@@ -274,7 +276,8 @@ export function buildAutoReviewPrompt(job: AutoReviewJob, excerpts: CitationExce
   parts.push("## Cited excerpts (fetched at the pinned commits)");
   if (excerpts.length === 0) parts.push("(the record cites no pinned excerpts)");
   for (const e of excerpts) {
-    const head = `### ${e.pin} ${e.repo}@${e.commit} ${e.path}${e.lines ? `#L${e.lines}` : ""} - ${e.found ? "found" : `NOT FOUND${e.note ? `: ${e.note}` : ""}`}`;
+    const loc = e.pages ? `#pages=${e.pages}` : e.lines ? `#L${e.lines}` : "";
+    const head = `### ${e.pin} ${e.repo}@${e.commit} ${e.path}${loc} - ${e.found ? "found" : `NOT FOUND${e.note ? `: ${e.note}` : ""}`}`;
     const env = envelope(e.found ? `${head}\n${e.text}` : head, e.pin, null);
     parts.push(env.content);
   }

@@ -286,6 +286,8 @@ export interface QuorumPolicy {
   appeal_window_days: number;
   /** Minimum counted independent swarm reviews before automatic Claude review runs to make final classification. */
   auto_review_min_swarm_reviews?: number;
+  /** Hours a `needs-info` designation waits before unanimous counted reviews apply the normal quorum rule (0 disables). */
+  needs_info_fallback_hours?: number;
 }
 
 export interface LeasePolicy {

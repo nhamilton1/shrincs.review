@@ -318,6 +318,38 @@ fn support_at<'a>(supporting: &[&'a CountedReview], s: &str) -> Vec<&'a CountedR
     supporting.iter().copied().filter(|r| rank(r.level.as_deref().unwrap_or("informational")) >= rank(s)).collect()
 }
 
+/// All counted reviews point the same way (all support, all refute, or all duplicate the same finding).
+fn unanimous_counted_reviews(reviews: &[CountedReview]) -> bool {
+    let counted: Vec<&CountedReview> = reviews.iter().filter(|r| r.counted).collect();
+    let Some(first) = counted.first() else { return false };
+    if supports(&first.verdict) {
+        counted.iter().all(|r| supports(&r.verdict))
+    } else if refutes(&first.verdict) {
+        counted.iter().all(|r| refutes(&r.verdict))
+    } else if first.verdict == "duplicate-of" && first.duplicate_of.as_deref().is_some_and(|o| !o.is_empty()) {
+        counted.iter().all(|r| r.verdict == "duplicate-of" && r.duplicate_of == first.duplicate_of)
+    } else {
+        false
+    }
+}
+
+fn needs_info_fallback_hours(dctx: &DeriveContext) -> f64 {
+    let hours = dctx.policy.number(&["quorum", "needs_info_fallback_hours"], 24.0);
+    if hours.is_finite() && hours > 0.0 { hours } else { 0.0 }
+}
+
+/// A `needs-info` designation falls back to the normal counted-review quorum rule after this many hours.
+fn needs_info_fallback_elapsed(des: &Designation, dctx: &DeriveContext) -> bool {
+    let hours = needs_info_fallback_hours(dctx);
+    if hours <= 0.0 {
+        return false;
+    }
+    match (js::parse_date(&des.at), Some(dctx.now)) {
+        (Some(at), Some(now)) => (now - at) as f64 >= hours * 3_600_000.0,
+        _ => false,
+    }
+}
+
 fn human(reviews: &[&CountedReview]) -> bool {
     reviews.iter().any(|r| r.human_badge)
 }
@@ -556,9 +588,24 @@ pub fn derive_finding(bundle: &FindingBundle, dctx: &DeriveContext) -> Res<Findi
         let reviews_decided = terminal(by_reviews.state);
         let by_reviews_state = by_reviews.state;
         let severity = des.severity.as_deref().filter(|s| !s.is_empty()).map(|s| format!(" ({s})")).unwrap_or_default();
+        // ADR 0035 amendment (issue #43896): a needs-info designation that has waited its fallback window no longer
+        // stalls a finding whose counted reviews are unanimous and reach the normal quorum rule.
+        let fallback = if !reviews_decided && des.verdict == "needs-info" && needs_info_fallback_elapsed(des, dctx) && unanimous_counted_reviews(&reviews) {
+            let normal = evaluate_round(f.id(), claimed, round, &all, dctx)?;
+            terminal(normal.state).then_some(normal)
+        } else {
+            None
+        };
         if reviews_decided {
             decided = by_reviews;
             refutation_reviews = in_window.iter().copied().filter(|r| r.counted && refutes(&r.verdict)).collect();
+        } else if let Some(normal) = fallback {
+            let hours = needs_info_fallback_hours(dctx);
+            decided = Decided {
+                explanation: format!("{}; automatic designation needs-info fell back to the normal quorum rule after {} hours with unanimous counted reviews", normal.explanation, js::number_text(hours)),
+                ..normal
+            };
+            refutation_reviews = reviews.iter().filter(|r| r.counted && refutes(&r.verdict)).collect();
         } else if let Some(state) = dstate {
             decided = Decided {
                 state,

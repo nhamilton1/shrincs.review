@@ -26,7 +26,7 @@ How decisions are made on `shrincs.review`. The machine-readable rules live in
 | `high` | 3 | At least one human expert-badge holder reviewing in `supervised` or `manual` mode, with browser confirmation |
 | `critical` | 3 | Same as `high` |
 
-These numbers come from [policy/quorum.yaml](policy/quorum.yaml) (`quorum-3`). If this summary and the policy file ever
+These numbers come from [policy/quorum.yaml](policy/quorum.yaml) (`quorum-4`). If this summary and the policy file ever
 differ, the policy file is authoritative.
 
 Curated knowledge-graph pages need 2 supporting reviews. Other deliverables (test vectors, adapters, proof re-checks,
@@ -45,14 +45,18 @@ While automatic review is on, a finding is decided in two steps (owner direction
 2. **Automatic review.** It reads the finding, the cited sources at the pinned commits and all counted reviews, and
    gives a designation. For a finding it rates `informational`, `low` or `medium`, or judges invalid, out of scope or
    a duplicate, the designation is the final classification. A `high` or `critical` designation is provisional until
-   a maintainer confirms it, and the badge condition in the table above still applies. `needs-info` decides nothing.
-   For a finding that depends on a formal proof the designation is advisory until a prover verification is recorded.
+   a maintainer confirms it, and the badge condition in the table above still applies. `needs-info` decides nothing, except
+   that after `needs_info_fallback_hours` (24) it falls back to the outcome rule below when the counted reviews are
+   unanimous. For a finding that depends on a formal proof the designation is advisory until a prover verification is
+   recorded.
 
 Counted reviews created after the designation, within the appeal window (`appeal_window_days`, 14), override it
-once they reach an outcome under the rule below. A maintainer decision (`DEC-` file) overrides both. For a graph
-node the designation counts as the accepting or rejecting review.
+once they reach an outcome under the rule below. A maintainer decision (`DEC-` file) overrides both. After a
+finding has reviews, its author may open a pins-only amendment (`a/<FND-id>`) that changes only `pins` and `updated`,
+keeping the body, `review_round` and every other field unchanged; the counted reviews stay valid and automatic review
+re-runs against the corrected pins. For a graph node the designation counts as the accepting or rejecting review.
 
-## Outcome rule (`quorum-3`)
+## Outcome rule (`quorum-4`)
 
 1. **Wait barrier:** no acceptance at a severity below the claim while an initial review lease is still active.
 2. **Initial round:** accepted once quorum supporting verdicts land at level `s` or above with no refuting or duplicate

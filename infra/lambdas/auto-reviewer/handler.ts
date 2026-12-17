@@ -16,6 +16,7 @@ import {
 import { Cache, Duration, Effect, Result } from "effect";
 import { actualMicros, rejectedBeforeInference, uncertainMicros, worstCaseMicros, type ModelProvider, type ModelRequest } from "../orchestrator/providers.ts";
 import type { Price } from "../orchestrator/policy.ts";
+import { extractPdfTextFromString, extractPdfTextFromStringAsync, isPdfPath, looksLikeRawPdfText } from "./pdf.ts";
 
 export interface PanelMember {
   provider: ModelProvider;
@@ -46,16 +47,71 @@ export const MODEL_CALL_REJECTED = "model call rejected before inference (nothin
 
 const MAX_EXCERPT_LINES = 400;
 const MAX_EXCERPT_BYTES = 40_000;
+/** PDF excerpts are page-addressed: the full pinned 131-page analysis PDF is ~452k characters. */
+export const MAX_PDF_EXCERPT_BYTES = 600_000;
 
 export function rawUrl(c: CitationRef): string {
   const path = c.path.split("/").map(encodeURIComponent).join("/");
   return `https://raw.githubusercontent.com/${c.repo}/${c.commit}/${path}`;
 }
 
-/** Slice the cited lines; `found: false` when the file or the range does not exist at the commit. */
-export function excerpt(c: CitationRef, text: string | null): CitationExcerpt {
-  if (text === null) return { ...c, found: false, text: "", note: "path not found at the pinned commit" };
-  const lines = text.split("\n");
+/** Parse a PDF page selection (`"7-8, 12, 109"` or `"pp. 7-8, 12"`) into sorted unique page numbers. */
+export function parsePdfPages(spec: string): number[] {
+  const pages = new Set<number>();
+  for (const part of spec.matchAll(/(\d+)(?:\s*[-\u2013\u2014]\s*(\d+))?/g)) {
+    const a = Number(part[1]);
+    const b = Number(part[2] ?? part[1]);
+    if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < 1 || b < a) continue;
+    for (let page = a; page <= Math.min(b, a + 200); page++) pages.add(page);
+  }
+  return [...pages].sort((a, b) => a - b);
+}
+
+interface PdfPageSection {
+  page: number;
+  body: string;
+}
+
+function pdfPageSections(text: string): PdfPageSection[] {
+  const sections: PdfPageSection[] = [];
+  const marker = /^--- Page (\d+) ---\r?\n/gm;
+  let current: { page: number; start: number } | undefined;
+  let match: RegExpExecArray | null;
+  while ((match = marker.exec(text)) !== null) {
+    if (current) sections.push({ page: current.page, body: text.slice(current.start, match.index).trimEnd() });
+    current = { page: Number(match[1]), start: match.index + match[0].length };
+  }
+  if (current) sections.push({ page: current.page, body: text.slice(current.start).trimEnd() });
+  return sections;
+}
+
+function truncatePdfExcerpt(text: string): string {
+  if (text.length <= MAX_PDF_EXCERPT_BYTES) return text;
+  return `${text.slice(0, MAX_PDF_EXCERPT_BYTES)}\n\n[PDF excerpt truncated to ${MAX_PDF_EXCERPT_BYTES} characters; cite pages to select later pages]`;
+}
+
+function pdfExcerpt(c: CitationRef, text: string): CitationExcerpt {
+  const sections = pdfPageSections(text);
+  if (sections.length === 0) return { ...c, found: true, text: truncatePdfExcerpt(text) };
+  // Explicit `pages` comes from the pin's page hints in the record; a PDF `lines` range is also interpreted as pages
+  // (renderers print page numbers, not source lines) unless `pages` is present.
+  const pageSpec = c.pages ?? (c.lines && /^[\s\d,;\-\u2013\u2014pP.]+$/.test(c.lines) ? c.lines : undefined);
+  const wanted = pageSpec ? parsePdfPages(pageSpec) : [];
+  let selected: PdfPageSection[];
+  if (wanted.length > 0) {
+    const byPage = new Map(sections.map((s) => [s.page, s]));
+    selected = wanted.map((page) => byPage.get(page) ?? { page, body: `[page ${page} not present in the extracted PDF text (available pages 1-${sections.at(-1)?.page ?? 0})]` });
+  } else {
+    selected = sections;
+  }
+  const body = selected.map((s) => `--- Page ${s.page} ---\n${s.body || "[no extractable text on this page]"}`).join("\n\n");
+  return { ...c, found: true, text: truncatePdfExcerpt(body) };
+}
+
+function excerptDecoded(c: CitationRef, decoded: string, forcePdf = false): CitationExcerpt {
+  const pdfOutput = forcePdf || isPdfPath(c.path) || /^--- Page \d+ ---/m.test(decoded) || /^\[PDF /.test(decoded);
+  if (pdfOutput) return pdfExcerpt(c, decoded);
+  const lines = decoded.split("\n");
   if (!c.lines) return { ...c, found: true, text: lines.slice(0, MAX_EXCERPT_LINES).join("\n").slice(0, MAX_EXCERPT_BYTES) };
   const m = /^(\d+)(?:-(\d+))?$/.exec(c.lines);
   if (!m) return { ...c, found: false, text: "", note: `malformed line range ${c.lines}` };
@@ -66,6 +122,27 @@ export function excerpt(c: CitationRef, text: string | null): CitationExcerpt {
   const to = Math.min(lines.length, b + 3, from + MAX_EXCERPT_LINES - 1);
   const body = lines.slice(from - 1, to).map((l, i) => `${from + i}: ${l}`).join("\n").slice(0, MAX_EXCERPT_BYTES);
   return { ...c, found: true, text: body };
+}
+
+/** Slice the cited lines; `found: false` when the file or the range does not exist at the commit. */
+export function excerpt(c: CitationRef, text: string | null): CitationExcerpt {
+  if (text === null) return { ...c, found: false, text: "", note: "path not found at the pinned commit" };
+  // Defense in depth: an undecoded PDF body (magic bytes) is extracted instead of reaching the prompt as garbage.
+  if (looksLikeRawPdfText(text)) return excerptDecoded(c, extractPdfTextFromString(text), true);
+  return excerptDecoded(c, text);
+}
+
+/** Excerpt building that runs PDF extraction in a worker thread (used by fetchExcerpts for raw bodies). */
+export async function excerptAsync(
+  c: CitationRef,
+  text: string | null,
+  opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<CitationExcerpt> {
+  if (text === null) return excerpt(c, text);
+  if (looksLikeRawPdfText(text)) {
+    return excerptDecoded(c, await extractPdfTextFromStringAsync(text, opts), true);
+  }
+  return excerptDecoded(c, text);
 }
 
 const SAFE = /^(?!\.\.?\/)[A-Za-z0-9._-]+\/(?!\.\.?$)[A-Za-z0-9._-]+$/;
@@ -93,8 +170,16 @@ const fetchExcerpts = Effect.fnUntraced(function* (citations: CitationRef[], dep
     }
     return Effect.try({ try: () => rawUrl(c), catch: citationFailureNote }).pipe(
       Effect.flatMap((url) => Cache.get(files, url)),
+      Effect.flatMap((text) => Effect.tryPromise({
+        try: (signal) => excerptAsync(c, text, { signal }),
+        catch: citationFailureNote,
+      })),
+      Effect.timeoutOrElse({
+        duration: Duration.seconds(15),
+        orElse: () => Effect.succeed({ ...c, found: false, text: "", note: "fetch failed: PDF extraction timed out" }),
+      }),
       Effect.match({
-        onSuccess: (text) => excerpt(c, text),
+        onSuccess: (value) => value,
         onFailure: (note) => ({ ...c, found: false, text: "", note }),
       }),
     );

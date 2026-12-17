@@ -615,6 +615,29 @@ fn first_author(r: &RecordFile) -> Option<i64> {
     js::integer(r.get("authors").and_then(|a| a.get(0)))
 }
 
+/// Page numbers mentioned in a PDF pin's `symbol` (`"(pp. 7-8, 12)"`, `"p. 109"`), as a sorted comma-separated list.
+fn page_hints_for_pdf(symbol: &str) -> Option<String> {
+    static HINT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:pp?|pages?)\.?\s*(\d+(?:\s*[-\x{2013}\x{2014}]\s*\d+)?(?:\s*(?:,|and|;)\s*\d+(?:\s*[-\x{2013}\x{2014}]\s*\d+)?)*)").unwrap()
+    });
+    static RANGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)(?:\s*[-\x{2013}\x{2014}]\s*(\d+))?").unwrap());
+    let mut pages = std::collections::BTreeSet::new();
+    for caps in HINT.captures_iter(symbol) {
+        let list = caps[1].to_owned();
+        for m in RANGE.captures_iter(&list) {
+            let Some(a) = m[1].parse::<i64>().ok() else { continue };
+            let b = m.get(2).and_then(|x| x.as_str().parse::<i64>().ok()).unwrap_or(a);
+            if a < 1 || b < a { continue; }
+            for p in a..=b.min(a + 200) {
+                pages.insert(p);
+                if pages.len() >= 200 { break; }
+            }
+            if pages.len() >= 200 { break; }
+        }
+    }
+    (!pages.is_empty()).then(|| pages.into_iter().map(|p| p.to_string()).collect::<Vec<_>>().join(","))
+}
+
 fn citations_for(repo: &RepoContent, r: &RecordFile) -> Vec<Value> {
     let pins: HashMap<&str, &RecordFile> = repo.pins.iter().map(|p| (p.id(), p.as_ref())).collect();
     let (mut seen, mut out) = (HashSet::new(), vec![]);
@@ -635,6 +658,11 @@ fn citations_for(repo: &RepoContent, r: &RecordFile) -> Vec<Value> {
         citation.insert("path".into(), path.into());
         if let Some(lines) = lines {
             citation.insert("lines".into(), lines.into());
+        }
+        if path.to_ascii_lowercase().ends_with(".pdf")
+            && let Some(pages) = text("symbol").and_then(page_hints_for_pdf)
+        {
+            citation.insert("pages".into(), pages.into());
         }
         out.push(citation.into());
     }
@@ -1333,4 +1361,17 @@ pub fn replay_auto_review(ctx: &Ctx, e: &AuditEntry) -> Res<bool> {
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_hints_for_pdf;
+
+    #[test]
+    fn page_hints_extract_page_ranges_from_pdf_symbols() {
+        assert_eq!(page_hints_for_pdf("Section 2.2 H_grind (pp. 7-8, 12), Appendix D.4 (p. 109)"), Some("7,8,12,109".into()));
+        assert_eq!(page_hints_for_pdf("Sections 6.3, 6.6 (pp. 77–78, 82, 85–86)"), Some("77,78,82,85,86".into()));
+        assert_eq!(page_hints_for_pdf("Definition 4.12 and Table 5"), None);
+        assert_eq!(page_hints_for_pdf("Theorem 4.2 and Remark 4.4 (p. 48)"), Some("48".into()));
+    }
 }
