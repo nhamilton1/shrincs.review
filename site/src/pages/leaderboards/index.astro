@@ -16,6 +16,8 @@ import {
   personInfo, policy, pointsOf, reviewerBoard, risingBoard, velocityBoard,
   type MissionBoardKey, type TrackKey, type WindowKey,
 } from "../../lib/data.ts";
+import { MISSION_TIERS, type MissionTier } from "@shrincs/checker";
+import { VELOCITY_FLOOR_DAYS_BY_ITEMS } from "../../lib/leaderboard-telemetry.ts";
 import { prizeCycleFor } from "../../lib/prizes.ts";
 import { blobUrl } from "../../lib/config.ts";
 import { plural } from "../../lib/format.ts";
@@ -68,6 +70,38 @@ const vectorsPay = credit(policy.points.vectors_by_outcome);
 const adapterPay = credit(policy.points.adapter_by_outcome);
 const deliverableCap = credit(policy.points.deliverable_daily_cap);
 const acceptPoolCap = credit(policy.points.accept_review_pool_max_multiples);
+const trivialReviewCredit = credit(policy.points.review_matched_trivial) ?? 50;
+
+// Mission-perimeter multipliers, read from policy/points.yaml so every active tier (including deprioritized 0.05x)
+// appears in the notes with the same value settlement uses.
+const missionMultiplierCopy: Record<MissionTier, { label: string; short: string }> = {
+  "core-protocol": { label: "Spec, Reference & Proofs", short: "Spec & proofs" },
+  "core-consensus": { label: "Core Consensus", short: "Core Consensus" },
+  "core-node": {
+    label: "Core Node P2P, block propagation, network resource monitoring & reference wallet",
+    short: "Core Node P2P/propagation/resource/wallet",
+  },
+  "core-libraries": { label: "Core Ecosystem Libraries", short: "Core Libraries" },
+  "auxiliary-apps": { label: "External Ecosystem", short: "External Ecosystem" },
+  "inventory-only": { label: "inventory-only pins", short: "inventory-only" },
+  "deprioritized": {
+    label: "deprioritized desktop Qt/GUI, generic Bitcoin Core C++ wallet & unpinned non-SHRINCS upstream Core bugs",
+    short: "deprioritized desktop Qt/GUI/generic Core C++ wallet/unpinned Core bugs",
+  },
+};
+const missionMultiplierValues = MISSION_TIERS.flatMap((tier) => {
+  const value = policy.points.mission_multipliers?.[tier];
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? [{ tier, value, text: `${value.toFixed(2)}x`, ...missionMultiplierCopy[tier] }]
+    : [];
+});
+const velocityFloorHours = VELOCITY_FLOOR_DAYS_BY_ITEMS * 24;
+const joinList = (items: string[]) =>
+  items.length <= 1 ? (items[0] ?? "") : `${items.slice(0, -1).join(", ")}${items.length > 2 ? "," : ""} and ${items[items.length - 1]}`;
+const missionMultiplierNote = missionMultiplierValues.length > 0
+  ? `Positive awards scale along the Bitcoin migration critical path: ${joinList(missionMultiplierValues.map((m) => `${m.label} (${m.text})`))}.`
+  : "Positive awards scale along the Bitcoin migration critical path.";
+const missionMultiplierBaseNote = missionMultiplierValues.map((m) => `${m.text} ${m.short}`).join(", ");
 const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
 ---
 <Base title="Leaderboard" scripts={["/js/board-freshness.js"]} description="Who has earned points in the open security review of SHRINCS, and everyone who has taken part.">
@@ -98,7 +132,8 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
     <BoardFreshness />
     <Leaderboard board="overall" window="all" showJoinOnEmpty={false} label="Overall ranking, all time" />
     <p class="note">Points are the sum of a person’s ledger entries (1 point = 100 centipoints), posted after acceptance or decision; negative entries and reversals are included.
-      Joined marks a contributor’s first positive credited contribution with elapsed span, and Velocity reports points per day since joining once at least {VELOCITY_MIN_HOURS} hours have elapsed or {VELOCITY_MIN_ITEMS} credited items have posted (so one lucky hour cannot top the rate).
+      Joined marks a contributor’s first positive non-reversal ledger credit with elapsed span (falling back to their earliest ledger entry when they have none); credited items count distinct event-and-subject pairs with a positive net balance.
+      Velocity reports net points per day since joining once at least {VELOCITY_MIN_HOURS} hours have elapsed or {VELOCITY_MIN_ITEMS} credited items have posted (so one lucky hour cannot top the rate), dividing by at least {velocityFloorHours} hours once {VELOCITY_MIN_ITEMS} items have posted and by at least one day otherwise.
       The track columns split the same points by track. Only tier T1 and above are ranked, and project team accounts listed in <span class="mono">governance/unranked.yaml</span> are omitted from competitive rankings; everyone still gets named credit on each item. The project maintainers, at their sole discretion, reserve the right to withhold any and all prizes.</p>
   </section>
 
@@ -168,7 +203,7 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
         </tbody>
       </table>
     </div>
-    <p class="note">Positive awards scale along the Bitcoin migration critical path: Spec &amp; Core Consensus (1.50x), Core Node P2P, block propagation, network resource monitoring &amp; reference wallet (1.35x), Core Ecosystem Libraries (1.10x), External Ecosystem (0.75x), and inventory-only pins (0.35x). Cross-stratum breadth milestones reward substantive accepted work across multiple layers.</p>
+    <p class="note">{missionMultiplierNote} Cross-stratum breadth milestones reward substantive accepted work across multiple layers.</p>
   </section>
 
   <section aria-labelledby="tracks-h" class="section" data-tracks>
@@ -233,18 +268,24 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
             </tbody>
           </table>
         </div>
-        <p class="note">Amounts are base 1.00x points before mission-perimeter multipliers (1.50x Spec &amp; Core Consensus, 1.35x Core Node P2P/propagation/resource/wallet, 1.10x Core Libraries, 0.75x External Ecosystem, 0.35x inventory-only; +20% on accepted medium+ Bitcoin upgrade blockers).
-          Finders share the award at the verified severity (with repeated Low and Informational micro-findings by the same author on the same target decaying 100% → 50% → 25%; Medium and above never decay; overclaimed severities take 0.85x or 0.70x calibration haircuts) or the refutation penalty at the claimed severity (scaled by mission weight on Core strata, 1.00x floor elsewhere).
+        <p class="note">Amounts are base 1.00x points before mission-perimeter multipliers ({missionMultiplierBaseNote}; +20% on accepted medium+ Bitcoin upgrade blockers).
+          Finders share the accepted award at the verified severity (with repeated Low and Informational micro-findings by the same author on the same target decaying 100% → 50% → 25%; Medium and above never decay; overclaimed severities take 0.85x or 0.70x calibration haircuts). On refutation only the submitter (the first author, tied to the PR author) pays the penalty at the claimed severity (scaled by mission weight on Core strata, 1.00x floor elsewhere); co-authors are never charged. Low and Informational claims closed as trivial are the exception: the finder loses nothing, and each counted trivial review earns a flat {trivialReviewCredit} cp ({formatPoints(trivialReviewCredit)} points) subject to the pair cap, while Medium and higher claims still pay the standard refutation penalty.
           The matching review column uses the verified severity for each counted review supporting an accepted finding{acceptPoolCap !== null && <>, pooled up to {acceptPoolCap}x the base award across counted supporters</>}.
           {duplicateReview !== null && <>A counted review of a duplicate earns <span data-score-duplicate>{formatPoints(duplicateReview)}</span> if it names the same original as the decision. </>}
           If the finding is refuted, a separate pool goes to reviewers whose refutations counted, boosted when fact-checkers overturn false approvals while rubber-stamp reviews on the wrong side lose points.
-          {objectReview !== null && <>A review that matches the outcome of a graph node or deliverable, including a null result or a failed refutation, earns <span data-score-object-review>{formatPoints(objectReview)}</span>{deliverableReview !== null && <> ({formatPoints(deliverableReview)} on test vectors, adapters, explainers and syntheses)</>}{objectRefuteBounty !== null && <>, rising to {formatPoints(objectRefuteBounty)}{deliverableRefuteBounty !== null && <>–{formatPoints(deliverableRefuteBounty)}</>} when fact-checkers disprove a rejected claim while the disproven submission loses points</>}. </>}
+          {objectReview !== null && <>A review that matches the outcome of a graph node or deliverable, including a null result or a failed refutation, earns <span data-score-object-review>{formatPoints(objectReview)}</span>{deliverableReview !== null && <> ({formatPoints(deliverableReview)} on test vectors, adapters, explainers and syntheses)</>}{objectRefuteBounty !== null && <>. Refuting a rejected claim pays a base rate of {formatPoints(objectRefuteBounty)}{deliverableRefuteBounty !== null && <>–{formatPoints(deliverableRefuteBounty)}</>} (graph nodes and graveyard records vs deliverables) before mission-perimeter multipliers (1.00x floor); all counted refuters share one pool capped at the rejected submission's penalty plus mismatched-reviewer penalties and split it equally, so mission weighting, the cap and the number of refuters affect each individual payout, while pair-cap and linked-account rules may withhold a refuter's share without redistributing it. Only the submitter (first author) of the rejected object loses points, never co-authors</>}. </>}
           {nullBase !== null && <>Accepted null results start at {formatPoints(nullBase)} on frontier targets and decay as a target saturates{nullCap !== null && <>, capped at {formatPoints(nullCap)} per UTC day</>}. </>}
           {vectorsPay !== null && adapterPay !== null && <>By-outcome vector sets and cross-test adapters earn {formatPoints(vectorsPay)} and {formatPoints(adapterPay)} base (scaled by mission perimeter{deliverableCap !== null && <> and capped at {formatPoints(deliverableCap)} per UTC day across unleased deliverables</>}). </>}
           {askerCredit !== null && <>When a question or follow-up leads to an accepted finding, the askers who did not author it share <span data-score-question>{formatPoints(askerCredit)}</span> points under Questions. </>}
           Proofs, explainers, syntheses, answers and cross-stratum breadth milestones (verified Low+ findings and deliverables) score too.
           The numbers are read from <a href={blobUrl("policy/points.yaml")}><span class="mono">policy/points.yaml</span></a>.</p>
       </div>
+        <p class="note" data-score-current-rule>
+          Current scoring note: the refuter pool is <span class="mono">min(|submitter penalty| + |mismatched-reviewer penalties|, Q(claimed) × mission-scaled base refute rate + one mission-scaled overturn bonus per overturned false approval)</span>, split equally among counted refuters; shares withheld by the pair cap or a link are not redistributed. The rolling 30-day pair cap allows <span class="mono">{policy.points.pair_cap_per_30d}</span> paid review payouts per reviewer–author pair and checks every listed author, not only the first author.
+        </p>
+        <p class="note" data-score-historical-adr>
+          Historical <a href={blobUrl("docs/adr/1004-quotes-and-points-arithmetic.md")}>ADR 1004</a> points arithmetic instead wrote the pool as <span class="mono">min(|penalty|, Q(claimed) × base_refute_rate)</span> and keyed the pair cap on the finder (<span class="mono">authors[0]</span>); where the two differ, the current policy and settlement rules above apply.
+        </p>
     </section>
   )}
 

@@ -4,7 +4,7 @@
 // Pure SVG geometry + CSS token classes (no inline style attributes, no uppercase transforms, all text >= 13px).
 import { formatPoints, missionBoardMultiplier, policy } from "../lib/data.ts";
 import { blobUrl } from "../lib/config.ts";
-import type { PointsPolicy, Severity } from "@shrincs/checker";
+import { MISSION_TIERS, type MissionTier, type PointsPolicy, type Severity } from "@shrincs/checker";
 
 const pts = policy.points as PointsPolicy;
 const accept = pts.finding_accepted;
@@ -37,28 +37,52 @@ const stage1Rows = severities.map((s, idx) => {
   return { ...s, y: 24 + idx * 25, pos, neg: -(neg), posW, negW };
 });
 
-// Stage 2 horizontal multiplier bars (viewBox 380 x 182): bar origin x = 152, 1.00x = 76px, 1.80x = 137px.
+// Stage 2 horizontal multiplier bars: bar origin x = 152, 1.00x = 76px, one 22px row per active policy multiplier.
 const S2_X0 = 152;
 const S2_UNIT = 76; // pixels per 1.00x
-const invMult = typeof pts.mission_multipliers?.["inventory-only"] === "number" ? pts.mission_multipliers["inventory-only"]! : 0.35;
+const S2_ROW_Y0 = 22;
+const S2_ROW_STEP = 22;
 const hazardMult = typeof pts.upgrade_hazard_bonus?.multiplier === "number" ? pts.upgrade_hazard_bonus.multiplier : 1.2;
 const topMult = missionBoardMultiplier("core-protocol");
 const peakMult = Number((topMult * hazardMult).toFixed(2));
 
-const stage2Rows = [
-  { label: "Spec & proofs", mult: missionBoardMultiplier("core-protocol"), tone: "accent" },
-  { label: "Core consensus", mult: missionBoardMultiplier("core-consensus"), tone: "accent" },
-  { label: "Core node & wallet", mult: missionBoardMultiplier("core-node"), tone: "good" },
-  { label: "Core libraries", mult: missionBoardMultiplier("core-libraries"), tone: "good" },
-  { label: "External ecosystem", mult: missionBoardMultiplier("auxiliary-apps"), tone: "muted" },
-  { label: "Inventory-only pins", mult: invMult, tone: "spent" },
-].map((r, idx) => ({
-  ...r,
-  y: 22 + idx * 22,
-  w: Math.max(6, Math.round(r.mult * S2_UNIT)),
-}));
+const missionTierCopy: Record<MissionTier, { label: string; tone: string }> = {
+  "core-protocol": { label: "Spec & proofs", tone: "accent" },
+  "core-consensus": { label: "Core consensus", tone: "accent" },
+  "core-node": { label: "Core node & wallet", tone: "good" },
+  "core-libraries": { label: "Core libraries", tone: "good" },
+  "auxiliary-apps": { label: "External ecosystem", tone: "muted" },
+  "inventory-only": { label: "Inventory-only pins", tone: "spent" },
+  "deprioritized": { label: "Deprioritized Qt/GUI", tone: "spent" },
+};
+const missionMultipliers = pts.mission_multipliers ?? {};
+const stage2Rows = MISSION_TIERS
+  .flatMap((tier, order) => {
+    const mult = missionMultipliers[tier];
+    return typeof mult === "number" && Number.isFinite(mult) && mult > 0
+      ? [{ tier, ...missionTierCopy[tier], mult, order }]
+      : [];
+  })
+  .sort((a, b) => b.mult - a.mult || a.order - b.order)
+  .map(({ tier, label, tone, mult }, idx) => ({
+    tier,
+    label,
+    tone,
+    mult,
+    y: S2_ROW_Y0 + idx * S2_ROW_STEP,
+    w: Math.max(6, Math.round(mult * S2_UNIT)),
+  }));
+const lowestMultRow = stage2Rows[stage2Rows.length - 1];
+const S2_BLOCKER_Y = S2_ROW_Y0 + stage2Rows.length * S2_ROW_STEP + 2;
+const S2_HEIGHT = S2_BLOCKER_Y + 26;
+const S2_AXIS_END = S2_BLOCKER_Y + 20;
 const s2Ref1x = S2_X0 + S2_UNIT;
 const s2PeakW = Math.round(peakMult * S2_UNIT);
+const s2AriaLabel = `Mission perimeter multipliers from ${(lowestMultRow?.mult ?? 0).toFixed(2)}x ${(lowestMultRow?.label ?? "lowest tier").toLowerCase()} up to ${topMult.toFixed(2)}x consensus and ${peakMult.toFixed(2)}x soft-fork blockers`;
+const multText = (tier: MissionTier) => {
+  const value = missionMultipliers[tier];
+  return typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(2)}x` : "—";
+};
 
 // Stage 3 null-result saturation decay + fact-checking incentives (viewBox 380 x 162).
 const decay = pts.null_result_target_decay ?? [
@@ -79,6 +103,8 @@ const decaySteps = decay.map((d, idx) => {
 });
 
 const nullCap = pts.null_result_daily_cap ?? 600;
+const trivialCredit = typeof pts.review_matched_trivial === "number" ? pts.review_matched_trivial : 50;
+const trivialPts = formatPoints(trivialCredit);
 const delivCapPts = formatPoints(pts.deliverable_daily_cap ?? 2400);
 const poolCap = pts.accept_review_pool_max_multiples ?? 3;
 const adapterPts = formatPoints(pts.adapter_by_outcome ?? 2500);
@@ -109,8 +135,8 @@ const breadthMax = formatPoints(pts.breadth_bonus?.deep_four_strata ?? 1500);
     {/* Stage 1: Asymmetric base outcome & engineering cost */}
     <div class="cb-stage" data-cb-stage="base">
       <h3>1. Base outcome &amp; downside risk</h3>
-      <p class="cb-desc">Points price verified engineering effort and security impact. Unverified claims score 0; disproven claims pay an un-discounted penalty at the claimed severity.</p>
-      <svg class="cb-svg" viewBox="0 0 380 154" role="img" aria-label="Base finding payouts versus refutation penalties across severities">
+      <p class="cb-desc">Points price verified engineering effort and security impact. Unverified claims score 0. On a refuted finding only the submitter (first author) pays the penalty at the claimed severity, except Low and Informational claims closed as trivial; rejected objects likewise charge only their submitter.</p>
+      <svg class="cb-svg" viewBox="0 0 380 154" role="img" aria-label="Base finding payouts versus refutation penalties across severities; only the submitter pays a penalty, with a trivial exception for Low and Informational claims">
         <text x={S1_ZERO - 8} y="13" class="cb-svg-txt cb-svg-muted cb-end">Refuted (−)</text>
         <text x={S1_ZERO + 8} y="13" class="cb-svg-txt cb-svg-muted">Accepted (+)</text>
         <line x1={S1_ZERO} y1="18" x2={S1_ZERO} y2="146" class="cb-axis" />
@@ -127,6 +153,7 @@ const breadthMax = formatPoints(pts.breadth_bonus?.deep_four_strata ?? 1500);
       <ul class="cb-facts">
         <li><span class="cb-k">Deliverables:</span> <span class="mono">Adapter +{adapterPts} · Vectors +{vectorPts} · Synthesis +{topicPts}</span> (cap <span class="mono">{delivCapPts}/d</span>)</li>
         <li><span class="cb-k">Matching review:</span> <span class="mono">+{formatPoints(reviewMatch.informational)} to +{formatPoints(reviewMatch.critical)}</span> (pool <span class="mono">{poolCap}x</span> · overclaim <span class="mono">{haircut}</span>)</li>
+        <li><span class="cb-k">Submitter-only &amp; trivial:</span> Only the submitter (first author) pays a refutation or rejected-object penalty; co-authors share awards only. Low/Info claims closed as trivial cost the finder 0 and pay each counted trivial review <span class="mono">+{trivialPts}</span> ({trivialCredit} cp); Medium+ still pays the standard penalty.</li>
       </ul>
     </div>
 
@@ -134,9 +161,9 @@ const breadthMax = formatPoints(pts.breadth_bonus?.deep_four_strata ?? 1500);
     <div class="cb-stage" data-cb-stage="mission">
       <h3>2. Bitcoin soft-fork critical path</h3>
       <p class="cb-desc">Positive awards scale by proximity to SHRINCS consensus activation, Bitcoin Core P2P relay, resource bounds, and reference wallet safety; refutation penalties scale up on Core strata (1.00x floor).</p>
-      <svg class="cb-svg" viewBox="0 0 380 182" role="img" aria-label="Mission perimeter multipliers from 0.35x inventory-only up to 1.50x consensus and 1.80x soft-fork blockers">
+      <svg class="cb-svg" viewBox={`0 0 380 ${S2_HEIGHT}`} role="img" aria-label={s2AriaLabel}>
         <text x={s2Ref1x} y="13" class="cb-svg-mono cb-svg-muted cb-mid">1.00x base</text>
-        <line x1={s2Ref1x} y1="17" x2={s2Ref1x} y2="176" class="cb-axis-dash" />
+        <line x1={s2Ref1x} y1="17" x2={s2Ref1x} y2={S2_AXIS_END} class="cb-axis-dash" />
         {stage2Rows.map((r) => (
           <g>
             <text x="2" y={r.y + 12} class="cb-svg-txt">{r.label}</text>
@@ -145,14 +172,14 @@ const breadthMax = formatPoints(pts.breadth_bonus?.deep_four_strata ?? 1500);
           </g>
         ))}
         <g>
-          <text x="2" y="166" class="cb-svg-txt cb-svg-accent">Upgrade blocker (med+)</text>
-          <rect x={S2_X0} y="156" width={s2PeakW} height="13" class="cb-bar-blocker" />
-          <text x="378" y="167" class="cb-svg-mono cb-svg-accent cb-end">up to {peakMult.toFixed(2)}x</text>
+          <text x="2" y={S2_BLOCKER_Y + 10} class="cb-svg-txt cb-svg-accent">Upgrade blocker (med+)</text>
+          <rect x={S2_X0} y={S2_BLOCKER_Y} width={s2PeakW} height="13" class="cb-bar-blocker" />
+          <text x="378" y={S2_BLOCKER_Y + 11} class="cb-svg-mono cb-svg-accent cb-end">up to {peakMult.toFixed(2)}x</text>
         </g>
       </svg>
       <ul class="cb-facts">
-        <li><span class="cb-k">Priority 1–2 focus:</span> Consensus &amp; spec (<span class="mono">1.50x</span>), Core P2P/resource/wallet (<span class="mono">1.35x</span>)</li>
-        <li><span class="cb-k">Ecosystem coverage:</span> Core libraries (<span class="mono">1.10x</span>) &amp; external crates (<span class="mono">0.75x</span>) stay well funded</li>
+        <li><span class="cb-k">Priority 1–2 focus:</span> Spec &amp; proofs (<span class="mono">{multText("core-protocol")}</span>), Core consensus (<span class="mono">{multText("core-consensus")}</span>), Core P2P/resource/wallet (<span class="mono">{multText("core-node")}</span>)</li>
+        <li><span class="cb-k">Ecosystem coverage:</span> Core libraries (<span class="mono">{multText("core-libraries")}</span>), external crates (<span class="mono">{multText("auxiliary-apps")}</span>), inventory-only pins (<span class="mono">{multText("inventory-only")}</span>), and deprioritized desktop Qt/GUI (<span class="mono">{multText("deprioritized")}</span>)</li>
       </ul>
     </div>
 
@@ -173,7 +200,7 @@ const breadthMax = formatPoints(pts.breadth_bonus?.deep_four_strata ?? 1500);
         <text x="2" y="85" class="cb-svg-txt">Refute false finding</text>
         <text x="378" y="85" class="cb-svg-mono cb-svg-good cb-end">+{formatPoints(refuteBase.informational)}..+{formatPoints(refuteBase.critical)} (+{formatPoints(overturn.critical)} overturn)</text>
         <text x="2" y="106" class="cb-svg-txt">Disprove bad object</text>
-        <text x="378" y="106" class="cb-svg-mono cb-svg-good cb-end">+{objRefuteMin}..+{objRefuteMax} (author −{objRejectMin}..−{objRejectMax})</text>
+        <text x="378" y="106" class="cb-svg-mono cb-svg-good cb-end">+{objRefuteMin}..+{objRefuteMax} (submitter −{objRejectMin}..−{objRejectMax})</text>
         <text x="2" y="127" class="cb-svg-txt">Wrong / rubber-stamp review</text>
         <text x="378" y="127" class="cb-svg-mono cb-svg-bad cb-end">{formatPoints(reviewMismatch.informational)}..{formatPoints(reviewMismatch.critical)}</text>
         <text x="2" y="148" class="cb-svg-txt">Cross-stratum breadth</text>
@@ -181,6 +208,7 @@ const breadthMax = formatPoints(pts.breadth_bonus?.deep_four_strata ?? 1500);
       </svg>
       <ul class="cb-facts">
         <li><span class="cb-k">Anti-farming guard:</span> Same-target Low/Info decay (<span class="mono">100% → 50% → 25%</span>) · pair cap <span class="mono">{pts.pair_cap_per_30d}/30d</span></li>
+        <li><span class="cb-k">Submitter-only downside:</span> Refuted findings and rejected objects charge only the submitter (first author); co-authors are never charged. Low/Info trivial closures are the exception: finder 0, each counted trivial review <span class="mono">+{trivialPts}</span>.</li>
         <li><span class="cb-k">Breadth across board:</span> Verified Low+ &amp; deliverables up to <span class="mono">+45.00</span> across all 4 strata</li>
       </ul>
     </div>
