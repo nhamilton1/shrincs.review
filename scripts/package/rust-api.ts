@@ -7,7 +7,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { RUST_API_DEFAULT, rustSourceDigest, rustSourceFiles } from "./host.ts";
+import { RUST_API_DEFAULT, RUST_API_DOCKERFILE, rustSourceDigest, rustSourceFiles } from "./host.ts";
 import { sha256Hex } from "./util.ts";
 
 const repoRoot = resolve(import.meta.dirname, "..", "..");
@@ -24,8 +24,9 @@ for (let i = 0; i < args.length; i++) {
 const work = mkdtempSync(join(tmpdir(), "shrincs-rust-api-"));
 try {
   const context = join(work, "context");
-  for (const f of rustSourceFiles(repoRoot).filter((f) => f.startsWith("rust-api/"))) {
-    const to = join(context, f.slice("rust-api/".length));
+  // Keep the repository's layout: the program embeds files outside rust-api/ by relative path (include_str!).
+  for (const f of rustSourceFiles(repoRoot).filter((f) => f !== RUST_API_DOCKERFILE)) {
+    const to = join(context, f);
     mkdirSync(dirname(to), { recursive: true });
     copyFileSync(join(repoRoot, f), to);
   }

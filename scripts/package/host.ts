@@ -99,9 +99,15 @@ export function binaryMark(binary: Buffer, name: string): string | null {
 /** Where rust-api.ts leaves the binary and the packager looks for it. */
 export const RUST_API_DEFAULT = "dist/rust-api/shrincs-api";
 
+/** The Dockerfile of the rust-api build. It shapes the binary, so it counts as a source, but is not copied into the build context. */
+export const RUST_API_DOCKERFILE = "scripts/package/rust-api.Dockerfile";
+
+/** Files outside rust-api/ that the program embeds with include_str!/include_bytes! (checked by package-host.test.ts). */
+export const RUST_API_EMBEDDED_FILES = ["checker/src/pin-citations.json"];
+
 /** The files that cargo reads for the binary, and the build itself. Files that Git does not know yet count too. */
 export function rustSourceFiles(repoRoot: string): string[] {
-  const files = run("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "rust-api/src", "rust-api/Cargo.toml", "rust-api/Cargo.lock", "scripts/package/rust-api.Dockerfile"], repoRoot)
+  const files = run("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "rust-api/src", "rust-api/Cargo.toml", "rust-api/Cargo.lock", RUST_API_DOCKERFILE, ...RUST_API_EMBEDDED_FILES], repoRoot)
     .split("\0").filter((f) => f && existsSync(join(repoRoot, f))).sort();
   if (files.length < 4) throw new Error("rust-api/ is not in this checkout");
   return files;

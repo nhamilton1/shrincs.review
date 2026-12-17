@@ -5,7 +5,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { HEX64, bunFromNpmTarball, litestreamFrom, loadPins, migrationSql, packageHost, rustApiFrom, rustSourceDigest, type HostPins } from "../package/host.ts";
+import { HEX64, RUST_API_DOCKERFILE, bunFromNpmTarball, litestreamFrom, loadPins, migrationSql, packageHost, rustApiFrom, rustSourceDigest, rustSourceFiles, type HostPins } from "../package/host.ts";
 import { createTarGz, readTar } from "../package/tar.ts";
 import { sha256Hex, sha512B64 } from "../package/util.ts";
 
@@ -144,6 +144,24 @@ describe("bin/shrincs-api (ADR 5100)", () => {
     writeFileSync(join(repo, "rust-api/src/new.rs"), "");
     expect(rustSourceDigest(repo)).not.toBe(here);
     await expect(packageHost(o)).rejects.toThrow(/built from other sources/);
+  });
+
+  it("the build context holds every file the program embeds", () => {
+    // rust-api.ts copies rustSourceFiles (minus the Dockerfile) into the Docker context at their repository paths, and cargo
+    // runs in rust-api/. An include_str!/include_bytes! of a file left out builds in CI (cargo in the repository) but not
+    // in the container, which is what broke `bun run package:rust-api` after checker/src/pin-citations.json (#55713).
+    const sources = new Set(rustSourceFiles(repoRoot).filter((f) => f !== RUST_API_DOCKERFILE));
+    const rs = (dir: string): string[] => readdirSync(join(repoRoot, dir), { withFileTypes: true })
+      .flatMap((e) => (e.isDirectory() ? rs(join(dir, e.name)) : e.name.endsWith(".rs") ? [join(dir, e.name)] : []));
+    const embedded: string[] = [];
+    for (const file of rs("rust-api/src")) {
+      for (const m of src(file).matchAll(/include_(?:str|bytes)!\(\s*"([^"]+)"\s*\)/g)) {
+        const target = join(file, "..", m[1]!);
+        embedded.push(target);
+        expect(sources.has(target), `${file} embeds ${target}, which the rust-api build context leaves out`).toBe(true);
+      }
+    }
+    expect(embedded).toContain("checker/src/pin-citations.json");
   });
 
   it("the build pins what shapes the result", () => {
