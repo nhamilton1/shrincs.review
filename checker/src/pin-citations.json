@@ -4396,6 +4396,62 @@
       "blob": "842f23d4d807a96c4f24bd6e2953465a367b57ce"
     },
     {
+      "key": "libshrincs-tutorial",
+      "repo": "SHRINCS/libshrincs",
+      "commit": "0c572e747430af5a4fa7ddd7d3089fdffeb59d7d",
+      "path": "proof/ssprove/lib/sig/kots.v",
+      "blob": "a9a3ed0c7a73517d9d7f1c71b391244062977955"
+    },
+    {
+      "key": "libshrincs-tutorial",
+      "repo": "SHRINCS/libshrincs",
+      "commit": "0c572e747430af5a4fa7ddd7d3089fdffeb59d7d",
+      "path": "proof/ssprove/wots/theorem.v",
+      "blob": "c84002837158b2feee7b0fe0c690f3a62a9b228b"
+    },
+    {
+      "key": "libshrincs-tutorial",
+      "repo": "SHRINCS/libshrincs",
+      "commit": "0c572e747430af5a4fa7ddd7d3089fdffeb59d7d",
+      "path": "proof/ssprove/lib/games/thf.v",
+      "blob": "d5107441abc7dee7a8ee5161ffcd92f2b20a179f"
+    },
+    {
+      "key": "libshrincs-tutorial",
+      "repo": "SHRINCS/libshrincs",
+      "commit": "0c572e747430af5a4fa7ddd7d3089fdffeb59d7d",
+      "path": "proof/ssprove/wots/games.v",
+      "blob": "a99ab09deca10daa2cbae52399d50cb061fca2d5"
+    },
+    {
+      "key": "libshrincs-tutorial",
+      "repo": "SHRINCS/libshrincs",
+      "commit": "0c572e747430af5a4fa7ddd7d3089fdffeb59d7d",
+      "path": "proof/ssprove/lib/games/prf.v",
+      "blob": "f36fbb2288bffc73dff50e96a668f5e8b29f68f2"
+    },
+    {
+      "key": "libshrincs-tutorial",
+      "repo": "SHRINCS/libshrincs",
+      "commit": "0c572e747430af5a4fa7ddd7d3089fdffeb59d7d",
+      "path": "proof/ssprove/lib/games/smtcr.v",
+      "blob": "3c62bb341ce5bd1466370ecd1d0d785f00341e01"
+    },
+    {
+      "key": "libshrincs-tutorial",
+      "repo": "SHRINCS/libshrincs",
+      "commit": "0c572e747430af5a4fa7ddd7d3089fdffeb59d7d",
+      "path": "proof/ssprove/lib/games/stcrp.v",
+      "blob": "96c566304c9393dbb33728eb0cbd54061e92abbf"
+    },
+    {
+      "key": "libshrincs-tutorial",
+      "repo": "SHRINCS/libshrincs",
+      "commit": "0c572e747430af5a4fa7ddd7d3089fdffeb59d7d",
+      "path": "proof/ssprove/lib/games/smpre.v",
+      "blob": "d2223cd0774bc6cc96b76a61b5bbae85ee009d2c"
+    },
+    {
       "key": "libshrincs",
       "repo": "SHRINCS/libshrincs",
       "commit": "e33b4a62a686330f68b043e1c75ff70deeb8db71",
