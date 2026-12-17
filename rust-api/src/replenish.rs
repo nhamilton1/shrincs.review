@@ -214,7 +214,7 @@ fn sourcing_spec(ctx: &Ctx, pol: &ReplenishPolicy, a: &Area, round: i64) -> Synt
         "Read that part in full first. Each question must be one that a person can settle by reading the text or code, by a calculation or by a test, and whose answer would matter to someone who implements or relies on SHRINCS.".into(),
         "Write each question as a plain, self-contained sentence that a SHRINCS implementer can read without knowing anything about this project: name documents, files and functions the way their reader would, and use no project identifiers in the title or the question.".into(),
         known,
-        format!("Records for this part: {id} ({path}), baseline {baseline}. Inspect your work packet's knowledge_context (prior_breaks, prior_holds, graph_nodes) and the MCP tools \"topic_synthesis\" and \"coverage\" with target {id} (plus GET /api/v1/questions) so your questions build on verified invariants and probe unverified specification-conformance or state-transition boundaries.", id = a.id, path = a.path),
+        format!("Records for this part: {id} ({path}), baseline {baseline}. Inspect your work packet's knowledge_context (prior_breaks, prior_holds, graph_nodes) and call the MCP tools \"topic_synthesis\" with {{\"target\": \"{id}\"}} (use \"topic\" only for a TOP-... topic ID or slug) and \"coverage\" with {{\"target\": \"{id}\"}} (plus GET /api/v1/questions) so your questions build on verified invariants and probe unverified specification-conformance or state-transition boundaries.", id = a.id, path = a.path),
         format!("Send each question with POST /api/v1/questions {{\"title\", \"question\", \"why\", \"targets\": [\"{}\", ...], \"lease\": \"<this lease>\"}}. A question that repeats existing work is refused and is not counted or paid. There is no pull request and no file.", a.id),
         format!("The lease ends by itself when {per_task} questions are in. If the part has no more good questions, end it with POST /api/v1/leases/<this lease>/sourcing-done. Follow the section \"When the task asks you to list new questions\" of protocol/templates/lead-research.md."),
     ].join(" ");
@@ -911,6 +911,81 @@ mod tests {
         assert!(scope.contains("Digest input tuples for inputs_merkle_root"), "{scope}");
         assert!(scope.contains(&format!("GRV-000921|{s1}|accepted|")), "{scope}");
         assert!(scope.contains(&format!("GRV-000922|{s2}|accepted|")), "{scope}");
+    }
+
+    #[test]
+    fn sourcing_scope_example_uses_target_json_for_cod_at_mcp_parser() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let policy = loader::load_policy(root).unwrap();
+        let repo = RepoContent {
+            baseline_current: "R0".into(),
+            pins: vec![Arc::new(RecordFile {
+                path: "baseline/R0/PIN-R0-impl-appliedpqc.md".into(),
+                data: json!({ "id": "PIN-R0-impl-appliedpqc", "type": "baseline-pin", "baseline": "R0" }),
+                body: String::new(),
+            })],
+            nodes: vec![Arc::new(RecordFile {
+                path: "graph/code/COD-apqc-wots-tw.md".into(),
+                data: json!({
+                    "id": "COD-apqc-wots-tw", "type": "code-location", "title": "Shared WOTS machinery and WOTS-TW", "summary": "s", "baseline": "R0",
+                    "pins": [{ "pin": "PIN-R0-impl-appliedpqc", "path": "src/wots.rs", "blob": "b".repeat(40), "lines": "10-40" }],
+                    "links": []
+                }),
+                body: String::new(),
+            })],
+            graveyard: vec![Arc::new(RecordFile {
+                path: "graveyard/GRV-000921.md".into(),
+                data: json!({
+                    "id": "GRV-000921", "type": "graveyard", "title": "Invariant check GRV-000921", "summary": "Null result for COD-apqc-wots-tw.",
+                    "authors": [9_500_001], "agent": { "tool": "fixture-agent", "model": "acme/model-1", "autonomy": "supervised", "operator_reviewed": true, "protocol_version": "0.1.0" },
+                    "created": "2026-12-10", "updated": "2026-12-10", "license": "MIT", "kind": "null-result", "subject": "COD-apqc-wots-tw", "reason_code": "claim-survived",
+                    "what_was_tried": "Checked boundary", "where_it_broke": "Held"
+                }),
+                body: "Verified invariant.".into(),
+            })],
+            ..Default::default()
+        };
+        let content = Content { policy: Arc::new(policy), governance: Default::default(), repo: Some(Arc::new(repo)), repo_root: "test".into() };
+        let app = Arc::new(App::new(Box::new(Clock), Box::new(NoOutbound), Box::new(DiskLoader), ApiConfig::default(), ApiSecrets::default(), Flags::default(), content));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+        let pol = replenish_policy(&ctx.policy);
+        let area = Area {
+            id: "COD-apqc-wots-tw".into(), stratum: "core-protocol", label: Some("WOTS-TW".into()),
+            path: "graph/code/COD-apqc-wots-tw.md".into(), pins: vec![], place: "src/wots.rs lines 10-40".into(), existing: vec![], score: 0,
+        };
+        let scope = sourcing_spec(&ctx, &pol, &area, 1).scope.unwrap();
+        let target = r#"{"target": "COD-apqc-wots-tw"}"#;
+        assert!(scope.contains(&format!("\"topic_synthesis\" with {target}")), "{scope}");
+        assert!(scope.contains(&format!("\"coverage\" with {target}")), "{scope}");
+        assert!(!scope.contains(r#""topic": "COD-apqc-wots-tw""#), "{scope}");
+        let generated_arg = |tool: &str| {
+            let needle = format!("\"{tool}\" with ");
+            let rest = scope.split(needle.as_str()).nth(1).expect("tool argument example");
+            let end = rest.find('}').expect("closing brace");
+            rest[..=end].to_owned()
+        };
+        for tool in ["topic_synthesis", "coverage"] {
+            let parsed: Value = serde_json::from_str(&generated_arg(tool)).unwrap();
+            assert_eq!(parsed, json!({ "target": area.id.as_str() }), "{tool}: {scope}");
+        }
+
+        use crate::mcp::tools::{ToolCaller, ToolError, call_tool};
+        let caller = ToolCaller::default();
+        let unknown_topic = call_tool(&ctx, "topic_synthesis", Some(&json!({ "topic": "COD-apqc-wots-tw" })), &caller).unwrap_err();
+        assert!(matches!(unknown_topic, ToolError::InvalidParams(ref m) if m.contains("topic: unknown COD-apqc-wots-tw")), "{unknown_topic:?}");
+        let by_target_text = call_tool(&ctx, "topic_synthesis", Some(&json!({ "target": "COD-apqc-wots-tw" })), &caller).unwrap();
+        let by_target: Value = serde_json::from_str(&by_target_text).unwrap();
+        assert!(by_target.get("covered").is_none(), "{by_target_text}");
+        assert_eq!(by_target["id"], json!("TOP-auto-auxiliary-apps-cod-apqc-wots-tw"), "{by_target_text}");
+        assert!(by_target["anchors"].as_array().is_some_and(|a| a.contains(&json!(area.id.as_str()))), "{by_target_text}");
+        let coverage_text = call_tool(&ctx, "coverage", Some(&json!({ "target": "COD-apqc-wots-tw" })), &caller).unwrap();
+        let coverage: Value = serde_json::from_str(&coverage_text).unwrap();
+        assert_eq!(coverage["target"], json!(area.id.as_str()), "{coverage_text}");
+        assert_eq!(coverage["current_baseline"], json!("R0"), "{coverage_text}");
+        assert_eq!(coverage["reviewed_total"], json!(1), "{coverage_text}");
+        let wrong_coverage_arg = call_tool(&ctx, "coverage", Some(&json!({ "topic": "COD-apqc-wots-tw" })), &caller).unwrap_err();
+        assert!(matches!(wrong_coverage_arg, ToolError::InvalidParams(ref m) if m.contains("topic: unknown argument")), "{wrong_coverage_arg:?}");
     }
 
     #[test]
