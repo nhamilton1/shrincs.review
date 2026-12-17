@@ -148,8 +148,12 @@ export function contentType(path: string): string {
 export const isHtml = (path: string) => /\.html?$/i.test(path);
 /** Astro writes content-hashed bundles under `_astro/`; their names change whenever their bytes do. */
 export const isHashedAsset = (path: string) => path.startsWith("_astro/");
+/** The two unversioned mirrors of protocol/protocol.txt; their URL bytes must change as soon as a release changes them. */
+export const isProtocolMirror = (path: string) => path === "protocol.txt" || path === "swarm/protocol.txt";
 
 export function cacheControl(path: string): string {
+  // Bound mirror staleness to the same 60 s as HTML and the content manifest; publication also invalidates them.
+  if (isProtocolMirror(path)) return "public, max-age=60, must-revalidate";
   if (isHtml(path) || path === "data/content-manifest.json") return "public, max-age=60, must-revalidate";
   if (isHashedAsset(path)) return "public, max-age=31536000, immutable";
   return "public, max-age=300";
@@ -164,6 +168,13 @@ export function htmlPaths(path: string): string[] {
     return [dir, dir.slice(0, -1), p];
   }
   return [p, p.replace(/\.html?$/i, "")];
+}
+
+/** CloudFront paths to purge for a changed or deleted object; unrelated assets keep their cache. */
+export function invalidationPaths(path: string): string[] {
+  if (isHtml(path)) return htmlPaths(path);
+  if (isProtocolMirror(path)) return [`/${path}`];
+  return [];
 }
 
 export function validatePrefix(prefix: string): string {
@@ -328,10 +339,10 @@ function* run(
   const stale = existing.filter((k) => k.startsWith(prefix) && !k.startsWith(reserved) && !Object.hasOwn(next, k.slice(prefix.length)));
   if (stale.length) yield* port(() => deps.store.delete(stale));
 
-  // Snapshot-only refreshes can wait for the 60 s HTML TTL. Avoid purging the whole CDN every ten minutes.
+  // Snapshot-only refreshes can wait for the 60 s HTML and protocol-mirror TTL. Avoid purging the whole CDN every ten minutes.
   const scheduledRefresh = verified.trigger === "schedule" && state?.sha === pointer.sha;
-  const htmlTouched = scheduledRefresh ? [] : [...changed.map((f) => f.path), ...stale.map((k) => k.slice(prefix.length))].filter(isHtml);
-  let paths = [...new Set(htmlTouched.flatMap(htmlPaths))].sort();
+  const touched = scheduledRefresh ? [] : [...changed.map((f) => f.path), ...stale.map((k) => k.slice(prefix.length))];
+  let paths = [...new Set(touched.flatMap(invalidationPaths))].sort();
   if (paths.length > MAX_INVALIDATION_PATHS) paths = ["/*"];
   if (paths.length) {
     // Hash invalidated paths into CallerReference so a retry after partial deletion never hits BatchAlreadyExists.
