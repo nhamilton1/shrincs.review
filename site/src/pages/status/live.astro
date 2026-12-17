@@ -28,6 +28,15 @@ const liveUrlParts = `${config.apiBase}/status/live`.split(/(?<=:\/\/)|(?<=[^:/]
         {" "}<code>{liveUrlParts.map((part, i) => <>{i > 0 && <wbr />}{part}</>)}</code>.
         {" "}Protocol hashes, signing keys and policy limits live on <a href="/status/">Status</a>.
       </p>
+      <p class="note" data-status-health-scope>
+        Component states, mode and pauses cover the Task API's own service (task-api, leasing, content-sync and
+        auto-review, where reported), not the health of <code>shrincs-gate</code> or the merge queue. The failing-PR
+        and intake triage cards come from tracked PR checks and intake, not gate or queue health; ok components do not
+        mean the gate or queue is working. Merge-train mode, holds and batches are published in
+        <a href="/data/api/merge-train/status.json">status.json</a>,
+        <a href="/data/api/merge-train/prs.json">prs.json</a> and
+        <a href="/data/api/merge-train/batches.json">batches.json</a>.
+      </p>
 
       <div class="lv-toolbar" role="region" aria-label="Live polling controls">
         <p class="lv-status-meta">

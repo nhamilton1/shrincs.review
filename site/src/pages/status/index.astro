@@ -80,6 +80,16 @@ const statusUrlParts = `${config.apiBase}/status`.split(/(?<=:\/\/)|(?<=[^:/]\/)
   <section aria-labelledby="service-h">
     <h2 id="service-h">Service</h2>
     <h3 id="comp-h">Components</h3>
+    <p class="note" data-status-health-scope>
+      Component states, mode and pauses cover the Task API's own service (task-api, leasing, content-sync and auto-review,
+      where reported) and operator controls. They do not include the health of <code>shrincs-gate</code> or the merge
+      queue, so a normal mode with no pauses and every component ok does not mean the gate or queue is working.
+      Merge-train mode, holds and batches are published separately in
+      <a href="/data/api/merge-train/status.json">status.json</a>,
+      <a href="/data/api/merge-train/prs.json">prs.json</a> and
+      <a href="/data/api/merge-train/batches.json">batches.json</a>; the
+      <a href="/status/live/#merge-wait-h">live monitor</a> explains what is and is not public.
+    </p>
     {s.components.length === 0 ? <p class="empty">No component reports in this snapshot.</p> : (
       <div class="table-scroll pi-measure" tabindex="0" role="region" aria-label="Components">
         <table data-components>
