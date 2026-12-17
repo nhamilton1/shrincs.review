@@ -922,4 +922,42 @@ describe("Train.cycle (ADR 5098)", () => {
       expect(calls).toEqual(["POST /repos/o/r/pulls/1/reviews", "PATCH /repos/o/r/pulls/1"]);
     });
   });
+
+  it("defers intra-batch follow-up.duplicate collisions without a solo checks.run", async () => {
+    setup([1, 2]);
+    let calls = 0;
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) => Effect.sync(() => {
+          calls++;
+          if (batch.entries.length === 2) {
+            return {
+              ok: false,
+              steps: [{
+                name: "validate" as const,
+                ok: false,
+                code: 1,
+                ms: 1,
+                tail: "error reviews/REV-000002.md: [follow-up.duplicate] follow_ups[0] (LEAD-auto-REV-000002-1) duplicates LEAD-auto-REV-000001-1; link to it in your notes instead",
+              }],
+            };
+          }
+          return passOutcome;
+        }),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2)]), { checks: checksLayer });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r.pushed?.prs).toEqual([1]);
+    expect(r.batch?.dropped).toEqual([]);
+    // Only 2 checks.run calls (initial 2-PR batch + rebuilt 1-PR batch); no solo recheck of PR 2.
+    expect(calls).toBe(2);
+  });
 });

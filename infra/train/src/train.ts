@@ -395,12 +395,18 @@ export const layer = Layer.effect(
       const st = yield* Ref.get(stRef);
       const refreshNowMs = yield* Clock.currentTimeMillis;
       const out = new Map<number, GqlPull>();
-      for (let i = 0; i < numbers.length; i += 50) {
-        const chunk = numbers.slice(i, i + 50);
-        const data = yield* gh.graphql<{ repository: Record<string, GqlPull | null> }>(
-          pullsByNumberQuery(chunk),
-          { owner: cfg.owner, name: cfg.name },
-        );
+      const chunks: number[][] = [];
+      for (let i = 0; i < numbers.length; i += 50) chunks.push(numbers.slice(i, i + 50));
+      const pages = yield* Effect.forEach(
+        chunks,
+        (chunk) =>
+          gh.graphql<{ repository: Record<string, GqlPull | null> }>(
+            pullsByNumberQuery(chunk),
+            { owner: cfg.owner, name: cfg.name },
+          ).pipe(Effect.map((data) => ({ chunk, data }))),
+        { concurrency: 3 },
+      );
+      for (const { chunk, data } of pages) {
         for (const n of chunk) {
           const p = data.repository[`p${n}`];
           if (!p) continue;
@@ -709,10 +715,22 @@ export const layer = Layer.effect(
         }
         const entries = batch.entries.map((e) => e.number);
         if (named.size > 0) {
+          // Index record IDs added by each PR in this batch so intra-batch `[follow-up.duplicate]` collisions can be
+          // deferred without paying a full solo `buildBatch` + `checks.run` per colliding PR.
+          const addedRecordOwner = new Map<string, number>();
+          for (const [p, ownerPr] of added) {
+            const m = /(?:^|\/)((?:GRV|FND|LEAD|REV)-\d+)(?:\/|\.md$)/.exec(p);
+            if (m && !addedRecordOwner.has(m[1]!)) addedRecordOwner.set(m[1]!, ownerPr);
+          }
           // A rule that compares records (a duplicate follow-up, a reused ID) names the later record, whichever PR
           // caused the clash. So a PR named in a batch of several is checked again alone: only one that fails on
           // its own is dropped as `checks-failed`, which closes it. One that passes alone waits for the next cycle.
           for (const [n, why] of named) {
+            const dupMatch = /\[follow-up\.duplicate\].*\bduplicates\s+(?:LEAD-auto-)?((?:GRV|FND|LEAD|REV)-\d+)/.exec(why);
+            if (entries.length > 1 && dupMatch) {
+              const dupOwner = addedRecordOwner.get(dupMatch[1]!);
+              if (dupOwner !== undefined && dupOwner !== n) continue;
+            }
             const cand = pool.find((c) => c.number === n);
             if (entries.length > 1 && cand) {
               t = yield* Clock.currentTimeMillis;
