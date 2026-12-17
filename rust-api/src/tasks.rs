@@ -1679,6 +1679,47 @@ fn pin_ids_of(r: &RecordFile) -> Vec<String> {
     unique_pin_ids(&pins)
 }
 
+fn index_target_record_pins(by_id: &mut HashMap<String, Vec<String>>, wanted: &HashSet<&str>, r: &RecordFile) {
+    if wanted.contains(r.id()) && !by_id.contains_key(r.id()) {
+        by_id.insert(r.id().to_owned(), pin_ids_of(r));
+    }
+}
+
+/// The first record for each wanted ID in repo scan order: baseline pins, nodes, findings, then the other records.
+/// One pass over the corpus serves every follow-up task in an import.
+fn target_pin_index(repo: &RepoContent, wanted: &HashSet<&str>) -> HashMap<String, Vec<String>> {
+    let mut by_id: HashMap<String, Vec<String>> = HashMap::new();
+    if wanted.is_empty() {
+        return by_id;
+    }
+    for p in &repo.pins {
+        if wanted.contains(p.id()) {
+            by_id.insert(p.id().to_owned(), vec![p.id().to_owned()]);
+        }
+    }
+    for r in &repo.nodes {
+        index_target_record_pins(&mut by_id, wanted, r);
+    }
+    for b in &repo.findings {
+        index_target_record_pins(&mut by_id, wanted, &b.finding);
+    }
+    for r in repo.graveyard.iter().chain(&repo.leads).chain(&repo.tasks).chain(&repo.reviews).chain(&repo.decisions).chain(&repo.coverage) {
+        index_target_record_pins(&mut by_id, wanted, r);
+    }
+    by_id
+}
+
+/// Pin IDs cited by one task's targets from the shared index, deduplicated in target order.
+fn target_pin_ids(index: &HashMap<String, Vec<String>>, targets: &[String]) -> Vec<String> {
+    let mut pins = vec![];
+    for t in targets {
+        if let Some(found) = index.get(t) {
+            pins.extend(found.iter().cloned());
+        }
+    }
+    unique_pin_ids(&pins)
+}
+
 /// The synthetic review kinds whose subject is a graph node, a deliverable or a graveyard record (round 1, subject = its ID).
 const OBJECT_REVIEW_KINDS_SQL: &str = "('object-review','statement-check')";
 
@@ -1953,6 +1994,10 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
         "SELECT id, kind, base_state, subject FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject LIKE ? AND subject_round = 1", [&like],
     )?.into_iter().map(|(id, kind, state, subject)| (subject, (id, kind, state))).collect();
 
+    // Resolve every follow-up's target pins from one pass over the corpus, before auto-task selection.
+    let wanted_targets: HashSet<&str> = all.iter().flat_map(|d| d.targets.iter().map(String::as_str)).collect();
+    let target_pins = target_pin_index(repo, &wanted_targets);
+
     let mut metas: HashMap<&str, FollowUpMeta> = HashMap::new();
     let (mut exclude, mut bypass_daily_cap) = (HashSet::new(), HashSet::new());
     for d in all {
@@ -1970,7 +2015,11 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
             bypass_daily_cap.insert(d.id.clone());
         }
         let parent_pins = parent.map(|p| unique_pin_ids(&strings(Some(&parse_json(Some(&p.pins)))))).unwrap_or_default();
-        let pins = if parent_pins.is_empty() { origins.get(d.source.as_str()).map(|o| o.pins.clone()).unwrap_or_default() } else { parent_pins };
+        let inherited_pins = if parent_pins.is_empty() { origins.get(d.source.as_str()).map(|o| o.pins.clone()).unwrap_or_default() } else { parent_pins };
+        // Target pins name the source under review; inherited parent pins stay as context after them.
+        let mut pins = target_pin_ids(&target_pins, &d.targets);
+        pins.extend(inherited_pins);
+        let pins = unique_pin_ids(&pins);
         metas.insert(&d.id, FollowUpMeta { campaign, parent, child_depth: parent_depth + 1, max_depth, pins });
     }
 
