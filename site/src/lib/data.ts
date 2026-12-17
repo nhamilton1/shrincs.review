@@ -1044,9 +1044,11 @@ export function missionBoardOfSubject(subject: string): MissionBoardKey | null {
 }
 
 /** Reversal and reconcile-adjust entries carry the track of the entry they reverse. */
-const ledgerBySeq = new Map(snapshot.ledger.map((e) => [e.seq, e]));
+// Keep the raw snapshot intact, but derive all rankings from the same as-of ledger.
+const rankingLedger = snapshot.ledger.filter((entry) => Date.parse(entry.at) <= NOW.getTime());
+const ledgerBySeq = new Map(rankingLedger.map((e) => [e.seq, e]));
 const ledgerByPerson = new Map<number, typeof snapshot.ledger>();
-for (const e of snapshot.ledger) {
+for (const e of rankingLedger) {
   let list = ledgerByPerson.get(e.person);
   if (!list) {
     list = [];
@@ -1090,7 +1092,7 @@ function noteAgent(id: number, a: { tool?: string; model?: string } | null | und
   declaredAgents.set(id, s);
 }
 for (const n of nodeIndex.values()) for (const a of n.authors) noteAgent(a, n.agent);
-for (const e of snapshot.ledger) noteAgent(e.person, e.agent);
+for (const e of rankingLedger) noteAgent(e.person, e.agent);
 // Only active leases add a claim-time declaration. Records and ledger entries retain credit for completed work.
 for (const l of snapshot.leases) {
   if (l.state === "active") noteAgent(l.holder, l.agent_declared);
@@ -1106,7 +1108,7 @@ export function leaderboard(board: TrackKey | MissionBoardKey | "overall", windo
   const nowMs = NOW.getTime();
   const rows = new Map<number, BoardRow>();
   const byMission = isMissionBoard(board);
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     if (!isInRollingWindow(Date.parse(e.at), nowMs, days)) continue;
     if (board !== "overall") {
       if (byMission) {
@@ -1125,7 +1127,7 @@ export function leaderboard(board: TrackKey | MissionBoardKey | "overall", windo
 }
 
 const pointsByPerson = new Map<number, number>();
-for (const e of snapshot.ledger) pointsByPerson.set(e.person, (pointsByPerson.get(e.person) ?? 0) + e.centipoints);
+for (const e of rankingLedger) pointsByPerson.set(e.person, (pointsByPerson.get(e.person) ?? 0) + e.centipoints);
 export function pointsOf(id: number): number {
   return pointsByPerson.get(id) ?? 0;
 }
@@ -1239,7 +1241,7 @@ export function risingBoard(window: WindowKey): RisingRow[] {
 
   const priorTotals = new Map<number, number>();
   const windowSplits = new Map<number, WorkSplit>();
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     if (!isRanked(e.person)) continue;
     const at = Date.parse(e.at);
     if (at < since) {
@@ -1303,7 +1305,7 @@ export function velocityBoard(window: WindowKey): RisingRow[] {
   const currentOverall = leaderboard("overall", "all");
   const currentRankById = new Map(currentOverall.map((r, i) => [r.id, i + 1]));
   const activeInWindow = new Set<number>();
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     if (isRanked(e.person) && Date.parse(e.at) >= since) activeInWindow.add(e.person);
   }
 
@@ -1570,7 +1572,7 @@ export interface PrizeStandingRow {
 
 export function prizeStandings(startMs: number, endMs: number): PrizeStandingRow[] {
   const byPerson = new Map<number, { entries: number; split: WorkSplit }>();
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     if (!isRanked(e.person)) continue;
     const at = Date.parse(e.at);
     if (!Number.isFinite(at) || !isInPrizeWindow(at, startMs, endMs)) continue;
@@ -1622,7 +1624,7 @@ export interface PrizeFindingCandidate {
   authors: number[];
   verifiedSeverity: Severity;
   findingType: string;
-  missionBoard: MissionBoardKey;
+  missionBoard: MissionBoardKey | null;
   missionShort: string;
   fix: FixStatus;
   awardedCp: number;
@@ -1636,6 +1638,10 @@ const PRIZE_MISSION_ORDER: Record<MissionBoardKey, number> = {
   "core-libraries": 3,
   "auxiliary-apps": 4,
 };
+
+function prizeMissionOrder(board: MissionBoardKey | null): number {
+  return board === null ? Number.MAX_SAFE_INTEGER : PRIZE_MISSION_ORDER[board];
+}
 
 const PRIZE_SEV_ORDER: Record<Severity, number> = {
   critical: 4,
@@ -1654,7 +1660,7 @@ const PRIZE_FIX_ORDER: Record<FixStatus, number> = {
 
 const findingLedgerStats = (() => {
   const map = new Map<string, { cp: number; firstAcceptedAt: string | null }>();
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     const root = resolveRootEntry(e.seq, ledgerBySeq);
     if (!root || root.event !== "finding-accepted" || !root.subject.startsWith("FND-")) continue;
     const cur = map.get(root.subject) ?? { cp: 0, firstAcceptedAt: null };
@@ -1681,7 +1687,7 @@ export function prizeFindingCandidates(startMs: number, endMs: number): PrizeFin
     const atMs = Date.parse(rawDate);
     if (!Number.isFinite(atMs) || !isInPrizeWindow(atMs, startMs, endMs)) continue;
     const verifiedSeverity = o.verified_severity ?? f.claimed_severity;
-    const missionBoard = missionBoardOfSubject(f.id) ?? "core-protocol";
+    const missionBoard = missionBoardOfSubject(f.id);
     out.push({
       id: f.id,
       title: f.title,
@@ -1689,7 +1695,7 @@ export function prizeFindingCandidates(startMs: number, endMs: number): PrizeFin
       verifiedSeverity,
       findingType: f.finding_type,
       missionBoard,
-      missionShort: MISSION_BOARDS[missionBoard].short,
+      missionShort: missionBoard === null ? "Other" : MISSION_BOARDS[missionBoard].short,
       fix: fixStatus(implementerEntriesFor(f.id)),
       awardedCp: stats?.cp ?? 0,
       acceptedAt: rawDate,
@@ -1697,7 +1703,7 @@ export function prizeFindingCandidates(startMs: number, endMs: number): PrizeFin
   }
   return out.sort(
     (a, b) =>
-      PRIZE_MISSION_ORDER[a.missionBoard] - PRIZE_MISSION_ORDER[b.missionBoard] ||
+      prizeMissionOrder(a.missionBoard) - prizeMissionOrder(b.missionBoard) ||
       PRIZE_FIX_ORDER[b.fix] - PRIZE_FIX_ORDER[a.fix] ||
       PRIZE_SEV_ORDER[b.verifiedSeverity] - PRIZE_SEV_ORDER[a.verifiedSeverity] ||
       b.awardedCp - a.awardedCp ||

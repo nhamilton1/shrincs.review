@@ -39,9 +39,9 @@ export function rollingWindowSinceMs(nowMs: number, days: number | null): number
   return days === null ? -Infinity : nowMs - days * 86_400_000;
 }
 
-/** Whether a ledger timestamp falls inside the rolling window ending at nowMs. */
+/** Whether a ledger timestamp falls inside the inclusive rolling window [sinceMs, nowMs]. */
 export function isInRollingWindow(atMs: number, nowMs: number, days: number | null): boolean {
-  return atMs >= rollingWindowSinceMs(nowMs, days);
+  return atMs >= rollingWindowSinceMs(nowMs, days) && atMs <= nowMs;
 }
 
 /** Whether a ledger timestamp falls inside the fixed half-open prize week [startMs, endMs). */
