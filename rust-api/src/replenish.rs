@@ -14,7 +14,7 @@ use crate::{
         follow_ups::{follow_up_leads, follow_up_policy, similar},
         knowledge_web::{BuildAtlasOptions, DigestShardPlan, KnowledgeAtlas, WebRecordInput, build_knowledge_atlas, compute_inputs_merkle_root, plan_digest_shards, record_content_sha256},
         model::{RecordFile, RepoContent},
-        replenish::{Area, AreaMention, ReplenishPolicy, batch_pay, pick_area, plain_question_issue, rank_areas, replenish_policy, sourcing_tasks_needed},
+        replenish::{Area, AreaMention, ReplenishPolicy, SourcingLeaseHistory, batch_pay, pick_area, plain_question_issue, rank_areas, replenish_policy, sourcing_lease_blocks_area, sourcing_tasks_needed},
     },
     context::Ctx, controls::paused_scopes, db::Args, js, ops::{LedgerInput, post_ledger},
     tasks::{
@@ -77,7 +77,15 @@ pub fn sourcing_progress(ctx: &Ctx, lease: &str) -> Res<Vec<String>> {
     ctx.db.all("SELECT at FROM implementer_entries WHERE kind = 'question' AND subject = ?", [format!("{SOURCED_SUBJECT_PREFIX}{lease}")])
 }
 
-/// Why this person cannot take a sourcing task now: their caps on holding several and per day.
+crate::row! {
+    /// An ended sourcing lease of the caller on the same `<area>#sourcing` scope and baseline as the target task.
+    struct SourcingCooldownLease {
+        holder: i64, subject: String, baseline: String, state: String, release_reason: Option<String>, ended_at: Option<String>,
+    }
+}
+
+/// Why this person cannot take a sourcing task now: their caps on holding several and per day, and the per-area
+/// cooldown after they completed (fulfilled) or released an already-reported sourcing lease on the same scope.
 pub fn sourcing_refusal(ctx: &Ctx, person: i64, t: &TaskRow) -> Res<Option<&'static str>> {
     if !is_sourcing(t) {
         return Ok(None);
@@ -92,6 +100,27 @@ pub fn sourcing_refusal(ctx: &Ctx, person: i64, t: &TaskRow) -> Res<Option<&'sta
     }
     if count("substr(l.issued_at, 1, 10)", &ctx.now_iso()[..10])? as f64 >= pol.per_person_tasks_per_day {
         return Ok(Some("sourcing:daily-cap"));
+    }
+    if pol.per_person_area_cooldown_hours.is_finite() && pol.per_person_area_cooldown_hours > 0.0 {
+        let Some(subject) = t.subject.as_deref() else { return Ok(None) };
+        let leases = ctx.db.all::<SourcingCooldownLease>(
+            "SELECT l.holder, pt.subject, pt.baseline, l.state, l.release_reason, l.ended_at FROM leases l JOIN tasks pt ON pt.id = l.task
+             WHERE l.holder = ? AND pt.kind = 'lead-research' AND pt.synthetic = 1 AND pt.subject = ? AND pt.baseline = ?
+               AND l.state IN ('fulfilled', 'released')",
+            params![person, subject, t.baseline],
+        )?;
+        let now = ctx.now() as f64;
+        let blocked = leases.into_iter().any(|l| sourcing_lease_blocks_area(
+            &pol,
+            &SourcingLeaseHistory {
+                holder: l.holder, subject: l.subject, baseline: l.baseline, state: l.state, release_reason: l.release_reason,
+                ended_at_ms: l.ended_at.as_deref().and_then(js::parse_date).map(|ms| ms as f64),
+            },
+            person, subject, &t.baseline, now,
+        ));
+        if blocked {
+            return Ok(Some("sourcing:area-cooldown"));
+        }
     }
     Ok(None)
 }

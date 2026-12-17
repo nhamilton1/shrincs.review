@@ -75,17 +75,23 @@ repeats.
 - **How a lease ends.** By itself when `questions_per_task` questions are accepted under the task: the lease is
   fulfilled and the task closed (`sourcing-complete`). Or the holder calls `POST /api/v1/leases/:id/sourcing-done`
   when the part has no more good questions: with at least one question accepted the lease is fulfilled, the task
-  closed (`sourcing-exhausted`) and the part not chosen again; with none the call is refused and the holder releases
-  the lease, so someone else can try the part **[design choice]**. A task that `close_after_declined` (2) different
-  people released with nothing accepted and the reason `already-reported`, `premise-doubtful` or `out-of-scope` is
-  closed the same way, so it is not handed from person to person. A lease that expires or is released leaves the
-  task open; the next holder gets what is left of the batch (the count is per task, not per lease). An accepted
-  question counts as progress for the stuck-lease rule.
+  closed (`sourcing-exhausted`) and the part exhausted; with none the call is refused and the holder releases the
+  lease, so someone else can try the part **[design choice]**. With `recycle_productive_areas` off an exhausted part
+  is not chosen again; with it on (dispatch-15) a part whose latest round accepted at least one question stays
+  eligible for later rounds, and only zero-question parts stay exhausted. In either case the contributor who
+  fulfilled a sourcing lease, or released one as `already-reported`, is not offered or assigned the same
+  `<part>#sourcing` scope on the same baseline for `per_person_area_cooldown_hours` (24), so they get a fresh part
+  while someone else can claim the next round; a baseline change lets them revisit it. A task that
+  `close_after_declined` (2) different people released with nothing accepted and the reason `already-reported`,
+  `premise-doubtful` or `out-of-scope` is closed the same way, so it is not handed from person to person. A lease
+  that expires or is released leaves the task open; the next holder gets what is left of the batch (the count is
+  per task, not per lease). An accepted question counts as progress for the stuck-lease rule.
 - **Limits per person.** One person holds at most `per_person_concurrent` (1) sourcing leases at once and takes at
   most `per_person_tasks_per_day` (5) per UTC day **[design choice: the daily limit; a concurrent limit alone lets one
   account take the tasks one after another]**. Both are checked where every lease is checked (`eligibleFor`), so
-  next-task skips the task and a claim is refused (`sourcing:concurrent-cap`, `sourcing:daily-cap`). The same person
-  may still answer other people's questions.
+  next-task skips the task and a claim is refused (`sourcing:concurrent-cap`, `sourcing:daily-cap`). The per-area
+  cooldown is checked in the same place (`sourcing:area-cooldown`). The same person may still answer other people's
+  questions.
 - **Rank.** `priority` 96 puts a sourcing task ahead of the remaining questions (92, 95) in the directed class
   **[design choice]**: at the low-water mark there are still some hundreds of questions, and a lower priority would
   start the refill only when a caller has none left.
@@ -117,6 +123,7 @@ replenish:
   max_open_sourcing_tasks: 20
   per_person_concurrent: 1
   per_person_tasks_per_day: 5
+  per_person_area_cooldown_hours: 24
   priority: 96
   area_pool: 12
   area_kinds: [SPC, COD]

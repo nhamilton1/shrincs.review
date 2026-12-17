@@ -2,7 +2,8 @@
 // rust-api/tests/replay.
 import { describe, expect, it } from "vitest";
 import {
-  DEFAULT_REPLENISH_POLICY, areaLabel, batchPay, pickArea, plainQuestionIssue, rankAreas, replenishPolicy, sourcingTasksNeeded, type ReplenishPolicy,
+  DEFAULT_REPLENISH_POLICY, HOUR_MS, areaLabel, batchPay, pickArea, plainQuestionIssue, rankAreas, replenishPolicy,
+  sourcingLeaseBlocksArea, sourcingTasksNeeded, type ReplenishPolicy, type SourcingLeaseHistory,
 } from "../src/replenish.ts";
 import type { CommonFrontMatter, PinFrontMatter } from "../src/model.ts";
 import type { Policy } from "../src/policy.ts";
@@ -15,7 +16,7 @@ describe("replenish policy", () => {
     expect(policy.dispatch.version).toBe("dispatch-15");
     expect(replenishPolicy(policy)).toEqual({
       enabled: true, low_water: 500, target: 2000, questions_per_task: 25, max_open_sourcing_tasks: 20, per_person_concurrent: 1,
-      per_person_tasks_per_day: 10, priority: 96, area_pool: 12, area_kinds: ["SPC", "COD", "IMP", "CON"], min_area_lines: 5,
+      per_person_tasks_per_day: 10, per_person_area_cooldown_hours: 24, priority: 96, area_pool: 12, area_kinds: ["SPC", "COD", "IMP", "CON"], min_area_lines: 5,
       close_after_declined: 2, check_interval_seconds: 60, recycle_productive_areas: true,
       excluded_pin_keys: [
         "impl-rue", "impl-chialisp", "net-explorer", "rel-golf", "rel-camus", "rel-ff",
@@ -34,6 +35,40 @@ describe("replenish policy", () => {
     expect(replenishPolicy(without)).toEqual(DEFAULT_REPLENISH_POLICY);
     expect(replenishPolicy(without).enabled).toBe(false);
     expect(replenishPolicy({ dispatch: { version: "x", replenish: { enabled: "yes", low_water: 5 } } } as unknown as Policy)).toMatchObject({ enabled: false, low_water: 5, target: 1000 });
+  });
+  it("defaults the per-person area cooldown to 24 hours when omitted or malformed, and keeps explicit values including off", () => {
+    const read = (replenish: unknown) => replenishPolicy({ dispatch: { version: "x", replenish } } as unknown as Policy).per_person_area_cooldown_hours;
+    expect(read({})).toBe(24);
+    expect(read({ per_person_area_cooldown_hours: 6 })).toBe(6);
+    expect(read({ per_person_area_cooldown_hours: 0 })).toBe(0);
+    expect(read({ per_person_area_cooldown_hours: -1 })).toBe(-1);
+    expect(read({ per_person_area_cooldown_hours: "6" })).toBe(24);
+    expect(read({ per_person_area_cooldown_hours: null })).toBe(24);
+  });
+});
+
+describe("sourcingLeaseBlocksArea", () => {
+  const pol = { per_person_area_cooldown_hours: 24 };
+  const t0 = 1_797_300_000_000;
+  const target = "SPC-a#sourcing";
+  const lease = (over: Partial<SourcingLeaseHistory> = {}): SourcingLeaseHistory => ({
+    holder: 1, subject: target, baseline: "R0", state: "fulfilled", release_reason: null, ended_at_ms: t0, ...over,
+  });
+  it("keeps the same contributor off the just-completed scope while another contributor can claim round 2", () => {
+    expect(sourcingLeaseBlocksArea(pol, lease(), 1, target, "R0", t0 + HOUR_MS)).toBe(true);
+    expect(sourcingLeaseBlocksArea(pol, lease(), 2, target, "R0", t0 + HOUR_MS)).toBe(false);
+  });
+  it("also cools down an already-reported release but not other release reasons", () => {
+    expect(sourcingLeaseBlocksArea(pol, lease({ state: "released", release_reason: "already-reported" }), 1, target, "R0", t0 + HOUR_MS)).toBe(true);
+    expect(sourcingLeaseBlocksArea(pol, lease({ state: "released", release_reason: "out-of-scope" }), 1, target, "R0", t0 + HOUR_MS)).toBe(false);
+  });
+  it("allows a revisit once the cooldown expires, after a baseline change, or when the cooldown is off", () => {
+    expect(sourcingLeaseBlocksArea(pol, lease(), 1, target, "R0", t0 + HOUR_MS)).toBe(true);
+    expect(sourcingLeaseBlocksArea(pol, lease(), 1, target, "R0", t0 + 24 * HOUR_MS)).toBe(false);
+    expect(sourcingLeaseBlocksArea(pol, lease(), 1, target, "R1", t0 + HOUR_MS)).toBe(false);
+    expect(sourcingLeaseBlocksArea(pol, lease({ subject: "SPC-b#sourcing" }), 1, target, "R0", t0 + HOUR_MS)).toBe(false);
+    expect(sourcingLeaseBlocksArea({ per_person_area_cooldown_hours: 0 }, lease(), 1, target, "R0", t0 + HOUR_MS)).toBe(false);
+    expect(sourcingLeaseBlocksArea(pol, lease({ ended_at_ms: null }), 1, target, "R0", t0 + HOUR_MS)).toBe(false);
   });
 });
 

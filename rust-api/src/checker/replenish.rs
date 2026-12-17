@@ -34,6 +34,9 @@ pub struct ReplenishPolicy {
     /// Sourcing leases one person may take per UTC day.
     #[serde(serialize_with = "js::serialize_num")]
     pub per_person_tasks_per_day: f64,
+    /// Hours after a completed or already-reported sourcing lease before the same contributor may take that part again on the same baseline. 0 turns it off.
+    #[serde(serialize_with = "js::serialize_num")]
+    pub per_person_area_cooldown_hours: f64,
     /// Claim-order priority of a sourcing task.
     #[serde(serialize_with = "js::serialize_num")]
     pub priority: f64,
@@ -69,9 +72,11 @@ pub fn replenish_policy(policy: &Policy) -> ReplenishPolicy {
     let n = |k, default: f64| policy.num(&key(k)).unwrap_or(default);
     let texts = |k| policy.strings(&key(k)).into_iter().filter(|s| !s.is_empty()).collect();
     let kinds = policy.at(&key("area_kinds")).and_then(|v| crate::util::string_array(Some(v)));
+    let cooldown = policy.num(&key("per_person_area_cooldown_hours")).filter(|v| v.is_finite()).unwrap_or(24.0);
     ReplenishPolicy {
         enabled: policy.on(&key("enabled")), low_water: n("low_water", 300.0), target: n("target", 1000.0), questions_per_task: n("questions_per_task", 50.0),
         max_open_sourcing_tasks: n("max_open_sourcing_tasks", 20.0), per_person_concurrent: n("per_person_concurrent", 1.0), per_person_tasks_per_day: n("per_person_tasks_per_day", 5.0),
+        per_person_area_cooldown_hours: cooldown,
         priority: n("priority", 96.0), area_pool: n("area_pool", 12.0), area_kinds: kinds.unwrap_or_else(|| vec!["SPC".into(), "COD".into()]), min_area_lines: n("min_area_lines", 20.0),
         close_after_declined: n("close_after_declined", 2.0), check_interval_seconds: n("check_interval_seconds", 60.0), recycle_productive_areas: policy.on(&key("recycle_productive_areas")),
         stratum_weights: stratum_weights(policy.at(&key("stratum_weights"))), excluded_pin_keys: texts("excluded_pin_keys"), excluded_path_prefixes: texts("excluded_path_prefixes"),
@@ -273,6 +278,32 @@ pub fn pick_area<'a>(ranked: &'a [Area], exclude: &HashSet<String>, pool_size: f
     Some(scoped[((u * scoped.len() as f64) as usize).min(scoped.len() - 1)])
 }
 
+pub const HOUR_MS: f64 = 3_600_000.0;
+
+/// The end of one sourcing lease the per-person area cooldown looks at.
+#[derive(Clone, Debug)]
+pub struct SourcingLeaseHistory {
+    pub holder: i64,
+    pub subject: String,
+    pub baseline: String,
+    pub state: String,
+    pub release_reason: Option<String>,
+    /// End time in milliseconds since the epoch, when known.
+    pub ended_at_ms: Option<f64>,
+}
+
+/// Whether `lease` blocks `person` from the target `<area>#sourcing` scope on the same baseline at `now_ms`: a
+/// fulfilled lease (batch complete or sourcing-done) or an already-reported release inside
+/// `per_person_area_cooldown_hours`.
+pub fn sourcing_lease_blocks_area(pol: &ReplenishPolicy, lease: &SourcingLeaseHistory, person: i64, target_subject: &str, target_baseline: &str, now_ms: f64) -> bool {
+    let hours = pol.per_person_area_cooldown_hours;
+    if !hours.is_finite() || hours <= 0.0 || lease.holder != person || lease.subject != target_subject || lease.baseline != target_baseline {
+        return false;
+    }
+    let ended = lease.state == "fulfilled" || (lease.state == "released" && lease.release_reason.as_deref() == Some("already-reported"));
+    ended && lease.ended_at_ms.is_some_and(|at| at.is_finite() && at + hours * HOUR_MS > now_ms)
+}
+
 const SOURCED_TITLE_MIN_WORDS: usize = 3;
 const SOURCED_QUESTION_MIN_WORDS: usize = 8;
 
@@ -314,6 +345,30 @@ pub fn batch_pay(full: f64, per_task: f64, accepted: f64) -> f64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn area_cooldown_policy_and_scope_check() {
+        let policy = |replenish: Value| Policy(json!({ "dispatch": { "replenish": replenish } }));
+        assert_eq!(replenish_policy(&policy(json!({}))).per_person_area_cooldown_hours, 24.0);
+        assert_eq!(replenish_policy(&policy(json!({ "per_person_area_cooldown_hours": 6 }))).per_person_area_cooldown_hours, 6.0);
+        assert_eq!(replenish_policy(&policy(json!({ "per_person_area_cooldown_hours": "6" }))).per_person_area_cooldown_hours, 24.0);
+        assert_eq!(replenish_policy(&policy(json!({ "per_person_area_cooldown_hours": 0 }))).per_person_area_cooldown_hours, 0.0);
+
+        let pol = replenish_policy(&policy(json!({ "enabled": true })));
+        let t0 = 1_797_300_000_000.0;
+        let lease = |holder, subject: &str, baseline: &str, state: &str, release_reason: Option<&str>| SourcingLeaseHistory {
+            holder, subject: subject.into(), baseline: baseline.into(), state: state.into(), release_reason: release_reason.map(str::to_owned), ended_at_ms: Some(t0),
+        };
+        let target = "SPC-a#sourcing";
+        assert!(sourcing_lease_blocks_area(&pol, &lease(1, target, "R0", "fulfilled", None), 1, target, "R0", t0 + HOUR_MS));
+        assert!(sourcing_lease_blocks_area(&pol, &lease(1, target, "R0", "released", Some("already-reported")), 1, target, "R0", t0 + HOUR_MS));
+        assert!(!sourcing_lease_blocks_area(&pol, &lease(1, target, "R0", "fulfilled", None), 2, target, "R0", t0 + HOUR_MS), "another contributor can claim round 2");
+        assert!(!sourcing_lease_blocks_area(&pol, &lease(1, target, "R0", "fulfilled", None), 1, target, "R0", t0 + 24.0 * HOUR_MS), "cooldown expired");
+        assert!(!sourcing_lease_blocks_area(&pol, &lease(1, target, "R0", "fulfilled", None), 1, target, "R1", t0 + HOUR_MS), "baseline changed");
+        assert!(!sourcing_lease_blocks_area(&pol, &lease(1, target, "R0", "released", Some("out-of-scope")), 1, target, "R0", t0 + HOUR_MS));
+        assert!(!sourcing_lease_blocks_area(&pol, &lease(1, "SPC-b#sourcing", "R0", "fulfilled", None), 1, target, "R0", t0 + HOUR_MS));
+        assert!(!sourcing_lease_blocks_area(&ReplenishPolicy { per_person_area_cooldown_hours: 0.0, ..pol.clone() }, &lease(1, target, "R0", "fulfilled", None), 1, target, "R0", t0 + HOUR_MS));
+    }
 
     #[test]
     fn lines_and_labels() {

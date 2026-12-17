@@ -23,6 +23,8 @@ export interface ReplenishPolicy {
   per_person_concurrent: number;
   /** Sourcing leases one person may take per UTC day. */
   per_person_tasks_per_day: number;
+  /** Hours after a completed or already-reported sourcing lease before the same contributor may take that part again on the same baseline. 0 turns it off. */
+  per_person_area_cooldown_hours: number;
   /** Claim-order priority of a sourcing task. */
   priority: number;
   /** The part is chosen at random among this many of the least explored (ties with the last one included). */
@@ -47,7 +49,7 @@ export interface ReplenishPolicy {
 
 export const DEFAULT_REPLENISH_POLICY: ReplenishPolicy = {
   enabled: false, low_water: 300, target: 1000, questions_per_task: 50, max_open_sourcing_tasks: 20, per_person_concurrent: 1,
-  per_person_tasks_per_day: 5, priority: 96, area_pool: 12, area_kinds: ["SPC", "COD"], min_area_lines: 20, close_after_declined: 2, check_interval_seconds: 60,
+  per_person_tasks_per_day: 5, per_person_area_cooldown_hours: 24, priority: 96, area_pool: 12, area_kinds: ["SPC", "COD"], min_area_lines: 20, close_after_declined: 2, check_interval_seconds: 60,
   recycle_productive_areas: false,
 };
 
@@ -63,6 +65,9 @@ export function replenishPolicy(policy: Policy): ReplenishPolicy {
   delete out.excluded_path_prefixes;
   out.enabled = raw?.enabled === true;
   out.recycle_productive_areas = raw?.recycle_productive_areas === true;
+  if (typeof out.per_person_area_cooldown_hours !== "number" || !Number.isFinite(out.per_person_area_cooldown_hours)) {
+    out.per_person_area_cooldown_hours = DEFAULT_REPLENISH_POLICY.per_person_area_cooldown_hours;
+  }
   if (!Array.isArray(out.area_kinds) || !out.area_kinds.every((k) => typeof k === "string")) out.area_kinds = DEFAULT_REPLENISH_POLICY.area_kinds;
   if (raw?.stratum_weights && typeof raw.stratum_weights === "object" && !Array.isArray(raw.stratum_weights)) {
     const clean: Partial<Record<Stratum, number>> = {};
@@ -297,6 +302,40 @@ export function pickArea(
   const cutoff = areaScore(scoped[Math.min(Math.max(1, poolSize), scoped.length) - 1] as Area);
   const pool = scoped.filter((a) => areaScore(a) <= cutoff);
   return pool[Math.min(pool.length - 1, Math.floor(u * pool.length))] as Area;
+}
+
+export const HOUR_MS = 3_600_000;
+
+/** The end of one sourcing lease the per-person area cooldown looks at. */
+export interface SourcingLeaseHistory {
+  holder: number;
+  subject: string;
+  baseline: string;
+  state: string;
+  release_reason?: string | null;
+  /** End time in milliseconds since the epoch, or null when unknown. */
+  ended_at_ms?: number | null;
+}
+
+/**
+ * Whether `lease` blocks `person` from the target `<area>#sourcing` scope on the same baseline at `nowMs`: a fulfilled
+ * lease (batch complete or sourcing-done) or an already-reported release inside `per_person_area_cooldown_hours`.
+ */
+export function sourcingLeaseBlocksArea(
+  pol: Pick<ReplenishPolicy, "per_person_area_cooldown_hours">,
+  lease: SourcingLeaseHistory,
+  person: number,
+  targetSubject: string,
+  targetBaseline: string,
+  nowMs: number,
+): boolean {
+  const hours = pol.per_person_area_cooldown_hours;
+  if (!Number.isFinite(hours) || hours <= 0) return false;
+  if (lease.holder !== person || lease.subject !== targetSubject || lease.baseline !== targetBaseline) return false;
+  const ended = lease.state === "fulfilled" || (lease.state === "released" && lease.release_reason === "already-reported");
+  const at = lease.ended_at_ms;
+  if (!ended || typeof at !== "number" || !Number.isFinite(at)) return false;
+  return at + hours * HOUR_MS > nowMs;
 }
 
 /** Project identifiers a reader outside the project cannot resolve. They belong in `targets`, not in the sentence. */

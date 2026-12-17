@@ -37,7 +37,7 @@ describe("the shipped policy", () => {
     });
     expect(replenishPolicy(policy)).toMatchObject({
       enabled: true, low_water: 500, target: 2000, questions_per_task: 25, max_open_sourcing_tasks: 20, per_person_concurrent: 1, per_person_tasks_per_day: 10,
-      area_kinds: ["SPC", "COD", "IMP", "CON"], min_area_lines: 5, recycle_productive_areas: true,
+      per_person_area_cooldown_hours: 24, area_kinds: ["SPC", "COD", "IMP", "CON"], min_area_lines: 5, recycle_productive_areas: true,
     });
     expect(policy.points).toMatchObject({ version: "points-11", question_batch_full: 125 });
   });
