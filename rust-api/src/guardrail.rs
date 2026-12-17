@@ -236,7 +236,7 @@ pub fn settle_guardrail_release(ctx: &Ctx, l: &LeaseRow, request_id: &str) -> Re
     if ctx.db.count("SELECT COUNT(*) AS n FROM ledger WHERE person = ? AND event = ? AND at >= ?", params![l.holder, GUARDRAIL_EVENT, day])? as f64 >= pol.pay_per_person_per_day {
         return unpaid("daily-cap");
     }
-    let entry = LedgerInput { person: l.holder, centipoints: pol.centipoints, event: GUARDRAIL_EVENT.into(), subject: l.id.clone(), agent: parse_json(Some(&l.agent)) };
+    let entry = LedgerInput { person: l.holder, centipoints: pol.centipoints, event: GUARDRAIL_EVENT.into(), subject: l.id.clone(), agent: parse_json(Some(&l.agent)), reversal_reason: None };
     post_ledger(ctx, &entry, "system:dispatcher", request_id, None)?;
     Ok(GuardrailSettlement { paid: pol.centipoints, unpaid: None })
 }

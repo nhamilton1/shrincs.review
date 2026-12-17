@@ -142,6 +142,11 @@ fn a_digest_repost_after_a_refresh_keeps_its_first_agent() {
     import_repo(&ctx, "r1", "system:import", Some(repo_with(&root, None, &reviews)), true).unwrap();
     let take_back = rows().into_iter().find(|r| r.6 == Some(first.0)).unwrap();
     assert_eq!(take_back.5, first.5);
+    let reason: Option<String> = ctx.db.get("SELECT reversal_reason FROM ledger WHERE seq = ?", [take_back.0]).unwrap().unwrap();
+    assert_eq!(
+        reason.as_deref(),
+        Some(format!("Record {DIGEST} is no longer on main (was paying web-digest-accepted)").as_str())
+    );
 
     // An earlier buggy settlement already re-posted the refreshed agent (as seq 169391 did).
     post_ledger(&ctx, &LedgerInput {
@@ -150,6 +155,7 @@ fn a_digest_repost_after_a_refresh_keeps_its_first_agent() {
         event: "web-digest-accepted".into(),
         subject: DIGEST.into(),
         agent: refresher.clone(),
+        reversal_reason: None,
     }, "system:settle", "historical-repost", None).unwrap();
     let refreshed = repo_with(&root, Some(digest(refresher.clone())), &reviews);
     let before_refresh_import = rows().last().unwrap().0;

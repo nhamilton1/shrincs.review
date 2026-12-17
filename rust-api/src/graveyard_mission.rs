@@ -828,7 +828,7 @@ fn settle_verdict(ctx: &Ctx, v: &ParsedVerdict, grv: &GraveyardById, cp: f64, no
     ctx.db.run("UPDATE graveyard_mission_leases SET state = 'fulfilled', ended_at = ? WHERE id = ?", [now, &l.id])?;
     let mut paid = 0.0;
     if cp > 0.0 && !posted(ctx, SCHNITZEL_ID, MISSION_CHECK_EVENT, &item.grv_id)? {
-        let entry = LedgerInput { person: SCHNITZEL_ID, centipoints: cp, event: MISSION_CHECK_EVENT.into(), subject: item.grv_id.clone(), agent };
+        let entry = LedgerInput { person: SCHNITZEL_ID, centipoints: cp, event: MISSION_CHECK_EVENT.into(), subject: item.grv_id.clone(), agent, reversal_reason: None };
         post_ledger(ctx, &entry, "system:mission", request_id, None)?;
         paid = cp;
     }
@@ -1001,7 +1001,7 @@ fn evaluate_misalignment_survival(ctx: &Ctx, id: &str, request_id: &str, actor: 
     if promoted {
         let post = |person: i64, centipoints: f64, event: &str| -> Res {
             if centipoints > 0.0 && !posted(ctx, person, event, &mis.id)? {
-                let entry = LedgerInput { person, centipoints, event: event.into(), subject: mis.id.clone(), agent: Value::Null };
+                let entry = LedgerInput { person, centipoints, event: event.into(), subject: mis.id.clone(), agent: Value::Null, reversal_reason: None };
                 post_ledger(ctx, &entry, "system:misalignment", request_id, None)?;
             }
             Ok(())

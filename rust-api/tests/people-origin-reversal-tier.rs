@@ -15,7 +15,7 @@ const PERSON: i64 = 7_546_270;
 fn post(ctx: &Ctx, centipoints: f64, event: &str, subject: &str, reverses: Option<i64>) -> i64 {
     post_ledger(
         ctx,
-        &LedgerInput { person: PERSON, centipoints, event: event.into(), subject: subject.into(), agent: Value::Null },
+        &LedgerInput { person: PERSON, centipoints, event: event.into(), subject: subject.into(), agent: Value::Null, reversal_reason: None },
         "system:settle",
         "t",
         reverses,

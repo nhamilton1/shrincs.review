@@ -380,4 +380,7 @@ pub const MIGRATIONS: &[&str] = &[
      PRIMARY KEY (object, content_hash, job_type)
    );
    CREATE INDEX IF NOT EXISTS execution_attestations_object ON execution_attestations(object, at DESC);"#,
+  // v28: why a reversal stopped an earlier entry standing (outcome transition, review round, deciding reviews or decision).
+  // Null on legacy rows and on non-reversals; only `settle_ledger` and `reverse_ledger` record it.
+  r#"ALTER TABLE ledger ADD COLUMN reversal_reason TEXT;"#,
 ];

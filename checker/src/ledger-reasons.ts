@@ -1,5 +1,5 @@
-// Read-only explanations for ledger adjustments (reversals and reconcile-adjust rows). They use the existing
-// `reverses` linkage and the recorded event type only: no current repository content, amounts, settlement or scoring.
+// Read-only explanations for ledger adjustments (reversals and reconcile-adjust rows). They use the recorded event,
+// `reverses` linkage and the reversal's stored cause only: no current repository content, amounts, settlement or scoring.
 import { isReversalEvent, RECONCILE_ADJUST_EVENT } from "./points.ts";
 
 /** Allowed reason codes for a ledger adjustment. */
@@ -13,6 +13,8 @@ export interface LedgerReversalRow {
   event: string;
   subject: string;
   reverses?: number | null;
+  /** Cause stored on the row at settlement; absent on legacy rows and non-reversals. */
+  reversal_reason?: string | null;
 }
 
 export interface LedgerReversalExplanation {
@@ -22,7 +24,7 @@ export interface LedgerReversalExplanation {
 }
 
 /**
- * Explain a ledger reversal or reconcile-adjust row from its recorded event and existing `reverses` linkage.
+ * Explain a ledger reversal or reconcile-adjust row from its recorded event, existing `reverses` linkage and stored cause.
  * Returns undefined for ordinary entries. Never changes amounts or scoring.
  */
 export function explainLedgerEntry<Row extends LedgerReversalRow>(
@@ -40,6 +42,13 @@ export function explainLedgerEntry<Row extends LedgerReversalRow>(
     return {
       reason_code: "repricing",
       note: `Amount changed while the outcome still stood (repricing); reverses ${link}.`,
+    };
+  }
+  const reason = entry.reversal_reason?.trim().replace(/\.+$/, "");
+  if (reason) {
+    return {
+      reason_code: "superseded",
+      note: `${reason}; reverses ${link}.`,
     };
   }
   return {

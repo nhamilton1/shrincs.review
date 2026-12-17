@@ -70,7 +70,7 @@ fn main() {
                     w.run(&format!("UPDATE leases SET state = '{state}', ended_at = ?1 WHERE id IN (SELECT id FROM leases WHERE state = 'active' ORDER BY random() LIMIT {n})"), [&iso])?;
                 }
                 w.run("UPDATE tasks SET flagged = 1 - flagged WHERE id IN (SELECT id FROM tasks ORDER BY random() LIMIT 40)", [])?;
-                w.run("INSERT INTO ledger SELECT seq + 120, person, centipoints, event, subject, policy_version, ?1, agent, reverses FROM ledger ORDER BY seq DESC LIMIT 120", [&iso]).map(drop)
+                w.run("INSERT INTO ledger SELECT seq + 120, person, centipoints, event, subject, policy_version, ?1, agent, reverses, reversal_reason FROM ledger ORDER BY seq DESC LIMIT 120", [&iso]).map(drop)
             }).map_err(|_| "changes").unwrap();
             NOW.fetch_add(60_000, SeqCst);
         }

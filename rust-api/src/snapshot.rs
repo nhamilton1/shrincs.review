@@ -698,10 +698,10 @@ fn replay_entry(ctx: &Ctx, row: &AuditRow) -> Res<bool> {
         }
         "ledger.post" => {
             db.run(
-                "INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses, reversal_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     d.number("seq")?, d.number("person")?, d.number("centipoints")?, d.text("event"), d.text("subject"), d.text("policy_version"), d.text("at"),
-                    Some("agent").filter(|k| d.truthy(k)).map(|k| js::stringify(&data[k])), d.number_or_null("reverses")?,
+                    Some("agent").filter(|k| d.truthy(k)).map(|k| js::stringify(&data[k])), d.number_or_null("reverses")?, d.text("reversal_reason"),
                 ],
             )?;
         }

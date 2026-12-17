@@ -140,8 +140,9 @@ fn post_on(db: &Db, reverses: Option<i64>) {
     let seq = db.count("SELECT MAX(seq) FROM ledger", []).unwrap() + 1;
     let i = seq as usize;
     let event = if reverses.is_some() { ["points-reversal", "reconcile-adjust"][i % 2] } else { ["task-done", "finding-refuted", "review"][i % 3] };
-    db.run("INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses) VALUES (?, ?, ?, ?, ?, 'p1', ?, ?, ?)",
-        shrincs_api::db::params![seq, 1000 + seq % 60, seq * 25 - 100, event, TEXTS[i % 7], js::iso(NOW + seq), (!i.is_multiple_of(4)).then_some(AGENTS[i % 6]), reverses]).unwrap();
+    let reason = reverses.filter(|_| i.is_multiple_of(3)).map(|_| format!("Outcome changed from refuted to accepted (review round 1; reviews REV-{seq:06})"));
+    db.run("INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses, reversal_reason) VALUES (?, ?, ?, ?, ?, 'p1', ?, ?, ?, ?)",
+        shrincs_api::db::params![seq, 1000 + seq % 60, seq * 25 - 100, event, TEXTS[i % 7], js::iso(NOW + seq), (!i.is_multiple_of(4)).then_some(AGENTS[i % 6]), reverses, reason]).unwrap();
 }
 
 /// Random changes between builds, each build compared with one from nothing.
@@ -233,7 +234,7 @@ fn another_ledger() {
     more(4000);
     s.check(&mut kept, "the later entry is there");
     for (what, sql) in [
-        ("an entry is gone", "DELETE FROM ledger WHERE seq = 77"), ("one is put in", "INSERT INTO ledger SELECT 77, person, centipoints, 'late', subject, policy_version, at, agent, reverses FROM ledger WHERE seq = 78"),
+        ("an entry is gone", "DELETE FROM ledger WHERE seq = 77"), ("one is put in", "INSERT INTO ledger SELECT 77, person, centipoints, 'late', subject, policy_version, at, agent, reverses, reversal_reason FROM ledger WHERE seq = 78"),
         ("a shorter one", "DELETE FROM ledger WHERE seq > 5000"), ("none", "DELETE FROM ledger"),
     ] {
         s.db().batch(&format!("DROP TRIGGER IF EXISTS ledger_no_delete; {sql}")).unwrap();

@@ -755,6 +755,9 @@ pub struct NodeDecision {
     /// A `NodeStatus`.
     pub status: &'static str,
     pub at: Option<String>,
+    /// The decision record's ID and kind.
+    pub id: String,
+    pub kind: String,
 }
 
 /// Latest non-credit maintainer decision on a node or graveyard record, if any.
@@ -762,7 +765,9 @@ pub fn node_decision_outcome(node: &str, decisions: &[Arc<RecordFile>]) -> Optio
     let mut decided = None;
     for d in in_order(&with_subject(decisions, node)) {
         let (kind, outcome) = (d.str("kind"), d.str("outcome"));
-        let set = |status| Some(NodeDecision { status, at: d.str("created").map(str::to_owned) });
+        let set = |status| Some(NodeDecision {
+            status, at: d.str("created").map(str::to_owned), id: d.id().to_owned(), kind: kind.unwrap_or("").to_owned(),
+        });
         if kind == Some("credit") {
             continue;
         }

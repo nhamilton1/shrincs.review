@@ -83,6 +83,14 @@ fn proof_breadth_bonus_clears_and_reinstates_with_proof_evidence() {
     let cleared = clear_designation(&ctx, PROOF, "operator:test", "fixture", "clear").unwrap();
     assert!(cleared["ledger_posted"].as_i64().is_some_and(|n| n > 0));
     assert_eq!(totals(&ctx), before);
+    let reasons: Vec<(String, Option<String>)> = ctx
+        .db
+        .all("SELECT o.event, r.reversal_reason FROM ledger r JOIN ledger o ON o.seq = r.reverses WHERE r.event = 'reversal' ORDER BY r.seq", [])
+        .unwrap();
+    let proof_reason = reasons.iter().find(|(event, _)| event == "proof-accepted").and_then(|(_, r)| r.clone()).unwrap();
+    assert!(proof_reason.contains("Proof PRF-000001") && proof_reason.contains("no longer accepted"), "{proof_reason}");
+    let breadth_reason = reasons.iter().find(|(event, _)| event == "breadth-bonus").and_then(|(_, r)| r.clone()).unwrap();
+    assert_eq!(breadth_reason, "Breadth milestone BREADTH-2-STRATA is no longer reached by the accepted outputs on main");
     assert_eq!(settle_ledger(&ctx, &repo, "repeat-after-clear").unwrap(), 0);
     assert_eq!(totals(&ctx), before);
 
@@ -97,7 +105,7 @@ fn proof_breadth_bonus_clears_and_reinstates_with_proof_evidence() {
     assert_eq!(settle_ledger(&ctx, &repo, "repeat-after-second-clear").unwrap(), 0);
 
     // A separate accepted recheck qualifies only while its ledger credit is unreversed.
-    let award = LedgerInput { person: AUTHOR, centipoints: 400.0, event: "proof-recheck-accepted".into(), subject: PROOF.into(), agent: Value::Null };
+    let award = LedgerInput { person: AUTHOR, centipoints: 400.0, event: "proof-recheck-accepted".into(), subject: PROOF.into(), agent: Value::Null, reversal_reason: None };
     let seq = post_ledger(&ctx, &award, "system:test", "recheck", None).unwrap();
     settle_ledger(&ctx, &repo, "recheck-settle").unwrap();
     assert_eq!(totals(&ctx), [before[0], 400, 300]);

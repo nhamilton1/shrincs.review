@@ -8,8 +8,10 @@
 //! - The ledger only grows, so its finished blocks are kept and only new entries are read (`Ledger`). Everything else is read anew for
 //!   each build: no change can be missed.
 use crate::{
-    attestations::all_execution_attestations, audit::{AuditRow, audit_tail}, autoreview::all_designations, checker::ledger_reasons::explain_ledger_entry, context::{App, Ctx, Seed, Together}, db::{Db, Shared}, guardrail::guardrail_stats,
+    attestations::all_execution_attestations, audit::{AuditRow, audit_tail}, autoreview::all_designations,
+    checker::{ledger_reasons::explain_ledger_entry, points::REVERSAL_EVENT}, context::{App, Ctx, Seed, Together}, db::{Db, Shared}, guardrail::guardrail_stats,
     implementers::snapshot_section, js::{self, Ms}, lease_totals, mirror_feedback::mirror_snapshot_data, people::{PersonRow, public_person}, questions::question_views, research::read_research_board,
+    checker::model::RepoContent, settle::ReversalCauseHelper,
     snapshot::{follow_up_items, intake_items, review_recorded_at, status_object}, task_catalog::write_task_summaries, tasks::{closed_escalations, require_final_auto_review}, throughput::preload_earned_activity,
     util::{DAY, Error, Res, hex, iso, parse_json, parse_json_or},
 };
@@ -226,11 +228,24 @@ struct Ledger {
     count: i64,
     last: i64,
     at: String,
+    /// Whether the blocks hold a legacy reversal whose explanation is derived from the content, and the content used.
+    legacy: bool,
+    repo: Option<Arc<RepoContent>>,
 }
 
 impl Ledger {
     /// Whether what is kept is the begin of the ledger: nothing was put in between or taken away.
     fn fits(&self, ctx: &Ctx) -> Res<bool> {
+        if self.legacy {
+            let same_repo = match (&self.repo, &ctx.repo) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_repo {
+                return Ok(false);
+            }
+        }
         if self.count == 0 {
             return Ok(true);
         }
@@ -250,6 +265,8 @@ struct Entries {
     at: String,
     all: i64,
     max: Option<i64>,
+    /// Whether any entry needs its reversal explanation derived from the current content.
+    legacy: bool,
 }
 
 /// A JSON column whose text repeats: `stringify(parse(text))`, kept by text.
@@ -273,19 +290,22 @@ fn number(n: f64, out: &mut String) {
 
 fn write_ledger(ctx: &Ctx, old: &Old, after: i64, until: i64) -> Res<Entries> {
     let (mut out, mut agents) = (Rows::new("ledger", old), Json::default());
-    let mut e = Entries { blocks: vec![], finished: 0, count: 0, last: after, at: String::new(), all: 0, max: None };
+    let mut causes: Option<ReversalCauseHelper> = None;
+    let mut e = Entries { blocks: vec![], finished: 0, count: 0, last: after, at: String::new(), all: 0, max: None, legacy: false };
     // An entry that names one that is not there yet would read differently once it is. None does; such a one is not kept.
     let mut open = false;
     let (mut seq, mut at) = (0, String::new());
-    ctx.db.each("SELECT seq, person, centipoints, event, subject, policy_version, at, agent, reverses FROM ledger WHERE seq > ? AND seq <= ? ORDER BY seq", [after, until], |r| {
+    ctx.db.each("SELECT seq, person, centipoints, event, subject, policy_version, at, agent, reverses, reversal_reason FROM ledger WHERE seq > ? AND seq <= ? ORDER BY seq", [after, until], |r| {
         let before = out.blocks.len();
         let previous = (seq, std::mem::take(&mut at));
         seq = r.get(0)?;
+        let person = r.get::<_, i64>(1)?;
         let w = out.row(r.text(6)?.get(17..).unwrap_or("")); // Any text of the entry will do as its ID.
-        let _ = write!(w, "{{\"seq\":{seq},\"person\":{},\"centipoints\":", r.get::<_, i64>(1)?);
+        let _ = write!(w, "{{\"seq\":{seq},\"person\":{person},\"centipoints\":");
         number(r.get(2)?, w);
         let event = r.text(3)?;
-        for (key, text) in [(",\"event\":", &event), (",\"subject\":", &r.text(4)?), (",\"policy_version\":", &r.text(5)?), (",\"at\":", &r.text(6)?)] {
+        let subject = r.text(4)?;
+        for (key, text) in [(",\"event\":", &event), (",\"subject\":", &subject), (",\"policy_version\":", &r.text(5)?), (",\"at\":", &r.text(6)?)] {
             w.push_str(key);
             js::quote(text, w);
         }
@@ -293,16 +313,25 @@ fn write_ledger(ctx: &Ctx, old: &Old, after: i64, until: i64) -> Res<Entries> {
         match r.maybe_text(7)? { Some(text) => w.push_str(agents.get(&text, |t| parse_json(Some(t)))), None => w.push_str("null") }
         let reverses = r.get::<_, Option<i64>>(8)?;
         match reverses { Some(n) => { let _ = write!(w, ",\"reverses\":{n}"); } None => w.push_str(",\"reverses\":null") }
+        let stored_reason = r.maybe_text(9)?;
+        let stored_reason = stored_reason.as_deref().map(str::trim).filter(|reason| !reason.is_empty());
+        let original = match reverses {
+            Some(of) => ctx.db.get::<String>("SELECT event FROM ledger WHERE seq = ?", [of])?,
+            None => None,
+        };
         if let Some(of) = reverses {
-            let original = ctx.db.get::<String>("SELECT event FROM ledger WHERE seq = ?", [of])?;
             open |= original.is_none() && of > seq;
-            if let Some((code, note)) = explain_ledger_entry(&event, reverses, |_| original.as_deref()) {
-                w.push_str(",\"reason_code\":");
-                js::quote(code, w);
-                w.push_str(",\"note\":");
-                js::quote(&note, w);
+        }
+        let mut reversal_reason = stored_reason.map(str::to_owned);
+        if reversal_reason.is_none() && event == REVERSAL_EVENT {
+            e.legacy = true;
+            if let (Some(original), Some(repo)) = (original.as_deref(), ctx.repo.as_ref()) {
+                let helper = causes.get_or_insert_with(|| ReversalCauseHelper::new(ctx, repo));
+                reversal_reason = Some(helper.reason(original, &subject, person, None)?);
             }
-        } else if let Some((code, note)) = explain_ledger_entry(&event, None, |_| None) {
+        }
+        let original_event = original.as_deref();
+        if let Some((code, note)) = explain_ledger_entry(&event, reverses, reversal_reason.as_deref(), |_| original_event) {
             w.push_str(",\"reason_code\":");
             js::quote(code, w);
             w.push_str(",\"note\":");
@@ -643,7 +672,7 @@ pub fn build(app: &Arc<App>, open: &dyn Fn() -> Db, beside: &Beside, kept: &mut 
     }
     let final_review = require_final_auto_review(&ctx);
     let work = Work { jobs: &jobs, changed: Condvar::new(), state: Mutex::new(Progress { todo, reading: threads, made: jobs.iter().map(|_| None).collect(), ..Default::default() }) };
-    let (seed, old) = (ctx.seed(), &kept.old);
+    let (seed, old, content_repo) = (ctx.seed(), &kept.old, ctx.repo.clone());
     let finish = |ctx: Ctx, mut reading: Reading| {
         drop(ctx);
         reading.1 = true;
@@ -681,6 +710,9 @@ pub fn build(app: &Arc<App>, open: &dyn Fn() -> Db, beside: &Beside, kept: &mut 
     }
     let made = s.made.into_iter().map(|m| m.ok_or_else(|| Error::Internal("snapshot: a job is missing".into()))).collect::<Res<Vec<_>>>()?;
     let body = assemble(&jobs, made, kept, now, final_review);
+    if kept.ledger.legacy {
+        kept.ledger.repo = content_repo;
+    }
     Ok(Built { body, people: s.people, times: s.times })
 }
 
@@ -739,6 +771,7 @@ fn assemble(jobs: &[Job], made: Vec<Made>, kept: &mut Kept, now: Ms, final_revie
             Made::Ledger(e) => {
                 (entries, max) = (entries + e.all, e.max.or(max));
                 let l = &mut kept.ledger;
+                l.legacy |= e.legacy;
                 if whole && e.finished > 0 {
                     l.blocks.extend_from_slice(&e.blocks[..e.finished]);
                     (l.count, l.last, l.at) = (l.count + e.count, e.last, e.at);

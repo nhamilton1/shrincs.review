@@ -171,6 +171,8 @@ pub struct LedgerInput {
     pub event: String,
     pub subject: String,
     pub agent: Value,
+    /// Why a reversal entry stopped an earlier entry standing. None on ordinary rows and legacy reversals.
+    pub reversal_reason: Option<String>,
 }
 
 /// Post one ledger entry. SEAM: amounts come from the outcome engine (checker points rules) via /internal/events.
@@ -183,17 +185,21 @@ pub fn post_ledger(ctx: &Ctx, e: &LedgerInput, actor: &str, request_id: &str, re
         let at = ctx.now_iso();
         let version = ctx.policy.at(&["points", "version"]).cloned().unwrap_or_default();
         let agent = js::truthy(Some(&e.agent)).then(|| js::stringify(&e.agent));
+        let reversal_reason = e.reversal_reason.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(|r| js::slice(r, 0, 1000).into_owned());
         ctx.db.run(
-            "INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![seq, e.person, number(e.centipoints), e.event, e.subject, version.as_str(), at, agent, reverses],
+            "INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses, reversal_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![seq, e.person, number(e.centipoints), e.event, e.subject, version.as_str(), at, agent, reverses, reversal_reason.as_deref()],
         )?;
+        let mut data = json!({
+            "seq": seq, "person": e.person, "centipoints": js::num(e.centipoints), "event": e.event, "subject": e.subject, "policy_version": version, "at": at,
+            "agent": e.agent, "reverses": reverses,
+        });
+        if let Some(reason) = &reversal_reason {
+            data["reversal_reason"] = reason.as_str().into();
+        }
         append_audit(ctx, AuditInput {
             at: at.clone(), actor: actor.into(), op: "ledger.post", object: e.subject.clone(), new_state: Some(js::number_text(e.centipoints)), reason: Some(e.event.clone()),
-            request_id: request_id.into(),
-            data: json!({
-                "seq": seq, "person": e.person, "centipoints": js::num(e.centipoints), "event": e.event, "subject": e.subject, "policy_version": version, "at": at,
-                "agent": e.agent, "reverses": reverses,
-            }), ..Default::default()
+            request_id: request_id.into(), data, ..Default::default()
         })?;
         if person_row(ctx, e.person)?.is_some() {
             let t = refresh_tier(ctx, e.person, None, "system")?;
@@ -214,7 +220,10 @@ pub fn reverse_ledger(ctx: &Ctx, seq: i64, actor: &str, request_id: &str) -> Res
         return invalid("already-reversed");
     }
     // Subtracting gives 0 for 0, where negating gives -0.
-    let back = LedgerInput { person, centipoints: 0.0 - centipoints, event: REVERSAL_EVENT.into(), subject, agent: Value::Null };
+    let back = LedgerInput {
+        person, centipoints: 0.0 - centipoints, event: REVERSAL_EVENT.into(), subject, agent: Value::Null,
+        reversal_reason: Some(format!("Manual reversal requested by {actor}")),
+    };
     post_ledger(ctx, &back, actor, request_id, Some(seq))
 }
 
@@ -603,6 +612,7 @@ pub fn handle_event(ctx: &Ctx, ev: &Object, request_id: &str) -> Res<Value> {
         Some("ledger.post") => {
             let entry = LedgerInput {
                 person: int("person")?, centipoints: int("centipoints")? as f64, event: text("event"), subject: text("subject"), agent: ev.get("agent").cloned().unwrap_or_default(),
+                reversal_reason: ev.get("reversal_reason").and_then(Value::as_str).map(str::to_owned),
             };
             Ok(json!({ "seq": post_ledger(ctx, &entry, OUTCOME, request_id, None)? }))
         }

@@ -782,7 +782,7 @@ fn pay_lease(ctx: &Ctx, l: &LeaseLite, request_id: &str) -> Res<f64> {
     if cp <= 0.0 {
         return Ok(0.0);
     }
-    let entry = LedgerInput { person: l.holder, centipoints: cp, event: QUESTION_BATCH_EVENT.into(), subject: l.id.clone(), agent: parse_json(Some(&l.agent)) };
+    let entry = LedgerInput { person: l.holder, centipoints: cp, event: QUESTION_BATCH_EVENT.into(), subject: l.id.clone(), agent: parse_json(Some(&l.agent)), reversal_reason: None };
     post_ledger(ctx, &entry, "system:replenish", request_id, None)?;
     Ok(cp)
 }

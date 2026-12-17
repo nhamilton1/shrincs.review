@@ -10,12 +10,17 @@ use crate::{
     autoreview::designation_lookup,
     checker::{
         auto_review::{Designation, designation_requires_confirmation, has_unverified_execution_caveat},
-        derive::{DeriveContext, FindingOutcome, derive_finding},
+        derive::{
+            CountedReview, DeriveContext, FindingOutcome, classify_reviews, derive_finding, derive_node_assessment, is_amnesty_promoted_graveyard, latest_round,
+            node_decision_outcome, raw_authors, supersessions,
+        },
         follow_ups::FOLLOW_UP_SUBJECT_PREFIX,
+        governance::bug_credit_subject,
         model::{FindingBundle, RecordFile, RepoContent},
         points::{
-            LedgerDraft, OBJECT_POINT_EVENTS, ObjectPointsFacts, OutcomePointsOptions, PaidSoFar, PointsHistory, PointsPolicy, finder_shares, is_reversal_event, object_points,
-            points_for_outcomes, reconcile_ledger, split_half_even,
+            BREADTH_BONUS_EVENT, BUG_REPORT_ACCEPTED_EVENT, LedgerDraft, OBJECT_POINT_EVENTS, OBJECT_REJECTED_EVENT, OBJECT_REVIEW_MATCHED_EVENT,
+            OBJECT_REVIEW_MISMATCHED_EVENT, ObjectPointsFacts, OutcomePointsOptions, PaidSoFar, PointsHistory, PointsPolicy, REVERSAL_EVENT,
+            SECURITY_REPORT_ACCEPTED_EVENT, finder_shares, is_reversal_event, object_points, points_for_outcomes, reconcile_ledger, split_half_even,
         },
     },
     context::Ctx, graveyard_mission::{misalignment_finding_origin_credit, misalignment_origin_bonus_drafts}, implementers::QUESTION_SUFFIX, js, linked_accounts::linked_accounts,
@@ -23,7 +28,7 @@ use crate::{
 };
 use indexmap::IndexMap;
 use serde_json::{Value, json};
-use std::{cell::OnceCell, collections::{HashMap, HashSet}, rc::Rc, sync::Arc};
+use std::{cell::{OnceCell, RefCell}, collections::{HashMap, HashSet}, rc::Rc, sync::Arc};
 
 crate::row! {
     struct LedgerRow {
@@ -194,19 +199,24 @@ fn ledger_key(d: &LedgerDraft) -> String {
     key(d.person, &d.event, &d.subject)
 }
 
-fn desired_for(ctx: &Ctx, repo: &Arc<RepoContent>, pp: &PointsPolicy) -> Res<(Vec<LedgerDraft>, Vec<FindingOutcome>)> {
+/// The derivation context of settlement: guardrail-amnesty designations and the start of each accepting run.
+pub fn settlement_derive_ctx(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<DeriveContext> {
     let base = memoized_reads(derive_ctx(ctx, Some(repo))?);
     let since = accepted_since(ctx)?;
     // Full guardrail amnesty: a promoted MISALIGNMENT disputes the GRV-* record as a "What Holds" claim on the site,
     // while leaving the original author's null-result-accepted / failed-refutation-accepted payout intact in settlement.
     let amnesty = designation_lookup(ctx, false, Some(repo))?;
-    let dctx = DeriveContext {
+    Ok(DeriveContext {
         designation: Some(Rc::new(move |id| Ok(amnesty.get(id).map(|d| match since.get(id).filter(|s| !s.is_empty()) {
             Some(s) => Designation { accepted_since: Some(s.clone()), ..d },
             None => d,
         })))),
         ..base
-    };
+    })
+}
+
+fn desired_for(ctx: &Ctx, repo: &Arc<RepoContent>, pp: &PointsPolicy) -> Res<(Vec<LedgerDraft>, Vec<FindingOutcome>)> {
+    let dctx = settlement_derive_ctx(ctx, repo)?;
     let outcomes = repo.findings.iter().map(|b| derive_finding(b, &dctx)).collect::<Res<Vec<_>>>()?;
     let links = linked_accounts(ctx, Some(repo))?;
     let history = PointsHistory { linked: Some(Rc::new(move |(a, b)| Ok(links.linked(a, b)))), ..Default::default() };
@@ -301,12 +311,287 @@ impl<'a> AgentLookup<'a> {
     }
 }
 
+const MAX_DECIDING_REVIEW_IDS: usize = 6;
+
+/// The state whose credit an event paid, when the event alone names one outcome state.
+fn state_for_event(event: &str) -> Option<&'static str> {
+    match event {
+        "finding-accepted" | "follow-up-credit" => Some("accepted"),
+        "finding-refuted" | "refutation-correct" => Some("refuted"),
+        "finding-duplicate-spam" => Some("duplicate"),
+        _ => None,
+    }
+}
+
+/// Counted reviews in the outcome's current round that back its new state.
+fn deciding_reviews(outcome: &FindingOutcome) -> Vec<&str> {
+    let backs_state = |r: &CountedReview| match outcome.state.as_str() {
+        "accepted" => matches!(r.verdict.as_str(), "valid" | "valid-narrower"),
+        "refuted" | "withdrawn" => matches!(r.verdict.as_str(), "invalid" | "not-reproducible" | "out-of-scope" | "trivial"),
+        "duplicate" => r.verdict == "duplicate-of",
+        _ => false,
+    };
+    outcome.reviews.iter().filter(|r| r.counted && backs_state(r)).map(|r| r.id.as_str()).collect()
+}
+
+fn review_phrase(ids: &[&str]) -> Option<String> {
+    if ids.is_empty() {
+        return None;
+    }
+    let listed = ids.iter().take(MAX_DECIDING_REVIEW_IDS).copied().collect::<Vec<_>>().join(", ");
+    Some(if ids.len() > MAX_DECIDING_REVIEW_IDS {
+        format!("reviews {listed} and {} more", ids.len() - MAX_DECIDING_REVIEW_IDS)
+    } else {
+        format!("reviews {listed}")
+    })
+}
+
+fn backs_status(status: &str, r: &CountedReview) -> bool {
+    match status {
+        "accepted" => matches!(r.verdict.as_str(), "valid" | "valid-narrower"),
+        "rejected" | "refuted" | "withdrawn" => matches!(r.verdict.as_str(), "invalid" | "not-reproducible" | "out-of-scope" | "trivial"),
+        "duplicate" => r.verdict == "duplicate-of",
+        _ => false,
+    }
+}
+
+/// A concise cause for a reversal of a finding credit: the outcome transition, its review round, and the deciding
+/// reviews or decision.
+fn finding_reversal_reason(event: &str, o: &FindingOutcome) -> String {
+    let reason = match state_for_event(event) {
+        Some(previous) if previous != o.state => format!("Outcome changed from {previous} to {}", o.state),
+        Some(previous) => format!("Outcome stayed {previous} but {event} no longer stands"),
+        None => format!("Outcome is now {} (was paying {event})", o.state),
+    };
+    let mut details = vec![format!("review round {}", o.review_round)];
+    if let Some(reviews) = review_phrase(&deciding_reviews(o)) {
+        details.push(reviews);
+    }
+    if let Some(decision) = o.decided_by.as_deref().filter(|d| !d.is_empty()) {
+        details.push(format!("decision {decision}"));
+    }
+    if details.len() == 1 && !o.explanation.is_empty() {
+        details.push(o.explanation.clone());
+    }
+    format!("{reason} ({})", details.join("; "))
+}
+
+/// Lazily derives reversal causes for settlement and for legacy ledger rows (stored before reversal_reason existed).
+pub struct ReversalCauseHelper<'a> {
+    ctx: &'a Ctx,
+    repo: &'a Arc<RepoContent>,
+    dctx: OnceCell<DeriveContext>,
+    sup: OnceCell<IndexMap<String, Vec<String>>>,
+    bundles: OnceCell<HashMap<&'a str, &'a FindingBundle>>,
+    outcomes: RefCell<HashMap<String, FindingOutcome>>,
+}
+
+impl<'a> ReversalCauseHelper<'a> {
+    pub fn new(ctx: &'a Ctx, repo: &'a Arc<RepoContent>) -> ReversalCauseHelper<'a> {
+        ReversalCauseHelper { ctx, repo, dctx: OnceCell::new(), sup: OnceCell::new(), bundles: OnceCell::new(), outcomes: RefCell::new(HashMap::new()) }
+    }
+
+    fn dctx(&self) -> Res<&DeriveContext> {
+        if self.dctx.get().is_none() {
+            let dctx = settlement_derive_ctx(self.ctx, self.repo)?;
+            let _ = self.dctx.set(dctx);
+        }
+        self.dctx.get().ok_or_else(|| Error::Internal("derive context was not set".into()))
+    }
+
+    fn sup(&self) -> Res<&IndexMap<String, Vec<String>>> {
+        if self.sup.get().is_none() {
+            let sup = supersessions(self.repo, Some(self.dctx()?))?;
+            let _ = self.sup.set(sup);
+        }
+        self.sup.get().ok_or_else(|| Error::Internal("supersessions were not set".into()))
+    }
+
+    fn designation(&self, dctx: &DeriveContext, subject: &str) -> Res<Option<Designation>> {
+        match &dctx.designation {
+            Some(lookup) => lookup(subject),
+            None => Ok(None),
+        }
+    }
+
+    fn finding_outcome(&self, subject: &str) -> Res<Option<FindingOutcome>> {
+        let cached = self.outcomes.borrow().get(subject).cloned();
+        if let Some(outcome) = cached {
+            return Ok(Some(outcome));
+        }
+        let bundles = self.bundles.get_or_init(|| self.repo.findings.iter().map(|b| (b.finding.id(), b)).collect());
+        let Some(bundle) = bundles.get(subject).copied() else {
+            return Ok(None);
+        };
+        let outcome = derive_finding(bundle, self.dctx()?)?;
+        self.outcomes.borrow_mut().insert(subject.to_owned(), outcome.clone());
+        Ok(Some(outcome))
+    }
+
+    /// The cause of a reversal of `event` on `subject`. `outcome` may be passed by settlement, which already derived
+    /// all findings; other callers derive it from the content when the finding is present.
+    pub fn reason(&self, event: &str, subject: &str, person: i64, outcome: Option<&FindingOutcome>) -> Res<String> {
+        if let Some(outcome) = outcome {
+            return Ok(finding_reversal_reason(event, outcome));
+        }
+        if subject.starts_with("FND-") {
+            if let Some(outcome) = self.finding_outcome(subject)? {
+                return Ok(finding_reversal_reason(event, &outcome));
+            }
+            return Ok(format!("Finding {subject} is no longer on main (was paying {event})"));
+        }
+        self.non_finding_reason(event, subject, person)
+    }
+
+    fn non_finding_reason(&self, event: &str, subject: &str, person: i64) -> Res<String> {
+        match event {
+            "graph-accepted" | "null-result-accepted" | "failed-refutation-accepted" | "proof-accepted" | "vectors-accepted" | "adapter-accepted"
+            | "explainer-approved" | "web-digest-accepted" | "web-topic-accepted" | OBJECT_REVIEW_MATCHED_EVENT | OBJECT_REVIEW_MISMATCHED_EVENT | OBJECT_REJECTED_EVENT => {
+                self.object_reason(event, subject)
+            }
+            BUG_REPORT_ACCEPTED_EVENT | SECURITY_REPORT_ACCEPTED_EVENT => Ok(self.bug_credit_reason(event, subject, person)),
+            BREADTH_BONUS_EVENT => Ok(self.breadth_reason(subject)),
+            _ if subject.starts_with("MIS-") => self.misalignment_reason(subject),
+            _ => Ok(format!("{event} no longer pays {subject}")),
+        }
+    }
+
+    fn object_reason(&self, event: &str, subject: &str) -> Res<String> {
+        let Some(record) = self.repo.nodes.iter().chain(&self.repo.graveyard).rfind(|r| r.id() == subject) else {
+            return Ok(format!("Record {subject} is no longer on main (was paying {event})"));
+        };
+        let dctx = self.dctx()?;
+        let amnesty = dctx.policy.at(&["strata", "synthesis", "graveyard_upgrade_guardrail_amnesty"]) != Some(&Value::Bool(false));
+        if amnesty && is_amnesty_promoted_graveyard(record) {
+            let to = record.str("promoted_to_finding").unwrap_or("a finding");
+            return Ok(format!("Graveyard record {subject} was promoted to {to} (guardrail amnesty), so {event} no longer stands"));
+        }
+        let superseded = self.sup()?.get(subject).map_or(&[][..], Vec::as_slice);
+        if !superseded.is_empty() {
+            return Ok(format!("Record {subject} was superseded by {} and is deprecated, so {event} no longer stands", superseded.join(", ")));
+        }
+        if js::truthy(record.get("deprecated")) {
+            return Ok(format!("Record {subject} was deprecated, so {event} no longer stands"));
+        }
+        let reviews: Vec<Arc<RecordFile>> = self.repo.reviews.iter().filter(|r| r.str("subject") == Some(subject)).cloned().collect();
+        let decisions: Vec<Arc<RecordFile>> = self.repo.decisions.iter().filter(|r| r.str("subject") == Some(subject)).cloned().collect();
+        let round = if reviews.is_empty() { 1 } else { latest_round(&reviews) };
+        if event == "proof-accepted" && subject.starts_with("PRF-") {
+            return self.proof_reason(subject, record, &reviews, &decisions, dctx, round);
+        }
+        let assessment = derive_node_assessment(record, &reviews, dctx, superseded, &decisions)?;
+        if assessment.status == "accepted" {
+            let version = dctx.policy.at(&["points", "version"]).and_then(Value::as_str).unwrap_or("");
+            return Ok(format!("Record {subject} is still accepted, but policy points {version} no longer pays {event}"));
+        }
+        let details = match assessment.basis {
+            "maintainer" => match node_decision_outcome(subject, &decisions) {
+                Some(d) => format!("maintainer decision {} ({}) decided {}", d.id, if d.kind.is_empty() { "decision" } else { &d.kind }, d.status),
+                None => format!("a maintainer decision changed the status to {}", assessment.status),
+            },
+            "reviews" => {
+                let classified = classify_reviews(subject, &raw_authors(record), &reviews, round, dctx)?;
+                let ids: Vec<&str> = classified.iter().filter(|r| r.counted && backs_status(assessment.status, r)).map(|r| r.id.as_str()).collect();
+                match review_phrase(&ids) {
+                    Some(reviews) => format!("review round {round}; {reviews}"),
+                    None => format!("review round {round}"),
+                }
+            }
+            "designation" => self.designation_detail(dctx, subject)?,
+            _ => {
+                let classified = classify_reviews(subject, &raw_authors(record), &reviews, round, dctx)?;
+                let ids: Vec<&str> = classified.iter().filter(|r| r.counted).map(|r| r.id.as_str()).collect();
+                match review_phrase(&ids) {
+                    Some(reviews) => format!("review round {round}; {reviews}"),
+                    None => format!("review round {round}"),
+                }
+            }
+        };
+        Ok(format!("Record {subject} changed to status {} ({details}), so {event} no longer stands", assessment.status))
+    }
+
+    fn designation_detail(&self, dctx: &DeriveContext, subject: &str) -> Res<String> {
+        let Some(des) = self.designation(dctx, subject)? else {
+            return Ok("no automatic designation on record".into());
+        };
+        let severity = des.severity.as_deref().filter(|s| !s.is_empty()).map(|s| format!(" ({s})")).unwrap_or_default();
+        let state = if des.confirmed { ", confirmed" } else if des.effect == "provisional" { ", provisional" } else { "" };
+        Ok(format!("automatic designation {}{severity} ({}{state})", des.verdict, des.effect))
+    }
+
+    fn proof_reason(
+        &self, subject: &str, record: &RecordFile, reviews: &[Arc<RecordFile>], decisions: &[Arc<RecordFile>], dctx: &DeriveContext, round: i64,
+    ) -> Res<String> {
+        if let Some(d) = node_decision_outcome(subject, decisions).filter(|d| d.status != "accepted") {
+            let kind = if d.kind.is_empty() { "decision" } else { &d.kind };
+            return Ok(format!("Proof {subject} is no longer accepted: maintainer decision {} ({kind}) decided {}", d.id, d.status));
+        }
+        match self.designation(dctx, subject)? {
+            Some(des) if des.prover_verified => {
+                let key = dctx.policy.at(&["quorum", "deliverables", "statement_check_quorum"]).and_then(Value::as_str).filter(|k| !k.is_empty()).unwrap_or("medium");
+                let need = dctx.policy.number(&["quorum", "quorum", key], 2.0);
+                let classified = classify_reviews(subject, &raw_authors(record), reviews, round, dctx)?;
+                let ids: Vec<&str> = classified.iter().filter(|r| r.counted && matches!(r.verdict.as_str(), "valid" | "valid-narrower")).map(|r| r.id.as_str()).collect();
+                if (ids.len() as f64) < need {
+                    let found = match review_phrase(&ids) {
+                        Some(reviews) => format!("; {reviews}"),
+                        None => String::new(),
+                    };
+                    return Ok(format!(
+                        "Proof {subject} is no longer accepted: prover verification needs {need} counted supporting statement-check reviews in review round {round}, found {}{found}",
+                        ids.len()
+                    ));
+                }
+                let version = dctx.policy.at(&["points", "version"]).and_then(Value::as_str).unwrap_or("");
+                Ok(format!("Proof {subject} is still prover-verified in review round {round}, but policy points {version} no longer pays proof-accepted"))
+            }
+            Some(des) => Ok(format!("Proof {subject} is no longer accepted: automatic designation is {} and not prover-verified (review round {round})", des.verdict)),
+            None => Ok(format!("Proof {subject} is no longer accepted: no prover verification is recorded (review round {round})")),
+        }
+    }
+
+    fn bug_credit_reason(&self, event: &str, subject: &str, person: i64) -> String {
+        let entries: Vec<&Value> = self.repo.governance.bug_credits.iter().filter(|e| bug_credit_subject(e) == subject).collect();
+        let label = if event == SECURITY_REPORT_ACCEPTED_EVENT { "Security credit" } else { "Bug credit" };
+        if entries.is_empty() {
+            return format!("{label} for {subject} is no longer listed in governance/bug-credits.yaml (was paying {event})");
+        }
+        if let Some(entry) = entries.iter().copied().find(|e| js::integer(e.get("reporter")) == Some(person)) {
+            let kind = js::text_of(entry.get("kind"));
+            let severity = js::text_of(entry.get("severity"));
+            let granted = js::text_of(entry.get("granted_at"));
+            return format!("{label} for {subject} changed in governance/bug-credits.yaml (kind {kind}, severity {severity}, granted {granted})");
+        }
+        let entry = entries[0];
+        let reporter = js::text_of(entry.get("reporter"));
+        format!("{label} for {subject} in governance/bug-credits.yaml now names reporter {reporter} instead of {person}")
+    }
+
+    fn breadth_reason(&self, subject: &str) -> String {
+        let pp = points_policy(self.ctx);
+        if !js::truthy(pp.get("breadth_bonus")) {
+            let version = pp.get("version").and_then(Value::as_str).unwrap_or("");
+            return format!("Breadth bonus for {subject} is no longer enabled under policy points {version}");
+        }
+        format!("Breadth milestone {subject} is no longer reached by the accepted outputs on main")
+    }
+
+    fn misalignment_reason(&self, subject: &str) -> Res<String> {
+        let state = self.ctx.db.get::<String>("SELECT state FROM misalignments WHERE id = ?", [subject])?;
+        Ok(match state.as_deref() {
+            Some(state) if state != "promoted" => format!("Misalignment {subject} is no longer promoted (state {state})"),
+            Some(_) => format!("Promoted misalignment {subject} no longer has its graveyard authors on main"),
+            None => format!("Misalignment {subject} is no longer recorded on main"),
+        })
+    }
+}
+
 /// Post the difference between the desired and the posted ledger. Returns the entries posted. A take-back is a `reversal`
 /// when the outcome no longer stands and a `reconcile-adjust` when only an amount changed (a policy value or cap, links,
 /// authors, cap order); only `reversal` counts for tiers (ADR 4004 amendment of 2026-12-12).
 pub fn settle_ledger(ctx: &Ctx, repo: &Arc<RepoContent>, request_id: &str) -> Res<i64> {
     ctx.db.tx(|| {
-        let mut desired = desired_ledger(ctx, repo)?;
+        let (mut desired, outcomes) = desired_for(ctx, repo, points_policy(ctx))?;
         let rows = ctx.db.all::<LedgerRow>("SELECT seq, person, centipoints, event, subject, policy_version, reverses, agent FROM ledger ORDER BY seq", [])?;
         let by_seq: HashMap<i64, &LedgerRow> = rows.iter().map(|r| (r.seq, r)).collect();
         let mut posted = posted_drafts(&rows, &by_seq);
@@ -328,6 +613,8 @@ pub fn settle_ledger(ctx: &Ctx, repo: &Arc<RepoContent>, request_id: &str) -> Re
             return Ok(0);
         }
         let agents = OnceCell::new();
+        let causes = OnceCell::new();
+        let outcome_index: OnceCell<HashMap<&str, &FindingOutcome>> = OnceCell::new();
         let mut unreversed = ReversalIndex::build(&rows);
         let credits = original_credits(&delta, &rows);
         for d in &delta {
@@ -358,7 +645,17 @@ pub fn settle_ledger(ctx: &Ctx, repo: &Arc<RepoContent>, request_id: &str) -> Re
                     None => agents.get_or_init(|| AgentLookup::build(repo)).find(d.person, event, &d.subject).unwrap_or_default(),
                 }
             };
-            let entry = LedgerInput { person: d.person, centipoints: d.centipoints, event: d.event.clone(), subject: d.subject.clone(), agent };
+            let reversal_reason = if d.event == REVERSAL_EVENT {
+                let by_id = outcome_index.get_or_init(|| outcomes.iter().map(|o| (o.id.as_str(), o)).collect());
+                let outcome = by_id.get(d.subject.as_str()).copied();
+                let helper = causes.get_or_init(|| ReversalCauseHelper::new(ctx, repo));
+                Some(helper.reason(event, &d.subject, d.person, outcome)?)
+            } else {
+                None
+            };
+            let entry = LedgerInput {
+                person: d.person, centipoints: d.centipoints, event: d.event.clone(), subject: d.subject.clone(), agent, reversal_reason,
+            };
             post_ledger(ctx, &entry, "system:settle", request_id, reverses)?;
         }
         Ok(delta.len() as i64)
