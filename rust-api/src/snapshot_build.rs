@@ -10,7 +10,7 @@
 use crate::{
     attestations::all_execution_attestations, audit::{AuditRow, audit_tail}, autoreview::all_designations, checker::ledger_reasons::explain_ledger_entry, context::{App, Ctx, Seed, Together}, db::{Db, Shared}, guardrail::guardrail_stats,
     implementers::snapshot_section, js::{self, Ms}, lease_totals, mirror_feedback::mirror_snapshot_data, people::{PersonRow, public_person}, questions::question_views, research::read_research_board,
-    snapshot::{follow_up_items, intake_items, status_object}, task_catalog::write_task_summaries, tasks::{closed_escalations, require_final_auto_review}, throughput::preload_earned_activity,
+    snapshot::{follow_up_items, intake_items, review_recorded_at, status_object}, task_catalog::write_task_summaries, tasks::{closed_escalations, require_final_auto_review}, throughput::preload_earned_activity,
     util::{DAY, Error, Res, hex, iso, parse_json, parse_json_or},
 };
 use flate2::{Compress, Compression, Crc, FlushCompress, Status};
@@ -433,6 +433,7 @@ enum Job {
     Research,
     Guardrails,
     Mirrors,
+    ReviewRecordedAt,
 }
 
 /// What a job gives.
@@ -446,7 +447,7 @@ impl Job {
         match self {
             Job::Links => "(links)", Job::Count(..) => "(count)", Job::Counted => "(counted)", Job::Status => "status", Job::Tasks => "tasks", Job::Leases(..) => "leases", Job::Audit => "audit", Job::Ledger(..) => "ledger", Job::People(..) => "people", Job::Intake => "intake",
             Job::Runs => "orchestrator_runs", Job::FollowUps => "follow_ups", Job::Escalations => "escalations_closed", Job::Implementer => "implementer", Job::Designations => "designations", Job::Attestations => "execution_attestations",
-            Job::Questions => "questions", Job::Research => "research", Job::Guardrails => "guardrails", Job::Mirrors => "mirrors",
+            Job::Questions => "questions", Job::Research => "research", Job::Guardrails => "guardrails", Job::Mirrors => "mirrors", Job::ReviewRecordedAt => "review_recorded_at",
         }
     }
     /// The longest begin first, so that none of them is left over at the end. The leases are in parts that fill the gaps.
@@ -490,6 +491,7 @@ impl Job {
             Job::Research => js::write(&read_research_board(ctx, None)?, out.row("")),
             Job::Guardrails => js::write(&guardrail_stats(ctx)?, out.row("")),
             Job::Mirrors => js::write(&mirror_snapshot_data(ctx)?, out.row("")),
+            Job::ReviewRecordedAt => js::write(&review_recorded_at(ctx)?.into(), out.row("")),
         }
         Ok(Made::Rows(out.finish()))
     }
@@ -718,7 +720,7 @@ fn jobs(ctx: &Ctx, ledger: &Ledger, threads: usize) -> Res<Vec<Job>> {
     }
     jobs.push(Job::People(from, i64::MAX));
     jobs.extend([
-        Job::Intake, Job::Runs, Job::FollowUps, Job::Escalations, Job::Implementer, Job::Designations, Job::Attestations, Job::Questions, Job::Research, Job::Guardrails, Job::Mirrors,
+        Job::Intake, Job::Runs, Job::FollowUps, Job::Escalations, Job::Implementer, Job::Designations, Job::Attestations, Job::Questions, Job::Research, Job::Guardrails, Job::Mirrors, Job::ReviewRecordedAt,
     ]);
     Ok(jobs)
 }
@@ -754,7 +756,7 @@ fn assemble(jobs: &[Job], made: Vec<Made>, kept: &mut Kept, now: Ms, final_revie
     );
     kept.old.0.clear();
     for (name, blocks) in sections {
-        let list = !matches!(name, "status" | "implementer" | "research" | "guardrails" | "mirrors");
+        let list = !matches!(name, "status" | "implementer" | "research" | "guardrails" | "mirrors" | "review_recorded_at");
         let _ = write!(glue, ",\"{name}\":{}", if list { "[" } else { "" });
         for (i, b) in blocks.into_iter().enumerate() {
             if i > 0 { glue.push(',') }

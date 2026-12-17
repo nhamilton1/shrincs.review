@@ -4,7 +4,7 @@ use crate::attestations::{all_execution_attestations, replay_execution_attestati
 use crate::mirror_feedback::mirror_snapshot_data;
 use crate::{
     audit::{AuditRow, all_audit, audit_tail, verify_chain}, autoreview::{all_designations, replay_auto_review},
-    checker::{loader::read_content, follow_ups::{FollowUpLeads, follow_up_leads, follow_up_views}, minisign::{MinisignKey, effective_keyring, minisign_verify_keyring, protocol_date}, model::RepoContent},
+    checker::{loader::read_content, follow_ups::{FollowUpLeads, follow_up_leads, follow_up_views}, minisign::{MinisignKey, effective_keyring, minisign_verify_keyring, protocol_date}, model::{RecordFile, RepoContent}},
     context::Ctx, controls::{mode, pauses}, db::{Args, FromRow, bind, number}, graveyard_mission::{MISALIGNMENT_SUFFIX, replay_graveyard_mission_audit, restore_misalignment_task},
     guardrail::guardrail_stats, implementers::{FOCUS_SUFFIX, FOCUS_SYNTHESIS_SUFFIX, QUESTION_OP, QUESTION_SUFFIX, SECOND_LOOK_SUFFIX, restore_ask_task, restore_focus_synthesis_task, restore_second_look, snapshot_section}, js::{self, Utf8}, leases::{LeaseRow, lease_fields},
     ledger_reads::read_ledger_entries, people::{PersonRow, public_person}, questions::{QUEUE_OP, REVIEW_OP, question_views},
@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use rusqlite::{params, types::Value as Sql};
 use serde_json::{Value, json};
-use std::{collections::HashMap, fs, path::Path, sync::{Arc, LazyLock, Weak}};
+use std::{collections::{HashMap, HashSet}, fs, path::Path, sync::{Arc, LazyLock, Weak}};
 
 /// The key ID of a signature that verifies.
 fn verifies(ctx: &Ctx, bytes: &[u8], signature: &str) -> Option<String> {
@@ -322,6 +322,108 @@ fn ledger_watermark(segments: &Object) -> (Value, Value) {
     (ledger.len().into(), ledger.last().map_or(Value::Null, |e| e["seq"].clone()))
 }
 
+/// A snapshot receipt timestamp: the full ISO-8601 instant with timezone and a real calendar date/time that the
+/// snapshot reader in `checker/src/snapshot.ts` accepts. Older or malformed rows are omitted rather than poisoning the
+/// whole snapshot for ingestion/site builds.
+pub(crate) fn is_snapshot_instant(s: &str) -> bool {
+    static ISO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$").unwrap());
+    let Some(c) = ISO.captures(s) else { return false };
+    let n = |i: usize| c[i].parse::<i64>().unwrap_or(-1);
+    let (year, month, day, hour, minute, second) = (n(1), n(2), n(3), n(4), n(5), n(6));
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month as usize - 1];
+    if day > month_days {
+        return false;
+    }
+    if &c[7] != "Z" {
+        let zone_hour = c[7][1..3].parse::<i64>().unwrap_or(99);
+        let zone_minute = c[7][4..6].parse::<i64>().unwrap_or(99);
+        if zone_hour > 23 || zone_minute > 59 {
+            return false;
+        }
+    }
+    js::parse_date(s).is_some()
+}
+
+/// Resolved recorded time for each merged review, keyed by review ID. Uses the same lookup as `tasks::derive_ctx`: the
+/// latest submission time for the reserved review ID, else the lease end or the reviewer/subject history fallback. A
+/// review with no resolved time, or whose resolved time is not a valid snapshot instant, is left out.
+///
+/// The reads are bounded to the merged review IDs and reviewers (review tables grow without bound); the snapshot
+/// builder runs this for every snapshot, and unrelated reservations or history must not be read.
+pub fn review_recorded_at(ctx: &Ctx) -> Res<Object> {
+    let Some(repo) = &ctx.repo else { return Ok(Object::new()) };
+    let mut reviews: Vec<(&RecordFile, &str)> = vec![];
+    for bundle in &repo.findings {
+        let subject = bundle.finding.id();
+        for review in &bundle.reviews {
+            if !review.id().is_empty() {
+                reviews.push((review.as_ref(), subject));
+            }
+        }
+    }
+    for review in &repo.reviews {
+        if !review.id().is_empty() {
+            reviews.push((review.as_ref(), review.str("subject").unwrap_or("")));
+        }
+    }
+    if reviews.is_empty() {
+        return Ok(Object::new());
+    }
+    let ids: Vec<&str> = reviews.iter().map(|(r, _)| r.id()).filter(|id| id.starts_with("REV-")).collect::<HashSet<_>>().into_iter().collect();
+    let mut by_review: HashMap<String, String> = HashMap::new();
+    if !ids.is_empty() {
+        let ids_json = js::stringify(&json!(ids));
+        for (id, at) in ctx.db.all::<(String, Option<String>)>(
+            "SELECT i.id, COALESCE(MAX(s.at), l.ended_at) AS recorded_at
+            FROM lease_ids i
+            JOIN leases l ON l.id = i.lease
+            LEFT JOIN submissions s ON s.lease = l.id
+            WHERE i.id LIKE 'REV-%' AND i.id IN (SELECT value FROM json_each(?))
+            GROUP BY i.id, l.id, l.ended_at",
+            [ids_json],
+        )? {
+            if let Some(at) = at.filter(|at| is_snapshot_instant(at)) {
+                let slot = by_review.entry(id).or_default();
+                if at > *slot {
+                    *slot = at;
+                }
+            }
+        }
+    }
+    let reviewers: Vec<i64> = reviews.iter().map(|(r, _)| r.authors().first().copied().unwrap_or(0)).collect::<HashSet<_>>().into_iter().collect();
+    let reviewers_json = js::stringify(&json!(reviewers));
+    let mut by_pair: HashMap<(i64, String), String> = HashMap::new();
+    for (reviewer, subject, at) in ctx.db.all::<(i64, String, String)>(
+        "SELECT reviewer, subject, at FROM review_history WHERE at LIKE '%T%' AND reviewer IN (SELECT value FROM json_each(?))",
+        [reviewers_json],
+    )? {
+        if !is_snapshot_instant(&at) {
+            continue;
+        }
+        let subject = subject.split('#').next().unwrap_or("").to_owned();
+        let slot = by_pair.entry((reviewer, subject)).or_default();
+        if at > *slot {
+            *slot = at;
+        }
+    }
+    let mut out = Object::new();
+    for (review, subject) in reviews {
+        let id = review.id();
+        if out.contains_key(id) {
+            continue;
+        }
+        let reviewer = review.authors().first().copied().unwrap_or(0);
+        if let Some(at) = by_review.get(id).or_else(|| by_pair.get(&(reviewer, subject.to_owned()))) {
+            out.insert(id.to_owned(), Value::String(at.clone()));
+        }
+    }
+    Ok(out)
+}
+
 /// `buildSnapshot(ctx, auditTailSize, { allTasks })`. One instant for status, lease cutoffs and time-dependent public profiles.
 /// `audit_tail_size` is 500 by default.
 pub fn build_snapshot(source: &Ctx, audit_tail_size: i64, all_tasks: bool) -> Res<Value> {
@@ -348,6 +450,7 @@ pub fn build_snapshot(source: &Ctx, audit_tail_size: i64, all_tasks: bool) -> Re
     put("research", read_research_board(ctx, None)?);
     put("guardrails", guardrail_stats(ctx)?);
     put("mirrors", mirror_snapshot_data(ctx)?);
+    put("review_recorded_at", review_recorded_at(ctx)?.into());
     Ok(out.into())
 }
 

@@ -4,7 +4,7 @@ import { GITHUB_LOGIN_RE, profileKeys } from "./profile-urls.ts";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  STRATA, buildLocusIndex, classifyRecordMission, deriveFinding, deriveFollowUps, hasUnverifiedExecutionCaveat, isReversalEvent, missionMultiplier, normalizeModelCompany, parseFrontMatter, deriveGraveyard, deriveNodeStatus, emptySnapshot, escalationClosedFromSnapshot, loadPolicy, loadRepo, requireFinalAutoReviewFromSnapshot, supersessions,
+  STRATA, buildLocusIndex, classifyRecordMission, deriveFinding, deriveFollowUps, hasUnverifiedExecutionCaveat, isReversalEvent, missionMultiplier, normalizeModelCompany, parseFrontMatter, deriveGraveyard, deriveNodeStatus, emptySnapshot, escalationClosedFromSnapshot, loadPolicy, loadRepo, requireFinalAutoReviewFromSnapshot, reviewRecordedAtFromSnapshot, supersessions,
   type ApiSnapshot, type DecisionFrontMatter, type DerivedLead, type CommonFrontMatter, type DeriveContext, type DerivedGraveyardEntry, type FindingBundle,
   type FindingOutcome, type FindingState, type Link, type MisalignmentOrigin, type MissionTier, type NodeStatus, type PinRef, type PointsPolicy, type Policy, type RecordFile, type RepoContent,
   type ReviewFrontMatter, type ReviewerInfo, type Severity, type SnapshotDesignation, type SnapshotExecutionAttestation, type SnapshotImplementerEntry, type SnapshotIntake, type SnapshotPerson, type SnapshotQuestion, type SnapshotTaskLive, type Stratum, type TaskFrontMatter,
@@ -207,6 +207,9 @@ for (const l of snapshot.leases ?? []) {
   }
 }
 
+// Validated once at load; undefined only when the field is absent (an older snapshot keeps the lease issue-time fallback).
+const snapshotReviewRecordedAt = reviewRecordedAtFromSnapshot(snapshot);
+
 export const deriveCtx: DeriveContext = {
   policy,
   people: reviewerInfo,
@@ -230,7 +233,7 @@ export const deriveCtx: DeriveContext = {
       unverified_execution: hasUnverifiedExecutionCaveat(d.reasoning),
     };
   },
-  reviewRecordedAt: (reviewId) => reviewLeaseIssuedAt.get(reviewId),
+  reviewRecordedAt: (reviewId) => snapshotReviewRecordedAt ? snapshotReviewRecordedAt(reviewId) : reviewLeaseIssuedAt.get(reviewId),
   // Two-stage review, as in the API (rust-api/src/tasks.rs derive_ctx): once automatic review runs, the reviews filed before
   // a designation are its input and do not decide the finding on their own. Uses the snapshot's explicit flag when
   // present and falls back to whether the snapshot carries any designation for older snapshots without it.

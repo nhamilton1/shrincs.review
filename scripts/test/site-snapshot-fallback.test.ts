@@ -71,6 +71,19 @@ describe("snapshot shape check", () => {
     expect(snapshotProblems({ ...rest, schema: "x" }, ctx, now)).toEqual([expect.stringMatching(/schema/), "status is missing", "people is missing"]);
     expect(snapshotProblems({ ...fresh, generated_at: "yesterday" }, ctx, now)).toEqual(["generated_at is missing or not a time"]);
   });
+  it("accepts legacy absence, empty and valid review_recorded_at maps and rejects malformed ones", () => {
+    expect(snapshotProblems(fresh, ctx, now)).toEqual([]);
+    expect(snapshotProblems({ ...fresh, review_recorded_at: {} }, ctx, now)).toEqual([]);
+    expect(snapshotProblems({ ...fresh, review_recorded_at: { "REV-000912": "2026-12-15T14:00:00Z" } }, ctx, now)).toEqual([]);
+    for (const bad of [[], null, "REV-000912", 1]) {
+      expect(snapshotProblems({ ...fresh, review_recorded_at: bad }, ctx, now)).toEqual(["review_recorded_at is not an object"]);
+    }
+    for (const bad of ["2026-12-15", "2026-12-15T14:00:00", "yesterday", 14, null]) {
+      expect(snapshotProblems({ ...fresh, review_recorded_at: { "REV-000912": bad } }, ctx, now)).toEqual([
+        expect.stringContaining("REV-000912"),
+      ]);
+    }
+  });
   it("requires tasks and people once the project has any", () => {
     expect(snapshotProblems({ ...fresh, tasks: [] }, ctx, now)).toEqual(["tasks is empty but the project has tasks"]);
     expect(snapshotProblems({ ...fresh, tasks: [] }, { contentHasTasks: false, previous: { tasks: 3, people: 0 } }, now)).toHaveLength(1);
@@ -130,7 +143,7 @@ describe("resolveSnapshot", () => {
     const dir = mkdtempSync(join(tmpdir(), "snapshot-bootstrap-"));
     try {
       for (const path of [
-        "scripts/ops/site-snapshot-source.ts", "checker/src/model.ts",
+        "scripts/ops/site-snapshot-source.ts", "checker/src/model.ts", "checker/src/snapshot.ts",
         ...["handler", "attestation", "der", "untar"].map((name) => `infra/lambdas/site-deployer/${name}.ts`),
       ]) cpSync(join(import.meta.dirname, "../..", path), join(dir, path));
       const args = input({ lastGood: noLastGood });

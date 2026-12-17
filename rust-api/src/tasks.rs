@@ -875,12 +875,14 @@ impl ReviewTimes {
             GROUP BY i.id, l.id, l.ended_at", [],
         )?;
         for (id, at) in reserved {
-            if let Some(at) = at.filter(|at| !at.is_empty()) {
+            if let Some(at) = at.filter(|at| crate::snapshot::is_snapshot_instant(at)) {
                 latest(&mut out.by_review, id, at);
             }
         }
         for (reviewer, subject, at) in ctx.db.all::<(i64, String, String)>("SELECT reviewer, subject, at FROM review_history WHERE at LIKE '%T%'", [])? {
-            latest(&mut out.by_pair, (reviewer, subject.split('#').next().unwrap().to_owned()), at);
+            if crate::snapshot::is_snapshot_instant(&at) {
+                latest(&mut out.by_pair, (reviewer, subject.split('#').next().unwrap().to_owned()), at);
+            }
         }
         Ok(out)
     }

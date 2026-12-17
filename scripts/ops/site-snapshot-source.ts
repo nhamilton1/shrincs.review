@@ -15,6 +15,7 @@ import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } 
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { TASK_STATES } from "../../checker/src/model.ts";
+import { reviewRecordedAtProblems } from "../../checker/src/snapshot.ts";
 import { parsePointer } from "../../infra/lambdas/site-deployer/handler.ts";
 import { untarGz } from "../../infra/lambdas/site-deployer/untar.ts";
 
@@ -68,6 +69,7 @@ export function snapshotProblems(value: unknown, ctx: ShapeContext, now: number)
   if (out.length) return out;
   if ("ledger_entry_count" in value && !count(value.ledger_entry_count)) out.push("ledger_entry_count is not a count");
   if ("ledger_max_seq" in value && value.ledger_max_seq !== null && !count(value.ledger_max_seq)) out.push("ledger_max_seq is not a count or null");
+  out.push(...reviewRecordedAtProblems(value));
   if (out.length) return out;
   const len = (k: (typeof ARRAYS)[number]) => (value[k] as unknown[]).length;
   if (len("tasks") === 0 && (ctx.contentHasTasks || (ctx.previous?.tasks ?? 0) > 0)) out.push("tasks is empty but the project has tasks");

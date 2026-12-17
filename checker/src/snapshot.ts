@@ -265,6 +265,12 @@ export interface ApiSnapshot {
   require_final_auto_review?: boolean;
   /** Clean organizational mirror publications and maintainer/trusted feedback (additive; absent in older snapshots). */
   mirrors?: SnapshotMirrors;
+  /**
+   * Resolved recorded time for each merged review, keyed by review ID (issue #56650): latest submission time for the
+   * reserved review ID, else the lease end, else reviewer/subject history. Additive; absent in older snapshots. For a
+   * snapshot that carries this field, a missing review ID means unresolved and must not fall back to the lease issue time.
+   */
+  review_recorded_at?: Record<string, string>;
 }
 
 export interface SnapshotEscalationClosed {
@@ -289,6 +295,84 @@ export function escalationClosedFromSnapshot(snapshot: { escalations_closed?: un
 export function requireFinalAutoReviewFromSnapshot(snapshot: { require_final_auto_review?: unknown; designations?: unknown }): boolean {
   if (typeof snapshot.require_final_auto_review === "boolean") return snapshot.require_final_auto_review;
   return Array.isArray(snapshot.designations) && snapshot.designations.some((d) => d && typeof (d as { object?: unknown }).object === "string");
+}
+
+const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/;
+
+/** A full ISO-8601 instant with a timezone and a real calendar date/time (not a date alone or a rolled-over date). */
+function isIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const match = ISO_TIMESTAMP_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return false;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!;
+  if (day > monthDays) return false;
+  const zone = match[8]!;
+  if (zone !== "Z") {
+    const zoneHour = Number(zone.slice(1, 3));
+    const zoneMinute = Number(zone.slice(4, 6));
+    if (zoneHour > 23 || zoneMinute > 59) return false;
+  }
+  return Number.isFinite(Date.parse(value));
+}
+
+interface ParsedReviewRecordedAt {
+  present: boolean;
+  byReview: ReadonlyMap<string, string>;
+  problems: string[];
+}
+
+function parseReviewRecordedAt(snapshot: { review_recorded_at?: unknown }): ParsedReviewRecordedAt {
+  const absent: ParsedReviewRecordedAt = { present: false, byReview: new Map(), problems: [] };
+  if (!Object.hasOwn(snapshot, "review_recorded_at") || snapshot.review_recorded_at === undefined) return absent;
+  const raw = snapshot.review_recorded_at;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { present: true, byReview: new Map(), problems: ["review_recorded_at is not an object"] };
+  }
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) {
+    return { present: true, byReview: new Map(), problems: ["review_recorded_at is not a plain object"] };
+  }
+  const byReview = new Map<string, string>();
+  const problems: string[] = [];
+  for (const id of Object.keys(raw)) {
+    if (!id) {
+      problems.push("review_recorded_at has an empty review ID");
+      continue;
+    }
+    const value = (raw as Record<string, unknown>)[id];
+    if (!isIsoTimestamp(value)) {
+      problems.push(`review_recorded_at entry ${JSON.stringify(id)} is not an ISO timestamp`);
+      continue;
+    }
+    byReview.set(id, value);
+  }
+  return { present: true, byReview, problems };
+}
+
+/** Problems with the optional `review_recorded_at` snapshot field; absent (legacy) and valid maps have none. */
+export function reviewRecordedAtProblems(snapshot: { review_recorded_at?: unknown }): string[] {
+  return parseReviewRecordedAt(snapshot).problems;
+}
+
+/**
+ * `DeriveContext.reviewRecordedAt` from a snapshot (issue #56650). Returns `undefined` only when the field is absent
+ * (older snapshot: the caller may keep its claim-time fallback). When present, returns a validated read-only lookup:
+ * an unresolved review ID is `undefined` and must not fall back. A malformed map or timestamp throws.
+ */
+export function reviewRecordedAtFromSnapshot(snapshot: { review_recorded_at?: unknown }): ((reviewId: string) => string | undefined) | undefined {
+  const parsed = parseReviewRecordedAt(snapshot);
+  if (parsed.problems.length > 0) throw new Error(`malformed snapshot review_recorded_at: ${parsed.problems.join("; ")}`);
+  if (!parsed.present) return undefined;
+  const byReview = parsed.byReview;
+  return (reviewId) => byReview.get(reviewId);
 }
 
 export interface SnapshotExecutionAttestation {
