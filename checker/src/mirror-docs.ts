@@ -228,6 +228,312 @@ export function lintMirrorText(md: string): MirrorLintIssue[] {
   return issues;
 }
 
+export type MirrorLinkKind = "blob" | "tree";
+
+export interface MirrorLink {
+  /** Original URL as it appeared in the text (trailing sentence punctuation trimmed). */
+  url: string;
+  /** `owner/name` repository parsed from the URL. */
+  repo: string;
+  kind: MirrorLinkKind;
+  /** URL-decoded git ref (e.g. `main`, `proposal/<slug>`, `review-dossier`). */
+  ref: string;
+  /** URL-decoded path inside the repository, without a leading slash. Empty only for a repo-root `tree` link. */
+  path: string;
+  /** Fragment after `#` (e.g. `L10-L20`), without the leading `#`. */
+  anchor: string | null;
+  /** Query string after `?`, without the leading `?`. */
+  query: string | null;
+  /** True when the ref or path contained malformed percent-encoding. */
+  malformedEncoding: boolean;
+}
+
+export interface MirrorLinkTarget {
+  kind: MirrorLinkKind;
+  ref: string;
+  path: string;
+}
+
+export type MirrorLinkTargetExists = (target: MirrorLinkTarget) => boolean;
+
+export interface BrokenMirrorLink {
+  link: MirrorLink;
+  reason: "malformed-encoding" | "invalid-path" | "missing-target" | "unverified";
+  message: string;
+}
+
+export interface MirrorLinkValidationResult {
+  ok: boolean;
+  links: MirrorLink[];
+  broken: BrokenMirrorLink[];
+}
+
+const MIRROR_GH_LINK_RE =
+  /https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(blob|tree)\/([^\s)\]<>"'`|*]+)/gi;
+
+function trimLinkPunctuation(raw: string): string {
+  return raw.replace(/[.,;:!]+$/, "");
+}
+
+function splitGithubRefAndPath(rawTail: string): { refSegments: string[]; pathSegments: string[] } {
+  const cleaned = rawTail.replace(/^\/+/, "").replace(/\/+$/, "");
+  if (!cleaned) return { refSegments: [], pathSegments: [] };
+  const segments = cleaned.split("/");
+  const first = segments[0];
+  if (first === "refs" && (segments[1] === "heads" || segments[1] === "tags") && segments.length >= 3) {
+    const afterPrefix = segments.slice(2);
+    if ((afterPrefix[0] === "proposal" || afterPrefix[0] === "decision") && afterPrefix.length >= 2) {
+      return { refSegments: segments.slice(0, 4), pathSegments: segments.slice(4) };
+    }
+    return { refSegments: segments.slice(0, 3), pathSegments: segments.slice(3) };
+  }
+  if ((first === "proposal" || first === "decision") && segments.length >= 2) {
+    return { refSegments: segments.slice(0, 2), pathSegments: segments.slice(2) };
+  }
+  return { refSegments: segments.slice(0, 1), pathSegments: segments.slice(1) };
+}
+
+function decodeLinkSegments(segments: readonly string[]): { value: string; ok: boolean } {
+  let ok = true;
+  const decoded = segments.map((segment) => {
+    try {
+      return decodeURIComponent(segment);
+    } catch {
+      ok = false;
+      return segment;
+    }
+  });
+  return { value: decoded.join("/"), ok };
+}
+
+function parseMirrorLinkMatch(match: RegExpExecArray): MirrorLink {
+  const repo = match[1]!;
+  const kind: MirrorLinkKind = match[2]!.toLowerCase() === "tree" ? "tree" : "blob";
+  const rawTail = trimLinkPunctuation(match[3]!);
+  const url = trimLinkPunctuation(match[0]!);
+
+  const hashIdx = rawTail.indexOf("#");
+  const beforeHash = hashIdx >= 0 ? rawTail.slice(0, hashIdx) : rawTail;
+  const rawAnchor = hashIdx >= 0 ? rawTail.slice(hashIdx + 1) : "";
+  const queryIdx = beforeHash.indexOf("?");
+  const beforeQuery = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash;
+  const rawQuery = queryIdx >= 0 ? beforeHash.slice(queryIdx + 1) : "";
+
+  const { refSegments, pathSegments } = splitGithubRefAndPath(beforeQuery);
+  const refDecoded = decodeLinkSegments(refSegments);
+  const pathDecoded = decodeLinkSegments(pathSegments);
+
+  return {
+    url,
+    repo,
+    kind,
+    ref: refDecoded.value,
+    path: pathDecoded.value,
+    anchor: rawAnchor || null,
+    query: rawQuery || null,
+    malformedEncoding: !refDecoded.ok || !pathDecoded.ok,
+  };
+}
+
+/**
+ * Extract GitHub `blob`/`tree` links pointing at `mirrorRepo`, stripping `#anchor` and `?query` from the target.
+ * Links inside inline code spans or fenced code blocks are ignored, and links to other repositories are untouched.
+ */
+export function extractMirrorLinks(md: string, mirrorRepo: string): MirrorLink[] {
+  const targetRepo = mirrorRepo.trim().toLowerCase();
+  if (!targetRepo) return [];
+  const plain = stripCodeSpans(md);
+  const out: MirrorLink[] = [];
+  for (const match of plain.matchAll(MIRROR_GH_LINK_RE)) {
+    if (match[1]!.toLowerCase() !== targetRepo) continue;
+    out.push(parseMirrorLinkMatch(match));
+  }
+  return out;
+}
+
+function invalidMirrorLinkPath(link: MirrorLink): string | null {
+  if (!link.ref) return "is missing a git ref";
+  if (link.kind === "blob" && !link.path) return "is missing a file path";
+  if (!link.path) return null;
+  for (const segment of link.path.split("/")) {
+    if (!segment || segment === "." || segment === ".." || segment.includes("\0") || segment.includes("\\")) {
+      return `contains an unsupported path segment "${segment}"`;
+    }
+  }
+  return null;
+}
+
+function brokenMirrorLink(
+  link: MirrorLink,
+  opts: { targetExists?: MirrorLinkTargetExists },
+): BrokenMirrorLink | null {
+  if (link.malformedEncoding) {
+    return {
+      link,
+      reason: "malformed-encoding",
+      message: `Mirror link ${link.url} has malformed URL encoding.`,
+    };
+  }
+  const pathIssue = invalidMirrorLinkPath(link);
+  if (pathIssue) {
+    return { link, reason: "invalid-path", message: `Mirror link ${link.url} ${pathIssue}.` };
+  }
+  if (typeof opts.targetExists !== "function") {
+    return {
+      link,
+      reason: "unverified",
+      message: `Mirror link ${link.url} cannot be verified because no target resolver is configured.`,
+    };
+  }
+  let exists = false;
+  try {
+    exists = opts.targetExists({ kind: link.kind, ref: link.ref, path: link.path }) === true;
+  } catch (err) {
+    return {
+      link,
+      reason: "unverified",
+      message: `Mirror link ${link.url} could not be verified: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (!exists) {
+    return {
+      link,
+      reason: "missing-target",
+      message: `Mirror link ${link.url} points to missing target ${link.ref}:${link.path || "/"}.`,
+    };
+  }
+  return null;
+}
+
+/**
+ * Pure mirror link-target validator. Fails closed: missing paths, missing refs, malformed encoding, invalid paths,
+ * resolver exceptions, and an omitted resolver are all reported as broken links.
+ */
+export function validateMirrorLinks(
+  md: string,
+  opts: { mirrorRepo: string; targetExists?: MirrorLinkTargetExists },
+): MirrorLinkValidationResult {
+  const links = extractMirrorLinks(md, opts.mirrorRepo);
+  const broken: BrokenMirrorLink[] = [];
+  for (const link of links) {
+    const issue = brokenMirrorLink(link, opts);
+    if (issue) broken.push(issue);
+  }
+  return { ok: broken.length === 0, links, broken };
+}
+
+export interface OmitMirrorLinksResult {
+  text: string;
+  omitted: BrokenMirrorLink[];
+}
+
+/**
+ * Remove markdown/plain links to unavailable mirror targets while keeping their visible label intact.
+ * Links inside code spans or fenced code blocks are left untouched. Fails closed without a resolver.
+ */
+export function omitUnavailableMirrorLinks(
+  md: string,
+  opts: { mirrorRepo: string; targetExists?: MirrorLinkTargetExists },
+): OmitMirrorLinksResult {
+  const omitted: BrokenMirrorLink[] = [];
+  const checkUrl = (rawUrl: string): BrokenMirrorLink | null => {
+    const cleaned = rawUrl.replace(/^<|>$/g, "").trim();
+    const links = extractMirrorLinks(cleaned, opts.mirrorRepo);
+    if (links.length !== 1) return null;
+    return brokenMirrorLink(links[0]!, opts);
+  };
+  const parts = md.split(/(```[\s\S]*?```|`[^`\n]*`)/g);
+  const text = parts
+    .map((part, idx) => {
+      if (idx % 2 === 1) return part;
+      let out = part.replace(
+        /\[([^\]\n]*)\]\(\s*<?(https?:\/\/github\.com\/[^)\s>]+)>?\s*\)/gi,
+        (whole, label: string, rawUrl: string) => {
+          const issue = checkUrl(rawUrl);
+          if (!issue) return whole;
+          omitted.push(issue);
+          const trimmedLabel = label.trim();
+          const isBareUrlLabel = /^https?:\/\//i.test(trimmedLabel);
+          return isBareUrlLabel ? "" : label;
+        },
+      );
+      out = out.replace(MIRROR_GH_LINK_RE, (whole) => {
+        const trimmed = trimLinkPunctuation(whole);
+        const suffix = whole.slice(trimmed.length);
+        const issue = checkUrl(trimmed);
+        if (!issue) return whole;
+        omitted.push(issue);
+        return suffix;
+      });
+      return out;
+    })
+    .join("");
+  return { text, omitted };
+}
+
+/** Convenience wrapper returning only the broken mirror links. */
+export function findBrokenMirrorLinks(
+  md: string,
+  opts: { mirrorRepo: string; targetExists?: MirrorLinkTargetExists },
+): BrokenMirrorLink[] {
+  return validateMirrorLinks(md, opts).broken;
+}
+
+function normalizeMirrorRef(ref: string): string {
+  const trimmed = ref.trim().replace(/^\/+|\/+$/g, "");
+  if (!trimmed) return "";
+  if (trimmed.startsWith("refs/heads/")) {
+    const branch = trimmed.slice("refs/heads/".length).replace(/\/+$/, "");
+    return branch ? `heads:${branch}` : "";
+  }
+  if (trimmed.startsWith("refs/tags/")) {
+    const tag = trimmed.slice("refs/tags/".length).replace(/\/+$/, "");
+    return tag ? `tags:${tag}` : "";
+  }
+  if (trimmed.startsWith("refs/")) return `refs:${trimmed}`;
+  return `heads:${trimmed}`;
+}
+
+/**
+ * Build a fail-closed target resolver from a per-ref file listing (e.g. `git ls-tree -r --name-only <ref>`).
+ * A `blob` must match a file exactly; a `tree` must match a directory prefix (file or repo root also accepted).
+ */
+export function createMirrorLinkTargetExists(
+  trees: ReadonlyMap<string, readonly string[]> | Readonly<Record<string, readonly string[]>>,
+): MirrorLinkTargetExists {
+  const index = new Map<string, { files: Set<string>; dirs: Set<string> }>();
+  const entries: Array<[string, readonly string[]]> = trees instanceof Map ? [...trees.entries()] : Object.entries(trees);
+  for (const [rawRef, rawFiles] of entries) {
+    const ref = normalizeMirrorRef(rawRef);
+    if (!ref) continue;
+    let entry = index.get(ref);
+    if (!entry) {
+      entry = { files: new Set(), dirs: new Set() };
+      index.set(ref, entry);
+    }
+    const files = Array.isArray(rawFiles) ? rawFiles : [];
+    for (const rawFile of files) {
+      if (typeof rawFile !== "string") continue;
+      const norm = rawFile.trim().replace(/\\/g, "/").replace(/^\.?\//, "").replace(/\/+$/, "");
+      if (!norm) continue;
+      entry.files.add(norm);
+      const parts = norm.split("/");
+      for (let i = 1; i < parts.length; i++) {
+        entry.dirs.add(parts.slice(0, i).join("/"));
+      }
+    }
+  }
+  return (target) => {
+    const entry = index.get(normalizeMirrorRef(target.ref));
+    if (!entry) return false;
+    if (target.kind === "tree") {
+      if (target.path === "") return true;
+      return entry.dirs.has(target.path) || entry.files.has(target.path);
+    }
+    return entry.files.has(target.path);
+  };
+}
+
 const HUMAN_TYPE: Record<string, string> = {
   sec: "Security issue",
   math: "Cryptographic / mathematical issue",

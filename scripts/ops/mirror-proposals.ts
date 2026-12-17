@@ -10,8 +10,13 @@
  *     gates via ADR 0048 `checkPatchCandidate()` + Protocol F5 `lintMirrorText()`, and runs a 3-way combined
  *     compatibility check across verified proposals.
  *  4. Pushes `proposal/<slug>` branches, opens color-labeled Draft PRs and grouped Decision Issues, consolidates
- *     (closes with backlink) superseded raw 1-to-1 issues, publishes the `review-dossier` branch (`review/README.md`,
- *     `review/decisions.md`, `review/screening.tsv`, `review/validation.md`), and updates DynamoDB tracking.
+ *     (closes with backlink) superseded raw 1-to-1 issues, publishes the per-proposal evidence bundle at a pinned
+ *     `review-evidence` commit, publishes the `review-dossier` branch (`review/README.md`, `review/decisions.md`,
+ *     `review/screening.tsv`, `review/validation.md`), and updates DynamoDB tracking.
+ *  5. Before publishing, verifies every mirror link against the publish-time tree index (main, `review-dossier`,
+ *     pinned evidence commit, and only pushed proposal branches); unavailable links are omitted from rendered
+ *     bodies instead of dropping the proposal. Already-published PR/issue bodies with dead mirror links are repaired
+ *     the same way on each run.
  *
  * Usage:
  *   bun scripts/ops/mirror-proposals.ts --only ext-bdk-hashcover [--max-prs 8] [--max-decisions 5] [--dry-run]
@@ -23,7 +28,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { signInternal } from "../../checker/src/internal-hmac.ts";
-import { MIRROR_LABELS, extractMirrorFindingIds, lintMirrorText, mirrorLabelsForFinding } from "../../checker/src/mirror-docs.ts";
+import {
+  MIRROR_LABELS,
+  createMirrorLinkTargetExists,
+  extractMirrorFindingIds,
+  lintMirrorText,
+  mirrorLabelsForFinding,
+} from "../../checker/src/mirror-docs.ts";
 import { loadMirrorsConfig, type MirrorEntryConfig } from "../../checker/src/mirrors.ts";
 import { makeBedrockConverseComplete } from "../../infra/lambdas/mirror-sync/bedrock.ts";
 import { makeDefaultAwsDdbStateClient } from "../../infra/lambdas/mirror-sync/ddb.ts";
@@ -31,9 +42,17 @@ import {
   renderCuratedDraftPrBody,
   renderGroupedDecisionIssue,
   renderReviewDossierFiles,
+  renderReviewEvidenceBundle,
   type PublishedDecisionLink,
   type PublishedPrLink,
 } from "../../infra/mirror-patcher/src/render-proposal.ts";
+import {
+  REVIEW_DOSSIER_FILES,
+  buildPublishLinkTrees,
+  collectMirrorLinkRefs,
+  planExistingBodyRemediation,
+  preparePublishedBody,
+} from "../../infra/mirror-patcher/src/publish-links.ts";
 import {
   buildZeroSecretSandboxEnv,
   checkCombinedCompatibility,
@@ -370,6 +389,45 @@ function pushProposalBranch(mirrorRepo: string, mirrorCloneDir: string, verified
   }
 }
 
+function listGitTreeFiles(cwd: string, ref: string): string[] | null {
+  const r = spawnSync("git", ["ls-tree", "-r", "--name-only", ref], {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: 10 * 1024 * 1024,
+    env: buildZeroSecretSandboxEnv(),
+  });
+  if (r.status !== 0) return null;
+  return (r.stdout ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function listProposalBranchFiles(mirrorCloneDir: string, verified: VerifiedProposal): string[] | null {
+  const scratch = mkdtempSync(join(tmpdir(), "shrincs-linkcheck-"));
+  try {
+    runGit(["clone", "--quiet", "--no-hardlinks", mirrorCloneDir, scratch], tmpdir());
+    runGit(["checkout", "--quiet", "-B", verified.branch, "main"], scratch);
+    runGit(["apply", "-"], scratch, verified.unifiedDiff);
+    runGit(["add", "-A"], scratch);
+    const r = spawnSync("git", ["ls-files"], {
+      cwd: scratch,
+      encoding: "utf8",
+      maxBuffer: 10 * 1024 * 1024,
+      env: buildZeroSecretSandboxEnv(),
+    });
+    if (r.status !== 0) return null;
+    return (r.stdout ?? "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  } catch {
+    return null;
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 function pushDossierBranch(mirrorRepo: string, mirrorCloneDir: string, files: Record<string, string>): void {
   const scratch = mkdtempSync(join(tmpdir(), "shrincs-dossier-"));
   try {
@@ -388,6 +446,87 @@ function pushDossierBranch(mirrorRepo: string, mirrorCloneDir: string, files: Re
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+function pushEvidenceBundle(
+  mirrorRepo: string,
+  mirrorCloneDir: string,
+  files: Record<string, string>,
+): { ref: string; files: string[] } {
+  const scratch = mkdtempSync(join(tmpdir(), "shrincs-evidence-"));
+  try {
+    runGit(["clone", "--quiet", "--no-hardlinks", mirrorCloneDir, scratch], tmpdir());
+    const tok = getMirrorToken(mirrorRepo);
+    const dstUrl = `https://x-access-token:${tok}@github.com/${mirrorRepo}.git`;
+    // Keep the stable branch fast-forward-only: resume from origin/review-evidence when present.
+    const fetchExisting = spawnSync("git", ["fetch", "--quiet", "--depth=1", dstUrl, "refs/heads/review-evidence"], {
+      cwd: scratch,
+      encoding: "utf8",
+      env: buildZeroSecretSandboxEnv(),
+    });
+    if (fetchExisting.status === 0) {
+      runGit(["checkout", "--quiet", "-B", "review-evidence", "FETCH_HEAD"], scratch);
+    } else {
+      runGit(["checkout", "--quiet", "-B", "review-evidence", "main"], scratch);
+    }
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = join(scratch, rel);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content, "utf8");
+    }
+    runGit(["add", "review"], scratch);
+    runGit(["commit", "--quiet", "--allow-empty", "-m", "Publish review evidence bundle"], scratch);
+    const commit = runGit(["rev-parse", "HEAD"], scratch);
+    runGit(["push", "--quiet", dstUrl, "HEAD:refs/heads/review-evidence"], scratch);
+    return { ref: commit, files: Object.keys(files).sort() };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+async function remediateExistingBodies(opts: {
+  mirrorRepo: string;
+  items: readonly MirrorGitHubItem[];
+  baseTrees: ReadonlyMap<string, readonly string[]>;
+}): Promise<{ repaired: number; omitted: number }> {
+  if (opts.items.length === 0) return { repaired: 0, omitted: 0 };
+  const trees = new Map(opts.baseTrees);
+  const refs = collectMirrorLinkRefs(
+    opts.items.map((item) => item.body),
+    opts.mirrorRepo,
+  );
+  for (const ref of refs) {
+    if (trees.has(ref)) continue;
+    try {
+      const tree = await ghApi<{ tree?: Array<{ path?: string; type?: string }> }>(
+        opts.mirrorRepo,
+        "GET",
+        `/repos/${opts.mirrorRepo}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
+      );
+      const files = (tree.tree ?? [])
+        .filter((entry) => entry.type === "blob" && typeof entry.path === "string")
+        .map((entry) => entry.path!);
+      trees.set(ref, files);
+    } catch {
+      // Unknown/unavailable ref stays absent so the link fails closed and is omitted.
+    }
+  }
+  const targetExists = createMirrorLinkTargetExists(trees);
+  const updates = planExistingBodyRemediation(opts.items, { mirrorRepo: opts.mirrorRepo, targetExists });
+  let repaired = 0;
+  let omitted = 0;
+  for (const update of updates) {
+    await ghApi(opts.mirrorRepo, "PATCH", `/repos/${opts.mirrorRepo}/issues/${update.number}`, {
+      body: update.body,
+    });
+    repaired++;
+    omitted += update.omitted.length;
+    console.log(
+      `  REPAIRED #${update.number}${update.isPr ? " (PR)" : ""}: omitted ${update.omitted.length} unavailable mirror link(s)`,
+    );
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  return { repaired, omitted };
 }
 
 async function processMirror(opts: {
@@ -495,6 +634,16 @@ async function processMirror(opts: {
       }
       if (consolidatedClosed > 0) {
         console.log(`[${mirror.key}] consolidated & closed ${consolidatedClosed} superseded raw 1:1 issues`);
+      }
+    }
+    if (!args.dryRun && openItems.length > 0) {
+      const remediation = await remediateExistingBodies({
+        mirrorRepo: mirror.mirror_repo,
+        items: openItems,
+        baseTrees: new Map(),
+      });
+      if (remediation.repaired > 0) {
+        console.log(`[${mirror.key}] remediated ${remediation.repaired} existing item(s), omitted ${remediation.omitted} broken link(s)`);
       }
     }
     return {
@@ -666,7 +815,84 @@ async function processMirror(opts: {
   const newlyPublishedPrs: PublishedPrLink[] = [];
   const newlyPublishedDecisions: PublishedDecisionLink[] = [];
 
+  // Pre-lint every verified proposal before building the tree index so any skipped branch is absent from it.
+  const publishableProposals: VerifiedProposal[] = [];
+  const skippedProposalSlugs = new Set<string>();
   for (const v of verifiedProposals) {
+    const planFindings = v.plan.findingIds.map((id) => enrichedById.get(id)!).filter(Boolean);
+    const previewBody = renderCuratedDraftPrBody({
+      siteOrigin: DEFAULT_SITE_ORIGIN,
+      mirrorRepo: mirror.mirror_repo,
+      sourceRepo: mirror.source_repo,
+      pinnedCommit,
+      plan: v.plan,
+      findings: planFindings,
+      changeNotes: v.changeNotes,
+      testCommand: v.testCommand,
+      testSummary: v.testSummary,
+      evidence: { ref: "review-evidence" },
+    });
+    const lint = lintMirrorText(`${v.plan.title}\n${previewBody}`);
+    if (lint.length > 0) {
+      console.warn(`  SKIP PR proposal/${v.plan.slug} due to F5/jargon lint:`, lint.map((i) => i.rule));
+      skippedProposalSlugs.add(v.plan.slug);
+      continue;
+    }
+    publishableProposals.push(v);
+  }
+
+  // Publish the per-proposal evidence bundle at a stable, pinned commit before linking to it.
+  const evidenceFiles = renderReviewEvidenceBundle({
+    siteOrigin: DEFAULT_SITE_ORIGIN,
+    sourceRepo: mirror.source_repo,
+    pinnedCommit,
+    generatedAt: new Date().toISOString(),
+    proposals: publishableProposals.map((v) => ({
+      plan: v.plan,
+      findings: v.plan.findingIds.map((id) => enrichedById.get(id)!).filter(Boolean),
+      changeNotes: v.changeNotes,
+      filesChanged: v.filesChanged,
+      testCommand: v.testCommand,
+      testSummary: v.testSummary,
+    })),
+  });
+  let evidenceBase: { ref: string; files: readonly string[] } | null = null;
+  if (publishableProposals.length > 0) {
+    if (args.dryRun) {
+      evidenceBase = { ref: "review-evidence", files: Object.keys(evidenceFiles) };
+    } else {
+      evidenceBase = pushEvidenceBundle(mirror.mirror_repo, mirrorCloneDir, evidenceFiles);
+      console.log(
+        `[${mirror.key}] published evidence bundle at pinned commit ${evidenceBase.ref.slice(0, 12)} (${evidenceBase.files.length} files)`,
+      );
+    }
+  }
+
+  // Build fail-closed tree index: frozen main, review-dossier, pinned evidence, and only pushed proposal branches.
+  const mainTreeFiles = listGitTreeFiles(mirrorCloneDir, "main") ?? listGitTreeFiles(mirrorCloneDir, "HEAD");
+  const dossierFilesForRun: readonly string[] | null = args.skipDossier
+    ? null
+    : [...REVIEW_DOSSIER_FILES, ...Object.keys(evidenceFiles)];
+  const publishLinkTrees = buildPublishLinkTrees({
+    mainFiles: mainTreeFiles,
+    dossierFiles: dossierFilesForRun,
+    evidence: evidenceBase,
+    proposals: verifiedProposals.map((v) => ({
+      branch: v.branch,
+      files: skippedProposalSlugs.has(v.plan.slug) ? null : listProposalBranchFiles(mirrorCloneDir, v),
+      skipped: skippedProposalSlugs.has(v.plan.slug),
+    })),
+  });
+  const publishLinkTargetExists = createMirrorLinkTargetExists(publishLinkTrees);
+
+  // Push every publishable proposal branch before any PR body can link to another proposal branch.
+  if (!args.dryRun) {
+    for (const v of publishableProposals) {
+      pushProposalBranch(mirror.mirror_repo, mirrorCloneDir, v);
+    }
+  }
+
+  for (const v of publishableProposals) {
     const planFindings = v.plan.findingIds.map((id) => enrichedById.get(id)!).filter(Boolean);
     const prBody = renderCuratedDraftPrBody({
       siteOrigin: DEFAULT_SITE_ORIGIN,
@@ -678,11 +904,37 @@ async function processMirror(opts: {
       changeNotes: v.changeNotes,
       testCommand: v.testCommand,
       testSummary: v.testSummary,
+      evidence: evidenceBase,
     });
-    const lint = lintMirrorText(`${v.plan.title}\n${prBody}`);
-    if (lint.length > 0) {
-      console.warn(`  SKIP PR proposal/${v.plan.slug} due to F5/jargon lint:`, lint.map((i) => i.rule));
-      continue;
+    const finalLint = lintMirrorText(`${v.plan.title}\n${prBody}`);
+    if (finalLint.length > 0) {
+      throw new Error(
+        `Pre-linted proposal/${v.plan.slug} unexpectedly failed F5/jargon lint: ${finalLint.map((i) => i.rule).join(",")}`,
+      );
+    }
+    const preparedBody = preparePublishedBody(prBody, {
+      mirrorRepo: mirror.mirror_repo,
+      targetExists: publishLinkTargetExists,
+    });
+    if (!preparedBody.ok) {
+      throw new Error(
+        `proposal/${v.plan.slug} still has broken mirror links after omission: ${preparedBody.brokenBefore
+          .map((b) => `${b.link.url} (${b.reason})`)
+          .join(", ")}`,
+      );
+    }
+    const preparedTitle = preparePublishedBody(v.plan.title, {
+      mirrorRepo: mirror.mirror_repo,
+      targetExists: publishLinkTargetExists,
+    });
+    if (!preparedTitle.ok) {
+      throw new Error(`proposal/${v.plan.slug} title still has broken mirror links after omission`);
+    }
+    if (preparedBody.omitted.length > 0 || preparedTitle.omitted.length > 0) {
+      console.warn(
+        `  OMIT unavailable link(s) in proposal/${v.plan.slug}:`,
+        [...preparedTitle.omitted, ...preparedBody.omitted].map((b) => `${b.link.url} (${b.reason})`),
+      );
     }
 
     const labels = mirrorLabelsForFinding({
@@ -692,14 +944,13 @@ async function processMirror(opts: {
       reviewNeeded: planFindings.some((f) => f.reviewNeeded),
     });
     if (args.dryRun) {
-      console.log(`  [dry-run] would push ${v.branch} and open Draft PR "${v.plan.title}" [${labels.join(", ")}]`);
+      console.log(`  [dry-run] would push ${v.branch} and open Draft PR "${preparedTitle.body}" [${labels.join(", ")}]`);
       continue;
     }
 
-    pushProposalBranch(mirror.mirror_repo, mirrorCloneDir, v);
     const created = await ghApi<{ number: number; html_url: string }>(mirror.mirror_repo, "POST", `/repos/${mirror.mirror_repo}/pulls`, {
-      title: v.plan.title,
-      body: prBody,
+      title: preparedTitle.body,
+      body: preparedBody.body,
       head: v.branch,
       base: "main",
       draft: true,
@@ -745,13 +996,30 @@ async function processMirror(opts: {
       plan,
       findings: planFindings,
     });
+    const preparedDecisionBody = preparePublishedBody(rendered.body, {
+      mirrorRepo: mirror.mirror_repo,
+      targetExists: publishLinkTargetExists,
+    });
+    const preparedDecisionTitle = preparePublishedBody(rendered.title, {
+      mirrorRepo: mirror.mirror_repo,
+      targetExists: publishLinkTargetExists,
+    });
+    if (!preparedDecisionBody.ok || !preparedDecisionTitle.ok) {
+      throw new Error(`Decision Issue ${plan.slug} still has broken mirror links after omission`);
+    }
+    if (preparedDecisionBody.omitted.length > 0 || preparedDecisionTitle.omitted.length > 0) {
+      console.warn(
+        `  OMIT unavailable link(s) in Decision Issue ${plan.slug}:`,
+        [...preparedDecisionTitle.omitted, ...preparedDecisionBody.omitted].map((b) => `${b.link.url} (${b.reason})`),
+      );
+    }
     if (args.dryRun) {
-      console.log(`  [dry-run] would open grouped Decision Issue "${rendered.title}" [${rendered.labels.join(", ")}]`);
+      console.log(`  [dry-run] would open grouped Decision Issue "${preparedDecisionTitle.body}" [${rendered.labels.join(", ")}]`);
       continue;
     }
     const created = await ghApi<{ number: number; html_url: string }>(mirror.mirror_repo, "POST", `/repos/${mirror.mirror_repo}/issues`, {
-      title: rendered.title,
-      body: rendered.body,
+      title: preparedDecisionTitle.body,
+      body: preparedDecisionBody.body,
       labels: rendered.labels,
     });
     console.log(`  OPENED Decision Issue #${created.number} (decision/${plan.slug}) [${rendered.labels.join(", ")}]`);
@@ -832,14 +1100,17 @@ async function processMirror(opts: {
 
   // Stage 4a: Publish `review-dossier` branch (leaving `main` completely untouched!)
   if (!args.skipDossier && !args.dryRun) {
-    const dossierFiles = renderReviewDossierFiles({
-      siteOrigin: DEFAULT_SITE_ORIGIN,
-      manifest: cumulativeManifest,
-      publishedPrs: [...existingPrs, ...newlyPublishedPrs],
-      publishedDecisions: [...existingDecisions, ...newlyPublishedDecisions],
-      verifiedProposals,
-      combinedCheck,
-    });
+    const dossierFiles = {
+      ...evidenceFiles,
+      ...renderReviewDossierFiles({
+        siteOrigin: DEFAULT_SITE_ORIGIN,
+        manifest: cumulativeManifest,
+        publishedPrs: [...existingPrs, ...newlyPublishedPrs],
+        publishedDecisions: [...existingDecisions, ...newlyPublishedDecisions],
+        verifiedProposals,
+        combinedCheck,
+      }),
+    };
     pushDossierBranch(mirror.mirror_repo, mirrorCloneDir, dossierFiles);
     console.log(`[${mirror.key}] updated review-dossier branch (${Object.keys(dossierFiles).length} files)`);
   }
@@ -866,6 +1137,20 @@ async function processMirror(opts: {
     }
     if (consolidatedClosed > 0) {
       console.log(`[${mirror.key}] consolidated & closed ${consolidatedClosed} superseded raw 1:1 issues`);
+    }
+  }
+
+  // Stage 4c: Repair already-published mirror items whose links no longer resolve by omitting unavailable links.
+  if (!args.dryRun && openItems.length > 0) {
+    const remediation = await remediateExistingBodies({
+      mirrorRepo: mirror.mirror_repo,
+      items: openItems,
+      baseTrees: publishLinkTrees,
+    });
+    if (remediation.repaired > 0) {
+      console.log(
+        `[${mirror.key}] remediated ${remediation.repaired} existing item(s), omitted ${remediation.omitted} broken link(s)`,
+      );
     }
   }
 

@@ -45,6 +45,8 @@ export function renderCuratedDraftPrBody(opts: {
   testCommand: string;
   testSummary: string;
   checksNote?: string;
+  /** Pinned evidence-bundle commit and published file listing, when available. */
+  evidence?: { ref: string; files?: readonly string[] } | null;
 }): string {
   const origin = opts.siteOrigin.replace(/\/$/, "");
   const shortSha = opts.pinnedCommit.slice(0, 12);
@@ -83,6 +85,20 @@ export function renderCuratedDraftPrBody(opts: {
       const fileLink = `[${note.file}](https://github.com/${opts.mirrorRepo}/blob/proposal/${opts.plan.slug}/${note.file})`;
       lines.push(`| ${fileLink} | ${note.reason}${refs ? ` ${refs}.` : ""} |`);
     }
+  }
+
+  if (opts.evidence) {
+    const cleanSlug = opts.plan.slug.replace(/[^a-z0-9-]/gi, "-");
+    const base = `https://github.com/${opts.mirrorRepo}/blob/${opts.evidence.ref}/review/evidence/${cleanSlug}`;
+    lines.push(
+      "",
+      "## Evidence bundle",
+      "",
+      `- [Changes and sources](${base}/changes.md)`,
+      `- [Recorded evidence](${base}/evidence.md)`,
+      `- [Reproduction steps](${base}/reproduction.md)`,
+      `- [Validation](${base}/validation.md)`,
+    );
   }
 
   lines.push(
@@ -181,6 +197,130 @@ export function renderGroupedDecisionIssue(opts: {
     throw new Error(`Decision issue failed F5/jargon lint (${opts.plan.slug}): ${lint.map((i) => i.rule).join(",")}`);
   }
   return { title, body, labels };
+}
+
+export interface EvidenceBundleProposalInput {
+  plan: ProposalPlan;
+  findings: readonly EnrichedMirrorFinding[];
+  changeNotes: readonly ChangeNote[];
+  filesChanged?: readonly string[];
+  testCommand?: string;
+  testSummary?: string;
+  checksNote?: string;
+}
+
+function evidenceSlug(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "") || "proposal";
+}
+
+/**
+ * Render the per-proposal evidence bundle published at a pinned commit (`review/evidence/<slug>/...`).
+ * Every file is outbound-sanitized; PR/decision links point at the pinned commit instead of a moving branch.
+ */
+export function renderReviewEvidenceBundle(opts: {
+  siteOrigin: string;
+  sourceRepo: string;
+  pinnedCommit: string;
+  generatedAt: string;
+  proposals: readonly EvidenceBundleProposalInput[];
+}): Record<string, string> {
+  const origin = opts.siteOrigin.replace(/\/$/, "");
+  const files: Record<string, string> = {};
+  const index: string[] = [
+    "# Review evidence bundle",
+    "",
+    `Source: \`${opts.sourceRepo}\` · Pinned commit: \`${opts.pinnedCommit.slice(0, 12)}\` · Generated: \`${opts.generatedAt}\``,
+    "",
+    "| Proposal | Changes | Evidence | Reproduction | Validation |",
+    "| --- | --- | --- | --- | --- |",
+  ];
+
+  for (const proposal of opts.proposals) {
+    const slug = evidenceSlug(proposal.plan.slug);
+    const dir = `review/evidence/${slug}`;
+    index.push(
+      `| ${proposal.plan.title.replace(/\|/g, "\\|")} | [changes](<./${slug}/changes.md>) | [evidence](<./${slug}/evidence.md>) | [reproduction](<./${slug}/reproduction.md>) | [validation](<./${slug}/validation.md>) |`,
+    );
+
+    const changes: string[] = [
+      `# Changes and sources — ${proposal.plan.title}`,
+      "",
+      proposal.plan.summary,
+      "",
+      proposal.changeNotes.length === 0
+        ? "_No file-level change notes were recorded for this proposal._"
+        : [
+            "| File | Reason | Findings |",
+            "| --- | --- | --- |",
+            ...proposal.changeNotes.map(
+              (note) =>
+                `| \`${note.file.replace(/\|/g, "\\|")}\` | ${note.reason.replace(/\|/g, "\\|")} | ${
+                  note.findingIds.map((id) => `[${id}](${origin}/findings/${id}/)`).join(" · ") || "—"
+                } |`,
+            ),
+          ].join("\n"),
+    ];
+
+    const evidenceLines: string[] = [
+      `# Recorded evidence — ${proposal.plan.title}`,
+      "",
+      `Question: ${proposal.plan.question}`,
+      "",
+    ];
+    for (const f of proposal.findings) {
+      evidenceLines.push(
+        `## ${f.findingId} — ${f.title}`,
+        "",
+        `- Severity: **${f.severity}** · Reviews: ${f.supportingReviews}${f.reviewNeeded ? " · review-needed" : ""}`,
+        `- Full record: [${f.findingId}](${origin}/findings/${f.findingId}/)`,
+        "",
+        f.summary.trim(),
+      );
+      if (f.theIssue?.trim()) evidenceLines.push("", "### What is happening", "", f.theIssue.trim());
+      if (f.doesItMatter?.trim()) evidenceLines.push("", "### Why it matters", "", f.doesItMatter.trim());
+      evidenceLines.push("");
+    }
+
+    const reproduction: string[] = [
+      `# Reproduction — ${proposal.plan.title}`,
+      "",
+      `Pinned source commit: \`${opts.pinnedCommit}\` (\`${opts.sourceRepo}\`).`,
+      "",
+    ];
+    if (proposal.filesChanged && proposal.filesChanged.length > 0) {
+      reproduction.push("## Files changed", "", ...proposal.filesChanged.map((f) => `- \`${f}\``), "");
+    }
+    const paths = proposal.findings.flatMap((f) => f.pinnedPaths.map((p) => ({ ...p, findingId: f.findingId })));
+    if (paths.length > 0) {
+      reproduction.push("## Cited source locations", "");
+      for (const p of paths) {
+        reproduction.push(`- \`${p.path}${p.lines ? `:${p.lines}` : ""}\`${p.symbol ? ` (\`${p.symbol}\`)` : ""} — ${p.findingId}`);
+      }
+      reproduction.push("");
+    }
+    for (const f of proposal.findings) {
+      if (f.whatWouldFixIt?.trim()) {
+        reproduction.push(`## Suggested fix for ${f.findingId}`, "", f.whatWouldFixIt.trim(), "");
+      }
+    }
+
+    const validation: string[] = [
+      `# Validation — ${proposal.plan.title}`,
+      "",
+      ...(proposal.checksNote ? [proposal.checksNote, ""] : []),
+      proposal.testCommand ? `- Command: \`${proposal.testCommand}\`` : "- Command: not run (pre-publication preview)",
+      proposal.testSummary ? `- Result: ${proposal.testSummary}` : "- Result: recorded at publication time",
+      "",
+    ];
+
+    files[`${dir}/changes.md`] = sanitizeMirrorOutbound(changes.join("\n"));
+    files[`${dir}/evidence.md`] = sanitizeMirrorOutbound(evidenceLines.join("\n"));
+    files[`${dir}/reproduction.md`] = sanitizeMirrorOutbound(reproduction.join("\n"));
+    files[`${dir}/validation.md`] = sanitizeMirrorOutbound(validation.join("\n"));
+  }
+
+  files["review/evidence/README.md"] = sanitizeMirrorOutbound(index.join("\n"));
+  return files;
 }
 
 /** Generate the 4 clean dossier files for the mirror's dedicated `review-dossier` branch (never touching `main`). */

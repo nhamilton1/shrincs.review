@@ -8,8 +8,10 @@
  *  2. Unified diff touches only safe paths (no `..`, no absolute paths, no `.github/workflows/`, no `.git/`, no secrets).
  *  3. File count and changed-line count stay within `config/mirrors.yaml` `patch_writer` bounds.
  *  4. Commit message and PR description pass `lintMirrorText()` (Protocol F5 + zero internal jargon).
+ *  5. Every mirror-repo `blob`/`tree` link in the commit message or PR description resolves at its target ref,
+ *     failing closed when the resolver is unavailable or rejects the target.
  */
-import { lintMirrorText } from "../../../checker/src/mirror-docs.ts";
+import { findBrokenMirrorLinks, lintMirrorText, type MirrorLinkTargetExists } from "../../../checker/src/mirror-docs.ts";
 
 export interface PatchCandidate {
   findingId: string;
@@ -26,6 +28,8 @@ export interface PatchCheckLimits {
   maxFiles: number;
   maxChangedLines: number;
   forbiddenPrefixes?: readonly string[];
+  /** Resolver for mirror-repo blob/tree links in the PR body/commit message. Omitting it fails closed. */
+  mirrorLinkTargetExists?: MirrorLinkTargetExists;
 }
 
 export interface PatchCheckIssue {
@@ -138,6 +142,13 @@ export function checkPatchCandidate(candidate: PatchCandidate, limits: PatchChec
 
   for (const lint of lintMirrorText(`${candidate.commitMessage}\n${candidate.prBody}`)) {
     issues.push({ rule: `patch.${lint.rule}`, message: lint.message });
+  }
+
+  for (const broken of findBrokenMirrorLinks(`${candidate.commitMessage}\n${candidate.prBody}`, {
+    mirrorRepo: candidate.mirrorRepo,
+    targetExists: limits.mirrorLinkTargetExists,
+  })) {
+    issues.push({ rule: "patch.broken-mirror-link", message: broken.message });
   }
 
   return {

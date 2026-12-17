@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createMirrorLinkTargetExists } from "../../../checker/src/mirror-docs.ts";
 import { checkPatchCandidate } from "../src/checker.ts";
 
 const CLEAN_DIFF = [
@@ -64,5 +65,59 @@ describe("mirror-patcher mechanical ADR 0048 checker", () => {
     expect(rules.has("patch.f5.mention")).toBe(true);
     expect(rules.has("patch.f5.cross-ref")).toBe(true);
     expect(rules.has("patch.docs.jargon")).toBe(true);
+  });
+
+  it("rejects broken mirror link targets and fails closed without a resolver", () => {
+    const base = {
+      findingId: "FND-024664",
+      mirrorRepo: "shrincsnet/review-libshrincs",
+      pinnedCommit: "e33b4a62a686330f68b043e1c75ff70deeb8db71",
+      unifiedDiff: CLEAN_DIFF,
+      commitMessage: "Fix root length check in verify.c",
+      testsPassed: true,
+    };
+    const limits = { maxFiles: 12, maxChangedLines: 400 };
+    const deadBody = "See https://github.com/shrincsnet/review-libshrincs/blob/main/review/evidence.md#e5.";
+
+    const noResolver = checkPatchCandidate({ ...base, prBody: deadBody }, limits);
+    expect(noResolver.ok).toBe(false);
+    expect(noResolver.issues.map((i) => i.rule)).toContain("patch.broken-mirror-link");
+
+    const trees = {
+      main: ["src/verify.c"],
+      "proposal/fix-verify": ["src/verify.c", "src/verify.test.c"],
+    };
+    const resolver = createMirrorLinkTargetExists(trees);
+    const valid = checkPatchCandidate(
+      {
+        ...base,
+        prBody:
+          "See https://github.com/shrincsnet/review-libshrincs/blob/proposal/fix-verify/src/verify.test.c#L10-L20 and https://github.com/shrincsnet/review-libshrincs/tree/main/src?plain=1.",
+      },
+      { ...limits, mirrorLinkTargetExists: resolver },
+    );
+    expect(valid.ok).toBe(true);
+
+    const missingMain = checkPatchCandidate(
+      { ...base, prBody: deadBody },
+      { ...limits, mirrorLinkTargetExists: resolver },
+    );
+    expect(missingMain.ok).toBe(false);
+    expect(missingMain.issues.filter((i) => i.rule === "patch.broken-mirror-link")).toHaveLength(1);
+
+    const missingProposal = checkPatchCandidate(
+      {
+        ...base,
+        prBody: "See https://github.com/shrincsnet/review-libshrincs/blob/proposal/fix-verify/review/changes.md.",
+      },
+      { ...limits, mirrorLinkTargetExists: resolver },
+    );
+    expect(missingProposal.ok).toBe(false);
+
+    const external = checkPatchCandidate(
+      { ...base, prBody: "See https://github.com/SHRINCS/libshrincs/blob/main/missing.md." },
+      { ...limits, mirrorLinkTargetExists: resolver },
+    );
+    expect(external.ok).toBe(true);
   });
 });

@@ -3,7 +3,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { lintMirrorText } from "../../../checker/src/mirror-docs.ts";
+import { createMirrorLinkTargetExists, lintMirrorText, validateMirrorLinks } from "../../../checker/src/mirror-docs.ts";
+import { preparePublishedBody } from "../src/publish-links.ts";
 import {
   renderCuratedDraftPrBody,
   renderGroupedDecisionIssue,
@@ -219,6 +220,15 @@ describe("mirror-patcher curated proposal pipeline", () => {
       });
       expect(lintMirrorText(prBody)).toEqual([]);
       expect(prBody).toContain("<!-- shrincs-finding-ids: FND-001001 -->");
+      expect(
+        validateMirrorLinks(prBody, {
+          mirrorRepo: "shrincsnet/review-shrincs-bip",
+          targetExists: createMirrorLinkTargetExists({
+            main: ["app.py", "test_app.py"],
+            "proposal/key-length-guard": ["app.py", "test_app.py"],
+          }),
+        }).ok,
+      ).toBe(true);
 
       const decision = renderGroupedDecisionIssue({
         siteOrigin: "https://shrincs.review",
@@ -323,6 +333,93 @@ describe("mirror-patcher curated proposal pipeline", () => {
         cacheDir,
       });
       expect(pre.passed).toBe(true);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("omits an unavailable mirror link from a synthesized proposal instead of dropping it", async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), "shrincs-deadlink-repo-"));
+    try {
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: "test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      };
+      spawnSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir, env: gitEnv });
+      writeFileSync(join(repoDir, "app.py"), "def check_key(k: bytes) -> bool:\n    return True\n", "utf8");
+      spawnSync("git", ["add", "-A"], { cwd: repoDir, env: gitEnv });
+      spawnSync("git", ["commit", "-q", "-m", "initial"], { cwd: repoDir, env: gitEnv });
+
+      const res = await synthesizeAndVerifyProposal({
+        sourceRepo: "SHRINCS/shrincs-bip",
+        mirrorRepo: "shrincsnet/review-shrincs-bip",
+        pinnedCommit: "aba7b302fbd97059a52f06c3feb2acde9d3f56e0",
+        mirrorCloneDir: repoDir,
+        plan: {
+          slug: "dead-link-gate",
+          bucket: "draft_pr",
+          title: "Guard key length",
+          question: "Should check_key reject malformed key lengths?",
+          summary: "Adds an explicit length check.",
+          findingIds: ["FND-001001"],
+          severity: "medium",
+          findingType: "impl-bug",
+          targetFiles: ["app.py"],
+          rationale: "Concrete validation bug.",
+        },
+        findings: [SAMPLE_FINDINGS[0]!],
+        testCommand: "true",
+        limits: { maxFiles: 8, maxChangedLines: 200 },
+        renderPrBody: (a) =>
+          renderCuratedDraftPrBody({
+            siteOrigin: "https://shrincs.review",
+            mirrorRepo: "shrincsnet/review-shrincs-bip",
+            sourceRepo: "SHRINCS/shrincs-bip",
+            pinnedCommit: "aba7b302fbd97059a52f06c3feb2acde9d3f56e0",
+            ...a,
+          }),
+        llmComplete: async () =>
+          JSON.stringify({
+            commitTitle: "Guard key length",
+            commitBody: "Adds a length check (FND-001001).",
+            edits: [{ path: "app.py", target: "    return True", replacement: "    return len(k) == 32" }],
+            // Claims a review/ file exists on the proposal branch when the diff never creates it.
+            changeNotes: [{ file: "review/evidence.md", reason: "Cited evidence bundle.", findingIds: ["FND-001001"] }],
+          }),
+        maxAttempts: 1,
+      });
+
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      expect(res.verified.filesChanged).toEqual(["app.py"]);
+
+      const rendered = renderCuratedDraftPrBody({
+        siteOrigin: "https://shrincs.review",
+        mirrorRepo: "shrincsnet/review-shrincs-bip",
+        sourceRepo: "SHRINCS/shrincs-bip",
+        pinnedCommit: "aba7b302fbd97059a52f06c3feb2acde9d3f56e0",
+        plan: res.verified.plan,
+        findings: [SAMPLE_FINDINGS[0]!],
+        changeNotes: res.verified.changeNotes,
+        testCommand: res.verified.testCommand,
+        testSummary: res.verified.testSummary,
+      });
+      const resolver = createMirrorLinkTargetExists({
+        main: ["app.py"],
+        "proposal/dead-link-gate": ["app.py"],
+      });
+      const prepared = preparePublishedBody(rendered, {
+        mirrorRepo: "shrincsnet/review-shrincs-bip",
+        targetExists: resolver,
+      });
+      expect(prepared.ok).toBe(true);
+      expect(prepared.omitted).toHaveLength(1);
+      expect(prepared.body).toContain("review/evidence.md");
+      expect(prepared.body).not.toContain("blob/proposal/dead-link-gate/review/evidence.md");
+      expect(validateMirrorLinks(prepared.body, { mirrorRepo: "shrincsnet/review-shrincs-bip", targetExists: resolver }).ok).toBe(true);
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
     }

@@ -6,7 +6,9 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
+import { createMirrorLinkTargetExists } from "../../../checker/src/mirror-docs.ts";
 import { checkPatchCandidate, type PatchCheckLimits } from "./checker.ts";
+import { preparePublishedBody } from "./publish-links.ts";
 import { extractJsonBlock } from "./triage.ts";
 import type {
   ChangeNote,
@@ -188,6 +190,20 @@ export function verifyBaselineTestCommand(opts: {
   } finally {
     rmSync(sandboxDir, { recursive: true, force: true });
   }
+}
+
+function listGitFiles(sandboxDir: string, gitArgs: readonly string[]): string[] | null {
+  const res = spawnSync("git", [...gitArgs], {
+    cwd: sandboxDir,
+    encoding: "utf8",
+    maxBuffer: 10 * 1024 * 1024,
+    env: buildZeroSecretSandboxEnv(),
+  });
+  if (res.status !== 0) return null;
+  return (res.stdout ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
 }
 
 function readRelevantFiles(sandboxDir: string, targetFiles: readonly string[], maxBytesTotal = 80_000): Array<{ path: string; content: string }> {
@@ -414,18 +430,40 @@ export async function synthesizeAndVerifyProposal(opts: {
         checksNote: synth.checksNote,
       });
 
+      // Fail-closed link-target resolver for the future proposal branch (staged diff) and frozen main tree.
+      const mirrorTrees = new Map<string, readonly string[]>();
+      const mainFiles = listGitFiles(sandboxDir, ["ls-tree", "-r", "--name-only", "HEAD"]);
+      if (mainFiles) mirrorTrees.set("main", mainFiles);
+      const branchFiles = listGitFiles(sandboxDir, ["ls-files"]);
+      if (branchFiles) mirrorTrees.set(`proposal/${opts.plan.slug}`, branchFiles);
+      const mirrorLinkTargetExists =
+        opts.limits.mirrorLinkTargetExists ?? createMirrorLinkTargetExists(mirrorTrees);
+
+      // Omit unavailable mirror links instead of dropping an otherwise valid proposal, then fail closed on any residue.
+      const preparedPrBody = preparePublishedBody(prBody, {
+        mirrorRepo: opts.mirrorRepo,
+        targetExists: mirrorLinkTargetExists,
+      });
+      const preparedCommitMessage = preparePublishedBody(commitMessage, {
+        mirrorRepo: opts.mirrorRepo,
+        targetExists: mirrorLinkTargetExists,
+      });
+
       const check = checkPatchCandidate(
         {
           findingId: opts.plan.findingIds[0] ?? "FND-000000",
           mirrorRepo: opts.mirrorRepo,
           pinnedCommit: opts.pinnedCommit,
           unifiedDiff,
-          commitMessage,
-          prBody,
+          commitMessage: preparedCommitMessage.body,
+          prBody: preparedPrBody.body,
           testsPassed: true,
           testCommand: effectiveTestCommand,
         },
-        opts.limits,
+        {
+          ...opts.limits,
+          mirrorLinkTargetExists,
+        },
       );
       if (!check.ok) {
         priorFailure = `ADR 0048 patch checker rejected candidate:\n${check.issues.map((i) => `- [${i.rule}] ${i.message}`).join("\n")}`;
@@ -441,7 +479,7 @@ export async function synthesizeAndVerifyProposal(opts: {
           filesChanged: check.files,
           addedLines: check.addedLines,
           removedLines: check.removedLines,
-          commitMessage,
+          commitMessage: preparedCommitMessage.body,
           changeNotes: synth.changeNotes,
           testCommand: effectiveTestCommand,
           testPassed: true,

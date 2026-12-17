@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
   MIRROR_LABELS,
+  createMirrorLinkTargetExists,
   extractMirrorFindingIds,
+  extractMirrorLinks,
+  findBrokenMirrorLinks,
   lintMirrorText,
   mirrorLabelsForFinding,
+  omitUnavailableMirrorLinks,
   renderFeedbackAckComment,
   renderMirrorFindingPost,
   renderMirrorWelcomeIssue,
   sanitizeMirrorOutbound,
+  validateMirrorLinks,
 } from "../src/mirror-docs.ts";
 
 describe("mirror-docs plain-English renderer & F5/jargon linter", () => {
@@ -100,5 +105,286 @@ describe("mirror-docs plain-English renderer & F5/jargon linter", () => {
     ].join("\n");
     expect(extractMirrorFindingIds(body)).toEqual(["FND-056694", "FND-058254", "FND-058198"]);
     expect(extractMirrorFindingIds("No markers here")).toEqual([]);
+  });
+});
+
+describe("mirror link-target existence validator", () => {
+  const MIRROR = "shrincsnet/review-shrincs-bip";
+  const TREES = {
+    main: ["SHRINCS.md", "docs/guide.md"],
+    "proposal/e5-cost-bounds": ["SHRINCS.md", "review/changes.md", "review/evidence.md", "review/validation.md"],
+    "review-dossier": ["SHRINCS.md", "review/README.md", "review/validation.md"],
+  };
+  const resolver = createMirrorLinkTargetExists(TREES);
+
+  it("extracts mirror blob/tree links while stripping anchors, queries, and URL-encoding", () => {
+    const body = [
+      "[changes](https://github.com/shrincsnet/review-shrincs-bip/blob/proposal/e5-cost-bounds/review/changes.md#e5)",
+      "https://github.com/shrincsnet/review-shrincs-bip/tree/review-dossier/review",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main/docs/My%20File.md?plain=1#L10-L20",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main/review/checks/counts.py#L10-L20.",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main/a%2Fb.md",
+      "https://github.com/SHRINCS/libshrincs/blob/main/missing.md",
+      "https://github.com/shrincsnet/review-libshrincs/blob/main/missing.md",
+      "```",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main/in-fence.md",
+      "```",
+      "`https://github.com/shrincsnet/review-shrincs-bip/blob/main/in-span.md`",
+    ].join("\n");
+    const links = extractMirrorLinks(body, MIRROR);
+    expect(links).toHaveLength(5);
+    expect(links[0]).toMatchObject({
+      repo: MIRROR,
+      kind: "blob",
+      ref: "proposal/e5-cost-bounds",
+      path: "review/changes.md",
+      anchor: "e5",
+      query: null,
+      malformedEncoding: false,
+    });
+    expect(links[1]).toMatchObject({
+      kind: "tree",
+      ref: "review-dossier",
+      path: "review",
+      anchor: null,
+      query: null,
+    });
+    expect(links[2]).toMatchObject({
+      kind: "blob",
+      ref: "main",
+      path: "docs/My File.md",
+      anchor: "L10-L20",
+      query: "plain=1",
+    });
+    expect(links[3]).toMatchObject({
+      kind: "blob",
+      ref: "main",
+      path: "review/checks/counts.py",
+      anchor: "L10-L20",
+      query: null,
+    });
+    expect(links[4]).toMatchObject({ kind: "blob", ref: "main", path: "a/b.md" });
+  });
+
+  it("accepts links whose targets exist on main, proposal/<slug>, and review-dossier trees", () => {
+    const md = [
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main/SHRINCS.md",
+      "https://github.com/shrincsnet/review-shrincs-bip/tree/main/docs",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main/docs/guide.md?plain=1#L10-L20",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/proposal/e5-cost-bounds/review/changes.md#e5",
+      "https://github.com/shrincsnet/review-shrincs-bip/tree/review-dossier/review",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/review-dossier/review/validation.md#L10-L20",
+      // External / other mirror repo links are intentionally untouched.
+      "https://github.com/SHRINCS/libshrincs/blob/main/missing.md",
+      "https://github.com/shrincsnet/review-libshrincs/blob/main/missing.md",
+    ].join("\n");
+    const result = validateMirrorLinks(md, { mirrorRepo: MIRROR, targetExists: resolver });
+    expect(result.ok).toBe(true);
+    expect(result.links).toHaveLength(6);
+    expect(result.broken).toEqual([]);
+    expect(md).toContain("https://github.com/SHRINCS/libshrincs/blob/main/missing.md");
+  });
+
+  it("rejects missing review/ files on main, missing proposal files, missing refs, and missing tree dirs", () => {
+    const md = [
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main/review/changes.md#e5",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main/review/evidence.md?plain=1",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main/review/checks/counts.py#L10-L20",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/proposal/e5-cost-bounds/review/missing.md",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/proposal/unknown-slug/review/changes.md",
+      "https://github.com/shrincsnet/review-shrincs-bip/tree/review-dossier/review/missing",
+      // External links must not appear in broken results.
+      "https://github.com/SHRINCS/libshrincs/blob/main/review/evidence.md",
+      "https://github.com/shrincsnet/review-libshrincs/blob/main/review/evidence.md",
+    ].join("\n");
+    const result = validateMirrorLinks(md, { mirrorRepo: MIRROR, targetExists: resolver });
+    expect(result.ok).toBe(false);
+    expect(result.broken).toHaveLength(6);
+    expect(result.broken.map((b) => b.link.path)).toEqual([
+      "review/changes.md",
+      "review/evidence.md",
+      "review/checks/counts.py",
+      "review/missing.md",
+      "review/changes.md",
+      "review/missing",
+    ]);
+    expect(result.broken.every((b) => b.reason === "missing-target")).toBe(true);
+  });
+
+  it("strips anchors/query strings consistently across line-range and section fragments", () => {
+    const base = "https://github.com/shrincsnet/review-shrincs-bip/blob/main/docs/guide.md";
+    for (const suffix of ["", "#L10-L20", "#e5", "?plain=1", "?plain=1#L10-L20", "#L10-L20"]) {
+      const result = validateMirrorLinks(`${base}${suffix}`, { mirrorRepo: MIRROR, targetExists: resolver });
+      expect(result.ok).toBe(true);
+      expect(result.links[0]?.path).toBe("docs/guide.md");
+    }
+  });
+
+  it("fails closed for missing, false, throwing, or non-boolean resolvers", () => {
+    const link = "https://github.com/shrincsnet/review-shrincs-bip/blob/main/SHRINCS.md";
+    expect(findBrokenMirrorLinks(link, { mirrorRepo: MIRROR })).toMatchObject([{ reason: "unverified" }]);
+    expect(findBrokenMirrorLinks(link, { mirrorRepo: MIRROR, targetExists: () => false })).toMatchObject([
+      { reason: "missing-target" },
+    ]);
+    expect(
+      findBrokenMirrorLinks(link, {
+        mirrorRepo: MIRROR,
+        targetExists: () => {
+          throw new Error("git ls-tree unavailable");
+        },
+      }),
+    ).toMatchObject([{ reason: "unverified" }]);
+    expect(
+      findBrokenMirrorLinks(link, {
+        mirrorRepo: MIRROR,
+        targetExists: (() => "yes") as unknown as (target: { kind: "blob" | "tree"; ref: string; path: string }) => boolean,
+      }),
+    ).toMatchObject([{ reason: "missing-target" }]);
+  });
+
+  it("rejects malformed encoding, traversal paths, and blob links without a path without consulting the resolver", () => {
+    const calls: string[] = [];
+    const spyResolver = (target: { kind: "blob" | "tree"; ref: string; path: string }) => {
+      calls.push(`${target.ref}:${target.path}`);
+      return true;
+    };
+    const md = [
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main/%E0%A4%A.md",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main/../secret.md",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main/./SHRINCS.md",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main/a%5Cb.md",
+      "https://github.com/shrincsnet/review-shrincs-bip/tree/main",
+    ].join("\n");
+    const result = validateMirrorLinks(md, { mirrorRepo: MIRROR, targetExists: spyResolver });
+    expect(result.broken.map((b) => b.reason)).toEqual([
+      "malformed-encoding",
+      "invalid-path",
+      "invalid-path",
+      "invalid-path",
+      "invalid-path",
+    ]);
+    expect(calls).toEqual(["main:"]);
+  });
+
+  it("is deterministic and reports duplicate dead links without mutating the input", () => {
+    const dead = "https://github.com/shrincsnet/review-shrincs-bip/blob/main/review/changes.md#e5";
+    const md = `${dead}\n${dead}`;
+    const snapshot = md;
+    const opts = { mirrorRepo: MIRROR, targetExists: resolver };
+    const first = validateMirrorLinks(md, opts);
+    const second = validateMirrorLinks(md, opts);
+    expect(second).toEqual(first);
+    expect(first.links).toHaveLength(2);
+    expect(first.broken).toHaveLength(2);
+    expect(md).toBe(snapshot);
+  });
+
+  it("supports Map trees and refs/heads ref normalization", () => {
+    const mapResolver = createMirrorLinkTargetExists(
+      new Map<string, readonly string[]>([
+        ["refs/heads/main", ["SHRINCS.md", "docs/guide.md"]],
+        ["refs/heads/proposal/e5-cost-bounds", ["review/changes.md"]],
+      ]),
+    );
+    const result = validateMirrorLinks(
+      [
+        "https://github.com/shrincsnet/review-shrincs-bip/blob/refs/heads/main/docs/guide.md",
+        "https://github.com/shrincsnet/review-shrincs-bip/blob/main/docs/guide.md",
+        "https://github.com/shrincsnet/review-shrincs-bip/blob/refs/heads/proposal/e5-cost-bounds/review/changes.md",
+      ].join("\n"),
+      { mirrorRepo: MIRROR, targetExists: mapResolver },
+    );
+    expect(result.ok).toBe(true);
+  });
+});
+
+describe("mirror ref namespaces and unavailable-link omission", () => {
+  const MIRROR = "shrincsnet/review-shrincs-bip";
+
+  it("does not alias refs/tags/<name> to a branch with the same name", () => {
+    const branchOnly = createMirrorLinkTargetExists({ main: ["SHRINCS.md"] });
+    const tagLink = "https://github.com/shrincsnet/review-shrincs-bip/blob/refs/tags/main/SHRINCS.md";
+    const branchLink = "https://github.com/shrincsnet/review-shrincs-bip/blob/main/SHRINCS.md";
+    const result = validateMirrorLinks(`${tagLink}\n${branchLink}`, {
+      mirrorRepo: MIRROR,
+      targetExists: branchOnly,
+    });
+    expect(result.broken).toHaveLength(1);
+    expect(result.broken[0]?.link.ref).toBe("refs/tags/main");
+    expect(result.broken[0]?.reason).toBe("missing-target");
+    expect(validateMirrorLinks(branchLink, { mirrorRepo: MIRROR, targetExists: branchOnly }).ok).toBe(true);
+  });
+
+  it("keeps same-name branch and tag refs in separate trees", () => {
+    const resolver = createMirrorLinkTargetExists({
+      main: ["branch-file.md"],
+      "refs/heads/main": ["branch-file.md"],
+      "refs/tags/main": ["tag-file.md"],
+      "refs/tags/v1": ["tag-file.md"],
+      "refs/heads/proposal/e5": ["proposal-file.md"],
+    });
+    const ok = validateMirrorLinks(
+      [
+        "https://github.com/shrincsnet/review-shrincs-bip/blob/main/branch-file.md",
+        "https://github.com/shrincsnet/review-shrincs-bip/blob/refs/heads/main/branch-file.md",
+        "https://github.com/shrincsnet/review-shrincs-bip/blob/refs/tags/main/tag-file.md",
+        "https://github.com/shrincsnet/review-shrincs-bip/blob/refs/tags/v1/tag-file.md",
+        "https://github.com/shrincsnet/review-shrincs-bip/blob/refs/heads/proposal/e5/proposal-file.md",
+      ].join("\n"),
+      { mirrorRepo: MIRROR, targetExists: resolver },
+    );
+    expect(ok.ok).toBe(true);
+    expect(
+      validateMirrorLinks("https://github.com/shrincsnet/review-shrincs-bip/blob/refs/tags/main/branch-file.md", {
+        mirrorRepo: MIRROR,
+        targetExists: resolver,
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateMirrorLinks("https://github.com/shrincsnet/review-shrincs-bip/blob/main/tag-file.md", {
+        mirrorRepo: MIRROR,
+        targetExists: resolver,
+      }).ok,
+    ).toBe(false);
+  });
+
+  it("omits unavailable markdown and bare links while preserving labels, valid links, and code spans", () => {
+    const resolver = createMirrorLinkTargetExists({ main: ["SHRINCS.md"] });
+    const md = [
+      "See [good](https://github.com/shrincsnet/review-shrincs-bip/blob/main/SHRINCS.md#L1) and [missing](https://github.com/shrincsnet/review-shrincs-bip/blob/main/review/evidence.md#e5).",
+      "Bare https://github.com/shrincsnet/review-shrincs-bip/blob/main/review/checks/counts.py trailing text.",
+      "Keep `https://github.com/shrincsnet/review-shrincs-bip/blob/main/review/evidence.md` in code.",
+      "```",
+      "https://github.com/shrincsnet/review-shrincs-bip/blob/main/review/evidence.md",
+      "```",
+      "External https://github.com/SHRINCS/libshrincs/blob/main/review/evidence.md untouched.",
+    ].join("\n");
+    const res = omitUnavailableMirrorLinks(md, { mirrorRepo: MIRROR, targetExists: resolver });
+    expect(res.omitted.map((b) => b.reason)).toEqual(["missing-target", "missing-target"]);
+    expect(res.text).toContain("[good](https://github.com/shrincsnet/review-shrincs-bip/blob/main/SHRINCS.md#L1)");
+    expect(res.text).toContain("and missing.");
+    expect(res.text).not.toContain("missing](https://");
+    expect(res.text).not.toContain("review/checks/counts.py trailing");
+    expect(res.text).toContain("trailing text.");
+    expect(res.text).toContain("`https://github.com/shrincsnet/review-shrincs-bip/blob/main/review/evidence.md`");
+    expect(res.text).toContain("https://github.com/SHRINCS/libshrincs/blob/main/review/evidence.md");
+    expect(validateMirrorLinks(res.text, { mirrorRepo: MIRROR, targetExists: resolver }).ok).toBe(true);
+    // Fenced code still holds the dead URL but is deliberately ignored by the validator.
+    expect(res.text.split("```").length).toBe(3);
+  });
+
+  it("omits malformed, invalid, and unverified links fail-closed", () => {
+    const md = [
+      "[bad encoding](https://github.com/shrincsnet/review-shrincs-bip/blob/main/%E0%A4%A.md)",
+      "[traversal](https://github.com/shrincsnet/review-shrincs-bip/blob/main/../secret.md)",
+      "[unresolved](https://github.com/shrincsnet/review-shrincs-bip/blob/main/SHRINCS.md)",
+    ].join("\n");
+    const res = omitUnavailableMirrorLinks(md, { mirrorRepo: MIRROR });
+    expect(res.omitted.map((b) => b.reason)).toEqual(["malformed-encoding", "invalid-path", "unverified"]);
+    expect(res.text).not.toContain("https://github.com/");
+    expect(res.text).toContain("bad encoding");
+    expect(res.text).toContain("traversal");
+    expect(res.text).toContain("unresolved");
   });
 });
