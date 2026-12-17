@@ -122,7 +122,7 @@ fn misalignment_finding_origin_share(pp: &PointsPolicy) -> f64 {
     pp.get("misalignment_finding_origin_share").and_then(Value::as_f64).filter(|v| (0.0..=1.0).contains(v)).unwrap_or(MISALIGNMENT_FINDING_ORIGIN_SHARE)
 }
 
-fn original_graveyard_authors(ctx: &Ctx, grv: &str, repo: Option<&RepoContent>) -> Res<Vec<i64>> {
+pub(crate) fn original_graveyard_authors(ctx: &Ctx, grv: &str, repo: Option<&RepoContent>) -> Res<Vec<i64>> {
     let stored = ctx.db.get::<String>("SELECT authors FROM graveyard_mission_items WHERE grv_id = ?", [grv])?;
     let mut raw = stored.map_or(Value::Null, |s| parse_json(Some(&s)));
     if raw.as_array().is_none_or(Vec::is_empty) {
@@ -130,6 +130,67 @@ fn original_graveyard_authors(ctx: &Ctx, grv: &str, repo: Option<&RepoContent>) 
     }
     let ids = raw.as_array().into_iter().flatten().filter_map(|a| js::integer(Some(a))).filter(|a| *a > 0);
     Ok(ids.collect::<IndexSet<i64>>().into_iter().collect())
+}
+
+/// A promoted misalignment that overturned an original contributor's graveyard record.
+pub(crate) struct MisalignmentOverturn {
+    pub mis_id: String,
+    pub grv_id: String,
+    pub promoted_at: String,
+}
+
+/// Promoted misalignments whose server-verified original graveyard authors include `person`, newest first,
+/// one per `mis_id`, at most `limit` rows. Mirrors `original_graveyard_authors`: non-empty stored
+/// `graveyard_mission_items.authors` wins, otherwise the record's `authors` in the loaded repo counts.
+pub(crate) fn original_author_overturns(ctx: &Ctx, person: i64, limit: i64) -> Res<Vec<MisalignmentOverturn>> {
+    if limit <= 0 || person <= 0 {
+        return Ok(vec![]);
+    }
+    let mut repo_authored: Vec<String> = vec![];
+    if let Some(repo) = ctx.repo.as_deref() {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for g in &repo.graveyard {
+            let id = g.id();
+            if !seen.insert(id) {
+                continue;
+            }
+            let authored = g.get("authors").and_then(Value::as_array).is_some_and(|a| {
+                a.iter().filter_map(|a| js::integer(Some(a))).any(|a| a == person)
+            });
+            if authored {
+                repo_authored.push(id.to_owned());
+            }
+        }
+    }
+    let rows = ctx.db.all::<(String, String, String)>(
+        "SELECT m.id, m.grv_id, m.promoted_at
+         FROM misalignments m
+         LEFT JOIN graveyard_mission_items g ON g.grv_id = m.grv_id
+         WHERE m.state = 'promoted' AND m.promoted_at IS NOT NULL
+           AND CASE
+             WHEN g.authors IS NOT NULL AND json_valid(g.authors) THEN
+               CASE
+                 WHEN json_type(g.authors) = 'array' AND json_array_length(g.authors) > 0
+                   THEN EXISTS (
+                     SELECT 1 FROM json_each(g.authors)
+                     WHERE type IN ('integer', 'real')
+                       AND value = ?1
+                       AND value BETWEEN -9007199254740991 AND 9007199254740991
+                   )
+                 ELSE m.grv_id IN (SELECT value FROM json_each(?2))
+               END
+             ELSE m.grv_id IN (SELECT value FROM json_each(?2))
+           END
+         ORDER BY m.promoted_at DESC, m.id DESC
+         LIMIT ?3",
+        params![person, js::stringify(&json!(repo_authored)), limit],
+    )?;
+    let mut seen = HashSet::with_capacity(rows.len());
+    Ok(rows
+        .into_iter()
+        .filter(|(mis_id, ..)| seen.insert(mis_id.clone()))
+        .map(|(mis_id, grv_id, promoted_at)| MisalignmentOverturn { mis_id, grv_id, promoted_at })
+        .collect())
 }
 
 crate::row! {

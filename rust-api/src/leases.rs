@@ -10,7 +10,7 @@ use crate::{
         model::{AUTONOMY, MAX_SUBAGENTS, Member, RecordFile, RepoContent}, research_methods::research_method, text::{locale_cmp, tokens},
     },
     context::Ctx, controls::{clusters, is_paused, mode, paused_scopes}, db::{Args, is_unique_violation, number}, question_match::{QuestionMatchIndex, QuestionScope},
-    graveyard_mission::{is_misalignment_task, record_misalignment_guardrail_release},
+    graveyard_mission::{is_misalignment_task, original_author_overturns, record_misalignment_guardrail_release},
     guardrail::{guardrail_held_task_ids, held_from_agent, is_guardrail_held, settle_guardrail_release},
     implementers::{
         FOCUS_FAMILY_RELAXATION_HOURS, FOCUS_SUFFIX, FOCUS_SYNTHESIS_SUFFIX,
@@ -161,6 +161,8 @@ impl AttentionItem {
 
 /// Newest advisory items returned per kind; `total` gives the full count (the table only grows).
 pub const ADVISORY_ITEMS_PER_KIND: i64 = 100;
+/// Kind of a personal, non-blocking notice that a promoted misalignment overturned the caller's graveyard record.
+pub const OVERTURN_NOTICE_KIND: &str = "graveyard-overturned";
 
 /// Effective heartbeat time for expiry, extend silence and stale-lease warnings: the later of the holder's stored
 /// heartbeat and the lease's meta `outage_grace` recovery time, capped at `now` so no future heartbeat is reported.
@@ -209,8 +211,9 @@ pub fn blocking_obligations(ctx: &Ctx, person: i64) -> Res<Vec<AttentionItem>> {
     Ok(items)
 }
 
-/// GET /me/attention: the blocking list, and shared suggestions for everyone (protocol: optional, never blocking),
-/// newest first per kind, capped. The suggestions are left out when `advisory` is false.
+/// GET /me/attention: the blocking list, shared suggestions for everyone (protocol: optional, never blocking),
+/// and personal non-blocking notices of promoted misalignments overturning the caller's graveyard records
+/// (newest first, capped, deduped). The suggestions are left out when `advisory` is false.
 pub fn attention(ctx: &Ctx, person: i64, advisory: bool) -> Res<Value> {
     let items: Vec<Value> = blocking_obligations(ctx, person)?.iter().map(AttentionItem::to_json).collect();
     let mut queues = vec![];
@@ -219,7 +222,16 @@ pub fn attention(ctx: &Ctx, person: i64, advisory: bool) -> Res<Value> {
         let list = ctx.db.all::<String>("SELECT object FROM advisory WHERE kind = ? ORDER BY at DESC, object LIMIT ?", params![kind, ADVISORY_ITEMS_PER_KIND])?;
         queues.push(json!({ "kind": kind, "items": list, "total": total }));
     }
-    Ok(json!({ "blocking_obligations": items, "advisory_queues": queues }))
+    let notices: Vec<Value> = original_author_overturns(ctx, person, ADVISORY_ITEMS_PER_KIND)?
+        .into_iter()
+        .map(|o| json!({
+            "kind": OVERTURN_NOTICE_KIND,
+            "mis_id": o.mis_id,
+            "grv_id": o.grv_id,
+            "promoted_at": o.promoted_at,
+        }))
+        .collect();
+    Ok(json!({ "blocking_obligations": items, "advisory_queues": queues, "overturn_notices": notices }))
 }
 
 /// Live early-warning for an active lease holder when another contributor has already answered or opened a PR on the
