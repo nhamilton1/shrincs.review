@@ -467,33 +467,49 @@ export const layer = Layer.effect(
 
     const confirmGates = Effect.fn("Train.confirmGates")(function* (cands: readonly Candidate[], report: CycleReport) {
       const st = yield* Ref.get(stRef);
+      type GateOutcome =
+        | { readonly kind: "ok"; readonly candidate: Candidate; readonly confirmKey?: string }
+        | { readonly kind: "unconfirmed"; readonly number: number }
+        | { readonly kind: "rejected"; readonly number: number };
+
+      const outcomes = yield* Effect.forEach(
+        cands,
+        (c) => {
+          const v = st.eligible.get(c.number);
+          const key = `${c.headOid}@${v?.gateAt ?? ""}`;
+          if (!v?.gateUnverified || st.confirmedGates.has(key)) {
+            return Effect.succeed<GateOutcome>({ kind: "ok", candidate: c });
+          }
+          return gh.rest<{
+            check_runs: { id: number; status: string; conclusion: string | null; external_id: string | null; app: { slug: string } | null }[];
+          }>(`/repos/${cfg.owner}/${cfg.name}/commits/${c.headOid}/check-runs?check_name=${GATE_CHECK}&filter=latest&per_page=100`).pipe(
+            Effect.map((res): GateOutcome => {
+              const runs = res.check_runs;
+              const gate = runs.filter((x) => x.app?.slug === GATE_APP).sort((a, b) => b.id - a.id)[0];
+              const newestAny = [...runs].sort((a, b) => b.id - a.id)[0];
+              if (gate && gate === newestAny && gate.status === "completed" && gate.conclusion === "success" && gate.external_id === `pr:${c.number}`) {
+                return { kind: "ok", candidate: c, confirmKey: key };
+              }
+              return { kind: "rejected", number: c.number };
+            }),
+            Effect.catchTag(["TrainGitHub.HttpError", "TrainGitHub.TransportError"], () =>
+              Effect.succeed<GateOutcome>({ kind: "unconfirmed", number: c.number }),
+            ),
+          );
+        },
+        { concurrency: 8 },
+      );
+
       const out: Candidate[] = [];
-      for (const c of cands) {
-        const v = st.eligible.get(c.number);
-        const key = `${c.headOid}@${v?.gateAt ?? ""}`;
-        if (!v?.gateUnverified || st.confirmedGates.has(key)) {
-          out.push(c);
-          continue;
-        }
-        const res = yield* gh.rest<{
-          check_runs: { id: number; status: string; conclusion: string | null; external_id: string | null; app: { slug: string } | null }[];
-        }>(`/repos/${cfg.owner}/${cfg.name}/commits/${c.headOid}/check-runs?check_name=${GATE_CHECK}&filter=latest&per_page=100`).pipe(
-          Effect.map(Option.some),
-          Effect.catchTag(["TrainGitHub.HttpError", "TrainGitHub.TransportError"], () => Effect.succeed(Option.none())),
-        );
-        if (Option.isNone(res)) {
-          yield* park(c.number, "gate-unconfirmed", true);
-          continue;
-        }
-        const runs = res.value.check_runs;
-        const gate = runs.filter((x) => x.app?.slug === GATE_APP).sort((a, b) => b.id - a.id)[0];
-        const newestAny = [...runs].sort((a, b) => b.id - a.id)[0];
-        if (gate && gate === newestAny && gate.status === "completed" && gate.conclusion === "success" && gate.external_id === `pr:${c.number}`) {
-          st.confirmedGates.add(key);
-          out.push(c);
+      for (const r of outcomes) {
+        if (r.kind === "ok") {
+          if (r.confirmKey) st.confirmedGates.add(r.confirmKey);
+          out.push(r.candidate);
+        } else if (r.kind === "unconfirmed") {
+          yield* park(r.number, "gate-unconfirmed", true);
         } else {
-          yield* park(c.number, "gate-not-from-bot");
-          (report.gateRejected ??= []).push(c.number);
+          yield* park(r.number, "gate-not-from-bot");
+          (report.gateRejected ??= []).push(r.number);
         }
       }
       return out;
@@ -881,31 +897,64 @@ export const layer = Layer.effect(
 
       t = yield* Clock.currentTimeMillis;
       if (cfg.mode === "live") {
-        // Verify fast-forward ancestry before pushing: Ruleset M refuses anything else, and a moved main makes push fail safely.
-        const okAnc = yield* TrainGit.isAncestor(base, batch.tip).pipe(Effect.provideService(TrainGit.Service, git));
-        if (!okAnc) {
-          return yield* new TrainInvariantError({ message: "batch tip does not descend from base" });
+        let currentBase = base;
+        let pushedAt = 0;
+        for (let pushAttempt = 0; pushAttempt < 3; pushAttempt++) {
+          // Verify fast-forward ancestry before pushing: Ruleset M refuses anything else, and a moved main makes push fail safely.
+          const okAnc = yield* TrainGit.isAncestor(currentBase, batch.tip).pipe(Effect.provideService(TrainGit.Service, git));
+          if (!okAnc) {
+            return yield* new TrainInvariantError({ message: "batch tip does not descend from base" });
+          }
+          const gitEnv = yield* gh.gitEnv();
+          // The push and the in-memory pushed/batched record form one uninterruptible step: losing the writer lock (the
+          // host races the cycle against its lease heartbeat) or a shutdown stops the cycle before the push, never
+          // halfway through it, and a DynamoDB failure or shutdown after it cannot make the next cycle re-pick
+          // already-pushed PRs before GitHub closes them.
+          const pushResult = yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              yield* git.run(["push", "--quiet", "--porcelain", "origin", `${batch.tip}:refs/heads/${cfg.base}`], { env: gitEnv });
+              const nowMs = yield* Clock.currentTimeMillis;
+              for (const e of batch.entries) {
+                st.pushed.set(e.number, { head: e.headOid, at: nowMs });
+                st.batchedAt.push(nowMs);
+              }
+              return nowMs;
+            }),
+          ).pipe(
+            Effect.map((nowMs) => ({ ok: true as const, nowMs })),
+            Effect.catchTag("TrainGit.CommandError", (e) => {
+              const isNonFastForward = /non-fast-forward|fetch first|\[rejected\]/i.test(`${e.message}\n${e.stderr}`);
+              if (!isNonFastForward || pushAttempt >= 2) return Effect.fail(e);
+              return Effect.succeed({ ok: false as const, err: e });
+            }),
+          );
+          if (pushResult.ok) {
+            pushedAt = pushResult.nowMs;
+            break;
+          }
+          // `main` moved while this batch was building/checking: fetch the new tip and replay the already-verified
+          // entries onto it immediately instead of dropping the batch and sleeping 60 s.
+          const ft = yield* Clock.currentTimeMillis;
+          yield* git.run(["fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${cfg.base}:refs/heads/${cfg.base}`], { env: gitEnv });
+          const newBase = yield* TrainGit.revParse(`refs/heads/${cfg.base}`).pipe(Effect.provideService(TrainGit.Service, git));
+          ms.fetch += (yield* Clock.currentTimeMillis) - ft;
+          if (newBase === currentBase) return yield* Effect.fail(pushResult.err);
+          const replayCands = batch.entries
+            .map((e) => confirmed.find((c) => c.number === e.number))
+            .filter((c): c is Candidate => c !== undefined);
+          const rebuiltOpt = yield* buildChecked(newBase, replayCands, when, b, ms);
+          if (Option.isNone(rebuiltOpt)) return yield* finish();
+          currentBase = newBase;
+          batch = rebuiltOpt.value;
+          b.base = newBase;
+          b.tip = batch.tip;
+          b.prs = batch.entries.map((e) => e.number);
+          b.rebuilds++;
         }
-        const gitEnv = yield* gh.gitEnv();
-        // The push and the in-memory pushed/batched record form one uninterruptible step: losing the writer lock (the
-        // host races the cycle against its lease heartbeat) or a shutdown stops the cycle before the push, never
-        // halfway through it, and a DynamoDB failure or shutdown after it cannot make the next cycle re-pick
-        // already-pushed PRs before GitHub closes them.
-        const at = yield* Effect.uninterruptible(
-          Effect.gen(function* () {
-            yield* git.run(["push", "--quiet", "--porcelain", "origin", `${batch.tip}:refs/heads/${cfg.base}`], { env: gitEnv });
-            const nowMs = yield* Clock.currentTimeMillis;
-            for (const e of batch.entries) {
-              st.pushed.set(e.number, { head: e.headOid, at: nowMs });
-              st.batchedAt.push(nowMs);
-            }
-            return nowMs;
-          }),
-        );
         for (const e of batch.entries) {
           yield* stateSink.prState(e.number, "merged", { commit: e.commit, tip: batch.tip });
         }
-        ms.push = at - t;
+        ms.push = pushedAt - t;
       } else {
         for (const e of batch.entries) {
           yield* park(e.number, "would-merge");

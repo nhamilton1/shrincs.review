@@ -4,7 +4,7 @@
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { OID, TrainGit, type Identity } from "./git.ts";
-import { classify, EVIDENCE_PATH, GRAPH_PATH, parseRawZ, RECORD_PATH, type Scope } from "./scope.ts";
+import { ADDED_REGULAR, classify, EVIDENCE_PATH, GRAPH_PATH, parseRawZ, RECORD_PATH, type RawChange, type Scope } from "./scope.ts";
 
 export interface Candidate {
   readonly number: number;
@@ -219,17 +219,119 @@ const loadCommitMeta = Effect.fnUntraced(function* (oids: ReadonlyArray<string>)
   return out;
 });
 
-/** Single-commit history check when `parent` is already verified as an ancestor of `base`. */
-const singleCommitHistoryOffence = Effect.fnUntraced(function* (parent: string, head: string) {
+interface SingleCommitCheck {
+  readonly offence: Option.Option<string>;
+  readonly changes: ReadonlyArray<RawChange>;
+}
+
+/** Single-commit history check when `parent` is already verified as an ancestor of `base`; retains parsed changes. */
+const singleCommitHistoryCheck = Effect.fnUntraced(function* (parent: string, head: string) {
   const git = yield* TrainGit.Service;
   const raw = yield* git.run(["diff-tree", "-r", "-z", "--raw", "--no-renames", parent, head]);
   const changes = yield* Effect.fromResult(parseRawZ(raw.stdout));
   for (const ch of changes) {
     if (!RECORD_PATH.test(ch.path) && !EVIDENCE_PATH.test(ch.path) && !GRAPH_PATH.test(ch.path)) {
-      return Option.some(`commit ${head.slice(0, 12)} touches ${ch.path}`);
+      return { offence: Option.some(`commit ${head.slice(0, 12)} touches ${ch.path}`), changes } satisfies SingleCommitCheck;
     }
   }
-  return Option.none<string>();
+  return { offence: Option.none<string>(), changes } satisfies SingleCommitCheck;
+});
+
+/** Check which `<base>:<path>` entries already exist in `base` via one `git cat-file --batch-check` call. */
+const existingBasePaths = Effect.fnUntraced(function* (base: string, paths: ReadonlyArray<string>) {
+  const existing = new Set<string>();
+  if (paths.length === 0) return existing;
+  const git = yield* TrainGit.Service;
+  const unique = [...new Set(paths)];
+  const input = `${unique.map((p) => `${base}:${p}`).join("\n")}\n`;
+  const res = yield* git.run(["cat-file", "--batch-check=%(objecttype)"], { input }).pipe(
+    Effect.catchTag("TrainGit.CommandError", () => Effect.succeed({ stdout: "" })),
+  );
+  const lines = res.stdout.split("\n");
+  for (let i = 0; i < unique.length; i++) {
+    const line = lines[i]?.trim() ?? "";
+    // Any non-missing output (blob, tree, commit, or empty on parse mismatch) conservatively marks the path as existing.
+    if (!line.endsWith(" missing")) existing.add(unique[i]!);
+  }
+  return existing;
+});
+
+interface FastImportSpec {
+  readonly candidate: Candidate;
+  readonly scope: Scope;
+  readonly files: ReadonlyArray<{ readonly blobOid: string; readonly path: string }>;
+  readonly message: string;
+  readonly author: { readonly name: string; readonly email: string };
+}
+
+function extractAddedFiles(changes: ReadonlyArray<RawChange>): ReadonlyArray<{ readonly blobOid: string; readonly path: string }> | undefined {
+  const out: { readonly blobOid: string; readonly path: string }[] = [];
+  for (const ch of changes) {
+    if (!ADDED_REGULAR.test(ch.meta)) return undefined;
+    const parts = ch.meta.split(" ");
+    const blobOid = parts[3];
+    if (!blobOid || !OID.test(blobOid)) return undefined;
+    // Reject paths needing fast-import quoting (`"`, `\n`, leading whitespace) so they fall back cleanly to merge-tree.
+    if (/["\n\r]/.test(ch.path) || ch.path.startsWith(" ")) return undefined;
+    out.push({ blobOid, path: ch.path });
+  }
+  return out;
+}
+
+function isCleanFastImportIdent(a: { readonly name: string; readonly email: string }): boolean {
+  return (
+    a.name === a.name.replace(GIT_CRUD_ENDS, "") &&
+    a.email === a.email.replace(GIT_CRUD_ENDS, "") &&
+    !/[<>\n\r]/.test(a.name + a.email)
+  );
+}
+
+/**
+ * Emit a contiguous run of disjoint 1-commit record-addition PRs in one `git fast-import` process.
+ * Produces commit trees, parents, authors, and commit messages bit-for-bit identical to `mergeTree` + `commitTree`.
+ */
+const applyFastImportRun = Effect.fn("TrainBatch.applyFastImportRun")(function* (
+  startTip: string,
+  specs: ReadonlyArray<FastImportSpec>,
+  who: Identity,
+) {
+  const git = yield* TrainGit.Service;
+  const scratchRef = `refs/shrincs-train/batch-${who.when}-${Math.random().toString(36).slice(2, 10)}`;
+  const date = `${who.when} +0000`;
+  const lines: string[] = [];
+  for (let i = 0; i < specs.length; i++) {
+    const s = specs[i]!;
+    const msgBytes = Buffer.byteLength(s.message, "utf8");
+    lines.push(`commit ${scratchRef}`);
+    lines.push(`author ${s.author.name} <${s.author.email}> ${date}`);
+    lines.push(`committer ${who.name} <${who.email}> ${date}`);
+    lines.push(`data ${msgBytes}`);
+    lines.push(s.message);
+    if (i === 0) lines.push(`from ${startTip}`);
+    lines.push(`merge ${s.candidate.headOid}`);
+    for (const f of s.files) lines.push(`M 100644 ${f.blobOid} ${f.path}`);
+    lines.push("");
+  }
+  lines.push("done\n");
+  const input = lines.join("\n");
+
+  const cleanup = git.run(["update-ref", "-d", scratchRef]).pipe(Effect.ignore);
+  return yield* Effect.gen(function* () {
+    yield* git.run(["fast-import", "--quiet", "--done"], { input });
+    const [commitsRes, treeRes] = yield* Effect.all([
+      git.run(["rev-list", "--first-parent", "--reverse", `${startTip}..${scratchRef}`]),
+      git.run(["rev-parse", `${scratchRef}^{tree}`]),
+    ]);
+    const commits = commitsRes.stdout.split("\n").filter((x) => OID.test(x));
+    const tipTree = treeRes.stdout.trim();
+    if (commits.length !== specs.length || !OID.test(tipTree)) {
+      return Option.none<{ readonly commits: ReadonlyArray<string>; readonly tipTree: string }>();
+    }
+    return Option.some({ commits, tipTree });
+  }).pipe(
+    Effect.catchTag("TrainGit.CommandError", () => Effect.succeed(Option.none())),
+    Effect.ensuring(cleanup),
+  );
 });
 
 export const buildBatch = Effect.fn("TrainBatch.buildBatch")(function* (
@@ -297,7 +399,7 @@ export const buildBatch = Effect.fn("TrainBatch.buildBatch")(function* (
   );
 
   // Pre-check history in parallel for 1-commit PRs whose parent is already in `base` (skips per-PR `rev-list tip..head`).
-  const singleHistory = new Map<string, Option.Option<string>>();
+  const singleChecks = new Map<string, SingleCommitCheck>();
   const singleCommitHeads = verifiedOids.filter((oid) => {
     const p = commitMeta.get(oid)?.parents;
     return p !== undefined && p.length === 1 && parentInBase.get(p[0]!) === true;
@@ -305,42 +407,50 @@ export const buildBatch = Effect.fn("TrainBatch.buildBatch")(function* (
   yield* Effect.forEach(
     singleCommitHeads,
     (oid) =>
-      singleCommitHistoryOffence(commitMeta.get(oid)!.parents[0]!, oid).pipe(
-        Effect.tap((off) => Effect.sync(() => { singleHistory.set(oid, off); })),
+      singleCommitHistoryCheck(commitMeta.get(oid)!.parents[0]!, oid).pipe(
+        Effect.tap((chk) => Effect.sync(() => { singleChecks.set(oid, chk); })),
       ),
     { concurrency: 16, discard: true },
   );
 
-  for (const c of candidates) {
-    const status = precheck.get(c.number);
-    if (status && status !== "ok") {
-      dropped.push(status);
-      continue;
+  // Batch-check which paths added by clean 1-commit record PRs already exist in `base` (one `git cat-file` call).
+  const candidateFastPaths: string[] = [];
+  for (const oid of singleCommitHeads) {
+    const chk = singleChecks.get(oid);
+    if (!chk || Option.isSome(chk.offence)) continue;
+    const files = extractAddedFiles(chk.changes);
+    if (files && classify(chk.changes).records) {
+      for (const f of files) candidateFastPaths.push(f.path);
     }
+  }
+  const inBase = yield* existingBasePaths(base, candidateFastPaths);
+  const canFastImportWho = isCleanFastImportIdent(who);
+
+  const mergeSingle = Effect.fnUntraced(function* (c: Candidate) {
     const treeOpt = yield* TrainGit.mergeTree(tip, c.headOid);
     if (Option.isNone(treeOpt)) {
       dropped.push({ number: c.number, reason: "conflict" });
-      continue;
+      return;
     }
     const tree = treeOpt.value;
     if (tree === tipTree) {
       dropped.push({ number: c.number, reason: "empty" });
-      continue;
+      return;
     }
     const diffOut = (yield* git.run(["diff-tree", "-r", "-z", "--raw", "--no-renames", tipTree, tree])).stdout;
     const changes = yield* Effect.fromResult(parseRawZ(diffOut));
     const scope = classify(changes);
     if (!scope.records) {
       dropped.push({ number: c.number, reason: "not-record-only", ...(scope.reason ? { detail: scope.reason } : {}) });
-      continue;
+      return;
     }
     // When `head` has one parent in `base` (hence in `tip`) and `tree !== tipTree` (so `head` is not already in `tip`),
     // `addedCommits(tip, head)` is strictly `[head]` and its precomputed `diff-tree` is exact.
-    const preOffence = singleHistory.get(c.headOid);
-    const offence = preOffence !== undefined ? preOffence : yield* historyOffence(tip, c.headOid);
+    const preCheck = singleChecks.get(c.headOid);
+    const offence = preCheck !== undefined ? preCheck.offence : yield* historyOffence(tip, c.headOid);
     if (Option.isSome(offence)) {
       dropped.push({ number: c.number, reason: "history", detail: offence.value });
-      continue;
+      return;
     }
     // The contributor stays the author on main's first-parent history, as with the queue's squash commits; the train
     // is the committer.
@@ -352,10 +462,74 @@ export const buildBatch = Effect.fn("TrainBatch.buildBatch")(function* (
       Effect.catchTag("TrainGit.CommandError", (e) =>
         author ? TrainGit.commitTree(tree, [tip, c.headOid], mergeMessage(c, trailers), who, undefined) : Effect.fail(e)),
     );
-    entries.push({ number: c.number, headOid: c.headOid, commit, scope, paths: changes.map((ch) => ch.path) });
+    const paths = changes.map((ch) => ch.path);
+    for (const p of paths) seenPaths.add(p);
+    entries.push({ number: c.number, headOid: c.headOid, commit, scope, paths });
     tip = commit;
     tipTree = tree;
+  });
+
+  const seenPaths = new Set<string>();
+  let pendingFast: FastImportSpec[] = [];
+  const flushFast = Effect.fnUntraced(function* () {
+    if (pendingFast.length === 0) return;
+    const run = pendingFast;
+    pendingFast = [];
+    const imported = yield* applyFastImportRun(tip, run, who);
+    if (Option.isSome(imported)) {
+      for (let i = 0; i < run.length; i++) {
+        const s = run[i]!;
+        const commit = imported.value.commits[i]!;
+        entries.push({
+          number: s.candidate.number,
+          headOid: s.candidate.headOid,
+          commit,
+          scope: s.scope,
+          paths: s.files.map((f) => f.path),
+        });
+      }
+      tip = imported.value.commits[imported.value.commits.length - 1]!;
+      tipTree = imported.value.tipTree;
+      return;
+    }
+    // Conservative fallback: if fast-import failed for any reason, replay through mergeTree + commitTree.
+    for (const s of run) yield* mergeSingle(s.candidate);
+  });
+
+  for (const c of candidates) {
+    const status = precheck.get(c.number);
+    if (status && status !== "ok") {
+      dropped.push(status);
+      continue;
+    }
+    const chk = singleChecks.get(c.headOid);
+    const meta = commitMeta.get(c.headOid);
+    if (canFastImportWho && chk && Option.isNone(chk.offence) && meta) {
+      const files = extractAddedFiles(chk.changes);
+      const scope = files ? classify(chk.changes) : undefined;
+      const author = meta.author ?? { name: who.name, email: who.email };
+      if (
+        files &&
+        files.length > 0 &&
+        scope?.records &&
+        isCleanFastImportIdent(author) &&
+        files.every((f) => !inBase.has(f.path) && !seenPaths.has(f.path))
+      ) {
+        for (const f of files) seenPaths.add(f.path);
+        pendingFast.push({
+          candidate: c,
+          scope,
+          files,
+          message: mergeMessage(c, meta.trailers),
+          author,
+        });
+        continue;
+      }
+    }
+    yield* flushFast();
+    yield* mergeSingle(c);
   }
+  yield* flushFast();
 
   const batchScope: Scope = entries.length > 0
     ? classify(yield* Effect.fromResult(parseRawZ(yield* TrainGit.diffRaw(base, tip))))
