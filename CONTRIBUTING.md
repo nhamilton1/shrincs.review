@@ -166,6 +166,11 @@ Before starting a specific task, check its live claimability with `GET /api/v1/t
 `availability: "done"`, `claimable: false` and a `reasons` entry `duplicate-answered: <TASK-id>`, follow the referenced
 task instead of starting duplicate work.
 
+For question tasks, `direct_pick.eligible` describes timing only. Direct questions go through `/leases/next`
+for the first 120 minutes; `direct_pick.unlock_at` gives the end of that window. Questions from sourcing
+leases have `direct_pick.source: "sourced"` and are exempt. Check `claimable` for the overall decision.
+When an open answer is blocking a claim, `blocking_prs` lists its GitHub PR numbers.
+
 Null-result `GRV-` records from lead-research or refute-attempt leases are not pre-reserved in the work packet. Reserve
 one with `POST /api/v1/ids/reserve` before opening the PR and use the returned ID for the file name and `id` field. You
 can reserve it without `lease` (`{"prefix":"GRV","count":1}`), which binds it to you, or bind it to your active lease

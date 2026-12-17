@@ -15,7 +15,7 @@ use crate::{
         ineligible, ineligible_with_agent, is_counted_self_pick_task, is_directed, is_exclusive_lease_task, is_finding_kind, is_review_kind, open_review_slots_for, org_admin_entry, pick_cooldown,
         preflight, preload_eligibility, review_debt_withholds, seconds_left, tool_key,
     },
-    people::{PersonRow, effective_tier, is_conflicted, limits, new_account_allowance, on_probation, person_row}, replenish::is_sourcing,
+    people::{PersonRow, effective_tier, is_conflicted, limits, new_account_allowance, on_probation, person_row}, replenish::{SOURCED_SUBJECT_PREFIX, is_sourcing},
     tasks::{
         all_slot_counts, answered_duplicates, digest_task_duplicate_text, LIVE_LEASE_SQL, SlotCounts, TaskRow, UNBOUNDED, UNSOLICITED, answered_duplicate_index, answered_or_pending_task_ids, live_state,
         question_pick_embargo, single_answer_kinds, task_display_title, task_row, withheld,
@@ -1358,6 +1358,32 @@ pub fn suggest_alternatives(ctx: &Ctx, lost: &str, caller: &CallerFilterInput, l
 
 // ---- 4. Single-Task Live Claimability Preflight (`GET /api/v1/tasks/:id/claimability`) ----------------------------------------
 
+/// Source of a synthetic `ASK-*#question` task: `"direct"` for a human-asked question (`POST /api/v1/questions`),
+/// or `"sourced"` for one sent under a question-sourcing lease (exempt from the direct-pick delay). None for any
+/// other task, or when its question entry is absent.
+fn question_pick_source(ctx: &Ctx, row: &TaskRow) -> Res<Option<&'static str>> {
+    let Some(entry) = row.subject.as_deref().filter(|_| row.synthetic == 1).and_then(|s| s.strip_suffix("#question")) else { return Ok(None) };
+    let Some(subject) = ctx.db.get::<String>("SELECT subject FROM implementer_entries WHERE id = ? LIMIT 1", [entry])? else { return Ok(None) };
+    Ok(Some(if subject.starts_with(SOURCED_SUBJECT_PREFIX) { "sourced" } else { "direct" }))
+}
+
+/// Public PR numbers of the open answers holding a task `answer-in-review`: closing submissions with a finding or
+/// closing marker, and PRs linked directly to a lease of the task. Sorted and deduplicated; empty when none.
+/// Mirrors the hold predicate in `tasks::has_open_answer`; keep the two queries aligned.
+fn open_answer_prs(ctx: &Ctx, task: &str) -> Res<Vec<i64>> {
+    ctx.db.all::<i64>(
+        "SELECT pr FROM (
+           SELECT s.pr AS pr
+           FROM leases l JOIN submissions s ON s.lease = l.id LEFT JOIN prs p ON p.pr = s.pr
+           WHERE l.task = ?1 AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') = 'open'
+           UNION
+           SELECT p.pr AS pr
+           FROM leases l JOIN prs p ON p.lease = l.id
+           WHERE l.task = ?1 AND p.state = 'open'
+         ) ORDER BY pr", [task],
+    )
+}
+
 /// None when there is no such task. `boundary`: None draws one.
 pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput, boundary: Option<&str>) -> Res<Option<Value>> {
     let Some(row) = task_row(ctx, task)? else { return Ok(None) };
@@ -1381,6 +1407,9 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
     let mut reasons: Vec<String> = vec![];
     let mut availability = "available";
     let (mut unlock_at, mut retry_after) = (None, None);
+    let question_source = question_pick_source(ctx, &row)?;
+    // Evaluated once, independently of the other claimability blockers below.
+    let embargo = question_pick_embargo(ctx, &row, live.now)?;
     let state = live_state(ctx, &row.id, &row.base_state, row.slots, Some(SlotCounts { active: holders.len() as i64, fulfilled }), None)?;
     if listed(ctx, "review_kinds", &row.kind) {
         reasons.push("review-tasks-are-assigned-only".into());
@@ -1399,9 +1428,9 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
         because("done", "answered");
     } else if state == "awaiting-outcome" || (live.strict(&row.kind) && !is_focus_lab && live.answered.in_review.contains(&row.id)) {
         because("in-review", "answer-in-review");
-    } else if let Some(e) = question_pick_embargo(ctx, &row, live.now)? {
+    } else if let Some(e) = &embargo {
         because("queue-window", "question-queue-window");
-        (unlock_at, retry_after) = (Some(e.unlock_at), Some(e.retry_after_seconds));
+        (unlock_at, retry_after) = (Some(e.unlock_at.clone()), Some(e.retry_after_seconds));
     } else if blocked_by_other_res && let Some(r) = blocking_res {
         because("reserved", "reserved-pending-confirmation");
         retry_after = Some(seconds_left(&r.expires_at, live.now));
@@ -1418,6 +1447,21 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
     } else if !holders.is_empty() && !is_focus_lab {
         availability = "leased";
     }
+
+    // Direct-pick timing of an ASK task: a direct question is time-blocked during its queue window,
+    // even while another blocker (paused, done, in-review) holds availability, while a sourced
+    // question is exempt. `eligible` and `unlock_at` come from the embargo itself, not availability.
+    let direct_pick = question_source.map(|source| {
+        let mut pick = json!({
+            "source": source,
+            "eligible": embargo.is_none(),
+            "exempt_reason": (source == "sourced").then_some("sourced-question"),
+        });
+        if let Some(e) = &embargo {
+            pick["unlock_at"] = e.unlock_at.as_str().into();
+        }
+        pick
+    });
 
     let mut needs_profile_override = false;
     let mut override_reasons: Vec<String> = vec![];
@@ -1480,6 +1524,15 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
     }
     if let Some(at) = unlock_at {
         out["unlock_at"] = at.into();
+    }
+    if let Some(pick) = direct_pick {
+        out["direct_pick"] = pick;
+    }
+    if availability == "in-review" {
+        let prs = open_answer_prs(ctx, &row.id)?;
+        if !prs.is_empty() {
+            out["blocking_prs"] = json!(prs);
+        }
     }
     if let Some(l) = own_lease {
         out["caller_active_lease_id"] = l.lease.as_str().into();
