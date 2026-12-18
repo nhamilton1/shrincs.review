@@ -10,7 +10,7 @@
 //! numbers of all open pull requests, or null. `GitHubPullReader` at the end is the client behind it.
 use crate::{
     http_client::{Base, Fault, Http, read_json, send, within}, issuefiler::ReadCredential,
-    audit::{AuditInput, append_audit}, context::{CallError, Ctx}, graveyard_mission::restore_misalignment_slots_for_closed_prs, js, leases::{has_active_lease_room, void_foreign_submissions}, ops::handle_event,
+    audit::{AuditInput, append_audit}, context::{CallError, Ctx}, graveyard_mission::restore_misalignment_slots_for_closed_prs, js, leases::{has_active_lease_room, lease_row, review_release_cooldown, void_foreign_submissions}, ops::handle_event,
     util::{Error, MIN, Ms, Object, Res, iso},
 };
 use rusqlite::params;
@@ -127,21 +127,27 @@ fn release_bogus_orphan_submissions(ctx: &Ctx, pr: i64, request_id: &str, exists
         if affected.is_empty() {
             return Ok(dropped > 0);
         }
-        let now = ctx.now_iso();
+        let now_ms = ctx.now();
+        let now = iso(now_ms);
+        let release_reason = if exists_and_closed { "no-progress" } else { "invalid-submission" };
         let mut actions = vec![];
         for (id, holder, hard_deadline, misalignment) in affected {
             // Issue #36049: a real PR closed before pr.opened reached the API (e.g. gate auto-close for bad branch)
             // must preserve an unexpired lease as active rather than penalizing the holder with no-progress.
-            // 404/nonexistent PRs (SEC-API-H01) and past-deadline leases still release as no-progress. So does a lease
-            // whose holder took others while it counted as fulfilled: reopening it would put them over the lease limit,
-            // and linking closed PRs would then be a way to hold more leases than a claim allows. A misalignment
-            // verification lease with no recorded check releases its slot instead of reopening: five valid checks are
-            // still required and another verifier must be able to claim the restored slot.
+            // 404/nonexistent PRs (SEC-API-H01) release as invalid-submission and count toward cooldown and hoarding.
+            // A past-deadline lease releases as no-progress. So does a lease whose holder took others while it counted
+            // as fulfilled: reopening it would put them over the lease limit, and linking closed PRs would then be a
+            // way to hold more leases than a claim allows. A misalignment verification lease with no recorded check
+            // releases its slot instead of reopening: five valid checks are still required and another verifier must be
+            // able to claim the restored slot.
             let reopen = misalignment.is_none() && exists_and_closed && hard_deadline > now && has_active_lease_room(ctx, holder)?;
             if reopen {
                 ctx.db.run("UPDATE leases SET state = 'active', release_reason = NULL, ended_at = NULL WHERE id = ? AND state = 'fulfilled'", [&id])?;
             } else {
-                ctx.db.run("UPDATE leases SET state = 'released', release_reason = 'no-progress', ended_at = ? WHERE id = ? AND state = 'fulfilled'", [&now, &id])?;
+                ctx.db.run("UPDATE leases SET state = 'released', release_reason = ?, ended_at = ? WHERE id = ? AND state = 'fulfilled'", params![release_reason, &now, &id])?;
+                if release_reason == "invalid-submission" && let Some(lease) = lease_row(ctx, &id)? {
+                    review_release_cooldown(ctx, holder, &lease, release_reason, now_ms, request_id)?;
+                }
             }
             ctx.db.run("DELETE FROM submissions WHERE lease = ? AND pr = ?", params![id, pr])?;
             actions.push((id, reopen, misalignment));
@@ -150,7 +156,7 @@ fn release_bogus_orphan_submissions(ctx: &Ctx, pr: i64, request_id: &str, exists
             let (op, next, reason, mut data) = if reopen {
                 ("lease.reopen", "active", "orphan-pr-closed", json!({ "pr": pr, "orphan_pr_closed_before_deadline": true }))
             } else {
-                ("lease.release", "released", "no-progress", json!({ "pr": pr, "release_reason": "no-progress", "orphan_pr_missing_or_closed": true }))
+                ("lease.release", "released", release_reason, json!({ "pr": pr, "release_reason": release_reason, "orphan_pr_missing_or_closed": true }))
             };
             if let Some(m) = misalignment.filter(|m| !m.is_empty()) {
                 data["misalignment_id"] = m.into();
@@ -232,6 +238,10 @@ fn apply_pull_state(ctx: &Ctx, checked: &mut CheckedAt, pr: i64, live: Option<&P
     checked.remove(&pr);
     match live.filter(|l| l.merged) {
         Some(live) => {
+            // GitHub named the author: links from anyone else are void before the merged event is applied.
+            if let Some(author) = live.author_id.filter(|a| *a > 0) {
+                void_foreign_submissions(ctx, pr, author, request_id, ACTOR)?;
+            }
             // A merged PR whose pr.opened was also missed has no `prs` row: `handle_event`'s UPDATE would match
             // nothing and the orphan submission would stay a candidate forever. Record the row before the event.
             backfill_pr(ctx, pr, live.author_id, request_id)?;

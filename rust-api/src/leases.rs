@@ -415,8 +415,14 @@ pub struct EligibilityPreload {
     holder_any: HashSet<String>,
     badge_held: bool,
     clusters: Vec<Vec<i64>>,
+    /// Other members of the flagged clusters that include this person.
+    cluster_peers: HashSet<i64>,
     /// Subjects the person reviewed, read when the first task asks.
     reviewed: OnceCell<Vec<String>>,
+    /// Tasks on which a flagged-cluster peer holds an active or fulfilled lease.
+    peer_held: OnceCell<HashSet<String>>,
+    /// Subjects a flagged-cluster peer reviewed, read when the first review task asks.
+    peer_reviewed: OnceCell<Vec<String>>,
 }
 
 /// Where in `repo.findings` the first one with an ID is.
@@ -477,6 +483,11 @@ struct BlobSha1Cache(Mutex<HashMap<(String, String), Option<String>>>);
 #[derive(Default)]
 struct EvidenceCache(Mutex<HashMap<(String, String), (Object, String)>>);
 
+fn subject_reviewed(subject: &str, finding: &str) -> bool {
+    // LIKE ignores the case of ASCII letters, and an ID holds no wildcard.
+    subject == finding || (subject.len() > finding.len() && subject.as_bytes()[finding.len()] == b'#' && subject.as_bytes()[..finding.len()].eq_ignore_ascii_case(finding.as_bytes()))
+}
+
 impl EligibilityPreload {
     /// Whether the person reviewed `finding` or a round of it: `subject = finding OR subject LIKE 'finding#%'`.
     fn reviewed(&self, ctx: &Ctx, person: i64, finding: &str) -> Res<bool> {
@@ -484,8 +495,39 @@ impl EligibilityPreload {
             Some(all) => all,
             None => { let rows = ctx.db.all("SELECT subject FROM review_history WHERE reviewer = ?", [person])?; self.reviewed.get_or_init(|| rows) }
         };
-        // LIKE ignores the case of ASCII letters, and an ID holds no wildcard.
-        Ok(all.iter().any(|s| s == finding || (s.len() > finding.len() && s.as_bytes()[finding.len()] == b'#' && s.as_bytes()[..finding.len()].eq_ignore_ascii_case(finding.as_bytes()))))
+        Ok(all.iter().any(|s| subject_reviewed(s, finding)))
+    }
+    /// Whether a flagged-cluster peer holds an active or fulfilled lease on `task`.
+    fn peer_holds(&self, ctx: &Ctx, task: &str) -> Res<bool> {
+        if self.cluster_peers.is_empty() {
+            return Ok(false);
+        }
+        let held = match self.peer_held.get() {
+            Some(held) => held,
+            None => {
+                let mut a = Args::default();
+                let sql = format!("SELECT DISTINCT task FROM leases WHERE state IN ('active', 'fulfilled') AND holder IN {}", a.list(self.cluster_peers.iter().copied()));
+                let rows: HashSet<String> = ctx.db.all::<String>(&sql, a.params())?.into_iter().collect();
+                self.peer_held.get_or_init(|| rows)
+            }
+        };
+        Ok(held.contains(task))
+    }
+    /// Whether a flagged-cluster peer reviewed `finding` or a round of it.
+    fn peer_reviewed(&self, ctx: &Ctx, finding: &str) -> Res<bool> {
+        if self.cluster_peers.is_empty() || finding.is_empty() {
+            return Ok(false);
+        }
+        let all = match self.peer_reviewed.get() {
+            Some(all) => all,
+            None => {
+                let mut a = Args::default();
+                let sql = format!("SELECT DISTINCT subject FROM review_history WHERE reviewer IN {}", a.list(self.cluster_peers.iter().copied()));
+                let rows = ctx.db.all::<String>(&sql, a.params())?;
+                self.peer_reviewed.get_or_init(|| rows)
+            }
+        };
+        Ok(all.iter().any(|s| subject_reviewed(s, finding)))
     }
     /// Whether the person holds an active or fulfilled lease on the task.
     pub fn holds(&self, task: &str) -> bool {
@@ -499,9 +541,16 @@ impl EligibilityPreload {
 
 pub fn preload_eligibility(ctx: &Ctx, person: i64) -> Res<EligibilityPreload> {
     let rows = ctx.db.all::<(String, String)>("SELECT task, state FROM leases WHERE holder = ?", [person])?;
+    let clusters = clusters(ctx)?;
+    let cluster_peers: HashSet<i64> = clusters.iter()
+        .filter(|m| m.contains(&person))
+        .flat_map(|m| m.iter().copied())
+        .filter(|id| *id != person)
+        .collect();
     Ok(EligibilityPreload {
         holder_active_or_fulfilled: rows.iter().filter(|r| r.1 == "active" || r.1 == "fulfilled").map(|r| r.0.clone()).collect(),
-        holder_any: rows.into_iter().map(|r| r.0).collect(), badge_held: is_badge(ctx, person), clusters: clusters(ctx)?, reviewed: OnceCell::new(),
+        holder_any: rows.into_iter().map(|r| r.0).collect(), badge_held: is_badge(ctx, person), clusters, cluster_peers, reviewed: OnceCell::new(),
+        peer_held: OnceCell::new(), peer_reviewed: OnceCell::new(),
     })
 }
 
@@ -643,7 +692,8 @@ pub fn ineligible_with_agent(
             }
         }
     }
-    if in_cluster() {
+    let peer_subject = subject.strip_suffix("#second-look").or_else(|| subject.strip_suffix("#escalation")).unwrap_or(subject);
+    if in_cluster() || pre.peer_holds(ctx, &t.id)? || pre.peer_reviewed(ctx, peer_subject)? {
         return no("independence:flagged-cluster");
     }
     if t.badge_slots > 0.0 && !pre.badge_held && !free_slots(ctx, t)?.iter().any(|s| *s as f64 > t.badge_slots) {
@@ -2702,16 +2752,21 @@ pub fn release(ctx: &Ctx, person: i64, id: &str, body: &Object, request_id: &str
 
 /// REQ-216: non-submitted review releases beyond the cap impose a Next-task cooldown. With
 /// `hoarding.cooldown_release_reasons` set, only those reasons count (launch phase: the holder's own cannot-assess,
-/// time-exhausted and other; not sweep releases, out-of-scope or blocked-*; ADR 0037, issue 356). Returns its end.
-fn review_release_cooldown(ctx: &Ctx, person: i64, l: &LeaseRow, reason: &str, now: Ms, request_id: &str) -> Res<Option<String>> {
+/// time-exhausted and other; not sweep releases, out-of-scope or blocked-*; ADR 0037, issue 356). An
+/// `invalid-submission` release from orphan reconciliation is always counted. Returns its end.
+pub(crate) fn review_release_cooldown(ctx: &Ctx, person: i64, l: &LeaseRow, reason: &str, now: Ms, request_id: &str) -> Res<Option<String>> {
     let rule = |k: &str| ctx.policy.at(&["leases", "hoarding", k]);
     let counted = rule("cooldown_release_reasons").filter(|v| js::truthy(Some(v))).map(|v| strings(Some(v)));
-    if is_schnitzel(ctx, person)? || !is_review_kind(ctx, &l.kind)? || reason == "submitted" || counted.as_ref().is_some_and(|c| !c.iter().any(|r| r == reason)) {
+    let counts = reason == "invalid-submission" || counted.as_ref().is_none_or(|c| c.iter().any(|r| r == reason));
+    if is_schnitzel(ctx, person)? || !is_review_kind(ctx, &l.kind)? || reason == "submitted" || !counts {
         return Ok(None);
     }
     let mut a = Args::default();
     let mut sql = format!("SELECT COUNT(*) AS n FROM leases WHERE holder = {} AND state = 'released' AND release_reason != 'submitted'", a.put(person));
-    if let Some(c) = counted {
+    if let Some(mut c) = counted {
+        if !c.iter().any(|r| r == "invalid-submission") {
+            c.push("invalid-submission".into());
+        }
         sql += &format!(" AND release_reason IN {}", a.list(c));
     }
     sql += &format!(" AND ended_at >= {} AND kind IN {}", a.put(iso(now - DAY)), a.list(ctx.policy.strings(&["leases", "review_kinds"])));
@@ -2976,7 +3031,9 @@ pub fn link_submission(ctx: &Ctx, actor: &str, l: &LeaseRow, body: &Object, requ
         if !linkable {
             return bad_input(format!("lease-{}-outside-grace", fresh.state));
         }
-        let known = ctx.db.get::<(i64, String, Option<String>)>("SELECT author, state, lease FROM prs WHERE pr = ? LIMIT 1", [pr])?;
+        let known = ctx.db.get::<(i64, String, Option<String>, String)>(
+            "SELECT author, state, lease, updated_at FROM prs WHERE pr = ? LIMIT 1", [pr],
+        )?;
         let linked_elsewhere = ctx.db.exists("SELECT lease FROM submissions WHERE pr = ? AND lease != ? LIMIT 1", params![pr, fresh.id])?;
         let unverified = || ApiError::new(Category::LimitReached, "unverified-submissions").retry(180.0);
         let elsewhere = || bad_input("pr-linked-to-another-lease".into());
@@ -2993,9 +3050,14 @@ pub fn link_submission(ctx: &Ctx, actor: &str, l: &LeaseRow, body: &Object, requ
                     return Err(unverified().into());
                 }
             }
-            Some((author, _, _)) if *author != fresh.holder => return fail(Category::NotEligible, "pr-author-mismatch"),
-            Some((_, state, _)) if state == "closed" => return bad_input("pr-closed".into()),
-            Some((_, _, Some(lease))) if *lease != fresh.id => return elsewhere(),
+            Some((author, _, _, _)) if *author != fresh.holder => return fail(Category::NotEligible, "pr-author-mismatch"),
+            Some((_, state, _, _)) if state == "closed" => return bad_input("pr-closed".into()),
+            Some((_, _, Some(lease), _)) if *lease != fresh.id => return elsewhere(),
+            Some((_, state, None, updated_at)) if state == "merged" => {
+                if !is_review_kind(ctx, &fresh.kind)? || updated_at.as_str() < fresh.issued_at.as_str() {
+                    return bad_input("pr-not-bound-to-lease".into());
+                }
+            }
             Some(_) => {}
         }
         if linked_elsewhere {
@@ -3105,6 +3167,10 @@ pub const RESERVABLE: [&str; 9] = ["FND", "TASK", "LEAD", "PRF", "TVS", "ADP", "
 /// `GENERATED_TASK_ID_FLOOR`), a reservation is never given back, and reserving needs no lease: without a limit a
 /// few accounts could use the range up for everyone.
 pub const TASK_ID_RESERVATIONS_PER_DAY: i64 = 25;
+/// LEAD, PRF, TVS, ADP, QST and GRV IDs one person may reserve per prefix in a UTC day.
+pub const ID_RESERVATIONS_PER_DAY: i64 = 25;
+/// EXP IDs one person may reserve in a UTC day: explainer IDs come from a finite three-digit range.
+pub const EXP_ID_RESERVATIONS_PER_DAY: i64 = 5;
 
 /// Stores the IDs and writes the audit entry.
 fn record_reserved_ids(ctx: &Ctx, person: i64, prefix: &str, ids: &[String], lease: Option<&str>, request_id: &str) -> Res<Value> {
@@ -3182,10 +3248,21 @@ pub fn reserve_ids(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> R
             }
             lease = Some(l.id);
         }
-        if prefix == "TASK" && !is_schnitzel(ctx, person)? {
-            let today = ctx.db.count("SELECT COUNT(*) AS n FROM lease_ids WHERE person = ? AND prefix = 'TASK' AND at >= ?", params![person, js::utc_day(ctx.now())])?;
-            if today + count > TASK_ID_RESERVATIONS_PER_DAY {
-                return fail(Category::LimitReached, "task-ids-per-day");
+        if !is_schnitzel(ctx, person)? {
+            let cap = match prefix {
+                "TASK" => TASK_ID_RESERVATIONS_PER_DAY,
+                "LEAD" | "PRF" | "TVS" | "ADP" | "QST" | "GRV" => ID_RESERVATIONS_PER_DAY,
+                "EXP" => EXP_ID_RESERVATIONS_PER_DAY,
+                _ => 0,
+            };
+            if cap > 0 {
+                let today = ctx.db.count(
+                    "SELECT COUNT(*) AS n FROM lease_ids WHERE person = ? AND prefix = ? AND at >= ?",
+                    params![person, prefix, js::utc_day(ctx.now())],
+                )?;
+                if today + count > cap {
+                    return fail(Category::LimitReached, format!("{}-ids-per-day", prefix.to_ascii_lowercase()));
+                }
             }
         }
         let ids = (0..count).map(|_| next_id(ctx, prefix)).collect::<Res<Vec<_>>>()?;

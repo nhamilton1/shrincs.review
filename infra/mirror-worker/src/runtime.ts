@@ -32,6 +32,13 @@ import {
   type SyncTargetPin,
 } from "./sync.ts";
 
+const MIRROR_BOT_LOGIN_RE = /^shrincs-mirror-bot(?:\[bot\])?$/i;
+
+/** Only mirror-bot authored items may contribute mirror finding/proposal markers. */
+export function isMirrorBotAuthor(login: string | null | undefined): boolean {
+  return typeof login === "string" && MIRROR_BOT_LOGIN_RE.test(login.trim());
+}
+
 const SEV_ORDER: Record<string, number> = {
   critical: 0,
   high: 1,
@@ -438,6 +445,7 @@ export function createGitHubMirrorAdapter(opts: GitHubRestAdapterOptions): Mirro
 
       const map = new Map<string, ExistingMirrorIssue>();
       for (const i of botItems) {
+        if (!isMirrorBotAuthor(i.user?.login)) continue;
         if (i.pull_request) {
           const prMeta = pullsByNumber?.get(i.number);
           const headRepo = i.head?.repo?.full_name ?? prMeta?.head?.repo?.full_name ?? "";

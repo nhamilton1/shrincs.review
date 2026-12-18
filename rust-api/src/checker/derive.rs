@@ -468,14 +468,17 @@ fn evaluate_round(finding: &str, claimed: &str, round: i64, reviews: &[&CountedR
     if count(&t.r) >= q(claimed) && meets_ratio(r_n, total, sm("refute_ratio")) {
         return Ok(escalated("refuted", format!("step 4: supermajority {r_n}/{total} refute")));
     }
-    let mut best = ("", 0);
+    let mut best: (&str, &[&CountedReview]) = ("", &[]);
     for (id, v) in &t.d {
-        if v.len() > best.1 || (v.len() == best.1 && js::cmp(id, best.0).is_lt()) {
-            best = (id, v.len());
+        if v.len() > best.1.len() || (v.len() == best.1.len() && js::cmp(id, best.0).is_lt()) {
+            best = (*id, v.as_slice());
         }
     }
-    if best.1 as f64 >= sm("duplicate_min") && meets_ratio(best.1, total, sm("duplicate_ratio")) {
-        return Ok(Decided { duplicate_of: Some(best.0.into()), ..escalated("duplicate", format!("step 4: supermajority {}/{total} name {}", best.1, best.0)) });
+    let high = badge_at(claimed);
+    let requires = policy.strings(&["quorum", "duplicate", "high_critical_requires"]);
+    let qualified = !high || best.1.iter().any(|r| requires.iter().any(|req| if req == "badge" { r.badge } else { tier_at_least(&r.tier, req) }));
+    if best.1.len() as f64 >= sm("duplicate_min") && meets_ratio(best.1.len(), total, sm("duplicate_ratio")) && qualified {
+        return Ok(Decided { duplicate_of: Some(best.0.into()), ..escalated("duplicate", format!("step 4: supermajority {}/{total} name {}", best.1.len(), best.0)) });
     }
     Ok(escalated("maintainer-decision", "step 4: no supermajority after escalation; a maintainer DEC- decides (REQ-208)".into()))
 }

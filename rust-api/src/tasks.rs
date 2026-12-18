@@ -883,7 +883,8 @@ impl ReviewTimes {
                 latest(&mut out.by_review, id, at);
             }
         }
-        for (reviewer, subject, at) in ctx.db.all::<(i64, String, String)>("SELECT reviewer, subject, at FROM review_history WHERE at LIKE '%T%'", [])? {
+        // Server-recorded times only: repo front-matter `created` values are contributor-supplied.
+        for (reviewer, subject, at) in ctx.db.all::<(i64, String, String)>("SELECT reviewer, subject, at FROM review_history WHERE at LIKE '%T%' AND source != 'repo'", [])? {
             if crate::snapshot::is_snapshot_instant(&at) {
                 latest(&mut out.by_pair, (reviewer, subject.split('#').next().unwrap().to_owned()), at);
             }

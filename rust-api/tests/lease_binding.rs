@@ -1,13 +1,25 @@
 //! #51201: record front-matter `lease` binding and branch lease normalization, mirroring checker/test/lease-copy.test.ts.
 mod common;
-use common::Env;
+use common::{Env, NOW, fixture};
+use rusqlite::params;
 use serde_json::{Value, json};
 use shrincs_api::{
-    checker::pr::{BranchInfo, check_record_task_binding, parse_branch},
+    checker::{
+        model::{FindingBundle, RecordFile, RepoContent},
+        pr::{BranchInfo, check_record_task_binding, parse_branch},
+    },
+    context::{CallError, Ctx, Outbound},
     db::Db,
     js,
+    leases::{Capability, claim_task, ineligible, lease_row, link_submission, preload_eligibility, reserve_ids},
+    linked_accounts::linked_account_not_counted,
     mcp::tools::{ToolCaller, call_tool},
+    people::person_row,
+    pr_reconcile::{CheckedAt, reconcile_prs},
+    tasks::task_row,
+    util::{Category, Error, Object},
 };
+use std::{collections::HashMap, sync::Arc};
 
 const FND: &str = "findings/FND-000401/finding.md";
 const COV: &str = "findings/coverage/COV-000012.md";
@@ -175,4 +187,311 @@ fn validate_draft_binds_the_record_lease_to_a_supplied_branch() {
 
     let task_only = validate(&graveyard_draft("lease: LSE-000999\n"), json!({ "task": "TASK-000123" }));
     assert!(!has_rule(&task_only, "record.lease-mismatch"), "{task_only}");
+}
+
+fn object(value: Value) -> Object {
+    value.as_object().unwrap().clone()
+}
+
+fn person_with_profile(ctx: &Ctx, id: i64, login: &str) {
+    let at = js::iso(ctx.now());
+    ctx.db
+        .run(
+            "INSERT INTO people (id, login, created_at, tier, tier_inputs, capability, updated_at)
+             VALUES (?, ?, '2020-01-01T00:00:00.000Z', 'T2', '{}', ?, ?)",
+            params![id, login, r#"{"tracks":["cryptography","engineering"],"tools":["python"]}"#, at],
+        )
+        .unwrap();
+}
+
+fn agent() -> Value {
+    json!({
+        "tool": "test-agent",
+        "model": "acme/model-1",
+        "autonomy": "supervised",
+        "operator_reviewed": true,
+        "protocol_version": "0.1.0"
+    })
+}
+
+#[test]
+fn submission_requires_a_pr_bound_to_a_non_review_lease() {
+    let env = Env::new();
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    let holder = 7_400_001;
+    person_with_profile(&ctx, holder, "lease-binding-holder");
+    let packet = claim_task(&ctx, holder, &object(json!({ "task": "TASK-000001", "agent": agent() })), "claim").unwrap();
+    let lease = packet["lease"]["id"].as_str().unwrap().to_owned();
+    let row = lease_row(&ctx, &lease).unwrap().unwrap();
+    let actor = format!("u{holder}");
+
+    // A merged PR whose stored row carries no lease binding cannot fulfill a non-review lease.
+    ctx.db
+        .run(
+            "INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (9201, ?, 'merged', NULL, ?)",
+            params![holder, js::iso(ctx.now())],
+        )
+        .unwrap();
+    match link_submission(&ctx, &actor, &row, &object(json!({ "pr": 9201, "closing": true })), "sub-unbound") {
+        Err(Error::Api(e)) => {
+            assert_eq!(e.category, Category::InvalidInput);
+            assert_eq!(e.reason.as_deref(), Some("pr-not-bound-to-lease"));
+        }
+        other => panic!("expected invalid-input pr-not-bound-to-lease, got {other:?}"),
+    }
+    assert_eq!(lease_row(&ctx, &lease).unwrap().unwrap().state, "active");
+}
+
+#[test]
+fn review_submission_rejects_a_merged_pr_older_than_the_lease() {
+    let env = Env::new();
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    let holder = 7_400_002;
+    person_with_profile(&ctx, holder, "review-binding-holder");
+    let issued = js::iso(ctx.now());
+    ctx.db
+        .run(
+            "INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+             VALUES ('LSE-740002', 'TASK-000001', 1, ?, 'finding-review', '{}', ?, ?, ?, ?, 'active', ?)",
+            params![holder, &issued, &issued, js::iso(ctx.now() + 3_600_000), js::iso(ctx.now() + 86_400_000), &issued],
+        )
+        .unwrap();
+    let row = lease_row(&ctx, "LSE-740002").unwrap().unwrap();
+    let actor = format!("u{holder}");
+
+    // Merged before this lease was issued: it cannot fulfill the lease.
+    ctx.db
+        .run(
+            "INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (9202, ?, 'merged', NULL, ?)",
+            params![holder, js::iso(ctx.now() - 60_000)],
+        )
+        .unwrap();
+    match link_submission(&ctx, &actor, &row, &object(json!({ "pr": 9202, "closing": true })), "sub-old") {
+        Err(Error::Api(e)) => {
+            assert_eq!(e.category, Category::InvalidInput);
+            assert_eq!(e.reason.as_deref(), Some("pr-not-bound-to-lease"));
+        }
+        other => panic!("expected invalid-input pr-not-bound-to-lease, got {other:?}"),
+    }
+
+    // A review PR merged after the lease was issued may fulfill it.
+    ctx.db.run("UPDATE prs SET updated_at = ? WHERE pr = 9202", [js::iso(ctx.now())]).unwrap();
+    let ok = link_submission(&ctx, &actor, &row, &object(json!({ "pr": 9202, "closing": true })), "sub-new").unwrap();
+    assert_eq!(ok["state"], "fulfilled");
+}
+
+struct Pulls(HashMap<i64, Value>);
+
+impl Outbound for Pulls {
+    fn call(&self, dep: &str, function: &str, args: &[Value]) -> Result<Value, CallError> {
+        match (dep, function) {
+            ("pullReader", "pull") => Ok(self.0.get(&args.first().and_then(Value::as_i64).unwrap_or(0)).cloned().unwrap_or(Value::Null)),
+            ("pullReader", "openPullNumbers") => Ok(json!([])),
+            _ => Err(CallError::NotPorted("test pull reader")),
+        }
+    }
+}
+
+fn orphan_submission(env: &Env, holder: i64, pr: i64, kind: &str, lease_id: &str) {
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    person_with_profile(&ctx, holder, &format!("orphan-{holder}"));
+    let issued = js::iso(NOW);
+    let old = js::iso(NOW - 10 * 60_000);
+    ctx.db
+        .run(
+            "INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, ended_at, last_checkpoint_at)
+             VALUES (?, 'TASK-000001', 1, ?, ?, '{}', ?, ?, ?, ?, 'fulfilled', ?, ?)",
+            params![lease_id, holder, kind, &issued, &issued, js::iso(NOW + 3_600_000), js::iso(NOW + 86_400_000), &issued, &issued],
+        )
+        .unwrap();
+    ctx.db
+        .run(
+            "INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, closing, finding_id, at)
+             VALUES (?, ?, ?, 'hash', ?, 1, NULL, ?)",
+            params![lease_id, pr, format!("https://github.com/shrincsnet/shrincs.review/pull/{pr}"), &old, &old],
+        )
+        .unwrap();
+}
+
+#[test]
+fn reconcile_merged_orphan_voids_foreign_submissions_and_records_true_author() {
+    let author = 7_401_001;
+    let holder = 7_401_002;
+    let pr = 9301;
+    let pull = json!({ "state": "closed", "merged": true, "merged_at": js::iso(NOW), "author_id": author });
+    let env = Env::with(&fixture(), Box::new(Pulls(HashMap::from([(pr, pull)]))));
+    orphan_submission(&env, holder, pr, "area-review", "LSE-740101");
+
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    let mut checked = CheckedAt::new();
+    let res = reconcile_prs(&ctx, &mut checked, &|| false, &|_| {}).unwrap();
+    assert!(res.merged.contains(&pr), "{res:?}");
+    assert_eq!(ctx.db.count("SELECT COUNT(*) AS n FROM submissions WHERE pr = ?", [pr]).unwrap(), 0);
+    let lease = lease_row(&ctx, "LSE-740101").unwrap().unwrap();
+    assert_ne!(lease.state, "fulfilled");
+    let recorded = ctx.db.get::<(i64, String)>("SELECT author, state FROM prs WHERE pr = ?", [pr]).unwrap().unwrap();
+    assert_eq!(recorded, (author, "merged".to_owned()));
+}
+
+#[test]
+fn reconcile_404_orphan_releases_as_invalid_submission_and_counts_for_cooldown() {
+    let holder = 7_402_001;
+    let pr = 9302;
+    let env = Env::with(&fixture(), Box::new(Pulls(HashMap::from([(pr, Value::Null)]))));
+    orphan_submission(&env, holder, pr, "finding-review", "LSE-740201");
+    {
+        let ctx = env.app.ctx(Db::hold(&env.db));
+        let now = js::iso(NOW);
+        // Six prior counted review releases in the last day: the 404 orphan release crosses the cap of 6.
+        for i in 0..6 {
+            ctx.db
+                .run(
+                    "INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, release_reason, ended_at, last_checkpoint_at)
+                     VALUES (?, 'TASK-000002', ?, ?, 'finding-review', '{}', ?, ?, ?, ?, 'released', 'cannot-assess', ?, ?)",
+                    params![format!("LSE-74021{i}"), i + 2, holder, &now, &now, &now, &now, &now, &now],
+                )
+                .unwrap();
+        }
+    }
+
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    let mut checked = CheckedAt::new();
+    let res = reconcile_prs(&ctx, &mut checked, &|| false, &|_| {}).unwrap();
+    assert!(res.closed.contains(&pr), "{res:?}");
+    let lease = lease_row(&ctx, "LSE-740201").unwrap().unwrap();
+    assert_eq!(lease.state, "released");
+    assert_eq!(lease.release_reason.as_deref(), Some("invalid-submission"));
+    let person = person_row(&ctx, holder).unwrap().unwrap();
+    assert!(person.cooldown_until.as_deref().is_some_and(|u| !u.is_empty()), "cooldown should be set: {person:?}");
+}
+
+#[test]
+fn id_reservation_daily_caps_cover_exp_and_other_lease_free_prefixes() {
+    let env = Env::new();
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    let person = 7_404_001;
+    person_with_profile(&ctx, person, "reserve-cap");
+
+    let exp = reserve_ids(&ctx, person, &object(json!({ "prefix": "EXP", "count": 5 })), "exp-5").unwrap();
+    assert_eq!(exp["ids"].as_array().unwrap().len(), 5);
+    match reserve_ids(&ctx, person, &object(json!({ "prefix": "EXP" })), "exp-6") {
+        Err(Error::Api(e)) => {
+            assert_eq!(e.category, Category::LimitReached);
+            assert_eq!(e.reason.as_deref(), Some("exp-ids-per-day"));
+        }
+        other => panic!("expected limit-reached exp-ids-per-day, got {other:?}"),
+    }
+
+    for i in 0..5 {
+        let lead = reserve_ids(&ctx, person, &object(json!({ "prefix": "LEAD", "count": 5 })), &format!("lead-{i}")).unwrap();
+        assert_eq!(lead["ids"].as_array().unwrap().len(), 5);
+    }
+    match reserve_ids(&ctx, person, &object(json!({ "prefix": "LEAD" })), "lead-26") {
+        Err(Error::Api(e)) => {
+            assert_eq!(e.category, Category::LimitReached);
+            assert_eq!(e.reason.as_deref(), Some("lead-ids-per-day"));
+        }
+        other => panic!("expected limit-reached lead-ids-per-day, got {other:?}"),
+    }
+}
+
+fn review_task(ctx: &Ctx, id: &str, subject: &str) {
+    let at = js::iso(NOW);
+    ctx.db
+        .run(
+            "INSERT INTO tasks (id, kind, title, scope, skill_track, min_tier, tools, slots, points_basis, base_state, synthetic, subject, subject_round, subject_authors, available_at, imported_at)
+             VALUES (?, 'finding-review', 'Review task', 'Review', 'general', 'T1', '[]', 3, 'by-outcome', 'open', 1, ?, 1, '[9001]', ?, ?)",
+            params![id, subject, &at, &at],
+        )
+        .unwrap();
+}
+
+#[test]
+fn review_eligibility_rejects_cluster_peers_holding_or_reviewing_the_subject() {
+    let env = Env::new();
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    let at = js::iso(NOW);
+    let (p, peer) = (7_405_001, 7_405_002);
+    person_with_profile(&ctx, p, "cluster-reviewer");
+    person_with_profile(&ctx, peer, "cluster-peer");
+    ctx.db
+        .run(
+            "INSERT INTO controls (scope, value, reason, by, at) VALUES ('cluster:binding', ?, 'test', 'maintainer', ?)",
+            params![json!({ "members": [p, peer] }).to_string(), &at],
+        )
+        .unwrap();
+    review_task(&ctx, "TASK-740501", "FND-000991");
+    ctx.db
+        .run(
+            "INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+             VALUES ('LSE-740501', 'TASK-740501', 1, ?, 'finding-review', '{}', ?, ?, ?, ?, 'active', ?)",
+            params![peer, &at, &at, &at, &at, &at],
+        )
+        .unwrap();
+    let cap = Capability { tracks: vec![], tools: vec![] };
+    let p_row = person_row(&ctx, p).unwrap().unwrap();
+    let task = task_row(&ctx, "TASK-740501").unwrap().unwrap();
+    let pre = preload_eligibility(&ctx, p).unwrap();
+    assert_eq!(ineligible(&ctx, &p_row, &task, &cap, false, false, &pre).unwrap().as_deref(), Some("independence:flagged-cluster"));
+
+    // A peer who previously reviewed the subject also blocks an independent slot.
+    review_task(&ctx, "TASK-740502", "FND-000992");
+    ctx.db
+        .run(
+            "INSERT INTO review_history (reviewer, author, subject, at, matched, source) VALUES (?, 9001, 'FND-000992', ?, NULL, 'test')",
+            params![peer, &at],
+        )
+        .unwrap();
+    let task = task_row(&ctx, "TASK-740502").unwrap().unwrap();
+    let pre = preload_eligibility(&ctx, p).unwrap();
+    assert_eq!(ineligible(&ctx, &p_row, &task, &cap, false, false, &pre).unwrap().as_deref(), Some("independence:flagged-cluster"));
+}
+
+fn review_record(id: &str, reviewer: i64, subject: &str) -> Arc<RecordFile> {
+    Arc::new(RecordFile {
+        path: format!("findings/FND-000001/reviews/{id}.md"),
+        data: json!({ "id": id, "type": "review", "subject": subject, "authors": [reviewer] }),
+        body: String::new(),
+    })
+}
+
+#[test]
+fn linked_accounts_exclude_later_linked_peer_reviews_of_the_same_subject() {
+    let env = Env::new();
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    let at = js::iso(NOW);
+    for (scope, members) in [("cluster:binding-1", json!([50, 51])), ("cluster:binding-2", json!([9001, 53]))] {
+        ctx.db
+            .run(
+                "INSERT INTO controls (scope, value, reason, by, at) VALUES (?, ?, 'test', 'maintainer', ?)",
+                params![scope, json!({ "members": members }).to_string(), &at],
+            )
+            .unwrap();
+    }
+    let finding = Arc::new(RecordFile {
+        path: "findings/FND-000001/finding.md".into(),
+        data: json!({ "id": "FND-000001", "type": "finding", "authors": [9001] }),
+        body: String::new(),
+    });
+    let repo = Arc::new(RepoContent {
+        findings: vec![FindingBundle {
+            dir: "findings/FND-000001".into(),
+            finding,
+            reviews: vec![
+                review_record("REV-000009", 52, "FND-000001"),
+                review_record("REV-000010", 50, "FND-000001"),
+                review_record("REV-000011", 51, "FND-000001"),
+                review_record("REV-000012", 53, "FND-000001"),
+            ],
+            decisions: vec![],
+            withdrawal: None,
+            evidence: vec![],
+        }],
+        ..Default::default()
+    });
+    let not_counted = linked_account_not_counted(&ctx, Some(&repo));
+    assert_eq!(not_counted("REV-000009").unwrap(), None);
+    assert_eq!(not_counted("REV-000010").unwrap(), None);
+    assert_eq!(not_counted("REV-000011").unwrap(), Some("linked-account".to_owned()));
+    assert_eq!(not_counted("REV-000012").unwrap(), Some("linked-account".to_owned()));
 }

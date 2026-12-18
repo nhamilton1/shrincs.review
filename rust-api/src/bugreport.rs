@@ -249,60 +249,21 @@ struct ServerFacts {
 // Never notify anyone or create cross-repo backlinks outside shrincsnet from a filed GitHub issue (protocol F4, F5).
 const EXTERNAL_GH_URL: &str = r"\b(https?:\/\/(?:www\.)?github\.com\/(?!shrincsnet\/)[^/\s]+\/[^/\s]+\/(?:issues|pull|pulls|discussions|commit|commits)(?:\/[^\s<>)\]`]*)?)";
 
-fn neutralize_external_urls_in_segment(seg: &str, after_code: bool) -> String {
-    // If the non-code segment itself contains an unmatched backtick (e.g. escaped \` or mismatched ``),
-    // wrapping in `...` could pair with it in GFM; break the host with a zero-width space instead.
-    if seg.contains('`') {
-        return replace(seg, EXTERNAL_GH_URL, "i", |m| {
-            let url = &seg[m.range()];
+/// Neutralizes external GitHub URLs across the whole field. When the field contains no backtick anywhere,
+/// inline-code wrapping cannot pair across lines; when any backtick appears anywhere in the field, break
+/// the host with a zero-width space unconditionally so CommonMark pairing cannot leave an active link.
+fn neutralize_external_urls(s: &str) -> String {
+    if js::regex(r"github\.com", "i").unwrap().find(s).is_none() {
+        return s.to_owned();
+    }
+    if s.contains('`') {
+        return replace(s, EXTERNAL_GH_URL, "i", |m| {
+            let url = &s[m.range()];
             let at = js::regex(r"github\.com\/", "i").unwrap().find(url).expect("host").start() + "github.".len();
             format!("{}\u{200b}{}", &url[..at], &url[at..])
         });
     }
-    replace(seg, EXTERNAL_GH_URL, "i", |m| format!("{}`{}`", if m.start() == 0 && after_code { " " } else { "" }, &seg[m.range()]))
-}
-
-/// CommonMark 6.1 single-line code-span scanner: leaves valid code spans verbatim and neutralizes external GitHub URLs everywhere else.
-fn neutralize_external_urls_line(line: &str) -> String {
-    if js::regex(r"github\.com", "i").unwrap().find(line).is_none() {
-        return line.to_owned();
-    }
-    let b = line.as_bytes();
-    let run_from = |i: usize| b[i..].iter().take_while(|c| **c == b'`').count();
-    let (mut out, mut segment, mut after_code, mut i) = (String::new(), 0, false, 0);
-    while i < b.len() {
-        if b[i] != b'`' {
-            i += 1;
-            continue;
-        }
-        // An odd number of backslashes before it escapes the first backtick.
-        if b[..i].iter().rev().take_while(|c| **c == b'\\').count() % 2 == 1 {
-            i += 1;
-            continue;
-        }
-        let run = run_from(i);
-        // The closing run of exactly that length on the same line.
-        let mut j = i + run;
-        let mut close = None;
-        while j < b.len() {
-            match run_from(j) {
-                0 => j += 1,
-                n if n == run => { close = Some(j); break }
-                n => j += n,
-            }
-        }
-        let Some(close) = close else { i += run; continue };
-        if i > segment {
-            out += &neutralize_external_urls_in_segment(&line[segment..i], after_code);
-        }
-        out += &line[i..close + run];
-        (segment, after_code) = (close + run, true);
-        i = segment;
-    }
-    if segment < b.len() {
-        out += &neutralize_external_urls_in_segment(&line[segment..], after_code);
-    }
-    out
+    replace(s, EXTERNAL_GH_URL, "i", |m| format!("`{}`", &s[m.range()]))
 }
 
 /// Breaks mentions and references to issues of other repositories with a zero-width space.
@@ -311,7 +272,7 @@ fn neutralize_references(s: &str) -> String {
     replace(&s, r"\b(?!shrincsnet\/)([A-Za-z0-9][\w.-]*\/[\w.-]+)#(\d+)\b", "i", |m| format!("{}#\u{200b}{}", &s[m.group(1).unwrap()], &s[m.group(2).unwrap()]))
 }
 fn text(s: &str) -> String {
-    neutralize_references(s).split('\n').map(neutralize_external_urls_line).collect::<Vec<_>>().join("\n")
+    neutralize_external_urls(&neutralize_references(s))
 }
 fn neutralize_title(s: &str) -> String {
     let s = neutralize_references(s);
@@ -904,10 +865,26 @@ mod tests {
         let recorded = r#"profile.update → {"languages":["@carol | x","https://github.com/bitcoin/bips/pull/2407"]}"#;
         let facts = ServerFacts { reported_at: "2026-12-15T00:00:00Z".into(), protocol_version: "0.3.7".into(), protocol_sha256: "a".repeat(64), reporter: Some("bob".into()), requests: vec![("req-1".into(), recorded.into())] };
         let body = format_body(&b, &facts, &[]);
-        for text in ["@\u{200b}bob", "@\u{200b}carol", "bitcoin/bips#\u{200b}2407", "`x` `https://github.com/bitcoin/bips/pull/2407`", "shrincsnet/shrincs.review#12", "https://github.\u{200b}com/bitcoin"] {
+        for text in ["@\u{200b}bob", "@\u{200b}carol", "bitcoin/bips#\u{200b}2407", "`x`https://github.\u{200b}com/bitcoin/bips/pull/2407", "shrincsnet/shrincs.review#12", "https://github.\u{200b}com/bitcoin"] {
             assert!(body.contains(text), "{text} is not in {body}");
         }
         assert!(!js::regex(r"(^|[^`])https://github\.com/bitcoin", "m").unwrap().is_match(&body), "{body}");
+    }
+
+    /// External GitHub URLs are neutralized across soft line breaks, including when neighboring lines have backticks.
+    #[test]
+    fn multiline_backticks_do_not_leave_external_urls_linkable() {
+        let b = bug(json!({
+            "steps": "`before\nhttps://github.com/bitcoin/bips/pull/2407\nafter`",
+            "expected": "`\n` https://github.com/bitcoin/bips/pull/2407 `\n`",
+            "actual": "https://github.com/bitcoin/bips/pull/2407",
+        }));
+        let facts = ServerFacts { reported_at: "2026-12-15T00:00:00Z".into(), protocol_version: "0.3.7".into(), protocol_sha256: "a".repeat(64), reporter: None, requests: vec![] };
+        let body = format_body(&b, &facts, &[]);
+        let neutral = "https://github.\u{200b}com/bitcoin/bips/pull/2407";
+        assert!(body.contains(&format!("`before\n{neutral}\nafter`")), "{body}");
+        assert!(body.contains(&format!("`\n` {neutral} `\n`")), "{body}");
+        assert!(body.contains("`https://github.com/bitcoin/bips/pull/2407`"), "{body}");
     }
 
     #[test]

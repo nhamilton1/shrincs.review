@@ -911,3 +911,155 @@ describe("finding mission-scope gate — Rule U1 (unsolicited external informati
     expect(runScope(staticBug)).toEqual([]);
   });
 });
+
+describe("finding mission-scope gate — Rule B2 core-library pin guard and amendment regressions", () => {
+  it("applies Rule B2 when a core-library target pins only net-node paths", () => {
+    const netNodePins = runScope({
+      title: "CWallet coin selection rounds the fee down",
+      summary: "Legacy wallet fee rounding in upstream code.",
+      claim: "The wallet rounds the fee down by one unit.",
+      targets: ["IMP-net-wallet"],
+      pins: [{ pin: "PIN-R4-net-node", path: "src/wallet/spend.cpp", symbol: "CreateTransactionInternal" }],
+      links: [{ type: "cites", target: "PIN-R4-net-node" }],
+    });
+    expect(netNodePins.map((i) => i.rule)).toEqual(["finding.out-of-scope-generic-node"]);
+
+    const coreLibraryPin = runScope({
+      title: "FileStateStore counter write lacks fsync before returning signature",
+      summary: "In bdk-dev, FileStateStore writes the updated leaf index without syncing the parent directory.",
+      claim: "Power loss after FileStateStore::increment reuses the previous stateful index on reboot.",
+      targets: ["IMP-net-wallet"],
+      pins: [{ pin: "PIN-R4-net-wallet", path: "crates/shrincs/src/state.rs", lines: "40-65" }],
+      links: [{ type: "cites", target: "PIN-R4-net-node" }],
+    });
+    expect(coreLibraryPin).toEqual([]);
+
+    const netNodeUpgradePin = runScope({
+      title: "P2MR signet challenge validation omits SCRIPT_VERIFY_P2MR",
+      summary: "In src/validation.cpp, signet verification omits SCRIPT_VERIFY_P2MR.",
+      claim: "In shrincsnet/bitcoin-dev, P2MR signet challenges skip witness v2 script checks.",
+      targets: ["IMP-net-wallet"],
+      pins: [{ pin: "PIN-R4-net-node", path: "src/validation.cpp", lines: "10-20" }],
+      links: [{ type: "cites", target: "IMP-net-node" }],
+    });
+    expect(netNodeUpgradePin).toEqual([]);
+  });
+
+  const amendmentRules = (head: Record<string, unknown>, base: Record<string, unknown>) => {
+    const headMd = findingMd(head);
+    const baseMd = findingMd(base);
+    return checkFindingMissionScope(
+      { [FND_PATH]: headMd },
+      [{ path: FND_PATH, status: "modified", bytes: headMd.length }],
+      policy,
+      { branch: parseBranch("a/FND-090001"), baseContents: { [FND_PATH]: baseMd } },
+    ).map((i) => i.rule);
+  };
+
+  it("keeps pre-existing Rule 0, B1, C and U1 violations from base exempt on an amendment", () => {
+    const noPins = {
+      title: "SHRINCS.md wording",
+      summary: "Corrected summary.",
+      claim: "Claim.",
+      targets: ["SPC-rationale"],
+      pins: [],
+    };
+    expect(amendmentRules({ ...noPins, summary: "Updated summary." }, noPins)).toEqual([]);
+
+    const unlinedRpc = {
+      title: "P2MR field in src/rpc/blockchain.cpp",
+      summary: "P2MR output.",
+      claim: "P2MR type is misreported.",
+      targets: ["IMP-net-node"],
+      pins: [{ pin: "PIN-R4-net-node", path: "src/rpc/blockchain.cpp" }],
+    };
+    expect(amendmentRules(unlinedRpc, unlinedRpc)).toEqual([]);
+
+    const excludedPin = {
+      title: "QuipNetwork hashsigs-rs length check",
+      summary: "Corrects an already merged record.",
+      claim: "In famC-quip, src/lib.rs misses a length check.",
+      targets: ["IMP-famc-quip"],
+      pins: [{ pin: "PIN-R1-famC-quip", path: "src/lib.rs", blob: "a".repeat(40) }],
+    };
+    expect(amendmentRules(excludedPin, excludedPin)).toEqual([]);
+
+    const auxInfo = {
+      claimed_severity: "informational",
+      finding_type: "docs",
+      title: "Minor comment typo in flockroot verifier",
+      summary: "Typo in comment.",
+      claim: "In COD-flockroot-signer, doc comment omits parameter name.",
+      targets: ["COD-flockroot-signer"],
+      pins: [{ pin: "PIN-R1-impl-flockroot", path: "src/signer.rs", blob: "a".repeat(40) }],
+    };
+    expect(amendmentRules(auxInfo, auxInfo)).toEqual([]);
+  });
+
+  it("reports newly introduced Rule 0, B1, C and U1 violations on an amendment", () => {
+    const pinnedBase = {
+      title: "SHRINCS.md hybrid concatenation guidance permits witness-stuffing feerate pinning",
+      summary: "In SHRINCS.md lines 242-264, naive signature concatenation lets an observer swap stateful for stateless SHRINCS signatures.",
+      claim: "SHRINCS.md recommends sig_other || sig_shrincs without binding witness weight.",
+      targets: ["SPC-rationale", "SPC-shrincs-md"],
+      pins: [{ pin: "PIN-R4-bip", path: "SHRINCS.md", lines: "242-264" }],
+      links: [{ type: "cites", target: "PIN-R4-bip" }],
+    };
+    expect(amendmentRules({ ...pinnedBase, pins: [] }, pinnedBase)).toEqual(["finding.pin-required"]);
+
+    const linedRpcBase = {
+      title: "P2MR witness v2 decoding edge case in RPC",
+      summary: "In src/rpc/blockchain.cpp, P2MR witness decoding skips leaf version check.",
+      claim: "In shrincsnet/bitcoin-dev, src/rpc/blockchain.cpp misreports 0xc2 SHRINCS script type.",
+      targets: ["IMP-net-node"],
+      pins: [{ pin: "PIN-R4-net-node", path: "src/rpc/blockchain.cpp", lines: "120-150" }],
+    };
+    expect(amendmentRules({ ...linedRpcBase, pins: [{ pin: "PIN-R4-net-node", path: "src/rpc/blockchain.cpp" }] }, linedRpcBase)).toEqual([
+      "finding.out-of-scope-rpc",
+    ]);
+
+    const specBase = {
+      title: "BIP-363 WOTS+C checksum bound off-by-one",
+      summary: "Normative WOTS+C bound in SHRINCS.md.",
+      claim: "In SHRINCS.md, checksum length formula omits +1.",
+      targets: ["SPC-wots-c"],
+      pins: [{ pin: "PIN-R1-bip", path: "SHRINCS.md", blob: "a".repeat(40) }],
+    };
+    expect(amendmentRules({
+      ...specBase,
+      title: "P2MR field in src/rpc/wallet.cpp",
+      summary: "P2MR wallet field.",
+      claim: "In src/rpc/wallet.cpp, P2MR field is omitted.",
+      pins: [{ pin: "PIN-R4-net-node", path: "src/rpc/wallet.cpp", lines: "10-20" }],
+    }, specBase)).toEqual(["finding.out-of-scope-rpc"]);
+
+    const inScopeBase = {
+      title: "BIP-363 WOTS+C checksum bound off-by-one",
+      summary: "Normative WOTS+C bound in SHRINCS.md.",
+      claim: "In SHRINCS.md, checksum length formula omits +1.",
+      targets: ["SPC-wots-c"],
+      pins: [{ pin: "PIN-R1-bip", path: "SHRINCS.md", blob: "a".repeat(40) }],
+    };
+    expect(amendmentRules({
+      ...inScopeBase,
+      title: "QuipNetwork hashsigs-rs length check",
+      summary: "In famC-quip, src/lib.rs misses a length check.",
+      claim: "In famC-quip, src/lib.rs misses a length check.",
+      targets: ["IMP-famc-quip"],
+      pins: [{ pin: "PIN-R1-famC-quip", path: "src/lib.rs", blob: "a".repeat(40) }],
+    }, inScopeBase)).toEqual(["finding.out-of-scope-excluded-pin"]);
+
+    const lowAuxBase = {
+      claimed_severity: "low",
+      finding_type: "sec",
+      title: "Minor comment typo in flockroot verifier",
+      summary: "Typo in comment.",
+      claim: "In COD-flockroot-signer, doc comment omits parameter name.",
+      targets: ["COD-flockroot-signer"],
+      pins: [{ pin: "PIN-R1-impl-flockroot", path: "src/signer.rs", blob: "a".repeat(40) }],
+    };
+    expect(amendmentRules({ ...lowAuxBase, claimed_severity: "informational" }, lowAuxBase)).toEqual([
+      "finding.unsolicited-aux-informational",
+    ]);
+  });
+});

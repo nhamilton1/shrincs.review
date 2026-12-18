@@ -181,6 +181,7 @@ pub struct Corpus {
     derived_index: HashMap<String, u32>,
     derived_lower_index: HashMap<String, u32>,
     derived_incoming: IndexMap<String, Vec<u32>>,
+    derived_words: OnceLock<WordIndex>,
     pub outcomes: IndexMap<String, FindingOutcome>,
     follow_up_tasks: HashMap<String, (String, String)>,
     live_task_states: Arc<HashMap<String, String>>,
@@ -375,6 +376,9 @@ impl Corpus {
     /// What the first search would build, while the others wait for the corpus anyway.
     fn warm(&self) {
         self.base.words.get_or_init(|| WordIndex::build(&self.base.entries));
+        if !self.derived.is_empty() {
+            self.derived_words.get_or_init(|| WordIndex::build(&self.derived));
+        }
     }
 
     /// `score` for every entry that scores above zero: 1000 for the entry with the ID `raw`; otherwise, for each of the first
@@ -382,60 +386,45 @@ impl Corpus {
     /// case-insensitive boost when `raw` is an identifier/symbol query (see `identifier_query`).
     pub fn scores(&self, words: &[String], raw: &str) -> Vec<(u32, Live<'_>)> {
         let words = &words[..words.len().min(MAX_QUERY_TOKENS)];
-        let index = || self.base.words.get_or_init(|| WordIndex::build(&self.base.entries));
+        let base = || self.base.words.get_or_init(|| WordIndex::build(&self.base.entries));
+        let derived = || self.derived_words.get_or_init(|| WordIndex::build(&self.derived));
+        let base_len = self.base.entries.len() as u32;
         let mut score = vec![0u32; self.len()];
         for w in words {
             if w.is_empty() {
                 continue;
             }
-            let from = if is_ascii_alnum(w) {
-                if let Some((title, any)) = index().get(w) {
-                    any.iter().for_each(|i| score[*i as usize] += 1);
-                    title.iter().for_each(|i| score[*i as usize] += 2);
+            if is_ascii_alnum(w) {
+                if let Some((title, any)) = base().get(w) {
+                    add_postings(&mut score, 0, title, any);
                 }
-                self.base.entries.len()
-            } else {
-                let mut parts: Vec<&[u8]> = Vec::new();
-                ascii_runs(w, |r| parts.push(r));
-                if parts.is_empty() {
-                    // Purely non-ASCII token (no ASCII alphanumeric anchor): fall back to full scan.
-                    0
-                } else {
-                    let idx = index();
-                    let exact = is_ascii_ident(w).then(|| idx.get(w)).flatten();
-                    if let Some((exact_title, exact_any)) = exact {
-                        exact_any.iter().for_each(|i| score[*i as usize] += 1);
-                        exact_title.iter().for_each(|i| score[*i as usize] += 2);
-                    }
-                    // Every entry matching `has_word(_, w)` MUST contain every maximal `[a-z0-9]` run in `w`.
-                    // Intersect the parts' posting lists so compound/hyphenated/underscored queries stay O(min posting list).
-                    let part_postings: Option<Vec<&(Vec<u32>, Vec<u32>)>> = parts.iter().map(|p| idx.get_bytes(p)).collect();
-                    if let Some(part_postings) = part_postings {
-                        let any_lists: Vec<&[u32]> = part_postings.iter().map(|(_, any)| any.as_slice()).collect();
-                        let candidates = intersect_sorted(&any_lists);
-                        let (exact_title, exact_any) = exact.map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
-                        for entry_idx in candidates {
-                            if exact_title.binary_search(&entry_idx).is_ok() {
-                                continue;
-                            }
-                            if exact_any.binary_search(&entry_idx).is_ok() {
-                                // Already got +1 from exact_any; only check if `w` also appears as a sub-identifier in title.
-                                if part_postings.iter().all(|(t, _)| t.binary_search(&entry_idx).is_ok())
-                                    && has_word(&self.base.entries[entry_idx as usize].title().to_lowercase(), w)
-                                {
-                                    score[entry_idx as usize] += 2;
-                                }
-                                continue;
-                            }
-                            score[entry_idx as usize] += self.base.entries[entry_idx as usize].score_word(w);
-                        }
-                    }
-                    self.base.entries.len()
+                if !self.derived.is_empty()
+                    && let Some((title, any)) = derived().get(w)
+                {
+                    add_postings(&mut score, base_len as usize, title, any);
                 }
-            };
-            if from < self.len() {
-                let found: Vec<u32> = (from as u32..self.len() as u32).into_par_iter().map(|i| self.at(i).entry.score_word(w)).collect();
-                score[from..].iter_mut().zip(found).for_each(|(s, f)| *s += f);
+                continue;
+            }
+            if !w.is_ascii() {
+                // Unicode tokens are indexed from `tokens` (NFKC-normalised, lowercased): lookup only.
+                if let Some((title, any)) = base().get(w) {
+                    add_postings(&mut score, 0, title, any);
+                }
+                if !self.derived.is_empty()
+                    && let Some((title, any)) = derived().get(w)
+                {
+                    add_postings(&mut score, base_len as usize, title, any);
+                }
+                continue;
+            }
+            let mut parts: Vec<&[u8]> = Vec::new();
+            ascii_runs(w, |r| parts.push(r));
+            if parts.is_empty() {
+                continue;
+            }
+            score_compound(w, &parts, base(), &self.base.entries, 0, &mut score);
+            if !self.derived.is_empty() {
+                score_compound(w, &parts, derived(), &self.derived, base_len as usize, &mut score);
             }
         }
         if let Some(ident) = identifier_query(raw) {
@@ -729,6 +718,7 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
         derived_index,
         derived_lower_index,
         derived_incoming,
+        derived_words: OnceLock::new(),
         outcomes,
         follow_up_tasks: prev.follow_up_tasks.clone(),
         live_task_states: prev.live_task_states.clone(),
@@ -807,6 +797,7 @@ fn decision(r: &Arc<RecordFile>) -> Entry {
 }
 
 fn static_entries(repo: &RepoContent, follow_ups: &[DerivedLead]) -> Vec<Entry> {
+    let maintainers: HashSet<i64> = repo.governance.maintainers.iter().map(|m| m.id).collect();
     let mut out: Vec<Entry> = vec![];
     for (i, b) in repo.findings.iter().enumerate() {
         out.push(Entry {
@@ -833,9 +824,14 @@ fn static_entries(repo: &RepoContent, follow_ups: &[DerivedLead]) -> Vec<Entry> 
     out.extend(repo.coverage.iter().map(|c| Entry {
         state: Some(if c.strings("findings").is_empty() { "null-result" } else { "produced-findings" }.into()), ..entry(c, "coverage", &["title", "summary", "body"])
     }));
-    out.extend(repo.tasks.iter().map(|t| Entry {
-        state: Some(if js::truthy(t.get("retired")) { "retired" } else if js::truthy(t.get("paused")) { "paused" } else { "open" }.into()),
-        trusted: t.get("scope_author_maintainer") == Some(&Value::Bool(true)), ..entry(t, "task", &["title", "summary", "scope", "deliverable"])
+    out.extend(repo.tasks.iter().map(|t| {
+        let authors = t.authors();
+        let claimed = t.get("scope_author_maintainer") == Some(&Value::Bool(true));
+        let trusted = claimed && (authors.is_empty() || authors.iter().any(|id| maintainers.contains(id)));
+        Entry {
+            state: Some(if js::truthy(t.get("retired")) { "retired" } else if js::truthy(t.get("paused")) { "paused" } else { "open" }.into()),
+            trusted, ..entry(t, "task", &["title", "summary", "scope", "deliverable"])
+        }
     }));
     out.extend(repo.nodes.iter().map(|n| Entry { typ: filled(n.str("type")).unwrap_or_else(|| "node".into()), ..entry(n, "node", &["title", "summary", "body"]) }));
     out.extend(repo.pins.iter().map(|p| {
@@ -930,7 +926,7 @@ fn build(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> Res<Corpus> {
     let Some(repo) = repo else {
         let empty = RepoContent { baseline_current: "R0".into(), governance: (*ctx.governance).clone(), ..Default::default() };
         return Ok(Corpus {
-            base: Arc::new(build_static(&ctx.policy, None)), live: vec![], derived: vec![], derived_index: HashMap::new(), derived_lower_index: HashMap::new(), derived_incoming: IndexMap::new(), outcomes: IndexMap::new(),
+            base: Arc::new(build_static(&ctx.policy, None)), live: vec![], derived: vec![], derived_index: HashMap::new(), derived_lower_index: HashMap::new(), derived_incoming: IndexMap::new(), derived_words: OnceLock::new(), outcomes: IndexMap::new(),
             follow_up_tasks: HashMap::new(), live_task_states: Arc::new(HashMap::new()), node_statuses: Arc::new(Object::new()), assessments: Arc::new(HashMap::new()), designations: HashMap::new(), repo: None,
             atlas: Arc::new(build_knowledge_atlas(&empty, BuildAtlasOptions { policy: Some(ctx.policy.clone()), ..Default::default() })?),
             finding_web: Arc::new(OnceLock::new()), atlas_built_at_ms: now_ms, atlas_stale: false,
@@ -978,7 +974,7 @@ fn build(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> Res<Corpus> {
         assessments: Some(&derived_all.assessments), live_task_states: Some(&live_task_states), ..Default::default()
     })?);
     Ok(Corpus {
-        live, derived, derived_index, derived_lower_index, derived_incoming, outcomes, follow_up_tasks,
+        live, derived, derived_index, derived_lower_index, derived_incoming, derived_words: OnceLock::new(), outcomes, follow_up_tasks,
         live_task_states: Arc::new(live_task_states), node_statuses: Arc::new(derived_all.nodes), assessments: Arc::new(derived_all.assessments),
         designations, repo: Some(repo.clone()), atlas, finding_web: Arc::new(OnceLock::new()), atlas_built_at_ms: now_ms, atlas_stale: false,
         baseline_current: repo.baseline_current.clone(), built_at: built_at(), base, derived_related: OnceLock::new(),
@@ -1113,8 +1109,9 @@ fn intersect_sorted(lists: &[&[u32]]) -> Vec<u32> {
 /// The entries with a word in the title, and those with it anywhere.
 type Postings = FxHashMap<u64, (Vec<u32>, Vec<u32>)>;
 
-/// Word -> entries, for both pure ASCII alphanumeric words and compound hyphenated/underscored identifiers
-/// (`FND-081361`, `TASK-083132`, `ossl_ed448_pubkey_verify`). Words are kept as 64-bit hashes.
+/// Word -> entries, for ASCII alphanumeric words, compound hyphenated/underscored identifiers
+/// (`FND-081361`, `TASK-083132`, `ossl_ed448_pubkey_verify`), and every Unicode token `tokens` emits
+/// (NFKC-normalised and lowercased). Words are kept as 64-bit hashes.
 struct WordIndex(Vec<Postings>);
 
 fn hash(word: &[u8]) -> u64 {
@@ -1132,6 +1129,9 @@ impl WordIndex {
                     let lower = t.to_lowercase();
                     ascii_runs(&lower, |w| v.push(hash(w)));
                     ident_runs(&lower, |w| v.push(hash(w)));
+                    if !t.is_ascii() {
+                        tokens(t).iter().for_each(|w| v.push(hash(w.as_bytes())));
+                    }
                 });
                 v.sort_unstable();
                 v.dedup();
@@ -1156,6 +1156,42 @@ impl WordIndex {
     }
     fn get(&self, word: &str) -> Option<&(Vec<u32>, Vec<u32>)> {
         self.get_bytes(word.as_bytes())
+    }
+}
+
+/// Add one posting list to `score` at `offset`.
+fn add_postings(score: &mut [u32], offset: usize, title: &[u32], any: &[u32]) {
+    any.iter().for_each(|i| score[offset + *i as usize] += 1);
+    title.iter().for_each(|i| score[offset + *i as usize] += 2);
+}
+
+/// Score a compound ASCII query against one index (static or derived).
+fn score_compound(word: &str, parts: &[&[u8]], index: &WordIndex, entries: &[Entry], offset: usize, score: &mut [u32]) {
+    let exact = is_ascii_ident(word).then(|| index.get(word)).flatten();
+    if let Some((exact_title, exact_any)) = exact {
+        add_postings(score, offset, exact_title, exact_any);
+    }
+    // Every entry matching `has_word(_, w)` MUST contain every maximal `[a-z0-9]` run in `w`.
+    // Intersect the parts' posting lists so compound/hyphenated/underscored queries stay O(min posting list).
+    let part_postings: Option<Vec<&(Vec<u32>, Vec<u32>)>> = parts.iter().map(|p| index.get_bytes(p)).collect();
+    let Some(part_postings) = part_postings else { return };
+    let any_lists: Vec<&[u32]> = part_postings.iter().map(|(_, any)| any.as_slice()).collect();
+    let candidates = intersect_sorted(&any_lists);
+    let (exact_title, exact_any) = exact.map_or((&[][..], &[][..]), |(t, a)| (t.as_slice(), a.as_slice()));
+    for entry_idx in candidates {
+        if exact_title.binary_search(&entry_idx).is_ok() {
+            continue;
+        }
+        if exact_any.binary_search(&entry_idx).is_ok() {
+            // Already got +1 from exact_any; only check if `w` also appears as a sub-identifier in title.
+            if part_postings.iter().all(|(t, _)| t.binary_search(&entry_idx).is_ok())
+                && has_word(&entries[entry_idx as usize].title().to_lowercase(), word)
+            {
+                score[offset + entry_idx as usize] += 2;
+            }
+            continue;
+        }
+        score[offset + entry_idx as usize] += entries[entry_idx as usize].score_word(word);
     }
 }
 
@@ -1262,7 +1298,8 @@ impl DupIndex {
 
 #[cfg(test)]
 mod tests {
-    use super::{contains_ignore_case, identifier_query};
+    use super::{Entry, WordIndex, contains_ignore_case, identifier_query};
+    use serde_json::json;
 
     #[test]
     fn identifier_queries_are_single_identifier_like_tokens() {
@@ -1277,6 +1314,21 @@ mod tests {
         assert_eq!(identifier_query("*"), None);
         assert_eq!(identifier_query("naïve_field"), None);
         assert_eq!(identifier_query(""), None);
+    }
+
+    #[test]
+    fn word_index_covers_unicode_words_and_marks_titles() {
+        let entry = Entry::from_json(&json!({
+            "id": "FND-000001", "kind": "finding", "type": "finding", "trusted": true,
+            "text": { "title": "Naïve ﬁeld notes", "body": "Kōan and the counter" },
+        }));
+        let index = WordIndex::build(&[entry]);
+        let postings = |w: &str| index.get(w).map(|(title, any)| (title.as_slice(), any.as_slice()));
+        assert_eq!(postings("naïve"), Some((&[0][..], &[0][..])));
+        assert_eq!(postings("field"), Some((&[0][..], &[0][..])));
+        assert_eq!(postings("kōan"), Some((&[][..], &[0][..])));
+        assert_eq!(postings("counter"), Some((&[][..], &[0][..])));
+        assert!(index.get("absent").is_none());
     }
 
     #[test]

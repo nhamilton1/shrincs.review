@@ -23,6 +23,15 @@ export const REQUEUE_RESEND_WINDOW_MS = 6 * 3600_000;
 
 const ALIVE = new Set(["pending", "running", "stopping", "stopped"]);
 
+type JobsScanWithStatus = { jobs: JobRecord[]; truncated: boolean };
+
+/** Prefer a table's status-reporting scan; fall back to the plain scan for simple test/fake ports. */
+function scanJobsWithStatus(jobs: ReaperDeps["jobs"]): Promise<JobsScanWithStatus> {
+  const statusJobs = jobs as ReaperDeps["jobs"] & { scanJobsWithStatus?: () => Promise<JobsScanWithStatus> };
+  if (typeof statusJobs.scanJobsWithStatus === "function") return statusJobs.scanJobsWithStatus();
+  return jobs.scanJobs().then((rows) => ({ jobs: rows, truncated: false }));
+}
+
 function iso(d: Date): string {
   return d.toISOString();
 }
@@ -64,7 +73,9 @@ export class Reaper {
   private readonly sweepJobs = Effect.fnUntraced({ self: this }, function* () {
     const out: string[] = [];
     const now = this.d.now();
-    const jobs = yield* reaperPort(() => this.d.jobs.scanJobs());
+    const scan = yield* reaperPort(() => scanJobsWithStatus(this.d.jobs));
+    const jobs = scan.jobs;
+    if (scan.truncated) this.d.log("reaper: job scan truncated; skipping orphan termination");
     const instances = yield* reaperPort(() => this.d.ec2.describeJobInstances());
     const byId = new Map(instances.map((i) => [i.InstanceId, i]));
     const running = jobs.filter((j) => j.state === "RUNNING" && j.instance_id);
@@ -119,7 +130,7 @@ export class Reaper {
         resendFailures.push(sent.failure);
       }
     }
-    out.push(...(yield* this.enforceCap(instances, tracked, running)));
+    out.push(...(yield* this.enforceCap(instances, tracked, running, !scan.truncated)));
     const aliveCount = instances.filter((i) => ALIVE.has(i.State.Name)).length;
     yield* reaperPort(() => this.d.putMetricData([{ MetricName: "RunningVMs", Value: aliveCount, Unit: "Count" }]));
     if (resendFailures.length) return yield* Effect.fail(resendFailures[0]);
@@ -157,13 +168,16 @@ export class Reaper {
   });
 
   /** Re-check the running-VM cap against EC2 itself (T-10): orphans first, then the newest excess. */
-  private readonly enforceCap = Effect.fnUntraced({ self: this }, function* (instances: Ec2Instance[], tracked: Set<string>, running: JobRecord[]) {
+  private readonly enforceCap = Effect.fnUntraced({ self: this }, function* (instances: Ec2Instance[], tracked: Set<string>, running: JobRecord[], scanComplete: boolean) {
     const out: string[] = [];
     const alive = instances.filter((i) => ALIVE.has(i.State.Name));
-    const orphans = alive.filter((i) => !tracked.has(i.InstanceId) && this.age(i.LaunchTime) > this.d.config.orphanGraceSeconds);
-    if (orphans.length) {
-      yield* reaperPort(() => this.d.ec2.terminateInstances(orphans.map((i) => i.InstanceId)));
-      out.push(...orphans.map((i) => `orphan:${i.InstanceId}`));
+    // A partial jobs scan cannot prove an instance is untracked, so orphan termination is skipped.
+    if (scanComplete) {
+      const orphans = alive.filter((i) => !tracked.has(i.InstanceId) && this.age(i.LaunchTime) > this.d.config.orphanGraceSeconds);
+      if (orphans.length) {
+        yield* reaperPort(() => this.d.ec2.terminateInstances(orphans.map((i) => i.InstanceId)));
+        out.push(...orphans.map((i) => `orphan:${i.InstanceId}`));
+      }
     }
     const live = alive.filter((i) => tracked.has(i.InstanceId)).sort((a, b) => Date.parse(a.LaunchTime) - Date.parse(b.LaunchTime));
     const excess = live.slice(this.d.config.maxRunningVms);

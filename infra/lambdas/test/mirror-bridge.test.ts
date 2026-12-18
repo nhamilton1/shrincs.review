@@ -1,6 +1,11 @@
 import { createHmac } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { DELIVERY_ID_RE } from "../../../checker/src/internal-hmac.ts";
+import { writeSafeCloneFile } from "../../../scripts/ops/mirror-proposals.ts";
+import { createGitHubMirrorAdapter, isMirrorBotAuthor } from "../../mirror-worker/src/runtime.ts";
 import { Broker } from "../broker/core.ts";
 import {
   buildFeedbackDeliveryId,
@@ -417,5 +422,74 @@ describe("mirror bridge: multi-repo KMS broker, webhook ingest, and feedback tra
     expect(shouldExtractMirrorPath("findings/FND-000001/finding.md")).toBe(true);
     expect(shouldExtractMirrorPath("tasks/TASK-000001.md")).toBe(false);
     expect(shouldExtractMirrorPath("graveyard/GRV-000001.md")).toBe(false);
+  });
+
+  it("trusts mirror markers only on items authored by the mirror bot", async () => {
+    expect(isMirrorBotAuthor("shrincs-mirror-bot")).toBe(true);
+    expect(isMirrorBotAuthor("shrincs-mirror-bot[bot]")).toBe(true);
+    expect(isMirrorBotAuthor("SHRINCS-MIRROR-BOT[BOT]")).toBe(true);
+    expect(isMirrorBotAuthor("some-user")).toBe(false);
+    expect(isMirrorBotAuthor("shrincs-mirror-bot-extra")).toBe(false);
+    expect(isMirrorBotAuthor("someone-shrincs-mirror-bot")).toBe(false);
+    expect(isMirrorBotAuthor("")).toBe(false);
+    expect(isMirrorBotAuthor(undefined)).toBe(false);
+    expect(isMirrorBotAuthor(null)).toBe(false);
+
+    const issues = [
+      {
+        number: 1,
+        title: "User issue",
+        state: "open",
+        html_url: "https://github.com/o/r/issues/1",
+        body: "<!-- shrincs-finding-id: FND-000001 -->\n<!-- shrincs-proposal-slug: proposal/user -->",
+        user: { login: "some-user" },
+        labels: [],
+      },
+      {
+        number: 2,
+        title: "Bot issue",
+        state: "open",
+        html_url: "https://github.com/o/r/issues/2",
+        body: "<!-- shrincs-finding-id: FND-000002 -->",
+        user: { login: "shrincs-mirror-bot[bot]" },
+        labels: [],
+      },
+    ];
+    const adapter = createGitHubMirrorAdapter({
+      getToken: async () => "tok",
+      fetchFn: (async () =>
+        new Response(JSON.stringify(issues), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch,
+    });
+    const published = await adapter.listPublishedFindingIds("shrincsnet/example");
+    expect([...published.keys()]).toEqual(["FND-000002"]);
+    expect(published.get("FND-000002")?.number).toBe(2);
+  });
+
+  it("writeSafeCloneFile stays within the clone root and rejects symlink components", () => {
+    const root = mkdtempSync(join(tmpdir(), "mirror-bridge-root-"));
+    const outside = mkdtempSync(join(tmpdir(), "mirror-bridge-outside-"));
+    try {
+      writeSafeCloneFile(root, "review/nested/a.md", "ok");
+      expect(readFileSync(join(root, "review/nested/a.md"), "utf8")).toBe("ok");
+
+      expect(() => writeSafeCloneFile(root, "/tmp/abs.md", "x")).toThrow();
+      expect(() => writeSafeCloneFile(root, "../escape.md", "x")).toThrow();
+      expect(() => writeSafeCloneFile(root, "review/../../escape.md", "x")).toThrow();
+
+      writeFileSync(join(outside, "target.md"), "original");
+      symlinkSync(outside, join(root, "linked-dir"));
+      expect(() => writeSafeCloneFile(root, "linked-dir/target.md", "x")).toThrow();
+      expect(readFileSync(join(outside, "target.md"), "utf8")).toBe("original");
+
+      symlinkSync(join(outside, "target.md"), join(root, "linked-file.md"));
+      expect(() => writeSafeCloneFile(root, "linked-file.md", "x")).toThrow();
+      expect(readFileSync(join(outside, "target.md"), "utf8")).toBe("original");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });

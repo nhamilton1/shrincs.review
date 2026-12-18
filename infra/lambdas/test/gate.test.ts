@@ -669,6 +669,82 @@ describe("shrincs-gate: tree flags (#38534) and record-pr fix guidance (#38364)"
   });
 });
 
+describe("shrincs-gate: ownership, graveyard binding, proof immutability and maintainer flags", () => {
+  const GRV = "graveyard/GRV-000057.md";
+  const grvMd = (task = "TASK-001001", subject = "TASK-001001", lease = "LSE-000933") =>
+    `---\nid: GRV-000057\ntype: graveyard\nkind: null-result\ntask: ${task}\nlease: ${lease}\nsubject: ${subject}\nauthors:\n  - 100\ncreated: 2026-12-10\n---\nbody\n`;
+  const lead = (over: Partial<GateInput> = {}): GateInput => base({
+    pr: { ...base().pr, branch: "t/TASK-001001/933", title: "TASK-001001 lead-research: null result" },
+    commits: [{ sha: "c".repeat(40), message: "TASK-001001 lead-research: null result\n\nbody\n\nAgent: x/y\nTask: TASK-001001\nSigned-off-by: A <a@b>\n" }],
+    lease: { status: "active", lease: "LSE-000933", task_kind: "lead-research" },
+    ...over,
+  });
+  const rulesFor = (input: GateInput, path: string) => evaluateGate(input, policy).issues.filter((i) => i.path === path).map((i) => i.rule);
+
+  it("freezes task, lease and a task-referencing subject on modified graveyard records, even for the original author", () => {
+    const edit = (head: string, baseGr = grvMd()) => lead({
+      pr: { ...base().pr, author_id: 100, branch: "t/TASK-001001/933", title: "TASK-001001 lead-research: null result" },
+      files: [{ path: GRV, status: "modified", bytes: 300 }],
+      contents: { [GRV]: head },
+      baseContents: { [GRV]: baseGr },
+    });
+    expect(rulesFor(edit(grvMd("TASK-000002")), GRV)).toContain("gate.immutable-metadata");
+    expect(rulesFor(edit(grvMd().replace("lease: LSE-000933", "lease: LSE-000999")), GRV)).toContain("gate.immutable-metadata");
+    expect(rulesFor(edit(grvMd().replace("subject: TASK-001001", "subject: TASK-000002")), GRV)).toContain("gate.immutable-metadata");
+    const nonTaskBase = grvMd("TASK-001001", "SPC-x");
+    expect(rulesFor(edit(nonTaskBase.replace("subject: SPC-x", "subject: SPC-y"), nonTaskBase), GRV)).not.toContain("gate.immutable-metadata");
+    expect(rulesFor(edit(nonTaskBase.replace("subject: SPC-x", "subject: TASK-000002"), nonTaskBase), GRV)).toContain("gate.immutable-metadata");
+    expect(rulesFor(edit(grvMd().replace("body", "edited body")), GRV)).not.toContain("gate.immutable-metadata");
+  });
+
+  it("freezes proof-defining PRF fields for non-authors", () => {
+    const PRF = "proofs/registry/PRF-000001.md";
+    const prfBase = "---\nid: PRF-000001\nauthors:\n  - 100\ncreated: 2026-12-10\nstatement_ref: theorem A\nassumptions:\n  - classical\nkernel_type_hash: abc\nsystem: Lean\nmodel_scope: ROM\norigin: original\n---\nbody\n";
+    const edit = (authorId: number, head: string) => lead({
+      pr: { ...base().pr, author_id: authorId, branch: "t/TASK-001001/933", title: "TASK-001001 proof-recheck: replay" },
+      commits: [{ sha: "c".repeat(40), message: "TASK-001001 proof-recheck: replay\n\nbody\n\nAgent: x/y\nTask: TASK-001001\nSigned-off-by: A <a@b>\n" }],
+      files: [{ path: PRF, status: "modified", bytes: 300 }],
+      contents: { [PRF]: head },
+      baseContents: { [PRF]: prfBase },
+      lease: { status: "active", lease: "LSE-000933", task_kind: "proof-recheck" },
+    });
+    const changedAssumptions = prfBase.replace("  - classical", "  - quantum");
+    expect(rulesFor(edit(999, changedAssumptions), PRF)).toContain("gate.foreign-payout-fields");
+    expect(rulesFor(edit(100, changedAssumptions), PRF)).not.toContain("gate.foreign-payout-fields");
+  });
+
+  it("requires a maintainer or independent approval to modify existing proof source files", () => {
+    const proof = "proofs/lean/review/A.lean";
+    const proofInput = (status: "added" | "modified", approvals: GateInput["approvals"] = []) => lead({
+      pr: { ...base().pr, branch: "t/TASK-001001/933", title: "TASK-001001 proof-new: prove lemma" },
+      commits: [{ sha: "c".repeat(40), message: "TASK-001001 proof-new: prove lemma\n\nbody\n\nAgent: x/y\nTask: TASK-001001\nSigned-off-by: A <a@b>\n" }],
+      files: [{ path: proof, status, bytes: 300 }],
+      contents: { [proof]: "theorem t : True := trivial\n" },
+      lease: { status: "active", lease: "LSE-000933", task_kind: "proof-new" },
+      approvals,
+    });
+    expect(rulesFor(proofInput("modified"), proof)).toContain("gate.foreign-proof-edit");
+    expect(rulesFor(proofInput("added"), proof)).not.toContain("gate.foreign-proof-edit");
+    expect(rulesFor(proofInput("modified", [{ user_id: 1, tier: "T3", maintainer: true, involved: false }]), proof)).not.toContain("gate.foreign-proof-edit");
+  });
+
+  it("flags scope_author_maintainer: true on non-maintainer task records with gate.maintainer-flag-only", () => {
+    const task = "tasks/TASK-000200.md";
+    const propose = (head: string, baseContents: Record<string, string> = {}) => lead({
+      pr: { ...base().pr, branch: "p/new-task", title: "proposal: add a task" },
+      commits: [{ sha: "c".repeat(40), message: "proposal: add a task\n\nAgent: x/y\nTask: none\nSigned-off-by: A <a@b>\n" }],
+      files: [{ path: task, status: Object.keys(baseContents).length > 0 ? "modified" : "added", bytes: 500 }],
+      contents: { [task]: `---\nid: TASK-000200\ntype: task\n${head}---\nbody\n` },
+      baseContents,
+      lease: { status: "none" },
+      approvals: [{ user_id: 1, tier: "T3", maintainer: true, involved: false }],
+    });
+    expect(rulesFor(propose("scope_author_maintainer: true\n"), task)).toContain("gate.maintainer-flag-only");
+    const maintainerTask = "---\nid: TASK-000200\ntype: task\nscope_author_maintainer: true\n---\nbody\n";
+    expect(rulesFor(propose("scope_author_maintainer: true\n", { [task]: maintainerTask }), task)).not.toContain("gate.maintainer-flag-only");
+  });
+});
+
 describe("shrincs-gate: hardened finding scope (pins required, RPC allowlist, no prose bypass)", () => {
   const fnd = (yamlBody: string) => `---\nid: FND-000010\ntype: finding\n${yamlBody}\n---\nDetails.\n`;
 

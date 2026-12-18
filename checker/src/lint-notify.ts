@@ -20,6 +20,13 @@ function normalizeNewlines(text: string): string {
 function maskFencedCode(text: string): string {
   const lines = text.split("\n");
   for (let i = 0; i < lines.length; ) {
+    // CommonMark HTML comment block: it ends at the first line containing `-->` (or EOF), and fences inside it are literal text.
+    if (/^ {0,3}<!--/.test(lines[i]!)) {
+      let end = i;
+      while (end < lines.length && !lines[end]!.includes("-->")) end++;
+      i = end < lines.length ? end + 1 : lines.length;
+      continue;
+    }
     const m = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(lines[i]!);
     if (!m) {
       i++;
@@ -53,7 +60,7 @@ function maskFencedCode(text: string): string {
 }
 
 const BLOCK_INTERRUPT_LINE_RE =
-  /^ {0,3}(?:`{3,}[^`\n]*(?:\n|$)|~{3,}|#{1,6}(?:[ \t]|\n|$)|>|[*-+][ \t]|\d{1,9}\.[ \t])/;
+  /^ {0,3}(?:`{3,}[^`\n]*(?:\n|$)|~{3,}|#{1,6}(?:[ \t]|\n|$)|>|[*-+][ \t]|\d{1,9}[.)][ \t]|(?:=+|-+)[ \t]*$|(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$|<(?:!--|!|[?/]?[A-Za-z]))/;
 
 /** Replace fenced code blocks and inline code spans with spaces, keeping line/column positions (linear-time O(L)). */
 export function maskCode(text: string): string {
@@ -63,6 +70,11 @@ export function maskCode(text: string): string {
   let i = 0;
   while (i < chars.length) {
     if (chars[i] !== "`") { i++; continue; }
+    // An odd run of backslashes before a backtick escapes it as a literal character (CommonMark §2.4); backslashes
+    // have no escape meaning inside a code span, only before the opening backtick run.
+    let slashes = 0;
+    for (let k = i - 1; k >= 0 && chars[k] === "\\"; k--) slashes++;
+    if (slashes % 2 === 1) { i++; continue; }
     let ticks = 0;
     while (i + ticks < chars.length && chars[i + ticks] === "`") ticks++;
     let j = i + ticks;
@@ -72,7 +84,9 @@ export function maskCode(text: string): string {
         // A line of only spaces or tabs is blank in CommonMark too, and ends the paragraph the span is in.
         let k = j + 1;
         while (chars[k] === " " || chars[k] === "\t") k++;
-        if (k >= chars.length || chars[k] === "\n" || BLOCK_INTERRUPT_LINE_RE.test(out.slice(j + 1, j + 256))) break;
+        const lineEnd = out.indexOf("\n", j + 1);
+        const nextLine = out.slice(j + 1, lineEnd === -1 ? Math.min(chars.length, j + 256) : Math.min(lineEnd, j + 256));
+        if (k >= chars.length || chars[k] === "\n" || BLOCK_INTERRUPT_LINE_RE.test(nextLine)) break;
       }
       if (chars[j] === "`") {
         let close = 0;

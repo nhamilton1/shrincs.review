@@ -176,8 +176,184 @@ pub fn verify_chain(entries: &[AuditRow]) -> Chain {
     Chain { ok: true, bad_seq: None, head: prev.to_owned() }
 }
 
-/// `{ ok, bad_seq, head }` of the stored log.
+const VERIFY_CHUNK: i64 = 1000;
+
+/// Last verified position of the stored log, used to verify only rows appended since.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifiedHead {
+    first: Option<(i64, String)>,
+    last: Option<(i64, String)>,
+}
+
+/// Check that every stored payload in the range is readable as JSON, one row at a time.
+fn check_readable(db: &Db, after_seq: Option<i64>) -> Res {
+    // Only looks whether it is JSON: some readers never use the payload.
+    let is_json = |text: &str| text.is_empty() || serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok() || js::parse(text).is_some();
+    let mut check = |r: &crate::db::Row| -> Res {
+        let seq: i64 = r.get(0)?;
+        if let Some(text) = r.maybe_text(1)? && !is_json(text.as_ref()) {
+            return Err(Error::Internal(format!("audit entry {seq}: data is not JSON")));
+        }
+        Ok(())
+    };
+    match after_seq {
+        Some(seq) => db.each("SELECT seq, data FROM audit WHERE seq > ? ORDER BY seq", [seq], &mut check),
+        None => db.each("SELECT seq, data FROM audit ORDER BY seq", [], &mut check),
+    }
+}
+
+/// Whether the first and last entries still match a previously verified head.
+fn checkpoint_matches(db: &Db, checkpoint: &VerifiedHead) -> Res<bool> {
+    let first = db.get::<(i64, String)>("SELECT seq, hash FROM audit ORDER BY seq LIMIT 1", [])?;
+    if first.as_ref() != checkpoint.first.as_ref() {
+        return Ok(false);
+    }
+    let Some(first) = first.as_ref() else { return Ok(false) };
+    let Some((seq, hash)) = checkpoint.last.as_ref() else { return Ok(false) };
+    if *seq < first.0 {
+        return Ok(false);
+    }
+    let stored = db.get::<String>("SELECT hash FROM audit WHERE seq = ?", [*seq])?;
+    Ok(stored.as_deref() == Some(hash.as_str()))
+}
+
+/// Verify stored rows after `cursor` in bounded pages, keeping one page in memory at a time and stopping at the first mismatch.
+fn verify_chunks(
+    db: &Db,
+    mut cursor: i64,
+    mut prev: String,
+    mut expect: Option<i64>,
+    mut first: Option<(i64, String)>,
+    existing_tip: Option<(i64, String)>,
+) -> Res<(Chain, Option<VerifiedHead>)> {
+    let mut last_verified: Option<i64> = None;
+    loop {
+        let rows = db.all::<AuditRow>("SELECT * FROM audit WHERE seq > ? ORDER BY seq LIMIT ?", [cursor, VERIFY_CHUNK])?;
+        let count = rows.len() as i64;
+        if count == 0 {
+            break;
+        }
+        for mut row in rows {
+            if row.seq != expect.unwrap_or(row.seq) || row.prev_hash != prev || row.entry_hash() != row.hash {
+                return Ok((Chain { ok: false, bad_seq: Some(row.seq), head: prev }, None));
+            }
+            if first.is_none() {
+                first = Some((row.seq, row.hash.clone()));
+            }
+            cursor = row.seq;
+            expect = Some(row.seq + 1);
+            last_verified = Some(row.seq);
+            prev = std::mem::take(&mut row.hash);
+        }
+        if count < VERIFY_CHUNK {
+            break;
+        }
+    }
+    let last = match last_verified {
+        Some(seq) => Some((seq, prev.clone())),
+        None => existing_tip,
+    };
+    Ok((Chain { ok: true, bad_seq: None, head: prev }, Some(VerifiedHead { first, last })))
+}
+
+fn chain_json(chain: &Chain) -> Value {
+    json!({ "ok": chain.ok, "bad_seq": chain.bad_seq, "head": &chain.head })
+}
+
+/// `{ ok, bad_seq, head }` of the stored log, streamed in bounded pages.
 pub fn verify_db_chain(db: &Db) -> Res<Value> {
-    let c = verify_chain(&all_audit(db)?);
-    Ok(json!({ "ok": c.ok, "bad_seq": c.bad_seq, "head": c.head }))
+    let (out, _) = verify_db_chain_with(db, None)?;
+    Ok(out)
+}
+
+/// Verify the stored log, streaming in bounded pages. Reuses `checkpoint` when the stored first and last entries still
+/// match it, so an intact log only reads rows appended since. Returns the result and the verified head when intact.
+pub fn verify_db_chain_with(db: &Db, checkpoint: Option<&VerifiedHead>) -> Res<(Value, Option<VerifiedHead>)> {
+    if let Some(c) = checkpoint && checkpoint_matches(db, c)? && let Some((seq, hash)) = c.last.as_ref() {
+        check_readable(db, Some(*seq))?;
+        let (chain, head) = verify_chunks(db, *seq, hash.clone(), Some(*seq + 1), c.first.clone(), c.last.clone())?;
+        let out = chain_json(&chain);
+        return Ok((out, if chain.ok { head } else { None }));
+    }
+    check_readable(db, None)?;
+    let (chain, head) = verify_chunks(db, 0, GENESIS.to_owned(), None, None, None)?;
+    let out = chain_json(&chain);
+    Ok((out, if chain.ok { head } else { None }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{Shared, open_db};
+    use rusqlite::params;
+
+    fn open_memory() -> Shared {
+        open_db(None).unwrap()
+    }
+
+    fn insert_entry(db: &Db, seq: i64, prev_hash: &str) -> AuditRow {
+        let mut row = AuditRow {
+            seq,
+            at: "2026-12-16T00:00:00.000Z".into(),
+            actor: "test".into(),
+            op: "test.entry".into(),
+            object: format!("o{seq}"),
+            request_id: "r".into(),
+            prev_hash: prev_hash.into(),
+            ..Default::default()
+        };
+        row.hash = row.entry_hash();
+        db.run(
+            "INSERT INTO audit (seq, at, actor, op, object, prior_state, new_state, reason, request_id, data, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![row.seq, row.at, row.actor, row.op, row.object, row.prior_state, row.new_state, row.reason, row.request_id, row.data, row.prev_hash, row.hash],
+        )
+        .unwrap();
+        row
+    }
+
+    fn build_chain(db: &Db, count: i64) -> Vec<AuditRow> {
+        let mut prev = GENESIS.to_owned();
+        let mut rows = Vec::with_capacity(count as usize);
+        for seq in 1..=count {
+            let row = insert_entry(db, seq, &prev);
+            prev = row.hash.clone();
+            rows.push(row);
+        }
+        rows
+    }
+
+    #[test]
+    fn verifies_valid_chain_across_bounded_chunks() {
+        let shared = open_memory();
+        let db = Db::hold(&shared);
+        let rows = build_chain(&db, 1500);
+        let out = verify_db_chain(&db).unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["bad_seq"], Value::Null);
+        assert_eq!(out["head"], rows.last().unwrap().hash.as_str());
+
+        let (_, head) = verify_db_chain_with(&db, None).unwrap();
+        let head = head.unwrap();
+        let next = insert_entry(&db, 1501, &rows.last().unwrap().hash);
+        let (out, updated) = verify_db_chain_with(&db, Some(&head)).unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["head"], next.hash.as_str());
+        assert_eq!(updated.unwrap().last.unwrap().0, 1501);
+    }
+
+    #[test]
+    fn detects_broken_chain_after_first_chunk() {
+        let shared = open_memory();
+        let db = Db::hold(&shared);
+        let rows = build_chain(&db, 1500);
+        db.batch("DROP TRIGGER audit_no_update").unwrap();
+        db.run("UPDATE audit SET hash = 'damaged' WHERE seq = ?", [1201i64]).unwrap();
+        let out = verify_db_chain(&db).unwrap();
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["bad_seq"], 1201);
+        assert_eq!(out["head"], rows[1199].hash.as_str());
+
+        db.run("UPDATE audit SET data = 'not json' WHERE seq = ?", [1300i64]).unwrap();
+        assert!(matches!(verify_db_chain(&db), Err(crate::util::Error::Internal(_))));
+    }
 }

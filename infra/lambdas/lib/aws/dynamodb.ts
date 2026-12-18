@@ -175,6 +175,12 @@ export interface QueryableTable extends ScannableTable {
   query(table: string, opts: QueryOptions): Promise<Item[]>;
 }
 
+/** Result of a Scan that reports whether the item limit stopped it before the table was exhausted. */
+export interface DynamoScanResult {
+  items: Item[];
+  truncated: boolean;
+}
+
 /** Effect-first DynamoDB table operations with typed DynamoDbOperationError failures. */
 export interface DynamoTableEffect {
   getEffect(table: string, key: Item): Effect.Effect<Item | undefined, DynamoDbOperationError>;
@@ -187,6 +193,7 @@ export interface DynamoTableEffect {
   ): Effect.Effect<Item | undefined, DynamoDbOperationError>;
   scanEffect(table: string, opts?: { limit?: number }): Effect.Effect<Item[], DynamoDbOperationError>;
   queryEffect(table: string, opts: QueryOptions): Effect.Effect<Item[], DynamoDbOperationError>;
+  scanWithStatusEffect(table: string, opts?: { limit?: number }): Effect.Effect<DynamoScanResult, DynamoDbOperationError>;
 }
 
 /** Builds Effect-first DynamoDB table operations backed by the given SDK client. */
@@ -284,10 +291,11 @@ export function makeDynamoTableEffect(client: SdkClient = new DynamoDBClient({})
     Effect.catchIf((error: DynamoDbOperationError) => error.kind === "conditional_check_failed", () => Effect.succeed(undefined)),
   );
 
-  const scanEffect = Effect.fn("DynamoTable.scan")(function* (table: string, opts: { limit?: number } = {}) {
+  const scanWithStatusEffect = Effect.fn("DynamoTable.scanWithStatus")(function* (table: string, opts: { limit?: number } = {}) {
     const limit = opts.limit ?? 10_000;
     type Page = Pick<ScanCommandOutput, "LastEvaluatedKey"> & { Items?: Parameters<typeof unmarshalItem>[0][] };
     const out: Item[] = [];
+    let truncated = false;
     let start: Page["LastEvaluatedKey"];
     do {
       const r = yield* sendDynamoDbCommand(
@@ -302,11 +310,18 @@ export function makeDynamoTableEffect(client: SdkClient = new DynamoDBClient({})
             catch: (cause) => toDynamoDbOperationError("DynamoTable.scan", table, cause, "unmarshal_failed"),
           });
           out.push(item);
+        } else {
+          truncated = true;
         }
       }
       start = r.LastEvaluatedKey;
     } while (start && out.length < limit);
-    return out;
+    if (start && out.length >= limit) truncated = true;
+    return { items: out, truncated };
+  });
+
+  const scanEffect = Effect.fn("DynamoTable.scan")(function* (table: string, opts: { limit?: number } = {}) {
+    return (yield* scanWithStatusEffect(table, opts)).items;
   });
 
   const queryEffect = Effect.fn("DynamoTable.query")(function* (table: string, opts: QueryOptions) {
@@ -360,6 +375,7 @@ export function makeDynamoTableEffect(client: SdkClient = new DynamoDBClient({})
     updateEffect,
     scanEffect,
     queryEffect,
+    scanWithStatusEffect,
   };
 }
 
@@ -372,6 +388,7 @@ export class DynamoTable implements QueryableTable, DynamoTableEffect {
   readonly updateEffect: DynamoTableEffect["updateEffect"];
   readonly scanEffect: DynamoTableEffect["scanEffect"];
   readonly queryEffect: DynamoTableEffect["queryEffect"];
+  readonly scanWithStatusEffect: DynamoTableEffect["scanWithStatusEffect"];
 
   constructor(client: SdkClient = new DynamoDBClient({})) {
     this.ops = makeDynamoTableEffect(client);
@@ -380,6 +397,7 @@ export class DynamoTable implements QueryableTable, DynamoTableEffect {
     this.updateEffect = this.ops.updateEffect;
     this.scanEffect = this.ops.scanEffect;
     this.queryEffect = this.ops.queryEffect;
+    this.scanWithStatusEffect = this.ops.scanWithStatusEffect;
   }
 
   get(table: string, key: Item): Promise<Item | undefined> {
@@ -394,7 +412,7 @@ export class DynamoTable implements QueryableTable, DynamoTableEffect {
     return runDynamoDbPromise(this.updateEffect(table, key, change, cond));
   }
 
-  /** Full Scan, following LastEvaluatedKey (additive, ADR 5037). */
+  /** Full Scan, following LastEvaluatedKey up to `opts.limit` (default 10 000). */
   scan(table: string, opts: { limit?: number } = {}): Promise<Item[]> {
     return runDynamoDbPromise(this.scanEffect(table, opts));
   }
@@ -402,6 +420,11 @@ export class DynamoTable implements QueryableTable, DynamoTableEffect {
   /** Indexed Query, following LastEvaluatedKey completely unless `limit` is specified. */
   query(table: string, opts: QueryOptions): Promise<Item[]> {
     return runDynamoDbPromise(this.queryEffect(table, opts));
+  }
+
+  /** Full Scan with explicit truncation status; pass `limit: Number.POSITIVE_INFINITY` for an unbounded read. */
+  scanWithStatus(table: string, opts: { limit?: number } = {}): Promise<DynamoScanResult> {
+    return runDynamoDbPromise(this.scanWithStatusEffect(table, opts));
   }
 }
 

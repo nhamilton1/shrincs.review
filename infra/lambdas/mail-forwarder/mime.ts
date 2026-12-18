@@ -19,6 +19,21 @@ export interface ParsedMessage {
   body: Buffer;
 }
 
+/** Remove CR bytes that are not part of a CRLF line ending. */
+function stripBareCr(s: string): string {
+  return s.replace(/\r(?!\n)/g, "");
+}
+
+/** Normalize one header line after line splitting: drop trailing CR bytes, replace any other CR with a space. */
+function normalizeHeaderLine(line: string): string {
+  return line.replace(/\r+$/, "").replace(/\r/g, " ");
+}
+
+/** Collapse any line breaks in a header value fragment into single spaces. */
+function unfoldToLine(s: string): string {
+  return s.replace(/[ \t]*[\r\n]+[ \t]*/g, " ");
+}
+
 /** Split a raw message into its header fields and body. A message without a blank line is all headers. */
 export function parseMessage(raw: Buffer): ParsedMessage {
   const text = raw.toString("latin1");
@@ -38,8 +53,8 @@ export function parseMessage(raw: Buffer): ParsedMessage {
   }
   const head = text.slice(0, headEnd);
   const eol = head.includes("\r\n") || sepLen === 4 ? "\r\n" : "\n";
-  // Strip bare CR bytes so header smuggling via lone `\r` cannot survive re-serialization (SEC-32).
-  const lines = head.split(/\r?\n/).map((line) => line.replace(/\r/g, ""));
+  // Normalize line endings and bare CR bytes while parsing so no lone `\r` survives parsing or re-serialization (SEC-32).
+  const lines = head.split(/\r?\n/).map(normalizeHeaderLine);
   const headers: Header[] = [];
   for (const line of lines) {
     if (line === "") continue;
@@ -146,25 +161,27 @@ export function rewriteForForward(raw: Buffer, opts: RewriteOptions): Rewritten 
   const from = get("from");
   const replyTo = get("reply-to");
   const originalFrom = (from && firstAddress(from.value)) ?? (opts.envelopeSender && firstAddress(opts.envelopeSender));
-  const replyValue = replyTo?.value && firstAddress(replyTo.value) ? replyTo.raw.slice(replyTo.raw.indexOf(":") + 1).trim() : from?.value && firstAddress(from.value) ? from.raw.slice(from.raw.indexOf(":") + 1).trim() : originalFrom;
+  const headerTail = (h: Header) => unfoldToLine(h.raw.slice(h.raw.indexOf(":") + 1));
+  const replyValue = replyTo?.value && firstAddress(replyTo.value) ? headerTail(replyTo).trim() : from?.value && firstAddress(from.value) ? headerTail(from).trim() : originalFrom;
   const display = quotable(`${originalFrom ?? "unknown sender"} ${opts.via}`);
   const out: string[] = [`From: "${display}" <${opts.forwardFrom}>`];
   if (replyValue) out.push(`Reply-To: ${replyValue}`);
   const oldId = get("message-id");
   if (oldId) out.push(`X-Original-Message-ID: ${quotable(oldId.value)}`);
   for (const [k, v] of Object.entries(opts.extra ?? {})) out.push(`${k}: ${quotable(v)}`);
+  const subjectPrefix = opts.subjectPrefix ? unfoldToLine(opts.subjectPrefix) : undefined;
   let sawSubject = false;
   for (const h of msg.headers) {
     if (dropped(h.name)) continue;
-    if (h.name === "subject" && opts.subjectPrefix && !sawSubject) {
+    if (h.name === "subject" && subjectPrefix && !sawSubject) {
       sawSubject = true;
-      out.push(`Subject: ${opts.subjectPrefix}${h.raw.slice(h.raw.indexOf(":") + 1).replace(/^[ \t]+/, "")}`);
+      out.push(`Subject: ${subjectPrefix}${headerTail(h).replace(/^[ \t]+/, "")}`);
       continue;
     }
     out.push(h.raw);
   }
-  if (opts.subjectPrefix && !sawSubject) out.push(`Subject: ${opts.subjectPrefix.trim()}`);
-  const head = Buffer.from(out.join(msg.eol) + msg.eol + msg.eol, "latin1");
+  if (subjectPrefix && !sawSubject) out.push(`Subject: ${subjectPrefix.trim()}`);
+  const head = Buffer.from(out.map(stripBareCr).join(msg.eol) + msg.eol + msg.eol, "latin1");
   return { raw: Buffer.concat([head, msg.body]), originalFrom, replyTo: replyValue };
 }
 
@@ -176,10 +193,11 @@ export function rfc5322Date(d: Date): string {
 /** A short text/plain notice (used when the original cannot be forwarded). */
 export function noticeMessage(opts: { from: string; to: string; replyTo?: string; subject: string; text: string; date: Date }): Buffer {
   const body = Buffer.from(opts.text, "utf8").toString("base64").replace(/.{76}/g, "$&\r\n");
+  const replyTo = opts.replyTo ? unfoldToLine(opts.replyTo) : undefined;
   const lines = [
     `From: "shrincs.review mail forwarder" <${opts.from}>`,
     `To: <${opts.to}>`,
-    ...(opts.replyTo ? [`Reply-To: ${opts.replyTo}`] : []),
+    ...(replyTo ? [`Reply-To: ${replyTo}`] : []),
     `Subject: ${encodeWord(opts.subject)}`,
     `Date: ${rfc5322Date(opts.date)}`,
     "MIME-Version: 1.0",

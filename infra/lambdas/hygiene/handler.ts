@@ -244,18 +244,28 @@ const verifyReview = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetai
   return { status: r.in_grace ? "grace" : "active", lease, task_kind: kind, reserved_ids: reservedFor(r) };
 });
 
+/** Lease kinds that issue review records; their reviews must always be bound to a lease subject. */
+const REVIEW_LEASE_KINDS: ReadonlySet<string> = new Set(["finding-review", "object-review", "statement-check", "reproduce"]);
+
 /**
  * A review lease is issued for one subject and round, after the random assignment, cluster and prior-reviewer
  * checks. The review it produces must be of that subject and round: otherwise any review lease could review any
  * finding or object, or raise `review_round` to set aside every earlier review. Second-look rounds are numbered
- * separately from review rounds, so only their subject is checked. Tasks without a subject are not bound.
+ * separately from review rounds, so only their subject is checked. An unbound review-producing lease (or one with
+ * an explicitly empty subject) cannot submit review records; only an older API reply without a subject field stays
+ * unbound.
  */
 export function reviewMatchesLeaseSubject(review: string, contents: Record<string, string>, r: LeaseVerifyResponse): boolean {
-  if (!r.subject) return true;
-  const suffix = /#(?:escalation|second-look)$/.exec(r.subject)?.[0];
-  const subject = suffix ? r.subject.slice(0, -suffix.length) : r.subject;
-  for (const [path, text] of Object.entries(contents)) {
-    if (!path.endsWith(`/${review}.md`)) continue;
+  const records = Object.entries(contents).filter(([path]) => path.endsWith(`/${review}.md`));
+  if (records.length === 0) return true; // no review record in the PR: the tree rules report that
+  const rawSubject = typeof r.subject === "string" ? r.subject.trim() : undefined;
+  if (!rawSubject) {
+    if (r.subject === null || r.subject !== undefined || REVIEW_LEASE_KINDS.has(r.kind ?? "")) return false;
+    return true; // older API reply without a subject field: subject binding not reported
+  }
+  const suffix = /#(?:escalation|second-look)$/.exec(rawSubject)?.[0];
+  const subject = suffix ? rawSubject.slice(0, -suffix.length) : rawSubject;
+  for (const [, text] of records) {
     let data: Record<string, unknown>;
     try {
       data = parseFrontMatter(text).data;
@@ -265,9 +275,8 @@ export function reviewMatchesLeaseSubject(review: string, contents: Record<strin
     if (data.subject !== subject) return false;
     const round = typeof data.review_round === "number" ? data.review_round : 1;
     if (suffix !== "#second-look" && typeof r.subject_round === "number" && round !== r.subject_round) return false;
-    return true;
   }
-  return true; // no review record in the PR: the tree rules report that
+  return true;
 }
 
 const TEXT = /\.(?:md|ya?ml|json|txt|lean|v|toml|csv)$/;

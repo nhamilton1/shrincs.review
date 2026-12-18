@@ -389,6 +389,45 @@ fn put(v: &mut Value, key: &str, text: Option<&str>) {
     }
 }
 
+fn is_compact_origin_slug(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 64 && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+}
+
+/// One field of a misalignment origin. Contributor text is neutralized and wrapped in a Part 8 envelope (always for
+/// lineage views; in the web view, whenever sanitization changed it or the value is free text outside a compact slug).
+fn origin_text(ctx: &Ctx, text: &str, object_id: &str, author: Option<i64>, boundary: &str, always: bool) -> Value {
+    let clean = neutralize(text);
+    if always || clean != text || !is_compact_origin_slug(&clean) {
+        envelope(ctx, &clean, object_id, author, Some(boundary))
+    } else {
+        Value::String(clean)
+    }
+}
+
+/// Map the string (and string-list) fields of a misalignment origin through `wrap`, keeping IDs and numbers as they are.
+fn map_origin(origin: &Value, id: &str, mut wrap: impl FnMut(&str, &str) -> Value) -> Value {
+    let Some(fields) = origin.as_object() else { return origin.clone() };
+    let mut out = Object::new();
+    for (key, value) in fields {
+        let object_id = format!("{id}#misalignment_origin.{key}");
+        let value = match value {
+            Value::String(text) => wrap(text, &object_id),
+            Value::Array(items) => Value::Array(items.iter().enumerate().map(|(i, item)| match item {
+                Value::String(text) => wrap(text, &format!("{object_id}-{i}")),
+                other => other.clone(),
+            }).collect()),
+            other => other.clone(),
+        };
+        out.insert(key.clone(), value);
+    }
+    out.into()
+}
+
+/// A misalignment origin for an MCP lineage view: every contributor-written string field is enveloped.
+pub(crate) fn enveloped_misalignment_origin(ctx: &Ctx, origin: &Value, id: &str, author: Option<i64>, boundary: &str) -> Value {
+    map_origin(origin, id, |text, object_id| origin_text(ctx, text, object_id, author, boundary, true))
+}
+
 /// Build a compact, context-bounded connected web of confirmed (`accepted`) findings for a slice of the knowledge graph
 /// (by target + curated hops, topic, sublayer, or stratum), together with finding-to-finding edges, shared-anchor /
 /// shared-file hubs, connected components, adjacent checks (`GRV-*`), unprobed 1-hop graph neighbors,
@@ -817,7 +856,8 @@ pub fn build_finding_web_with_index(ctx: &Ctx, atlas: &KnowledgeAtlas, index: &F
         let mut v = json!({ "id": f.id, "state": f.state, "severity": f.severity });
         put(&mut v, "finding_type", f.finding_type.as_deref());
         if let Some(origin) = &f.misalignment_origin {
-            v["misalignment_origin"] = origin.clone();
+            let author = f.authors.first().copied();
+            v["misalignment_origin"] = map_origin(origin, &f.id, |text, object_id| origin_text(ctx, text, object_id, author, boundary, false));
         }
         v["stratum"] = f.stratum.into();
         v["sublayer"] = f.sublayer.as_str().into();

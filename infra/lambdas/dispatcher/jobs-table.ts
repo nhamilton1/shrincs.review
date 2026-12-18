@@ -39,6 +39,19 @@ function isMissingIndexError(err: unknown): boolean {
   return /index|by-active-state|by-day|by-pr/i.test(msg);
 }
 
+/** Generous safety cap for the jobs scan; hits are surfaced as `truncated` rather than silently dropped. */
+export const JOB_SCAN_ITEM_LIMIT = 100_000;
+
+/** Result of a jobs scan with explicit truncation status. */
+export interface JobsScan {
+  jobs: JobRecord[];
+  truncated: boolean;
+}
+
+interface StatusScanTable {
+  scanWithStatus?(table: string, opts?: { limit?: number }): Promise<{ items: Item[]; truncated: boolean }>;
+}
+
 export class DynamoJobsTable implements JobsTablePort {
   constructor(
     private readonly table: ScannableTable,
@@ -137,6 +150,66 @@ export class DynamoJobsTable implements JobsTablePort {
     return out;
   }
 
+  /** Truncation-safe table scan with explicit status, filtering expired rows client-side. */
+  private async scanTableWithStatus(): Promise<JobsScan> {
+    const statusTable = this.table as ScannableTable & StatusScanTable;
+    let items: Item[];
+    let truncated = false;
+    if (typeof statusTable.scanWithStatus === "function") {
+      const res = await statusTable.scanWithStatus(this.name, { limit: JOB_SCAN_ITEM_LIMIT });
+      items = res.items;
+      truncated = res.truncated;
+    } else {
+      items = await this.table.scan(this.name, { limit: JOB_SCAN_ITEM_LIMIT });
+      truncated = items.length >= JOB_SCAN_ITEM_LIMIT;
+    }
+    return { jobs: this.filterLiveJobs(items), truncated };
+  }
+
+  /**
+   * Returns live jobs with explicit truncation status, using the GSIs when available and falling back to a
+   * status-reporting scan otherwise.
+   */
+  async scanJobsWithStatus(): Promise<JobsScan> {
+    if (!isQueryableTable(this.table)) {
+      return this.scanTableWithStatus();
+    }
+    const now = this.now();
+    const today = utcDay(now);
+    const yesterday = utcDay(new Date(now.getTime() - 86_400_000));
+    try {
+      const [activePages, todayItems, yesterdayItems] = await Promise.all([
+        Promise.all(
+          ACTIVE_STATES.map((activeState) =>
+            (this.table as QueryableTable).query(this.name, {
+              indexName: JOBS_GSI_ACTIVE_STATE,
+              keyEquals: { active_state: activeState },
+            }),
+          ),
+        ),
+        this.table.query(this.name, { indexName: JOBS_GSI_BY_DAY, keyEquals: { day: today } }),
+        this.table.query(this.name, { indexName: JOBS_GSI_BY_DAY, keyEquals: { day: yesterday } }),
+      ]);
+      return { jobs: this.filterLiveJobs([...activePages.flat(), ...todayItems, ...yesterdayItems]), truncated: false };
+    } catch (err) {
+      if (isMissingIndexError(err)) {
+        return this.fullScanWithStatus();
+      }
+      throw err;
+    }
+  }
+
+  /** Full table scan (all pages) with explicit truncation status, used when the GSIs are not available. */
+  private async fullScanWithStatus(): Promise<JobsScan> {
+    const statusTable = this.table as ScannableTable & StatusScanTable;
+    if (typeof statusTable.scanWithStatus === "function") {
+      const res = await statusTable.scanWithStatus(this.name, { limit: Number.POSITIVE_INFINITY });
+      return { jobs: this.filterLiveJobs(res.items), truncated: res.truncated };
+    }
+    const items = await this.table.scan(this.name, { limit: Number.POSITIVE_INFINITY });
+    return { jobs: this.filterLiveJobs(items), truncated: false };
+  }
+
   private async fallbackFullScan(): Promise<JobRecord[]> {
     return this.filterLiveJobs(await this.table.scan(this.name, { limit: Number.POSITIVE_INFINITY }));
   }
@@ -208,31 +281,8 @@ export class DynamoJobsTable implements JobsTablePort {
    * avoiding silent 10k-item full-table scan truncation.
    */
   async scanJobs(): Promise<JobRecord[]> {
-    if (!isQueryableTable(this.table)) {
-      return this.fallbackFullScan();
-    }
-    const now = this.now();
-    const today = utcDay(now);
-    const yesterday = utcDay(new Date(now.getTime() - 86_400_000));
-    try {
-      const [activePages, todayItems, yesterdayItems] = await Promise.all([
-        Promise.all(
-          ACTIVE_STATES.map((activeState) =>
-            (this.table as QueryableTable).query(this.name, {
-              indexName: JOBS_GSI_ACTIVE_STATE,
-              keyEquals: { active_state: activeState },
-            }),
-          ),
-        ),
-        this.table.query(this.name, { indexName: JOBS_GSI_BY_DAY, keyEquals: { day: today } }),
-        this.table.query(this.name, { indexName: JOBS_GSI_BY_DAY, keyEquals: { day: yesterday } }),
-      ]);
-      return this.filterLiveJobs([...activePages.flat(), ...todayItems, ...yesterdayItems]);
-    } catch (err) {
-      if (isMissingIndexError(err)) {
-        return this.fallbackFullScan();
-      }
-      throw err;
-    }
+    const { jobs, truncated } = await this.scanJobsWithStatus();
+    if (truncated) throw new Error(`jobs scan truncated at ${JOB_SCAN_ITEM_LIMIT} items`);
+    return jobs;
   }
 }

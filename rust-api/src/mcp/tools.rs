@@ -7,14 +7,14 @@ use crate::mirror_feedback::{mirror_learning_index, mirror_view_for_finding};
 use crate::{
     bugreport::OBJECT_PROTOTYPE,
     checker::{
-        envelope::{envelope, new_boundary}, finding_scope::{FindingScopeOpts, check_finding_record_scope}, finding_web::{FindingWebOptions, LineageTreeNode, SyntheticTask, build_finding_web_with_index, lineage_tree, synthetic_task_lineage_tree},
+        envelope::{envelope, new_boundary}, finding_scope::{FindingScopeOpts, check_finding_record_scope}, finding_web::{FindingWebOptions, LineageTreeNode, SyntheticTask, build_finding_web_with_index, enveloped_misalignment_origin, lineage_tree, synthetic_task_lineage_tree},
         follow_ups::{check_follow_up_task_bounds, follow_up_policy, follow_up_task_bounds, normalise_text},
         frontmatter::parse_front_matter_marked, ids::{is_url, node_type, type_of_id}, issues::{Issue, Level, err, flag},
         knowledge_web::{TopicCluster, compare_source_pin, is_current_topic, research_source_preview}, links::link_allowed, lint_content::lint_content, lint_quotes::lint_quotes, locus::strip_pin,
         model::STRATA, pins::{build_pin_map, check_node_pin_citations}, plain_writing::check_plain_writing, pr::{BranchInfo, check_graveyard_task_required, check_record_task_binding, parse_branch}, schema::{node_kind_of, validate_marked_record}, text::{locale_cmp, neutralize, tokens},
         validate::{extract_mentioned_prior_ids, prefix_of_record_id, record_target_anchors, requires_guardrail_disclosure, requires_prior_work_citation, seq_of_record_id},
     },
-    context::Ctx, implementers::{EntryFilter, entries_with, subject_view}, issue_map::{CallerFilterInput, SearchOpenTasksOptions, build_open_tasks_map, check_task_claimability, search_open_tasks}, js,
+    context::Ctx, implementers::{EntryFilter, entries_with, subject_view}, issue_map::{CallerFilterInput, SearchOpenTasksOptions, build_open_tasks_map, check_task_claimability, search_open_tasks, tool_requirements}, js,
     snapshot::{last_signed_protocol_version, protocol_info, status_object}, task_catalog::{all_tasks_public, task_public}, tasks::task_row,
     util::{Error, Object, Res, parse_json_or, strings},
 };
@@ -526,7 +526,11 @@ fn list_tasks(ctx: &Ctx, a: &Object, boundary: &str) -> Res<Value> {
         if js::truthy(t.get("withheld")) {
             copy(&mut out, &["withheld"]);
         }
-        copy(&mut out, &["baseline", "priority", "skill_track", "tools_needed", "slots", "active", "fulfilled", "min_tier"]);
+        copy(&mut out, &["baseline", "priority", "skill_track"]);
+        if let Some(tools) = t.get("tools_needed") {
+            out.insert("tools_needed".into(), json!(tool_requirements(ctx, &strings(Some(tools)), id, None, trusted, boundary)));
+        }
+        copy(&mut out, &["slots", "active", "fulfilled", "min_tier"]);
         let tier = tiers.iter().position(|x| t["min_tier"] == x.as_str());
         out.insert("eligible_tiers".into(), tier.map_or_else(|| json!([t["min_tier"]]), |i| json!(tiers[i..])));
         copy(&mut out, &["targets", "points_basis"]);
@@ -1306,7 +1310,7 @@ fn lineage_tree_tool(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value>
         let r = &*tree.root;
         let mut out = json!({ "id": r.id, "record_kind": r.kind, "stratum": r.stratum, "state": r.state, "severity": r.severity, "amnesty_promoted_to": r.amnesty_promoted_to });
         if let Some(origin) = &r.misalignment_origin {
-            out["misalignment_origin"] = origin.clone();
+            out["misalignment_origin"] = enveloped_misalignment_origin(ctx, origin, &r.id, r.authors.first().copied(), boundary);
         }
         let mut out = with(out.as_object().cloned().unwrap_or_default(), json!({
             "title": title(r), "matching_topics": tree.matching_topics, "ancestors": nodes(&tree.ancestors), "descendants": nodes(&tree.descendants),

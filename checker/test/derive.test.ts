@@ -184,6 +184,19 @@ describe("escalation and supermajority (steps 3–4)", () => {
     const rs = [reviewRec(F, 2, "valid"), reviewRec(F, 3, "invalid"), reviewRec(F, 4, "invalid"), reviewRec(F, 5, "invalid"), reviewRec(F, 6, "invalid"), reviewRec(F, 7, "valid")];
     expect(deriveFinding(bundle(findingData(F), rs), ctx({}, { escalationClosed: () => true })).state).toBe("refuted");
   });
+  it("step 4 duplicate supermajority on a high claim requires a qualifying T3 or badge vote", () => {
+    const high = findingData(F, { claimed_severity: "high" });
+    const rs = [
+      reviewRec(F, 2, "duplicate-of"),
+      reviewRec(F, 3, "duplicate-of"),
+      reviewRec(F, 4, "duplicate-of"),
+      reviewRec(F, 5, "duplicate-of", "high", { duplicate_of: "FND-000010" }),
+    ];
+    const closed = ctx({}, { escalationClosed: () => true });
+    expect(deriveFinding(bundle(high, rs), closed).state).toBe("maintainer-decision");
+    expect(deriveFinding(bundle(high, rs), ctx({ 4: { tier: "T3" } }, { escalationClosed: () => true })).state).toBe("duplicate");
+    expect(deriveFinding(bundle(high, rs), ctx({ 4: { badge: true } }, { escalationClosed: () => true })).state).toBe("duplicate");
+  });
   it("goes to maintainer-decision without supermajority, then a DEC- decides", () => {
     const rs = [...split, reviewRec(F, 5, "invalid"), reviewRec(F, 6, "valid")];
     const c = ctx({}, { escalationClosed: () => true });

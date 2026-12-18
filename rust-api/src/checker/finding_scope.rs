@@ -243,6 +243,40 @@ pub struct FindingScopeOpts<'a> {
     pub amendment: bool,
 }
 
+fn is_amendment_exempt_rule(rule: &str) -> bool {
+    matches!(
+        rule,
+        "finding.pin-required"
+            | "finding.out-of-scope-rpc"
+            | "finding.out-of-scope-excluded-pin"
+            | "finding.unsolicited-aux-informational"
+    )
+}
+
+/// Check an amended finding against both its base and head records.
+/// Rule 0/B1/C/U1 violations already present in the base record remain exempt; newly introduced violations are reported.
+pub fn check_finding_record_scope_with_base(
+    file_path: &str,
+    data: &Value,
+    base_data: &Value,
+    opts: FindingScopeOpts<'_>,
+) -> Res<Vec<Issue>> {
+    if !opts.amendment {
+        return check_finding_record_scope(file_path, data, opts);
+    }
+    let base_opts = FindingScopeOpts { branch: opts.branch, body: opts.body, policy: opts.policy, amendment: false };
+    let base_issues = check_finding_record_scope(file_path, base_data, base_opts)?;
+    let head_opts = FindingScopeOpts { branch: opts.branch, body: opts.body, policy: opts.policy, amendment: false };
+    let head_issues = check_finding_record_scope(file_path, data, head_opts)?;
+    Ok(head_issues
+        .into_iter()
+        .filter(|i| {
+            !(is_amendment_exempt_rule(&i.rule)
+                && base_issues.iter().any(|b| b.rule == i.rule && b.message == i.message))
+        })
+        .collect())
+}
+
 /// Check one parsed record front matter against the mission-scope rules.
 /// Findings get Rules 0/A/B1/B2/C/U1; graveyard records get only Rule A (Qt/GUI out of scope), preserving the
 /// finding-only distinctions for pins, RPC paths, net-node scope, excluded pins and unsolicited informationals.
@@ -354,9 +388,11 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
         .chain(pins.iter().map(|p| p.pin.unwrap_or("")))
         .any(|r| NET_NODE_REF_RE.is_match(r));
     let targets_net_node = targets.iter().any(|t| NET_NODE_REF_RE.is_match(t));
+    let pins_only_net_node =
+        !concrete_pins.is_empty() && concrete_pins.iter().all(|p| p.pin.is_some_and(|id| !id.is_empty() && NET_NODE_PIN_ID_RE.is_match(id)));
     let core_library_keys = resolve_core_library_pin_keys(opts.policy);
     let targets_core_library = targets.iter().any(|t| is_core_library_target(t, &core_library_keys));
-    if references_net_node && (targets_net_node || !targets_core_library) {
+    if references_net_node && (targets_net_node || pins_only_net_node || !targets_core_library) {
         let net_node_pins: Vec<&PinEntry<'_>> = concrete_pins.iter().copied().filter(|p| p.pin.is_none_or(|id| NET_NODE_PIN_ID_RE.is_match(id))).collect();
         let has_dedicated_upgrade_pin = net_node_pins.iter().any(|p| PINNED_SHRINCS_UPGRADE_PATH_RE.is_match(normalize_pin_path(p.path)));
         let has_modified_core_pin = net_node_pins.iter().any(|p| {

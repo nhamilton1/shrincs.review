@@ -320,10 +320,12 @@ export function evaluateRound(findingId: string, claimed: Severity, round: numbe
   if (t.R.length >= Q(claimed) && meetsRatio(t.R.length, t.total, sm.refute_ratio)) {
     return { state: "refuted", escalated: true, explanation: `step 4: supermajority ${t.R.length}/${t.total} refute` };
   }
-  let best: [string, number] = ["", 0];
-  for (const [id, v] of t.D) if (v.length > best[1] || (v.length === best[1] && id < best[0])) best = [id, v.length];
-  if (best[1] >= sm.duplicate_min && meetsRatio(best[1], t.total, sm.duplicate_ratio)) {
-    return { state: "duplicate", duplicate_of: best[0], escalated: true, explanation: `step 4: supermajority ${best[1]}/${t.total} name ${best[0]}` };
+  let best: [string, CountedReview[]] = ["", []];
+  for (const [id, v] of t.D) if (v.length > best[1].length || (v.length === best[1].length && id < best[0])) best = [id, v];
+  const hc = q.badge_required_at.includes(claimed);
+  const qualified = !hc || best[1].some((r) => q.duplicate.high_critical_requires.some((req) => (req === "badge" ? r.badge : tierAtLeast(r.tier, req))));
+  if (best[1].length >= sm.duplicate_min && meetsRatio(best[1].length, t.total, sm.duplicate_ratio) && qualified) {
+    return { state: "duplicate", duplicate_of: best[0], escalated: true, explanation: `step 4: supermajority ${best[1].length}/${t.total} name ${best[0]}` };
   }
   return { state: "maintainer-decision", escalated: true, explanation: "step 4: no supermajority after escalation; a maintainer DEC- decides (REQ-208)" };
 }

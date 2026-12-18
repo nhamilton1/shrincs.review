@@ -909,4 +909,44 @@ describe("job.json and evidence dirs", () => {
     expect(await live.d.handle({ type: "requeue", job_id: id, market: "on-demand" })).toEqual(["pr-not-open"]);
     expect(live.calls.run).toHaveLength(1);
   });
+
+  it("binds crosstest only to TVS vector sets and evidence jobs only to touched evidence findings", () => {
+    expect(inferObjectId("crosstest", ["crosstest/adapters/ADP-000002/ADP-000002.md"])).toBeUndefined();
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001.md"])).toBeUndefined();
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001/generate.py"])).toBeUndefined();
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001/vectors.jsonl"])).toBe("TVS-000001");
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000002/evidence/repro.py"])).toBe("FND-000002");
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/finding.md", "findings/FND-000002/evidence/repro.py"])).toBeUndefined();
+  });
+
+  it("a TVS crosstest PR that changes vectors.jsonl without the record emits the target id but no record hash", async () => {
+    const recordMd = "---\nid: TVS-000001\ntype: test-vector-set\ntitle: Vectors\ncount: 2\n---\nVectors.\n";
+    const recordHash = hashRecordMarkdown("crosstest/vectors/TVS-000001.md", recordMd);
+    const { d, deps, calls, jobs } = setup({
+      files: [{ filename: "crosstest/vectors/TVS-000001/vectors.jsonl", status: "modified" }],
+    });
+    deps.config.enabledJobTypes = ["crosstest"];
+    deps.config.launchTemplates = { crosstest: "lt-ct" };
+    deps.github.getFileText = async (p) => (p === "crosstest/vectors/TVS-000001.md" ? recordMd : undefined);
+    const id = jobId(7, "crosstest", SHA1);
+    expect(await d.handle(await arrive(d, calls, prEvent()))).toEqual([`launched:${id}`]);
+    const written = JSON.parse(calls.text.at(-1)!.Body);
+    expect(written.object_id).toBe("TVS-000001");
+    expect(written.content_hash).toBeUndefined();
+    expect(jobs.job(id)).toMatchObject({ object_id: "TVS-000001" });
+    expect(jobs.job(id).content_hash).toBeUndefined();
+
+    const both = setup({
+      files: [
+        { filename: "crosstest/vectors/TVS-000001.md", status: "modified" },
+        { filename: "crosstest/vectors/TVS-000001/vectors.jsonl", status: "modified" },
+      ],
+    });
+    both.deps.config.enabledJobTypes = ["crosstest"];
+    both.deps.config.launchTemplates = { crosstest: "lt-ct" };
+    both.deps.github.getFileText = async (p) => (p === "crosstest/vectors/TVS-000001.md" ? recordMd : undefined);
+    expect(await both.d.handle(await arrive(both.d, both.calls, prEvent()))).toEqual([`launched:${jobId(7, "crosstest", SHA1)}`]);
+    const withRecord = JSON.parse(both.calls.text.at(-1)!.Body);
+    expect(withRecord).toMatchObject({ object_id: "TVS-000001", content_hash: recordHash });
+  });
 });

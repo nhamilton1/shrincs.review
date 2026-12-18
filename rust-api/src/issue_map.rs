@@ -254,6 +254,28 @@ fn is_trusted(row: &TaskRow) -> bool {
     (row.scope_by_maintainer == 1 && row.synthetic == 0) || row.subject.as_ref().is_some_and(|s| s.ends_with("#digest"))
 }
 
+/// A short compact label (identifier/tool name) carries no prose structure and stays a plain string;
+/// any whitespace, punctuation outside compact tokens, control chars, or longer text is wrapped in a Part 8 envelope.
+fn is_compact_label(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 64 && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b':'))
+}
+
+/// Tool requirements of a task. Maintainer-gated tasks keep their text as is; contributor-written values are neutralized,
+/// and anything outside a compact identifier label becomes an untrusted envelope.
+pub(crate) fn tool_requirements(ctx: &Ctx, tools: &[String], task_id: &str, author: Option<i64>, trusted: bool, boundary: &str) -> Vec<Value> {
+    tools.iter().enumerate().map(|(i, tool)| {
+        if trusted {
+            return Value::String(tool.clone());
+        }
+        let clean = neutralize(tool);
+        if clean != *tool || !is_compact_label(&clean) {
+            envelope(ctx, &clean, &format!("{task_id}#tools_needed-{i}"), author, Some(boundary))
+        } else {
+            Value::String(clean)
+        }
+    }).collect()
+}
+
 /// `PIN-R0-net-node` → `net-node`.
 fn pin_key(pin: &str) -> &str {
     static PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PIN-(?:R[0-9]+|EXT)-").unwrap());
@@ -823,11 +845,12 @@ fn serialize_search_item(ctx: &Ctx, item: &IndexedOpenTask, ev: &EvaluatedTaskSt
     let row = &item.row;
     let owned = ev.reservation.is_some_and(|r| Some(r.holder) == caller);
     let wrap = |text: &str, suffix: &str| if item.trusted { text.into() } else { envelope(ctx, text, &format!("{}{suffix}", row.id), item.author_for_envelope, Some(boundary)) };
+    let tools_needed = tool_requirements(ctx, &item.tools_needed, &row.id, item.author_for_envelope, item.trusted, boundary);
     let mut out = json!({
         "id": row.id, "kind": row.kind, "title": wrap(&item.neutral_title, ""), "excerpt": wrap(&item.neutral_excerpt, "#excerpt"), "trusted": item.trusted,
         "area": item.area, "area_title": item.area_title(), "sublayer": item.sublayer, "sublayer_title": item.sublayer_title(),
         "topics": serialize_topics(ctx, &item.topics, boundary), "targets": item.targets, "pins": item.pins, "skill_track": row.skill_track, "min_tier": row.min_tier,
-        "tools_needed": item.tools_needed, "priority": js::num(row.priority), "points_basis": row.points_basis,
+        "tools_needed": tools_needed, "priority": js::num(row.priority), "points_basis": row.points_basis,
         "deliverable": if item.trusted { row.deliverable.as_str().into() } else { wrap(&neutralize(&row.deliverable), "#deliverable") },
         "slots": js::num(row.slots), "active": ev.holders.len(), "fulfilled": ev.fulfilled, "in_backlog": ev.in_backlog,
         "will_promote_on_claim": ev.in_backlog && allow_backlog_claim(ctx), "synthetic": row.synthetic == 1, "subject": row.subject,
@@ -1508,6 +1531,7 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
     };
     let trusted = indexed.map_or_else(|| is_trusted(&row), |i| i.trusted);
     let author = indexed.and_then(|i| i.author_for_envelope).or_else(|| numbers(Some(&parse_json(Some(&row.subject_authors)))).first().copied());
+    let tools_needed = tool_requirements(ctx, &tools_needed, &row.id, author, trusted, boundary);
     let (title, excerpt) = match indexed {
         Some(i) => (i.neutral_title.clone(), i.neutral_excerpt.clone()),
         None if trusted => (task_display_title(&row), first_line_summary(&row.scope, 280)),

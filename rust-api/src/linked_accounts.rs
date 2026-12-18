@@ -64,36 +64,79 @@ pub fn linked_accounts(ctx: &Ctx, repo: Option<&RepoContent>) -> Res<LinkedAccou
     Ok(LinkedAccounts(pairs))
 }
 
-/// Review ID -> (reviewer, authors of the record it reviews), over the finding bundles and the non-finding reviews of
-/// graph nodes, graveyard records and leads.
-struct ReviewSubjects(HashMap<String, (i64, Vec<i64>)>);
+/// Review ID -> reviewer, subject and authors of the record it reviews, over the finding bundles and the non-finding
+/// reviews of graph nodes, graveyard records and leads.
+struct ReviewEntry {
+    reviewer: i64,
+    subject: String,
+    authors: Vec<i64>,
+}
+
+struct ReviewSubjects {
+    by_id: HashMap<String, ReviewEntry>,
+    /// Review IDs of each subject, ordered by review ID.
+    by_subject: HashMap<String, Vec<String>>,
+}
 
 impl ReviewSubjects {
     fn build(repo: &RepoContent) -> ReviewSubjects {
         let reviewer = |authors: Vec<i64>| authors.first().copied().unwrap_or(0);
-        let mut index = HashMap::new();
+        let mut by_id: HashMap<String, ReviewEntry> = HashMap::new();
         for b in &repo.findings {
+            let subject = b.finding.id().to_owned();
+            let authors = b.finding.authors();
             for r in &b.reviews {
-                index.insert(r.id().to_owned(), (reviewer(r.authors()), b.finding.authors()));
+                by_id.insert(r.id().to_owned(), ReviewEntry { reviewer: reviewer(r.authors()), subject: subject.clone(), authors: authors.clone() });
             }
         }
         let lists: [&Records; 3] = [&repo.nodes, &repo.graveyard, &repo.leads];
         let authors_by_id: HashMap<&str, Vec<i64>> = lists.into_iter().flatten().filter_map(|r| Some((r.str("id")?, r.authors()))).collect();
         for r in &repo.reviews {
-            index.entry(r.id().to_owned()).or_insert_with(|| {
-                (reviewer(r.authors()), r.str("subject").and_then(|s| authors_by_id.get(s)).cloned().unwrap_or_default())
+            by_id.entry(r.id().to_owned()).or_insert_with(|| {
+                let subject = r.str("subject").unwrap_or("").to_owned();
+                let authors = authors_by_id.get(subject.as_str()).cloned().unwrap_or_default();
+                ReviewEntry { reviewer: reviewer(r.authors()), subject, authors }
             });
         }
-        ReviewSubjects(index)
+        let mut by_subject: HashMap<String, Vec<String>> = HashMap::new();
+        for (id, entry) in &by_id {
+            by_subject.entry(entry.subject.clone()).or_default().push(id.clone());
+        }
+        for ids in by_subject.values_mut() {
+            ids.sort();
+        }
+        ReviewSubjects { by_id, by_subject }
+    }
+
+    /// Reviews of a subject that are linked to an earlier review's reviewer; only the earliest linked peer counts.
+    fn linked_peer_later(&self, links: &LinkedAccounts) -> HashSet<String> {
+        let mut excluded = HashSet::new();
+        for ids in self.by_subject.values() {
+            for (i, id) in ids.iter().enumerate() {
+                let Some(entry) = self.by_id.get(id) else { continue };
+                let linked_to_earlier = ids[..i].iter().any(|earlier| {
+                    self.by_id.get(earlier).is_some_and(|other| {
+                        other.reviewer != entry.reviewer
+                            && (links.linked(entry.reviewer, other.reviewer) || links.linked(other.reviewer, entry.reviewer))
+                    })
+                });
+                if linked_to_earlier {
+                    excluded.insert(id.clone());
+                }
+            }
+        }
+        excluded
     }
 }
 
 /// `DeriveContext::not_counted` for linked accounts: a review is not counted ("linked-account") when its reviewer is
-/// linked to any author of the record it reviews. The link set is read once, on first use; with no links the review
-/// index is never built and every review keeps its classification. `repo` defaults to `ctx.repo`.
+/// linked to any author of the record it reviews, or to the reviewer of an earlier review of the same subject (only
+/// the earliest linked peer review counts). The link set is read once, on first use; with no links the review index is
+/// never built and every review keeps its classification. `repo` defaults to `ctx.repo`.
 pub fn linked_account_not_counted(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> ById<Option<String>> {
     let (ctx, repo) = (ctx.clone(), repo.cloned());
     let links: RefCell<Option<LinkedAccounts>> = RefCell::default();
+    let peer_excluded: RefCell<Option<HashSet<String>>> = RefCell::default();
     Rc::new(move |review| {
         if links.borrow().is_none() {
             let read = linked_accounts(&ctx, repo.as_deref())?;
@@ -102,7 +145,14 @@ pub fn linked_account_not_counted(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) ->
         let links = links.borrow();
         let (Some(links), Some(repo)) = (links.as_ref().filter(|l| !l.is_empty()), &repo) else { return Ok(None) };
         let subjects = repo.memo.get(|| ReviewSubjects::build(repo));
-        let Some((reviewer, authors)) = subjects.0.get(review) else { return Ok(None) };
-        Ok(authors.iter().any(|a| links.linked(*reviewer, *a)).then(|| "linked-account".to_owned()))
+        let Some(entry) = subjects.by_id.get(review) else { return Ok(None) };
+        if entry.authors.iter().any(|a| links.linked(entry.reviewer, *a)) {
+            return Ok(Some("linked-account".to_owned()));
+        }
+        let mut excluded = peer_excluded.borrow_mut();
+        if excluded.is_none() {
+            *excluded = Some(subjects.linked_peer_later(links));
+        }
+        Ok(excluded.as_ref().is_some_and(|set| set.contains(review)).then(|| "linked-account".to_owned()))
     })
 }

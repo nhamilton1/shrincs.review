@@ -48,6 +48,7 @@ export interface SqsEvent {
 
 const JOB_EVENTS = new Set(["pull_request.opened", "pull_request.synchronize", "pull_request.reopened"]);
 const SHA_RE = /^[0-9a-f]{40}$/;
+const TVS_OBJECT_RE = /^TVS-[0-9]{1,9}$/;
 const CAPACITY_ERRORS = new Set(["InsufficientInstanceCapacity", "SpotMaxPriceTooLow", "MaxSpotInstanceCountExceeded", "InsufficientCapacity", "UnfulfillableCapacity"]);
 const TTL_DAYS = 30;
 /**
@@ -372,8 +373,13 @@ export class Dispatcher {
       }
     }
     const recordPath = objectId ? recordPathForObject(objectId) : undefined;
+    // A TVS crosstest attestation binds to the record digest only when the PR also touches the record markdown.
+    // A vectors-only PR keeps `object_id` so the harness targets that TVS directory, but emits no record
+    // `content_hash`, so it cannot collide with an unchanged main record's designation digest.
+    const vectorsWithoutRecord = jobType === "crosstest" && objectId !== undefined && TVS_OBJECT_RE.test(objectId)
+      && recordPath !== undefined && !touchedPaths.includes(recordPath);
     let contentHash: string | undefined;
-    if (recordPath && this.d.github.getFileText) {
+    if (!vectorsWithoutRecord && recordPath && this.d.github.getFileText) {
       const recordText = yield* dispatchCall(() => this.d.github.getFileText!(recordPath, pr.head_sha)).pipe(
         Effect.catch(() => Effect.succeed(undefined)),
       );

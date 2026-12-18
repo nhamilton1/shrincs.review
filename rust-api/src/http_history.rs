@@ -1,7 +1,19 @@
 //! Public audit history and hash-chain verification, both served through the 15 s cache.
-use crate::{app::{Lane, Route, cached}, audit::{AuditQuery, read_audit_page, verify_db_chain}, context::Ctx, http_boundary::{Reply, TaskRequest}, js, util::Res};
+use crate::{
+    app::{Lane, Route, cached},
+    audit::{AuditQuery, VerifiedHead, read_audit_page, verify_db_chain_with},
+    context::Ctx,
+    http_boundary::{Reply, TaskRequest},
+    js,
+    util::Res,
+};
+use parking_lot::Mutex;
 
 pub const ROUTES: &[Route] = &[cached("/api/v1/audit", Lane::Read, list), cached("/api/v1/audit/verify", Lane::Read, verify)];
+
+/// Last verified chain position for this app instance; reused while the stored first and last entries match it.
+#[derive(Default)]
+struct AuditCheckpoint(Mutex<Option<VerifiedHead>>);
 
 fn list(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     let number = |k: &str, d: f64| c.query(k).map_or(d, js::to_number);
@@ -15,5 +27,11 @@ fn list(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
 }
 
 fn verify(ctx: &Ctx, _: &TaskRequest) -> Res<Reply> {
-    Ok(Reply::json(200, &verify_db_chain(&ctx.db)?))
+    let state = ctx.app.state.get(AuditCheckpoint::default);
+    let checkpoint = state.0.lock().clone();
+    let (out, head) = verify_db_chain_with(&ctx.db, checkpoint.as_ref())?;
+    if let Some(head) = head {
+        *state.0.lock() = Some(head);
+    }
+    Ok(Reply::json(200, &out))
 }

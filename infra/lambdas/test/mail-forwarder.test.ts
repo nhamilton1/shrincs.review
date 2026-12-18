@@ -234,6 +234,54 @@ describe("mail-forwarder: forwarding", () => {
     expect(names.filter((n) => n === "from")).toHaveLength(1);
     expect(names).not.toContain("bcc");
   });
+
+  it("neutralizes bare CR in Subject, Reply-To and From headers", () => {
+    const raw = [
+      "From: Alice <alice@example.com>\rX-Injected: yes",
+      "Reply-To: Team <team@example.com>\rX-Injected: yes",
+      "Subject: hello\rworld",
+      "To: ops+alerts@shrincs.review",
+      "",
+      "body",
+    ].join("\r\n");
+    const parsed = parseMessage(Buffer.from(raw, "latin1"));
+    expect(parsed.headers.every((h) => !h.raw.includes("\r"))).toBe(true);
+    const out = rewriteForForward(Buffer.from(raw, "latin1"), { forwardFrom: FROM, via: "via shrincs.review", subjectPrefix: "[list] " });
+    const text = out.raw.toString("latin1");
+    const head = text.slice(0, text.indexOf("\r\n\r\n"));
+    expect(head).not.toMatch(/\r(?!\n)/);
+    expect(head.split("\r\n").every((line) => !line.includes("\r"))).toBe(true);
+    expect(header(out.raw, "subject")).toBe("[list] hello world");
+    expect(header(out.raw, "reply-to")).toBe("Team <team@example.com> X-Injected: yes");
+    expect(header(out.raw, "from")).toBe(`"alice@example.com via shrincs.review" <${FROM}>`);
+    expect(header(out.raw, "reply-to")).not.toContain("\r");
+    expect(header(out.raw, "subject")).not.toContain("\r");
+    expect(headerNames(out.raw)).not.toContain("x-injected");
+  });
+
+  it("neutralizes bare CR in LF-only headers", () => {
+    const raw = "From: Alice <alice@example.com>\rX: y\nReply-To: Team <team@example.com>\rX: y\nSubject: hi\rthere\n\nbody";
+    const out = rewriteForForward(Buffer.from(raw, "latin1"), { forwardFrom: FROM, via: "via shrincs.review" });
+    const text = out.raw.toString("latin1");
+    const head = text.slice(0, text.indexOf("\n\n"));
+    expect(head).not.toContain("\r");
+    expect(header(out.raw, "subject")).toBe("hi there");
+    expect(header(out.raw, "reply-to")).toBe("Team <team@example.com> X: y");
+  });
+
+  it("flattens folded Reply-To and Subject values onto one header line", () => {
+    const raw = "Reply-To: Team\r\n <team@example.com>\r\nSubject: hello\r\n world\r\nTo: ops@shrincs.review\r\n\r\nbody";
+    const out = rewriteForForward(Buffer.from(raw, "latin1"), { forwardFrom: FROM, via: "via shrincs.review", subjectPrefix: "[list] " });
+    expect(out.replyTo).toBe("Team <team@example.com>");
+    expect(header(out.raw, "reply-to")).toBe("Team <team@example.com>");
+    expect(header(out.raw, "subject")).toBe("[list] hello world");
+    const text = out.raw.toString("latin1");
+    const head = text.slice(0, text.indexOf("\r\n\r\n"));
+    expect(head.split("\r\n").filter((line) => line.startsWith("Reply-To:") || line.startsWith("Subject:"))).toEqual([
+      "Reply-To: Team <team@example.com>",
+      "Subject: [list] hello world",
+    ]);
+  });
 });
 
 describe("mail-forwarder: notices instead of the original", () => {

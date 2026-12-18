@@ -40,16 +40,18 @@ try:
     job = json.loads(raw.decode("utf-8"))
     jtype = job.get("job_type", "harness-untrusted")
     dirs = job["evidence_dirs"]
+    obj = job.get("object_id")
     ok = (
         isinstance(jtype, str)
         and jtype in ALLOWED_TYPES
         and isinstance(dirs, list)
         and len(dirs) <= 50
         and all(isinstance(d, str) and re.fullmatch(r"findings/FND-[0-9]{1,9}/evidence", d) for d in dirs)
+        and (obj is None or (isinstance(obj, str) and re.fullmatch(r"[A-Z]+-[A-Za-z0-9-]{1,56}", obj) is not None))
     )
     if not ok or job.get("schema") != "shrincs-job-1":
         sys.exit(4)
-    print(jtype)
+    print(f"{jtype}\t{obj or ''}")
     for d in dirs:
         print(d)
 except Exception:
@@ -63,8 +65,13 @@ fi
 # Load before any contributor code runs (untrusted code could rewrite files under /tmp).
 mapfile -t META_LINES <"$META_FILE"
 rm -f -- "$META_FILE"
-JOB_TYPE="${META_LINES[0]:-harness-untrusted}"
+META_HEAD="${META_LINES[0]:-harness-untrusted}"
+IFS=$'\t' read -r JOB_TYPE JOB_OBJECT_ID <<<"$META_HEAD"
 EVIDENCE_DIRS=("${META_LINES[@]:1}")
+TARGET_OBJECT_ID="${JOB_OBJECT_ID:-${SHRINCS_OBJECT_ID:-}}"
+if [ -n "$TARGET_OBJECT_ID" ]; then
+  export SHRINCS_OBJECT_ID="$TARGET_OBJECT_ID"
+fi
 
 # 2. Unpack inside the container only, onto the bounded work volume.
 if ! mkdir -p -- "$SRC"; then
@@ -239,6 +246,25 @@ case "$JOB_TYPE" in
     ;;
 
   crosstest)
+    # Bind crosstest to TVS vector sets only: adapters are not executed by this harness.
+    case "$TARGET_OBJECT_ID" in
+      ADP-*)
+        echo "shrincs-harness: skipped (crosstest does not execute adapters; object=$TARGET_OBJECT_ID)"
+        exit 6
+        ;;
+      TVS-*)
+        if [[ ! "$TARGET_OBJECT_ID" =~ ^TVS-[0-9]+$ ]]; then
+          echo "shrincs-harness: invalid crosstest target $TARGET_OBJECT_ID"
+          exit 5
+        fi
+        ;;
+      "")
+        ;;
+      *)
+        echo "shrincs-harness: crosstest target $TARGET_OBJECT_ID is not a TVS vector set"
+        exit 5
+        ;;
+    esac
     # Run the platform-baked verification script from the read-only /harness mount (never from the untrusted PR tree).
     RUNNER="$HARNESS_DIR/run_tvs.py"
     [ -f "$RUNNER" ] || { echo "shrincs-harness: missing read-only harness script $RUNNER"; exit 3; }
@@ -246,6 +272,22 @@ case "$JOB_TYPE" in
     for d in "$SRC"/crosstest/vectors/TVS-*; do
       [ -d "$d" ] && [ -f "$d/vectors.jsonl" ] && TARGETS+=("$d")
     done
+    if [[ "$TARGET_OBJECT_ID" =~ ^TVS-[0-9]+$ ]]; then
+      TARGET_DIR="$SRC/crosstest/vectors/$TARGET_OBJECT_ID"
+      if [ ! -d "$TARGET_DIR" ] || [ ! -f "$TARGET_DIR/vectors.jsonl" ]; then
+        echo "shrincs-harness: target $TARGET_OBJECT_ID has no vectors.jsonl"
+        exit 5
+      fi
+      FOUND=0
+      for d in "${TARGETS[@]}"; do
+        if [ "$d" = "$TARGET_DIR" ]; then FOUND=1; fi
+      done
+      if [ "$FOUND" -ne 1 ]; then
+        echo "shrincs-harness: target $TARGET_OBJECT_ID is not an executable vector directory"
+        exit 5
+      fi
+      TARGETS=("$TARGET_DIR")
+    fi
     if [ "${#TARGETS[@]}" -eq 0 ]; then
       echo "shrincs-harness: no TVS-* vector directories found"
       exit 5

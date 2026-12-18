@@ -198,7 +198,10 @@ function supersedesTargets(data: Record<string, unknown>): string {
   return JSON.stringify(targets.sort());
 }
 
-const FOREIGN_FROZEN_FIELDS = ["kind", "follow_ups", "stratum", "promoted_to_finding", "subject", "task", "lease"] as const;
+const FOREIGN_FROZEN_FIELDS = [
+  "kind", "follow_ups", "stratum", "promoted_to_finding", "subject", "task", "lease",
+  "statement_ref", "assumptions", "kernel_type_hash", "system", "model_scope", "origin",
+] as const;
 
 const LEASE_FREE_KINDS = new Set(["withdrawal", "amendment", "proposal", "maintainer", "orchestrator"]);
 
@@ -287,6 +290,7 @@ function inspectGuardrails(
 
 function checkRecordOwnershipAndImmutability(
   input: GateInput,
+  policy: Policy,
   kind: string | undefined,
   findingId: string | undefined,
   isRecordPr: boolean,
@@ -306,6 +310,21 @@ function checkRecordOwnershipAndImmutability(
         level: "error",
       });
     }
+  }
+
+  // 1b. Modifying an existing proof source file requires a maintainer or independent approval.
+  const independentApprovals = input.approvals.filter((a) => a.user_id !== authorId && !a.involved);
+  const peerTiers = policy.tiers.launch_open_tiers === true ? LAUNCH_APPROVER_TIERS : APPROVER_TIERS;
+  const proofEditApproved = independentApprovals.some((a) => a.maintainer)
+    || independentApprovals.filter((a) => peerTiers.has(a.tier)).length >= 2;
+  for (const f of input.files) {
+    if (f.status !== "modified" || !/^proofs\/(?:lean\/review|rocq)\//.test(f.path) || proofEditApproved) continue;
+    out.push({
+      path: f.path,
+      rule: "gate.foreign-proof-edit",
+      message: "modifying an existing proof source file requires a maintainer or independent approval",
+      level: "error",
+    });
   }
 
   // 2. Newly added records on future PRs must carry `authors[0] === pr.author_id` and a fresh `created` date.
@@ -387,6 +406,14 @@ function checkRecordOwnershipAndImmutability(
         path: f.path,
         rule: "gate.maintainer-task-fields",
         message: "only a maintainer may set scope_author_maintainer or a fixed points_basis, or edit a maintainer-scoped task",
+        level: "error",
+      });
+    }
+    if (head.scope_author_maintainer === true && base?.scope_author_maintainer !== true) {
+      out.push({
+        path: f.path,
+        rule: "gate.maintainer-flag-only",
+        message: "only a maintainer may set scope_author_maintainer: true",
         level: "error",
       });
     }
@@ -516,6 +543,20 @@ function checkRecordOwnershipAndImmutability(
             level: "error",
           });
         }
+        // Graveyard records keep their task/lease binding (and a task-referencing subject) fixed on modification.
+        if (/^graveyard\/[^/]+\.md$/.test(f.path)) {
+          const frozen = ["task", "lease"];
+          if (/^TASK-/.test(String(baseData.subject ?? "")) || /^TASK-/.test(String(headData.subject ?? ""))) frozen.push("subject");
+          const changed = frozen.filter((k) => JSON.stringify(headData[k] ?? null) !== JSON.stringify(baseData[k] ?? null));
+          if (changed.length > 0) {
+            out.push({
+              path: f.path,
+              rule: "gate.immutable-metadata",
+              message: `modified graveyard records may not alter ${changed.join(", ")}`,
+              level: "error",
+            });
+          }
+        }
         // Deprecating a record reverses its authors' points; only one of its authors (or a maintainer) may do it.
         if (headData.deprecated && !baseData.deprecated && !baseAuthors.includes(authorId)) {
           out.push({
@@ -620,7 +661,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     ...r.issues,
     ...checkFollowUpCap(input.contents, policy),
     ...checkFollowUpCreated(input.contents, input.files, input.now ?? new Date().toISOString()),
-    ...checkFindingMissionScope(input.contents, input.files, policy, { branch: r.branch }),
+    ...checkFindingMissionScope(input.contents, input.files, policy, { branch: r.branch, baseContents: input.baseContents }),
     ...bugCreditChanges(input),
     ...input.treeIssues,
   ].filter((i) => i.level === "error");
@@ -650,7 +691,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     && input.pr.author_id > 0 && String(input.pr.author_id) === input.orchestratorBotUserId;
   const isRecordPr = !r.platform && kind !== "maintainer";
 
-  for (const e of checkRecordOwnershipAndImmutability(input, kind, r.branch?.finding, isRecordPr)) {
+  for (const e of checkRecordOwnershipAndImmutability(input, policy, kind, r.branch?.finding, isRecordPr)) {
     errors.push(e);
     reasons.add(reasonFor(e.rule));
   }

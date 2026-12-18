@@ -66,8 +66,10 @@ fn normalize_check_url(raw: Option<&Value>) -> Res<Option<String>> {
 
 /// Ingest a signed `execution.attested` internal event from `result-collector`.
 /// Idempotent by `delivery_key` and `(object, content_hash, job_type)`.
+/// Job type and subject must match: `harness-untrusted` binds to `FND-*` evidence jobs and `crosstest` binds to
+/// `TVS-*` vector sets (adapters are not executed by the crosstest harness).
 /// In `runner_fleet_mode == "live"`, passing `lean-build`/`rocq-build` attestations matching the designated hash
-/// auto-call `prover_verified`, and passing `crosstest` attestations trigger re-settlement for `TVS-*`/`ADP-*`.
+/// auto-call `prover_verified`, and passing `crosstest` attestations trigger re-settlement for `TVS-*`.
 pub fn record_execution_attestation(ctx: &Ctx, ev: &Object, request_id: &str) -> Res<Value> {
     static OBJECT_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z]+-[A-Za-z0-9-]{1,56}$").unwrap());
     static HASH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{40,64}$").unwrap());
@@ -85,6 +87,14 @@ pub fn record_execution_attestation(ctx: &Ctx, ev: &Object, request_id: &str) ->
     let job_type = trimmed("job_type").to_owned();
     if !ATTESTATION_JOB_TYPES.contains(&job_type.as_str()) {
         return invalid("job_type");
+    }
+    let subject_matches_job = match job_type.as_str() {
+        "harness-untrusted" => object.starts_with("FND-"),
+        "crosstest" => object.starts_with("TVS-"),
+        _ => true,
+    };
+    if !subject_matches_job {
+        return invalid("object");
     }
     let status = trimmed("status").to_owned();
     if !ATTESTATION_STATUSES.contains(&status.as_str()) {

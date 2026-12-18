@@ -4,7 +4,7 @@ use crate::attestations::{all_execution_attestations, replay_execution_attestati
 use crate::mirror_feedback::mirror_snapshot_data;
 use crate::{
     audit::{AuditRow, all_audit, audit_tail, verify_chain}, autoreview::{all_designations, replay_auto_review},
-    checker::{loader::read_content, follow_ups::{FollowUpLeads, follow_up_leads, follow_up_views}, minisign::{MinisignKey, effective_keyring, minisign_verify_keyring, protocol_date}, model::{RecordFile, RepoContent}},
+    checker::{envelope::{envelope, new_boundary}, loader::read_content, follow_ups::{FollowUpLeads, follow_up_leads, follow_up_views}, minisign::{MinisignKey, effective_keyring, minisign_verify_keyring, protocol_date}, model::{RecordFile, RepoContent}, text::neutralize},
     context::Ctx, controls::{mode, pauses}, db::{Args, FromRow, bind, number}, graveyard_mission::{MISALIGNMENT_SUFFIX, replay_graveyard_mission_audit, restore_misalignment_task},
     guardrail::guardrail_stats, implementers::{FOCUS_SUFFIX, FOCUS_SYNTHESIS_SUFFIX, QUESTION_OP, QUESTION_SUFFIX, SECOND_LOOK_SUFFIX, restore_ask_task, restore_focus_synthesis_task, restore_second_look, snapshot_section}, js::{self, Utf8}, leases::{LeaseRow, lease_fields},
     ledger_reads::read_ledger_entries, people::{PersonRow, public_person}, questions::{QUEUE_OP, REVIEW_OP, question_views},
@@ -231,6 +231,10 @@ impl FromRow for PublicLease {
     }
 }
 
+fn is_compact_token(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 32 && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// The public projection of leases, in order of their ID, with their reserved IDs, submissions and notes. The detail (`Id`) has
 /// an empty list of notes: it does not read them.
 pub fn read_leases(ctx: &Ctx, selection: LeaseSelection) -> Res<Vec<Value>> {
@@ -272,7 +276,17 @@ pub fn read_leases(ctx: &Ctx, selection: LeaseSelection) -> Res<Vec<Value>> {
             LeaseSelection::RecentSince(_) => ("lease IN (SELECT id FROM leases WHERE state = 'active')".to_owned(), crate::db::params_from_iter(vec![])),
             _ => (selected, p),
         };
-        for (lease, kind, at, content) in ctx.db.all::<(String, String, String, String)>(&format!("SELECT lease, type, at, content FROM notes WHERE {selected} ORDER BY lease, seq"), p)? {
+        let mut boundary: Option<String> = None;
+        for (lease, kind, at, content, seq, author) in ctx.db.all::<(String, String, String, String, i64, i64)>(
+            &format!("SELECT lease, type, at, content, seq, author FROM notes WHERE {selected} ORDER BY lease, seq"), p,
+        )? {
+            let clean = neutralize(&content);
+            let content = if clean != content || !is_compact_token(&clean) {
+                let boundary = boundary.get_or_insert_with(|| new_boundary(ctx));
+                envelope(ctx, &clean, &format!("{lease}#note-{seq}"), Some(author), Some(boundary.as_str()))
+            } else {
+                Value::String(clean)
+            };
             notes.entry(lease).or_default().push(json!({ "type": kind, "at": at, "content": content }));
         }
     }

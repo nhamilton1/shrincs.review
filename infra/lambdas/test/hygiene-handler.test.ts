@@ -581,7 +581,7 @@ describe("hygiene verifies the form lease of a review branch", () => {
   const PATH = `findings/FND-000010/reviews/${REV}.md`;
   const TICK = "- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n";
   const form = (lease: string) => "## Record\n\n```\ntask: TASK-000132\nlease: " + lease + "\nfinding: none\nreview: " + REV + "\nsubject: FND-000010\n```\n\n" + TICK;
-  const OK = { valid: true, reason: "ok", in_grace: false, kind: "finding-review", reserved_ids: [REV] };
+  const OK = { valid: true, reason: "ok", in_grace: false, kind: "finding-review", reserved_ids: [REV], subject: "FND-000010", subject_round: 1 };
   function reviewPr(lease: string, verifyLease: TaskApiPort["verifyLease"] = async () => OK) {
     const asked: { lease: string; holder: number; finding?: string }[] = [];
     const f = fake({
@@ -589,7 +589,7 @@ describe("hygiene verifies the form lease of a review branch", () => {
       gh: {
         listCommits: async () => [{ sha: "c".repeat(40), message: `${REV} review of FND-000010: valid\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n` }],
         listFiles: async () => [{ path: PATH, status: "added", bytes: 300 }],
-        readFile: async () => "A plain review.",
+        readFile: async () => `---\nid: "${REV}"\nsubject: FND-000010\nreview_round: 1\n---\nA plain review.\n`,
       },
       api: { verifyLease: async (q) => (asked.push(q), verifyLease(q)) },
     });
@@ -637,7 +637,7 @@ describe("hygiene verifies the form lease of a review branch", () => {
       gh: {
         listCommits: async () => [{ sha: "c".repeat(40), message: `${REV} review of FND-000010: valid\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n` }],
         listFiles: async () => [{ path: PATH, status: "added", bytes: 300 }],
-        readFile: async (_sha, path) => (path === PATH ? `---\nid: "${REV}"\nlease: "LSE-000266"\n---\nA plain review.\n` : undefined),
+        readFile: async (_sha, path) => (path === PATH ? `---\nid: "${REV}"\nsubject: FND-000010\nreview_round: 1\nlease: "LSE-000266"\n---\nA plain review.\n` : undefined),
       },
       api: { verifyLease: async (q) => (asked.push(q), OK) },
     });
@@ -675,6 +675,13 @@ describe("hygiene verifies the form lease of a review branch", () => {
     expect(calls.closed).toEqual([]);
     expect(calls.labels[0]).toMatchObject({ add: expect.arrayContaining(["hygiene:lease-unverified"]) });
   });
+  it("closes with no-lease when a review-producing lease has no subject to bind its review to", async () => {
+    for (const subject of [undefined, null, ""] as const) {
+      const { deps, calls } = reviewPr("LSE-000266", async () => ({ ...OK, subject }) as never);
+      await handleHygiene(ev(), deps);
+      expect(calls.closed).toEqual([[5, "no-lease"]]);
+    }
+  });
 });
 
 describe("an object review in its template's form passes the gate (issue 754)", () => {
@@ -684,7 +691,7 @@ describe("an object review in its template's form passes the gate (issue 754)", 
   const SUBJ = "SPC-checksigmux-0xc2";
   const TEMPLATE_TICK = "- [x] No writes outside the `shrincsnet` organisation: for this work, neither I nor my agent created anything outside the `shrincsnet` GitHub organisation.\n";
   const body = (tick: string) => `### Review\n- id: ${REV}\n- subject: ${SUBJ}\n- subject_blob_sha: ${"4".repeat(40)}\n- review_round: 1\n- lease: LSE-000604\n- verdict: valid\n- reasoning: checked.\n\n### Agent declaration\n- tool: Grok Bot\n- model: Grok Bot\n\n### Hard rule (required; protocol F4 and 6.5)\n${tick}`;
-  const OK = { valid: true, reason: "ok", in_grace: false, kind: "object-review", reserved_ids: [REV] };
+  const OK = { valid: true, reason: "ok", in_grace: false, kind: "object-review", reserved_ids: [REV], subject: SUBJ, subject_round: 1 };
   function objectReview(branch: string, title: string, task: string, tick = TEMPLATE_TICK) {
     const asked: { lease: string; holder: number; finding?: string }[] = [];
     const f = fake({
@@ -692,7 +699,7 @@ describe("an object review in its template's form passes the gate (issue 754)", 
       gh: {
         listCommits: async () => [{ sha: "c".repeat(40), message: `${title}\n\nAgent: Grok Bot/Grok Bot\nTask: ${task}\nSigned-off-by: N <149037656+Nobyar@users.noreply.github.com>\n` }],
         listFiles: async () => [{ path: `reviews/${REV}.md`, status: "added", bytes: 300 }],
-        readFile: async () => "A plain review.",
+        readFile: async () => `---\nid: "${REV}"\nsubject: ${SUBJ}\nreview_round: 1\n---\nA plain review.\n`,
       },
       api: { verifyLease: async (q) => (asked.push(q), OK) },
     });

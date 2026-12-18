@@ -825,7 +825,14 @@ pub fn verify_lease(ctx: &Ctx, lease: Option<&str>, holder: Option<&str>, findin
     } else {
         "ok".into()
     };
-    let (subject, round) = ctx.db.get::<(Option<String>, Option<i64>)>("SELECT subject, subject_round FROM tasks WHERE id = ?", [&l.task])?.unwrap_or_default();
+    let (mut subject, round, targets) = ctx.db
+        .get::<(Option<String>, Option<i64>, String)>("SELECT subject, subject_round, targets FROM tasks WHERE id = ?", [&l.task])?
+        .unwrap_or((None, None, "[]".into()));
+    if subject.is_none() && matches!(l.kind.as_str(), "reproduce" | "finding-review" | "object-review" | "statement-check") {
+        subject = crate::util::strings(Some(&crate::util::parse_json(Some(&targets))))
+            .into_iter()
+            .find(|t| ["FND-", "PRF-", "TVS-", "ADP-", "EXP-"].iter().any(|p| t.starts_with(p)));
+    }
     Ok(json!({
         "lease": l.id, "valid": reason == "ok", "reason": reason, "state": l.state, "in_grace": grace, "holder": l.holder, "holder_tier": person.map_or("T0".into(), |p| p.0),
         "kind": l.kind, "task": l.task, "reserved_ids": reserved,

@@ -69,6 +69,20 @@ describe("notification lint (REQ-1218)", () => {
     // A real mention after a CRLF fence still reports its own line number.
     expect(lintNotifications("```\r\nx\r\n```\r\n@bob", "PR body")[0]?.message).toMatch(/^line 4:/);
   });
+  it("treats a backslash-escaped backtick as a literal character, not a code span opener", () => {
+    expect(notify("escaped \\`@alice\\` stays literal")).toEqual(["notify.mention"]);
+    expect(notify("escaped \\\\\\`@alice\\` stays literal")).toEqual(["notify.mention"]);
+    expect(notify("normal `@alice` is masked")).toEqual([]);
+    expect(maskCode("\\\\`@alice`")).toBe("\\\\" + " ".repeat(8));
+  });
+  it("ends an open code span at CommonMark block-interrupting lines", () => {
+    expect(notify("an unmatched ` tick\n---\n@alice see this\nand a later ` tick")).toEqual(["notify.mention"]);
+    expect(notify("an unmatched ` tick\n***\n@alice see this\nand a later ` tick")).toEqual(["notify.mention"]);
+    expect(notify("an unmatched ` tick\n<!-- note -->\n@alice see this\nand a later ` tick")).toEqual(["notify.mention"]);
+  });
+  it("does not open a fenced code block on a fence line inside an HTML comment", () => {
+    expect(notify("<!--\n```\n@alice\n```\n-->\n@bob")).toEqual(["notify.mention", "notify.mention"]);
+  });
   it("a line of only spaces or tabs ends a code span, as a blank line does in CommonMark", () => {
     expect(notify("an unmatched ` tick\n  \n@alice see this\nand a later ` tick")).toEqual(["notify.mention"]);
     expect(notify("an unmatched ` tick\n\t\n@alice see this\nand a later ` tick")).toEqual(["notify.mention"]);

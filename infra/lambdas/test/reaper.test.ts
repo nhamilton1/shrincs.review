@@ -202,6 +202,31 @@ describe("reaper", () => {
     expect(calls.collector).toEqual([{ instance_id: iid(3), outcome: "failure", reason: "cap-exceeded" }]);
   });
 
+  it("skips orphan termination when the job scan is truncated (a live job past the cap is not an orphan)", async () => {
+    const { r, jobs, calls, deps } = await setup([{}, {}], [inst(1, "running", "2026-12-10T11:00:00Z"), inst(2, "running", "2026-12-10T11:00:00Z")]);
+    const scan = jobs.scanJobs.bind(jobs);
+    const logs: string[] = [];
+    deps.log = (m) => void logs.push(m);
+    Object.assign(jobs, {
+      scanJobsWithStatus: async () => ({ jobs: (await scan()).slice(0, 1), truncated: true }),
+    });
+    expect(await r.handle(sched)).toEqual([]);
+    expect(calls.terminated).toEqual([]);
+    expect(calls.collector).toEqual([]);
+    expect(calls.metrics).toEqual([2]);
+    expect(logs).toContain("reaper: job scan truncated; skipping orphan termination");
+  });
+
+  it("terminates orphans when the job scan reports completion", async () => {
+    const { r, jobs, calls } = await setup([{}], [inst(1, "running", "2026-12-10T11:00:00Z"), inst(2, "running", "2026-12-10T11:00:00Z")]);
+    const scan = jobs.scanJobs.bind(jobs);
+    Object.assign(jobs, {
+      scanJobsWithStatus: async () => ({ jobs: await scan(), truncated: false }),
+    });
+    expect(await r.handle(sched)).toEqual([`orphan:${iid(2)}`]);
+    expect(calls.terminated).toEqual([iid(2)]);
+  });
+
   it("ignores malformed instance IDs and unknown instances", async () => {
     const { r } = await setup([], []);
     expect(await r.handle({ "detail-type": "EC2 Spot Instance Interruption Warning", detail: { "instance-id": "x; rm" } })).toEqual(["ignored"]);

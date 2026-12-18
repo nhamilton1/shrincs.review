@@ -70,7 +70,17 @@ if ! getent passwd "$SVC_USER" >/dev/null; then
   log "creating system user $SVC_USER"
   useradd --system --user-group --home-dir "$DATA_DIR" --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
 fi
-install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA_DIR" "$DATA_DIR/export" "$DATA_DIR/tmp"
+# Require real directories: reject symlinks before creating or traversing them.
+for d in "$DATA_DIR" "$DATA_DIR/export" "$DATA_DIR/tmp"; do
+  if [ -L "$d" ]; then die "$d must not be a symlink"; fi
+done
+if [ -e "$DATA_DIR" ] && [ ! -d "$DATA_DIR" ]; then die "$DATA_DIR must be a directory"; fi
+install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA_DIR"
+for d in "$DATA_DIR/export" "$DATA_DIR/tmp"; do
+  if [ -L "$d" ]; then die "$d must not be a symlink"; fi
+  if [ -e "$d" ] && [ ! -d "$d" ]; then die "$d must be a directory"; fi
+  install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$d"
+done
 install -d -o root -g "$SVC_USER" -m 0750 "$(dirname "$ENV_FILE")"
 chown root:"$SVC_USER" "$ENV_FILE"
 chmod 0640 "$ENV_FILE"
@@ -112,6 +122,7 @@ mv -f "$LS_CONF.tmp" "$LS_CONF"
 # A new instance (launch-time replacement, rebuild after loss) starts with an empty data dir. If a replica exists,
 # restore it before the API starts, so the API never creates a fresh database over existing history.
 # UNVERIFIED: flag names follow Litestream 0.3 (`restore -if-db-not-exists -if-replica-exists`).
+if [ -L "${CFG[DB_PATH]}" ]; then die "${CFG[DB_PATH]} must not be a symlink"; fi
 if [ ! -e "${CFG[DB_PATH]}" ] && [ "${SHRINCS_SKIP_RESTORE:-0}" != 1 ]; then
   log "no database at ${CFG[DB_PATH]}; restoring from s3://${CFG[BACKUP_BUCKET]}/backups/web-wal if a replica exists"
   # S3 direct via the gateway endpoint: no proxy variables, regional endpoint, NO_PROXY from api.env.
@@ -120,8 +131,9 @@ if [ ! -e "${CFG[DB_PATH]}" ] && [ "${SHRINCS_SKIP_RESTORE:-0}" != 1 ]; then
     AWS_REGION="${CFG[AWS_REGION]}" AWS_S3_US_EAST_1_REGIONAL_ENDPOINT=regional NO_PROXY="${CFG[NO_PROXY]}" no_proxy="${CFG[NO_PROXY]}" \
     "$DEST/bin/litestream" restore -config "$LS_CONF" -if-db-not-exists -if-replica-exists "${CFG[DB_PATH]}" \
     || die "litestream restore failed; refusing to start with an empty database (set SHRINCS_SKIP_RESTORE=1 only for a deliberate fresh start)"
+  if [ -L "${CFG[DB_PATH]}" ]; then die "${CFG[DB_PATH]} must not be a symlink"; fi
   if [ -e "${CFG[DB_PATH]}" ]; then
-    chown "$SVC_USER":"$SVC_USER" "${CFG[DB_PATH]}"
+    chown -h "$SVC_USER":"$SVC_USER" "${CFG[DB_PATH]}"
     chmod 0600 "${CFG[DB_PATH]}"
     log "restored ${CFG[DB_PATH]} from the replica"
   else

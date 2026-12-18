@@ -24,9 +24,9 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { signInternal } from "../../checker/src/internal-hmac.ts";
 import {
   MIRROR_LABELS,
@@ -63,6 +63,7 @@ import { enrichFindingsWithPaths, runMirrorTriage } from "../../infra/mirror-pat
 import type { ProposalPlan, ScreenedFindingEntry, TriageBucket, VerifiedProposal } from "../../infra/mirror-patcher/src/types.ts";
 import {
   collectAcceptedFindingsFromSnapshot,
+  isMirrorBotAuthor,
   loadActivePins,
   type PublicSnapshotData,
 } from "../../infra/mirror-worker/src/runtime.ts";
@@ -279,6 +280,7 @@ export interface MirrorGitHubItem {
   labels: string[];
   findingIds: string[];
   proposalSlug: string | null;
+  authoredByMirrorBot: boolean;
 }
 
 export interface RawMirrorIssueItem {
@@ -312,7 +314,6 @@ export function filterTrustedOpenMirrorItems(
   const allowedBots = new Set(botLogins.map((b) => b.trim().toLowerCase()));
   const expectedRepo = mirrorRepo.trim().toLowerCase();
   const out: MirrorGitHubItem[] = [];
-
   for (const i of issues) {
     const author = i.user?.login?.trim().toLowerCase() ?? "";
     if (!author || !allowedBots.has(author)) continue;
@@ -332,6 +333,7 @@ export function filterTrustedOpenMirrorItems(
     const findingIds = extractMirrorFindingIds(body);
     const slugMatch = /<!--\s*shrincs-proposal-slug:\s*([^\s]+)\s*-->/i.exec(body);
     const labels = (i.labels ?? []).map((l) => (typeof l === "string" ? l : l.name ?? "")).filter(Boolean);
+    const authoredByMirrorBot = allowedBots.has(author) || isMirrorBotAuthor(i.user?.login);
     out.push({
       number: i.number,
       title: i.title,
@@ -342,6 +344,7 @@ export function filterTrustedOpenMirrorItems(
       labels,
       findingIds,
       proposalSlug: slugMatch ? slugMatch[1]! : null,
+      authoredByMirrorBot,
     });
   }
   return out;
@@ -539,6 +542,43 @@ function listProposalBranchFiles(mirrorCloneDir: string, verified: VerifiedPropo
   }
 }
 
+/** Write a file inside a clone only after confirming every path component is a non-symlink within rootDir. */
+export function writeSafeCloneFile(rootDir: string, relPath: string, content: string): void {
+  if (typeof relPath !== "string" || relPath.length === 0) {
+    throw new Error("mirror file path must be non-empty");
+  }
+  if (relPath.includes("\0")) {
+    throw new Error("mirror file path must not contain NUL bytes");
+  }
+  if (isAbsolute(relPath)) {
+    throw new Error(`mirror file path must be relative: ${relPath}`);
+  }
+  const parts = relPath.split("/");
+  if (parts.length === 0 || parts.some((p) => p === "" || p === "." || p === "..")) {
+    throw new Error(`mirror file path contains an unsafe segment: ${relPath}`);
+  }
+  const root = resolve(rootDir);
+  let current = root;
+  for (const part of parts) {
+    current = join(current, part);
+    let st;
+    try {
+      st = lstatSync(current);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`mirror file path traverses a symlink: ${relPath}`);
+    }
+  }
+  if (current !== root && !current.startsWith(root + sep)) {
+    throw new Error(`mirror file path escapes clone root: ${relPath}`);
+  }
+  mkdirSync(dirname(current), { recursive: true });
+  writeFileSync(current, content, "utf8");
+}
+
 function pushDossierBranch(mirrorRepo: string, mirrorCloneDir: string, files: Record<string, string>): void {
   const scratch = mkdtempSync(join(tmpdir(), "shrincs-dossier-"));
   chmodSync(scratch, 0o700);
@@ -546,9 +586,7 @@ function pushDossierBranch(mirrorRepo: string, mirrorCloneDir: string, files: Re
     runGit(["clone", "--quiet", "--no-hardlinks", mirrorCloneDir, scratch], tmpdir());
     runGit(["checkout", "--quiet", "-B", "review-dossier", "main"], scratch);
     for (const [rel, content] of Object.entries(files)) {
-      const abs = join(scratch, rel);
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, content, "utf8");
+      writeSafeCloneFile(scratch, rel, content);
     }
     runGit(["add", "review"], scratch);
     runGit(["commit", "--quiet", "-m", "Update review-dossier screening index, decisions, and validation"], scratch);
@@ -584,9 +622,7 @@ function pushEvidenceBundle(
       runGit(["checkout", "--quiet", "-B", "review-evidence", "main"], scratch);
     }
     for (const [rel, content] of Object.entries(files)) {
-      const abs = join(scratch, rel);
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, content, "utf8");
+      writeSafeCloneFile(scratch, rel, content);
     }
     runGit(["add", "review"], scratch);
     runGit(["commit", "--quiet", "--allow-empty", "-m", "Publish review evidence bundle"], scratch);
@@ -669,6 +705,7 @@ async function processMirror(opts: {
   const rawIssuesByFindingId = new Map<string, MirrorGitHubItem>();
 
   for (const item of openItems) {
+    if (!item.authoredByMirrorBot) continue;
     if (item.proposalSlug) existingSlugs.add(item.proposalSlug.replace(/^(?:proposal|decision)\//, ""));
     const isCuratedDecision = !item.isPr && (item.labels.includes("type: design-decision") || item.proposalSlug?.startsWith("decision/"));
     if (item.isPr) {
@@ -1444,7 +1481,10 @@ async function main(): Promise<void> {
   }
 }
 
-if (import.meta.main) {
+if (
+  import.meta.main ||
+  (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(import.meta.filename))
+) {
   main().catch((err) => {
     console.error(err);
     process.exit(1);

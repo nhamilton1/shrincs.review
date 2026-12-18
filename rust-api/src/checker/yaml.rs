@@ -279,6 +279,37 @@ struct Disguise {
     escapes: HashMap<char, (String, String)>,
 }
 
+/// The code points in the stand-in ranges that `\uXXXX` and `\UXXXXXXXX` escapes in `text` denote.
+fn escaped_stand_ins(text: &str) -> HashSet<u32> {
+    let b = text.as_bytes();
+    let mut out = HashSet::new();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] == b'\\' {
+            let width = match b[i + 1] { b'u' => 4, b'U' => 8, _ => 0 };
+            let end = i + 2 + width;
+            if width != 0 && end <= b.len() && b[i + 2..end].iter().all(u8::is_ascii_hexdigit) {
+                let mut value = 0u32;
+                for &d in &b[i + 2..end] {
+                    let digit = match d {
+                        b'0'..=b'9' => u32::from(d - b'0'),
+                        b'a'..=b'f' => u32::from(d - b'a' + 10),
+                        _ => u32::from(d - b'A' + 10),
+                    };
+                    value = value << 4 | digit;
+                }
+                if (0xe000..=0xf8ff).contains(&value) || (0xf0000..=0xffffd).contains(&value) {
+                    out.insert(value);
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 impl Disguise {
     fn new(text: &str) -> (Cow<'_, str>, Disguise) {
         static PAIR: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(concat!(
@@ -288,16 +319,18 @@ impl Disguise {
             r"|\\U(0010[fF][89a-fA-F][0-9a-fA-F]{2})",
         )).unwrap());
         let (mut text, mut d) = (Cow::Borrowed(text), Disguise::default());
+        // Code points written as escapes decode into the stand-in ranges too, so they are not free.
+        let escaped = if text.contains('\\') { escaped_stand_ins(&text) } else { HashSet::new() };
         let mut free = '\u{e000}'..='\u{f8ff}';
         for c in ['\u{85}', '\u{2028}', '\u{2029}'] {
-            if text.contains(c) && let Some(stand_in) = free.find(|f| !text.contains(*f)) {
+            if text.contains(c) && let Some(stand_in) = free.find(|f| !text.contains(*f) && !escaped.contains(&u32::from(*f))) {
                 text = Cow::Owned(text.replace(c, &stand_in.to_string()));
                 d.breaks.push((stand_in, c));
             }
         }
         if (text.contains("\\u") || text.contains("\\U")) && PAIR.is_match(&text) {
             let used: HashSet<char> = text.chars().filter(|c| *c >= '\u{f0000}').collect();
-            let mut free = ('\u{f0000}'..='\u{ffffd}').filter(|c| !used.contains(c));
+            let mut free = ('\u{f0000}'..='\u{ffffd}').filter(|c| !used.contains(c) && !escaped.contains(&u32::from(*c)));
             let mut known: HashMap<String, char> = HashMap::new();
             text = Cow::Owned(PAIR.replace_all(&text, |m: &regex::Captures| {
                 let code = |s: &str| u32::from_str_radix(s, 16).unwrap();
@@ -463,6 +496,23 @@ mod tests {
         }
         assert_eq!(js::stringify(&parse("a: \"\\uD83D\\uDE00\"\nb: |\n  \\ud83d\\ude00\n").unwrap()), r#"{"a":"😀","b":"\\ud83d\\ude00\n"}"#);
         assert_eq!(parse(r#"{"\ud83d\ude00": 1, b: 1, b: 2}"#).unwrap_err(), "Map keys must be unique at line 1, column 27:\n\n{\"\\ud83d\\ude00\": 1, b: 1, b: 2}\n                          ^\n");
+    }
+
+    /// Stand-ins avoid code points that escapes in the text decode to.
+    #[test]
+    fn escaped_stand_ins_do_not_collide() {
+        let text = "front: a\u{85}b\n\"x\\uE000\": 1\n\"x\\u0085\": 2\n";
+        let v = parse(text).unwrap();
+        let o = v.as_object().unwrap();
+        assert_eq!(o.len(), 3);
+        assert_eq!(o.get("front").and_then(Value::as_str), Some("a\u{85}b"));
+        assert_eq!(o.get("x\u{e000}").and_then(Value::as_u64), Some(1));
+        assert_eq!(o.get("x\u{85}").and_then(Value::as_u64), Some(2));
+
+        let v = parse(r#"k: ["\uD83D", "\U000F0000"]"#).unwrap();
+        let a = v["k"].as_array().unwrap();
+        assert_eq!(a[0].as_str(), Some("\u{10f83d}"));
+        assert_eq!(a[1].as_str(), Some("\u{f0000}"));
     }
 
     #[test]
