@@ -15,8 +15,10 @@ import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import {
   DesignationsCache,
+  DOWNLOAD_RETRY_DELAYS_MS,
   HeadTrees,
   LEASE_RETRY_WAITS_MS,
+  downloadArchiveWithRetryEffect,
   MergeResultPendingError,
   POST_NETWORK_RETRIES,
   PeopleCache,
@@ -35,7 +37,7 @@ import {
   validateMergeTreeEffect,
   type TrustedConfig,
 } from "../hygiene/adapters.ts";
-import { BudgetExhaustedError, RateLimitedError, type GitHubClient } from "../lib/github.ts";
+import { BudgetExhaustedError, GitHubError, RateLimitedError, type GitHubClient } from "../lib/github.ts";
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 
@@ -272,6 +274,52 @@ describe("HeadTrees & validateHeadTreeEffect", () => {
     await fallbackTrees.prepareHead(HEAD, new Set(["findings/FND-000001/finding.md"]));
     expect(downloadArchive).toHaveBeenCalledTimes(1);
     fallbackTrees.cleanup();
+  });
+
+  it("retries transient tarball download 429s with jittered backoff and wires it through HeadTrees", async () => {
+    const sha = "c".repeat(40);
+    const path = `/repos/shrincsnet/shrincs.review/tarball/${sha}`;
+    const transient = () => new GitHubError(429, "GET", path, "download failed");
+    const okBody = () => ({ body: makeTarGz({ "findings/FND-000001/finding.md": "ok\n" }) });
+
+    const sleeps: number[] = [];
+    const downloadArchive = vi.fn()
+      .mockRejectedValueOnce(transient())
+      .mockRejectedValueOnce(new GitHubError(503, "GET", path, "download failed"))
+      .mockResolvedValue(okBody());
+    const gh = { downloadArchive } as unknown as GitHubClient;
+    const d = await Effect.runPromise(downloadArchiveWithRetryEffect(gh, sha, { sleep: async (ms) => void sleeps.push(ms), random: () => 0.5 }));
+    expect(d.body).toBeDefined();
+    expect(downloadArchive).toHaveBeenCalledTimes(3);
+    // Equal jitter at random 0.5 => 75% of each base delay.
+    expect(sleeps).toEqual([DOWNLOAD_RETRY_DELAYS_MS[0]! * 0.75, DOWNLOAD_RETRY_DELAYS_MS[1]! * 0.75]);
+
+    // Jitter spans 50%..100% of the base delay.
+    for (const [unit, want] of [[0, 0.5], [1, 1]] as const) {
+      const s: number[] = [];
+      const ghOne = { downloadArchive: vi.fn().mockRejectedValueOnce(transient()).mockResolvedValue(okBody()) } as unknown as GitHubClient;
+      await Effect.runPromise(downloadArchiveWithRetryEffect(ghOne, sha, { sleep: async (ms) => void s.push(ms), random: () => unit }));
+      expect(s).toEqual([Math.round(DOWNLOAD_RETRY_DELAYS_MS[0]! * want)]);
+    }
+
+    // Non-transient errors are not retried and keep their identity.
+    for (const fatal of [new GitHubError(404, "GET", path, "not found"), new RateLimitedError(60_000), new BudgetExhaustedError(120), new Error("archive download failed")]) {
+      const failing = vi.fn().mockRejectedValue(fatal);
+      await expect(Effect.runPromise(downloadArchiveWithRetryEffect({ downloadArchive: failing } as unknown as GitHubClient, sha, { sleep: async () => {}, random: () => 0.5 })))
+        .rejects.toBe(fatal);
+      expect(failing).toHaveBeenCalledTimes(1);
+    }
+
+    // HeadTrees uses the retry wrapper: one 429 then success needs no second download after extraction succeeds.
+    const flakyDownload = vi.fn().mockRejectedValueOnce(transient()).mockResolvedValue(okBody());
+    const trees = new HeadTrees({ downloadArchive: flakyDownload } as unknown as GitHubClient, makeScratch(), undefined, undefined, undefined, undefined, { sleep: async () => {}, random: () => 1 });
+    try {
+      const repo = await Effect.runPromise(trees.loadValidationRepoEffect(HEAD, []));
+      expect(repo).toBeDefined();
+      expect(flakyDownload).toHaveBeenCalledTimes(2);
+    } finally {
+      trees.cleanup();
+    }
   });
 
   it("validateHeadTreeEffect memoizes results and respects HeadTrees.prototype.loadValidationRepo spies", async () => {

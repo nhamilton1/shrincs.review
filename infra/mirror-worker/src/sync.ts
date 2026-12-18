@@ -289,6 +289,12 @@ async function notifyApiPublished(
     headers: { "Content-Type": "application/json", ...headers },
     body,
   });
+  if (res.status === 409) {
+    // The Task API claims the deterministic delivery ID once and replies 409 `duplicate-delivery` on replay.
+    // That is the idempotent success outcome, so mirror sync continues reconciling instead of aborting the mirror.
+    const errBody = await res.json().catch(() => null) as { reason?: unknown; error?: unknown } | null;
+    if (errBody?.reason === "duplicate-delivery" || errBody?.error === "duplicate-delivery") return;
+  }
   if (!res.ok) throw new Error(`mirror-worker: POST ${path} failed (${res.status})`);
 }
 

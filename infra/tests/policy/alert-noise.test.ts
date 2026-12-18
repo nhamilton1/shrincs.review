@@ -20,12 +20,18 @@ describe("per-invocation error and throttle alarms need a sustained failure", ()
     expect(code(obs)).toMatch(/sustained_datapoints\s*=\s*6\b/);
   });
 
+  it("low-frequency scheduled Lambdas (-sweeper, -reconciler, -mirror-sync) use a 1-of-2 one-hour window instead of a blind 6-of-12 window", () => {
+    const o = code(obs);
+    expect(o).toMatch(/low_frequency_lambda_suffixes\s*=\s*\[\s*"-sweeper",\s*"-reconciler",\s*"-mirror-sync"\s*\]/);
+    expect(o).toMatch(/low_frequency_lambdas\s*=\s*toset\(/);
+  });
+
   for (const name of ["lambda_errors", "lambda_throttles"]) {
-    it(`${name} uses it`, () => {
+    it(`${name} uses the sustained 6-of-12 window for high-frequency Lambdas and 1-of-2 one-hour for low-frequency scheduled Lambdas`, () => {
       const b = alarm(obs, name);
-      expect(b).toMatch(/period\s*=\s*300\b/);
-      expect(b).toMatch(/evaluation_periods\s*=\s*local\.sustained_periods/);
-      expect(b).toMatch(/datapoints_to_alarm\s*=\s*local\.sustained_datapoints/);
+      expect(b).toMatch(/period\s*=\s*contains\(local\.low_frequency_lambdas, each\.value\) \? 3600 : 300\b/);
+      expect(b).toMatch(/evaluation_periods\s*=\s*contains\(local\.low_frequency_lambdas, each\.value\) \? 2 : local\.sustained_periods/);
+      expect(b).toMatch(/datapoints_to_alarm\s*=\s*contains\(local\.low_frequency_lambdas, each\.value\) \? 1 : local\.sustained_datapoints/);
       expect(b).toMatch(/threshold\s*=\s*1\b/);
     });
   }

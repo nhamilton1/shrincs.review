@@ -4,7 +4,7 @@
 // DynamoDB: a single-writer lock, per-PR states and the cycle history the status API reads.
 import { chmodSync, chownSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
@@ -40,7 +40,7 @@ import {
   type PrRecordState,
   type VerdictDecision,
 } from "./train.ts";
-import { ensureDeps, manifestPaths, materializeIncremental } from "./workspace.ts";
+import { ensureDeps, manifestPaths, materializeIncremental, sweepOrphanedTrees } from "./workspace.ts";
 
 const RepoSlug = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/));
 const PositiveIntFromString = Schema.FiniteFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1));
@@ -280,6 +280,7 @@ export const drainEvents = Effect.fn("TrainHost.drainEvents")(function* (
   url: string,
   firstWaitSeconds: number,
   scannedFromMs: number,
+  opts: { readonly ackOnly?: boolean } = {},
 ) {
   const aws = yield* TrainAws.Service;
   const train = yield* Train.Service;
@@ -299,25 +300,50 @@ export const drainEvents = Effect.fn("TrainHost.drainEvents")(function* (
   }
   if (!stale.length && !msgs.length) return;
   if (stale.length) yield* aws.sqsDelete(url, stale.map((m) => m.ReceiptHandle));
-  const headCache = new Map<string, number | undefined>();
-  const bodies = msgs.map((m) => m.Body);
-  for (const b of bodies) {
-    const parsed = decodeTrainEvent(b);
-    if (Option.isSome(parsed) && typeof parsed.value.check?.head_sha === "string") {
-      const sha = parsed.value.check.head_sha;
-      if (!headCache.has(sha)) {
-        headCache.set(sha, Option.getOrUndefined(yield* train.numberForHead(sha)));
+  let prs: number[] = [];
+  // During a hold cooldown the messages are coalesced: acknowledge them without calling GitHub, since the next
+  // (throttled) cycle scans the open PRs anyway.
+  if (!opts.ackOnly) {
+    const headCache = new Map<string, number | undefined>();
+    const bodies = msgs.map((m) => m.Body);
+    for (const b of bodies) {
+      const parsed = decodeTrainEvent(b);
+      if (Option.isSome(parsed) && typeof parsed.value.check?.head_sha === "string") {
+        const sha = parsed.value.check.head_sha;
+        if (!headCache.has(sha)) {
+          headCache.set(sha, Option.getOrUndefined(yield* train.numberForHead(sha)));
+        }
       }
     }
+    prs = prsFromEvents(bodies, (sha) => headCache.get(sha));
+    if (prs.length) yield* train.refresh(prs);
   }
-  const prs = prsFromEvents(bodies, (sha) => headCache.get(sha));
-  if (prs.length) yield* train.refresh(prs);
   if (msgs.length) yield* aws.sqsDelete(url, msgs.map((m) => m.ReceiptHandle));
   const received = stale.length + msgs.length;
   yield* Effect.logInfo("train.events").pipe(
-    Effect.annotateLogs({ received, stale: stale.length, fresh: msgs.length, prs: prs.length, deleted: received }),
+    Effect.annotateLogs({
+      received,
+      stale: stale.length,
+      fresh: msgs.length,
+      prs: prs.length,
+      deleted: received,
+      ...(opts.ackOnly ? { coalesced: true } : {}),
+    }),
   );
 });
+
+/**
+ * While held (e.g. waiting on a GitHub merge-queue entry), SQS wake-ups arrive every few seconds. Re-running the cycle
+ * and refreshing events on each of them hammered GitHub GraphQL into secondary rate limits (incident 2026-12-17:
+ * 403 with wait_s 60 every ~2 min). Hold a cooldown between GitHub rechecks and only coalesce/ack the wake-ups.
+ */
+export const HOLD_RECHECK_MS = 60_000;
+
+/** How long to wait before rechecking GitHub for a cycle report's `held` reason; 0 when not actually held. */
+export function holdBackoffMs(held: string | undefined): number {
+  if (!held || held.endsWith("(ignored: dry-run)")) return 0;
+  return HOLD_RECHECK_MS;
+}
 
 /**
  * Stage `implementer-context.json` in the private `0700` staging directory (`O_CREAT|O_EXCL`), set group to the
@@ -984,6 +1010,13 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
       const me = `${cfg.hostname}-${process.pid}-${startMs}`;
 
       yield* train.ensureMirror();
+      // A crash or OOM kill can leave old batch-<sha12> trees and staging temp trees behind; sweep them at startup.
+      const swept = yield* Effect.sync(() => sweepOrphanedTrees(cfg.workDir, stagingDir));
+      if (swept.length > 0) {
+        yield* Effect.logInfo("train.swept-orphans").pipe(
+          Effect.annotateLogs({ count: swept.length, names: swept.slice(0, 10).map((p) => basename(p)) }),
+        );
+      }
       yield* Effect.logInfo("train.start").pipe(Effect.annotateLogs({ mode: cfg.mode, owner: me }));
 
       const onePass = Effect.gen(function* () {
@@ -1052,9 +1085,25 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
             }),
           );
 
-          // Pushed or a full batch waiting: go again at once. Otherwise wait for a wake-up (long poll, 20 s).
-          const busy = (r.pushed && !r.pushed.dryRun) || r.candidates >= train.config.maxBatch;
-          yield* drainEvents(cfg.eventsQueueUrl, busy ? 0 : 20, yield* train.lastScanAt());
+          // Held (GitHub queue wait, low GraphQL budget): don't re-poll GitHub on every SQS wake-up. Keep the writer
+          // lease renewed while coalescing/acking SQS events until the next recheck.
+          const holdBackoff = holdBackoffMs(r.held);
+          if (holdBackoff > 0) {
+            const heldUntil = (yield* Clock.currentTimeMillis) + holdBackoff;
+            yield* Effect.logInfo("train.hold-backoff").pipe(
+              Effect.annotateLogs({ held: r.held, recheck_s: Math.round(holdBackoff / 1000) }),
+            );
+            for (;;) {
+              const remainingMs = heldUntil - (yield* Clock.currentTimeMillis);
+              if (remainingMs <= 0) break;
+              const waitSeconds = Math.max(1, Math.min(20, Math.ceil(remainingMs / 1000)));
+              yield* drainEvents(cfg.eventsQueueUrl, waitSeconds, yield* train.lastScanAt(), { ackOnly: true });
+            }
+          } else {
+            // Pushed or a full batch waiting: go again at once. Otherwise wait for a wake-up (long poll, 20 s).
+            const busy = (r.pushed && !r.pushed.dryRun) || r.candidates >= train.config.maxBatch;
+            yield* drainEvents(cfg.eventsQueueUrl, busy ? 0 : 20, yield* train.lastScanAt());
+          }
         });
         // Renew throughout the locked pass: initial status heartbeat, cycle, reads, publication and the event drain.
         // Ownership is cleared when the pass ends, a renewal is refused, or renewals stay unconfirmed past the lease.

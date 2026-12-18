@@ -167,6 +167,34 @@ fn release_bogus_orphan_submissions(ctx: &Ctx, pr: i64, request_id: &str, exists
 
 const ACTOR: &str = "system:pr-reconcile";
 
+/// Issue #36585: record a `prs` row for a pull request GitHub confirmed, when the `pr.opened` webhook was missed.
+/// The row starts `open` so a following `pr.merged`/`pr.closed` event updates it as a webhook would; if that event
+/// fails, the next pass sees the recorded-open row and retries instead of leaving the orphan submission in place.
+fn backfill_pr(ctx: &Ctx, pr: i64, author_id: Option<i64>, request_id: &str) -> Res {
+    let sub = ctx.db.get::<(String, i64)>(
+        "SELECT s.lease, l.holder
+        FROM submissions s
+        JOIN leases l ON l.id = s.lease
+        WHERE s.pr = ?
+        ORDER BY s.closing DESC, s.at ASC
+        LIMIT 1", [pr],
+    )?;
+    let named = author_id.filter(|a| *a > 0);
+    let Some(author) = named.or(sub.as_ref().map(|s| s.1)) else { return Ok(()) };
+    let lease = sub.filter(|s| s.1 == author).map(|s| s.0);
+    ctx.db.tx(|| {
+        ctx.db.run(
+            "INSERT OR IGNORE INTO prs (pr, author, state, failing_since, lease, updated_at)
+            VALUES (?, ?, 'open', NULL, ?, ?)", params![pr, author, lease, ctx.now_iso()],
+        )?;
+        // GitHub named the author: as on `pr.opened`, links from anyone else are void, with what they fulfilled.
+        if let Some(author) = named {
+            void_foreign_submissions(ctx, pr, author, request_id, ACTOR)?;
+        }
+        Ok(())
+    })
+}
+
 /// The event the webhook should have sent.
 fn apply_event(ctx: &Ctx, pr: i64, live: &PullState, request_id: &str, res: &mut ReconcileResult) -> Res {
     let mut event = Object::new();
@@ -197,35 +225,18 @@ fn apply_pull_state(ctx: &Ctx, checked: &mut CheckedAt, pr: i64, live: Option<&P
     if let Some(open) = open {
         // Issue #36585: backfill `prs` for confirmed-open orphan submissions so a missed pr.opened webhook
         // during a gate outage does not leave the PR unverified forever.
-        let sub = ctx.db.get::<(String, i64)>(
-            "SELECT s.lease, l.holder
-            FROM submissions s
-            JOIN leases l ON l.id = s.lease
-            WHERE s.pr = ?
-            ORDER BY s.closing DESC, s.at ASC
-            LIMIT 1", [pr],
-        )?;
-        let named = open.author_id.filter(|a| *a > 0);
-        if let Some(author) = named.or(sub.as_ref().map(|s| s.1)) {
-            let lease = sub.filter(|s| s.1 == author).map(|s| s.0);
-            ctx.db.tx(|| {
-                ctx.db.run(
-                    "INSERT OR IGNORE INTO prs (pr, author, state, failing_since, lease, updated_at)
-                VALUES (?, ?, 'open', NULL, ?, ?)", params![pr, author, lease, ctx.now_iso()],
-                )?;
-                // GitHub named the author: as on `pr.opened`, links from anyone else are void, with what they fulfilled.
-                if let Some(author) = named {
-                    void_foreign_submissions(ctx, pr, author, request_id, ACTOR)?;
-                }
-                Ok(())
-            })?;
-        }
+        backfill_pr(ctx, pr, open.author_id, request_id)?;
         checked.insert(pr, ctx.now());
         return Ok(());
     }
     checked.remove(&pr);
     match live.filter(|l| l.merged) {
-        Some(live) => apply_event(ctx, pr, live, request_id, res),
+        Some(live) => {
+            // A merged PR whose pr.opened was also missed has no `prs` row: `handle_event`'s UPDATE would match
+            // nothing and the orphan submission would stay a candidate forever. Record the row before the event.
+            backfill_pr(ctx, pr, live.author_id, request_id)?;
+            apply_event(ctx, pr, live, request_id, res)
+        }
         None => {
             if release_bogus_orphan_submissions(ctx, pr, request_id, live.is_some())? {
                 res.closed.push(pr);
@@ -379,5 +390,92 @@ impl GitHubPullReader {
             "openPullNumbers" => self.open_pull_numbers().await,
             _ => Err(CallError::NotPorted("pull request reader client")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        checker::loader,
+        context::{ApiConfig, ApiSecrets, App, CallError, Content, DiskLoader, Flags, Host, Outbound},
+        db::{Db, open_db},
+    };
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}};
+
+    const NOW_MS: Ms = 1_797_300_000_000;
+
+    struct Clock;
+    impl Host for Clock {
+        fn now(&self) -> Ms { NOW_MS }
+        fn random(&self) -> f64 { 0.0 }
+        fn random_bytes(&self, n: usize) -> Vec<u8> { vec![0; n] }
+    }
+
+    struct Reader {
+        asked: Arc<AtomicUsize>,
+        author: i64,
+    }
+    impl Outbound for Reader {
+        fn call(&self, dep: &str, function: &str, args: &[Value]) -> Result<Value, CallError> {
+            assert_eq!(dep, "pullReader");
+            match function {
+                "pull" => {
+                    let pr = args.first().and_then(Value::as_i64).unwrap();
+                    assert_eq!(pr, 4242);
+                    self.asked.fetch_add(1, SeqCst);
+                    Ok(json!({
+                        "state": "closed", "merged": true, "merged_at": iso(NOW_MS - MIN), "author_id": self.author,
+                    }))
+                }
+                "openPullNumbers" => Ok(json!([])),
+                _ => Err(CallError::NotPorted("the test")),
+            }
+        }
+    }
+
+    /// A merged orphan closing submission (no `prs` row, no `pr.opened` webhook) is recorded and reconciled on the
+    /// first pass; the second pass must see no candidate and make no GitHub call.
+    #[test]
+    fn merged_orphan_is_reconciled_on_first_pass_and_not_asked_again() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let author = 7001;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let content = Content { policy: loader::load_policy(root).unwrap().into(), governance: loader::load_governance(root).unwrap().into(), repo: None, repo_root: "".into() };
+        let app = Arc::new(App::new(
+            Box::new(Clock), Box::new(Reader { asked: asked.clone(), author }), Box::new(DiskLoader),
+            ApiConfig::default(), ApiSecrets::default(), Flags::default(), content,
+        ));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+        let at = iso(NOW_MS - 10 * MIN);
+        let (lease, task, pr) = ("LSE-TEST-1", "TASK-TEST-1", 4242);
+        ctx.db.run(
+            "INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+             VALUES (?, ?, 1, ?, 'graph-curation', '{}', ?, ?, ?, ?, 'fulfilled', ?)",
+            params![lease, task, author, at, at, iso(NOW_MS + MIN), iso(NOW_MS + 86_400_000), at],
+        ).unwrap();
+        ctx.db.run(
+            "INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, closing, finding_id, at)
+             VALUES (?, ?, ?, 'claim-hash', ?, 1, NULL, ?)",
+            params![lease, pr, format!("https://github.com/shrincsnet/shrincs.review/pull/{pr}"), at, at],
+        ).unwrap();
+
+        assert_eq!(reconcile_candidates(&ctx, &CheckedAt::new(), BATCH).unwrap(), vec![pr]);
+
+        let mut checked = CheckedAt::new();
+        let first = reconcile_prs(&ctx, &mut checked, &|| false, &|_| {}).unwrap();
+        assert_eq!(first, ReconcileResult { asked: 1, merged: vec![pr], closed: vec![], failed: 0 });
+        assert_eq!(asked.load(SeqCst), 1);
+        assert_eq!(
+            ctx.db.get::<(i64, String, Option<String>)>("SELECT author, state, lease FROM prs WHERE pr = ?", [pr]).unwrap(),
+            Some((author, "merged".into(), Some(lease.into()))),
+        );
+        assert_eq!(reconcile_candidates(&ctx, &CheckedAt::new(), BATCH).unwrap(), Vec::<i64>::new());
+
+        let second = reconcile_prs(&ctx, &mut checked, &|| false, &|_| {}).unwrap();
+        assert_eq!(second, ReconcileResult::default());
+        assert_eq!(asked.load(SeqCst), 1);
+        assert!(checked.is_empty());
     }
 }

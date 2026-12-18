@@ -273,6 +273,14 @@ export function reviewMatchesLeaseSubject(review: string, contents: Record<strin
 const TEXT = /\.(?:md|ya?ml|json|txt|lean|v|toml|csv)$/;
 /** Head and base file reads in flight at once: the same GitHub calls as reading one at a time, sooner. */
 const FILE_READ_CONCURRENCY = 4;
+/**
+ * Cap on base-branch file reads per evaluation, well inside hygiene's 120-call GitHub budget.
+ * A fork PR with hundreds of modified records (PR 54565: 552 findings) spent one call per file, exhausted the
+ * budget before the gate could post a check run, and made the merge-queue missing-gate backstop retry it forever
+ * (247 BudgetExhaustedError failures/day). The unread paths stay absent from `baseContents`, so the gate fails
+ * closed with `gate.base-unreadable` and the PR receives a deterministic failing check instead of looping.
+ */
+export const MAX_BASE_FILE_READS = 40;
 
 /**
  * Evaluate the current PR head without writing checks, labels or intake events. Path rules use the PR's own diff;
@@ -324,7 +332,8 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
       if (f.status === "modified" && f.path.endsWith(".md") && !f.path.startsWith("people/")) basePaths.add(f.path);
     }
     if (basePaths.size > 0) {
-      const baseTexts = yield* Effect.forEach([...basePaths], (bp) =>
+      const toRead = [...basePaths].slice(0, MAX_BASE_FILE_READS);
+      const baseTexts = yield* Effect.forEach(toRead, (bp) =>
         Effect.map(port(() => gh.readBaseFile!(number, bp)), (bt) => [bp, bt] as const),
       { concurrency: FILE_READ_CONCURRENCY });
       baseContents = {};

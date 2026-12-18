@@ -12,10 +12,13 @@ apt:
       uri: http://ports.ubuntu.com/ubuntu-ports
 # bootcmd runs before cloud-init's apt stage, on every boot:
 # 1. No sshd: Ubuntu 24.04 socket-activates it (ssh.socket), so both units are masked (03 §2.3 A; ADR 5071).
-# 2. Wait (bounded, 10 minutes) until the egress proxy gives a REAL allowed answer for every host the boot needs
+# 2. No fwupd-refresh: its timer fails 24x/day and adds noise and memory pressure on this host; mask the timer and
+#    service before packages.
+# 3. Wait (bounded, 10 minutes) until the egress proxy gives a REAL allowed answer for every host the boot needs
 #    (apt mirror, Secrets Manager, SSM, S3 gateway). Squid's 403/407/5xx is NOT ready (ADR 5070; boot/wait-egress.sh).
 bootcmd:
   - [sh, -c, "systemctl disable --now ssh.socket ssh.service; systemctl mask ssh.socket ssh.service; true"]
+  - [sh, -c, "systemctl disable --now fwupd-refresh.timer fwupd-refresh.service; systemctl mask fwupd-refresh.timer fwupd-refresh.service; true"]
   #    bootcmd runs before write_files, so it installs the script itself (one copy in user data, 16 KiB limit).
   - [sh, -c, "install -d -m 0755 /usr/local/sbin && printf '%s' \"$1\" > /usr/local/sbin/shrincs-wait-egress && chmod 0755 /usr/local/sbin/shrincs-wait-egress", install-wait-egress, ${jsonencode(wait_egress_script)}]
   - ${jsonencode(concat(["/usr/local/sbin/shrincs-wait-egress", "--proxy", proxy_url], egress_targets))}
@@ -81,8 +84,9 @@ write_files:
     permissions: "0755"
     content: ${jsonencode(check_no_ssh_script)}
   # Journal ALERT marker shipper: follows _SYSTEMD_UNIT=shrincs-api.service across restarts and ships ONLY the
-  # sanitized marker strings (ALERT api-worker-failed / ALERT api-shutdown-failed) to CloudWatch Logs through the
-  # egress proxy, keeping all error details local (infra/host/README.md). Zero external packages required.
+  # sanitized marker strings watched by CloudWatch metric filters (ALERT api-worker-failed /
+  # ALERT api-shutdown-failed / ALERT auto-review-failed / ALERT auto-review-budget-exhausted) to CloudWatch Logs
+  # through the egress proxy, keeping all error details local (infra/host/README.md). Zero external packages required.
   - path: /usr/local/sbin/shrincs-alert-shipper
     owner: root:root
     permissions: "0755"
@@ -93,7 +97,7 @@ write_files:
       REGION = os.environ["AWS_REGION"]
       LOG_GROUP = os.environ["LOG_GROUP_NAME"]
       CURSOR_FILE = os.environ.get("CURSOR_FILE", "/var/lib/shrincs-alert-shipper/cursor")
-      ALERT_RE = re.compile(r"^ALERT api-(worker-failed |shutdown-failed:)")
+      ALERT_RE = re.compile(r"^ALERT (?P<marker>api-worker-failed|api-shutdown-failed|auto-review-failed|auto-review-budget-exhausted)(?:[ :]|$)")
       DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
       def imds_get(path, token):
@@ -196,8 +200,9 @@ write_files:
               cursor = entry.get("__CURSOR", "")
               msg = entry.get("MESSAGE", "")
               shipped = False
-              if isinstance(msg, str) and ALERT_RE.match(msg):
-                  marker = "ALERT api-worker-failed" if msg.startswith("ALERT api-worker-failed ") else "ALERT api-shutdown-failed"
+              match = ALERT_RE.match(msg) if isinstance(msg, str) else None
+              if match:
+                  marker = f"ALERT {match.group('marker')}"
                   for attempt in range(5):
                       try:
                           ship_marker(marker)
@@ -219,7 +224,7 @@ write_files:
     permissions: "0644"
     content: |
       [Unit]
-      Description=Ship sanitized shrincs-api ALERT markers from journald to CloudWatch Logs
+      Description=Ship sanitized API host ALERT markers from journald to CloudWatch Logs
       After=network-online.target
       Wants=network-online.target
 
@@ -249,5 +254,7 @@ write_files:
 # (retrying apt), proxy environment for systemd and the SSM agent, then the release install. Every step runs.
 runcmd:
   - [/usr/local/sbin/shrincs-first-boot, ${jsonencode(release_version)}, ${jsonencode(release_sha256)}]
+  # Re-assert the fwupd mask after packages in case an upgrade re-enabled the timer; then load unit changes.
+  - [sh, -c, "systemctl disable --now fwupd-refresh.timer fwupd-refresh.service; systemctl mask fwupd-refresh.timer fwupd-refresh.service; true"]
   - [systemctl, daemon-reload]
   - [systemctl, enable, --now, shrincs-alert-shipper.service]

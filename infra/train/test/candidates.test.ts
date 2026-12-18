@@ -42,6 +42,39 @@ describe("evaluate: the merge-queue Lambda's rules plus the train's (ADR 5098)",
     }
   });
 
+  it("skips a null check run node or a run without databaseId instead of throwing", () => {
+    const base = pull();
+    const commit = base.commits.nodes[0]!.commit;
+    const suite = commit.checkSuites.nodes[0]!;
+    const p: GqlPull = {
+      ...base,
+      commits: {
+        nodes: [{
+          commit: {
+            ...commit,
+            checkSuites: {
+              nodes: [
+                {
+                  ...suite,
+                  checkRuns: {
+                    nodes: [
+                      ...(suite.checkRuns?.nodes ?? []),
+                      null,
+                      { databaseId: null, name: "shrincs-gate" } as unknown as GqlRun,
+                    ],
+                  },
+                },
+                ...commit.checkSuites.nodes.slice(1),
+              ],
+            },
+          },
+        }],
+      },
+    };
+    expect(() => evaluate(p)).not.toThrow();
+    expect(evaluate(p)).toMatchObject({ ok: true, number: 7 });
+  });
+
   it("the gate must be the bot's, on this head, bound to this PR, completed and green", () => {
     expect(evaluate(pull({}, [{ app: "github-actions", runs: [run("record-pr", "SUCCESS")] }]))).toMatchObject({ skip: "gate-missing" });
     expect(evaluate(pull({}, [{ app: "someone-else", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] }, { app: "github-actions", runs: [run("record-pr", "SUCCESS")] }]))).toMatchObject({ skip: "gate-missing" });

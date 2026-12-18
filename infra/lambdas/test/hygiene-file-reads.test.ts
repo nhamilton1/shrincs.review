@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import type { PrFile } from "../../../checker/src/pr.ts";
 import type { GateInput } from "../hygiene/gate.ts";
-import { evaluatePr, type GithubPort, type HygieneDeps, type PrDetails, type TaskApiPort } from "../hygiene/handler.ts";
+import { evaluatePr, MAX_BASE_FILE_READS, type GithubPort, type HygieneDeps, type PrDetails, type TaskApiPort } from "../hygiene/handler.ts";
 
 const gateInputs: GateInput[] = [];
 vi.mock("../hygiene/gate.ts", async (importOriginal) => {
@@ -85,5 +85,42 @@ describe("evaluatePr file reads", () => {
     const input = gateInputs[0]!;
     expect(Object.entries(input.contents)).toEqual(headPaths.filter((p) => p !== "notes/missing.md").map((p) => [p, `head ${p}`]));
     expect(Object.entries(input.baseContents ?? {})).toEqual(basePaths.filter((p) => p !== "notes/missing.md").map((p) => [p, `base ${p}`]));
+  });
+
+  it("caps base-file reads so a PR with hundreds of modified records cannot exhaust the 120-call budget", async () => {
+    const files: PrFile[] = Array.from({ length: MAX_BASE_FILE_READS + 5 }, (_, i) => ({
+      path: `findings/FND-${String(i).padStart(6, "0")}/finding.md`, status: "modified" as const, bytes: 10,
+    }));
+    const baseCalls: string[] = [];
+    const pr: PrDetails = { number: 54565, head_sha: "b".repeat(40), head_ref: "fix/many", title: "fix: many", body: "", author_id: 42, author_login: "alice", changed_files: files.length };
+    const github: GithubPort = {
+      getPr: async () => pr,
+      listCommits: async () => [],
+      listFiles: async () => files,
+      readFile: async (_sha, path) => `---\nid: ${path.split("/")[1]}\n---\nhead\n`,
+      readBaseFile: async (_n, path) => { baseCalls.push(path); return `---\nid: ${path.split("/")[1]}\n---\nbase\n`; },
+      listApprovals: async () => [],
+      prsForMergeGroup: async () => [54565],
+      isMaintainer: async () => false,
+      postCheckRun: async () => {},
+      setLabels: async () => {},
+      close: async () => {},
+    };
+    const api: TaskApiPort = {
+      verifyLease: async () => ({ valid: true, reason: "ok", in_grace: false, kind: "finding-fix", reserved_ids: files.map((f) => f.path.split("/")[1]!) }),
+      postEvent: async () => {},
+      person: async () => ({ tier: "T1", open_prs: 1 }),
+      approvers: async () => [],
+    };
+    const deps: HygieneDeps = { policy, github, api, isQueueTip: async () => false, validateTree: async () => [], repoUrl: "https://github.com/example/repo" };
+
+    gateInputs.length = 0;
+    const { decision } = await evaluatePr(deps, "pull_request", 54565);
+    expect(baseCalls).toHaveLength(MAX_BASE_FILE_READS);
+    expect(baseCalls).toEqual(files.slice(0, MAX_BASE_FILE_READS).map((f) => f.path));
+    const input = gateInputs[0]!;
+    expect(Object.keys(input.baseContents ?? {})).toEqual(baseCalls);
+    // The unread paths fail closed instead of throwing BudgetExhaustedError before a check run can be posted.
+    expect(decision.issues.filter((i) => i.rule === "gate.base-unreadable")).toHaveLength(5);
   });
 });

@@ -10,6 +10,7 @@ import { dirname, join, normalize, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import type { Designation } from "../../../checker/src/auto-review.ts";
@@ -22,7 +23,7 @@ import type { RecordCache } from "../../../checker/src/record-cache.ts";
 import { err, type Issue } from "../../../checker/src/issues.ts";
 import type { GovernanceRoster, Tier } from "../../../checker/src/model.ts";
 import type { CommitInput, PrFile } from "../../../checker/src/pr.ts";
-import { BudgetExhaustedError, GitHubClient, RateLimitedError, effectivePrAuthor, type GhPull } from "../lib/github.ts";
+import { BudgetExhaustedError, GitHubClient, GitHubError, RateLimitedError, effectivePrAuthor, type Download, type GhPull } from "../lib/github.ts";
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
 import { HttpAttemptTimeout, retryDelay, runHttpClient } from "../lib/http-attempt.ts";
 import type { Sleep } from "../lib/ports.ts";
@@ -211,6 +212,53 @@ export class HeadFileCache {
   }
 }
 
+// Tarball downloads go straight to a redirect (codeload) after GitHub's API answers; that hop lives outside the
+// GitHubClient retry schedule. Under a burst of closed-PR events re-evaluating the same head (2026-12-17 21:32Z:
+// 52 codeload 429s on tarball b7efb8c7 in one minute) every invocation failed immediately, then Lambda retried the
+// whole event.
+// Retry here with bounded exponential backoff and equal jitter so concurrent failures spread out instead of
+// retrying in lockstep. Rate/budget errors are not transient and keep their identity.
+export const DOWNLOAD_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000, 8_000];
+
+export interface DownloadRetryOptions {
+  readonly sleep?: Sleep;
+  readonly random?: () => number;
+  readonly delays?: readonly number[];
+}
+
+export function isTransientDownloadError(error: unknown): boolean {
+  if (error instanceof RateLimitedError || error instanceof BudgetExhaustedError) return false;
+  if (error instanceof GitHubError) return error.status === 403 || error.status === 408 || error.status === 429 || error.status >= 500;
+  if (error && typeof error === "object") {
+    const name = (error as { name?: unknown }).name;
+    return name === "TimeoutError" || name === "TypeError";
+  }
+  return false;
+}
+
+/** Effect workflow for `GitHubClient.downloadArchive` with jittered retries on transient redirect-hop failures. */
+export function downloadArchiveWithRetryEffect(
+  gh: Pick<GitHubClient, "downloadArchive">,
+  sha: string,
+  o: DownloadRetryOptions = {},
+): Effect.Effect<Download, unknown> {
+  const delays = o.delays ?? DOWNLOAD_RETRY_DELAYS_MS;
+  const random = o.random ?? Math.random;
+  return Effect.gen(function* () {
+    for (let attempt = 0; ; attempt++) {
+      const result = yield* Effect.result(Effect.tryPromise({ try: () => gh.downloadArchive(sha), catch: (error) => error }));
+      if (Result.isSuccess(result)) return result.success;
+      const error = result.failure;
+      if (attempt >= delays.length || !isTransientDownloadError(error)) return yield* Effect.fail(error);
+      const base = delays[attempt]!;
+      const unit = Math.max(0, Math.min(1, random()));
+      // 50%..100% of the base delay: exponential backoff with equal jitter.
+      const wait = Math.round(base * (0.5 + unit / 2));
+      yield* retryDelay(wait, o.sleep);
+    }
+  });
+}
+
 /**
  * In-memory byte cap for `ArchiveCheckout` during merged-tree validation.
  * `hygiene` runs with 8 GiB RAM (and `TreeValidation` keeps bodies off-heap in `LeanRecordCache`),
@@ -323,7 +371,7 @@ export class HeadTrees {
           }
         }
         t?.count("archives");
-        const download = port(() => this.gh.downloadArchive(sha));
+        const download = downloadArchiveWithRetryEffect(this.gh, sha, this.downloadRetry);
         const a = yield* (t ? t.timeEffect("archive", download) : download);
         // Includes streamed transfer and decompression even when we only write changed files.
         const filter: TarPathFilter | undefined = paths ?? (checkout ? shouldKeepValidationPath : undefined);
@@ -387,6 +435,7 @@ export class HeadTrees {
     readonly times?: StepTimes,
     private readonly headFiles?: HeadFileCache,
     private readonly validationByteLimit = VALIDATION_ARCHIVE_BYTE_LIMIT,
+    private readonly downloadRetry?: DownloadRetryOptions,
   ) {}
 
   private extractEffect(sha: string, paths?: ReadonlySet<string>, dir?: string, checkout?: ArchiveCheckout): Effect.Effect<string, unknown> {

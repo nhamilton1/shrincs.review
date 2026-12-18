@@ -24,12 +24,14 @@ export function brokerFromEnv(env: Record<string, string | undefined> = process.
 export async function handler(event: BrokerEvent): Promise<unknown> {
   broker ??= brokerFromEnv();
   const log = makeLogger({ fn: "broker", app: broker.config.app, mode: broker.config.mode });
+  const action = typeof event?.action === "string" ? event.action : "token";
+  const repo = typeof event?.repo === "string" ? event.repo.slice(0, 128) : undefined;
   try {
     const r = await broker.handle(event);
-    log.info("broker.ok", { action: typeof event?.action === "string" ? event.action : "token" });
+    log.info("broker.ok", { action, ...(repo ? { repo } : {}) });
     return r;
   } catch (e) {
-    log.error("broker.failed", { error: e });
+    log.error("broker.failed", { action, ...(repo ? { repo } : {}), error: e });
     // Lambda reports this as FunctionError to the caller; the message carries no token material.
     throw new Error(`${(e as Error).name}: ${(e as Error).message}`);
   }

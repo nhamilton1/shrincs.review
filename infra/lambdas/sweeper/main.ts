@@ -220,20 +220,96 @@ export interface SweeperPorts {
 export interface ScratchFs {
   mkdirSync(path: string, options: { recursive: true }): unknown;
   rmSync(path: string, options: { recursive: true; force: true }): void;
+  readdirSync(path: string, options: { withFileTypes: true }): ReadonlyArray<{ name: string; isDirectory(): boolean; isFile(): boolean }>;
+  lstatSync(path: string): { size: number };
 }
 
 export interface LambdaContext {
   getRemainingTimeInMillis?: () => number;
 }
 
+export interface ScratchCleanup {
+  /** Stale `sweeper-*` directories removed. */
+  dirs: number;
+  /** Total file bytes they held (best-effort; symlinks and unreadable entries count 0). */
+  bytes: number;
+  /** Stale directories that could not be removed (errors other than ENOENT). */
+  failed: number;
+}
+
+function isEnoent(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "ENOENT";
+}
+
+/** Best-effort size of a tree before removal; unreadable parts count 0 and never fail cleanup. */
+function treeBytes(path: string, fs: ScratchFs): number {
+  let entries: ReturnType<ScratchFs["readdirSync"]>;
+  try {
+    entries = fs.readdirSync(path, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let total = 0;
+  for (const ent of entries) {
+    const p = join(path, ent.name);
+    if (ent.isDirectory()) total += treeBytes(p, fs);
+    else if (ent.isFile()) {
+      try {
+        total += fs.lstatSync(p).size;
+      } catch {
+        // best-effort only
+      }
+    }
+  }
+  return total;
+}
+
+/**
+ * Remove `/tmp/sweeper-*` trees left by earlier invocations that were SIGKILLed at the Lambda timeout: the kill skips
+ * `Effect.acquireRelease`, and on 2026-12-17 the leaked trees filled `/tmp` (ENOSPC). Runs before a new scratch tree is
+ * created. Best-effort: a missing scratch root or an entry that is already gone (ENOENT) is ignored.
+ */
+export function cleanupLeakedScratchDirs(scratchRoot: string, fs: ScratchFs = nodeFs): ScratchCleanup {
+  let entries: ReturnType<ScratchFs["readdirSync"]>;
+  try {
+    entries = fs.readdirSync(scratchRoot, { withFileTypes: true });
+  } catch (error) {
+    return { dirs: 0, bytes: 0, failed: isEnoent(error) ? 0 : 1 };
+  }
+  const cleaned: ScratchCleanup = { dirs: 0, bytes: 0, failed: 0 };
+  for (const ent of entries) {
+    if (!ent.name.startsWith("sweeper-") || !ent.isDirectory()) continue;
+    const p = join(scratchRoot, ent.name);
+    const bytes = treeBytes(p, fs);
+    try {
+      fs.rmSync(p, { recursive: true, force: true });
+      cleaned.dirs++;
+      cleaned.bytes += bytes;
+    } catch (error) {
+      if (!isEnoent(error)) cleaned.failed++;
+    }
+  }
+  return cleaned;
+}
+
 /**
  * Download, extract, and load records + policy for `sha` inside a scoped scratch directory.
  * Uses `Effect.acquireRelease` + `Effect.scoped` for deterministic temp-dir removal and archive
  * stream cancellation on failure or interruption; a cleanup error takes precedence as in JS `finally`.
+ * First removes any `sweeper-*` trees a previous SIGKILLed invocation leaked into the scratch root.
  */
 export const loadMainArchiveEffect = Effect.fn("sweeper.loadMainArchive")(
-  function* (gh: GitHubClient, sha: string, scratchDir?: string, fs: ScratchFs = nodeFs) {
-    const dir = join(scratchDir ?? tmpdir(), `sweeper-${sha}-${randomUUID()}`);
+  function* (
+    gh: GitHubClient,
+    sha: string,
+    scratchDir?: string,
+    fs: ScratchFs = nodeFs,
+    log?: (msg: string, data?: Record<string, unknown>) => void,
+  ) {
+    const root = scratchDir ?? tmpdir();
+    const cleaned = cleanupLeakedScratchDirs(root, fs);
+    if (cleaned.dirs > 0 || cleaned.failed > 0) log?.("sweeper.scratch_cleanup", { ...cleaned });
+    const dir = join(root, `sweeper-${sha}-${randomUUID()}`);
     let cleanupFailure: { readonly error: unknown } | undefined;
     const readExit = yield* Effect.scoped(
       Effect.gen(function* () {
@@ -304,7 +380,7 @@ export function makeSweeperHandlerEffect(env: Record<string, string | undefined>
           try: () => gh.getBranchSha(branch),
           catch: (error) => error,
         }));
-    return yield* loadMainArchiveEffect(gh, sha, ports.scratchDir, ports.fs);
+    return yield* loadMainArchiveEffect(gh, sha, ports.scratchDir, ports.fs, (msg, data) => log.info(msg, data));
   });
 
   return Effect.fn("sweeper.invoke")(function* (

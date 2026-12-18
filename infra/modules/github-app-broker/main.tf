@@ -167,7 +167,10 @@ locals {
     hygiene       = { memory = 8192, timeout = 300, reserved = var.hygiene_reserved_concurrency }
     "merge-queue" = { memory = 512, timeout = 300, reserved = var.merge_queue_reserved_concurrency }
     reconciler    = { memory = 512, timeout = 300, reserved = 1 }
-    sweeper       = { memory = 1024, timeout = 600, reserved = 1 }
+    # sweeper derives every finding outcome (`deriveAll`) from main's records after unpacking the tarball: at 1024 MB it
+    # hit 1024/1024 MB on every run on 2026-12-16/17 (9 OOM errors after 207-503 s, 30 Lambda 600 s timeouts). Raised
+    # to 8192 MB (like hygiene) so download, extraction and deriveAll finish well inside the timeout.
+    sweeper = { memory = 8192, timeout = 600, reserved = 1 }
   }
 }
 
@@ -584,9 +587,10 @@ resource "aws_lambda_function" "fn" {
 
   # The gate unpacks each PR head and merge group under /tmp and a warm instance keeps them: on 2026-12-13 the default
   # 512 MB filled and it failed with ENOSPC on most merge groups until the size was raised. The sweeper unpacks main
-  # once per run: more than the 1 GiB lib/tar.ts allows, as every small file takes whole disk blocks.
+  # once per run (filtered to records and policy, ~68k files / ~675 MiB on 2026-12-17, plus whole-block rounding); at
+  # 3072 MB a timed-out run leaked its tree until /tmp filled (ENOSPC 2026-12-17). 6144 MB leaves room for growth.
   ephemeral_storage {
-    size = lookup({ hygiene = 10240, sweeper = 3072 }, each.key, 512)
+    size = lookup({ hygiene = 10240, sweeper = 6144 }, each.key, 512)
   }
 
   environment {

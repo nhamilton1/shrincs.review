@@ -38,6 +38,7 @@ import {
 const REPO = "shrincsnet/shrincs.review";
 const GH = "https://api.github.test";
 const SHA = "a".repeat(40);
+const BASE = "b".repeat(40);
 const BASE_ENV = {
   AWS_REGION: "us-east-1",
   CONTENT_REPO: REPO,
@@ -355,6 +356,57 @@ describe("listCheckRunsForRefEffect and githubPort GraphQL fallback", () => {
     expect(warn).toHaveBeenCalledExactlyOnceWith("merge-queue.listing-without-gate", {
       detail: expect.stringContaining("RESOURCE_LIMITS_EXCEEDED"),
     });
+  });
+
+  it("guards GraphQL responses with no data and nullable checkSuite/checkRun nodes instead of throwing TypeError", async () => {
+    // Production TypeErrors: `{}` GraphQL answers made `page.repository` throw; nullable suite nodes made `s.checkRuns` throw.
+    const noData = githubPort(makeGh(fakeFetch(() => jsonResponse({}))), REPO);
+    await expect(noData.listOpenPulls({ base: "main", gateCheckName: "shrincs-gate", first: 50 }))
+      .rejects.toThrow(`merge-queue: repository ${REPO} not found`);
+    await expect(noData.getQueueHistory("PR_1")).resolves.toBeNull();
+    await expect(noData.listQueueGroups!({ base: "main", first: 3, gateCheckName: "shrincs-gate", gateAppSlug: "shrincs-review-bot" }))
+      .resolves.toEqual([]);
+
+    const listing = {
+      data: {
+        repository: {
+          pullRequests: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [{
+              number: 12, id: "PR_12", isDraft: false, baseRefName: "main", headRefName: "t/x", headRefOid: SHA, mergeable: "MERGEABLE",
+              updatedAt: "2026-12-17T00:00:00Z", labels: { nodes: [null, { name: "kind:task" }] }, mergeQueueEntry: null,
+              timelineItems: { nodes: [null] }, changedFiles: 1, files: { nodes: [{ path: "tasks/T.md", changeType: "ADDED" }] },
+              commits: { nodes: [{ commit: { oid: SHA, checkSuites: {
+                pageInfo: { hasNextPage: false },
+                nodes: [null, { checkRuns: { pageInfo: { hasNextPage: false }, nodes: [{ status: "COMPLETED", conclusion: "SUCCESS", completedAt: "2026-12-17T00:00:00Z" }] } }],
+              } } }] },
+            }],
+          },
+        },
+      },
+    };
+    // A null suite makes the listing incomplete: gateRuns must be undefined (fall back to REST), never a crash.
+    const nullable = githubPort(makeGh(fakeFetch(() => jsonResponse(listing))), REPO);
+    const page = await nullable.listOpenPulls({ base: "main", gateCheckName: "shrincs-gate", first: 50, recordFiles: true });
+    expect(page.pulls).toHaveLength(1);
+    expect(page.pulls[0]).toMatchObject({ number: 12, gateRuns: undefined, labels: [{ name: "kind:task" }], removed: [] });
+    expect(page.pulls[0]!.files).toEqual([{ filename: "tasks/T.md", status: "added" }]);
+
+    // Nullable check-run nodes and check-suite nodes in the queue-groups query likewise degrade safely.
+    const queue = githubPort(makeGh(fakeFetch((req) => {
+      if (req.url.pathname !== "/graphql") return undefined;
+      const body = JSON.parse(req.body) as { query: string };
+      if (!body.query.includes("mergeQueue(branch")) return jsonResponse({ data: { node: { mergeQueueEntry: null, timelineItems: { nodes: [null] } } } });
+      return jsonResponse({
+        data: { repository: { mergeQueue: { entries: { totalCount: 1, nodes: [{
+          pullRequest: { number: 7 }, baseCommit: { oid: BASE }, headCommit: { oid: SHA, checkSuites: { pageInfo: { hasNextPage: false }, nodes: [null] } },
+        }] } } } },
+      });
+    })), REPO);
+    await expect(queue.getQueueHistory("PR_7")).resolves.toEqual({ queued: false, removed: [] });
+    const groups = await queue.listQueueGroups!({ base: "main", first: 3, gateCheckName: "shrincs-gate", gateAppSlug: "shrincs-review-bot" });
+    expect(groups).toHaveLength(0);
+    expect(groups.totalCount).toBe(1);
   });
 });
 

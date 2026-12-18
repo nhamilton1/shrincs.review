@@ -96,6 +96,31 @@ describe("GitHub client rate limits", () => {
     expect(stats.rateLimitWaits).toBe(8);
   }));
 
+  it.effect("turns a null or malformed GraphQL body into a typed GraphQL error instead of a TypeError", () => Effect.gen(function* () {
+    const answers = [
+      new Response("null", { status: 200 }),
+      new Response(JSON.stringify({ data: null, errors: null }), { status: 200 }),
+      new Response(JSON.stringify({ errors: [null] }), { status: 200 }),
+    ];
+    const fetchImpl = (async () => answers.shift()!) as unknown as typeof fetch;
+    const ghLayer = TrainGitHub.layer({ fetchImpl, onRateLimit: () => Effect.void }).pipe(
+      Layer.provide(TrainTokenSource.envLayer(Redacted.make("t"))),
+    );
+    const errors = yield* Effect.gen(function* () {
+      const gh = yield* TrainGitHub.Service;
+      return [
+        yield* Effect.flip(gh.graphql("q", {})),
+        yield* Effect.flip(gh.graphql("q", {})),
+        yield* Effect.flip(gh.graphql("q", {})),
+      ];
+    }).pipe(Effect.provide(ghLayer));
+    expect(errors).toMatchObject([
+      { _tag: "TrainGitHub.GraphQLError", message: "empty GraphQL response" },
+      { _tag: "TrainGitHub.GraphQLError", message: "empty GraphQL response" },
+      { _tag: "TrainGitHub.GraphQLError", message: "empty GraphQL response" },
+    ]);
+  }));
+
   it("does not retry non-rate-limit 403 permission errors", async () => {
     let calls = 0;
     const fetchImpl = (async () => {

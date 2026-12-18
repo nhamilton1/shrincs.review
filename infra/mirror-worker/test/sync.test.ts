@@ -833,4 +833,48 @@ describe("mirror-worker clean sync & F5/jargon-gated publisher", () => {
     });
     expect(map.get("FND-080004")?.number).toBe(12);
   });
+
+  it("treats 409 duplicate-delivery from POST /internal/events as idempotent success without masking other 409s", async () => {
+    const github: MirrorGitHubAdapter = {
+      syncCleanBaseBranch: async ({ targetCommit }) => ({ syncedCommit: targetCommit, updated: false }),
+      ensureLabels: async () => {},
+      ensureWelcomeIssue: async () => ({ number: 1, created: false }),
+      listPublishedFindingIds: async () => new Map(),
+      openIssue: async () => ({ number: 15, url: "https://github.com/shrincsnet/review-libshrincs/issues/15" }),
+      openPullRequest: async () => ({ number: 16, url: "https://github.com/shrincsnet/review-libshrincs/pull/16" }),
+    };
+    const opts = {
+      config: CFG,
+      pinsByKey: new Map([["libshrincs", { pinKey: "libshrincs", sourceRepo: "SHRINCS/libshrincs", commit: "b".repeat(40) }]]),
+      acceptedFindings: [
+        {
+          findingId: "FND-090001",
+          pinKey: "libshrincs",
+          title: "Replay idempotency test",
+          severity: "medium",
+          findingType: "impl-bug",
+          summary: "Duplicate delivery must not abort reconciliation.",
+          supportingReviews: 2,
+        },
+      ],
+      siteOrigin: "https://shrincs.review",
+      apiBase: "https://shrincs.review",
+      internalHmacSecret: "test-secret",
+      continueOnMirrorError: true,
+    };
+
+    const dup = await runMirrorSyncCycle(opts, {
+      github,
+      fetch: (async () => new Response(JSON.stringify({ error: "idempotency-conflict", reason: "duplicate-delivery" }), { status: 409 })) as typeof fetch,
+    });
+    expect(dup.errors).toEqual([]);
+    expect(dup.published).toHaveLength(1);
+
+    const otherConflict = await runMirrorSyncCycle(opts, {
+      github,
+      fetch: (async () => new Response(JSON.stringify({ error: "conflict", reason: "state-mismatch" }), { status: 409 })) as typeof fetch,
+    });
+    expect(otherConflict.errors).toHaveLength(1);
+    expect(otherConflict.errors[0]?.message).toContain("409");
+  });
 });

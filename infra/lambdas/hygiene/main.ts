@@ -162,7 +162,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
       const { lookupApi: api, writeApi } = createTaskApiClients();
       const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
       const trees = yield* Effect.acquireRelease(
-        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles)),
+        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles, undefined, { sleep: timedSleep })),
         (t) => Effect.sync(() => t.cleanup()),
       );
       // Evaluated as a merge group (head files always read, no open-PR count), never as a queue tip.
@@ -201,7 +201,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
       const { lookupApi: api, writeApi } = createTaskApiClients();
       const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
       const trees = yield* Effect.acquireRelease(
-        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles)),
+        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles, undefined, { sleep: timedSleep })),
         (t) => Effect.sync(() => t.cleanup()),
       );
       return yield* Effect.gen(function* () {

@@ -21,6 +21,16 @@ locals {
   # within 30 minutes, and stays in ALARM (one email) through short gaps.
   sustained_periods    = 12
   sustained_datapoints = 6
+
+  # Low-frequency scheduled Lambdas cannot produce 6 five-minute error buckets in half an hour: sweeper (hourly),
+  # reconciler (15 minutes), broker-sweeper/broker-reconciler (invoked by those) and mirror-sync (15 minutes + 6
+  # hours). One failed invocation is a single error bucket, so alarm on the first error bucket over a two-hour
+  # window instead of waiting for a sustained pattern that can never occur.
+  low_frequency_lambda_suffixes = ["-sweeper", "-reconciler", "-mirror-sync"]
+  low_frequency_lambdas = toset([
+    for fn in var.lambda_function_names : fn
+    if length([for suffix in local.low_frequency_lambda_suffixes : suffix if endswith(fn, suffix)]) > 0
+  ])
 }
 
 resource "aws_sns_topic" "alerts" {
@@ -94,9 +104,9 @@ resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
   metric_name         = "Errors"
   dimensions          = { FunctionName = each.value }
   statistic           = "Sum"
-  period              = 300
-  evaluation_periods  = local.sustained_periods
-  datapoints_to_alarm = local.sustained_datapoints
+  period              = contains(local.low_frequency_lambdas, each.value) ? 3600 : 300
+  evaluation_periods  = contains(local.low_frequency_lambdas, each.value) ? 2 : local.sustained_periods
+  datapoints_to_alarm = contains(local.low_frequency_lambdas, each.value) ? 1 : local.sustained_datapoints
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
@@ -110,9 +120,9 @@ resource "aws_cloudwatch_metric_alarm" "lambda_throttles" {
   metric_name         = "Throttles"
   dimensions          = { FunctionName = each.value }
   statistic           = "Sum"
-  period              = 300
-  evaluation_periods  = local.sustained_periods
-  datapoints_to_alarm = local.sustained_datapoints
+  period              = contains(local.low_frequency_lambdas, each.value) ? 3600 : 300
+  evaluation_periods  = contains(local.low_frequency_lambdas, each.value) ? 2 : local.sustained_periods
+  datapoints_to_alarm = contains(local.low_frequency_lambdas, each.value) ? 1 : local.sustained_datapoints
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
@@ -561,9 +571,25 @@ resource "aws_budgets_budget" "bedrock" {
   time_unit    = "MONTHLY"
 
   cost_filter {
-    # Marketplace bills the configured Opus model under its own service name in Cost Explorer.
-    name   = "Service"
-    values = ["Amazon Bedrock", "Claude Opus 5.5 (Amazon Bedrock Edition)"]
+    # Bedrock and Marketplace model SKUs bill under their own service names in Cost Explorer. Keep every Bedrock
+    # service string seen in the account (2026-12-01..17 Cost Explorer): the $1,469.28 actual spend spans
+    # "Amazon Bedrock", "Amazon Bedrock Service", "Claude Opus 5.5 (Amazon Bedrock Edition)" and
+    # "Claude Sonnet 5.5 (Amazon Bedrock Edition)"; lower-volume model SKUs are included so new models are tracked
+    # without another budget edit.
+    name = "Service"
+    values = [
+      "Amazon Bedrock",
+      "Amazon Bedrock Service",
+      "Claude Haiku 5.5 (Amazon Bedrock Edition)",
+      "Claude Opus 5.5 (Amazon Bedrock Edition)",
+      "Claude Sonnet 5 (Amazon Bedrock Edition)",
+      "Claude Sonnet 5.5 (Amazon Bedrock Edition)",
+      "OpenAI GPT-6 Luna (Amazon Bedrock Edition)",
+      "OpenAI GPT-6.1 Terra (Amazon Bedrock Edition)",
+      "OpenAI GPT-6.2 Astra (Amazon Bedrock Edition)",
+      "OpenAI GPT-6.2 Sol (Amazon Bedrock Edition)",
+      "OpenAI GPT-6.3 Astra (Amazon Bedrock Edition)",
+    ]
   }
 
   notification {

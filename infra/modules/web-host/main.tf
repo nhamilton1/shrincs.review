@@ -1605,6 +1605,14 @@ locals {
   edge_nf_zip = "${var.lambda_dist_dir}/edge-not-found.zip"
 }
 
+# Lambda@Edge logs to /aws/lambda/us-east-1.<function> in each edge region where it runs. Manage the us-east-1
+# log group so its retention is bounded (the function cannot set one itself: Lambda@Edge creates it on first use).
+resource "aws_cloudwatch_log_group" "edge_not_found" {
+  name              = "/aws/lambda/us-east-1.${local.edge_nf_fn}"
+  retention_in_days = var.lambda_log_retention_days
+  tags              = { "shrincs:role" = "web" }
+}
+
 data "aws_iam_policy_document" "edge_assume" {
   statement {
     actions = ["sts:AssumeRole"]

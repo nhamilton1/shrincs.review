@@ -24,7 +24,9 @@ EnvironmentFile=/etc/shrincs/train.env
 ExecStart=/opt/shrincs-train/current/bin/bun /opt/shrincs-train/current/app/train.js
 Restart=always
 RestartSec=5
-MemoryMax=2500M
+# 4400M: OOM-killed 4 times on 2026-12-17 at 2500M while materializing large batch trees (now streamed) and running
+# git/GraphQL work; production ran on a manual 4.4G drop-in. Host has 8 GiB RAM shared with the checker.
+MemoryMax=4400M
 TasksMax=512
 LimitNOFILE=65536
 # 0022: batch trees are staged in 0700 staging/ and published atomically into 0750 work/; materialize() explicitly

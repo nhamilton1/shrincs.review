@@ -235,6 +235,36 @@ function sweepStaging(stagingRoot: string): void {
 }
 
 /**
+ * Sweep what a crash or OOM kill left behind: old `batch-<sha12>` worktrees (and their state files) next to the active
+ * `batch-current`, plus staging temp trees and base state temp files. Keeps `batch-current` and the persistent staging
+ * `base/` tree. Best effort; returns the paths it removed.
+ */
+export function sweepOrphanedTrees(workDir: string, stagingDir?: string): string[] {
+  const removed: string[] = [];
+  const remove = (p: string) => {
+    try {
+      rmSync(p, { recursive: true, force: true });
+      removed.push(p);
+    } catch {
+      // Tried again at the next startup or materialize.
+    }
+  };
+  if (existsSync(workDir)) {
+    for (const name of readdirSync(workDir)) {
+      if (!name.startsWith("batch-")) continue;
+      if (name === "batch-current" || name === "batch-current.state.json") continue;
+      remove(join(workDir, name));
+    }
+  }
+  if (stagingDir && existsSync(stagingDir)) {
+    for (const name of readdirSync(stagingDir)) {
+      if (STAGING_LEFTOVER.test(name) || /^base\.state\.json\.tmp-/.test(name)) remove(join(stagingDir, name));
+    }
+  }
+  return removed;
+}
+
+/**
  * Replace `dir` with `staged`. The old tree is moved aside first and then deleted best-effort: it can hold files of the
  * checker's user (Vitest's caches in `node_modules/`), and one the daemon may not delete must never stop the train.
  */

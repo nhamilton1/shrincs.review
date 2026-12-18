@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Effect from "effect/Effect";
 import { afterAll, describe, expect, it } from "vitest";
-import { materialize, materializeFromBase, materializeIncremental, parseRawIncrementalDiff, syncBaseTree } from "../src/workspace.ts";
+import { materialize, materializeFromBase, materializeIncremental, parseRawIncrementalDiff, sweepOrphanedTrees, syncBaseTree } from "../src/workspace.ts";
 
 const root = mkdtempSync(join(tmpdir(), "train-workspace-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -106,6 +106,39 @@ describe("materialize", () => {
     chmodSync(join(staging, aside!, "tree/node_modules/.vitest-cache"), 0o700);
     expect(await run(tip, dir, env, staging)).toBeUndefined();
     expect(readdirSync(staging)).toEqual([]);
+  });
+
+  it("sweeps orphaned batch-* trees and staging temp trees while keeping batch-current and base/", () => {
+    const work = join(root, "sweep-work");
+    const staging = join(root, "sweep-staging");
+    mkdirSync(join(work, "batch-current"), { recursive: true });
+    mkdirSync(join(work, "batch-0123456789ab"), { recursive: true });
+    writeFileSync(join(work, "batch-current.state.json"), "{}");
+    writeFileSync(join(work, "batch-0123456789ab.state.json"), "{}");
+    writeFileSync(join(work, "batch-current.state.json.tmp-1"), "{}");
+    mkdirSync(join(work, "keep-unrelated"), { recursive: true });
+    mkdirSync(join(staging, "base"), { recursive: true });
+    writeFileSync(join(staging, "base.state.json"), "{}");
+    writeFileSync(join(staging, "base.state.json.tmp-2"), "{}");
+    mkdirSync(join(staging, ".stage-killed"), { recursive: true });
+    mkdirSync(join(staging, ".old-killed"), { recursive: true });
+    writeFileSync(join(staging, "implementer-context.1.tmp"), "{}");
+
+    const removed = sweepOrphanedTrees(work, staging).sort();
+    expect(removed).toEqual([
+      join(staging, ".old-killed"),
+      join(staging, ".stage-killed"),
+      join(staging, "base.state.json.tmp-2"),
+      join(staging, "implementer-context.1.tmp"),
+      join(work, "batch-0123456789ab"),
+      join(work, "batch-0123456789ab.state.json"),
+      join(work, "batch-current.state.json.tmp-1"),
+    ].sort());
+    expect(existsSync(join(work, "batch-current"))).toBe(true);
+    expect(existsSync(join(work, "batch-current.state.json"))).toBe(true);
+    expect(existsSync(join(work, "keep-unrelated"))).toBe(true);
+    expect(existsSync(join(staging, "base"))).toBe(true);
+    expect(existsSync(join(staging, "base.state.json"))).toBe(true);
   });
 
   it("ignores a malicious HOME/.gitconfig during git archive (SEC-03)", async () => {

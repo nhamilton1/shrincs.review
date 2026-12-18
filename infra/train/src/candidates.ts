@@ -71,10 +71,10 @@ export const GqlPull = Schema.Struct({
         oid: Schema.String,
         checkSuites: Schema.Struct({
           pageInfo: PageInfo,
-          // GitHub answers null for a suite, or its runs, that it could not read in time.
+          // GitHub answers null for a suite, or a run, that it could not read in time.
           nodes: Schema.Array(Schema.NullOr(Schema.Struct({
             app: Schema.NullOr(Schema.Struct({ slug: Schema.String })),
-            checkRuns: Schema.NullOr(Schema.Struct({ pageInfo: PageInfo, nodes: Schema.Array(GqlRun) })),
+            checkRuns: Schema.NullOr(Schema.Struct({ pageInfo: PageInfo, nodes: Schema.Array(Schema.NullOr(GqlRun)) })),
           }))),
         }),
       }),
@@ -99,10 +99,14 @@ export type Verdict =
 export function checkRuns(p: GqlPull): CheckRun[] {
   const commit = p.commits.nodes[0]?.commit;
   if (!commit) return [];
-  return commit.checkSuites.nodes.flatMap((s) => (s?.checkRuns?.nodes ?? []).map((r) => ({
-    id: r.databaseId, name: r.name, head_sha: commit.oid, status: r.status.toLowerCase(), conclusion: r.conclusion?.toLowerCase() ?? null,
-    completed_at: r.completedAt, external_id: r.externalId, app: s?.app ? { slug: s.app.slug } : null,
-  })));
+  return commit.checkSuites.nodes.flatMap((s) => (s?.checkRuns?.nodes ?? []).flatMap((r) => {
+    // GitHub can return null nodes (or a run without its REST id) when it could not read them in time; skip them.
+    if (!r || typeof r.databaseId !== "number" || typeof r.name !== "string" || typeof r.status !== "string") return [];
+    return [{
+      id: r.databaseId, name: r.name, head_sha: commit.oid, status: r.status.toLowerCase(), conclusion: r.conclusion?.toLowerCase() ?? null,
+      completed_at: r.completedAt ?? null, external_id: r.externalId ?? null, app: s?.app ? { slug: s.app.slug } : null,
+    }];
+  }));
 }
 
 const newest = (runs: CheckRun[], name: string, app: string) => runs.filter((r) => r.name === name && r.app?.slug === app).sort((a, b) => b.id - a.id)[0];

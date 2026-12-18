@@ -292,8 +292,19 @@ export function sideRoutesFor(eventName: string, action: string | null, p: Json,
   const groupOnly = str(p.check_run?.external_id) === "merge-group" && !p.check_run?.pull_requests?.length;
   if (eventName === "check_run" && action === "completed" && str(p.check_run?.name) === "shrincs-gate" &&
       str(p.check_run?.conclusion) === "success" && !groupOnly) r.push("merge-queue");
-  if (eventName === "check_suite" && action === "completed") r.push("merge-queue");
-  if (eventName === "pull_request_review" && (action === "submitted" || action === "dismissed")) r.push("merge-queue");
+  // merge-queue only acts on successful github-actions check suites for PR branches (both same-repo PR suites with
+  // pull_requests and fork PR suites whose gate tag is resolved through the live gate). Non-success suites,
+  // shrincs-review-bot suites (redundant with the shrincs-gate check_run wake-up), default-branch runs and
+  // merge-group suites (gh-readonly-queue/*) cannot enqueue a PR and were the bulk of ~56k invocations/day.
+  const suite = p.check_suite;
+  const suiteBranch = str(suite?.head_branch);
+  const suiteDefaultBranch = str(p.repository?.default_branch) ?? "main";
+  const suiteIsNonPr = suiteBranch !== null && (suiteBranch === suiteDefaultBranch || suiteBranch.startsWith("gh-readonly-queue/"));
+  if (eventName === "check_suite" && action === "completed" && str(suite?.app?.slug) === "github-actions" &&
+      str(suite?.conclusion) === "success" && !suiteIsNonPr) r.push("merge-queue");
+  // A COMMENTED review changes no approval, so neither hygiene nor merge-queue has work to do.
+  if (eventName === "pull_request_review" && (action === "submitted" || action === "dismissed") &&
+      !(action === "submitted" && str(p.review?.state)?.toLowerCase() === "commented")) r.push("merge-queue");
   if (eventName === "pull_request" && (action === "ready_for_review" || action === "labeled" || action === "unlabeled")) r.push("merge-queue");
   // site-deployer: a successful push, scheduled or manually dispatched run of the
   // site workflow on the platform repo's main, the only ref the deployer's attestation check accepts.

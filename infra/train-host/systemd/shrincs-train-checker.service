@@ -29,7 +29,8 @@ Environment=SHRINCS_VALIDATE_CACHE_DIR=/var/lib/shrincs-validate/validate-cache
 ExecStart=/opt/shrincs-train/current/bin/bun /opt/shrincs-train/current/app/checker.js
 Restart=always
 RestartSec=2
-MemoryMax=5G
+# 5500M: validate/Vitest peaked at 5.18G of 5G (96.4%) on 2026-12-17; give ~10% headroom on an 8 GiB host.
+MemoryMax=5500M
 TasksMax=1024
 UMask=0007
 

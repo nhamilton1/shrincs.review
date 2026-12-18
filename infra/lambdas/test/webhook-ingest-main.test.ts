@@ -190,9 +190,15 @@ describe("webhook-ingest main", () => {
     expect(down.f.requests.length).toBe(3); // idempotent call, two retries
   });
 
-  it("invokes merge-queue on completed checks and site-deployer on a successful site workflow run on main", async () => {
+  it("invokes merge-queue only on successful Actions PR check suites, and site-deployer on a successful site workflow run on main", async () => {
     const w = world();
-    await w.h(event("check_suite", { action: "completed", repository, check_suite: { head_sha: "c".repeat(40), status: "completed", conclusion: "success", app: { slug: "github-actions" }, pull_requests: [{ number: 12 }] } }, "d-cs"));
+    const suite = { head_sha: "c".repeat(40), head_branch: "m/fix-1", status: "completed", conclusion: "success", app: { slug: "github-actions" }, pull_requests: [{ number: 12 }] };
+    await w.h(event("check_suite", { action: "completed", repository, check_suite: suite }, "d-cs"));
+    // Non-PR suites (main pushes, merge groups) and failed/foreign suites cannot enqueue a PR.
+    await w.h(event("check_suite", { action: "completed", repository, check_suite: { ...suite, head_branch: "main", pull_requests: [] } }, "d-cs-main"));
+    await w.h(event("check_suite", { action: "completed", repository, check_suite: { ...suite, head_branch: "gh-readonly-queue/main/pr-12-abc", pull_requests: [] } }, "d-cs-mg"));
+    await w.h(event("check_suite", { action: "completed", repository, check_suite: { ...suite, conclusion: "failure" } }, "d-cs-fail"));
+    await w.h(event("check_suite", { action: "completed", repository, check_suite: { ...suite, app: { slug: "shrincs-review-bot" } } }, "d-cs-bot"));
     const run = { id: 99, path: ".github/workflows/site.yml", head_branch: "main", head_sha: "d".repeat(40), event: "push", status: "completed", conclusion: "success" };
     await w.h(event("workflow_run", { action: "completed", repository, workflow_run: run }, "d-wr"));
     await w.h(event("workflow_run", { action: "completed", repository, workflow_run: { ...run, head_branch: "feature" } }, "d-wr2"));
@@ -304,9 +310,26 @@ describe("webhook-ingest main", () => {
     expect(sideRoutesFor("check_run", "completed", { check_run: { name: "shrincs-gate", conclusion: "success", app: { slug: "shrincs-review-bot" } } }, cfg)).toEqual(["merge-queue"]);
     expect(sideRoutesFor("merge_group", "destroyed", {}, cfg)).toEqual([]);
     expect(sideRoutesFor("check_run", "completed", { check_run: { name: "shrincs-gate", conclusion: "success", external_id: "merge-group", pull_requests: [{ number: 42 }] } }, cfg)).toEqual(["merge-queue"]);
-    // Do not narrow check-suite routing: the consumer can resolve successful Actions suites,
-    // including legacy or otherwise incomplete webhook identities, back to a live gate.
-    expect(sideRoutesFor("check_suite", "completed", { check_suite: {} }, cfg)).toEqual(["merge-queue"]);
+    // Only successful Actions check suites on PR branches wake merge-queue (both same-repo PRs and fork PRs).
+    const okSuite = { app: { slug: "github-actions" }, conclusion: "success", head_branch: "t/TASK-1/1/FND-1", pull_requests: [] };
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: okSuite }, cfg)).toEqual(["merge-queue"]);
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: { ...okSuite, head_branch: "m/fix", pull_requests: [{ number: 12 }] } }, cfg)).toEqual(["merge-queue"]);
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: { app: { slug: "github-actions" }, conclusion: "success" } }, cfg)).toEqual(["merge-queue"]);
+    for (const badSuite of [
+      {},
+      { ...okSuite, conclusion: "failure" },
+      { ...okSuite, conclusion: "neutral" },
+      { ...okSuite, app: { slug: "shrincs-review-bot" } },
+      { ...okSuite, app: { slug: "other" } },
+      { ...okSuite, app: null },
+      { ...okSuite, head_branch: "main" },
+      { ...okSuite, head_branch: "gh-readonly-queue/main/pr-12-abc" },
+    ]) expect(sideRoutesFor("check_suite", "completed", { repository, check_suite: badSuite }, cfg), JSON.stringify(badSuite)).toEqual([]);
+    expect(sideRoutesFor("check_suite", "requested", { check_suite: okSuite }, cfg)).toEqual([]);
+    // A commented review changes no approval; approved/dismissed reviews still wake merge-queue.
+    expect(sideRoutesFor("pull_request_review", "submitted", { review: { state: "commented" } }, cfg)).toEqual([]);
+    expect(sideRoutesFor("pull_request_review", "submitted", { review: { state: "approved" } }, cfg)).toEqual(["merge-queue"]);
+    expect(sideRoutesFor("pull_request_review", "dismissed", {}, cfg)).toEqual(["merge-queue"]);
     expect(sideRoutesFor("discussion", "created", {}, cfg)).toEqual(["orchestrator"]);
     expect(sideRoutesFor("push", null, {}, cfg)).toEqual([]);
     // Merge train off (no `train` in the config): no train route for any event (ADR 5098).
@@ -328,7 +351,8 @@ describe("webhook-ingest main", () => {
       expect(sideRoutesFor("check_run", "completed", { check_run: { name } }, on), String(name)).not.toContain("train");
     }
     expect(sideRoutesFor("check_run", "created", { check_run: { name: "shrincs-gate" } }, on)).not.toContain("train");
-    expect(sideRoutesFor("check_suite", "completed", { check_suite: {} }, on)).toEqual(["merge-queue"]);
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: {} }, on)).toEqual([]);
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: okSuite }, on)).toEqual(["merge-queue"]);
     expect(sideRoutesFor("merge_group", "checks_requested", {}, on)).toEqual(["train"]);
     const repo = { default_branch: "main" };
     expect(sideRoutesFor("push", null, { ref: "refs/heads/main", repository: repo }, on)).toEqual(["train"]);

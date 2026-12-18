@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -16,7 +16,7 @@ const archive = `/repos/${repo}/tarball/${sha}`;
 function sweepWith(response: Response) {
   const scratchDir = mkdtempSync(join(tmpdir(), "sweeper-main-"));
   onTestFinished(() => rmSync(scratchDir, { recursive: true, force: true }));
-  const fs = { mkdirSync, rmSync: vi.fn<ScratchFs["rmSync"]>(rmSync) };
+  const fs = { mkdirSync, readdirSync, lstatSync, rmSync: vi.fn<ScratchFs["rmSync"]>(rmSync) };
   const fetch = fakeFetch(({ url }) => {
     if (url.pathname === ref) return jsonResponse({ object: { sha } });
     if (url.pathname === archive) {

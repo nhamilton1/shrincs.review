@@ -288,25 +288,36 @@ export const layer = (options: GitHubOptions = {}) =>
         });
         // The train's GraphQL queries only read, so the whole policy applies.
         const res = yield* withRetry(attempt, true);
-        const body = yield* Effect.tryPromise({
-          try: () => res.json() as Promise<{ data?: T & { rateLimit?: RateLimit }; errors?: { message: string; type?: string }[] }>,
+        const rawBody = yield* Effect.tryPromise({
+          try: () => res.json() as Promise<unknown>,
           catch: (cause) => new GitHubTransportError({ url: "https://api.github.com/graphql", cause }),
         });
-        const fatalErrors = (body.errors ?? []).filter((e) => e.type !== "NOT_FOUND");
-        if (!body.data || fatalErrors.length > 0) {
-          const errs = fatalErrors.length > 0 ? fatalErrors : (body.errors ?? []);
-          const message = errs.map((e) => e.type ?? e.message).join("; ").slice(0, 300);
+        // GitHub can answer 200 with a null or non-object body (incident 2026-12-17: `body.errors` on null threw a
+        // TypeError that failed 25 cycles). Treat anything but a JSON object as an empty GraphQL answer.
+        if (typeof rawBody !== "object" || rawBody === null || Array.isArray(rawBody)) {
+          return yield* new GitHubGraphQLError({ message: "empty GraphQL response" });
+        }
+        const body = rawBody as {
+          data?: (T & { rateLimit?: RateLimit }) | null;
+          errors?: ({ message: string; type?: string } | null)[] | null;
+        };
+        const errors = Array.isArray(body.errors) ? body.errors.filter((e): e is { message: string; type?: string } => e !== null && e !== undefined) : [];
+        const fatalErrors = errors.filter((e) => e.type !== "NOT_FOUND");
+        const data = typeof body.data === "object" && body.data !== null ? body.data : undefined;
+        if (!data || fatalErrors.length > 0) {
+          const errs = fatalErrors.length > 0 ? fatalErrors : errors;
+          const message = errs.map((e) => e.type ?? e.message).filter(Boolean).join("; ").slice(0, 300) || "empty GraphQL response";
           return yield* new GitHubGraphQLError({ message });
         }
-        if (body.data.rateLimit) {
-          const rateLimit = body.data.rateLimit;
+        if (data.rateLimit) {
+          const rateLimit = data.rateLimit;
           yield* Ref.update(statsRef, (s) => ({
             ...s,
             lastRate: rateLimit,
             spent: s.spent + rateLimit.cost,
           }));
         }
-        return body.data as T;
+        return data as T;
       });
 
       /**

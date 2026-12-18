@@ -23,6 +23,8 @@ import {
   CheckerSocketError,
   daemonExitLine,
   drainEvents,
+  HOLD_RECHECK_MS,
+  holdBackoffMs,
   hygieneVerdictLayer,
   LOCK_RENEW_EVERY,
   LockLost,
@@ -78,6 +80,14 @@ describe("host helpers (ADR 5098)", () => {
 
     const upperBool = await Effect.runPromise(readHostConfig({ ...env, IGNORE_HOLD_IN_DRY_RUN: "TRUE", HTTPS_PROXY: "" }));
     expect(upperBool.ignoreHoldInDryRun).toBe(true);
+  });
+
+  it("backs off GitHub rechecks while held, ignoring dry-run-only holds", () => {
+    expect(holdBackoffMs("github-queue-has-3-entries")).toBe(HOLD_RECHECK_MS);
+    expect(holdBackoffMs("github-queue-entry-waiting-25-min")).toBe(HOLD_RECHECK_MS);
+    expect(holdBackoffMs("graphql-budget-low-2000")).toBe(HOLD_RECHECK_MS);
+    expect(holdBackoffMs("github-queue-has-2-entries (ignored: dry-run)")).toBe(0);
+    expect(holdBackoffMs(undefined)).toBe(0);
   });
 
   it("gives Lambda invokes and SQS long polls their own timeouts", () => {
@@ -427,6 +437,7 @@ describe("host helpers (ADR 5098)", () => {
       readonly receive: (call: number) => Effect.Effect<readonly ReturnType<typeof msg>[]>;
       readonly refreshFails?: boolean;
       readonly scannedFromMs?: number;
+      readonly ackOnly?: boolean;
     }) => {
       const waits: number[] = [];
       const deletes: string[][] = [];
@@ -453,7 +464,7 @@ describe("host helpers (ADR 5098)", () => {
         numberForHead: () => Effect.succeed(Option.none()),
       } as unknown as Train.Interface);
       const exit = Effect.runPromiseExit(
-        drainEvents("q", 20, opts.scannedFromMs ?? 0).pipe(
+        drainEvents("q", 20, opts.scannedFromMs ?? 0, opts.ackOnly ? { ackOnly: true } : {}).pipe(
           Effect.provide(Layer.mergeAll(aws, train, TestClock.layer(), Logger.layer([capture]))),
         ),
       );
@@ -468,6 +479,15 @@ describe("host helpers (ADR 5098)", () => {
       expect(r.deletes).toEqual([["rh-old0", "rh-old1", "rh-old2"], ["rh-new0", "rh-new1", "rh-unstamped"]]);
       expect(r.order).toEqual(["delete", "refresh", "delete"]);
       expect(r.logs).toEqual([{ received: 6, stale: 3, fresh: 3, prs: 3, deleted: 6 }]);
+    });
+
+    it("coalesces and acknowledges fresh wake-ups without refreshing PRs during a hold cooldown", async () => {
+      const batches = [[...batch("old", [1], OLD), ...batch("new", [4, 5], NEW)]];
+      const r = await run({ receive: (i) => Effect.succeed(batches[i] ?? []), scannedFromMs: SCAN, ackOnly: true });
+      expect(Exit.isSuccess(r.exit)).toBe(true);
+      expect(r.refreshes).toEqual([]);
+      expect(r.deletes.flat().sort()).toEqual(["rh-new0", "rh-new1", "rh-old0"]);
+      expect(r.logs).toEqual([{ received: 3, stale: 1, fresh: 2, prs: 0, deleted: 3, coalesced: true }]);
     });
 
     it("keeps receiving past MAX_RECEIVES while every batch is full and stale, up to MAX_STALE_RECEIVES", async () => {
