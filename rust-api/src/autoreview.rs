@@ -31,6 +31,7 @@ use indexmap::IndexMap;
 use parking_lot::Mutex;
 use regex::Regex;
 use rusqlite::{params, types::Value as Sql};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::{collections::{HashMap, HashSet}, sync::{Arc, LazyLock}};
 
@@ -124,6 +125,26 @@ pub fn hash_record(r: &RecordFile) -> String {
     sha256(text)
 }
 
+/// Record hashes of findings and nodes, computed before the writer is taken (record text is pure content).
+struct PreparedRecordHashes {
+    findings: Box<[String]>,
+    nodes: Box<[String]>,
+}
+
+pub fn prepare_content_for_autoreview(repo: &RepoContent) {
+    repo.memo.set(PreparedRecordHashes {
+        findings: repo.findings.iter().map(|b| hash_record(&b.finding)).collect::<Vec<_>>().into_boxed_slice(),
+        nodes: repo.nodes.iter().map(|n| hash_record(n)).collect::<Vec<_>>().into_boxed_slice(),
+    });
+}
+
+fn prepared_record_hashes(repo: &RepoContent) -> Arc<PreparedRecordHashes> {
+    repo.memo.get(|| PreparedRecordHashes {
+        findings: repo.findings.iter().map(|b| hash_record(&b.finding)).collect::<Vec<_>>().into_boxed_slice(),
+        nodes: repo.nodes.iter().map(|n| hash_record(n)).collect::<Vec<_>>().into_boxed_slice(),
+    })
+}
+
 /// Hash of a finding's own record (path, front matter, body), without its reviews: the content a designation judged.
 pub fn finding_content_hash(b: &FindingBundle) -> String {
     hash_record(&b.finding)
@@ -140,7 +161,10 @@ fn finding_hash(repo: Option<&RepoContent>, id: &str) -> Option<String> {
         return Some(h.clone());
     }
     let (_, last) = *finding_index(repo).0.get(id)?;
-    let h = finding_content_hash(&repo.findings[last]);
+    let h = match repo.memo.peek::<PreparedRecordHashes>() {
+        Some(prepared) => prepared.findings.get(last).cloned(),
+        None => None,
+    }.unwrap_or_else(|| finding_content_hash(&repo.findings[last]));
     hashes.0.lock().insert(id.to_owned(), h.clone());
     Some(h)
 }
@@ -457,28 +481,44 @@ fn candidates(ctx: &Ctx, repo: &RepoContent) -> Res<Vec<Candidate>> {
     // One context for the whole pass: it only reads, so the people and lease lookups behind it cannot change midway.
     let base = memoized_reads(derive_ctx_without_designations(ctx, ctx.repo.as_ref()));
     let dctx = DeriveContext { require_final_auto_review: min_swarm > 0.0, ..base.clone() };
+    let hashes = prepared_record_hashes(repo);
     let mut out = vec![];
-    for b in &repo.findings {
-        let state = derive_finding(b, &dctx)?.state;
-        let open = ["in-review", "reopened", "contested", "escalated-review"].contains(&state.as_str());
-        let swarm = counted_swarm_reviews(b, &base)?;
+    for (i, b) in repo.findings.iter().enumerate() {
+        let outcome = derive_finding(b, &dctx)?;
+        let state = outcome.state.as_str();
+        let open = ["in-review", "reopened", "contested", "escalated-review"].contains(&state);
+        // The same counted reviews as `counted_swarm_reviews(b, &base)`, without classifying every review twice.
+        let swarm = if b.reviews.is_empty() {
+            Vec::new()
+        } else {
+            let counted: FxHashSet<&str> = outcome.reviews.iter().filter(|r| r.counted).map(|r| r.id.as_str()).collect();
+            let mut reviews: Records = b.reviews.iter().filter(|r| counted.contains(r.id())).cloned().collect();
+            reviews.sort_by(|a, b| locale_cmp(a.id(), b.id()));
+            reviews
+        };
         // Owner decision 2026-12-13: for findings, wait until at least `auto_review_min_swarm_reviews` (2) counted
         // independent swarm reviews have merged before enqueueing Claude to review the cumulative reviews and classify.
         if min_swarm > 0.0 && open && (swarm.len() as f64) < min_swarm {
             continue;
         }
-        out.push(Candidate { kind: "finding", object: b.finding.id().to_owned(), hash: hash_finding_with_reviews(b, &swarm), open });
+        let hash = if swarm.is_empty() {
+            hashes.findings.get(i).cloned().unwrap_or_else(|| hash_record(&b.finding))
+        } else {
+            hash_finding_with_reviews(b, &swarm)
+        };
+        out.push(Candidate { kind: "finding", object: b.finding.id().to_owned(), hash, open });
     }
-    let mut by_subject: HashMap<&str, Records> = HashMap::new();
+    let mut by_subject: FxHashMap<&str, Records> = FxHashMap::default();
     for r in &repo.reviews {
         if let Some(subject) = r.str("subject") {
             by_subject.entry(subject).or_default().push(r.clone());
         }
     }
-    for n in &repo.nodes {
+    for (i, n) in repo.nodes.iter().enumerate() {
         let Some(id) = n.str("id") else { continue };
         let status = derive_node_status(n, by_subject.get(id).map_or(&[][..], Vec::as_slice), &dctx, &[], &[])?;
-        out.push(Candidate { kind: "object", object: id.to_owned(), hash: hash_record(n), open: status == "draft" });
+        let hash = hashes.nodes.get(i).cloned().unwrap_or_else(|| hash_record(n));
+        out.push(Candidate { kind: "object", object: id.to_owned(), hash, open: status == "draft" });
     }
     Ok(out)
 }
@@ -492,15 +532,21 @@ pub fn enqueue_from_import(ctx: &Ctx, repo: &RepoContent, request_id: &str) -> R
     if runtime(ctx).is_none() {
         return Ok(out);
     }
-    let first = ctx.db.count("SELECT COUNT(*) AS n FROM auto_review_jobs", [])? == 0;
+    // One read of the existing (object, content_hash) pairs instead of one point query per finding and node.
+    let mut existing: FxHashMap<Box<str>, FxHashSet<Box<str>>> = FxHashMap::default();
+    for (object, hash) in ctx.db.all::<(String, String)>("SELECT object, content_hash FROM auto_review_jobs", [])? {
+        existing.entry(object.into_boxed_str()).or_default().insert(hash.into_boxed_str());
+    }
+    let first = existing.is_empty();
     let now = ctx.now_iso();
     for c in candidates(ctx, repo)? {
-        if ctx.db.exists("SELECT 1 AS x FROM auto_review_jobs WHERE object = ? AND content_hash = ?", [&c.object, &c.hash])? {
+        if existing.get(c.object.as_str()).is_some_and(|hashes| hashes.contains(c.hash.as_str())) {
             continue;
         }
         let state = if !c.open { "skipped" } else if first { "backlog" } else { "queued" };
         let id = format!("ARJ-{}", ctx.random_uuid());
         ctx.db.run(INSERT_JOB, params![id, c.kind, c.object, c.hash, state, now, now])?;
+        existing.entry(c.object.clone().into_boxed_str()).or_default().insert(c.hash.clone().into_boxed_str());
         match state {
             "queued" => {
                 out.queued += 1;

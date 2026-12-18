@@ -267,7 +267,7 @@ export function downloadArchiveWithRetryEffect(
  */
 export const VALIDATION_ARCHIVE_BYTE_LIMIT = 2 * 1024 * 1024 * 1024;
 
-const VALIDATION_ROOT_PREFIXES = [
+const VALIDATION_ROOT_PREFIXES: ReadonlySet<string> = new Set([
   "baseline/",
   "tasks/",
   "findings/",
@@ -283,11 +283,12 @@ const VALIDATION_ROOT_PREFIXES = [
   "people/",
   "governance/",
   "campaigns/",
-] as const;
+]);
 
 /** Repository paths `loadRepo` / `validateContent` inspect; skips platform/site/rust-api/infra/docs/tests/scripts. */
 export function shouldKeepValidationPath(relPath: string): boolean {
-  return VALIDATION_ROOT_PREFIXES.some((prefix) => relPath.startsWith(prefix));
+  const slash = relPath.indexOf("/");
+  return slash > 0 && VALIDATION_ROOT_PREFIXES.has(relPath.slice(0, slash + 1));
 }
 
 const defaultGetHeadFile = GitHubClient.prototype.getHeadFile;

@@ -111,12 +111,183 @@ export function capExcerptsToBudget(job: AutoReviewJob, all: CitationExcerpt[], 
     let d = 0;
     return all.map((e) => (isPdfExcerpt(e) ? pdf[d++]! : source[s++]!));
   };
-  const withoutPdfText = buildAutoReviewPrompt(job, merge(pdfs.map((e) => ({ ...e, text: "" }))));
+  const withoutPdfText = buildUserPrompt(job, merge(pdfs.map((e) => ({ ...e, text: "" }))));
   const free = job.budget_micros - opening.reduce((n, m) => n + m.worst(withoutPdfText), 0);
   const perByte = opening.reduce((n, { price: p }) => n + (p ? Math.max(p.input, p.cache_read, p.cache_write) : 0), 0);
   const affordable = perByte > 0 ? Math.floor(free / perByte) : 0;
   const cap = Math.max(MAX_TOTAL_EXCERPT_BYTES - size(source), Math.min(affordable, MAX_PDF_EXCERPT_BYTES));
   return merge(capTotalExcerptBytes(pdfs, cap));
+}
+
+
+/**
+ * Static prefix sent in Converse's `system` field. Moving the (static) severity policy here keeps the cacheable prefix
+ * above Bedrock's prompt-cache minimum (512 tokens for Claude, 1,024 for Ergo) without duplicating it in the user turn.
+ */
+export function buildStaticSystemPrompt(severityPolicy: string): string {
+  const policy = severityPolicy.trim();
+  return policy ? `${AUTO_REVIEW_SYSTEM}\n\n## Severity policy\n${policy}` : AUTO_REVIEW_SYSTEM;
+}
+
+/** User turn with the static severity-policy section removed (it now lives in the cached system prefix). */
+export function buildUserPrompt(job: AutoReviewJob, excerpts: CitationExcerpt[]): string {
+  const full = buildAutoReviewPrompt(job, excerpts);
+  if (!job.severity_policy.trim()) return full;
+  const marker = `## Severity policy\n${job.severity_policy}\n`;
+  const at = full.indexOf(marker);
+  if (at < 0) return full;
+  return full.slice(0, at) + full.slice(at + marker.length);
+}
+
+function findingNumber(id: string): number | undefined {
+  const match = /^FND-(\d+)$/.exec(id);
+  return match ? Number(match[1]) : undefined;
+}
+
+/**
+ * The API rejects a result whose `duplicate_of` is not an earlier finding (production 2026-12-17: 20 failed jobs in
+ * 24h after the whole panel already ran). Catch it at the model-output boundary so the model gets its one retry
+ * instead of the job failing after all calls are paid for.
+ */
+export function duplicateReferenceError(job: Pick<AutoReviewJob, "kind" | "object">, output: AutoReviewOutput): string | null {
+  if (job.kind !== "finding" || output.verdict !== "duplicate" || !output.duplicate_of) return null;
+  const own = findingNumber(job.object);
+  const target = findingNumber(output.duplicate_of);
+  if (own !== undefined && target !== undefined && target >= own) {
+    return `duplicate_of ${output.duplicate_of} is not earlier than ${job.object}`;
+  }
+  return null;
+}
+
+export type OutputRecovery = "direct" | "fenced" | "embedded" | "repaired" | "none";
+
+export type ModelParseResult =
+  | { ok: true; value: AutoReviewOutput; recovery: OutputRecovery }
+  | { ok: false; error: string; recovery: OutputRecovery };
+
+/** All balanced `{...}` substrings, in closing order (outer objects after their nested children). */
+function findBalancedJsonObjects(text: string): string[] {
+  const out: string[] = [];
+  const stack: number[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      stack.push(i);
+    } else if (ch === "}" && stack.length > 0) {
+      const start = stack.pop()!;
+      out.push(text.slice(start, i + 1));
+    }
+  }
+  return out;
+}
+
+/**
+ * Repair common model JSON defects without changing the schema or inventing fields: literal control characters inside
+ * strings (raw newlines/tabs are the usual culprit) and trailing commas before `}` / `]`.
+ */
+export function repairJsonSyntax(text: string): { text: string; changed: boolean } {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  let changed = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        out += ch;
+        inString = false;
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (code < 0x20) {
+        changed = true;
+        if (ch === "\n") out += "\\n";
+        else if (ch === "\r") out += "\\r";
+        else if (ch === "\t") out += "\\t";
+        else if (ch === "\b") out += "\\b";
+        else if (ch === "\f") out += "\\f";
+        else out += `\\u${code.toString(16).padStart(4, "0")}`;
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j]!)) j++;
+      if (text[j] === "}" || text[j] === "]") {
+        changed = true;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return { text: out, changed };
+}
+
+/**
+ * Parse a model answer tolerating prose around the JSON object, markdown fences and the minor syntax defects above,
+ * while still validating the exact strict schema through `parseAutoReviewOutput`. Valid outputs recovered from prose
+ * or repair avoid a second full-context model call (the expensive retry path).
+ */
+export function parseModelReviewOutput(
+  text: string,
+  kind: AutoReviewJob["kind"],
+  citations: CitationRef[],
+  panelSize = 0,
+): ModelParseResult {
+  const trimmed = text.replace(/^\uFEFF/, "").trim();
+  const candidates: Array<{ text: string; origin: OutputRecovery }> = [];
+  const seen = new Set<string>();
+  const add = (candidate: string, origin: OutputRecovery) => {
+    const c = candidate.trim();
+    if (!c || seen.has(c)) return;
+    seen.add(c);
+    candidates.push({ text: c, origin });
+  };
+  if (trimmed) add(trimmed, "direct");
+  for (const match of trimmed.matchAll(/```[^\S\r\n]*(?:json)?[^\S\r\n]*\r?\n?([\s\S]*?)```/gi)) {
+    add(match[1] ?? "", "fenced");
+  }
+  for (const obj of findBalancedJsonObjects(trimmed).reverse()) add(obj, "embedded");
+  let bestError: string | undefined;
+  for (const candidate of candidates) {
+    const direct = parseAutoReviewOutput(candidate.text, kind, citations, panelSize);
+    if (direct.ok) return { ...direct, recovery: candidate.origin };
+    if (direct.error !== "not JSON" && bestError === undefined) bestError = direct.error;
+    const repaired = repairJsonSyntax(candidate.text);
+    if (repaired.changed) {
+      const fixed = parseAutoReviewOutput(repaired.text, kind, citations, panelSize);
+      if (fixed.ok) return { ...fixed, recovery: "repaired" };
+      if (fixed.error !== "not JSON" && bestError === undefined) bestError = fixed.error;
+    }
+  }
+  return { ok: false, error: bestError ?? "not JSON", recovery: "none" };
 }
 
 function normalizeLineRange(lines: string | undefined): string {
@@ -299,6 +470,28 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
   let inFlight = 0;
   let calls = 0;
   const voted: string[] = [];
+  const systemPrompt = buildStaticSystemPrompt(job.severity_policy);
+  const usageByModel = new Map<string, {
+    calls: number;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_input_tokens: number;
+    cache_write_input_tokens: number;
+    cost_micros: number;
+  }>();
+  const recordUsage = (model: string, usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number } | null, costMicros: number) => {
+    const u = usageByModel.get(model) ?? {
+      calls: 0, input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_write_input_tokens: 0, cost_micros: 0,
+    };
+    u.calls++;
+    u.input_tokens += usage?.inputTokens ?? 0;
+    u.output_tokens += usage?.outputTokens ?? 0;
+    u.cache_read_input_tokens += usage?.cacheReadTokens ?? 0;
+    u.cache_write_input_tokens += usage?.cacheWriteTokens ?? 0;
+    u.cost_micros += costMicros;
+    usageByModel.set(model, u);
+  };
+  const usageSummary = () => [...usageByModel.entries()].map(([model, u]) => ({ model, ...u }));
 
   /** One model: up to two attempts. Fails with the error string the single-model path has always reported. */
   const defaultMaxTokens = Math.min(16_000, Math.max(4_000, 3_000 + job.citations.length * 250));
@@ -308,7 +501,7 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
     if (!price) return yield* Effect.fail(`no price for ${provider.name}:${provider.model}`);
     const maxTokens = outputCap(m);
     const infer = Effect.fnUntraced(function* (attempt: 1 | 2) {
-      const req: ModelRequest = { system: AUTO_REVIEW_SYSTEM, user: attempt === 1 ? user : user + RETRY_NOTE, maxTokens };
+      const req: ModelRequest = { system: systemPrompt, user: attempt === 1 ? user : user + RETRY_NOTE, maxTokens };
       const worst = worstCaseMicros(req, price, deps.overheadTokens ?? 2000, provider);
       if (spent + inFlight + worst > job.budget_micros) {
         return yield* Effect.fail(`budget: call worst case ${worst} µUSD exceeds the item's remaining ${job.budget_micros - spent - inFlight} µUSD`);
@@ -328,24 +521,46 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
       inFlight -= worst;
       const actual = Math.max(res.costMicros ?? 0, res.usage ? actualMicros(res.usage, price) : worst);
       spent += actual;
+      recordUsage(provider.model, res.usage, actual);
       if (provider.name === "session" && actual > worst) return yield* Effect.fail("session cost exceeded reservation");
-      const parsed = parseAutoReviewOutput(res.text, job.kind, job.citations);
+      const parsedRaw = parseModelReviewOutput(res.text, job.kind, job.citations);
+      const duplicateError = parsedRaw.ok ? duplicateReferenceError(job, parsedRaw.value) : null;
+      const parsed: ModelParseResult = duplicateError
+        ? { ok: false, error: duplicateError, recovery: parsedRaw.recovery }
+        : parsedRaw;
+      log(JSON.stringify({
+        msg: "auto-review.model-call", job: job.job_id, object: job.object, model: provider.model, attempt,
+        stop: res.stopReason,
+        input_tokens: res.usage?.inputTokens ?? null,
+        output_tokens: res.usage?.outputTokens ?? null,
+        cache_read_input_tokens: res.usage?.cacheReadTokens ?? null,
+        cache_write_input_tokens: res.usage?.cacheWriteTokens ?? null,
+        cost_micros: actual,
+        output_valid: parsed.ok,
+        ...(parsed.ok ? { output_recovery: parsed.recovery } : { error: parsed.error }),
+      }));
       if (!parsed.ok) log(JSON.stringify({ msg: "auto-review.invalid-output", job: job.job_id, model: provider.model, attempt, error: parsed.error, stop: res.stopReason }));
-      return parsed;
+      return { ...parsed, stopReason: res.stopReason };
     });
     const first = yield* infer(1);
-    const parsed = first.ok ? first : yield* infer(2);
-    if (!parsed.ok) return yield* Effect.fail(`model output failed validation twice: ${parsed.error}`);
+    // A truncated answer (reasoning models spend output tokens thinking) will not become valid on an identical retry:
+    // skip the second full-context call instead of paying for the same truncation twice.
+    const retryable = first.stopReason !== "max_tokens" && first.stopReason !== "guardrail_intervened";
+    const parsed = first.ok || !retryable ? first : yield* infer(2);
+    if (!parsed.ok) {
+      if (!retryable && !first.ok) return yield* Effect.fail(`model output truncated (${first.stopReason}, not retried): ${first.error}`);
+      return yield* Effect.fail(`model output failed validation twice: ${parsed.error}`);
+    }
     return parsed.value;
   });
 
   const review = Effect.gen(function* () {
     const opening = panel.slice(0, quorum).map((m) => ({
       price: m.price,
-      worst: (user: string) => (m.price ? worstCaseMicros({ system: AUTO_REVIEW_SYSTEM, user, maxTokens: outputCap(m) }, m.price, deps.overheadTokens ?? 2000, m.provider) : 0),
+      worst: (user: string) => (m.price ? worstCaseMicros({ system: systemPrompt, user, maxTokens: outputCap(m) }, m.price, deps.overheadTokens ?? 2000, m.provider) : 0),
     }));
     const excerpts = capExcerptsToBudget(job, yield* fetchExcerpts(job.citations, deps), opening);
-    const user = buildAutoReviewPrompt(job, excerpts);
+    const user = buildUserPrompt(job, excerpts);
     let output: AutoReviewOutput;
     if (panel.length === 1) {
       output = yield* reviewOne(panel[0]!, user);
@@ -374,7 +589,7 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
         msg: "auto-review.panel", job: job.job_id, object: job.object,
         votes: votes.map((v) => ({ model: v.model, verdict: v.output.verdict, severity: v.output.severity, duplicate_of: v.output.duplicate_of, confidence: v.output.confidence })),
         failures, result: merged.ok ? { verdict: merged.value.verdict, severity: merged.value.severity, majority: merged.majority, total: merged.total } : merged.error,
-        cost_micros: spent,
+        cost_micros: spent, attempts: calls, model_usage: usageSummary(),
       }));
       if (!merged.ok) {
         const why = [merged.error, ...failures].join("; ");
@@ -411,6 +626,10 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
   }));
   // The designation records which models voted (all of them when it failed); 200 characters at most on the API side.
   const model = (voted.length > 0 ? voted : panel.map((m) => m.provider.model)).join("+");
+  log(JSON.stringify({
+    msg: "auto-review.complete", job: job.job_id, object: job.object, ok: outcome.ok === true,
+    cost_micros: spent, attempts: calls, model, model_usage: usageSummary(),
+  }));
   const ev = { type: "auto-review.result", job_id: job.job_id, ...outcome, cost_micros: spent, model };
   await deps.report(ev);
   return ev;

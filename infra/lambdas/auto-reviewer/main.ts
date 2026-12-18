@@ -2,7 +2,7 @@
 // API's public origin are reached directly. Env: AUTO_REVIEW_MODELS (comma-separated review panel, cheapest first;
 // default DEFAULT_PANEL), TASK_API_BASE, INTERNAL_HMAC_SECRET_ARN, AWS_REGION; prices from policy/orchestrator.yaml
 // bundled at build. A single model in AUTO_REVIEW_MODELS (or the older AUTO_REVIEW_MODEL) is the original one-model path.
-import { BedrockRuntimeClient, ConverseCommand } from "@aws-sdk/client-bedrock-runtime";
+import { BedrockRuntimeClient } from "@aws-sdk/client-bedrock-runtime";
 import { SecretsManagerClient } from "@aws-sdk/client-secrets-manager";
 import { autoReviewDeliveryKey, type AutoReviewJob } from "@shrincs/checker";
 import * as Duration from "effect/Duration";
@@ -13,7 +13,7 @@ import { CachedSecretStore } from "../lib/aws/secrets.ts";
 import { makeLogger } from "../lib/env.ts";
 import { TaskApiClient } from "../lib/task-api.ts";
 import { SessionProvider, sessionSecretArn } from "../orchestrator/session.ts";
-import { BedrockProvider, type ConverseClient, type ConverseOutput } from "../orchestrator/providers.ts";
+import { PromptCachingBedrockProvider } from "./bedrock.ts";
 import { handle } from "./handler.ts";
 import { decodeCitationBytesAsync } from "./pdf.ts";
 
@@ -205,10 +205,9 @@ export async function handler(job: AutoReviewJob): Promise<Record<string, unknow
   const region = process.env.AWS_REGION as string;
   const models = panelModels(process.env, job.model);
   const { bedrock, api, secrets } = getClients(region, process.env.TASK_API_BASE as string, process.env.INTERNAL_HMAC_SECRET_ARN as string);
-  const converse: ConverseClient = { converse: async (input) => (await bedrock.send(new ConverseCommand(input))) as ConverseOutput };
   const sessionArn = sessionSecretArn(process.env.SESSION_SECRET_ARN, process.env.INTERNAL_HMAC_SECRET_ARN as string);
   const panel = models.map((model) => ({
-    provider: sessionArn ? new SessionProvider(model, () => secrets.getString(sessionArn), fetch, "review") : new BedrockProvider(converse, model),
+    provider: sessionArn ? new SessionProvider(model, () => secrets.getString(sessionArn), fetch, "review") : new PromptCachingBedrockProvider(bedrock, model),
     price: PRICES[`bedrock:${model}`],
     ...(MAX_OUTPUT_TOKENS[model] ? { maxOutputTokens: MAX_OUTPUT_TOKENS[model] } : {}),
   }));

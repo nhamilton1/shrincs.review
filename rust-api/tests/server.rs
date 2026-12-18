@@ -786,7 +786,12 @@ async fn snapshot_answers_conditional_get_with_304() {
         assert_eq!(first.status().as_u16(), 200, "{workers:?}");
         let etag = first.headers()["etag"].to_str().unwrap().to_owned();
         assert!(etag.starts_with("W/\"") && etag.len() == 68 && etag.ends_with('"'), "{workers:?} {etag}");
-        assert!(first.headers()["cache-control"].to_str().unwrap().starts_with("public, max-age="));
+        let cache_control = first.headers()["cache-control"].to_str().unwrap();
+        assert!(cache_control.starts_with("public, max-age="), "{cache_control}");
+        if workers.is_none() {
+            let max_age: i64 = cache_control.strip_prefix("public, max-age=").unwrap().parse().unwrap();
+            assert!((30..=60).contains(&max_age), "{cache_control}");
+        }
         let body = first.bytes().await.unwrap();
         if workers.is_none() {
             let zipped = api.request(Method::GET, "/api/v1/snapshot", None, None).header("accept-encoding", "gzip").send().await.unwrap();

@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { basename, join, relative, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { loadCampaignsSync } from "./campaigns.ts";
-import { parseFrontMatter } from "./frontmatter.ts";
+import { parseFrontMatter, parseFrontMatterBytes } from "./frontmatter.ts";
 import { PIN_FILE } from "./ids.ts";
 import { err, type Issue } from "./issues.ts";
 import type { RecordCache } from "./record-cache.ts";
@@ -131,10 +131,21 @@ export interface RecordCheckout {
   list(dir: string): string[];
   exists(path: string): boolean;
   read(path: string): string;
+  /** Raw bytes when available (avoids decoding bodies in byte-oriented caches). */
+  readBytes?(path: string): Uint8Array;
+}
+
+/** A cache that can key records by raw file bytes instead of a decoded text string. */
+interface ByteRecordCache {
+  recordBytes<F>(path: string, bytes: Uint8Array, parse: () => { data: F; body: Uint8Array }): RecordFile<F>;
+}
+
+function isByteRecordCache(cache: RecordCache): cache is RecordCache & ByteRecordCache {
+  return typeof (cache as Partial<ByteRecordCache>).recordBytes === "function";
 }
 
 const diskCheckout: RecordCheckout = {
-  walk, list: (dir) => readdirSync(dir), exists: existsSync, read: (p) => readFileSync(p, "utf8"),
+  walk, list: (dir) => readdirSync(dir), exists: existsSync, read: (p) => readFileSync(p, "utf8"), readBytes: (p) => readFileSync(p),
 };
 
 function diskCheckoutFor(root: string): RecordCheckout {
@@ -149,19 +160,37 @@ function diskCheckoutFor(root: string): RecordCheckout {
     }
     return rootReal;
   };
+  // Paths returned by safeWalk are already realpath-contained regular files; remember them for this checkout so
+  // reading the ~130k walked records does not repeat a realpath syscall per file.
+  const walked = new Set<string>();
   return {
-    walk: (dir, pred) => safeWalk(dir, pred, root),
+    walk: (dir, pred) => {
+      const out = safeWalk(dir, pred, root);
+      for (const p of out) walked.add(p);
+      return out;
+    },
     list: (dir) => isContainedPath(dir, getRootReal()) ? readdirSync(dir) : [],
     exists: (p) => existsSync(p) && isContainedPath(p, getRootReal()),
     read: (p) => {
-      if (!isContainedPath(p, getRootReal())) throw Object.assign(new Error(`ENOENT: path escapes checkout root: ${p}`), { code: "ENOENT" });
+      if (!walked.has(p) && !isContainedPath(p, getRootReal())) throw Object.assign(new Error(`ENOENT: path escapes checkout root: ${p}`), { code: "ENOENT" });
       return readFileSync(p, "utf8");
+    },
+    readBytes: (p) => {
+      if (!walked.has(p) && !isContainedPath(p, getRootReal())) throw Object.assign(new Error(`ENOENT: path escapes checkout root: ${p}`), { code: "ENOENT" });
+      return readFileSync(p);
     },
   };
 }
 
 export function readRecord<F>(root: string, abs: string, cache?: RecordCache, files = diskCheckout): RecordFile<F> {
   const rel = repoPath(root, abs);
+  if (cache && files.readBytes && isByteRecordCache(cache)) {
+    const bytes = files.readBytes(abs);
+    return cache.recordBytes<F>(rel, bytes, () => {
+      const { data, body } = parseFrontMatterBytes(bytes, rel);
+      return { data: data as F, body };
+    });
+  }
   const text = files.read(abs);
   const parse = (): RecordFile<F> => {
     const { data, body } = parseFrontMatter(text, rel);

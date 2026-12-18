@@ -66,6 +66,12 @@ export class ArchiveCheckout implements RecordCheckout {
     return data.toString("utf8");
   }
 
+  readBytes(path: string): Buffer {
+    const data = this.files.get(path);
+    if (!data) throw new Error(`archive checkout: expected file at ${path}`);
+    return data;
+  }
+
   list(dir: string): string[] {
     if (this.files.has(dir)) throw new Error(`archive checkout: expected directory at ${dir}`);
     return [...(this.dirs.get(dir) ?? [])];

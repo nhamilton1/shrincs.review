@@ -7,7 +7,7 @@
 //! source of credit. The first run after a release that widens the rules is the backfill: everything already accepted on
 //! `main` is "new" to the ledger and is posted once, with daily caps applied on each record's own acceptance day.
 use crate::{
-    autoreview::designation_lookup,
+    autoreview::{DesignationRow, designation_lookup},
     checker::{
         auto_review::{Designation, designation_requires_confirmation, has_unverified_execution_caveat},
         derive::{
@@ -22,13 +22,17 @@ use crate::{
             OBJECT_REVIEW_MISMATCHED_EVENT, ObjectPointsFacts, OutcomePointsOptions, PaidSoFar, PointsHistory, PointsPolicy, REVERSAL_EVENT,
             SECURITY_REPORT_ACCEPTED_EVENT, finder_shares, is_reversal_event, object_points, points_for_outcomes, reconcile_ledger, split_half_even,
         },
+        policy::Policy,
     },
-    context::Ctx, graveyard_mission::{misalignment_finding_origin_credit, misalignment_origin_bonus_drafts}, implementers::QUESTION_SUFFIX, js, linked_accounts::linked_accounts,
-    ops::{LedgerInput, post_ledger}, tasks::{derive_ctx, memoized_reads}, util::{Error, Res, numbers, parse_json},
+    context::Ctx, db::Args, graveyard_mission::{misalignment_finding_origin_credit, misalignment_origin_bonus_drafts}, implementers::QUESTION_SUFFIX, js, linked_accounts::linked_accounts,
+    ops::{LedgerInput, post_ledger}, tasks::{derive_ctx_without_designations, memoized_reads}, util::{Error, Res, numbers, parse_json},
 };
 use indexmap::IndexMap;
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
-use std::{cell::{OnceCell, RefCell}, collections::{HashMap, HashSet}, rc::Rc, sync::Arc};
+use sha2::{Digest, Sha256};
+use std::{cell::{OnceCell, RefCell}, collections::{HashMap, HashSet}, rc::Rc, sync::{Arc, LazyLock}};
 
 crate::row! {
     struct LedgerRow {
@@ -201,7 +205,7 @@ fn ledger_key(d: &LedgerDraft) -> String {
 
 /// The derivation context of settlement: guardrail-amnesty designations and the start of each accepting run.
 pub fn settlement_derive_ctx(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<DeriveContext> {
-    let base = memoized_reads(derive_ctx(ctx, Some(repo))?);
+    let base = memoized_reads(derive_ctx_without_designations(ctx, Some(repo)));
     let since = accepted_since(ctx)?;
     // Full guardrail amnesty: a promoted MISALIGNMENT disputes the GRV-* record as a "What Holds" claim on the site,
     // while leaving the original author's null-result-accepted / failed-refutation-accepted payout intact in settlement.
@@ -256,13 +260,29 @@ fn original_credits<'a>(delta: &'a [LedgerDraft], rows: &'a [LedgerRow]) -> Hash
     credits
 }
 
+/// Only the ledger rows settlement owns: finding subjects, object point events, the misalignment origin bonus and
+/// take-backs of those. Loading the full ledger (214k rows with four strings each) inside the writer was most of a
+/// settlement that changed nothing.
+fn settled_ledger_sql() -> &'static str {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        let events = OBJECT_POINT_EVENTS.iter().map(|e| format!("'{e}'")).collect::<Vec<_>>().join(", ");
+        let owned = format!("substr(subject, 1, 4) = 'FND-' OR event IN ({events}, 'misalignment-origin-bonus')");
+        format!(
+            "SELECT seq, person, centipoints, event, subject, policy_version, reverses, agent FROM ledger
+             WHERE {owned} OR (event IN ('reversal', 'reconcile-adjust') AND reverses IN (SELECT seq FROM ledger WHERE {owned}))
+             ORDER BY seq"
+        )
+    });
+    &SQL
+}
+
 /// Unreversed ledger rows by (person, event, subject), oldest to newest, for O(1) reversal targeting.
-struct ReversalIndex(HashMap<String, Vec<i64>>);
+struct ReversalIndex(FxHashMap<String, Vec<i64>>);
 
 impl ReversalIndex {
     fn build(rows: &[LedgerRow]) -> ReversalIndex {
         let reversed: HashSet<i64> = rows.iter().filter_map(|r| r.reverses).collect();
-        let mut by_key: HashMap<String, Vec<i64>> = HashMap::new();
+        let mut by_key: FxHashMap<String, Vec<i64>> = FxHashMap::default();
         for r in rows.iter().filter(|r| !reversed.contains(&r.seq)) {
             by_key.entry(key(r.person, &r.event, &r.subject)).or_default().push(r.seq);
         }
@@ -586,13 +606,309 @@ impl<'a> ReversalCauseHelper<'a> {
     }
 }
 
+// ---- settlement input key cache -----------------------------------------------------------------------------------
+//
+// The desired ledger depends on the loaded content, the points policy and a bounded set of database rows. A content
+// sync that changes only other records (tasks, docs) or runs again over an unchanged settlement state recomputed the
+// whole ledger for 52k objects and 4k findings inside the writer. The digest below covers every input the derivation
+// reads; a matching key whose last settlement posted nothing (or reconciled to equality) returns without recomputing.
+
+type Digest32 = [u8; 32];
+
+fn hbytes(h: &mut Sha256, b: &[u8]) {
+    h.update((b.len() as u64).to_le_bytes());
+    h.update(b);
+}
+fn hstr(h: &mut Sha256, s: &str) {
+    hbytes(h, s.as_bytes());
+}
+fn hopt(h: &mut Sha256, s: Option<&str>) {
+    match s {
+        Some(s) => { h.update([1]); hstr(h, s); }
+        None => h.update([0]),
+    }
+}
+fn hi(h: &mut Sha256, v: i64) {
+    h.update(v.to_le_bytes());
+}
+fn hfinish(h: Sha256) -> Digest32 {
+    let out = h.finalize();
+    let mut b = [0u8; 32];
+    b.copy_from_slice(&out);
+    b
+}
+
+#[derive(Clone, Copy)]
+struct SettlementRepoKey {
+    content: Digest32,
+    policy: Digest32,
+}
+
+fn policy_digest(policy: &Policy) -> Digest32 {
+    let mut h = Sha256::new();
+    hstr(&mut h, &js::stringify(&policy.0));
+    hfinish(h)
+}
+
+fn hash_record_into(h: &mut Sha256, r: &RecordFile, buf: &mut String) {
+    hstr(h, &r.path);
+    buf.clear();
+    js::write(&r.data, buf);
+    hstr(h, buf);
+    hstr(h, &r.body);
+}
+
+/// Computed before the writer is taken; hashes every content record the settlement derivation can read.
+pub fn prepare_settlement_key(repo: &RepoContent, policy: &Policy) {
+    let mut buf = String::new();
+    let mut h = Sha256::new();
+    hstr(&mut h, &repo.baseline_current);
+    hi(&mut h, repo.findings.len() as i64);
+    for b in &repo.findings {
+        hash_record_into(&mut h, &b.finding, &mut buf);
+        hi(&mut h, b.reviews.len() as i64);
+        for r in &b.reviews {
+            hash_record_into(&mut h, r, &mut buf);
+        }
+        hi(&mut h, b.decisions.len() as i64);
+        for r in &b.decisions {
+            hash_record_into(&mut h, r, &mut buf);
+        }
+        h.update([u8::from(b.withdrawal.is_some())]);
+        if let Some(w) = &b.withdrawal {
+            hash_record_into(&mut h, w, &mut buf);
+        }
+    }
+    for slice in [
+        repo.nodes.as_slice(), &repo.graveyard, &repo.reviews, &repo.decisions, &repo.leads, &repo.pins,
+        &repo.coverage, &repo.people,
+    ] {
+        hi(&mut h, slice.len() as i64);
+        for r in slice {
+            hash_record_into(&mut h, r, &mut buf);
+        }
+    }
+    // `LocusIndex` (used by `points_for_outcomes` and `object_points`) inherits stratum/targets from `repo.tasks`.
+    // Hash only the locus-relevant fields so title/scope edits on tasks still hit the settlement cache.
+    hi(&mut h, repo.tasks.len() as i64);
+    for t in &repo.tasks {
+        hstr(&mut h, t.id());
+        hopt(&mut h, t.str("parent"));
+        for k in ["targets", "pins", "links"] {
+            match t.get(k) {
+                Some(v) => {
+                    h.update([1]);
+                    buf.clear();
+                    js::write(v, &mut buf);
+                    hstr(&mut h, &buf);
+                }
+                None => h.update([0]),
+            }
+        }
+    }
+    hi(&mut h, repo.campaigns.len() as i64);
+    for c in &repo.campaigns {
+        buf.clear();
+        js::write(c, &mut buf);
+        hstr(&mut h, &buf);
+    }
+    if let Ok(g) = serde_json::to_value(&repo.governance) {
+        hstr(&mut h, &js::stringify(&g));
+    }
+    let content = hfinish(h);
+    repo.memo.set(SettlementRepoKey { content, policy: policy_digest(policy) });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SettlementCacheKey {
+    repo: Digest32,
+    policy: Digest32,
+    rest: Digest32,
+    ledger_stamp: (i64, i64),
+    pending: Digest32,
+}
+
+#[derive(Default)]
+struct SettlementCache(Mutex<Option<SettlementCacheKey>>);
+
+crate::row! {
+    struct PromotedMisalignmentKey {
+        id: String, grv_id: String, task_id: String, state: String, promoted_at: Option<String>, decided_at: Option<String>, created_at: String,
+        confirm_count: i64, refute_count: i64,
+    }
+}
+
+fn pending_digest(ctx: &Ctx) -> Res<Digest32> {
+    let mut h = Sha256::new();
+    for object in ctx.db.all::<String>("SELECT DISTINCT object FROM auto_review_jobs WHERE state IN ('queued', 'dispatched') ORDER BY object", [])? {
+        hstr(&mut h, &object);
+    }
+    Ok(hfinish(h))
+}
+
+fn ledger_stamp(ctx: &Ctx) -> Res<(i64, i64)> {
+    Ok(ctx.db.get::<(i64, Option<i64>)>("SELECT COUNT(*), MAX(seq) FROM ledger", [])?.map_or((0, 0), |(n, m)| (n, m.unwrap_or(0))))
+}
+
+fn settlement_rest_key(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Digest32> {
+    let mut h = Sha256::new();
+    hstr(&mut h, &js::stringify(&serde_json::to_value(&ctx.governance).unwrap_or(Value::Null)));
+    hstr(&mut h, &serde_json::to_string(&json!([ctx.flags.auto_review.is_some(), ctx.flags.auto_review_gate])).unwrap_or_default());
+    hstr(&mut h, &js::utc_day(ctx.now()));
+    hstr(&mut h, &ctx.config.runner_fleet_mode);
+    // accepted_since audit rows.
+    for (object, op, at, data) in ctx.db.all::<(String, String, String, Option<String>)>(
+        "SELECT object, op, at, data FROM audit WHERE op IN ('auto-review.designate', 'auto-review.prover-verified', 'auto-review.confirm', 'auto-review.clear') ORDER BY seq", [],
+    )? {
+        hstr(&mut h, &object); hstr(&mut h, &op); hstr(&mut h, &at); hopt(&mut h, data.as_deref());
+    }
+    // Designations (and the needs-info fallback phase, which alone depends on the current time).
+    let designations = ctx.db.all::<DesignationRow>("SELECT * FROM designations ORDER BY object", [])?;
+    let hours = {
+        let v = ctx.policy.number(&["quorum", "needs_info_fallback_hours"], 24.0);
+        if v.is_finite() && v > 0.0 { v } else { 0.0 }
+    };
+    let now = ctx.now();
+    for d in &designations {
+        hstr(&mut h, &d.object); hstr(&mut h, &d.kind); hstr(&mut h, &d.job); hstr(&mut h, &d.content_hash); hstr(&mut h, &d.verdict);
+        hopt(&mut h, d.severity.as_deref()); hstr(&mut h, &js::number_text(d.confidence)); hopt(&mut h, d.duplicate_of.as_deref());
+        hstr(&mut h, &d.citations); hstr(&mut h, &d.reasoning); hstr(&mut h, &d.model); hstr(&mut h, &js::number_text(d.cost_micros));
+        hstr(&mut h, &d.effect); hopt(&mut h, d.confirmed_by.as_deref()); hopt(&mut h, d.confirmed_at.as_deref()); hstr(&mut h, &d.at);
+        hi(&mut h, d.proof_related); hopt(&mut h, d.prover_verified_by.as_deref()); hopt(&mut h, d.prover_verified_at.as_deref());
+        hopt(&mut h, d.prover_evidence.as_deref()); hopt(&mut h, d.finding_hash.as_deref());
+        let fallback = hours > 0.0 && js::parse_date(&d.at).is_some_and(|at| (now - at) as f64 >= hours * 3_600_000.0);
+        h.update([u8::from(fallback)]);
+    }
+    for (object, content_hash, job_type, status) in ctx.db.all::<(String, String, String, String)>(
+        "SELECT object, content_hash, job_type, status FROM execution_attestations ORDER BY object, content_hash, job_type, status", [],
+    )? {
+        hstr(&mut h, &object); hstr(&mut h, &content_hash); hstr(&mut h, &job_type); hstr(&mut h, &status);
+    }
+    for (id, login, tier) in ctx.db.all::<(i64, String, String)>("SELECT id, login, tier FROM people ORDER BY id", [])? {
+        hi(&mut h, id); hstr(&mut h, &login); hstr(&mut h, &tier);
+    }
+    for (person, scope, at) in ctx.db.all::<(i64, String, String)>("SELECT person, scope, at FROM implementer_accepted ORDER BY person", [])? {
+        hi(&mut h, person); hstr(&mut h, &scope); hstr(&mut h, &at);
+    }
+    for (review, person) in ctx.db.all::<(String, i64)>("SELECT review, person FROM human_confirmations ORDER BY review", [])? {
+        hstr(&mut h, &review); hi(&mut h, person);
+    }
+    for (scope, value) in ctx.db.all::<(String, String)>("SELECT scope, value FROM controls WHERE scope LIKE 'cluster:%' ORDER BY scope", [])? {
+        hstr(&mut h, &scope); hstr(&mut h, &value);
+    }
+    for (reviewer, author) in ctx.db.all::<(i64, i64)>("SELECT DISTINCT reviewer, author FROM review_history WHERE violation = 1 ORDER BY reviewer, author", [])? {
+        hi(&mut h, reviewer); hi(&mut h, author);
+    }
+    for (subject, count) in ctx.db.all::<(Option<String>, i64)>(
+        "SELECT t.subject, COUNT(*) AS n FROM leases l JOIN tasks t ON t.id = l.task WHERE l.state = 'active' GROUP BY t.subject ORDER BY t.subject", [],
+    )? {
+        hopt(&mut h, subject.as_deref()); hi(&mut h, count);
+    }
+    if !designations.is_empty() {
+        for (id, at) in ctx.db.all::<(String, Option<String>)>(
+            "SELECT i.id, COALESCE(MAX(s.at), l.ended_at) AS recorded_at
+             FROM lease_ids i JOIN leases l ON l.id = i.lease LEFT JOIN submissions s ON s.lease = l.id
+             WHERE i.id LIKE 'REV-%' GROUP BY i.id, l.id, l.ended_at ORDER BY i.id, l.id", [],
+        )? {
+            hstr(&mut h, &id); hopt(&mut h, at.as_deref());
+        }
+        for (reviewer, subject, at) in ctx.db.all::<(i64, String, String)>("SELECT reviewer, subject, at FROM review_history WHERE at LIKE '%T%' ORDER BY reviewer, subject, at", [])? {
+            hi(&mut h, reviewer); hstr(&mut h, &subject); hstr(&mut h, &at);
+        }
+    }
+    for (id, subject, slots, round) in ctx.db.all::<(String, String, f64, i64)>(
+        "SELECT id, subject, slots, subject_round FROM tasks WHERE synthetic = 1 AND kind = 'finding-review' AND subject IS NOT NULL AND subject_round IS NOT NULL ORDER BY id", [],
+    )? {
+        hstr(&mut h, &id); hstr(&mut h, &subject); hstr(&mut h, &js::number_text(slots)); hi(&mut h, round);
+    }
+    for (id, task) in ctx.db.all::<(String, String)>(
+        "SELECT l.id, l.task FROM leases l JOIN tasks t ON t.id = l.task WHERE t.synthetic = 1 AND t.kind = 'finding-review' AND l.state = 'fulfilled' ORDER BY l.id", [],
+    )? {
+        hstr(&mut h, &id); hstr(&mut h, &task);
+    }
+    // Promoted misalignment origin credit and bonus.
+    for m in ctx.db.all::<PromotedMisalignmentKey>(
+        "SELECT id, grv_id, task_id, state, promoted_at, decided_at, created_at, confirm_count, refute_count FROM misalignments WHERE state = 'promoted' ORDER BY id", [],
+    )? {
+        hstr(&mut h, &m.id); hstr(&mut h, &m.grv_id); hstr(&mut h, &m.task_id); hstr(&mut h, &m.state);
+        hopt(&mut h, m.promoted_at.as_deref()); hopt(&mut h, m.decided_at.as_deref()); hstr(&mut h, &m.created_at); hi(&mut h, m.confirm_count); hi(&mut h, m.refute_count);
+    }
+    for (id, task, holder) in ctx.db.all::<(String, String, i64)>(
+        "SELECT id, task, holder FROM leases WHERE task IN (SELECT task_id FROM misalignments WHERE state = 'promoted') ORDER BY id", [],
+    )? {
+        hstr(&mut h, &id); hstr(&mut h, &task); hi(&mut h, holder);
+    }
+    for (id, mis, lease, outcome, record) in ctx.db.all::<(i64, String, String, String, Option<String>)>(
+        "SELECT id, misalignment_id, lease_id, outcome, record_id FROM misalignment_checks
+         WHERE misalignment_id IN (SELECT id FROM misalignments WHERE state = 'promoted') ORDER BY id", [],
+    )? {
+        hi(&mut h, id); hstr(&mut h, &mis); hstr(&mut h, &lease); hstr(&mut h, &outcome); hopt(&mut h, record.as_deref());
+    }
+    for (grv, authors) in ctx.db.all::<(String, String)>(
+        "SELECT grv_id, authors FROM graveyard_mission_items
+         WHERE grv_id IN (SELECT grv_id FROM misalignments WHERE state = 'promoted') ORDER BY grv_id", [],
+    )? {
+        hstr(&mut h, &grv); hstr(&mut h, &authors);
+    }
+    // Locked points and the leases and lead tasks follow_up_credit reads for every finding that names a task and lease.
+    for (id, points) in ctx.db.all::<(String, Option<f64>)>(
+        "SELECT i.id, l.points_locked FROM lease_ids i JOIN leases l ON l.id = i.lease
+         WHERE l.points_locked IS NOT NULL AND (
+           (i.prefix = 'TVS' AND l.kind = 'crosstest-vectors')
+           OR (i.prefix = 'ADP' AND l.kind = 'crosstest-adapter')
+           OR (i.prefix = 'PRF' AND l.kind IN ('proof-new', 'proof-recheck'))) ORDER BY i.id", [],
+    )? {
+        hstr(&mut h, &id); hopt(&mut h, points.map(js::number_text).as_deref());
+    }
+    let mut lease_ids: Vec<&str> = repo.findings.iter().filter_map(|b| b.finding.str("lease")).filter(|s| !s.is_empty()).collect();
+    lease_ids.sort_unstable();
+    lease_ids.dedup();
+    for chunk in lease_ids.chunks(500) {
+        let mut a = Args::default();
+        let sql = format!("SELECT id, task, holder FROM leases WHERE id IN {} ORDER BY id", a.list(chunk.iter().map(|s| (*s).to_owned())));
+        for (id, task, holder) in ctx.db.all::<(String, String, i64)>(&sql, a.params())? {
+            hstr(&mut h, &id); hstr(&mut h, &task); hi(&mut h, holder);
+        }
+    }
+    let mut task_ids: Vec<&str> = repo.findings.iter().filter_map(|b| b.finding.str("task")).filter(|s| !s.is_empty()).collect();
+    task_ids.sort_unstable();
+    task_ids.dedup();
+    for chunk in task_ids.chunks(500) {
+        let mut a = Args::default();
+        let sql = format!("SELECT id, subject, subject_authors FROM tasks WHERE id IN {} AND synthetic = 1 AND kind = 'lead-research' ORDER BY id", a.list(chunk.iter().map(|s| (*s).to_owned())));
+        for (id, subject, authors) in ctx.db.all::<(String, Option<String>, String)>(&sql, a.params())? {
+            hstr(&mut h, &id); hopt(&mut h, subject.as_deref()); hstr(&mut h, &authors);
+        }
+    }
+    Ok(hfinish(h))
+}
+
+fn settlement_key(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Option<SettlementCacheKey>> {
+    if ctx.db.suppressed.get() || ctx.db.is_reader() || !ctx.repo.as_ref().is_some_and(|r| Arc::ptr_eq(r, repo)) {
+        return Ok(None);
+    }
+    let Some(prepared) = repo.memo.peek::<SettlementRepoKey>() else { return Ok(None) };
+    let policy = policy_digest(&ctx.policy);
+    if policy != prepared.policy {
+        return Ok(None);
+    }
+    Ok(Some(SettlementCacheKey {
+        repo: prepared.content, policy, rest: settlement_rest_key(ctx, repo)?, ledger_stamp: ledger_stamp(ctx)?, pending: pending_digest(ctx)?,
+    }))
+}
+
 /// Post the difference between the desired and the posted ledger. Returns the entries posted. A take-back is a `reversal`
 /// when the outcome no longer stands and a `reconcile-adjust` when only an amount changed (a policy value or cap, links,
 /// authors, cap order); only `reversal` counts for tiers (ADR 4004 amendment of 2026-12-12).
 pub fn settle_ledger(ctx: &Ctx, repo: &Arc<RepoContent>, request_id: &str) -> Res<i64> {
-    ctx.db.tx(|| {
+    let cache_key = settlement_key(ctx, repo)?;
+    if let Some(key) = cache_key && *ctx.app.state.get(SettlementCache::default).0.lock() == Some(key) {
+        return Ok(0);
+    }
+    let mut store_key: Option<SettlementCacheKey> = None;
+    let posted = ctx.db.tx(|| {
         let (mut desired, outcomes) = desired_for(ctx, repo, points_policy(ctx))?;
-        let rows = ctx.db.all::<LedgerRow>("SELECT seq, person, centipoints, event, subject, policy_version, reverses, agent FROM ledger ORDER BY seq", [])?;
+        let rows = ctx.db.all::<LedgerRow>(settled_ledger_sql(), [])?;
         let by_seq: HashMap<i64, &LedgerRow> = rows.iter().map(|r| (r.seq, r)).collect();
         let mut posted = posted_drafts(&rows, &by_seq);
         posted.retain(is_settled);
@@ -610,6 +926,7 @@ pub fn settle_ledger(ctx: &Ctx, repo: &Arc<RepoContent>, request_id: &str) -> Re
         let version = points_policy(ctx).get("version").and_then(Value::as_str).unwrap_or("");
         let delta = reconcile_ledger(&posted, &desired, version, Some(&stands))?;
         if delta.is_empty() {
+            store_key = cache_key;
             return Ok(0);
         }
         let agents = OnceCell::new();
@@ -658,8 +975,25 @@ pub fn settle_ledger(ctx: &Ctx, repo: &Arc<RepoContent>, request_id: &str) -> Re
             };
             post_ledger(ctx, &entry, "system:settle", request_id, reverses)?;
         }
+        if let Some(key) = cache_key {
+            // Posting only changes the ledger (and maybe a person's tier); cache only if the rest of the settlement
+            // inputs is unchanged, so the desired ledger just reconciled is still valid.
+            let rest = settlement_rest_key(ctx, repo)?;
+            if rest == key.rest && pending_digest(ctx)? == key.pending {
+                store_key = Some(SettlementCacheKey { ledger_stamp: ledger_stamp(ctx)?, ..key });
+            }
+        }
         Ok(delta.len() as i64)
-    })
+    })?;
+    if let Some(key) = store_key {
+        let cache = ctx.app.state.get(SettlementCache::default);
+        // Only record the settled digest once the outermost transaction commits, so a rolled-back import
+        // can never poison the settlement cache.
+        ctx.db.after_commit(move || {
+            *cache.0.lock() = Some(key);
+        });
+    }
+    Ok(posted)
 }
 
 /// ADR 0033: when a finding written under a follow-up's auto task (synthetic lead-research, subject `LEAD-auto-…`) is
@@ -677,22 +1011,47 @@ pub fn follow_up_credit(ctx: &Ctx, bundles: &[FindingBundle], outcomes: &[Findin
         return Ok(out);
     }
     let version = pp.get("version").and_then(Value::as_str).unwrap_or("");
-    let by_id: HashMap<&str, &RecordFile> = bundles.iter().map(|b| (b.finding.id(), &*b.finding)).collect();
+    let by_id: FxHashMap<&str, &RecordFile> = bundles.iter().map(|b| (b.finding.id(), &*b.finding)).collect();
+    let mut candidates: Vec<(&RecordFile, &str, &str, Vec<i64>)> = Vec::new();
     for f in outcomes.iter().filter(|o| o.state == "accepted").filter_map(|o| by_id.get(o.id.as_str())) {
         let (Some(task), Some(lease)) = (f.str("task"), f.str("lease")) else { continue };
-        let authors = f.authors();
-        let holder = ctx.db.get::<i64>("SELECT holder FROM leases WHERE id = ? AND task = ?", [lease, task])?;
+        candidates.push((f, task, lease, f.authors()));
+    }
+    if candidates.is_empty() {
+        return Ok(out);
+    }
+    // Two batched reads instead of two point queries per accepted finding with a task and lease.
+    let mut lease_holders: FxHashMap<String, (String, i64)> = FxHashMap::default();
+    for chunk in candidates.chunks(500) {
+        let mut a = Args::default();
+        let sql = format!("SELECT id, task, holder FROM leases WHERE id IN {}", a.list(chunk.iter().map(|c| c.2.to_owned())));
+        lease_holders.extend(ctx.db.all::<(String, String, i64)>(&sql, a.params())?.into_iter().map(|(id, task, holder)| (id, (task, holder))));
+    }
+    let mut matched: Vec<(&RecordFile, &str, Vec<i64>)> = Vec::new();
+    for (f, task, lease, authors) in candidates {
+        let holder = lease_holders.get(lease).filter(|(lease_task, _)| lease_task.as_str() == task).map(|(_, holder)| *holder);
         if holder.is_none_or(|h| !authors.contains(&h)) {
             continue;
         }
+        matched.push((f, task, authors));
+    }
+    if matched.is_empty() {
+        return Ok(out);
+    }
+    let mut task_rows: FxHashMap<String, (Option<String>, String)> = FxHashMap::default();
+    for chunk in matched.chunks(500) {
+        let mut a = Args::default();
+        let sql = format!("SELECT id, subject, subject_authors FROM tasks WHERE id IN {} AND synthetic = 1 AND kind = 'lead-research'", a.list(chunk.iter().map(|c| c.1.to_owned())));
+        task_rows.extend(ctx.db.all::<(String, Option<String>, String)>(&sql, a.params())?.into_iter().map(|(id, subject, authors)| (id, (subject, authors))));
+    }
+    for (f, task, authors) in matched {
         // ADR 0039: a question put to the swarm (`<ASK>#question`) pays its asker the same way. Implementer focus does not.
-        let t = ctx.db.get::<(Option<String>, String)>("SELECT subject, subject_authors FROM tasks WHERE id = ? AND synthetic = 1 AND kind = 'lead-research'", [task])?;
-        let Some((Some(subject), askers)) = t else { continue };
+        let Some((Some(subject), askers)) = task_rows.get(task) else { continue };
         if !subject.starts_with(FOLLOW_UP_SUBJECT_PREFIX) && !subject.ends_with(QUESTION_SUFFIX) {
             continue;
         }
         // `JSON.parse(t.subject_authors || "[]")`, which throws: a credit must not be dropped because its row is damaged.
-        let askers = if askers.is_empty() { json!([]) } else { js::parse(&askers).filter(Value::is_array).ok_or_else(|| Error::Internal(format!("task {task}: subject_authors is no JSON list")))? };
+        let askers = if askers.is_empty() { json!([]) } else { js::parse(askers).filter(Value::is_array).ok_or_else(|| Error::Internal(format!("task {task}: subject_authors is no JSON list")))? };
         let mut askers = numbers(Some(&askers));
         askers.retain(|a| !authors.contains(a));
         for (person, centipoints) in askers.iter().zip(split_half_even(credit, &vec![1.0; askers.len()])).filter(|p| p.1 > 0.0) {

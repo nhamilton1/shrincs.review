@@ -221,4 +221,27 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
     const approxGzipBytes = gzipSync(Buffer.from(ci + bootScripts + installScript, "utf8")).length;
     expect(approxGzipBytes).toBeLessThan(12_000);
   });
+
+  it("pins large public API endpoints to a 60s gzip-only CloudFront cache policy and enables additional CloudFront metrics", () => {
+    const web = read(join(INFRA, "modules/web-host/main.tf"));
+    const apiPublic = block("modules/web-host/main.tf", "aws_cloudfront_cache_policy", "api_public");
+    expect(apiPublic).toMatch(/enable_accept_encoding_gzip\s*=\s*true/);
+    expect(apiPublic).toMatch(/enable_accept_encoding_brotli\s*=\s*false/);
+
+    const apiLarge = block("modules/web-host/main.tf", "aws_cloudfront_cache_policy", "api_large");
+    expect(apiLarge).toMatch(/min_ttl\s*=\s*60\b/);
+    expect(apiLarge).toMatch(/default_ttl\s*=\s*60\b/);
+    expect(apiLarge).toMatch(/max_ttl\s*=\s*60\b/);
+    expect(apiLarge).toMatch(/enable_accept_encoding_gzip\s*=\s*true/);
+    expect(apiLarge).toMatch(/enable_accept_encoding_brotli\s*=\s*false/);
+
+    for (const path of ["/api/v1/snapshot", "/api/v1/board", "/api/v1/designations"]) {
+      expect(web).toContain(`"${path}"`);
+    }
+    expect(web).toContain("contains(local.public_large_api_paths, ordered_cache_behavior.value) ? aws_cloudfront_cache_policy.api_large.id : aws_cloudfront_cache_policy.api_public.id");
+
+    const monitoring = block("modules/web-host/main.tf", "aws_cloudfront_monitoring_subscription", "site");
+    expect(monitoring).toMatch(/distribution_id\s*=\s*aws_cloudfront_distribution\.site\.id/);
+    expect(monitoring).toMatch(/monitoring_subscription\s*\{[\s\S]*realtime_metrics_subscription_config\s*\{[\s\S]*realtime_metrics_subscription_status\s*=\s*"Enabled"/);
+  });
 });

@@ -7,6 +7,7 @@ use crate::{
 };
 use parking_lot::Mutex;
 use rusqlite::params;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -154,8 +155,9 @@ struct SubjectReview {
 /// reviewer (flagged cluster, recorded violation, second account) is a review that does not count toward quorum, so it
 /// does not count toward the reviewer's matched reviews either.
 fn reviews_by_subject(rows: &[ReviewInputRow], links: Option<&LinkedAccounts>) -> Vec<SubjectReview> {
-    let mut at: HashMap<&str, usize> = HashMap::new();
-    let mut out: Vec<SubjectReview> = vec![];
+    let mut at: FxHashMap<&str, usize> = FxHashMap::default();
+    at.reserve(rows.len());
+    let mut out: Vec<SubjectReview> = Vec::with_capacity(rows.len());
     for r in rows {
         let linked = links.is_some_and(|l| l.linked(r.reviewer, r.author));
         let Some(prev) = at.get(r.subject.as_str()).map(|i| &mut out[*i]) else {
@@ -203,8 +205,8 @@ impl ProjectInputs {
 
 fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInputRow], since30: &str, links: Option<&LinkedAccounts>) -> ProjectInputs {
     let reviews = reviews_by_subject(review_rows, links);
-    let distinct_days = |at: &mut dyn Iterator<Item = &String>| at.map(|a| js::parse_date(a).map(utc_day).unwrap_or_default()).collect::<HashSet<_>>().len() as f64;
-    let reversed: HashSet<i64> = entries.iter().filter_map(|e| e.reverses).collect();
+    let distinct_days = |at: &mut dyn Iterator<Item = &String>| at.map(|a| js::parse_date(a).map(utc_day).unwrap_or_default()).collect::<FxHashSet<_>>().len() as f64;
+    let reversed: FxHashSet<i64> = entries.iter().filter_map(|e| e.reverses).collect();
     let accepted: Vec<&LedgerInputRow> = entries.iter().filter(|e| ACCEPTED_EVENTS.contains(&e.event.as_str()) && e.centipoints > 0.0 && !reversed.contains(&e.seq)).collect();
     // Only a `reversal` of a positive credit counts: a decided outcome changed and the credit no longer stands. A
     // `reconcile-adjust` (an amount the reconcile changed, including to 0 under a daily cap) never counts, a positive
@@ -213,13 +215,13 @@ fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInput
     // written before `reconcile-adjust` existed or from stale-boot settlements, issue #36323). A reversal of passive
     // `misalignment-finding-origin-credit` cancels derivative credit on someone else's finding, not own-work fault, so it
     // never counts either (issue #54627). ADR 4004 amendment of 2026-12-12.
-    let by_seq: HashMap<i64, &LedgerInputRow> = entries.iter().map(|e| (e.seq, e)).collect();
+    let by_seq: FxHashMap<i64, &LedgerInputRow> = entries.iter().map(|e| (e.seq, e)).collect();
     let original = |e: &LedgerInputRow| e.reverses.and_then(|s| by_seq.get(&s).copied());
     fn key(e: &LedgerInputRow) -> (&str, &str) {
         (&e.event, &e.subject)
     }
-    let mut first_credit: HashMap<(&str, &str), i64> = HashMap::new();
-    let mut last_credit: HashMap<(&str, &str), i64> = HashMap::new();
+    let mut first_credit: FxHashMap<(&str, &str), i64> = FxHashMap::default();
+    let mut last_credit: FxHashMap<(&str, &str), i64> = FxHashMap::default();
     for e in entries.iter().filter(|e| e.centipoints > 0.0 && e.reverses.is_none()) {
         let k = key(e);
         first_credit.entry(k).or_insert(e.seq);
@@ -244,7 +246,7 @@ fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInput
         let short_lived = js::parse_date(c_at).zip(js::parse_date(r_at)).is_some_and(|(c, r)| r > c && r - c <= 6 * 3_600_000);
         batch || short_lived
     };
-    let mut paired = HashSet::new();
+    let mut paired: FxHashSet<i64> = FxHashSet::default();
     for r in entries {
         if r.event != REVERSAL_EVENT || paired.contains(&r.seq) {
             continue;
@@ -254,8 +256,8 @@ fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInput
             paired.insert(r.seq);
         }
     }
-    let mut latest_credit: HashMap<(&str, &str), i64> = HashMap::new();
-    let mut latest_reversal: HashMap<(&str, &str), i64> = HashMap::new();
+    let mut latest_credit: FxHashMap<(&str, &str), i64> = FxHashMap::default();
+    let mut latest_reversal: FxHashMap<(&str, &str), i64> = FxHashMap::default();
     for e in entries.iter().filter(|e| !paired.contains(&e.seq)) {
         if e.event == REVERSAL_EVENT {
             if let Some(o) = original(e).filter(|o| o.centipoints > 0.0) {
@@ -438,20 +440,22 @@ pub fn refresh_all_tiers(ctx: &Ctx, request_id: &str) -> Res<usize> {
     if people.is_empty() {
         return Ok(0);
     }
-    let mut ledger: HashMap<i64, Vec<LedgerInputRow>> = HashMap::new();
-    for e in ctx.db.all::<LedgerInputRow>(&format!("{LEDGER_COLUMNS} ORDER BY person, seq"), [])? {
+    let mut ledger: FxHashMap<i64, Vec<LedgerInputRow>> = FxHashMap::default();
+    let ledger_rows = ctx.db.all::<LedgerInputRow>(&format!("{LEDGER_COLUMNS} ORDER BY person, seq"), [])?;
+    for e in ledger_rows {
         ledger.entry(e.person).or_default().push(e);
     }
-    let mut reviews: HashMap<i64, Vec<ReviewInputRow>> = HashMap::new();
+    let mut reviews: FxHashMap<i64, Vec<ReviewInputRow>> = FxHashMap::default();
     for r in ctx.db.all::<ReviewInputRow>(REVIEW_COLUMNS, [])? {
         reviews.entry(r.reviewer).or_default().push(r);
     }
     let now = ctx.now();
+    let since30 = iso(now - 30 * DAY);
     let links = if reviews.is_empty() { None } else { Some(linked_accounts(ctx, ctx.repo.as_deref())?) };
     let (mut updates, mut audits, mut changed) = (vec![], vec![], 0);
     for p in &people {
         let rows = (ledger.get(&p.id).map_or(&[][..], Vec::as_slice), reviews.get(&p.id).map_or(&[][..], Vec::as_slice));
-        let mut t = compute_tier_refresh(ctx, p, now, &compute_project_inputs(rows.0, rows.1, &iso(now - 30 * DAY), links.as_ref()), None, request_id, true);
+        let mut t = compute_tier_refresh(ctx, p, now, &compute_project_inputs(rows.0, rows.1, &since30, links.as_ref()), None, request_id, true);
         audits.extend(t.exception_audit.take());
         if t.prior != t.tier {
             changed += 1;

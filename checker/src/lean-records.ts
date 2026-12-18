@@ -48,6 +48,18 @@ export class TextSpool {
     return () => this.read(at, length);
   }
 
+  /** Append already UTF-8 encoded bytes and return a reader for them. */
+  appendBytes(bytes: Uint8Array): () => string {
+    const length = bytes.byteLength;
+    if (length === 0) return () => "";
+    const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, length);
+    const at = this.bytes;
+    this.pending.push(buf);
+    this.pendingBytes += length;
+    if (this.pendingBytes >= BUFFER_BYTES) this.flush();
+    return () => this.read(at, length);
+  }
+
   flush(): void {
     if (this.pendingBytes === 0) return;
     const all = Buffer.concat(this.pending, this.pendingBytes);
@@ -125,6 +137,37 @@ export class LeanRecordCache extends RecordCache {
     }
     const body = this.spool.append(parsed.body);
     const rec: RecordFile<F> = Object.freeze({ path: parsed.path, data: deepFreeze(parsed.data), get body() { return body(); } });
+    entry.rec = rec as RecordFile<unknown>;
+    this.entries.set(path, entry);
+    return rec;
+  }
+
+  /**
+   * Byte-oriented variant of `record`: hashes the raw UTF-8 bytes for the identity check (identical to hashing the
+   * decoded text for valid UTF-8) and has the parser return the body as bytes, so a load never decodes or re-encodes
+   * Markdown bodies that stay in the spool until read.
+   */
+  recordBytes<F>(path: string, bytes: Uint8Array, parse: () => { data: F; body: Uint8Array }): RecordFile<F> {
+    const digest = createHash("sha256").update(bytes).digest("base64");
+    const known = this.entries.get(path);
+    if (known && known.digest === digest) {
+      known.seen = this.generation;
+      this.stats.hits++;
+      if (known.error) throw known.error;
+      return known.rec as RecordFile<F>;
+    }
+    this.stats.misses++;
+    const entry: LeanEntry = { digest, seen: this.generation };
+    let parsed: { data: F; body: Uint8Array };
+    try {
+      parsed = parse();
+    } catch (error) {
+      entry.error = error as Error;
+      this.entries.set(path, entry);
+      throw error;
+    }
+    const body = this.spool.appendBytes(parsed.body);
+    const rec: RecordFile<F> = Object.freeze({ path, data: deepFreeze(parsed.data), get body() { return body(); } });
     entry.rec = rec as RecordFile<unknown>;
     this.entries.set(path, entry);
     return rec;

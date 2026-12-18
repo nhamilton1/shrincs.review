@@ -77,4 +77,30 @@ describe("LeanRecordCache", () => {
     expect(readers.map((r) => r())).toEqual(texts);
     spool.close();
   });
+
+  it("reads back spooled bytes before and after a flush", () => {
+    const spool = new TextSpool(dir);
+    const texts = ["", "a", "é🦀", "y".repeat(3 << 20), "tail"];
+    const readers = texts.map((t) => spool.appendBytes(Buffer.from(t, "utf8")));
+    expect(readers.map((r) => r())).toEqual(texts);
+    const late = spool.appendBytes(Buffer.from("late", "utf8"));
+    expect(late()).toBe("late");
+    expect(readers.map((r) => r())).toEqual(texts);
+    spool.close();
+  });
+
+  it("loads CRLF and unicode bodies through the byte path and hits on unchanged files", () => {
+    write("a", "TASK-000003", task("TASK-000003", "Unicode", "ünïcode 🦀\n"));
+    writeFileSync(join(tree("a"), "tasks", "TASK-000005.md"), "---\r\nid: TASK-000005\r\nkind: lead-research\r\ntitle: CRLF\r\n---\r\nline1\r\nline2\r\n");
+    const plain = loadRepo(tree("a"));
+    const first = loadRepo(tree("a"), undefined, cache);
+    expect(JSON.stringify(first)).toBe(JSON.stringify(plain));
+    expect(first.tasks.map((t) => t.body)).toEqual(plain.tasks.map((t) => t.body));
+    expect(first.tasks.find((t) => t.path.endsWith("TASK-000005.md"))?.body).toBe("line1\nline2\n");
+    const before = { ...cache.stats };
+    const second = loadRepo(tree("a"), undefined, cache);
+    expect(cache.stats.misses).toBe(before.misses);
+    expect(cache.stats.hits).toBeGreaterThan(before.hits);
+    expect(second.tasks.find((t) => t.path.endsWith("TASK-000005.md"))).toBe(first.tasks.find((t) => t.path.endsWith("TASK-000005.md")));
+  });
 });

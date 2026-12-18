@@ -17,7 +17,7 @@ locals {
   canonical  = var.site_hostnames[0]
   # 03 §2.3 A: dynamic routes go to the API host. /findings/FND-* is a fallback (origin group, below).
   # Exact unauthenticated public GET routes that return `Cache-Control: public, max-age=...` with no query/auth
-  # variance are edge-cached by CloudFront (obeying origin max-age up to 60s) to collapse concurrent fetches.
+  # variance are edge-cached by CloudFront to collapse concurrent fetches.
   public_cached_api_paths = [
     "/api/v1/snapshot",
     "/api/v1/status",
@@ -25,6 +25,14 @@ locals {
     "/api/v1/board",
     "/api/v1/designations",
     "/api/v1/guardrails",
+  ]
+  # Large payloads: /api/v1/snapshot (~20 MB gzipped, ~213 MB raw), /api/v1/board (~8 MB raw) and
+  # /api/v1/designations (~10 MB raw). Pinned to a 60s edge TTL so the origin's 30s stale-rebuild floor
+  # and the 15s in-process cache for board/designations do not pull them from the API every few seconds.
+  public_large_api_paths = [
+    "/api/v1/snapshot",
+    "/api/v1/board",
+    "/api/v1/designations",
   ]
   api_paths = ["/api/*", "/auth/*", "/internal/*", "/healthz"]
   # 03 §2.3 A: content security policy for the site. The browser fetches same-origin data only.
@@ -389,18 +397,44 @@ resource "aws_cloudfront_origin_request_policy" "api" {
   }
 }
 
-# Public read-only API endpoints (e.g. /api/v1/snapshot, /api/v1/status, /api/v1/queue) emit
+# Public read-only API endpoints (e.g. /api/v1/status, /api/v1/queue) emit
 # `Cache-Control: public, max-age=...` and are identical for every caller. Caching them at CloudFront
 # collapses concurrent swarm/site-build fetches to one origin read per edge POP per TTL and preserves
-# `Accept-Encoding: gzip` so the API serves pre-compressed bytes directly.
+# `Accept-Encoding: gzip` so the API serves pre-compressed bytes directly. The origin only encodes gzip
+# (not brotli), so brotli is disabled to avoid caching an uncompressed response under a separate br key.
 resource "aws_cloudfront_cache_policy" "api_public" {
   name        = "${var.name_prefix}-api-public-60s"
-  comment     = "Honor origin Cache-Control (up to 60s) with gzip/brotli for public read-only API endpoints"
+  comment     = "Honor origin Cache-Control (up to 60s) with gzip for public read-only API endpoints"
   min_ttl     = 0
   default_ttl = 0
   max_ttl     = 60
   parameters_in_cache_key_and_forwarded_to_origin {
-    enable_accept_encoding_brotli = true
+    enable_accept_encoding_brotli = false
+    enable_accept_encoding_gzip   = true
+    cookies_config {
+      cookie_behavior = "none"
+    }
+    headers_config {
+      header_behavior = "none"
+    }
+    query_strings_config {
+      query_string_behavior = "none"
+    }
+  }
+}
+
+# Large public reads can be 10-200 MB per fetch and cannot afford the origin's short changing max-age
+# (snapshot drops to 30s while its worker rebuilds; board/designations emit 15s). Pin min_ttl = max_ttl
+# = 60s so every POP coalesces to at most one origin fetch per minute (4xx/5xx responses use CloudFront's
+# separate error-caching TTL, default 10s). ETag and Vary: Accept-Encoding pass through unchanged.
+resource "aws_cloudfront_cache_policy" "api_large" {
+  name        = "${var.name_prefix}-api-large-60s"
+  comment     = "Pin large public reads (snapshot, board, designations) to 60s edge TTL with gzip"
+  min_ttl     = 60
+  default_ttl = 60
+  max_ttl     = 60
+  parameters_in_cache_key_and_forwarded_to_origin {
+    enable_accept_encoding_brotli = false
     enable_accept_encoding_gzip   = true
     cookies_config {
       cookie_behavior = "none"
@@ -991,7 +1025,7 @@ resource "aws_cloudfront_distribution" "site" {
       viewer_protocol_policy     = "https-only"
       allowed_methods            = ["GET", "HEAD"]
       cached_methods             = ["GET", "HEAD"]
-      cache_policy_id            = aws_cloudfront_cache_policy.api_public.id
+      cache_policy_id            = contains(local.public_large_api_paths, ordered_cache_behavior.value) ? aws_cloudfront_cache_policy.api_large.id : aws_cloudfront_cache_policy.api_public.id
       origin_request_policy_id   = aws_cloudfront_origin_request_policy.api_public.id
       response_headers_policy_id = aws_cloudfront_response_headers_policy.api.id
       compress                   = true
@@ -1026,6 +1060,17 @@ resource "aws_cloudfront_distribution" "site" {
   }
 
   tags = { "shrincs:role" = "web" }
+}
+
+# Publish CloudFront additional metrics to CloudWatch: OriginLatency, CacheHitRate and the
+# 502/503/504ErrorRate breakdown (standard metrics do not expose these).
+resource "aws_cloudfront_monitoring_subscription" "site" {
+  distribution_id = aws_cloudfront_distribution.site.id
+  monitoring_subscription {
+    realtime_metrics_subscription_config {
+      realtime_metrics_subscription_status = "Enabled"
+    }
+  }
 }
 
 # Untrusted job logs, cookie-less. origin_path pins the distribution to the public logs/ prefix, so the

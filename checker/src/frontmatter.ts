@@ -89,133 +89,6 @@ function isBlockScalarIndicator(s: string, start: number, end: number): boolean 
   return c1 === 45 || c1 === 43; // - or +
 }
 
-/**
- * Single-pass validator for a single-line JSON-style flow value (`{...}` or `[...]`) so common
- * inline objects like `agent: {"tool":"codex",...}` and `subagents: [{"model":"...",...}]` stay on
- * `Bun.YAML.parse` instead of falling back to the ~40x slower JS `yaml` parser. Only accepts strict
- * JSON syntax (double-quoted keys/strings, JSON primitives, balanced `{}`/`[]`) with verified-unique
- * keys inside every object; anything else (aliases, anchors, tags, unquoted/duplicate keys) returns
- * false and falls back to `yaml`.
- */
-function isSafeJsonFlowValue(s: string, start: number, end: number): boolean {
-  let k = start;
-  const skipWs = () => {
-    while (k < end) {
-      const c = s.charCodeAt(k);
-      if (c === 32 || c === 9) k++;
-      else break;
-    }
-  };
-  const readJsonString = (): string | null => {
-    if (k >= end || s.charCodeAt(k) !== 34) return null;
-    const contentStart = k + 1;
-    k++;
-    let hasEscape = false;
-    while (k < end) {
-      const c = s.charCodeAt(k);
-      if (c === 92) { // '\'
-        hasEscape = true;
-        k += 2;
-        if (k > end) return null;
-        continue;
-      }
-      if (c === 34) {
-        const raw = s.slice(contentStart, k);
-        k++;
-        if (!hasEscape) return raw;
-        try {
-          return JSON.parse(`"${raw}"`) as string;
-        } catch {
-          return null;
-        }
-      }
-      if (c < 32) return null;
-      k++;
-    }
-    return null;
-  };
-  const parseValue = (depth: number): boolean => {
-    if (depth > 6) return false;
-    skipWs();
-    if (k >= end) return false;
-    const c = s.charCodeAt(k);
-    if (c === 34) return readJsonString() !== null;
-    if (c === 123) { // '{'
-      k++;
-      skipWs();
-      if (k < end && s.charCodeAt(k) === 125) { k++; return true; }
-      const keys = new Set<string>();
-      while (k < end) {
-        skipWs();
-        const key = readJsonString();
-        if (key === null || keys.has(key)) return false;
-        keys.add(key);
-        skipWs();
-        if (k >= end || s.charCodeAt(k) !== 58) return false; // ':'
-        k++;
-        if (!parseValue(depth + 1)) return false;
-        skipWs();
-        if (k >= end) return false;
-        const sep = s.charCodeAt(k);
-        if (sep === 125) { k++; return true; } // '}'
-        if (sep !== 44) return false; // ','
-        k++;
-      }
-      return false;
-    }
-    if (c === 91) { // '['
-      k++;
-      skipWs();
-      if (k < end && s.charCodeAt(k) === 93) { k++; return true; }
-      while (k < end) {
-        if (!parseValue(depth + 1)) return false;
-        skipWs();
-        if (k >= end) return false;
-        const sep = s.charCodeAt(k);
-        if (sep === 93) { k++; return true; } // ']'
-        if (sep !== 44) return false; // ','
-        k++;
-      }
-      return false;
-    }
-    if (c === 116 && s.startsWith("true", k)) { k += 4; return true; }
-    if (c === 102 && s.startsWith("false", k)) { k += 5; return true; }
-    if (c === 110 && s.startsWith("null", k)) { k += 4; return true; }
-    // JSON number: optional '-', digits, optional '.digits', optional exponent
-    if (c === 45 || (c >= 48 && c <= 57)) {
-      if (c === 45) k++;
-      if (k >= end) return false;
-      const d0 = s.charCodeAt(k);
-      if (d0 === 48) {
-        k++;
-      } else if (d0 >= 49 && d0 <= 57) {
-        k++;
-        while (k < end && s.charCodeAt(k) >= 48 && s.charCodeAt(k) <= 57) k++;
-      } else {
-        return false;
-      }
-      if (k < end && s.charCodeAt(k) === 46) {
-        k++;
-        if (k >= end || s.charCodeAt(k) < 48 || s.charCodeAt(k) > 57) return false;
-        while (k < end && s.charCodeAt(k) >= 48 && s.charCodeAt(k) <= 57) k++;
-      }
-      if (k < end && (s.charCodeAt(k) === 101 || s.charCodeAt(k) === 69)) {
-        k++;
-        if (k < end && (s.charCodeAt(k) === 43 || s.charCodeAt(k) === 45)) k++;
-        if (k >= end || s.charCodeAt(k) < 48 || s.charCodeAt(k) > 57) return false;
-        while (k < end && s.charCodeAt(k) >= 48 && s.charCodeAt(k) <= 57) k++;
-      }
-      return true;
-    }
-    return false;
-  };
-  if (!parseValue(0)) return false;
-  skipWs();
-  if (k === end) return true;
-  // Allow trailing `# comment` preceded by whitespace
-  return s.charCodeAt(k) === 35 && k > start && (s.charCodeAt(k - 1) === 32 || s.charCodeAt(k - 1) === 9);
-}
-
 function isYamlSpecialFloatAt(s: string, start: number, end: number, dotIdx: number): boolean {
   if (dotIdx + 4 > end) return false;
   const c1 = s.charCodeAt(dotIdx + 1);
@@ -239,59 +112,273 @@ function isYamlSpecialFloatAt(s: string, start: number, end: number, dotIdx: num
   return false;
 }
 
-function isSafeValueSpan(s: string, start: number, end: number): boolean {
+/** Index just after the closing quote of a quoted scalar starting at `start`, or -1 when unterminated. */
+function quotedEnd(s: string, start: number): number {
+  const quote = s.charCodeAt(start);
+  let k = start + 1;
+  if (quote === 34) {
+    while (k < s.length) {
+      const c = s.charCodeAt(k);
+      if (c === 92) { k += 2; if (k > s.length) return -1; continue; }
+      if (c === 34) return k + 1;
+      k++;
+    }
+    return -1;
+  }
+  while (k < s.length) {
+    const c = s.charCodeAt(k);
+    if (c === 39) {
+      if (k + 1 < s.length && s.charCodeAt(k + 1) === 39) { k += 2; continue; }
+      return k + 1;
+    }
+    k++;
+  }
+  return -1;
+}
+
+/** After a quoted or flow value ends, only spaces and a separated `# comment` may precede the newline. */
+function lineAfterValue(s: string, end: number): number {
+  let k = end;
+  let spaced = false;
+  while (k < s.length) {
+    const c = s.charCodeAt(k);
+    if (c === 32 || c === 9) { k++; spaced = true; continue; }
+    if (c === 10) return k + 1;
+    if (c === 35 && spaced) {
+      while (k < s.length && s.charCodeAt(k) !== 10) k++;
+      return k < s.length ? k + 1 : s.length;
+    }
+    return -1;
+  }
+  return s.length;
+}
+
+/**
+ * Plain scalar on one line: no leading indicator, no unquoted `: `, no braces/`{` flow ambiguity, and no YAML 1.2
+ * special float. Quotes, `&`, `*` and `!` inside an already-started plain scalar are text (verified against `yaml`).
+ */
+function isSafePlainValue(s: string, start: number, end: number): boolean {
   if (start >= end) return true;
   const vc = s.charCodeAt(start);
-  if (vc === 123 || vc === 91) {
-    if (isSafeJsonFlowValue(s, start, end)) return true;
-  }
-  if (vc === 38 || vc === 42 || vc === 33 || vc === 123) return false; // &, *, !, {
+  if (vc === 38 || vc === 42 || vc === 33 || vc === 123 || vc === 125 || vc === 124 || vc === 62 || vc === 39 || vc === 34 || vc === 37 || vc === 64 || vc === 96 || vc === 63 || vc === 58 || vc === 44 || vc === 93 || vc === 35) return false;
+  if (vc === 45 && (start + 1 === end || s.charCodeAt(start + 1) === 32 || s.charCodeAt(start + 1) === 9)) return false;
   let bracketDepth = 0;
-  let inSingle = false;
-  let inDouble = false;
   for (let k = start; k < end; k++) {
     const ch = s.charCodeAt(k);
-    if (inDouble) {
-      if (ch === 92) { k++; continue; }
-      if (ch === 34) inDouble = false;
-      continue;
-    }
-    if (inSingle) {
-      if (ch === 39) {
-        if (k + 1 < end && s.charCodeAt(k + 1) === 39) { k++; continue; }
-        inSingle = false;
-      }
-      continue;
-    }
-    if (ch === 34) { inDouble = true; continue; }
-    if (ch === 39) { inSingle = true; continue; }
-    if (ch === 35 && k > start && (s.charCodeAt(k - 1) === 32 || s.charCodeAt(k - 1) === 9)) break;
-    if (ch === 123 || ch === 125 || ch === 38 || ch === 42 || ch === 33) return false; // {, }, &, *, !
-    if (ch === 58 && (k + 1 === end || s.charCodeAt(k + 1) === 32 || s.charCodeAt(k + 1) === 9)) return false; // unquoted ':' followed by whitespace/EOL
-    if (ch === 46 && isYamlSpecialFloatAt(s, start, end, k)) return false; // .inf / .nan YAML 1.2 special floats
-    if (ch === 91) { bracketDepth++; continue; } // [
+    if (ch === 35 && k > start && (s.charCodeAt(k - 1) === 32 || s.charCodeAt(k - 1) === 9)) break; // comment
+    if (ch === 123 || ch === 125) return false;
+    if (ch === 58 && (k + 1 === end || s.charCodeAt(k + 1) === 32 || s.charCodeAt(k + 1) === 9)) return false;
+    if (ch === 46 && isYamlSpecialFloatAt(s, start, end, k)) return false;
+    if (ch === 91) { bracketDepth++; continue; }
     if (ch === 93) {
       if (bracketDepth <= 0) return false;
       bracketDepth--;
       continue;
     }
-    if (bracketDepth > 0 && ch === 58) return false; // ':' inside [...] could be a flow mapping [a: 1]
+    if (bracketDepth > 0 && ch === 58) return false;
   }
-  return !inSingle && !inDouble && bracketDepth === 0;
+  return bracketDepth === 0;
+}
+
+/** A more-indented continuation line of a plain scalar (already known to start inside prose, not a new node). */
+function isSafePlainContinuation(s: string, start: number, end: number): boolean {
+  if (start >= end) return true;
+  const c0 = s.charCodeAt(start);
+  if (c0 === 38 || c0 === 42 || c0 === 33 || c0 === 123 || c0 === 125 || c0 === 124 || c0 === 62 || c0 === 39 || c0 === 34 || c0 === 44 || c0 === 63 || c0 === 58 || c0 === 35 || c0 === 93) return false;
+  if (c0 === 45 && (start + 1 === end || s.charCodeAt(start + 1) === 32 || s.charCodeAt(start + 1) === 9)) return false;
+  for (let k = start; k < end; k++) {
+    const ch = s.charCodeAt(k);
+    if (ch === 35 && k > start && (s.charCodeAt(k - 1) === 32 || s.charCodeAt(k - 1) === 9)) return true; // trailing comment
+    if (ch === 123 || ch === 125) return false;
+    if (ch === 58 && (k + 1 === end || s.charCodeAt(k + 1) === 32 || s.charCodeAt(k + 1) === 9)) return false;
+    if (ch === 46 && isYamlSpecialFloatAt(s, start, end, k)) return false;
+  }
+  return true;
+}
+
+/**
+ * Validator for YAML flow values (`{...}` and `[...]`, possibly across lines): quoted or plain scalars, nested flow
+ * collections, simple unquoted/quoted mapping keys with verified uniqueness. Anchors, aliases, tags, comments inside
+ * flow, block scalars, special floats, and ambiguous colon spacing return -1 and fall back to `yaml`.
+ */
+function scanFlowValue(s: string, start: number): number {
+  let k = start;
+  const skipWs = () => {
+    while (k < s.length) {
+      const c = s.charCodeAt(k);
+      if (c === 32 || c === 9 || c === 10) k++;
+      else break;
+    }
+  };
+  const readQuoted = (): boolean => {
+    const end = quotedEnd(s, k);
+    if (end < 0) return false;
+    k = end;
+    return true;
+  };
+  const readKey = (): { text: string; quoted: boolean } | null => {
+    skipWs();
+    if (k >= s.length) return null;
+    const c = s.charCodeAt(k);
+    if (c === 34 || c === 39) {
+      const startQ = k;
+      const end = quotedEnd(s, k);
+      if (end < 0) return null;
+      const raw = s.slice(startQ + 1, end - 1);
+      if (raw.includes("\n") || (c === 34 && raw.includes("\\"))) return null;
+      k = end;
+      return { text: c === 39 ? raw.replaceAll("''", "'") : raw, quoted: true };
+    }
+    const ks = k;
+    if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95)) return null;
+    k++;
+    while (k < s.length) {
+      const ch = s.charCodeAt(k);
+      if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch === 95 || ch === 45) k++;
+      else break;
+    }
+    if (!isSafePlainKey(s, ks, k)) return null;
+    return { text: s.slice(ks, k), quoted: false };
+  };
+  const readPlain = (): boolean => {
+    const ps = k;
+    while (k < s.length) {
+      const c = s.charCodeAt(k);
+      if (c === 10 || c === 44 || c === 93 || c === 125) break;
+      k++;
+    }
+    let pe = k;
+    while (pe > ps && (s.charCodeAt(pe - 1) === 32 || s.charCodeAt(pe - 1) === 9)) pe--;
+    if (pe === ps) return false;
+    const c0 = s.charCodeAt(ps);
+    if (c0 === 35 || c0 === 38 || c0 === 42 || c0 === 33 || c0 === 124 || c0 === 62 || c0 === 63 || c0 === 58 || c0 === 44 || c0 === 39 || c0 === 34 || c0 === 91 || c0 === 93 || c0 === 123 || c0 === 125) return false;
+    if (c0 === 45 && (pe === ps + 1 || s.charCodeAt(ps + 1) === 32 || s.charCodeAt(ps + 1) === 9)) return false;
+    for (let j = ps; j < pe; j++) {
+      const ch = s.charCodeAt(j);
+      if (ch === 91 || ch === 123 || ch === 125 || ch === 38 || ch === 42 || ch === 33 || ch === 124) return false;
+      if (ch === 35 && j > ps && (s.charCodeAt(j - 1) === 32 || s.charCodeAt(j - 1) === 9)) return false;
+      if (ch === 58 && (j + 1 === pe || s.charCodeAt(j + 1) === 32 || s.charCodeAt(j + 1) === 9 || s.charCodeAt(j + 1) === 44 || s.charCodeAt(j + 1) === 93 || s.charCodeAt(j + 1) === 125)) return false;
+      if (ch === 46 && isYamlSpecialFloatAt(s, ps, pe, j)) return false;
+    }
+    return true;
+  };
+  const parseNode = (depth: number): boolean => {
+    if (depth > 8) return false;
+    skipWs();
+    if (k >= s.length) return false;
+    const c = s.charCodeAt(k);
+    if (c === 34 || c === 39) return readQuoted();
+    if (c === 91) {
+      k++;
+      skipWs();
+      if (k < s.length && s.charCodeAt(k) === 93) { k++; return true; }
+      for (;;) {
+        if (!parseNode(depth + 1)) return false;
+        skipWs();
+        if (k >= s.length) return false;
+        const sep = s.charCodeAt(k);
+        if (sep === 44) { k++; continue; }
+        if (sep === 93) { k++; return true; }
+        return false;
+      }
+    }
+    if (c === 123) {
+      k++;
+      skipWs();
+      if (k < s.length && s.charCodeAt(k) === 125) { k++; return true; }
+      const keys = new Set<string>();
+      for (;;) {
+        const key = readKey();
+        if (key === null || keys.has(key.text)) return false;
+        keys.add(key.text);
+        skipWs();
+        if (k >= s.length || s.charCodeAt(k) !== 58) return false;
+        k++;
+        if (!key.quoted) {
+          if (k >= s.length) return false;
+          const after = s.charCodeAt(k);
+          if (after !== 32 && after !== 9 && after !== 10) return false;
+        }
+        if (!parseNode(depth + 1)) return false;
+        skipWs();
+        if (k >= s.length) return false;
+        const sep = s.charCodeAt(k);
+        if (sep === 44) { k++; continue; }
+        if (sep === 125) { k++; return true; }
+        return false;
+      }
+    }
+    if (c === 38 || c === 42 || c === 33 || c === 124 || c === 62 || c === 63 || c === 64 || c === 96 || c === 37) return false;
+    return readPlain();
+  };
+  if (!parseNode(0)) return -1;
+  return k;
 }
 
 /**
  * Guard for Bun's native YAML 1.2 parser: Bun.YAML.parse is ~8x faster and builds flat strings with zero JS AST
  * garbage, but unlike `yaml` with `{ uniqueKeys: true, maxAliasCount: 0 }` it silently overwrites duplicate keys
- * and resolves aliases. Zero-allocation single-pass scanner: returns true only for straightforward block YAML with
- * verified-unique keys and no anchors, aliases, tags, or flow mappings; everything else falls back to `yaml`.
+ * and resolves aliases. Zero-allocation scanner: returns true only for block YAML with verified-unique keys, simple
+ * flow collections, multiline plain/quoted scalars, and no anchors, aliases, or tags; everything else falls back.
  */
 function isSafeForBunYaml(yamlText: string): boolean {
   if (yamlText.includes("\r") || yamlText.includes("\t")) return false;
   const len = yamlText.length;
+  // A whole flow mapping as the document root (JSON-style front matter).
+  for (let top = 0; ; ) {
+    while (top < len && (yamlText.charCodeAt(top) === 32 || yamlText.charCodeAt(top) === 10)) top++;
+    if (top < len && yamlText.charCodeAt(top) === 35) {
+      while (top < len && yamlText.charCodeAt(top) !== 10) top++;
+      continue;
+    }
+    if (top < len && yamlText.charCodeAt(top) === 123) {
+      const end = scanFlowValue(yamlText, top);
+      if (end < 0) return false;
+      for (let k = end; k < len; ) {
+        const c = yamlText.charCodeAt(k);
+        if (c === 32 || c === 9 || c === 10) { k++; continue; }
+        if (c === 35) { while (k < len && yamlText.charCodeAt(k) !== 10) k++; continue; }
+        return false;
+      }
+      return true;
+    }
+    break;
+  }
   let slotCount = 0; // number of (indent, k0, k1) triples currently on the active mapping stack
   let blockScalarIndent = -1;
+  let plainContinuationIndent = -1;
   let lineStart = 0;
+
+  const checkValue = (v0: number, v1: number, keyIndent: number): boolean => {
+    const vc = yamlText.charCodeAt(v0);
+    if (vc === 39 || vc === 34) {
+      const end = quotedEnd(yamlText, v0);
+      if (end < 0) return false;
+      const next = lineAfterValue(yamlText, end);
+      if (next < 0) return false;
+      lineStart = next;
+      plainContinuationIndent = -1;
+      return true;
+    }
+    if (vc === 91 || vc === 123) {
+      const end = scanFlowValue(yamlText, v0);
+      if (end < 0) return false;
+      const next = lineAfterValue(yamlText, end);
+      if (next < 0) return false;
+      lineStart = next;
+      plainContinuationIndent = -1;
+      return true;
+    }
+    if (vc === 124 || vc === 62) {
+      if (!isBlockScalarIndicator(yamlText, v0, v1)) return false;
+      blockScalarIndent = keyIndent;
+      plainContinuationIndent = -1;
+      return true;
+    }
+    if (!isSafePlainValue(yamlText, v0, v1)) return false;
+    plainContinuationIndent = keyIndent;
+    return true;
+  };
 
   while (lineStart < len) {
     let lineEnd = yamlText.indexOf("\n", lineStart);
@@ -303,43 +390,55 @@ function isSafeForBunYaml(yamlText: string): boolean {
     const indent = p - curLineStart;
     lineStart = lineEnd + 1;
 
-    if (p === lineEnd) continue; // blank line
+    if (p === lineEnd) { plainContinuationIndent = -1; continue; } // blank line
     const first = yamlText.charCodeAt(p);
-    if (first === 35) continue; // '#' comment
-    if (first === 9 || first === 91 || first === 123 || first === 38 || first === 42 || first === 33) return false; // tab, [, {, &, *, !
+    if (first === 35) { plainContinuationIndent = -1; continue; } // '#' comment
 
     if (blockScalarIndent >= 0) {
       if (indent > blockScalarIndent) continue;
       blockScalarIndent = -1;
     }
+    if (plainContinuationIndent >= 0) {
+      if (indent > plainContinuationIndent) {
+        if (!isSafePlainContinuation(yamlText, p, lineEnd)) return false;
+        continue;
+      }
+      plainContinuationIndent = -1;
+    }
+    if (first === 9 || first === 91 || first === 123 || first === 38 || first === 42 || first === 33) return false; // tab, [, {, &, *, !
 
     // Sequence item: `-` or `- ...`
     if (first === 45 && (p + 1 === lineEnd || yamlText.charCodeAt(p + 1) === 32)) {
       // Pop only deeper mappings (> indent); sibling mapping keys at `indent` remain active in the parent mapping.
       while (slotCount > 0 && keySlots[(slotCount - 1) * 3]! > indent) slotCount--;
       let q = p + 2;
-      while (q < lineEnd && (yamlText.charCodeAt(q) === 32 || yamlText.charCodeAt(q) === 9)) q++;
+      while (q < lineEnd && yamlText.charCodeAt(q) === 32) q++;
       if (q < lineEnd) {
         const c0 = yamlText.charCodeAt(q);
-        if (c0 === 33 || c0 === 45 || c0 === 91 || c0 === 123 || c0 === 38 || c0 === 42) return false; // ! - [ { & *
+        if (c0 === 33 || c0 === 45 || c0 === 38 || c0 === 42) return false; // ! - & *
+        if (c0 === 39 || c0 === 34 || c0 === 91 || c0 === 123) {
+          if (!checkValue(q, lineEnd, indent)) return false;
+          continue;
+        }
         const colon = yamlText.indexOf(":", q);
         if (colon > q && colon < lineEnd && (colon + 1 === lineEnd || yamlText.charCodeAt(colon + 1) === 32)) {
           if (!isSafePlainKey(yamlText, q, colon)) return false;
           const itemIndent = q - curLineStart;
           let v0 = colon + 1;
-          while (v0 < lineEnd && (yamlText.charCodeAt(v0) === 32 || yamlText.charCodeAt(v0) === 9)) v0++;
+          while (v0 < lineEnd && yamlText.charCodeAt(v0) === 32) v0++;
           let v1 = lineEnd;
-          while (v1 > v0 && (yamlText.charCodeAt(v1 - 1) === 32 || yamlText.charCodeAt(v1 - 1) === 9)) v1--;
-          if (v0 < v1) {
-            if (!isSafeValueSpan(yamlText, v0, v1)) return false;
-            if (isBlockScalarIndicator(yamlText, v0, v1)) blockScalarIndent = itemIndent;
-          }
+          while (v1 > v0 && yamlText.charCodeAt(v1 - 1) === 32) v1--;
           ensureKeySlots((slotCount + 1) * 3);
           keySlots[slotCount * 3] = itemIndent;
           keySlots[slotCount * 3 + 1] = q;
           keySlots[slotCount * 3 + 2] = colon;
           slotCount++;
-        } else if (!isSafeValueSpan(yamlText, q, lineEnd)) {
+          if (v0 < v1) {
+            if (!checkValue(v0, v1, itemIndent)) return false;
+          } else {
+            plainContinuationIndent = -1;
+          }
+        } else if (!checkValue(q, lineEnd, indent)) {
           return false;
         }
       }
@@ -365,26 +464,19 @@ function isSafeForBunYaml(yamlText: string): boolean {
     slotCount++;
 
     let v0 = colon + 1;
-    while (v0 < lineEnd && (yamlText.charCodeAt(v0) === 32 || yamlText.charCodeAt(v0) === 9)) v0++;
+    while (v0 < lineEnd && yamlText.charCodeAt(v0) === 32) v0++;
     let v1 = lineEnd;
-    while (v1 > v0 && (yamlText.charCodeAt(v1 - 1) === 32 || yamlText.charCodeAt(v1 - 1) === 9)) v1--;
+    while (v1 > v0 && yamlText.charCodeAt(v1 - 1) === 32) v1--;
     if (v0 < v1) {
-      if (!isSafeValueSpan(yamlText, v0, v1)) return false;
-      if (isBlockScalarIndicator(yamlText, v0, v1)) blockScalarIndent = indent;
+      if (!checkValue(v0, v1, indent)) return false;
+    } else {
+      plainContinuationIndent = -1;
     }
   }
   return true;
 }
 
-/** Parse a Markdown file with a leading `---` YAML block. Throws FrontMatterError when malformed. */
-export function parseFrontMatter(text: string, path = "<input>"): Parsed {
-  const normalized = text.includes("\r") ? text.replace(/\r\n?/g, "\n") : text;
-  if (!normalized.startsWith("---\n")) throw new FrontMatterError(path, "missing front matter");
-  const fenceRe = /\n---[ \t]*(?:\n|$)/g;
-  fenceRe.lastIndex = 4;
-  const fenceMatch = fenceRe.exec(normalized);
-  if (!fenceMatch) throw new FrontMatterError(path, "unterminated front matter");
-  const yamlText = normalized.slice(4, fenceMatch.index);
+function parseFrontMatterYaml(yamlText: string, path: string): Record<string, unknown> {
   if (FORBIDDEN_CHARS.test(yamlText)) throw new FrontMatterError(path, "control or bidirectional characters in front matter");
   let data: unknown;
   let usedNative = false;
@@ -406,8 +498,64 @@ export function parseFrontMatter(text: string, path = "<input>"): Parsed {
   }
   if (data === null || typeof data !== "object" || Array.isArray(data)) throw new FrontMatterError(path, "front matter is not a mapping");
   if (!usedNative) flattenStrings(data);
+  return data as Record<string, unknown>;
+}
+
+/** Parse a Markdown file with a leading `---` YAML block. Throws FrontMatterError when malformed. */
+export function parseFrontMatter(text: string, path = "<input>"): Parsed {
+  const normalized = text.includes("\r") ? text.replace(/\r\n?/g, "\n") : text;
+  if (!normalized.startsWith("---\n")) throw new FrontMatterError(path, "missing front matter");
+  const fenceRe = /\n---[ \t]*(?:\n|$)/g;
+  fenceRe.lastIndex = 4;
+  const fenceMatch = fenceRe.exec(normalized);
+  if (!fenceMatch) throw new FrontMatterError(path, "unterminated front matter");
+  const yamlText = normalized.slice(4, fenceMatch.index);
+  const data = parseFrontMatterYaml(yamlText, path);
   const body = normalized.slice(fenceMatch.index + fenceMatch[0].length);
-  return { data: data as Record<string, unknown>, body };
+  return { data, body };
+}
+
+export interface ParsedBytes {
+  data: Record<string, unknown>;
+  body: Uint8Array;
+}
+
+/**
+ * Byte-oriented `parseFrontMatter`: decodes only the YAML front matter and returns the body as a UTF-8 byte view
+ * into `bytes` (no full-text decode and no per-record body string copy). CR-containing documents take the existing
+ * normalizing string path and re-encode the normalized body; all other behavior matches `parseFrontMatter`.
+ */
+export function parseFrontMatterBytes(bytes: Uint8Array, path = "<input>"): ParsedBytes {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (buf.includes(13)) {
+    const parsed = parseFrontMatter(buf.toString("utf8"), path);
+    return { data: parsed.data, body: Buffer.from(parsed.body, "utf8") };
+  }
+  if (buf.length < 4 || buf[0] !== 45 || buf[1] !== 45 || buf[2] !== 45 || buf[3] !== 10) {
+    throw new FrontMatterError(path, "missing front matter");
+  }
+  let fenceAt = -1;
+  let bodyAt = -1;
+  for (let from = 4; ; ) {
+    const i = buf.indexOf("\n---", from);
+    if (i < 0) break;
+    let j = i + 4;
+    while (j < buf.length && (buf[j] === 32 || buf[j] === 9)) j++;
+    if (j === buf.length) {
+      fenceAt = i;
+      bodyAt = j;
+      break;
+    }
+    if (buf[j] === 10) {
+      fenceAt = i;
+      bodyAt = j + 1;
+      break;
+    }
+    from = i + 1;
+  }
+  if (fenceAt < 0) throw new FrontMatterError(path, "unterminated front matter");
+  const data = parseFrontMatterYaml(buf.subarray(4, fenceAt).toString("utf8"), path);
+  return { data, body: buf.subarray(bodyAt) };
 }
 
 const NEVER = /\uFFFF\uFFFF\uFFFF/;
