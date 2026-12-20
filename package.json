@@ -21,6 +21,10 @@
     "check": "bash scripts/check-all.sh",
     "package": "bun scripts/package/cli.ts",
     "package:rust-api": "bun scripts/package/rust-api.ts",
+    "release:prepare": "bun --no-env-file scripts/release/cli.ts prepare",
+    "release:preflight": "bun --no-env-file scripts/release/cli.ts preflight",
+    "release:deploy": "bun --no-env-file scripts/release/cli.ts deploy",
+    "release:verify": "bun --no-env-file scripts/release/cli.ts verify",
     "smoke": "bun scripts/smoke/cli.ts",
     "sign-protocol": "bun scripts/sign-protocol/cli.ts",
     "drift": "bun scripts/ops/upstream-drift.ts",
@@ -29,6 +33,12 @@
     "campaign:seed": "bun scripts/campaigns/seed.ts"
   },
   "devDependencies": {
+    "@aws-sdk/client-iam": "3.1188.0",
+    "@aws-sdk/client-lambda": "3.1188.0",
+    "@aws-sdk/client-s3": "3.1188.0",
+    "@aws-sdk/client-ssm": "3.1188.0",
+    "@aws-sdk/client-sts": "3.1188.0",
+    "@aws-sdk/credential-provider-sso": "3.973.32",
     "@axe-core/playwright": "4.14.1",
     "@effect/vitest": "4.2.1",
     "@playwright/test": "1.65.2",

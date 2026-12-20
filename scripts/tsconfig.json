@@ -1,1 +1,1 @@
-{ "extends": "../tsconfig.base.json", "compilerOptions": { "composite": false, "types": ["node"] }, "include": ["*.ts", "brand", "seed", "sign-protocol", "site", "ops", "test", "bug-credit"] }
+{ "extends": "../tsconfig.base.json", "compilerOptions": { "composite": false, "types": ["node"] }, "include": ["*.ts", "brand", "seed", "sign-protocol", "site", "ops", "test", "bug-credit", "release"] }

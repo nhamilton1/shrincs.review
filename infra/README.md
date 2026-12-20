@@ -39,6 +39,9 @@ The decisions behind this layout: ADR 5001 (private API host and boot), 5002 (eg
 
 See `envs/prod/staging.tfvars.example` and `envs/prod/launch.tfvars.example`.
 
+For routine production upgrades, use the [pinned release procedure](AGENTS.md). It builds on demand and keeps
+the operator's MFA session and saved plan on the admin box.
+
 ## First test deploy from the admin box (staging only)
 
 1. Open a fresh Identity Center session with MFA (`aws sso login`). The admin box's instance role is read-only after phase 0 (Q-I14). Don't run any coding agent in this shell.
