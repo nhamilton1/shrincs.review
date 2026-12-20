@@ -257,6 +257,7 @@ impl Server {
 
     /// The answer to a write that cannot wait any longer.
     fn busy(&self, call: &Call) -> Reply {
+        self.app.record_write_refusal();
         refusal(&call.c, turns::busy().into())
     }
 

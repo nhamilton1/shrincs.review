@@ -412,27 +412,26 @@ export class Dispatcher {
     if (existing && existing.kind === "job" && existing.state !== "QUEUED") return `exists:${id}`;
     const cap = yield* this.capReason(jobType);
     if (cap) return yield* this.defer({ type: "debounced", event: ev }, deferrals, cap);
+    const touchedPaths = touchedFiles.map((f) => f.filename);
+    const objectId = inferObjectId(jobType, touchedPaths);
+    let witness: WitnessJobMeta | undefined;
+    // The harness runs every evidence directory, even though job metadata describes only
+    // the first witness. Let transport errors reach the queue's retry path.
+    for (const dir of evidence) {
+      const path = `${dir}/witness.json`;
+      if (!touchedPaths.includes(path)) continue;
+      const text = this.d.github.getFileText ? yield* dispatchCall(() => this.d.github.getFileText!(path, pr.head_sha)) : undefined;
+      // As in checkWitnessManifests, only a new finding must include its entry in the diff.
+      const finding = dir.replace(/\/evidence$/, "/finding.md");
+      const isNew = touchedFiles.some((f) => f.filename === finding && f.status === "added");
+      const manifest = text === undefined ? undefined : validateWitnessManifest(text, path, { evidenceFiles: isNew ? touchedPaths : undefined }).manifest;
+      if (!manifest) return yield* this.refuse(ev, jobType, "invalid-witness", evidence.length);
+      witness ??= manifest;
+    }
     // Eligibility (REQ-585): T1+ within quota, or a maintainer exact-SHA approval. The API decides both and is
     // idempotent by job_id, so a retry after a crash does not consume twice. Unreachable → throw → SQS retry.
     const q = yield* dispatchCall(() => this.d.api.consumeQuota({ job_id: id, person: pr.author_id, job_type: jobType, pr: pr.number, head_sha: pr.head_sha }));
     if (!q.allowed) return `not-eligible:${q.reason}`;
-    const touchedPaths = touchedFiles.map((f) => f.filename);
-    const objectId = inferObjectId(jobType, touchedPaths);
-    let witness: WitnessJobMeta | undefined;
-    if (jobType === "harness-untrusted" && this.d.github.getFileText) {
-      const witnessPath = evidence.map((d) => `${d}/witness.json`).find((p) => touchedPaths.includes(p));
-      if (witnessPath) {
-        const text = yield* dispatchCall(() => this.d.github.getFileText!(witnessPath, pr.head_sha)).pipe(
-          Effect.catch(() => Effect.succeed(undefined)),
-        );
-        if (typeof text === "string") {
-          const parsed = validateWitnessManifest(text, witnessPath);
-          if (parsed.manifest) {
-            witness = parsed.manifest;
-          }
-        }
-      }
-    }
     const recordPath = objectId ? recordPathForObject(objectId) : undefined;
     // A TVS crosstest attestation binds to the record digest only when the PR also touches the record markdown.
     // A vectors-only PR keeps `object_id` so the harness targets that TVS directory, but emits no record

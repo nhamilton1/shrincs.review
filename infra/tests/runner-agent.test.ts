@@ -224,6 +224,60 @@ describe.skipIf(!BASH)("run-harness.sh", () => {
     expect(run(setup({}, [], { jobRaw: JSON.stringify({ schema: "shrincs-job-1" }) })).code).toBe(4);
   });
 
+  // The harness gets no HOME or rustup configuration. Select the actual compiler from
+  // the active toolchain so invalid-source tests exercise rustc, not a failed proxy.
+  const sysroot = spawnSync("rustc", ["--print", "sysroot"], { encoding: "utf8" });
+  const compilerEnv: Record<string, string> = sysroot.status === 0 ? { PATH: `${sysroot.stdout.trim()}/bin:${process.env.PATH}` } : {};
+
+  it.each(["rust", "cpp"])("requires a successful %s build before checking the program exit", (kind) => {
+    const entry = kind === "rust" ? "demo.rs" : "demo.cpp";
+    const fixture = setup({
+      [`${E1}/witness.json`]: JSON.stringify({ schema: "shrincs-witness/1", kind, entry, pins: [], expected_exit: 1, timeout_sec: 10 }),
+      [`${E1}/${entry}`]: "incomplete source\n",
+    }, [E1]);
+    const r = run({ ...fixture, extraEnv: compilerEnv });
+    expect(r.code, r.out).toBe(1);
+    expect(r.out).toContain("compile-failed");
+  });
+
+  for (const [kind, compiler, entry, source] of [
+    ["rust", "rustc", "demo.rs", "fn main() { std::process::exit(1); }"],
+    ["cpp", "g++", "demo.cpp", "int main() { return 1; }"],
+  ] as const) {
+    it.skipIf(!has(compiler, ["--version"]))(`accepts an expected nonzero exit from a compiled ${kind} program`, () => {
+      const fixture = setup({
+        [`${E1}/witness.json`]: JSON.stringify({ schema: "shrincs-witness/1", kind, entry, pins: [], expected_exit: 1, timeout_sec: 15 }),
+        [`${E1}/${entry}`]: source,
+      }, [E1]);
+      const r = run({ ...fixture, extraEnv: compilerEnv });
+      expect(r.code, r.out).toBe(0);
+      expect(r.out).toContain("exit=1 expected=1 (match)");
+    }, 30000);
+  }
+
+  it.each([{ pins: ["not-a-pin"] }, { pins: ["PIN-R4-bip", "PIN-R4-bip"] }, { extra: true }])("refuses malformed metadata %j before execution", (fields) => {
+    const r = run(setup({
+      [`${E1}/witness.json`]: JSON.stringify({ schema: "shrincs-witness/1", kind: "shell", entry: "demo.sh", pins: [], expected_exit: 0, timeout_sec: 10, ...fields }),
+      [`${E1}/demo.sh`]: "echo unexpected-execution",
+    }, [E1]));
+    expect(r.code, r.out).toBe(1);
+    expect(r.out).toContain("invalid witness.json");
+    expect(r.out).not.toContain("unexpected-execution");
+  });
+
+  it("distinguishes a program exit from an expired deadline", () => {
+    const witness = (source: string, expected_exit = 124) => run(setup({
+      [`${E1}/witness.json`]: JSON.stringify({ schema: "shrincs-witness/1", kind: "shell", entry: "demo.sh", pins: [], expected_exit, timeout_sec: 1 }),
+      [`${E1}/demo.sh`]: source,
+    }, [E1]));
+    expect(witness("exit 124").code).toBe(0);
+    expect(witness("exit 137", 137).code).toBe(0);
+    expect(witness("kill -KILL $$", 137).code).toBe(1);
+    const expired = witness("exec sleep 10");
+    expect(expired.code, expired.out).toBe(1);
+    expect(expired.out).toContain("timeout");
+  });
+
   it("executes declarative witness.json (shrincs-witness/1) and checks expected_exit", () => {
     const wPass = JSON.stringify({
       schema: "shrincs-witness/1",

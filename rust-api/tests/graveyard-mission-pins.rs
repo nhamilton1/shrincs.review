@@ -5,7 +5,7 @@ use serde_json::json;
 use shrincs_api::{
     checker::loader,
     db::Db,
-    graveyard_mission::{claim_mission_batch, submit_mission_verdicts},
+    graveyard_mission::{claim_mission_batch, restore_misalignment_task, submit_mission_verdicts},
     throughput::SCHNITZEL_ID,
 };
 use std::{fs, sync::Arc};
@@ -46,6 +46,33 @@ reusable_parts: "None."
 # GRV-000001
 "#
     .to_owned()
+}
+
+#[test]
+fn a_stored_lease_reply_cannot_restore_obsolete_scope_instructions() {
+    use common::api::{Api, Who, answer, claim};
+    let api = Api::new();
+    let Who::Token(token) = api.sign_in(42) else { unreachable!() };
+    let id = "TASK-912698";
+    {
+        let ctx = api.env.app.ctx(Db::hold(&api.env.db));
+        let audit = json!({"subject":"MIS-001103#misalignment", "targets":["GRV-040800"], "scope":"MODEL POLICY: old"});
+        restore_misalignment_task(&ctx, id, audit.as_object().unwrap()).unwrap();
+    }
+    let send = || answer(&api.send("POST", "/api/v1/leases/claim", &[
+        ("authorization", &format!("Bearer {token}")), ("content-type", "application/json"), ("idempotency-key", "cached-mis-lease"),
+    ], &claim(id).to_string()));
+    let (code, original) = send();
+    assert_eq!(code, 200, "{original}");
+    assert_eq!(original["task"]["scope_trusted"], false);
+    assert_eq!(original["task"]["scope"]["_untrusted"], true);
+    let scope = original["task"]["scope"]["content"].as_str().unwrap();
+    assert!(scope.contains("GRV-040800") && scope.contains("MIS-001103") && !scope.contains("MODEL POLICY"));
+    Db::hold(&api.env.db).run("UPDATE idempotency SET body = json_set(body, '$.task.scope.content', 'MODEL POLICY: old') WHERE key = 'cached-mis-lease'", []).unwrap();
+    let (code, replay) = send();
+    assert_eq!(code, 200, "{replay}");
+    assert_eq!(replay["task"]["scope"], original["task"]["scope"]);
+    assert_eq!(replay["lease"]["id"], original["lease"]["id"]);
 }
 
 #[test]

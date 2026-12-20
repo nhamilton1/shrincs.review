@@ -41,6 +41,26 @@ const run = (root: string, over: Partial<Parameters<typeof presubmitFromGit>[0]>
 const rules = (r: { errors: { rule: string }[] }) => r.errors.map((e) => e.rule).sort();
 
 describe("presubmit", () => {
+  it("checks witness pin membership against the base tree", () => {
+    const { root, write, commit, git } = repo();
+    try {
+      const dir = "findings/FND-000123/evidence";
+      write("baseline/R4/PIN-R4-known.md", "fixture");
+      commit("base pin");
+      git("branch", "-f", "main", "HEAD");
+      write(`${dir}/demo.py`, "print(1)");
+      write("baseline/R4/PIN-R4-absent.md", "only on the branch");
+      write(`${dir}/witness.json`, JSON.stringify({
+        schema: "shrincs-witness/1", kind: "python", entry: "demo.py", pins: ["PIN-R4-known", "PIN-R4-absent"], expected_exit: 0, timeout_sec: 10,
+      }));
+      commit(`${TITLE}\n\n${TRAILERS}`);
+      const errors = run(root).errors.filter((e) => e.rule.startsWith("witness."));
+      expect(errors).toMatchObject([{ rule: "witness.pin-unknown", message: expect.stringContaining("PIN-R4-absent") }]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("passes a one-commit null result with matching branch, title, form and trailers", () => {
     const { root, write, commit } = repo();
     write("graveyard/GRV-000001.md", record);

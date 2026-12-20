@@ -89,6 +89,9 @@ describe("path rules (REQ-563) and platform paths (REQ-701/753)", () => {
   it("restricts files by kind and narrows to the PR's own IDs", () => {
     const files = [{ path: "findings/FND-000003/finding.md" }, { path: "findings/FND-000003/evidence/run.py" }];
     expect(checkPaths("area-review", files, policy, { finding: "FND-000003" })).toEqual([]);
+    for (const name of ["demo\tfile.py", "demo\x7f.py"]) {
+      expect(rules(checkPaths("area-review", [{ path: `findings/FND-000003/evidence/${name}` }], policy, { finding: "FND-000003" }))).toEqual(["paths.not-allowed"]);
+    }
     expect(rules(checkPaths("area-review", [{ path: "findings/FND-000004/finding.md" }], policy, { finding: "FND-000003" }))).toEqual(["paths.not-allowed"]);
     expect(rules(checkPaths("finding-review", [{ path: "policy/quorum.yaml" }], policy))).toEqual(["paths.not-allowed"]);
     expect(rules(checkPaths("withdrawal", [{ path: "findings/FND-000003/withdrawal.md", status: "removed" }], policy))).toEqual(["paths.deletion"]);

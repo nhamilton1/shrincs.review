@@ -510,6 +510,30 @@ Your work packet lists the entries (`subject.implementer_context`), and so does
 `bun checker/src/cli.ts validate . --implementer-context=<file>`. Implementers are conflicted on every SHRINCS finding,
 so they never hold review slots. Second-look rounds take only reviewers new to that finding.
 
+## Runnable finding evidence
+
+For a single reproduction, put `witness.json` next to the program in `findings/FND-<id>/evidence/`.
+The isolated runner prefers this manifest to `run.sh`. Example:
+
+```json
+{
+  "schema": "shrincs-witness/1",
+  "kind": "python",
+  "entry": "repro.py",
+  "pins": ["PIN-R4-bip"],
+  "expected_exit": 0,
+  "timeout_sec": 30
+}
+```
+
+Use exactly these six keys, at most 65,536 bytes of UTF-8 JSON. `kind` is `python`, `shell` (sh),
+`rust` (rustc) or `cpp` (g++ C++20). `entry` names a file relative to this evidence directory
+(at most 256 characters; ASCII letters, digits, `.`, `_`, `-` and `/` separating components;
+no empty, `.` or `..` components). `pins` lists distinct baseline pin IDs, or `[]` when none apply.
+`timeout_sec` is an integer from 1 to 600, applied separately to compilation and execution.
+Only a normal program exit equal to `expected_exit` (0–255) passes. A failed build, timeout, signal
+or failed launch never counts as that exit.
+
 ## Check locally first
 
 The clone in protocol 4.3 checks out tens of thousands of record files unless sparse checkout is on; a plain

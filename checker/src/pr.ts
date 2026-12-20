@@ -360,7 +360,7 @@ const EXTRA_PLATFORM = [
 const ORCHESTRATOR_PATHS = ["tasks/proposals/**", "leads/proposals/**", "graph/proposals/**", "findings/FND-*/notes/**"];
 
 function isUnsafePath(p: string): boolean {
-  return !p || p.startsWith("/") || p.includes("\\") || p.includes("//") || p.split("/").some((s) => s === "" || s === "." || s === "..");
+  return !p || /[\p{Cc}\\]/u.test(p) || p.split("/").some((s) => s === "" || s === "." || s === "..");
 }
 
 /** Root files (`/*`) and every platform path need a human maintainer (REQ-701, REQ-753). */

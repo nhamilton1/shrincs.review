@@ -10,7 +10,7 @@ use crate::{
         model::{AUTONOMY, MAX_SUBAGENTS, Member, RecordFile, RepoContent}, research_methods::research_method, text::{locale_cmp, tokens},
     },
     context::Ctx, controls::{clusters, is_paused, mode, paused_scopes}, db::{Args, is_unique_violation, number}, question_match::{QuestionMatchIndex, QuestionScope},
-    graveyard_mission::{is_misalignment_task, original_author_overturns, record_misalignment_guardrail_release},
+    graveyard_mission::{is_misalignment_task, legacy_misalignment_scope, original_author_overturns, record_misalignment_guardrail_release},
     guardrail::{guardrail_policy, held_by_releases, held_by_releases_among, held_from_agent, is_guardrail_held, settle_guardrail_release},
     implementers::{
         FOCUS_FAMILY_RELAXATION_HOURS, FOCUS_SUFFIX, FOCUS_SYNTHESIS_SUFFIX,
@@ -2547,6 +2547,7 @@ pub fn work_packet(ctx: &Ctx, l: &LeaseRow) -> Res<Value> {
     let trusted = t.scope_by_maintainer != 0;
     let scope: Value = match routed {
         Some(sid) => format!("Assigned {kind} of {sid}. Follow protocol/templates/{kind}.md.", kind = t.kind).into(),
+        None if !trusted && is_misalignment_task(&t) => wrap(&legacy_misalignment_scope(sid.unwrap_or_default(), &target_ids)),
         None => if trusted { t.scope.as_str().into() } else { wrap(&t.scope) },
     };
     let legacy_misalignment_title = t.subject.as_deref().is_some_and(|s| s.ends_with(crate::graveyard_mission::MISALIGNMENT_SUFFIX)) && t.title.contains(": ");

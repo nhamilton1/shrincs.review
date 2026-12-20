@@ -11,6 +11,42 @@ const HOUR: i64 = 60 * MIN;
 const MAINTAINER: i64 = 1;
 const BADGE: i64 = 2;
 
+#[test]
+fn write_health_expires_from_the_last_refusal_and_respects_a_global_pause() {
+    let dir = Temp::new();
+    let file = dir.join("api.sqlite");
+    let mut api = Api::new();
+    api.env.db = open_db(Some(&file)).unwrap();
+    let who = api.sign_in(42);
+    api.env.db.lock().busy_timeout(std::time::Duration::ZERO).unwrap();
+    let other = rusqlite::Connection::open(file).unwrap();
+    let refuse = || {
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (code, body) = api.ask(&who, "POST", "/api/v1/leases/claim", claim("TASK-000001"));
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!((code, body["reason"].as_str()), (503, Some("writes-overloaded")), "{body}");
+    };
+    let check = |state: &str| {
+        for (path, key) in [("/api/v1/status", "/components"), ("/api/v1/status/live", "/service/components")] {
+            let (code, body) = api.get(&Who::Nobody, path);
+            assert_eq!(code, 200, "{body}");
+            let components = body.pointer(key).unwrap();
+            assert_eq!(components[0]["state"], state, "{path}");
+            assert_eq!(components[1]["state"], state, "{path}");
+        }
+    };
+    refuse();
+    api.pass(10_000);
+    refuse();
+    api.pass(29_999);
+    check("degraded");
+    api.pass(1);
+    check("ok");
+    shrincs_api::controls::set_control(&api.env.app.ctx(Db::hold(&api.env.db)), "pause:global", &json!({}), "maintenance", "test").unwrap();
+    refuse();
+    check("paused");
+}
+
 // ---- sessions ------------------------------------------------------------------------------------------------------------------------
 
 #[test]

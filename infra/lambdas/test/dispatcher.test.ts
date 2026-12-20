@@ -747,6 +747,40 @@ describe("job.json and evidence dirs", () => {
     expect(evidenceDirs(["findings/FND-000010/evidence/b.py", "findings/FND-000002/evidence/x/a.py", "findings/FND-000010/evidence/a.py", "findings/FND-abc/evidence/x", "findings/FND-000003/finding.md", "findings/FND-000004/evidence"])).toEqual(["findings/FND-000002/evidence", "findings/FND-000010/evidence"]);
     expect(evidenceDirs(Array.from({ length: 60 }, (_, i) => `findings/FND-${i}/evidence/x`))).toHaveLength(60); // never truncated
   });
+  it("refuses a malformed second witness before spending quota or launching", async () => {
+    const files = [1, 2].map((n) => ({ filename: `findings/FND-00000${n}/evidence/witness.json`, status: "added" }));
+    const { d, deps, calls, jobs } = setup({ files });
+    deps.github.getFileText = async (path) => path === files[0]!.filename
+      ? JSON.stringify({ schema: "shrincs-witness/1", kind: "python", entry: "demo.py", pins: [], expected_exit: 0, timeout_sec: 5 })
+      : "{}";
+    expect(await d.handle(await arrive(d, calls, prEvent()))).toEqual(["failed:invalid-witness"]);
+    expect(calls.quota).toHaveLength(0);
+    expect(calls.run).toHaveLength(0);
+    expect(jobs.job(jobId(7, "harness-untrusted", SHA1))).toMatchObject({ state: "FAILED", reason: "invalid-witness" });
+  });
+
+  it("leaves a failed witness read retryable without spending quota", async () => {
+    const { d, deps, calls } = setup({ files: [{ filename: "findings/FND-000001/evidence/witness.json", status: "added" }] });
+    deps.github.getFileText = async () => { throw new Error("read failed"); };
+    const msg = await arrive(d, calls, prEvent());
+    await expect(d.handle(msg)).rejects.toThrow("read failed");
+    expect(calls.quota).toHaveLength(0);
+    expect(calls.run).toHaveLength(0);
+  });
+
+  it("refuses a new finding whose witness entry is absent from the PR", async () => {
+    const { d, deps, calls } = setup({ files: [
+      { filename: "findings/FND-000001/finding.md", status: "added" },
+      { filename: "findings/FND-000001/evidence/witness.json", status: "added" },
+    ] });
+    deps.github.getFileText = async () => JSON.stringify({
+      schema: "shrincs-witness/1", kind: "python", entry: "missing.py", pins: [], expected_exit: 0, timeout_sec: 5,
+    });
+    expect(await d.handle(await arrive(d, calls, prEvent()))).toEqual(["failed:invalid-witness"]);
+    expect(calls.quota).toHaveLength(0);
+    expect(calls.run).toHaveLength(0);
+  });
+
   it("more than 50 evidence dirs fails the job visibly: FAILED row, no quota, no VM", async () => {
     const files = Array.from({ length: 51 }, (_, i) => ({ filename: `findings/FND-${i}/evidence/x.py`, status: "added" }));
     const { d, calls, jobs } = setup({ files });

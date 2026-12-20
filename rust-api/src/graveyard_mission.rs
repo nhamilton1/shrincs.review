@@ -49,6 +49,12 @@ pub fn is_misalignment_task(t: &TaskRow) -> bool {
     t.synthetic == 1 && t.subject.as_ref().is_some_and(|s| s.ends_with(MISALIGNMENT_SUFFIX))
 }
 
+/// Legacy tasks predate trusted, server-generated scopes. Keep their envelopes,
+/// but replace the obsolete instructions when serving a lease or a cached reply.
+pub(crate) fn legacy_misalignment_scope(mis: &str, targets: &[String]) -> String {
+    format!("Misalignment {mis}. Records: {}. Proposal and evidence: /api/v1/misalignments/{mis}.", targets.join(", "))
+}
+
 /// Reject anyone who is not Schnitzel with an active throughput grant (`not-eligible: schnitzel-only`).
 pub fn require_schnitzel(ctx: &Ctx, person: i64, request_id: &str) -> Res {
     if !is_schnitzel(ctx, person)? {

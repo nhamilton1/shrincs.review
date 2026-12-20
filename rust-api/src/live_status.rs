@@ -399,6 +399,10 @@ fn stale_leases(ctx: &Ctx, now: Ms) -> Res<(Vec<Value>, i64)> {
 // ---- the whole status --------------------------------------------------------------------------------------------------------
 
 pub fn live_status_object(ctx: &Ctx) -> Res<Value> {
+    build_live_status(ctx, ctx.app.write_overload_since().is_some())
+}
+
+fn build_live_status(ctx: &Ctx, overloaded: bool) -> Res<Value> {
     let now = ctx.now();
     let now_iso = iso(now);
     let (day, month) = (&now_iso[..10], &now_iso[..7]);
@@ -529,9 +533,10 @@ pub fn live_status_object(ctx: &Ctx) -> Res<Value> {
     // waited past the stall window. Open failing PRs and aging intake are contributor/workflow queues with no gate or
     // merge-queue heartbeat in this database, so they do not imply a platform component is down.
     let trouble = failed_jobs + stalled_jobs > 0 || oldest_queued.is_some_and(|age| age >= STALLED_QUEUE / MIN);
+    let (api, leasing) = crate::snapshot::service_states(&m, overloaded);
     let components = json!([
-        { "name": "task-api", "state": match m.as_str() { "normal" => "ok", "paused" => "paused", _ => "degraded" } },
-        { "name": "leasing", "state": match m.as_str() { "paused" => "paused", "degraded-no-leases" => "degraded", _ => "ok" } },
+        { "name": "task-api", "state": api },
+        { "name": "leasing", "state": leasing },
         { "name": "content-sync", "state": if sync_failed { "degraded" } else { "ok" } },
         { "name": "auto-review", "state": if auto_review.is_none() { "paused" } else if trouble { "degraded" } else { "ok" } },
     ]);
@@ -619,9 +624,15 @@ fn recent_events(ctx: &Ctx) -> Res<Vec<Value>> {
     }).collect())
 }
 
+struct CachedStatus {
+    at: Ms,
+    overload_since: Option<Ms>,
+    body: Arc<[u8]>,
+}
+
 #[derive(Default)]
 struct Memoized {
-    cached: Mutex<Option<(Ms, Arc<[u8]>)>>,
+    cached: Mutex<Option<CachedStatus>>,
     maker: OneMaker,
 }
 
@@ -631,12 +642,14 @@ pub fn live_status_bytes(ctx: &Ctx) -> Res<Arc<[u8]>> {
     let memo = ctx.app.state.get(Memoized::default);
     let kept = || {
         let now = ctx.now();
-        memo.cached.lock().as_ref().filter(|(at, _)| (0..TTL).contains(&(now - at))).map(|(_, body)| body.clone())
+        let overload_since = ctx.app.write_overload_since();
+        memo.cached.lock().as_ref().filter(|s| s.overload_since == overload_since && (0..TTL).contains(&(now - s.at))).map(|s| s.body.clone())
     };
     memo.maker.get(ctx, "live status", kept, || {
         let now = ctx.now();
-        let body: Arc<[u8]> = js::Utf8::into_utf8(js::stringify(&live_status_object(ctx)?)).into();
-        *memo.cached.lock() = Some((now, body.clone()));
+        let overload_since = ctx.app.write_overload_since();
+        let body: Arc<[u8]> = js::Utf8::into_utf8(js::stringify(&build_live_status(ctx, overload_since.is_some())?)).into();
+        *memo.cached.lock() = Some(CachedStatus { at: now, overload_since, body: body.clone() });
         Ok(body)
     })
 }

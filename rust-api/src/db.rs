@@ -170,6 +170,12 @@ impl Db {
 
     /// Run `f` inside BEGIN IMMEDIATE (nested calls use savepoints, so a caught inner error rolls back cleanly).
     pub fn tx<T>(&self, f: impl FnOnce() -> Res<T>) -> Res<T> {
+        self.tx_with_begin_error(f, Error::from)
+    }
+
+    /// Only a failed outer BEGIN guarantees that no work in `f` has run. Leave
+    /// savepoint, statement and commit errors on the ordinary error path.
+    pub(crate) fn tx_with_begin_error<T>(&self, f: impl FnOnce() -> Res<T>, begin_error: impl FnOnce(rusqlite::Error) -> Error) -> Res<T> {
         if self.reader {
             return f(); // The whole request is one read transaction.
         }
@@ -178,7 +184,11 @@ impl Db {
             0 => ("BEGIN IMMEDIATE".to_owned(), "COMMIT".to_owned(), "ROLLBACK".to_owned()),
             n => (format!("SAVEPOINT s{n}"), format!("RELEASE s{n}"), format!("ROLLBACK TO s{n}; RELEASE s{n}")),
         };
-        self.batch(&begin)?;
+        if depth == 0 {
+            self.with(|c| c.execute_batch(&begin)).map_err(begin_error)?;
+        } else {
+            self.batch(&begin)?;
+        }
         let later = self.later.borrow().len();
         self.depth.set(depth + 1);
         let out = f().and_then(|v| self.batch(&commit).map(|()| v));

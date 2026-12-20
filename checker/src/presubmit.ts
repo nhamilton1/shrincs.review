@@ -9,10 +9,12 @@ import type { ProgressReporter } from "./cli-progress.ts";
 import { checkFindingMissionScope } from "./finding-scope.ts";
 import { checkFollowUpCap, checkFollowUpCreated } from "./follow-ups.ts";
 import { parseFrontMatter } from "./frontmatter.ts";
+import { PIN_ID } from "./ids.ts";
 import { err, type Issue } from "./issues.ts";
 import { TASK_KINDS, type TaskKind } from "./model.ts";
 import type { Policy } from "./policy.ts";
 import { checkPr, MAX_PR_COMMITS, parseBranch, parsePrForm, type CommitInput, type PrFile } from "./pr.ts";
+import { WITNESS_PATH_RE } from "./schema.ts";
 
 /** Fail-fast upper bound on commits in `mergeBase..HEAD` before walking commit logs or blobs (#54206). */
 export const MAX_PRESUBMIT_COMMITS = Math.max(MAX_PR_COMMITS, 200);
@@ -32,6 +34,8 @@ export interface PresubmitInput {
   files: PrFile[];
   /** Text of added and changed text files (path to text), for the follow-up rules. */
   contents: Record<string, string>;
+  validPins?: ReadonlySet<string>;
+  evidenceFiles?: readonly string[];
   /** The task's kind, for the path rules. Undefined: the path rules of the kind are not applied. */
   taskKind?: TaskKind;
   /** Clock (ISO 8601) for the follow-up `created` bound; defaults to the current time. */
@@ -52,7 +56,7 @@ export function presubmit(input: PresubmitInput, policy: Policy): PresubmitResul
   const r = checkPr({
     branch: input.branch, title: input.title, body: input.body, commits: input.commits, files: input.files,
     form: parsePrForm(input.body), taskKind: input.taskKind, taskKindUnverified: input.taskKind === undefined,
-    contents: input.contents,
+    contents: input.contents, validPins: input.validPins, evidenceFiles: input.evidenceFiles,
   }, policy);
   errors.push(
     ...r.issues,
@@ -177,8 +181,20 @@ export function presubmitFromGit(o: PresubmitGitOptions, policy: Policy): Presub
     }
   }
   const { files, contents } = changedFiles(o.root, mergeBase, head, o.progress);
+  const witnessDirs = files.flatMap(({ path }) => WITNESS_PATH_RE.exec(path)?.[1] ?? []);
+  let validPins: Set<string> | undefined;
+  let evidenceFiles: string[] | undefined;
+  if (witnessDirs.length) {
+    const paths = (ref: string, dirs: string[]) =>
+      git(o.root, ["ls-tree", "-rz", "--name-only", ref, "--", ...dirs]).toString("utf8").split("\0").filter(Boolean);
+    validPins = new Set(paths(mergeBase, ["baseline"]).flatMap((path) => {
+      const id = /^baseline\/(?:R\d+|external)\/([^/]+)\.md$/.exec(path)?.[1];
+      return id && PIN_ID.test(id) ? [id] : [];
+    }));
+    evidenceFiles = paths(head, witnessDirs);
+  }
   o.progress?.phase(`checking pull request rules (${commits.length} commit(s), ${files.length} file(s))`);
-  return presubmit({ branch, title: o.title, body: o.body, commits, files, contents, taskKind: (o.kind as TaskKind | undefined) ?? taskKindOf(o.root, branch) }, policy);
+  return presubmit({ branch, title: o.title, body: o.body, commits, files, contents, validPins, evidenceFiles, taskKind: (o.kind as TaskKind | undefined) ?? taskKindOf(o.root, branch) }, policy);
 }
 
 /** The kind of the branch's task, when the repository holds the task file (`tasks/<TASK-id>.md`). */

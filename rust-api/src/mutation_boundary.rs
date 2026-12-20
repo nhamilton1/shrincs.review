@@ -1,6 +1,7 @@
 //! Authenticated commands: role and CSRF checks, rate limits, idempotency.
 use crate::{
-    app, auth::{self, Auth}, checker::schema::is_lead_auto_id, context::{App, Ctx}, http_boundary::{self as http, PUBLIC_BODY_LIMIT, Reply, TaskRequest},
+    app, auth::{self, Auth}, checker::{envelope::envelope, schema::is_lead_auto_id}, context::{App, Ctx}, graveyard_mission::{MISALIGNMENT_SUFFIX, legacy_misalignment_scope},
+    http_boundary::{self as http, PUBLIC_BODY_LIMIT, Reply, TaskRequest},
     js, latch::Latch, tasks, throughput::is_schnitzel, util::{ApiError, Category, Error, HOUR, Object, Res, fail, invalid, sha256},
 };
 use parking_lot::Mutex;
@@ -18,7 +19,7 @@ pub enum Access {
 /// A mutation's own code. It gets authority only after admission and replay checks, and returns the body of a 200.
 pub type Command = fn(&Ctx, &Auth, &Object, &TaskRequest) -> Res<Value>;
 
-/// Idempotency replays may contain a work packet cached before follow-up titles were made safe.
+/// Old idempotency rows can contain obsolete misalignment instructions or raw follow-up titles.
 fn safe_replayed_lease_packet(ctx: &Ctx, path: &str, body: String) -> Res<String> {
     if !matches!(path, "/api/v1/leases/next" | "/api/v1/leases/claim" | "/api/v1/leases/confirm") {
         return Ok(body);
@@ -26,10 +27,18 @@ fn safe_replayed_lease_packet(ctx: &Ctx, path: &str, body: String) -> Res<String
     let Some(mut packet) = js::parse(&body) else { return Err(Error::Internal("stored reply is not JSON".into())) };
     let Some(id) = packet.pointer("/task/id").and_then(Value::as_str) else { return Ok(body) };
     let Some(t) = tasks::task_row(ctx, id)? else { return Ok(body) };
-    if t.synthetic != 1 || t.kind != "lead-research" || !is_lead_auto_id(t.subject.as_deref().unwrap_or("")) {
+    if t.synthetic != 1 || t.kind != "lead-research" {
         return Ok(body);
     }
-    packet["task"]["title"] = tasks::task_display_title(&t).into();
+    let subject = t.subject.as_deref().unwrap_or("");
+    if t.scope_by_maintainer == 0 && let Some(mis) = subject.strip_suffix(MISALIGNMENT_SUFFIX) {
+        let scope = legacy_misalignment_scope(mis, &crate::util::strings(packet.pointer("/task/targets")));
+        packet["task"]["scope"] = envelope(ctx, &scope, &t.id, None, packet.get("boundary").and_then(Value::as_str));
+    } else if is_lead_auto_id(subject) {
+        packet["task"]["title"] = tasks::task_display_title(&t).into();
+    } else {
+        return Ok(body);
+    }
     Ok(js::stringify(&packet))
 }
 
@@ -231,11 +240,21 @@ pub fn mutate(ctx: &Ctx, c: &TaskRequest, access: Access, command: Command, call
         return replay(r);
     }
     http::attempt(authorize(ctx, c, &a, access))?;
+    // A checkpoint can still hold SQLite's write lock after our in-process turn
+    // arrives. Only the first transaction, before reserving the key, is safe to retry.
+    let begin_error = |e: rusqlite::Error| {
+        if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) {
+            ctx.app.record_write_refusal();
+            crate::turns::busy().into()
+        } else {
+            Error::from(e)
+        }
+    };
     let reserve_and_run = || -> Res<Reply> {
         // The 503 can be replayed on rollback. Only this request can replace its reservation.
         let pending = js::stringify(&json!({ "error": "unavailable", "reason": "mutation-outcome-unknown", "request_id": c.request_id }));
         // Fence other connections and restarts before the first provider call.
-        let previous = ctx.db.tx(|| {
+        let previous = ctx.db.tx_with_begin_error(|| {
             if let Some(r) = stored()? {
                 return Ok(Some(r));
             }
@@ -244,7 +263,7 @@ pub fn mutate(ctx: &Ctx, c: &TaskRequest, access: Access, command: Command, call
                 params![identity, key, input_hash, pending, ctx.now_iso()],
             )?;
             Ok(None)
-        })?;
+        }, begin_error)?;
         if let Some(r) = previous {
             return replay(r);
         }
@@ -266,7 +285,8 @@ pub fn mutate(ctx: &Ctx, c: &TaskRequest, access: Access, command: Command, call
     if !calls_nobody {
         return reserve_and_run();
     }
-    ctx.db.at_once(reserve_and_run).unwrap_or_else(|e| {
+    // As in Db::at_once, a command refusal is a result, not a transaction error.
+    ctx.db.tx_with_begin_error(|| Ok(reserve_and_run()), begin_error).unwrap_or_else(|e| {
         // Not committed: nobody may take what the command answered for its outcome.
         if let Some(Claim::Own(owner)) = &c.claim {
             *owner.flight.done.lock() = None;

@@ -229,10 +229,16 @@ pub struct App {
     /// Anonymous MCP working-time allowances, bounded and keyed by caller address.
     pub mcp_work: Mutex<WorkBudgets>,
     pub cache: Mutex<SnapshotCache>,
+    write_overload: Mutex<Option<WriteOverload>>,
     /// Set when snapshots are built beside the requests (`readWorkers`), as in production.
     pub snapshots: OnceLock<SnapshotService>,
     /// State of one module, by type: `ctx.app.state.get(|| Mutex::new(Replays::default()))`.
     pub state: Memo,
+}
+
+struct WriteOverload {
+    since: Ms,
+    until: Ms,
 }
 
 impl App {
@@ -240,7 +246,26 @@ impl App {
         App {
             host, outbound, loader, config: RwLock::new(config.into()), secrets: RwLock::new(secrets.into()), flags: RwLock::new(flags.into()), content: RwLock::new(content), publication: Mutex::default(),
             limiter: Default::default(), ip_limiter: Default::default(), mcp_work: Default::default(), cache: Default::default(), snapshots: OnceLock::new(), state: Memo::default(),
+            write_overload: Mutex::default(),
         }
+    }
+
+    pub(crate) fn record_write_refusal(&self) {
+        let mut overload = self.write_overload.lock();
+        let now = self.host.now();
+        let until = now + 2 * crate::app::CACHE_MS;
+        match overload.as_mut() {
+            Some(active) if (active.since..active.until).contains(&now) => active.until = until,
+            _ => *overload = Some(WriteOverload { since: now, until }),
+        }
+    }
+
+    /// Keep one cache key per burst until two public cache periods after its last refusal.
+    /// A new burst must not revive an old status generated just before recovery.
+    pub(crate) fn write_overload_since(&self) -> Option<Ms> {
+        let overload = self.write_overload.lock();
+        let active = overload.as_ref()?;
+        (active.since..active.until).contains(&self.host.now()).then_some(active.since)
     }
 
     pub fn ctx(self: &Arc<App>, db: Db) -> Ctx {

@@ -237,7 +237,7 @@ pub fn from_cache(app: &App, call: &mut Call) -> Res<Option<Reply>> {
     if http::is_lease_detail_path(&c.path) || (c.path == SNAPSHOT_PATH && app.snapshots.get().is_some()) {
         return Ok(None);
     }
-    Ok(cached_reply(app, &cache_key(c), c).map(|r| finish(c, Ok(r))))
+    Ok(cached_reply(app, &public_cache_key(app, c), c).map(|r| finish(c, Ok(r))))
 }
 
 /// After the body, without a connection: the signature of a command to `/internal`.
@@ -470,6 +470,15 @@ pub fn cache_key(c: &TaskRequest) -> String {
     if parts.is_empty() { c.path.clone() } else { format!("{}?{}", c.path, parts.join("&")) }
 }
 
+// Keep the bounded public cache and its single-flight behaviour during a refusal burst.
+// An already cached green response must not mask the first `writes-overloaded`.
+fn public_cache_key(app: &App, c: &TaskRequest) -> String {
+    if c.path == "/api/v1/status" && let Some(since) = app.write_overload_since() {
+        return format!("/api/v1/status#overloaded-{since}");
+    }
+    cache_key(c)
+}
+
 struct Stored {
     at: i64,
     bytes: usize,
@@ -671,7 +680,7 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
             waited = true;
         }
     }
-    let key = cache_key(c);
+    let key = public_cache_key(&ctx.app, c);
     let hit = || cached_reply(&ctx.app, &key, c);
     if let Some(r) = hit() {
         return Ok(r);
@@ -708,7 +717,9 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
         else { None }
     }).flatten();
     let r = CachedReply { status: r.status, body: r.body, gzip, etag };
-    ctx.app.cache.lock().set(&key, r.clone(), ctx.now());
+    if c.path != "/api/v1/status" || key == public_cache_key(&ctx.app, c) {
+        ctx.app.cache.lock().set(&key, r.clone(), ctx.now());
+    }
     Ok(shared_reply(c, r, CACHE_MS / 1000))
 }
 

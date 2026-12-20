@@ -751,8 +751,8 @@ export interface WitnessManifest {
 const WITNESS_ALLOWED_KEYS = new Set(["schema", "kind", "entry", "pins", "expected_exit", "timeout_sec"]);
 
 function isSafeWitnessEntry(entry: string): boolean {
-  if (!entry || entry.length > 256 || /[\r\n\0]/.test(entry)) return false;
-  if (entry.startsWith("/") || entry.includes("\\") || entry.includes("//") || entry.includes("<<<")) return false;
+  // Match the runner's WITNESS_ENTRY_RE on every path component.
+  if (!entry || entry.length > 256 || /[^A-Za-z0-9._/-]/.test(entry)) return false;
   const parts = entry.split("/");
   return parts.every((s) => s !== "" && s !== "." && s !== "..");
 }
@@ -768,6 +768,9 @@ export function validateWitnessManifest(
   opts: { evidenceFiles?: readonly string[]; validPins?: ReadonlySet<string> } = {},
 ): { manifest?: WitnessManifest; issues: Issue[] } {
   const issues: Issue[] = [];
+  if (new TextEncoder().encode(rawText).length > 65536) {
+    return { issues: [err(filePath, "witness.json", "witness manifest exceeds 65536 bytes")] };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);

@@ -147,9 +147,20 @@ fn scan_signed_protocol_version(ctx: &Ctx) -> Res<Option<String>> {
     Ok(signed.first().map(|v| v.map(js::number_text).join(".")))
 }
 
+pub(crate) fn service_states(mode: &str, overloaded: bool) -> (&'static str, &'static str) {
+    match mode {
+        "paused" => ("paused", "paused"),
+        "degraded-no-leases" => ("degraded", "degraded"),
+        _ if overloaded => ("degraded", "degraded"),
+        "normal" => ("ok", "ok"),
+        _ => ("degraded", "ok"),
+    }
+}
+
 pub fn status_object(ctx: &Ctx) -> Res<Value> {
     let now = ctx.now_iso();
     let m = mode(ctx)?;
+    let (api, leasing) = service_states(&m, ctx.app.write_overload_since().is_some());
     let proto = protocol_info(ctx, "latest")?;
     let mut out = Object::new();
     // Active task window (ADR 0041): how many windowed tasks are on offer, active and waiting. No key while it is off.
@@ -166,8 +177,8 @@ pub fn status_object(ctx: &Ctx) -> Res<Value> {
     let rest = json!({
         "generated_at": now,
         "components": [
-            { "name": "task-api", "state": match m.as_str() { "normal" => "ok", "paused" => "paused", _ => "degraded" } },
-            { "name": "leasing", "state": match m.as_str() { "paused" => "paused", "degraded-no-leases" => "degraded", _ => "ok" } },
+            { "name": "task-api", "state": api },
+            { "name": "leasing", "state": leasing },
         ],
         "mode": m,
         "pauses": pauses(ctx)?,

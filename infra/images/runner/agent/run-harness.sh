@@ -126,13 +126,14 @@ run_witness() {
   if ! python3 -I - "$wfile" >"$w_meta" <<'PY'
 import json, re, sys
 ENTRY_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\Z")
+PIN_RE = re.compile(r"PIN-(?:R[0-9]+|EXT)-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
 try:
     with open(sys.argv[1], "rb") as f:
         raw = f.read(65537)
     if len(raw) > 65536:
         sys.exit(1)
     w = json.loads(raw.decode("utf-8"))
-    if not isinstance(w, dict) or w.get("schema") != "shrincs-witness/1":
+    if not isinstance(w, dict) or set(w) != {"schema", "kind", "entry", "pins", "expected_exit", "timeout_sec"} or w["schema"] != "shrincs-witness/1":
         sys.exit(1)
     kind = w.get("kind")
     entry = w.get("entry")
@@ -145,7 +146,7 @@ try:
         sys.exit(1)
     if any(seg in ("", ".", "..") for seg in entry.split("/")):
         sys.exit(1)
-    if not isinstance(pins, list) or not all(isinstance(p, str) for p in pins):
+    if not isinstance(pins, list) or not all(isinstance(p, str) and PIN_RE.fullmatch(p) for p in pins) or len(set(pins)) != len(pins):
         sys.exit(1)
     if isinstance(exp, bool) or not isinstance(exp, int) or not 0 <= exp <= 255:
         sys.exit(1)
@@ -183,47 +184,50 @@ PY
     "$SRC_REAL"/*) ;;
     *) return 2 ;;
   esac
-  local rc=0
-  local run_with_timeout=(timeout -k 5 "$w_timeout")
+  local cmd
   case "$w_kind" in
     python)
-      (cd -- "$dir" && "${run_with_timeout[@]}" python3 -I "$target_real") </dev/null 2>&1
-      rc=$?
+      cmd=(python3 -I "$target_real")
       ;;
     shell)
-      (cd -- "$dir" && "${run_with_timeout[@]}" sh "$target_real") </dev/null 2>&1
-      rc=$?
+      cmd=(sh "$target_real")
       ;;
-    rust)
-      mkdir -p -- "$WORK/bin"
-      local bin="$WORK/bin/witness_rs"
-      if (cd -- "$dir" && "${run_with_timeout[@]}" rustc -O -o "$bin" "$target_real") </dev/null 2>&1; then
-        (cd -- "$dir" && "${run_with_timeout[@]}" "$bin") </dev/null 2>&1
-        rc=$?
-      else
-        rc=1
+    rust|cpp)
+      mkdir -p -- "$WORK/bin" || return 1
+      local bin="$WORK/bin/witness_$w_kind"
+      local compiler=(rustc -O)
+      if [ "$w_kind" = cpp ]; then compiler=(g++ -std=c++20 -O2); fi
+      if ! (cd -- "$dir" && timeout -k 5 "$w_timeout" "${compiler[@]}" -o "$bin" "$target_real") </dev/null 2>&1; then
+        echo "shrincs-harness: witness kind=$w_kind compile-failed"
+        return 1
       fi
-      ;;
-    cpp)
-      mkdir -p -- "$WORK/bin"
-      local bin="$WORK/bin/witness_cpp"
-      if (cd -- "$dir" && "${run_with_timeout[@]}" g++ -std=c++20 -O2 -o "$bin" "$target_real") </dev/null 2>&1; then
-        (cd -- "$dir" && "${run_with_timeout[@]}" "$bin") </dev/null 2>&1
-        rc=$?
-      else
-        rc=1
-      fi
+      cmd=("$bin")
       ;;
     *)
       return 2
       ;;
   esac
-  if [ "$rc" -eq "$w_expected" ]; then
-    echo "shrincs-harness: witness kind=$w_kind entry=$w_entry exit=$rc expected=$w_expected (match)"
-    return 0
-  fi
-  echo "shrincs-harness: witness kind=$w_kind entry=$w_entry exit=$rc expected=$w_expected (mismatch)"
-  return 1
+  # timeout(1) overloads real program exits (124, 137, ...). Wait for the child directly
+  # so only a normal exit can match, and stop its whole process group on expiry.
+  python3 -I - "$dir" "$w_kind" "$w_entry" "$w_expected" "$w_timeout" "${cmd[@]}" 2>&1 <<'PY'
+import os, signal, subprocess, sys
+directory, kind, entry, expected, seconds, *cmd = sys.argv[1:]
+label = f"shrincs-harness: witness kind={kind} entry={entry}"
+try:
+    with subprocess.Popen(cmd, cwd=directory, stdin=subprocess.DEVNULL, start_new_session=True) as child:
+        try:
+            rc = child.wait(timeout=int(seconds))
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            print(f"{label} timeout")
+            sys.exit(1)
+except OSError as error:
+    print(f"{label} execution failed: {error}")
+    sys.exit(1)
+match = rc == int(expected)
+print(f"{label} exit={rc} expected={expected} ({'match' if match else 'mismatch'})")
+sys.exit(0 if match else 1)
+PY
 }
 
 # 3. Dispatch by job_type.

@@ -720,6 +720,69 @@ async fn reads_that_have_to_write() {
     Arc::into_inner(api).unwrap().stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_sqlite_writer_before_reservation_is_retryable() {
+    let mut api = Start::new(1).go().await;
+    let token = api.sign_in().await;
+    let server = api.server.upgrade().unwrap();
+    server.writer.lock().busy_timeout(Duration::from_millis(50)).unwrap();
+    let other = rusqlite::Connection::open(api.tmp.join("api.sqlite")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let next = || api.http.post(format!("http://{}/api/v1/leases/next", api.addr)).bearer_auth(&token)
+        .header("idempotency-key", "retry-busy-next").header("content-type", "application/json").body(json!({"agent": agent("")["agent"]}).to_string());
+    let (status, body) = answer(next().send().await.unwrap()).await;
+    assert_eq!((status, body["reason"].as_str()), (503, Some("writes-overloaded")), "{body}");
+    assert_eq!(body["retry_after"], 5);
+    // Submissions reserve the key separately before an outbound call, unlike next-task.
+    let (status, body) = api.post("/api/v1/leases/LSE-000001/submissions", Some(&token), json!({"pr": 1})).await;
+    assert_eq!((status, body["reason"].as_str()), (503, Some("writes-overloaded")), "{body}");
+    let (_, state) = answer(api.get("/api/v1/status").await).await;
+    assert_eq!(state["components"][1]["state"], "degraded");
+    assert!(api.rows("SELECT key FROM idempotency WHERE key = 'retry-busy-next'").is_empty());
+    other.execute_batch("ROLLBACK").unwrap();
+    let (status, body) = answer(next().send().await.unwrap()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(api.rows("SELECT id FROM leases").len(), 1);
+    drop(server);
+    api.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_refusal_reaches_both_status_pages_even_when_cached() {
+    use shrincs_api::turns::Class;
+    let mut api = Start::new(1).set("MAX_CONNECTIONS", "64").go().await;
+    let token = api.sign_in().await;
+    let lease = claim(&api, &token, 0).await;
+    let server = api.server.upgrade().unwrap();
+    let pages = [("/api/v1/status", "/components"), ("/api/v1/status/live", "/service/components")];
+    for (path, pointer) in pages {
+        assert_eq!(answer(api.get(path).await).await.1.pointer(pointer).unwrap()[0]["state"], "ok");
+    }
+    for (class, paths) in [
+        (Class::Assign, vec!["leases/next".to_owned(), "leases/claim".to_owned()]),
+        (Class::Quick, vec![format!("leases/{lease}/heartbeat"), format!("leases/{lease}/notes"), format!("leases/{lease}/release"), "ids/reserve".into()]),
+        (Class::Other, vec![format!("leases/{lease}/submissions"), "reports/prior-work".into(), "reports/bug".into(), "auth/device/start".into()]),
+    ] {
+        let _slots: Vec<_> = std::iter::from_fn(|| server.turns.admit(class)).collect();
+        for path in paths {
+            let auth = (!path.starts_with("auth/")).then_some(token.as_str());
+            let r = api.request(Method::POST, &format!("/api/v1/{path}"), auth, Some(json!({}))).send().await.unwrap();
+            assert_eq!(r.headers().get("retry-after").and_then(|h| h.to_str().ok()), Some("5"), "{path}: {}", r.status());
+            let (code, body) = answer(r).await;
+            assert_eq!((code, body["reason"].as_str()), (503, Some("writes-overloaded")), "{path}: {body}");
+        }
+    }
+    for (path, pointer) in pages {
+        let (_, body) = answer(api.get(path).await).await;
+        assert_eq!(body.pointer(if path.ends_with("/live") { "/service/mode" } else { "/mode" }).unwrap(), "normal");
+        for component in &body.pointer(pointer).unwrap().as_array().unwrap()[..2] {
+            assert_eq!(component["state"], "degraded", "{path}: {component}");
+        }
+    }
+    drop(server);
+    api.stop().await;
+}
+
 /// Above the bound a write is refused at once and has done nothing. Reads and the others go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_queue_for_the_writer() {

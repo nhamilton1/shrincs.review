@@ -187,7 +187,7 @@ WITNESS_KEYS = {"schema", "kind", "entry", "pins", "expected_exit", "timeout_sec
 WITNESS_KINDS = {"python", "rust", "cpp", "shell"}
 OBJECT_ID_RE = re.compile(r"^[A-Z]+-[A-Za-z0-9-]{1,56}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-PIN_ID_RE = re.compile(r"^PIN-(?:R[0-9]+|EXT)-[a-z0-9][a-z0-9-]*$")
+PIN_ID_RE = re.compile(r"PIN-(?:R[0-9]+|EXT)-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
 WITNESS_ENTRY_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\Z")
 
 
@@ -239,7 +239,8 @@ def validate_job(job, ud: dict, iid: str) -> dict:
             raise Refuse("job-witness-kind")
         if not _safe_rel_path(w["entry"]):
             raise Refuse("job-witness-entry")
-        if not isinstance(w["pins"], list) or not all(isinstance(p, str) and PIN_ID_RE.match(p) for p in w["pins"]):
+        pins = w["pins"]
+        if not isinstance(pins, list) or not all(isinstance(p, str) and PIN_ID_RE.fullmatch(p) for p in pins) or len(set(pins)) != len(pins):
             raise Refuse("job-witness-pins")
         if not _is_int(w["expected_exit"]) or not 0 <= w["expected_exit"] <= 255:
             raise Refuse("job-witness-expected-exit")

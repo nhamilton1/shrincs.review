@@ -384,6 +384,11 @@ describe("witness.json manifest validation (shrincs-witness/1)", () => {
     }
   });
 
+  it.each(["a\tb.py", "a b.py", "sub//file", "sub/./file", "/file"])("rejects entry %j just like the runner", (entry) => {
+    const result = validateWitnessManifest(JSON.stringify({ ...validManifest, entry }), path);
+    expect(result.issues.map((i) => i.rule)).toContain("witness.entry-path");
+  });
+
   it("rejects path traversal, missing entries, unknown pins, timeout > 600, and unknown keys", () => {
     const trav = validateWitnessManifest(JSON.stringify({ ...validManifest, entry: "../finding.md" }), path, { evidenceFiles, validPins });
     expect(trav.issues.map((i) => i.rule)).toContain("witness.entry-path");
