@@ -2,16 +2,18 @@
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { operatorPreflight, runOperatorSession } from "./operator-session.ts";
+import { operatorPreflight, runOperatorSession, type OperatorOptions } from "./operator-session.ts";
 import {
   checkReleaseCI, prepareRelease, productionDir, requireRelease, validateReleaseBundle,
 } from "./release-bundle.ts";
 import { ReleaseError } from "./release-json.ts";
+import { brokerReservations } from "./release-plan.ts";
 
 const usage = `bun run release:prepare --sha SHA [--launch FILE] [--infra-base SHA] [--scope-only | --ci-run ID]
                         [--build-rust | --rust-api FILE --rust-sha256 HASH]
 bun run release:{preflight,deploy,verify} [--launch FILE] --manifest-sha256 HASH
-                        --admin-id ID --account ACCOUNT --profile NAME --config FILE`;
+                        --admin-id ID --account ACCOUNT --profile NAME --config FILE
+                        [--migration broker-concurrency]`;
 const text = { type: "string" } as const;
 const flag = { type: "boolean" } as const;
 
@@ -33,15 +35,19 @@ async function main() {
     return;
   }
   const { values: v } = parseArgs({ args, options: {
-    launch: text, "manifest-sha256": text, "admin-id": text, account: text, profile: text, config: text,
+    launch: text, "manifest-sha256": text, "admin-id": text, account: text, profile: text, config: text, migration: text,
   } });
   requireRelease((action === "preflight" || action === "deploy" || action === "verify")
     && v["manifest-sha256"] && v["admin-id"] && v.account && v.profile && v.config, usage);
-  const options = {
+  requireRelease(v.migration === undefined || v.migration === "broker-concurrency", usage);
+  const options: OperatorOptions = {
+    migration: v.migration,
     launch: launch(v.launch), manifest: v["manifest-sha256"], adminId: v["admin-id"], account: v.account,
     profile: v.profile, config: realpathSync(v.config),
   };
   const role = operatorPreflight(options, action);
+  if (options.migration) console.log("Selected #118195 broker concurrency migration:",
+    brokerReservations.map(b => `${b.key} ${b.before}→${b.after}`).join(", "));
   const bundle = validateReleaseBundle(options.launch, options.manifest);
   if (action !== "verify") await checkReleaseCI(bundle.commit, bundle.ci_run);
   console.log("Checked", bundle.commit, "CI run", bundle.ci_run, "host packages:", Object.keys(bundle.packages));

@@ -318,6 +318,7 @@ test("menus open and close by keyboard, stay inside the window at every width, a
     await page.setViewportSize({ width, height: 700 });
     await page.goto("/atlas/");
     await page.locator("details[data-menu] .atlas-check:last-child > span").evaluateAll((spans, t) => spans.forEach((s) => (s.textContent = t)), LONG);
+    await page.evaluate(async () => { await document.fonts.ready; });
     for (const key of ["area", "sub", "sev", "status"]) {
       const menu = page.locator(`details[data-menu='${key}']`);
       const button = menu.locator("summary");
@@ -325,9 +326,11 @@ test("menus open and close by keyboard, stay inside the window at every width, a
       await page.keyboard.press("Enter");
       await expect(menu).toHaveAttribute("open", "");
       expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
-      const pop = (await menu.locator(".atlas-menu-pop").boundingBox())!;
-      expect(pop.x, `${key} list at ${width}`).toBeGreaterThanOrEqual(0);
-      expect(pop.x + pop.width, `${key} list at ${width}`).toBeLessThanOrEqual(width);
+      // `open` changes before the native toggle event positions the list at the appropriate edge.
+      await expect.poll(async () => {
+        const pop = (await menu.locator(".atlas-menu-pop").boundingBox())!;
+        return Math.max(-pop.x, pop.x + pop.width - width);
+      }, { message: `${key} list overflow at ${width}` }).toBeLessThanOrEqual(0);
       for (const box of await menu.locator(".atlas-check").all()) {
         const b = (await box.boundingBox())!;
         expect(b.height, `${key} choice at ${width}`).toBeGreaterThanOrEqual(44);

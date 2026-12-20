@@ -23,7 +23,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # A later train push must not evict a queued platform release from main's single pending slot.
+  group: ci-${{ github.ref }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Non-cone patterns anchored at the root keep the nested test fixtures. An empty
@@ -85,7 +86,12 @@ jobs:
               [[ $GITHUB_REF == refs/heads/main ]] || exit 0
               [[ $PUSH_BEFORE =~ ^[0-9a-f]{40}$ && $PUSH_BEFORE != 0000000000000000000000000000000000000000 ]] || exit 0
               [[ $PUSH_AFTER =~ ^[0-9a-f]{40}$ && $(git rev-parse HEAD) == "$PUSH_AFTER" ]] || exit 0
-              git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null || git fetch --no-tags --quiet --depth=1 origin "$PUSH_BEFORE" || exit 0
+              # In a partial clone even `cat-file -e` can fetch the missing commit's entire history.
+              # Single pushes already have their parent. Fetch just the other endpoint for a batch.
+              export GIT_NO_LAZY_FETCH=1
+              if [[ $(git rev-parse --is-shallow-repository) == true && $(git rev-parse --verify HEAD^ 2>/dev/null) != "$PUSH_BEFORE" ]]; then
+                timeout -k 5s 30s git fetch --no-tags --quiet --depth=1 --filter=blob:none origin "$PUSH_BEFORE" || exit 0
+              fi
               base=$PUSH_BEFORE ;;
             *) exit 0 ;;
           esac
@@ -167,7 +173,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 2
           sparse-checkout: .github
       - *record-scope
 

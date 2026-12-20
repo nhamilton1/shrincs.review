@@ -99,6 +99,26 @@ availability while content imports; a train batch may retry.
   before upload. An export is not a database backup. If snapshots fail, repair them first;
   a future release's resource limits cannot protect this restart.
 
+### One-time broker concurrency migration (#118195)
+
+When preparing the first release that includes #118195, review the change to
+`infra/modules/github-app-broker/variables.tf` separately. Check the account can reserve
+six more concurrent executions before the two reductions land. Check that train and
+reporter traffic can tolerate the lower limits. For this migration only, append
+`--migration broker-concurrency` to `release_args` before preflight and deploy.
+
+The full saved plan must include all three in-place broker updates: **reporter 5→3,
+train 5→2, train-verdict 2→8**. No other changes to those functions are accepted.
+Review the migration and the normal release actions in the same operator session.
+Only approve both by typing `MIGRATE BROKERS AND DEPLOY <version>`. The tool checks
+the old reservations against AWS and state, rechecks AWS after approval and verifies
+all three new values before host activation and during `release:verify` with the flag.
+
+If the apply is interrupted, reconcile the actual reservations with state first. A
+partial migration requires separate review and a fresh plan. Once all three new values
+are confirmed, omit the flag to resume the normal deploy. To roll back the reservations,
+review a new full plan restoring the prior limits; do not replay the forward migration.
+
 ## Verify, resume or roll back
 
 The deploy command verifies the running binaries and installed files against the stored

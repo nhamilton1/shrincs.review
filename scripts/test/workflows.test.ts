@@ -228,6 +228,7 @@ describe("workflow files", () => {
       tasks: "${{ steps.scope.outputs.tasks }}",
     });
     expect(jobs["push-scope"]!.steps![1]).toEqual(jobs["record-pr"]!.steps!.find(s => s.id === "scope"));
+    expect(jobs["push-scope"]!.steps![0]!.with).toMatchObject({ "fetch-depth": 2, "sparse-checkout": ".github" });
     expect(jobs["push-scope"]!.steps!.length).toBe(2);
     // The ruleset checklist names these jobs; keep the set stable.
     expect(Object.keys(jobs).sort()).toEqual(["check", "check-e2e", "check-rust", "check-unit", "ci-merge-group", "infra", "push-scope", "queue-build", "queue-rust", "queue-test", "record-pr"]);
@@ -586,9 +587,9 @@ describe("ci.yml: record PR routing", () => {
     // Keep Git hooks' GIT_DIR and GIT_INDEX_FILE out of the temporary repository.
     const env = { PATH: process.env.PATH, RUNNER_TEMP: cwd, GITHUB_OUTPUT: output, GIT_CONFIG_GLOBAL: "/dev/null" };
     const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.org", ...args], { cwd, env, encoding: "utf8" }).trim();
-    function route(group?: { base: string; head: string }, push?: { before: string; after: string; ref?: string }) {
+    function route(group?: { base: string; head: string }, push?: { before: string; after: string; ref?: string }, checkout = cwd) {
       writeFileSync(output, "");
-      execFileSync("bash", ["-eo", "pipefail", "-c", script], { cwd, stdio: "pipe", env: {
+      execFileSync("bash", ["-eo", "pipefail", "-c", script], { cwd: checkout, stdio: "pipe", env: {
         ...env, GITHUB_EVENT_NAME: push ? "push" : group ? "merge_group" : "pull_request",
         GROUP_BASE: group?.base, GROUP_HEAD: group?.head,
         ...(push ? { PUSH_BEFORE: push.before, PUSH_AFTER: push.after, GITHUB_REF: push.ref ?? "refs/heads/main" } : {}),
@@ -633,6 +634,22 @@ describe("ci.yml: record PR routing", () => {
       git("update-ref", "HEAD", mixed);
       expect(route({ base: earlier, head: mixed })).toBe("graph=false\nrecords=true\n");
       expect(route({ base, head: mixed })).toBe("");
+      // A partial clone must inspect the whole push without fetching history behind its base.
+      const prior = git("commit-tree", git("write-tree"), "-m", "old history");
+      const start = git("commit-tree", `${base}^{tree}`, "-p", prior, "-m", "before push");
+      const first = git("commit-tree", `${earlier}^{tree}`, "-p", start, "-m", "platform");
+      const last = git("commit-tree", `${mixed}^{tree}`, "-p", first, "-m", "record");
+      git("update-ref", "refs/heads/batch", last);
+      git("config", "uploadpack.allowFilter", "true");
+      const checkout = join(cwd, "partial");
+      git("clone", "-q", "--no-checkout", "--branch=batch", "--depth=2", "--filter=blob:none", `file://${cwd}`, checkout);
+      expect(route(undefined, { before: start, after: last }, checkout), "earlier platform change").toBe("");
+      const commits = git("-C", checkout, "cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)");
+      expect(commits).toContain(`commit ${start}`);
+      expect(commits).not.toContain(`commit ${prior}`);
+      expect(commits).not.toContain("blob ");
+      git("-C", checkout, "remote", "remove", "origin");
+      expect(route(undefined, { before: first, after: last }, checkout), "local parent without origin").toBe("graph=false\nrecords=true\n");
       expect(route({ base: head, head: mixed }), "unrelated base").toBe("");
       // Evidence beside a finding is a record addition in a merge group only; a PR that adds it runs the full suite.
       const evidence = ["findings/FND-000123/finding.md", "findings/FND-000123/evidence/check.py", "findings/FND-000123/evidence/out/run-1.txt"];

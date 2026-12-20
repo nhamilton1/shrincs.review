@@ -8,7 +8,18 @@ import type { ReleaseBundle, ReleasePlan, ReleaseState } from "./release-json.ts
 export const reviewerFunction = "shrincs-review-auto-reviewer";
 export const verdictFunction = "shrincs-review-train-verdict";
 export const verdictBroker = "shrincs-review-broker-train-verdict";
-export type LambdaInventory = Record<string, { hash: string; revision: string }>;
+export type LambdaInventory = Record<string, { hash: string; revision: string; reserved?: number }>;
+export type ReleaseMigration = "broker-concurrency";
+/** The complete, one-way #118195 migration. No caller-supplied addresses or limits. */
+export const brokerReservations = [
+  { key: "reporter", before: 5, after: 3 },
+  { key: "train", before: 5, after: 2 },
+  { key: "train-verdict", before: 2, after: 8 },
+].map(broker => ({
+  ...broker,
+  name: `shrincs-review-broker-${broker.key}`,
+  address: `module.github_app_broker.aws_lambda_function.broker["${broker.key}"]`,
+}));
 type Attributes = Record<string, unknown>;
 type Change = ReleasePlan["resource_changes"][number]["change"];
 
@@ -36,6 +47,16 @@ export function releaseTargets(state: ReleaseState, account: string) {
 export function stateFunctions(state: ReleaseState): Attributes[] {
   return state.resources.filter(r => r.mode === "managed" && r.type === "aws_lambda_function")
     .flatMap(r => r.instances.map(i => i.attributes));
+}
+
+/** Reservation changes can leave the function revision and code hash untouched. */
+export function checkBrokerConcurrency(state: ReleaseState, live: LambdaInventory, stage: "before" | "after") {
+  const functions = stateFunctions(state);
+  for (const broker of brokerReservations) {
+    const fn = functions.find(f => f.function_name === broker.name);
+    requireRelease(fn?.reserved_concurrent_executions === broker[stage] && live[broker.name]?.reserved === broker[stage],
+      `Broker concurrency mismatch ${stage} migration: ${broker.name} expected ${broker[stage]} in state and AWS`);
+  }
 }
 
 /** With no zip map, compare live code to prior state. With one, also bind every function to its exact file. */
@@ -131,7 +152,8 @@ function lambdaBlockers(change: Change, liveHash: string | undefined): string[] 
 }
 
 /** Collect migration blockers before prompting for approval of the actual saved plan. */
-export function checkReleasePlan(plan: ReleasePlan, bundle: ReleaseBundle, live: LambdaInventory, account: string) {
+export function checkReleasePlan(plan: ReleasePlan, bundle: ReleaseBundle, live: LambdaInventory, account: string,
+  migration?: ReleaseMigration) {
   const value = (key: string) => plan.variables[key]?.value;
   requireRelease(value("account_id") === account && value("region") === "us-east-1" && value("launch") === true
     && value("enable_merge_train") === true && value("merge_train_mode") === "live" && value("enable_github") === false,
@@ -145,6 +167,7 @@ export function checkReleasePlan(plan: ReleasePlan, bundle: ReleaseBundle, live:
   const blockers: string[] = [];
   const functions: Attributes[] = [];
   const updating = new Set<string>();
+  const pending = new Set(migration === "broker-concurrency" ? brokerReservations : []);
   for (const { mode, type, change, address, previous_address } of plan.resource_changes) {
     if (mode !== "managed") continue;
     const update = equal(change.actions, ["update"]);
@@ -164,7 +187,17 @@ export function checkReleasePlan(plan: ReleasePlan, bundle: ReleaseBundle, live:
         blockers.push(`Lambda identity changed: ${address}`);
         continue;
       }
-      if (update) {
+      const broker = migration && brokerReservations.find(b => b.address === address);
+      if (broker) {
+        // No code, identity, other configuration or unknown values on the three migration targets.
+        if (!update || !pending.delete(broker) || name !== broker.name
+          || change.before.reserved_concurrent_executions !== broker.before
+          || change.before.source_code_hash !== live[name]?.hash || live[name]?.reserved !== broker.before
+          || containsUnknown(change.after_unknown ?? {})
+          || !equal(change.after, { ...change.before, reserved_concurrent_executions: broker.after })) {
+          blockers.push(`unexpected broker migration: ${address}`);
+        }
+      } else if (update) {
         const fields = lambdaBlockers(change, live[name]?.hash);
         if (fields.length) blockers.push(`Lambda configuration: ${address} (${fields.join(", ")})`);
         updating.add(name);
@@ -172,6 +205,7 @@ export function checkReleasePlan(plan: ReleasePlan, bundle: ReleaseBundle, live:
       functions.push(change.after);
     } else if (update) blockers.push(`infrastructure update: ${address}`);
   }
+  for (const broker of pending) blockers.push(`missing broker migration: ${broker.address}`);
   for (const [key, output] of Object.entries(plan.output_changes ?? {})) {
     if (!equal(output.actions, ["no-op"])) blockers.push(`output: ${key}`);
   }

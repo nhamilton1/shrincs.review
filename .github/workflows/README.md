@@ -64,8 +64,13 @@ PR and a merge group can read the cache of `main` but not write to it. Without i
 
 ## Record-only pushes to `main` (merge train, ADR 5098)
 
+Each `main` push has its own concurrency group by SHA. A train push can check its scope
+while a platform run is active without replacing an earlier release waiting for a runner.
+
 `push-scope` classifies a push to `main` from `github.event.before` to `github.event.after` with the same
-`record-scope` step, under the merge-group rules (evidence files beside a finding count). When the whole push only adds
+`record-scope` step, under the merge-group rules (evidence files beside a finding count). The sparse checkout includes
+the parent. For a longer batch, the classifier fetches only the `before` commit and trees, with a 30-second deadline.
+It never substitutes the last commit's parent for the start of the batch. When the whole push only adds
 records, as a merge-train batch does, `check` and `infra` are skipped: the train ran the record-group checks on that
 exact tree before it pushed. Any other push, a new branch, or a `before` that cannot be read runs the full suite as
 before. The site build is unaffected (`site.yml` already ignores record paths).

@@ -310,8 +310,79 @@ function simulation() {
     approve: vi.fn(async (phrase: string) => { expect(phrase).toBe(`DEPLOY ${target.version}`); }),
   };
   const run = () => deployRelease(session, bundle);
-  return { session, run, saved, receipt, inventory, commands, installs, text: () => readFileSync(launch, "utf8") };
+  return { session, run, saved, receipt, inventory, plan, state, commands, installs, text: () => readFileSync(launch, "utf8") };
 }
+
+function brokerMigration() {
+  const sim = simulation();
+  const broker = sim.plan.resource_changes.pop()!;
+  sim.state.resources.pop();
+  const hash = sim.inventory[verdictBroker]!.hash;
+  const applied = structuredClone(sim.inventory);
+  const current = structuredClone(sim.state);
+  for (const [key, from, to] of [["train", 5, 2], ["reporter", 5, 3], ["train-verdict", 2, 8]] as const) {
+    const name = `shrincs-review-broker-${key}`;
+    const address = `module.github_app_broker.aws_lambda_function.broker["${key}"]`;
+    const before = { ...broker.change.before, function_name: name, reserved_concurrent_executions: from };
+    const after = { ...before, reserved_concurrent_executions: to };
+    sim.plan.resource_changes.push({ ...broker, address, change: { actions: ["update"], before, after } });
+    sim.state.resources.push({ mode: "managed", type: broker.type, instances: [{ attributes: before }] });
+    current.resources.push({ mode: "managed", type: broker.type, instances: [{ attributes: after }] });
+    sim.inventory[name] = { hash, revision: "same", reserved: from };
+    applied[name] = { hash, revision: "same", reserved: to };
+  }
+  const didApply = () => sim.commands.at(-1)?.[0] === "apply";
+  sim.session.state = async () => didApply() ? current : sim.state;
+  sim.session.inventory = async () => structuredClone(didApply() ? applied : sim.inventory);
+  sim.session.approve = vi.fn(async () => {});
+  return { ...sim, applied };
+}
+
+test("broker reservations require the explicit migration and its own approval on the full saved plan", async () => {
+  const sim = brokerMigration();
+  await expect(sim.run()).rejects.toThrow(/Separate migration/);
+  expect(sim.session.approve).not.toHaveBeenCalled();
+  sim.session.migration = "broker-concurrency";
+  await sim.run();
+  expect(sim.session.approve).toHaveBeenCalledWith(`MIGRATE BROKERS AND DEPLOY ${target.version}`);
+  expect(sim.commands.at(-1)).toEqual(["apply", "-input=false", sim.saved]);
+  expect(sim.text()).toBe(prepared);
+});
+
+test("broker migration rejects partial sets, unknowns, other settings and unexpected counts", async () => {
+  const sim = brokerMigration();
+  sim.session.migration = "broker-concurrency";
+  const verdict = sim.plan.resource_changes.pop()!;
+  const change = verdict.change;
+  for (const diff of [
+    { actions: ["no-op"] as const }, { after_unknown: { reserved_concurrent_executions: true } },
+    { after: { ...change.after, role: "other" } }, { after: { ...change.after, reserved_concurrent_executions: 9 } },
+    { before: { ...change.before, reserved_concurrent_executions: 1 } },
+  ]) {
+    sim.plan.resource_changes.push({ ...verdict, change: { ...change, ...diff } });
+    await expect(sim.run()).rejects.toThrow(/migration/);
+    sim.plan.resource_changes.pop();
+  }
+  expect(sim.session.approve).not.toHaveBeenCalled();
+});
+
+test("broker concurrency drift without a revision change stops apply or host activation", async () => {
+  const sim = brokerMigration();
+  sim.session.migration = "broker-concurrency";
+  sim.inventory[verdictBroker]!.reserved = 8;
+  await expect(sim.run()).rejects.toThrow(/concurrency mismatch before/);
+  expect(sim.commands).toEqual([]);
+  sim.inventory[verdictBroker]!.reserved = 2;
+  sim.session.approve = async () => { sim.inventory[verdictBroker]!.reserved = 4; };
+  await expect(sim.run()).rejects.toThrow(/moved during review/);
+  expect(sim.commands.at(-1)?.[0]).toBe("show");
+  sim.inventory[verdictBroker]!.reserved = 2;
+  sim.applied[verdictBroker]!.reserved = 2;
+  sim.session.approve = async () => {};
+  await expect(sim.run()).rejects.toThrow(/concurrency/);
+  expect(sim.installs).toEqual([]);
+  expect(sim.text()).toBe(baseline);
+});
 
 test("live code drift blocks planning and approval", async () => {
   const sim = simulation();

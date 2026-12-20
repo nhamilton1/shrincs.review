@@ -10,11 +10,13 @@ import { checkPendingInstall, deployRelease, verifyRelease, type ReleaseSession 
 import { connectReleaseAWS } from "./live-release.ts";
 import { parseReleaseJson, releasePlan, releaseState, type ReleaseBundle } from "./release-json.ts";
 import { runReleaseProcess } from "./release-process.ts";
+import type { ReleaseMigration } from "./release-plan.ts";
 import {
   productionDir, readReleasePins, releasePhase, requireRelease, validateReleaseBundle,
 } from "./release-bundle.ts";
 
 export interface OperatorOptions {
+  migration?: ReleaseMigration;
   adminId: string; account: string; profile: string; config: string; launch: string; manifest: string;
 }
 const clean = { PATH: "/usr/local/bin:/usr/bin:/bin", CHECKPOINT_DISABLE: "1", AWS_EC2_METADATA_DISABLED: "true" };
@@ -140,10 +142,10 @@ export async function runOperatorSession(action: "deploy" | "verify", args: Oper
       const run = (tool: string, argv: string[], capture = false) => runReleaseProcess(tool, argv,
         { cwd: productionDir, env: isolated(work), signal, capture });
       await releasePhase("owner MFA", () => run("aws", ["sso", "login", "--no-browser", "--use-device-code"]));
-      const aws = await connectReleaseAWS(args.profile, args.account, role, work, signal);
+      const aws = await connectReleaseAWS(args.profile, args.account, role, work, signal, args.migration);
       record("authenticated");
       const session: ReleaseSession = {
-        ...aws, work, receiptDir, record, signal, account: args.account, launch: args.launch,
+        ...aws, work, receiptDir, record, signal, account: args.account, launch: args.launch, migration: args.migration,
         state: async () => parseReleaseJson(releaseState, await run("tofu", ["state", "pull"], true), "OpenTofu state"),
         plan: async path => parseReleaseJson(releasePlan, await run("tofu", ["show", "-json", path], true), "OpenTofu plan"),
         tofu: async (...argv) => { await run("tofu", argv); },

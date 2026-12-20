@@ -4,7 +4,8 @@ import { isDeepStrictEqual as equal } from "node:util";
 import { hostProbe } from "./host-probes.ts";
 import type { connectReleaseAWS } from "./live-release.ts";
 import {
-  checkLiveLambdas, checkReleasePlan, lambdaHashes, releaseTargets, reviewerFunction, stateFunctions,
+  brokerReservations, checkBrokerConcurrency, checkLiveLambdas, checkReleasePlan, lambdaHashes, releaseTargets,
+  reviewerFunction, stateFunctions, type ReleaseMigration,
 } from "./release-plan.ts";
 import type { ReleaseBundle, ReleasePlan, ReleaseState } from "./release-json.ts";
 import {
@@ -14,6 +15,7 @@ import {
 
 /** All privileged I/O goes through the authenticated operator session. */
 export interface ReleaseSession extends Awaited<ReturnType<typeof connectReleaseAWS>> {
+  migration?: ReleaseMigration;
   work: string;
   account: string;
   launch: string;
@@ -77,7 +79,9 @@ export async function verifyRelease(session: ReleaseSession, bundle: ReleaseBund
   const state = await session.state();
   const { targets } = await observeHosts(session, state, pins);
   const expected = lambdaHashes(stateFunctions(state), bundle.zips);
-  checkLiveLambdas(expected, await session.inventory(Object.keys(expected)));
+  const live = await session.inventory(Object.keys(expected));
+  checkLiveLambdas(expected, live);
+  if (session.migration) checkBrokerConcurrency(state, live, "after");
   if (expected[reviewerFunction]) await session.reviewerGrant();
   if (bundle.packages["api-host"]) await session.backups(targets.backups, targets.ids["api-host"], false);
   console.log("Verified backend release", bundle.commit);
@@ -96,6 +100,8 @@ export async function deployRelease(session: ReleaseSession, bundle: ReleaseBund
   const names = Object.keys(baseline);
   const live = await session.inventory(names);
   checkLiveLambdas(baseline, live);
+  const { migration } = session;
+  if (migration) checkBrokerConcurrency(state, live, "before");
   const checkReviewer = async () => { if (live[reviewerFunction]) await session.reviewerGrant(); };
   const waitForBackup = () => session.backups(backups, ids["api-host"], true);
   const { evidence } = await releasePhase("live host and rollback checks", async () => {
@@ -112,15 +118,20 @@ export async function deployRelease(session: ReleaseSession, bundle: ReleaseBund
   await releasePhase("production plan", () => session.tofu("plan", "-input=false", `-var-file=${variables}`, `-out=${saved}`));
   const planHash = fileDigest(saved);
   session.record("planned", { plan_sha256: planHash });
-  const expected = checkReleasePlan(await session.plan(saved), bundle, live, session.account);
+  const expected = checkReleasePlan(await session.plan(saved), bundle, live, session.account, migration);
   await checkReviewer();
   await session.tofu("show", "-no-color", saved);
   console.log("Saved plan:", planHash, "commit:", bundle.commit);
+  if (migration) {
+    console.log("Review #118195 reserved concurrency migration:");
+    for (const broker of brokerReservations) console.log(broker.name, broker.before, "->", broker.after);
+  }
   console.log("After apply: upload, install, restart, verify and save pins in order:");
   for (const host of changes) console.log(host, ids[host], "rollback:", pins[host], "target:", bundle.packages[host]);
-  await session.approve(`DEPLOY ${bundle.commit.slice(0, 10)}`);
+  const action = migration ? "MIGRATE BROKERS AND DEPLOY" : "DEPLOY";
+  await session.approve(`${action} ${bundle.commit.slice(0, 10)}`);
   session.signal.throwIfAborted();
-  session.record("approved", { plan_sha256: planHash, hosts: changes });
+  session.record("approved", { plan_sha256: planHash, hosts: changes, migration });
 
   if (changes.includes("api-host")) await waitForBackup();
   requireRelease(equal(session.validate(), bundle) && launchText() === text, "Release inputs moved");
@@ -128,7 +139,7 @@ export async function deployRelease(session: ReleaseSession, bundle: ReleaseBund
   for (const [host, { probe, original }] of evidence) {
     requireRelease(await session.remote(ids[host], probe) === original, `${host} configuration moved`);
   }
-  requireRelease(equal(await session.inventory(names), live), "Lambda revision moved during review");
+  requireRelease(equal(await session.inventory(names), live), "Lambda concurrency or revision moved during review");
   await checkReviewer();
   requireRelease(fileDigest(saved) === planHash && launchText() === text, "Saved plan or launch pins changed");
   session.signal.throwIfAborted();
@@ -138,6 +149,7 @@ export async function deployRelease(session: ReleaseSession, bundle: ReleaseBund
   requireRelease(equal(current.outputs, state.outputs), "Deployment targets moved");
   const applied = await session.inventory(Object.keys(lambdaHashes(stateFunctions(current), bundle.zips)));
   checkLiveLambdas(expected, applied);
+  if (migration) checkBrokerConcurrency(current, applied, "after");
   session.record("applied", { lambdas: expected, targets: ids });
   for (const host of changes) {
     const pin = bundle.packages[host]!;

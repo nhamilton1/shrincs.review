@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual as equal } from "node:util";
 import { createGunzip } from "node:zlib";
 import { IAMClient, GetRolePolicyCommand } from "@aws-sdk/client-iam";
-import { LambdaClient, GetFunctionConfigurationCommand } from "@aws-sdk/client-lambda";
+import { LambdaClient, GetFunctionConcurrencyCommand, GetFunctionConfigurationCommand } from "@aws-sdk/client-lambda";
 import {
   S3Client, GetObjectCommand, HeadObjectCommand, PutObjectCommand, paginateListObjectsV2, type _Object,
 } from "@aws-sdk/client-s3";
@@ -18,7 +18,9 @@ import { sha256Hex } from "../package/util.ts";
 import { backupJobsProbe } from "./host-probes.ts";
 import { fileDigest, releaseArchive, requireRelease, type ReleaseHost, type ReleasePin } from "./release-bundle.ts";
 import { apiHealth, parseReleaseJson, ReleaseError, siteDeployment } from "./release-json.ts";
-import { checkReviewerPolicy, verdictBroker, verdictFunction, type LambdaInventory } from "./release-plan.ts";
+import {
+  brokerReservations, checkReviewerPolicy, verdictBroker, verdictFunction, type LambdaInventory, type ReleaseMigration,
+} from "./release-plan.ts";
 
 type ListObjects = (bucket: string, prefix: string) => AsyncIterable<_Object>;
 const minute = 60_000;
@@ -114,7 +116,8 @@ export function releaseRemote(config: SSMClientConfig, signal: AbortSignal) {
 }
 
 /** Create clients only after login, with an explicit SSO provider and no fallback credential chain. */
-export async function connectReleaseAWS(profile: string, account: string, role: string, work: string, signal: AbortSignal) {
+export async function connectReleaseAWS(profile: string, account: string, role: string, work: string, signal: AbortSignal,
+  migration?: ReleaseMigration) {
   const config = { region: "us-east-1", credentials: fromSSO({ profile }) };
   const options = { abortSignal: signal };
   const sts = new STSClient(config);
@@ -143,6 +146,11 @@ export async function connectReleaseAWS(profile: string, account: string, role: 
           "Unexpected verdict broker scope");
       }
       live[name] = { hash: result.CodeSha256, revision: result.RevisionId };
+      if (migration === "broker-concurrency" && brokerReservations.some(b => b.name === name)) {
+        const limit = await lambda.send(new GetFunctionConcurrencyCommand({ FunctionName: name }), options);
+        requireRelease(limit.ReservedConcurrentExecutions !== undefined, `Missing broker concurrency: ${name}`);
+        live[name].reserved = limit.ReservedConcurrentExecutions;
+      }
     };
     for (let i = 0; i < names.length; i += 4) await Promise.all(names.slice(i, i + 4).map(inspect));
     return live;
