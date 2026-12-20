@@ -40,6 +40,83 @@ describe("failingRecordPaths", () => {
   });
 });
 
+describe("failureLine", () => {
+  it("reports the error header of a Vitest EACCES crash whose output ends in an error-object dump", () => {
+    const path = "/var/lib/shrincs-train/work/batch-123/vitest.config.ts.timestamp-1780000000000-abc.mjs";
+    const tail = [
+      " RUN  v5.1.2 /var/lib/shrincs-train/work/batch-123",
+      "",
+      " ⎯⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯⎯⎯",
+      "",
+      " FAIL  scripts/test/seed.test.ts [ scripts/test/seed.test.ts ]",
+      ` Error: EACCES: permission denied, open '${path}'`,
+      "  ❯ loadConfigFromFile node_modules/vite/dist/node/chunks/config.js:35458:11",
+      "  ❯ loadConfigFromFile node_modules/vitest/dist/chunks/configLoader.js:12:5",
+      "",
+      " ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯",
+      " {",
+      "   errno: -13,",
+      "   code: 'EACCES',",
+      "   syscall: 'open',",
+      `   path: '${path}'`,
+      " }",
+    ].join("\n");
+    expect(failureLine({ tail })).toBe(`Error: EACCES: permission denied, open '${path}'`);
+  });
+
+  it("strips ANSI colors and reports the failing assertion of a normal Vitest FAIL", () => {
+    const tail = [
+      "\u001b[2m RUN \u001b[22m v5.1.2 /w",
+      "\u001b[31m FAIL \u001b[39m scripts/test/seed.test.ts > seed > matches baseline",
+      "\u001b[31mAssertionError: expected 2 to be 1\u001b[39m",
+      " ❯ scripts/test/seed.test.ts:42:10",
+      " 40|   expect(count).toBe(1)",
+      "   |                ^",
+      " 41| }",
+      " ⎯⎯⎯⎯⎯⎯",
+      " }",
+    ].join("\n");
+    expect(failureLine({ tail })).toBe("AssertionError: expected 2 to be 1");
+  });
+
+  it("falls back to the FAIL line when no assertion header follows it", () => {
+    const tail = [
+      " FAIL  scripts/test/seed.test.ts [ scripts/test/seed.test.ts ]",
+      " Test Files  1 failed (1)",
+      " }",
+    ].join("\n");
+    expect(failureLine({ tail })).toBe("FAIL scripts/test/seed.test.ts [ scripts/test/seed.test.ts ]");
+  });
+
+  it("handles single-line errors and skips stack frames and punctuation-only tails", () => {
+    expect(failureLine({ tail: "TypeError: cannot read properties of undefined (reading 'x')" })).toBe(
+      "TypeError: cannot read properties of undefined (reading 'x')",
+    );
+    expect(failureLine({ tail: "ENOENT: no such file or directory, open '/missing'" })).toBe(
+      "ENOENT: no such file or directory, open '/missing'",
+    );
+    expect(failureLine({ tail: "something broke\n    at run (checks.ts:10:5)\n    at main (cli.ts:1:1)\n}" })).toBe(
+      "something broke",
+    );
+    expect(failureLine({ tail: "" })).toBe("no output");
+  });
+
+  it("skips error-object property dumps when no error header is present", () => {
+    const tail = ["the operation failed", "{", "  errno: -13,", "  code: 'EACCES',", "}"].join("\n");
+    expect(failureLine({ tail })).toBe("the operation failed");
+  });
+
+  it("keeps CLI `error:` headers instead of treating them as error-object property dumps", () => {
+    const tail = ["Checking files...", "error: failed to compile foo.ts", "Done in 1.2s"].join("\n");
+    expect(failureLine({ tail })).toBe("error: failed to compile foo.ts");
+  });
+
+  it("bounds the reported line to 300 characters", () => {
+    const tail = `Error: ${"x".repeat(400)}`;
+    expect(failureLine({ tail })).toHaveLength(300);
+  });
+});
+
 describe("runStep process group cleanup", () => {
   it("kills the entire detached process group (including grandchildren) on timeout", async () => {
     const dir = mkdtempSync(join(tmpdir(), "train-checks-pg-"));

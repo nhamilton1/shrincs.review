@@ -137,10 +137,54 @@ export function failingRecordPaths(step: Pick<StepResult, "name" | "tail">, adde
   return out;
 }
 
-/** One line that says why a step failed, for the batch report: its first error line, else its last line of output. */
+// oxlint-disable-next-line no-control-regex -- ANSI CSI sequences start with the ESC control character.
+const ANSI_ESCAPE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+// Lines with no letters or digits (`}`, `]`, `---`, `^`, a Vitest rule) never explain a failure.
+const PUNCTUATION_ONLY = /^[^\p{L}\p{N}]+$/u;
+// Node/Bun/V8 and Vitest stack-frame tails.
+const STACK_FRAME = /^(?:at(?:\s|$)|❯\s)/;
+// Error-object property dumps (after a stack trace), e.g. `errno: -13,` or `code: 'EACCES',`.
+// Deliberately excludes CLI error prefixes such as `error:`, `message:`, and `reason:` so real error headers are kept.
+const ERROR_PROPERTY_DUMP =
+  /^(?:[{}[\],]+|(?:errno|code|syscall|path|dest|src|stack|cause|statusCode|signal|exitCode|stdout|stderr|constructor|actual|expected|operator|bytesParsed|column|line|fileName|generatedMessage|showDiff|diff):\s*)/;
+const ERROR_CODE =
+  /\b(?:E(?:ACCES|PERM|NOENT|EXIST|NOTDIR|ISDIR|NOSPC|ROFS|INVAL|MFILE|NOMEM|PIPE|BUSY|AGAIN|TIMEDOUT|CONNREFUSED|CONNRESET|CONNABORTED|HOSTUNREACH|NETUNREACH|ADDRINUSE|ADDRNOTAVAIL|AFNOSUPPORT|IO|FBIG|LOOP|NXIO|XDEV|OVERFLOW|NOTEMPTY|OPNOTSUPP|NOSYS|NOTCONN|NOTSOCK|NOTSUP|PROTO|PROTONOSUPPORT|SHUTDOWN|TIME|TXTBSY|WOULDBLOCK|DQUOT)|ERR_[A-Z0-9_]+)\b/;
+const ERROR_HEADER = [
+  /^(?:Uncaught\s+)?(?:\w*Error|Exception)\b/,
+  /^error\s*:/i,
+  /^error\b/i,
+  ERROR_CODE,
+];
+const FAIL_HEADER = /^(?:FAIL|FAILED)\b/;
+
+function isErrorHeader(line: string): boolean {
+  return ERROR_HEADER.some((pattern) => pattern.test(line));
+}
+
+/**
+ * One line that says why a step failed, for the batch report: a `validate` `error <path>` line, else an explicit
+ * error header (`Error:`, `EACCES`, `TypeError:`, `FAIL ...`), else the last meaningful line. Stack-frame tails,
+ * punctuation-only lines such as a closing `}` and error-object property dumps are skipped so a multi-line Vitest or
+ * Node crash reports its actual error instead of the last line of the dump.
+ */
 export function failureLine(step: Pick<StepResult, "tail">): string {
-  const lines = step.tail.split("\n").map((l) => l.trim()).filter(Boolean);
-  return (lines.find((l) => l.startsWith("error ")) ?? lines.at(-1) ?? "no output").slice(0, 300);
+  const lines = step.tail
+    .replace(ANSI_ESCAPE, "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((l) => l.replace(/\s+/g, " ").trim())
+    .filter((l) => l.length > 0 && !PUNCTUATION_ONLY.test(l) && !STACK_FRAME.test(l));
+
+  const validateError = lines.find((l) => l.startsWith("error "));
+  if (validateError !== undefined) return validateError.slice(0, 300);
+
+  const content = lines.filter((l) => !ERROR_PROPERTY_DUMP.test(l));
+  const header =
+    content.find(isErrorHeader) ?? (content.length === 0 ? lines.find(isErrorHeader) : undefined);
+  const fail =
+    content.find((l) => FAIL_HEADER.test(l)) ?? (content.length === 0 ? lines.find((l) => FAIL_HEADER.test(l)) : undefined);
+  const chosen = header ?? fail ?? content.at(-1) ?? lines.at(-1) ?? "no output";
+  return chosen.slice(0, 300);
 }
 
 export * as TrainChecks from "./checks.ts";

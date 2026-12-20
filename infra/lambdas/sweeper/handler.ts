@@ -17,6 +17,8 @@ const SAFETY_MS = 20_000;
 /** Gate runs per page, and the most pages read for one head (each page is one budgeted GitHub call). */
 export const CHECK_RUN_PAGE_SIZE = 100;
 export const MAX_CHECK_RUN_PAGES = 5;
+/** Open PRs whose read-only gate/mergeability lookups run at once within one page; writes stay serial. */
+export const PR_READ_CONCURRENCY = 6;
 export const STALE = "hygiene:stale-warning";
 export const CONFLICT = "hygiene:conflict";
 
@@ -197,7 +199,52 @@ export class Sweeper {
         for (;;) {
           const pageNo = Number(st.cursor ?? "1");
           const pulls = yield* this.gh(() => this.d.github.listPulls({ state: "open", per_page: this.d.config.pageSize, page: pageNo }));
-          for (const p of pulls) yield* this.pull(p, st, res);
+          // Read each PR's gate runs and mergeability with bounded concurrency (the per-PR read latency dominated
+          // hourly runs), then apply labels/closes in the original sequential order so pagination and event order
+          // stay unchanged and GitHub mutations remain one at a time.
+          const readOne = (p: SweepPull) => Effect.gen({ self: this }, function* () {
+            const c = this.d.config;
+            const listed: SweepCheckRun[] = [];
+            let truncated: PullRead["truncated"];
+            for (let page = 1; ; page++) {
+              const batch = yield* this.gh(() => this.d.github.listCheckRunsForRef(p.head.sha, { check_name: c.gateCheckName, per_page: CHECK_RUN_PAGE_SIZE, page }));
+              listed.push(...batch);
+              if (batch.length < CHECK_RUN_PAGE_SIZE) break;
+              if (page >= MAX_CHECK_RUN_PAGES) {
+                truncated = { pages: page, runs: listed.length };
+                break;
+              }
+            }
+            // Only this PR's verdicts: anyone can open a second PR on the same head commit and get a different one.
+            const runs = listed.filter((r) => r.head_sha === p.head.sha && r.app?.slug === c.gateAppSlug && r.external_id === `pr:${p.number}`).sort((a, b) => b.id - a.id);
+            // The age is that of the current failing streak: the newest runs back to the last one that passed, was still
+            // running, or failed only while waiting on others. A gate that passed for days and has just turned red is new
+            // failing work, not stale work, and goes through the warning first.
+            const streak: SweepCheckRun[] = [];
+            for (const r of runs) {
+              if (!failsOnItsOwn(r)) break;
+              streak.push(r);
+            }
+            const failing = streak.length > 0;
+            const since = Math.min(...streak.map((r) => Date.parse(r.started_at)).filter(Number.isFinite));
+            const m = yield* this.gh(() => this.d.github.getPull(p.number));
+            return { failing, since, truncated, mergeable: m.mergeable, mergeable_state: m.mergeable_state } satisfies PullRead;
+          });
+          // Chunk by the remaining call budget: each PR needs at least a check-runs and getPull read plus room for a
+          // label/close write, so a nearly spent budget never starts a parallel read wave that finishes no PR.
+          for (let start = 0; start < pulls.length;) {
+            const remaining = Math.max(1, this.d.config.maxApiCalls - this.calls);
+            const size = Math.min(pulls.length - start, PR_READ_CONCURRENCY, Math.max(1, Math.floor(remaining / 8)));
+            const chunk = pulls.slice(start, start + size);
+            start += size;
+            if (chunk.length <= 2) {
+              // Tiny chunks keep the interleaved read/apply order so a failing close event stops before later reads.
+              for (const p of chunk) yield* this.pull(p, yield* readOne(p), st, res);
+            } else {
+              const reads = yield* Effect.forEach(chunk, readOne, { concurrency: PR_READ_CONCURRENCY });
+              for (let i = 0; i < chunk.length; i++) yield* this.pull(chunk[i]!, reads[i]!, st, res);
+            }
+          }
           // Closing PRs shifts later ones onto earlier pages; re-read the same page in that case.
           const closedHere = pulls.filter((p) => res.closed.some((c) => c.pr === p.number)).length;
           if (pulls.length < this.d.config.pageSize) break;
@@ -232,7 +279,7 @@ export class Sweeper {
     return diff.add.length || diff.remove.length ? 1 : 0;
   }
 
-  private *pull(p: SweepPull, st: InternalSweeperState, res: SweepResult) {
+  private *pull(p: SweepPull, read: PullRead, st: InternalSweeperState, res: SweepResult) {
     const c = this.d.config;
     const now = this.d.now().getTime();
     const current = p.labels.map((l) => l.name);
@@ -247,48 +294,27 @@ export class Sweeper {
     const kind = KIND_LABEL[branchInfo?.kind ?? "deliverable"];
     if (kind) desired.push(kind);
 
-    // Staleness (§7.5): the binding check has failed, with no push, for N days. Every run on the head is read, not
-    // only the latest: hygiene posts a new run on each re-evaluation, including the one this sweeper's own
-    // stale-warning label triggers, so the latest run alone would restart the clock and the close would never come.
-    const listed: SweepCheckRun[] = [];
-    let truncated = false;
-    for (let page = 1; ; page++) {
-      const batch = yield* this.gh(() => this.d.github.listCheckRunsForRef(p.head.sha, { check_name: c.gateCheckName, per_page: CHECK_RUN_PAGE_SIZE, page }));
-      listed.push(...batch);
-      if (batch.length < CHECK_RUN_PAGE_SIZE) break;
-      if (page >= MAX_CHECK_RUN_PAGES) {
-        // GitHub does not document the order of `filter=all`, so the newest run may be among those not read: the
-        // PR may then be warned but is never closed as stale on this listing.
-        truncated = true;
-        this.d.log("sweeper.check_runs_truncated", { pr: p.number, head_sha: p.head.sha, pages: page, runs: listed.length });
-        break;
-      }
+    // Staleness (§7.5): the binding check has failed, with no push, for N days. The read phase has already listed
+    // every run on the head (not only the latest: hygiene posts a new run on each re-evaluation, including the one
+    // this sweeper's own stale-warning label triggers) and bounded the listing.
+    if (read.truncated) {
+      // GitHub does not document the order of `filter=all`, so the newest run may be among those not read: the
+      // PR may then be warned but is never closed as stale on this listing.
+      this.d.log("sweeper.check_runs_truncated", { pr: p.number, head_sha: p.head.sha, pages: read.truncated.pages, runs: read.truncated.runs });
     }
-    // Only this PR's verdicts: anyone can open a second PR on the same head commit and get a different one.
-    const runs = listed.filter((r) => r.head_sha === p.head.sha && r.app?.slug === c.gateAppSlug && r.external_id === `pr:${p.number}`).sort((a, b) => b.id - a.id);
-    // The age is that of the current failing streak: the newest runs back to the last one that passed, was still
-    // running, or failed only while waiting on others. A gate that passed for days and has just turned red is new
-    // failing work, not stale work, and goes through the warning first.
-    const streak: SweepCheckRun[] = [];
-    for (const r of runs) {
-      if (!failsOnItsOwn(r)) break;
-      streak.push(r);
-    }
-    const failing = streak.length > 0;
-    const since = Math.min(...streak.map((r) => Date.parse(r.started_at)).filter(Number.isFinite));
-    const age = failing && Number.isFinite(since) ? now - since : 0;
+    const failing = read.failing;
+    const age = failing && Number.isFinite(read.since) ? now - read.since : 0;
     let close: string | undefined;
-    if (!isMaintainerOrDraft && failing && !truncated && age >= c.staleCloseDays * DAY_MS) close = "stale";
+    if (!isMaintainerOrDraft && failing && !read.truncated && age >= c.staleCloseDays * DAY_MS) close = "stale";
     else if (!isMaintainerOrDraft && failing && age >= c.staleWarnDays * DAY_MS) desired.push(STALE);
 
     // Merge conflicts (§7.5): attention, then close after N days.
-    const m = yield* this.gh(() => this.d.github.getPull(p.number));
     const key = String(p.number);
-    if (m.mergeable === false || m.mergeable_state === "dirty") {
+    if (read.mergeable === false || read.mergeable_state === "dirty") {
       st.conflict_since[key] ??= new Date(now).toISOString();
       desired.push(CONFLICT);
       if (!isMaintainerOrDraft && !close && now - Date.parse(st.conflict_since[key]!) >= c.conflictCloseDays * DAY_MS) close = "conflict-unresolved";
-    } else if (m.mergeable === true) delete st.conflict_since[key];
+    } else if (read.mergeable === true) delete st.conflict_since[key];
     else if (current.includes(CONFLICT)) desired.push(CONFLICT); // unknown: keep what is there
 
     const isOwned = (l: string) => owned.has(l) || (kind !== undefined && l.startsWith("kind:"));
@@ -309,6 +335,16 @@ export class Sweeper {
         .catch(() => this.d.log("sweeper: pr.closed event failed", { pr: p.number })));
     }
   }
+}
+
+/** The read-only result for one open PR, gathered concurrently before its mutations run serially. */
+interface PullRead {
+  failing: boolean;
+  /** Start (ms) of the current failing streak; Infinity when no run had a finite start time. */
+  since: number;
+  truncated?: { pages: number; runs: number };
+  mergeable: boolean | null;
+  mergeable_state: string;
 }
 
 export function makeHandler(deps: SweeperDeps) {

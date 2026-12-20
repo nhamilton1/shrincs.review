@@ -110,8 +110,10 @@ describe("systemd units", () => {
       expect(t.Persistent).toEqual(["yes"]);
       expect(t.Unit).toEqual([n.replace(".timer", ".service")]);
     }
-    expect(units["shrincs-snapshot.service"]!.unit.Service!.MemoryMax).toEqual(["4G"]);
-    expect(units["shrincs-export.service"]!.unit.Service!.MemoryMax).toEqual(["4G"]);
+    expect(units["shrincs-snapshot.service"]!.unit.Service!.MemoryMax).toEqual(["6G"]);
+    expect(units["shrincs-snapshot.service"]!.unit.Service!.TimeoutStartSec).toEqual(["900"]);
+    expect(units["shrincs-export.service"]!.unit.Service!.MemoryMax).toEqual(["8G"]);
+    expect(units["shrincs-export.service"]!.unit.Service!.TimeoutStartSec).toEqual(["600"]);
     expect(units["shrincs-snapshot.service"]!.unit.Service!.ExecStopPost).toEqual([
       '-/usr/bin/find /var/lib/shrincs/tmp -maxdepth 1 -type f -name "snapshot-*.sqlite*" -delete',
     ]);

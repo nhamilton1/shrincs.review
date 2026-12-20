@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { bundle, emptyRepo, findingData, policy } from "../../../checker/test/fixtures.ts";
-import { MAX_CHECK_RUN_PAGES, Sweeper, diffLabels, isTrustedMaintainerPull, makeHandler, protectedLabel, type SweepPullMetadata } from "../sweeper/handler.ts";
+import { MAX_CHECK_RUN_PAGES, PR_READ_CONCURRENCY, Sweeper, diffLabels, isTrustedMaintainerPull, makeHandler, protectedLabel, type SweepPullMetadata } from "../sweeper/handler.ts";
 import { REQUIRED_ENV, configFromEnv } from "../sweeper/main.ts";
 import type { SweepCheckRun, SweepDiscussion, SweepPull, SweeperDeps } from "../sweeper/ports.ts";
 import { Clock } from "./dispatcher-fakes.ts";
@@ -350,6 +350,69 @@ describe("sweeper", () => {
       number: 12, draft: false, labels: [],
       head: { sha: sha(12), ref: "m/x" },
     }, emptyRoster)).toBe(false);
+  });
+});
+
+describe("sweeper PR read concurrency", () => {
+  const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  it("reads a page concurrently within the bound, applies writes one at a time, and respects the call budget", async () => {
+    const pulls = Array.from({ length: 8 }, (_, i) => pull(i + 1, `r/REV-${String(i + 1).padStart(6, "0")}`));
+    const { deps, w } = setup({ discussions: [], pulls }, { pageSize: 8, maxApiCalls: 40 });
+    let activeReads = 0;
+    let maxReads = 0;
+    let activeWrites = 0;
+    let maxWrites = 0;
+    deps.github.listCheckRunsForRef = async () => {
+      activeReads++;
+      maxReads = Math.max(maxReads, activeReads);
+      await delay(4);
+      activeReads--;
+      return [];
+    };
+    deps.github.getPull = async () => {
+      activeReads++;
+      maxReads = Math.max(maxReads, activeReads);
+      await delay(4);
+      activeReads--;
+      return { mergeable: true, mergeable_state: "clean" };
+    };
+    deps.github.addLabels = async (n, labels) => {
+      activeWrites++;
+      maxWrites = Math.max(maxWrites, activeWrites);
+      await delay(1);
+      w.pulls.find((p) => p.number === n)!.labels.push(...labels.map((name) => ({ name })));
+      activeWrites--;
+    };
+
+    const callsPerRun: number[] = [];
+    let runs = 0;
+    for (;;) {
+      const r = await new Sweeper(deps).run();
+      callsPerRun.push(r.calls);
+      if (r.done) break;
+      if (++runs > 20) throw new Error("no progress under bounded concurrency");
+    }
+    expect(maxReads).toBeGreaterThan(1);
+    expect(maxReads).toBeLessThanOrEqual(PR_READ_CONCURRENCY);
+    expect(maxWrites).toBe(1);
+    expect(Math.max(...callsPerRun)).toBeLessThanOrEqual(40);
+    expect(w.pulls.every((p) => p.labels.some((l) => l.name === "kind:review"))).toBe(true);
+  });
+
+  it("still makes progress on a page when the call budget is smaller than one parallel read wave", async () => {
+    const pulls = Array.from({ length: 4 }, (_, i) => pull(i + 1, `r/REV-${String(i + 1).padStart(6, "0")}`));
+    const { deps, w } = setup({ discussions: [], pulls }, { pageSize: 8, maxApiCalls: 12 });
+    deps.github.listCheckRunsForRef = async () => [];
+    deps.github.getPull = async () => ({ mergeable: true, mergeable_state: "clean" });
+    let runs = 0;
+    for (;;) {
+      const r = await new Sweeper(deps).run();
+      expect(r.calls).toBeLessThanOrEqual(12);
+      if (r.done) break;
+      if (++runs > 20) throw new Error("no progress under a small budget");
+    }
+    expect(w.pulls.every((p) => p.labels.some((l) => l.name === "kind:review"))).toBe(true);
   });
 });
 

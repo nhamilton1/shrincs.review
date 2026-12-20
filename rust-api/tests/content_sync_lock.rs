@@ -293,3 +293,234 @@ fn rolled_back_import_does_not_poison_settlement_cache() {
     assert!(retry.ledger_posted >= 1, "retry after rollback must still post settlement entries");
     assert_semantics(&env);
 }
+
+/// An unchanged re-import after unrelated ledger traffic writes nothing: the settlement cache key ignores
+/// unrelated ledger events, and the tier refresh recomputes no unchanged person.
+#[test]
+fn unchanged_resync_after_unrelated_ledger_events_writes_nothing() {
+    let tmp = Temp::new();
+    let root = tmp.join("content");
+    let env = Env::new();
+    add_person(&env, FINDER, "finder");
+    let repo = Arc::new(content_v2(&root));
+    let first = import_into(&env, &root, repo.clone(), true);
+    assert!(first.ledger_posted >= 1);
+    // Unrelated ledger events for a person that does not exist: neither settlement nor any tier can change.
+    {
+        let db = Db::hold(&env.db);
+        db.tx(|| {
+            db.run(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 500)
+                 INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at)
+                 SELECT 1_000_000 + x, 999_999, 10, 'question-posted', 'LEAD-UNRELATED-' || x, 'points-11', '2026-12-01T00:00:00Z' FROM c", [],
+            )?;
+            Ok(())
+        }).unwrap();
+    }
+    let before = hash_of_all_tables(&Db::hold(&env.db));
+    let second = import_into(&env, &root, repo, true);
+    assert_eq!(result_tuple(second), (0, 0, 0, 0, 0), "unchanged sync must post nothing");
+    assert_eq!(hash_of_all_tables(&Db::hold(&env.db)), before, "unchanged sync must write no rows");
+}
+
+/// A settled ledger row added outside the content import invalidates the cached settlement key and is reconciled;
+/// a rollback never poisons the key or the per-person tier projection.
+#[test]
+fn settlement_and_tier_caches_reconcile_and_roll_back_cleanly() {
+    let tmp = Temp::new();
+    let root = tmp.join("content");
+    let env = Env::new();
+    add_person(&env, FINDER, "finder");
+    let repo = Arc::new(content_v2(&root));
+    let first = import_into(&env, &root, repo.clone(), true);
+    assert!(first.ledger_posted >= 1);
+    // Seed the settlement cache with a completed import.
+    assert_eq!(result_tuple(import_into(&env, &root, repo.clone(), true)), (0, 0, 0, 0, 0));
+    let settled_before = Db::hold(&env.db).count("SELECT COUNT(*) FROM ledger WHERE subject = 'FND-000001'", []).unwrap();
+
+    // A manual settled entry (wrong amount) makes the cached key stale on the next import; reconciliation adjusts it.
+    {
+        let db = Db::hold(&env.db);
+        db.tx(|| {
+            db.run(
+                "INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at)
+                 VALUES ((SELECT COALESCE(MAX(seq), 0) + 1 FROM ledger), ?, 1, 'finding-accepted', 'FND-000001', 'points-11', '2026-12-05T00:00:00Z')",
+                [FINDER],
+            )?;
+            Ok(())
+        }).unwrap();
+    }
+    let reconciled = import_into(&env, &root, repo.clone(), true);
+    assert!(reconciled.ledger_posted >= 1, "a new settled ledger row must invalidate the settlement cache");
+    assert!(Db::hold(&env.db).count("SELECT COUNT(*) FROM ledger WHERE subject = 'FND-000001'", []).unwrap() > settled_before);
+
+    // Tier projection: add an accepted ledger row, then run a refresh inside a rolled-back transaction and reuse the
+    // exact same seq for a different row. The rolled-back row must not leak through the ledger watermark cache.
+    let person_row = |env: &Env| Db::hold(&env.db).get::<(String, String)>("SELECT tier, tier_inputs FROM people WHERE id = ?", [FINDER]).unwrap().unwrap();
+    let before_rollback = {
+        {
+            let ctx = env.app.ctx(Db::hold(&env.db));
+            ctx.db.tx(|| {
+                ctx.db.run(
+                    "INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at)
+                     VALUES ((SELECT COALESCE(MAX(seq), 0) + 1 FROM ledger), ?, 70, 'answer-accepted', 'MIS-ROLLBACK', 'points-11', '2026-12-05T00:00:00Z')",
+                    [FINDER],
+                )?;
+                shrincs_api::people::refresh_all_tiers(&ctx, "rollback-test")?;
+                shrincs_api::util::fail::<()>(shrincs_api::util::Category::InvalidInput, "boom")
+            }).unwrap_err();
+        }
+        person_row(&env)
+    };
+    let after = {
+        {
+            let ctx = env.app.ctx(Db::hold(&env.db));
+            ctx.db.run(
+                "INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at)
+                 VALUES ((SELECT COALESCE(MAX(seq), 0) + 1 FROM ledger), ?, 30, 'answer-accepted', 'MIS-AFTER', 'points-11', '2026-12-05T00:00:00Z')",
+                [FINDER],
+            ).unwrap();
+            shrincs_api::people::refresh_all_tiers(&ctx, "after-rollback").unwrap();
+        }
+        person_row(&env)
+    };
+    let stored: Value = serde_json::from_str(&after.1).unwrap();
+    let prior: Value = serde_json::from_str(&before_rollback.1).unwrap();
+    assert_eq!(stored["centipoints"].as_f64().unwrap() - prior["centipoints"].as_f64().unwrap(), 30.0, "only the committed 30cp row counts, not the rolled-back 70cp row");
+}
+
+fn env_usize(k: &str, d: usize) -> usize {
+    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+}
+
+/// Synthetic production-scale unchanged re-import benchmark (`--ignored --nocapture`).
+#[test]
+#[ignore = "production-scale profiler"]
+fn profile_unchanged_import_at_scale() {
+    let tasks_n = env_usize("P_TASKS", 65_000);
+    let findings_n = env_usize("P_FINDINGS", 4_000);
+    let nodes_n = env_usize("P_NODES", 30_000);
+    let graveyard_n = env_usize("P_GRAVEYARD", 22_000);
+    let ledger_n: i64 = env_usize("P_LEDGER", 247_000) as i64;
+    let audit_n: i64 = env_usize("P_AUDIT", 1_500_000) as i64;
+    let people_n: i64 = env_usize("P_PEOPLE", 200) as i64;
+    let designations_n: i64 = env_usize("P_DESIGNATIONS", 20_000) as i64;
+    let tmp = Temp::new();
+    let root = tmp.join("content");
+    let base = content_v2(&root);
+    let policy = Arc::new(loader::load_policy(&root).unwrap());
+    let template_task = base.tasks[0].clone();
+    let template_finding = base.findings[0].clone();
+    let mut repo = base;
+    for i in 0..tasks_n {
+        let id = format!("TASK-{:06}", 100_000 + i);
+        let mut data = template_task.data.clone();
+        data["id"] = json!(id);
+        data["title"] = json!(format!("Stress task {i}"));
+        data["scope"] = json!("Stress scope for a task with enough text to compile fields.");
+        data["targets"] = json!(["SPC-state"]);
+        data["pins"] = json!([{ "pin": "PIN-R0-bip", "path": "SHRINCS.md" }]);
+        repo.tasks.push(Arc::new(RecordFile { path: format!("tasks/{id}.md"), data, body: String::new() }));
+    }
+    for i in 0..findings_n {
+        let n = 100_000 + i;
+        let id = format!("FND-{n:06}");
+        let mut fdata = template_finding.finding.data.clone();
+        fdata["id"] = json!(id);
+        fdata["title"] = json!(format!("Stress finding {i}"));
+        if let Some(o) = fdata.as_object_mut() { o.remove("task"); o.remove("lease"); }
+        let finding = Arc::new(RecordFile { path: format!("findings/{id}/finding.md"), data: fdata, body: "Body.".into() });
+        let mut reviews = Vec::new();
+        for (j, r) in template_finding.reviews.iter().enumerate() {
+            let rid = format!("REV-{:06}", 200_000 + i * 2 + j);
+            let mut rdata = r.data.clone();
+            rdata["id"] = json!(rid);
+            rdata["subject"] = json!(id);
+            rdata["authors"] = json!([9100 + (i as i64 * 2 + j as i64) % 50]);
+            reviews.push(Arc::new(RecordFile { path: format!("findings/{id}/reviews/{rid}.md"), data: rdata, body: r.body.clone() }));
+        }
+        repo.findings.push(shrincs_api::checker::model::FindingBundle { dir: format!("findings/{id}"), finding, reviews, decisions: vec![], withdrawal: None, evidence: vec![] });
+    }
+    for i in 0..nodes_n {
+        let id = format!("SPC-{i:06}");
+        let data = json!({ "id": id, "type": "spec", "title": format!("Node {i}"), "baseline": "R0", "created": "2026-12-01", "authors": [1] });
+        repo.nodes.push(Arc::new(RecordFile { path: format!("graph/spec/{id}.md"), data, body: String::new() }));
+    }
+    for i in 0..graveyard_n {
+        let id = format!("GRV-{:06}", 100_000 + i);
+        let data = json!({ "id": id, "type": "graveyard", "kind": "null-result", "title": format!("Null {i}"), "baseline": "R0", "created": "2026-12-01", "authors": [1] });
+        repo.graveyard.push(Arc::new(RecordFile { path: format!("graveyard/{id}.md"), data, body: String::new() }));
+    }
+    // Initialize a fresh app-facing env but replace content with synthetic repo.
+    let env = Env::new();
+    if env_usize("P_AUTO_REVIEW", 1) == 1 {
+        let mut f = (**env.app.flags.read()).clone();
+        f.auto_review = Some(json!({ "model": "fixture", "limits": {} }));
+        *env.app.flags.write() = f.into();
+    }
+    // Add people and rows before the baseline import? people needed for accepted findings.
+    {
+        let db = Db::hold(&env.db);
+        db.tx(|| {
+            for i in 0..people_n {
+                db.run("INSERT OR IGNORE INTO people (id, login, created_at, updated_at) VALUES (?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')", params![10_000 + i, format!("p{i}")])?;
+            }
+            Ok(())
+        }).unwrap();
+    }
+    let repo = Arc::new(repo);
+    prepare_content_for_import(&repo, &policy);
+    let ctx = env.app.ctx(Db::hold(&env.db)).staged().replace_content(|c| (c.policy, c.repo_root) = (policy.clone(), root.to_string_lossy().into()));
+    let t = Instant::now();
+    let first = ctx.db.tx(|| import_repo(&ctx, "baseline", "system:import", Some(repo.clone()), true)).unwrap();
+    eprintln!("PROFILE baseline_ms={} {:?}", t.elapsed().as_millis(), result_tuple(first));
+    drop(ctx);
+    // Add bulk unrelated rows: ledger, audit, review history, designations.
+    let db = Db::hold(&env.db);
+    db.tx(|| {
+        db.run(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?)
+             INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at)
+             SELECT 1_000_000 + x, 10000 + (x % ?), 10, 'answer-accepted', 'MIS-' || x, 'points-11', '2026-12-01T00:00:00Z' FROM c",
+            params![ledger_n, people_n],
+        )?;
+        db.run(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?)
+             INSERT INTO audit (seq, at, actor, op, object, reason, request_id, data, prev_hash, hash)
+             SELECT 1_000_000 + x, '2026-12-01T00:00:00Z', 'u1', CASE WHEN x % 10 = 0 THEN 'auto-review.designate' ELSE 'lease.claim' END,
+                    'OBJ-' || x, NULL, 'req-' || x, NULL, 'p', 'h' FROM c",
+            params![audit_n],
+        )?;
+        db.run(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?)
+             INSERT OR IGNORE INTO review_history (reviewer, author, subject, at, matched, violation, source)
+             SELECT 10000 + (x % ?), 10000 + ((x + 1) % ?), 'SUB-' || x, '2026-12-01T00:00:00.000Z', NULL, 0, 'repo' FROM c",
+            params![50_000, people_n, people_n],
+        )?;
+        Ok(())
+    }).unwrap();
+    drop(db);
+    for i in 0..designations_n {
+        let obj = if i % 2 == 0 { format!("FND-{:06}", 100_000 + (i as usize % findings_n.max(1))) } else { format!("SPC-{:06}", (i as usize) % nodes_n.max(1)) };
+        let db = Db::hold(&env.db);
+        db.run(
+            "INSERT OR REPLACE INTO designations (object, kind, job, content_hash, verdict, severity, confidence, citations, reasoning, model, cost_micros, effect, at, proof_related)
+             VALUES (?, 'finding', 'ARJ-x', 'h', 'valid', 'medium', 0.8, '[]', ?, 'm', 1, 'decides', '2026-12-01T00:00:00Z', 0)",
+            params![obj, "x".repeat(2000)],
+        ).unwrap();
+    }
+    // Warm pass: unchanged content with the bulk rows present, so the settlement cache is populated.
+    {
+        let ctx = env.app.ctx(Db::hold(&env.db)).staged().replace_content(|c| (c.policy, c.repo_root) = (policy.clone(), root.to_string_lossy().into()));
+        let t = Instant::now();
+        let warm = ctx.db.tx(|| import_repo(&ctx, "content-sync", "system:content-sync", Some(repo.clone()), true)).unwrap();
+        eprintln!("PROFILE warm_ms={} {:?}", t.elapsed().as_millis(), result_tuple(warm));
+    }
+    // Measured pass: unchanged content, like content-sync with imported=0 on production.
+    let ctx = env.app.ctx(Db::hold(&env.db)).staged().replace_content(|c| (c.policy, c.repo_root) = (policy.clone(), root.to_string_lossy().into()));
+    let t = Instant::now();
+    let second = ctx.db.tx(|| import_repo(&ctx, "content-sync", "system:content-sync", Some(repo.clone()), true)).unwrap();
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("PROFILE unchanged_ms={ms:.1} {:?}", result_tuple(second));
+    drop(ctx);
+}

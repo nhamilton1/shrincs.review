@@ -3,10 +3,10 @@
 use crate::attestations::{all_execution_attestations, replay_execution_attestation};
 use crate::mirror_feedback::mirror_snapshot_data;
 use crate::{
-    audit::{AuditRow, all_audit, audit_tail, verify_chain}, autoreview::{all_designations, replay_auto_review},
+    audit::{AuditRow, audit_tail, verify_chain}, autoreview::{all_designations, replay_auto_review},
     checker::{envelope::{envelope, new_boundary}, loader::read_content, follow_ups::{FollowUpLeads, follow_up_leads, follow_up_views}, minisign::{MinisignKey, effective_keyring, minisign_verify_keyring, protocol_date}, model::{RecordFile, RepoContent}, text::neutralize},
     context::Ctx, controls::{mode, pauses}, db::{Args, FromRow, bind, number}, graveyard_mission::{MISALIGNMENT_SUFFIX, replay_graveyard_mission_audit, restore_misalignment_task},
-    guardrail::guardrail_stats, implementers::{FOCUS_SUFFIX, FOCUS_SYNTHESIS_SUFFIX, QUESTION_OP, QUESTION_SUFFIX, SECOND_LOOK_SUFFIX, restore_ask_task, restore_focus_synthesis_task, restore_second_look, snapshot_section}, js::{self, Utf8}, leases::{LeaseRow, lease_fields},
+    guardrail::guardrail_stats, implementers::{FOCUS_SUFFIX, FOCUS_SYNTHESIS_SUFFIX, QUESTION_OP, QUESTION_SUFFIX, SECOND_LOOK_SUFFIX, restore_ask_task, restore_focus_synthesis_task, restore_second_look, snapshot_section}, js, leases::{LeaseRow, lease_fields},
     ledger_reads::read_ledger_entries, people::{PersonRow, public_person}, questions::{QUEUE_OP, REVIEW_OP, question_views},
     replenish::{DIGEST_SUFFIX, SOURCING_CLOSE_REASONS, SOURCING_SUFFIX, restore_digest_task, restore_sourcing_task}, research::read_research_board, task_catalog::read_task_summaries,
     tasks::{ANSWER_REVERTED, ANSWERED_RETIRED, ESCALATION_SUFFIX, FOLLOW_UP_RESTORED, ROUND_SUPERSEDED, bump_counter, closed_escalations, import_repo, repair_task_counters, require_final_auto_review},
@@ -475,53 +475,9 @@ pub fn build_snapshot(source: &Ctx, audit_tail_size: i64, all_tasks: bool) -> Re
 // ---- the export --------------------------------------------------------------------------------------------------------------
 
 /// Write data/api-manifest.json and content-addressed segments (REQ-612, REQ-1303). `segment_size` is 1000 by default.
-/// Returns `{ manifest, files }`.
+/// Returns `{ manifest, files }`. The implementation lives in `export`: the audit and ledger rows are streamed to files.
 pub fn export_data(ctx: &Ctx, dir: &Path, segment_size: usize) -> Res<Value> {
-    let io = |e: std::io::Error| Error::Internal(format!("export: {e}"));
-    fs::create_dir_all(dir.join("api")).map_err(io)?;
-    // Keep the audit head and every segment on one database revision. The files are written after the transaction.
-    let (mut snap, audit, follow_ups, questions) = ctx.db.tx(|| {
-        let view = &ctx.at_one_instant();
-        let snap = segments(view, None, true)?;
-        Ok((snap, all_audit(&ctx.db)?, follow_up_items(view, None, None), question_views(view, None, None)?))
-    })?;
-    // On a reader, `tx` is no transaction of its own: the request is one. Open during the files, it would keep the log from being emptied.
-    ctx.db.end_snapshot();
-    let (ledger_count, ledger_max_seq) = ledger_watermark(&snap);
-    let mut files: Vec<Value> = vec![];
-    let mut put = |kind: &str, value: &Value, seqs: Option<(i64, i64)>| -> Res {
-        let text = js::stringify(value) + "\n";
-        let h = sha256(&text);
-        let path = format!("api/{kind}-{h}.json");
-        if !dir.join(&path).exists() {
-            fs::write(dir.join(&path), text.utf8()).map_err(io)?;
-        }
-        let mut file = json!({ "kind": kind, "path": path, "sha256": h, "bytes": js::byte_len(&text) });
-        if let Some((first, last)) = seqs {
-            file["first_seq"] = first.into();
-            file["last_seq"] = last.into();
-        }
-        files.push(file);
-        Ok(())
-    };
-    for seg in audit.chunks(segment_size.max(1)) {
-        put("audit", &seg.iter().map(AuditRow::to_json).collect(), Some((seg[0].seq, seg[seg.len() - 1].seq)))?;
-    }
-    let mut part = |k: &str| snap.shift_remove(k).unwrap_or_default();
-    let status = part("status");
-    for kind in ["ledger", "leases", "tasks", "people", "intake"] {
-        put(kind, &part(kind), None)?;
-    }
-    put("follow-ups", &follow_ups.into(), None)?;
-    put("questions", &questions.into(), None)?;
-    put("status", &status, None)?;
-    let chain = verify_chain(&audit);
-    let manifest = json!({
-        "schema": "shrincs-api-manifest/1", "generated_at": status["generated_at"], "ledger_entry_count": ledger_count, "ledger_max_seq": ledger_max_seq, "audit_head": chain.head, "audit_entries": audit.len(), "chain_ok": chain.ok, "files": files,
-    });
-    let path = dir.join("api-manifest.json");
-    fs::write(&path, (js::stringify_indented(&manifest, 2) + "\n").utf8()).map_err(io)?;
-    Ok(json!({ "manifest": path.to_string_lossy(), "files": files }))
+    crate::export::export_data(ctx, dir, segment_size)
 }
 
 // ---- rebuild (REQ-614) -------------------------------------------------------------------------------------------------------

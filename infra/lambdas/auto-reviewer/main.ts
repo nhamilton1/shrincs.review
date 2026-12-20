@@ -47,11 +47,13 @@ export const PRICES: Record<string, { input: number; output: number; cache_read:
 };
 /**
  * Output caps. Reasoning models return thinking blocks that count as output tokens before the JSON answer, so 4,000
- * tokens can end a review mid-thought (stop reason max_tokens, invalid output). Only tokens used are billed; the cap
- * only raises the worst case reserved before each call.
+ * tokens can end a review mid-thought (stop reason max_tokens, invalid output). At 16,000, Ergo 1.0 still spent the whole
+ * budget thinking and produced `not JSON` on 17 of 30 invalid outputs in production (2026-12-19), so its cap is 32,000:
+ * enough headroom for the thinking plus a full JSON answer. Only tokens used are billed; the cap only raises the worst
+ * case reserved before each call (32,000 output tokens at $3/M is $0.096, well inside the $2 item budget).
  */
 export const MAX_OUTPUT_TOKENS: Record<string, number> = {
-  "global.amazon.ergo-1.0": 16_000,
+  "global.amazon.ergo-1.0": 32_000,
   "global.xai.grok-4.7": 16_000,
   "global.moonshotai.kimi-k3.1": 16_000,
   "global.zai.glm-5.4": 16_000,

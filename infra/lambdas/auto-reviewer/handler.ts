@@ -535,6 +535,7 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
         output_tokens: res.usage?.outputTokens ?? null,
         cache_read_input_tokens: res.usage?.cacheReadTokens ?? null,
         cache_write_input_tokens: res.usage?.cacheWriteTokens ?? null,
+        max_tokens: maxTokens,
         cost_micros: actual,
         output_valid: parsed.ok,
         ...(parsed.ok ? { output_recovery: parsed.recovery } : { error: parsed.error }),

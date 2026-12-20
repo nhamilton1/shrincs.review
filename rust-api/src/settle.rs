@@ -7,7 +7,7 @@
 //! source of credit. The first run after a release that widens the rules is the backfill: everything already accepted on
 //! `main` is "new" to the ledger and is posted once, with daily caps applied on each record's own acceptance day.
 use crate::{
-    autoreview::{DesignationRow, designation_lookup},
+    autoreview::designation_lookup,
     checker::{
         auto_review::{Designation, designation_requires_confirmation, has_unverified_execution_caveat},
         derive::{
@@ -724,12 +724,25 @@ struct SettlementCacheKey {
     repo: Digest32,
     policy: Digest32,
     rest: Digest32,
-    ledger_stamp: (i64, i64),
+    ledger: Digest32,
     pending: Digest32,
 }
 
 #[derive(Default)]
 struct SettlementCache(Mutex<Option<SettlementCacheKey>>);
+
+/// Prefix of the hash over the append-only accepted_since audit rows already hashed. `audit` rows are never
+/// updated or deleted (schema triggers); a new row gets a greater seq, so only rows after `max_seq` are read.
+#[derive(Default)]
+struct AcceptedAuditCache(Mutex<Option<(i64, Digest32)>>);
+
+/// Prefix of the hash over only the ledger rows settlement reads (the settled subset and proof-recheck outcomes),
+/// so an unrelated answer/question/lead ledger entry does not miss the settlement cache. `ledger` is append-only.
+#[derive(Default)]
+struct LedgerDigestCache(Mutex<Option<(i64, Digest32)>>);
+
+const EMPTY_DIGEST: Digest32 = [0u8; 32];
+const ACCEPT_AUDIT_OPS: &str = "'auto-review.designate', 'auto-review.prover-verified', 'auto-review.confirm', 'auto-review.clear'";
 
 crate::row! {
     struct PromotedMisalignmentKey {
@@ -746,8 +759,102 @@ fn pending_digest(ctx: &Ctx) -> Res<Digest32> {
     Ok(hfinish(h))
 }
 
-fn ledger_stamp(ctx: &Ctx) -> Res<(i64, i64)> {
-    Ok(ctx.db.get::<(i64, Option<i64>)>("SELECT COUNT(*), MAX(seq) FROM ledger", [])?.map_or((0, 0), |(n, m)| (n, m.unwrap_or(0))))
+/// Chain one row onto a running digest: `SHA256(prev || fields)`. Rows are processed in seq order, so an
+/// incremental prefix produces exactly the digest a full scan from seq 0 would produce.
+fn chain(prev: Digest32, write: impl FnOnce(&mut Sha256)) -> Digest32 {
+    let mut h = Sha256::new();
+    h.update(prev);
+    write(&mut h);
+    hfinish(h)
+}
+
+/// Hash the accepted_since audit rows only once; audit is append-only, so later calls read just new rows.
+fn accepted_audit_digest(ctx: &Ctx) -> Res<Digest32> {
+    let cache = ctx.app.state.get(AcceptedAuditCache::default);
+    let cached = *cache.0.lock();
+    let current_max: i64 = ctx.db.get::<Option<i64>>("SELECT MAX(seq) FROM audit", [])?.flatten().unwrap_or(0);
+    let (start, mut digest) = match cached {
+        Some((max, digest)) if current_max >= max => (max, digest),
+        _ => (0, EMPTY_DIGEST),
+    };
+    if cached == Some((current_max, digest)) {
+        return Ok(digest);
+    }
+    let sql = format!("SELECT object, op, at, data FROM audit WHERE seq > ? AND op IN ({ACCEPT_AUDIT_OPS}) ORDER BY seq");
+    ctx.db.each(&sql, [start], |row| {
+        let (object, op, at) = (row.text(0)?, row.text(1)?, row.text(2)?);
+        let data = row.maybe_text(3)?;
+        digest = chain(digest, |h| {
+            hstr(h, &object); hstr(h, &op); hstr(h, &at); hopt(h, data.as_deref());
+        });
+        Ok(())
+    })?;
+    let cache2 = cache.clone();
+    ctx.db.after_commit(move || {
+        *cache2.0.lock() = Some((current_max, digest));
+    });
+    Ok(digest)
+}
+
+fn settled_row_events_sql(alias: &str) -> String {
+    static EVENTS: LazyLock<String> = LazyLock::new(|| {
+        let mut out = OBJECT_POINT_EVENTS.iter().map(|e| format!("'{e}'")).collect::<Vec<_>>();
+        out.push("'misalignment-origin-bonus'".into());
+        out.join(", ")
+    });
+    format!(
+        "substr({alias}.subject, 1, 4) = 'FND-' OR {alias}.event IN ({}) OR ({alias}.event = 'proof-recheck-accepted' AND substr({alias}.subject, 1, 3) = 'PRF-')",
+        &*EVENTS
+    )
+}
+
+/// Hash only the ledger rows settlement depends on. Unrelated events (answers, questions, leads) are skipped, so
+/// they cannot invalidate the settlement cache. Append-only: only rows after the cached prefix's max seq are read.
+fn settlement_ledger_digest(ctx: &Ctx) -> Res<Digest32> {
+    let cache = ctx.app.state.get(LedgerDigestCache::default);
+    let cached = *cache.0.lock();
+    let current_max: i64 = ctx.db.get::<Option<i64>>("SELECT MAX(seq) FROM ledger", [])?.flatten().unwrap_or(0);
+    let (start, mut digest) = match cached {
+        Some((max, digest)) if current_max >= max => (max, digest),
+        _ => (0, EMPTY_DIGEST),
+    };
+    if cached == Some((current_max, digest)) {
+        return Ok(digest);
+    }
+    let base = settled_row_events_sql("l");
+    let target = settled_row_events_sql("t");
+    let sql = format!(
+        "SELECT l.seq, l.person, l.centipoints, l.event, l.subject, l.policy_version, l.reverses, l.agent,
+                CASE WHEN ({base}) OR (l.reverses IS NOT NULL AND EXISTS (SELECT 1 FROM ledger t WHERE t.seq = l.reverses AND ({target})))
+                     THEN 1 ELSE 0 END AS dep
+         FROM ledger l
+         WHERE l.seq > ? AND (({base}) OR l.reverses IS NOT NULL)
+         ORDER BY l.seq"
+    );
+    ctx.db.each(&sql, [start], |row| {
+        let dep: i64 = row.get(8)?;
+        if dep == 0 {
+            return Ok(());
+        }
+        let seq: i64 = row.get(0)?;
+        let person: i64 = row.get(1)?;
+        let centipoints: f64 = row.get(2)?;
+        let (event, subject, version) = (row.text(3)?, row.text(4)?, row.text(5)?);
+        let reverses: Option<i64> = row.get(6)?;
+        let agent = row.maybe_text(7)?;
+        digest = chain(digest, |h| {
+            hi(h, seq); hi(h, person); h.update(centipoints.to_bits().to_le_bytes());
+            hstr(h, &event); hstr(h, &subject); hstr(h, &version);
+            match reverses { Some(v) => { h.update([1]); hi(h, v); } None => h.update([0]) }
+            hopt(h, agent.as_deref());
+        });
+        Ok(())
+    })?;
+    let cache2 = cache.clone();
+    ctx.db.after_commit(move || {
+        *cache2.0.lock() = Some((current_max, digest));
+    });
+    Ok(digest)
 }
 
 fn settlement_rest_key(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Digest32> {
@@ -756,29 +863,45 @@ fn settlement_rest_key(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Digest32> {
     hstr(&mut h, &serde_json::to_string(&json!([ctx.flags.auto_review.is_some(), ctx.flags.auto_review_gate])).unwrap_or_default());
     hstr(&mut h, &js::utc_day(ctx.now()));
     hstr(&mut h, &ctx.config.runner_fleet_mode);
-    // accepted_since audit rows.
-    for (object, op, at, data) in ctx.db.all::<(String, String, String, Option<String>)>(
-        "SELECT object, op, at, data FROM audit WHERE op IN ('auto-review.designate', 'auto-review.prover-verified', 'auto-review.confirm', 'auto-review.clear') ORDER BY seq", [],
-    )? {
-        hstr(&mut h, &object); hstr(&mut h, &op); hstr(&mut h, &at); hopt(&mut h, data.as_deref());
-    }
-    // Designations (and the needs-info fallback phase, which alone depends on the current time).
-    let designations = ctx.db.all::<DesignationRow>("SELECT * FROM designations ORDER BY object", [])?;
+    // accepted_since audit rows, incrementally hashed.
+    h.update(accepted_audit_digest(ctx)?);
+    // Designations: only columns the derivation reads affect the desired ledger. `reasoning` is read only to test
+    // the unverified-execution caveat on valid TVS/ADP designations, and `citations`, `model`, `cost_micros`,
+    // `job`, `confirmed_at`, `prover_verified_at` and `prover_evidence` are not read by settlement at all.
     let hours = {
         let v = ctx.policy.number(&["quorum", "needs_info_fallback_hours"], 24.0);
         if v.is_finite() && v > 0.0 { v } else { 0.0 }
     };
     let now = ctx.now();
-    for d in &designations {
-        hstr(&mut h, &d.object); hstr(&mut h, &d.kind); hstr(&mut h, &d.job); hstr(&mut h, &d.content_hash); hstr(&mut h, &d.verdict);
-        hopt(&mut h, d.severity.as_deref()); hstr(&mut h, &js::number_text(d.confidence)); hopt(&mut h, d.duplicate_of.as_deref());
-        hstr(&mut h, &d.citations); hstr(&mut h, &d.reasoning); hstr(&mut h, &d.model); hstr(&mut h, &js::number_text(d.cost_micros));
-        hstr(&mut h, &d.effect); hopt(&mut h, d.confirmed_by.as_deref()); hopt(&mut h, d.confirmed_at.as_deref()); hstr(&mut h, &d.at);
-        hi(&mut h, d.proof_related); hopt(&mut h, d.prover_verified_by.as_deref()); hopt(&mut h, d.prover_verified_at.as_deref());
-        hopt(&mut h, d.prover_evidence.as_deref()); hopt(&mut h, d.finding_hash.as_deref());
-        let fallback = hours > 0.0 && js::parse_date(&d.at).is_some_and(|at| (now - at) as f64 >= hours * 3_600_000.0);
-        h.update([u8::from(fallback)]);
-    }
+    let mut designation_count = 0usize;
+    ctx.db.each(
+        "SELECT object, kind, content_hash, verdict, severity, confidence, duplicate_of, effect, confirmed_by, at,
+                proof_related, prover_verified_by, finding_hash,
+                CASE WHEN verdict = 'valid' AND (substr(object, 1, 4) = 'TVS-' OR substr(object, 1, 4) = 'ADP-')
+                     THEN reasoning ELSE '' END AS reasoning
+         FROM designations ORDER BY object", [], |row| {
+            designation_count += 1;
+            let (object, kind, content_hash, verdict) = (row.text(0)?, row.text(1)?, row.text(2)?, row.text(3)?);
+            let severity = row.maybe_text(4)?;
+            let confidence: f64 = row.get(5)?;
+            let duplicate_of = row.maybe_text(6)?;
+            let effect = row.text(7)?;
+            let confirmed_by = row.maybe_text(8)?;
+            let at = row.text(9)?;
+            let proof_related: i64 = row.get(10)?;
+            let prover_verified_by = row.maybe_text(11)?;
+            let finding_hash = row.maybe_text(12)?;
+            let reasoning = row.text(13)?;
+            let caveat = has_unverified_execution_caveat(&reasoning);
+            let fallback = hours > 0.0 && js::parse_date(&at).is_some_and(|at| (now - at) as f64 >= hours * 3_600_000.0);
+            hstr(&mut h, &object); hstr(&mut h, &kind); hstr(&mut h, &content_hash); hstr(&mut h, &verdict);
+            hopt(&mut h, severity.as_deref()); hstr(&mut h, &js::number_text(confidence)); hopt(&mut h, duplicate_of.as_deref());
+            hstr(&mut h, &effect); hopt(&mut h, confirmed_by.as_deref()); hstr(&mut h, &at);
+            hi(&mut h, proof_related); hopt(&mut h, prover_verified_by.as_deref()); hopt(&mut h, finding_hash.as_deref());
+            h.update([u8::from(caveat), u8::from(fallback)]);
+            Ok(())
+        },
+    )?;
     for (object, content_hash, job_type, status) in ctx.db.all::<(String, String, String, String)>(
         "SELECT object, content_hash, job_type, status FROM execution_attestations ORDER BY object, content_hash, job_type, status", [],
     )? {
@@ -804,7 +927,7 @@ fn settlement_rest_key(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Digest32> {
     )? {
         hopt(&mut h, subject.as_deref()); hi(&mut h, count);
     }
-    if !designations.is_empty() {
+    if designation_count > 0 {
         for (id, at) in ctx.db.all::<(String, Option<String>)>(
             "SELECT i.id, COALESCE(MAX(s.at), l.ended_at) AS recorded_at
              FROM lease_ids i JOIN leases l ON l.id = i.lease LEFT JOIN submissions s ON s.lease = l.id
@@ -812,7 +935,11 @@ fn settlement_rest_key(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Digest32> {
         )? {
             hstr(&mut h, &id); hopt(&mut h, at.as_deref());
         }
-        for (reviewer, subject, at) in ctx.db.all::<(i64, String, String)>("SELECT reviewer, subject, at FROM review_history WHERE at LIKE '%T%' ORDER BY reviewer, subject, at", [])? {
+        // ReviewTimes::read only takes server-recorded timestamps (source != 'repo'), so repo front-matter dates
+        // changing in review_history cannot change the desired ledger.
+        for (reviewer, subject, at) in ctx.db.all::<(i64, String, String)>(
+            "SELECT reviewer, subject, at FROM review_history WHERE at LIKE '%T%' AND source != 'repo' ORDER BY reviewer, subject, at", [],
+        )? {
             hi(&mut h, reviewer); hstr(&mut h, &subject); hstr(&mut h, &at);
         }
     }
@@ -893,7 +1020,8 @@ fn settlement_key(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Option<SettlementCa
         return Ok(None);
     }
     Ok(Some(SettlementCacheKey {
-        repo: prepared.content, policy, rest: settlement_rest_key(ctx, repo)?, ledger_stamp: ledger_stamp(ctx)?, pending: pending_digest(ctx)?,
+        repo: prepared.content, policy, rest: settlement_rest_key(ctx, repo)?,
+        ledger: settlement_ledger_digest(ctx)?, pending: pending_digest(ctx)?,
     }))
 }
 
@@ -980,7 +1108,7 @@ pub fn settle_ledger(ctx: &Ctx, repo: &Arc<RepoContent>, request_id: &str) -> Re
             // inputs is unchanged, so the desired ledger just reconciled is still valid.
             let rest = settlement_rest_key(ctx, repo)?;
             if rest == key.rest && pending_digest(ctx)? == key.pending {
-                store_key = Some(SettlementCacheKey { ledger_stamp: ledger_stamp(ctx)?, ..key });
+                store_key = Some(SettlementCacheKey { ledger: settlement_ledger_digest(ctx)?, ..key });
             }
         }
         Ok(delta.len() as i64)

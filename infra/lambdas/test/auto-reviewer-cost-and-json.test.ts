@@ -15,6 +15,7 @@ import {
   parseModelReviewOutput,
   repairJsonSyntax,
 } from "../auto-reviewer/handler.ts";
+import { MAX_OUTPUT_TOKENS } from "../auto-reviewer/main.ts";
 import type { ModelProvider, ModelResponse } from "../orchestrator/providers.ts";
 
 const job: AutoReviewJob = {
@@ -158,6 +159,16 @@ line two	tabbed",
     expect(ev).toMatchObject({ ok: false, error: expect.stringMatching(/truncated \(max_tokens, not retried\)/) });
     const call = logs.filter((l) => l.startsWith("{")).map((l) => JSON.parse(l)).find((l) => l.msg === "auto-review.model-call");
     expect(call).toMatchObject({ model: job.model, attempt: 1, stop: "max_tokens", output_valid: false });
+  });
+
+  it("gives Ergo 1.0 enough output budget for reasoning tokens plus the JSON answer", async () => {
+    expect(MAX_OUTPUT_TOKENS["global.amazon.ergo-1.0"]).toBeGreaterThanOrEqual(32_000);
+    const complete = vi.fn<ModelProvider["complete"]>().mockResolvedValue(response());
+    const { deps, logs } = setup(complete);
+    await handle(job, { ...deps, maxOutputTokens: MAX_OUTPUT_TOKENS["global.amazon.ergo-1.0"] });
+    expect(complete.mock.calls[0]![0].maxTokens).toBe(32_000);
+    const call = logs.filter((l) => l.startsWith("{")).map((l) => JSON.parse(l)).find((l) => l.msg === "auto-review.model-call");
+    expect(call).toMatchObject({ model: job.model, max_tokens: 32_000, output_tokens: 40 });
   });
 
   it("rejects duplicate_of a later finding at the Lambda boundary so the model retries instead of failing the job", async () => {

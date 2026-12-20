@@ -36,6 +36,90 @@ import {
 import { DEFAULT_STRATA_POLICY, type Policy, type StrataPolicy } from "./policy.ts";
 import { findingEvidence, graveyardEvidenceForRepo, type ResearchEvidence } from "./research-evidence.ts";
 
+// Untrusted front matter reaches the atlas before schema validation can report it. Every reader here
+// tolerates wrong YAML types (scalars where lists are expected, missing or non-string list entries,
+// objects where strings are expected) and degrades to an empty value instead of throwing TypeError.
+type UnknownRecord = Record<string, unknown>;
+
+function isUnknownRecord(value: unknown): value is UnknownRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stringValue(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+function numberArray(value: unknown): number[] {
+  return Array.isArray(value) ? value.filter((item): item is number => typeof item === "number") : [];
+}
+
+function linksOf(value: unknown): Link[] {
+  if (!Array.isArray(value)) return [];
+  const out: Link[] = [];
+  for (const item of value) {
+    if (!isUnknownRecord(item)) continue;
+    const target = optionalString(item.target);
+    if (target === undefined) continue;
+    const type = stringValue(item.type);
+    const note = optionalString(item.note);
+    out.push(note === undefined ? { type, target } : { type, target, note });
+  }
+  return out;
+}
+
+function pinsOf(value: unknown): PinRef[] {
+  if (!Array.isArray(value)) return [];
+  const out: PinRef[] = [];
+  for (const item of value) {
+    if (!isUnknownRecord(item)) continue;
+    const pin = stringValue(item.pin);
+    const path = stringValue(item.path);
+    const blob = optionalString(item.blob);
+    const lines = optionalString(item.lines);
+    const symbol = optionalString(item.symbol);
+    const permalink = optionalString(item.permalink);
+    out.push({
+      pin,
+      path,
+      ...(blob !== undefined ? { blob } : {}),
+      ...(lines !== undefined ? { lines } : {}),
+      ...(symbol !== undefined ? { symbol } : {}),
+      ...(permalink !== undefined ? { permalink } : {}),
+    });
+  }
+  return out;
+}
+
+function webRecordInputsOf(value: unknown): WebRecordInput[] {
+  if (!Array.isArray(value)) return [];
+  const out: WebRecordInput[] = [];
+  for (const item of value) {
+    if (!isUnknownRecord(item)) continue;
+    const id = optionalString(item.id);
+    if (id === undefined) continue;
+    const severity = optionalString(item.severity);
+    out.push({
+      id,
+      sha256: stringValue(item.sha256),
+      state: stringValue(item.state),
+      ...(severity !== undefined ? { severity: severity as Severity } : {}),
+    });
+  }
+  return out;
+}
+
+function severityValue(value: unknown): Severity | null {
+  return typeof value === "string" && Object.hasOwn(SEV_ORDER, value) ? (value as Severity) : null;
+}
+
 export function strataPolicy(policy?: Partial<Policy>): StrataPolicy {
   return policy?.strata ?? DEFAULT_STRATA_POLICY;
 }
@@ -50,7 +134,7 @@ export function recordContentSha256(rec: RecordFile<unknown>): string {
   const keys = Object.keys(data).sort();
   const canonicalData: Record<string, unknown> = {};
   for (const k of keys) canonicalData[k] = data[k];
-  return sha256Hex(`${rec.path}\n${JSON.stringify(canonicalData)}\n${rec.body ?? ""}`);
+  return sha256Hex(`${rec.path}\n${JSON.stringify(canonicalData)}\n${typeof rec.body === "string" ? rec.body : ""}`);
 }
 
 /** Deterministic Merkle digest over sorted `(id, sha256, state, severity)` child record tuples. */
@@ -230,21 +314,22 @@ const LEGACY_STRATUM_MAP: Record<string, Stratum> = {
   "accessory-apps": "auxiliary-apps",
 };
 
-function normalizeExplicitStratum(raw: string | undefined): Stratum | null {
-  if (!raw) return null;
+function normalizeExplicitStratum(raw: unknown): Stratum | null {
+  if (typeof raw !== "string" || !raw) return null;
   if ((STRATA as readonly string[]).includes(raw)) return raw as Stratum;
-  return LEGACY_STRATUM_MAP[raw] ?? null;
+  return Object.hasOwn(LEGACY_STRATUM_MAP, raw) ? LEGACY_STRATUM_MAP[raw]! : null;
 }
 
 export function classifyPinKey(
-  key: string,
-  path = "",
+  key: unknown,
+  path: unknown = "",
   sp: StrataPolicy = DEFAULT_STRATA_POLICY,
-  symbol = "",
+  symbol: unknown = "",
 ): Stratum {
-  const p = path.toLowerCase();
-  const sym = symbol.toLowerCase();
-  if (key === "net-node") {
+  const keyText = typeof key === "string" ? key : "";
+  const p = typeof path === "string" ? path.toLowerCase() : "";
+  const sym = typeof symbol === "string" ? symbol.toLowerCase() : "";
+  if (keyText === "net-node") {
     if (
       (sym.includes("mempoolaccept") || sym.includes("policyscriptchecks") || sym.includes("checkinputsfrommempool")) &&
       !sym.includes("connectblock") &&
@@ -257,7 +342,7 @@ export function classifyPinKey(
     if (isNonConsensus && !isConsensus) return "core-node";
     return "core-consensus";
   }
-  const lowerKey = key.toLowerCase();
+  const lowerKey = keyText.toLowerCase();
   for (const s of STRATA) {
     if (sp.strata[s].pin_keys.some((pk) => pk.toLowerCase() === lowerKey)) return s;
   }
@@ -279,12 +364,12 @@ export function classifyPinKey(
 /** Resolve the fine-grained architectural sub-layer within a record's assigned stratum. */
 export function classifySublayer(
   stratum: Stratum,
-  opts: { id?: string; targets?: readonly string[]; pins?: readonly PinRef[] },
+  opts: { id?: unknown; targets?: unknown; pins?: unknown },
 ): string {
   const tokens = [
-    opts.id ?? "",
-    ...(opts.targets ?? []),
-    ...(opts.pins ?? []).map((p) => `${p.pin ?? ""} ${p.path ?? ""} ${p.symbol ?? ""}`),
+    stringValue(opts.id),
+    ...stringArray(opts.targets),
+    ...pinsOf(opts.pins).map((p) => `${p.pin} ${p.path} ${p.symbol ?? ""}`),
   ]
     .join(" ")
     .toLowerCase();
@@ -322,10 +407,10 @@ export function classifySublayer(
 
 export function classifyCuratedNode(n: RecordFile<CommonFrontMatter>, sp: StrataPolicy): Stratum {
   const id = String(n.data.id ?? "");
-  const pins = (n.data.pins ?? []) as PinRef[];
-  if (id in sp.overrides.concept_strata) return sp.overrides.concept_strata[id]!;
+  const pins = pinsOf(n.data.pins);
+  if (Object.hasOwn(sp.overrides.concept_strata, id)) return sp.overrides.concept_strata[id]!;
   if (id.startsWith("DIG-") || id.startsWith("TOP-")) {
-    const norm = normalizeExplicitStratum((n.data as unknown as { stratum?: string }).stratum);
+    const norm = normalizeExplicitStratum((n.data as unknown as { stratum?: unknown }).stratum);
     if (norm) return norm;
   }
   if (id.startsWith("COD-")) {
@@ -336,14 +421,14 @@ export function classifyCuratedNode(n: RecordFile<CommonFrontMatter>, sp: Strata
       }
       return "core-consensus";
     }
-    if (pins[0]) return classifyPinKey(pins[0].pin.replace(/^PIN-(?:R\d+|EXT)-/, ""), pins[0].path ?? "", sp, pins[0].symbol ?? "");
+    if (pins[0]) return classifyPinKey(pins[0].pin.replace(/^PIN-(?:R\d+|EXT)-/, ""), pins[0].path, sp, pins[0].symbol ?? "");
     return "auxiliary-apps";
   }
   if (id.startsWith("IMP-")) {
     if (pins[0]) {
       return classifyPinKey(
         pins[0].pin.replace(/^PIN-(?:R\d+|EXT)-/, ""),
-        pins[0].path ?? "",
+        pins[0].path,
         sp,
         pins[0].symbol ?? "",
       );
@@ -355,12 +440,11 @@ export function classifyCuratedNode(n: RecordFile<CommonFrontMatter>, sp: Strata
     if (firstPin) return classifyPinKey(firstPin.replace(/^PIN-(?:R\d+|EXT)-/, ""), pins[0]?.path ?? "", sp, pins[0]?.symbol ?? "");
     return "core-protocol";
   }
-  if (pins[0]) return classifyPinKey(pins[0].pin.replace(/^PIN-(?:R\d+|EXT)-/, ""), pins[0].path ?? "", sp, pins[0].symbol ?? "");
+  if (pins[0]) return classifyPinKey(pins[0].pin.replace(/^PIN-(?:R\d+|EXT)-/, ""), pins[0].path, sp, pins[0].symbol ?? "");
   if (/^(TVS|ADP|EXP|DIG|TOP)-/.test(id)) {
-    const rawTargets = (n.data as unknown as { targets?: unknown }).targets;
     const refs = [
-      ...(Array.isArray(rawTargets) ? rawTargets.filter((t): t is string => typeof t === "string") : []),
-      ...(n.data.links ?? []).map((l) => l.target),
+      ...stringArray((n.data as unknown as { targets?: unknown }).targets),
+      ...linksOf(n.data.links).map((l) => l.target),
       ...(id.startsWith("ADP-") ? [`IMP-${id.slice(4)}`] : []),
     ];
     const nonCore = refs.map((r) => classifyTargetIdStratum(r, sp)).filter((s) => s !== "core-protocol");
@@ -380,12 +464,12 @@ export function classifyCuratedNode(n: RecordFile<CommonFrontMatter>, sp: Strata
  */
 export function resolveLocusStratum(
   opts: {
-    targets?: readonly string[];
-    pins?: readonly PinRef[];
-    links?: readonly Link[];
-    findingType?: string;
-    subject?: string;
-    explicitStratum?: Stratum;
+    targets?: unknown;
+    pins?: unknown;
+    links?: unknown;
+    findingType?: unknown;
+    subject?: unknown;
+    explicitStratum?: unknown;
   },
   nodeMap: ReadonlyMap<string, { stratum: Stratum; isConcrete: boolean; isMultiRoleRepo?: boolean }>,
   inheritedMap: ReadonlyMap<string, Stratum>,
@@ -395,10 +479,12 @@ export function resolveLocusStratum(
   if (explicit) {
     return { primary: explicit, referenced: [explicit], locus_reason: "explicit" };
   }
+  const subject = optionalString(opts.subject);
+  const findingType = optionalString(opts.findingType);
   const refs = [
-    ...(opts.targets ?? []),
-    ...(opts.links ?? []).map((l) => l.target),
-    ...(opts.subject ? [opts.subject] : []),
+    ...stringArray(opts.targets),
+    ...linksOf(opts.links).map((l) => l.target),
+    ...(subject ? [subject] : []),
   ];
   const allReferenced = new Set<Stratum>();
   const specificConcreteStrata: Stratum[] = [];
@@ -416,10 +502,10 @@ export function resolveLocusStratum(
   }
 
   const pinStrata: Stratum[] = [];
-  for (const p of opts.pins ?? []) {
-    const key = String(p.pin ?? "").replace(/^PIN-(?:R\d+|EXT)-/, "");
+  for (const p of pinsOf(opts.pins)) {
+    const key = p.pin.replace(/^PIN-(?:R\d+|EXT)-/, "");
     if (!key) continue;
-    const s = classifyPinKey(key, p.path ?? "", sp, p.symbol ?? "");
+    const s = classifyPinKey(key, p.path, sp, p.symbol ?? "");
     pinStrata.push(s);
     allReferenced.add(s);
   }
@@ -435,7 +521,7 @@ export function resolveLocusStratum(
   }
 
   const nonCorePins = pinStrata.filter((s) => s !== "core-protocol");
-  if (nonCorePins.length > 0 && opts.findingType !== "ambiguity") {
+  if (nonCorePins.length > 0 && findingType !== "ambiguity") {
     // If pins point strictly to auxiliary-apps, isolate to auxiliary-apps; otherwise prioritize core-consensus > core-node > auxiliary-apps.
     const hasCorePin = nonCorePins.includes("core-consensus") || nonCorePins.includes("core-node");
     const pool = !hasCorePin ? ["auxiliary-apps" as Stratum] : nonCorePins.filter((s) => s !== "auxiliary-apps");
@@ -459,17 +545,17 @@ export function resolveLocusStratum(
     return { primary, referenced: [...allReferenced], locus_reason: "core-target" };
   }
 
-  if (opts.subject && inheritedMap.has(opts.subject)) {
-    const s = inheritedMap.get(opts.subject)!;
+  if (subject && inheritedMap.has(subject)) {
+    const s = inheritedMap.get(subject)!;
     return { primary: s, referenced: [s], locus_reason: "inherited-task" };
   }
   return { primary: "core-protocol", referenced: ["core-protocol"], locus_reason: "default" };
 }
 
 /** Classify a bare target ID (`SPC-*`, `COD-*`, `CON-*`, `IMP-*`, `PIN-*`) without a loaded repo. */
-export function classifyTargetIdStratum(targetId: string, sp: StrataPolicy = DEFAULT_STRATA_POLICY): Stratum {
-  if (!targetId) return "core-protocol";
-  if (targetId in sp.overrides.concept_strata) return sp.overrides.concept_strata[targetId]!;
+export function classifyTargetIdStratum(targetId: unknown, sp: StrataPolicy = DEFAULT_STRATA_POLICY): Stratum {
+  if (typeof targetId !== "string" || !targetId) return "core-protocol";
+  if (Object.hasOwn(sp.overrides.concept_strata, targetId)) return sp.overrides.concept_strata[targetId]!;
   if (targetId.startsWith("PIN-")) {
     return classifyPinKey(targetId.replace(/^PIN-(?:R\d+|EXT)-/, ""), "", sp);
   }
@@ -525,15 +611,17 @@ export function buildLocusIndex(repo?: RepoContent | null, sp: StrataPolicy = DE
   if (!repo) return { nodeMeta, inheritedStratum, taskTargets, taskIdSet };
 
   for (const p of repo.pins) {
-    const s = classifyPinKey(p.data.key, "", sp);
-    nodeMeta.set(p.data.id, { stratum: s, isConcrete: s !== "core-protocol", isMultiRoleRepo: p.data.key === "net-node", pinKeys: [p.data.key] });
-    inheritedStratum.set(p.data.id, s);
+    const id = String(p.data.id ?? "");
+    const key = stringValue((p.data as { key?: unknown }).key);
+    const s = classifyPinKey(key, "", sp);
+    nodeMeta.set(id, { stratum: s, isConcrete: s !== "core-protocol", isMultiRoleRepo: key === "net-node", pinKeys: [key] });
+    inheritedStratum.set(id, s);
   }
   for (const n of repo.nodes) {
     const id = String(n.data.id ?? "");
     if (!id || id.startsWith("DIG-") || id.startsWith("TOP-") || id.startsWith("QST-")) continue;
     const s = classifyCuratedNode(n, sp);
-    const pins = ((n.data.pins ?? []) as PinRef[]).map((p) => String(p.pin ?? "").replace(/^PIN-(?:R\d+|EXT)-/, "")).filter(Boolean);
+    const pins = pinsOf(n.data.pins).map((p) => p.pin.replace(/^PIN-(?:R\d+|EXT)-/, "")).filter(Boolean);
     if (id.startsWith("IMP-") && pins.length === 0) pins.push(id.slice(4));
     const isConcrete = id.startsWith("COD-") || id.startsWith("IMP-") || id.startsWith("ADP-");
     nodeMeta.set(id, { stratum: s, isConcrete, isMultiRoleRepo: id === "IMP-net-node", pinKeys: pins });
@@ -543,14 +631,17 @@ export function buildLocusIndex(repo?: RepoContent | null, sp: StrataPolicy = DE
     const id = String(l.data.id ?? "");
     const attr = resolveLocusStratum({ targets: l.data.targets, pins: l.data.pins, links: l.data.links }, nodeMeta, inheritedStratum, sp);
     inheritedStratum.set(id, attr.primary);
-    if (Array.isArray(l.data.targets) && l.data.targets.length > 0) taskTargets.set(id, l.data.targets);
+    const targets = stringArray((l.data as { targets?: unknown }).targets);
+    if (targets.length > 0) taskTargets.set(id, targets);
   }
   for (const t of repo.tasks) {
     const d = t.data;
-    taskIdSet.add(d.id);
+    const id = String(d.id ?? "");
+    taskIdSet.add(id);
     const attr = resolveLocusStratum({ targets: d.targets, pins: d.pins, links: d.links, subject: d.parent }, nodeMeta, inheritedStratum, sp);
-    inheritedStratum.set(d.id, attr.primary);
-    if (Array.isArray(d.targets) && d.targets.length > 0) taskTargets.set(d.id, d.targets);
+    inheritedStratum.set(id, attr.primary);
+    const targets = stringArray((d as { targets?: unknown }).targets);
+    if (targets.length > 0) taskTargets.set(id, targets);
   }
   return { nodeMeta, inheritedStratum, taskTargets, taskIdSet };
 }
@@ -564,13 +655,13 @@ export interface MissionClassification {
 }
 
 export interface DeprioritizationCheckOpts {
-  id?: string;
-  targets?: readonly string[];
-  pins?: readonly PinRef[];
-  links?: readonly Link[];
-  title?: string;
-  summary?: string;
-  claim?: string;
+  id?: unknown;
+  targets?: unknown;
+  pins?: unknown;
+  links?: unknown;
+  title?: unknown;
+  summary?: unknown;
+  claim?: unknown;
 }
 
 const STRIP_REPO_AND_SITE_RE =
@@ -602,48 +693,48 @@ const NET_NODE_GENERIC_WALLET_RE =
 
 /** Whether a record's targets, pins, title, summary, or claim demonstrate an explicit SHRINCS / BIP-360 upgrade nexus. */
 export function hasShrincsUpgradeNexus(opts: DeprioritizationCheckOpts): boolean {
-  for (const p of opts.pins ?? []) {
+  for (const p of pinsOf(opts.pins)) {
     if (p.path && SHRINCS_UPGRADE_PATH_RE.test(p.path)) return true;
     if (p.path && SHRINCS_UPGRADE_NEXUS_RE.test(p.path.replace(STRIP_REPO_AND_SITE_RE, " "))) return true;
     if (p.symbol && SHRINCS_UPGRADE_NEXUS_RE.test(p.symbol.replace(STRIP_REPO_AND_SITE_RE, " "))) return true;
   }
-  for (const t of opts.targets ?? []) {
+  for (const t of stringArray(opts.targets)) {
     if (SHRINCS_UPGRADE_NEXUS_RE.test(t.replace(STRIP_REPO_AND_SITE_RE, " "))) return true;
   }
   for (const text of [opts.title, opts.summary, opts.claim]) {
-    if (text && SHRINCS_UPGRADE_NEXUS_RE.test(text.replace(STRIP_REPO_AND_SITE_RE, " "))) return true;
+    if (typeof text === "string" && text && SHRINCS_UPGRADE_NEXUS_RE.test(text.replace(STRIP_REPO_AND_SITE_RE, " "))) return true;
   }
   return false;
 }
 
 function matchesQtGuiRecord(opts: DeprioritizationCheckOpts): boolean {
-  for (const p of opts.pins ?? []) {
-    const cleanPath = (p.path ?? "").replace(/^\/+/, "");
+  for (const p of pinsOf(opts.pins)) {
+    const cleanPath = p.path.replace(/^\/+/, "");
     if (cleanPath && (QT_GUI_RE.test(cleanPath) || (/^src\/qt\//i.test(cleanPath) && cleanPath.toLowerCase().endsWith(".ui")))) {
       return true;
     }
     if (p.symbol && QT_GUI_RE.test(p.symbol)) return true;
   }
-  for (const t of opts.targets ?? []) {
+  for (const t of stringArray(opts.targets)) {
     if (QT_GUI_RE.test(t) || /^COD-net-node-(?:qt|gui)(?:-|$)/i.test(t)) return true;
   }
   for (const text of [opts.title, opts.summary, opts.claim]) {
-    if (text && QT_GUI_RE.test(text)) return true;
+    if (typeof text === "string" && text && QT_GUI_RE.test(text)) return true;
   }
   return false;
 }
 
 function matchesGenericCoreWalletRecord(opts: DeprioritizationCheckOpts): boolean {
-  for (const p of opts.pins ?? []) {
-    const cleanPath = (p.path ?? "").replace(/^\/+/, "");
+  for (const p of pinsOf(opts.pins)) {
+    const cleanPath = p.path.replace(/^\/+/, "");
     if (cleanPath && NET_NODE_GENERIC_WALLET_RE.test(cleanPath)) return true;
     if (p.symbol && NET_NODE_GENERIC_WALLET_RE.test(p.symbol)) return true;
   }
-  for (const t of opts.targets ?? []) {
+  for (const t of stringArray(opts.targets)) {
     if (NET_NODE_GENERIC_WALLET_RE.test(t)) return true;
   }
   for (const text of [opts.title, opts.summary, opts.claim]) {
-    if (text && NET_NODE_GENERIC_WALLET_RE.test(text)) return true;
+    if (typeof text === "string" && text && NET_NODE_GENERIC_WALLET_RE.test(text)) return true;
   }
   return false;
 }
@@ -657,12 +748,15 @@ export function isDeprioritizedWalletQtOrGenericCore(
   opts: DeprioritizationCheckOpts,
   pinKeys?: ReadonlySet<string>,
 ): boolean {
+  const pins = pinsOf(opts.pins);
+  const targets = stringArray(opts.targets);
+  const id = optionalString(opts.id);
   const effectivePinKeys = new Set<string>(pinKeys ?? []);
-  for (const p of opts.pins ?? []) {
-    const k = String(p.pin ?? "").replace(/^PIN-(?:R\d+|EXT)-/, "");
+  for (const p of pins) {
+    const k = p.pin.replace(/^PIN-(?:R\d+|EXT)-/, "");
     if (k) effectivePinKeys.add(k);
   }
-  const allRefs = [...(opts.targets ?? []), ...(opts.links ?? []).map((l) => l.target), ...(opts.id ? [opts.id] : [])];
+  const allRefs = [...targets, ...linksOf(opts.links).map((l) => l.target), ...(id ? [id] : [])];
   for (const r of allRefs) {
     if (r.startsWith("PIN-")) effectivePinKeys.add(r.replace(/^PIN-(?:R\d+|EXT)-/, ""));
     else if (r.startsWith("IMP-")) effectivePinKeys.add(r.slice(4));
@@ -673,9 +767,9 @@ export function isDeprioritizedWalletQtOrGenericCore(
 
   // Safeguard: Core Ecosystem Libraries (bdk-dev net-wallet, rust-miniscript-dev net-miniscript) are NEVER deprioritized.
   const directTargetAndPinRefs = [
-    ...(opts.targets ?? []),
-    ...(opts.pins ?? []).map((p) => String(p.pin ?? "")),
-    ...(opts.id ? [opts.id] : []),
+    ...targets,
+    ...pins.map((p) => p.pin),
+    ...(id ? [id] : []),
   ];
   const directlyTargetsNetNode = directTargetAndPinRefs.some(
     (r) => r === "IMP-net-node" || /^PIN-R\d+-net-node$/.test(r) || /^(?:COD|SPC)-net-node-/.test(r),
@@ -687,9 +781,9 @@ export function isDeprioritizedWalletQtOrGenericCore(
     return false;
   }
 
-  const hasQtPin = (opts.pins ?? []).some((p) => /^(?:src\/qt\/|src\/gui\/)/i.test((p.path ?? "").replace(/^\/+/, "")));
-  const hasCoreConsensusCodePin = (opts.pins ?? []).some((p) =>
-    CORE_SHRINCS_CONSENSUS_CODE_PIN_RE.test((p.path ?? "").replace(/^\/+/, "")),
+  const hasQtPin = pins.some((p) => /^(?:src\/qt\/|src\/gui\/)/i.test(p.path.replace(/^\/+/, "")));
+  const hasCoreConsensusCodePin = pins.some((p) =>
+    CORE_SHRINCS_CONSENSUS_CODE_PIN_RE.test(p.path.replace(/^\/+/, "")),
   );
   const hasCoreShrincsTarget = allRefs.some((r) => CORE_SHRINCS_COD_TARGET_RE.test(r));
 
@@ -714,12 +808,12 @@ export function isDeprioritizedWalletQtOrGenericCore(
   }
 
   // Rule 3: Unpinned/generic upstream IMP-net-node / PIN-*-net-node findings without SHRINCS/P2MR core paths, COD targets, or nexus
-  const isFindingRecord = Boolean(opts.id?.startsWith("FND-") || (typeof opts.claim === "string" && opts.claim.trim().length > 0));
+  const isFindingRecord = Boolean(id?.startsWith("FND-") || (typeof opts.claim === "string" && opts.claim.trim().length > 0));
   if (isFindingRecord) {
-    const primaryRefs = opts.targets && opts.targets.length > 0 ? opts.targets : allRefs;
+    const primaryRefs = targets.length > 0 ? targets : allRefs;
     const targetsNetNodeRepo = primaryRefs.some((r) => r === "IMP-net-node" || /^PIN-R\d+-net-node$/.test(r));
-    const hasCoreShrincsPin = (opts.pins ?? []).some((p) =>
-      CORE_SHRINCS_PIN_PATH_RE.test((p.path ?? "").replace(/^\/+/, "")),
+    const hasCoreShrincsPin = pins.some((p) =>
+      CORE_SHRINCS_PIN_PATH_RE.test(p.path.replace(/^\/+/, "")),
     );
     if (targetsNetNodeRepo && !hasCoreShrincsTarget && !hasCoreShrincsPin) {
       return true;
@@ -735,73 +829,82 @@ export function isDeprioritizedWalletQtOrGenericCore(
  */
 export function classifyRecordMission(
   opts: {
-    id?: string;
-    targets?: readonly string[];
-    pins?: readonly PinRef[];
-    links?: readonly Link[];
-    findingType?: string;
-    subject?: string;
-    title?: string;
-    summary?: string;
-    claim?: string;
-    explicitStratum?: Stratum;
+    id?: unknown;
+    targets?: unknown;
+    pins?: unknown;
+    links?: unknown;
+    findingType?: unknown;
+    subject?: unknown;
+    title?: unknown;
+    summary?: unknown;
+    claim?: unknown;
+    explicitStratum?: unknown;
   },
   index?: LocusIndex,
   sp: StrataPolicy = DEFAULT_STRATA_POLICY,
   pp?: Partial<PointsPolicy>,
 ): MissionClassification {
+  const id = optionalString(opts.id);
+  const targets = stringArray(opts.targets);
+  const pins = pinsOf(opts.pins);
+  const links = linksOf(opts.links);
+  const findingType = optionalString(opts.findingType);
+  const explicitStratum = optionalString(opts.explicitStratum) as Stratum | undefined;
+  const title = optionalString(opts.title);
+  const summary = optionalString(opts.summary);
+  const claim = optionalString(opts.claim);
   const coreLibKeys = new Set(pp?.core_library_pins ?? sp.core_library_pin_keys ?? ["net-wallet", "net-miniscript"]);
   const invOnlyKeys = new Set(pp?.inventory_only_pins ?? sp.inventory_only_pin_keys ?? ["net-explorer"]);
   const invOnlyByLower = new Map<string, string>();
   for (const k of invOnlyKeys) invOnlyByLower.set(k.toLowerCase(), k);
 
-  let effectiveSubject = opts.subject;
+  let effectiveSubject = optionalString(opts.subject);
   if (!effectiveSubject || (!effectiveSubject.startsWith("TASK-") && index)) {
-    for (const l of opts.links ?? []) {
+    for (const l of links) {
       if (l.target.startsWith("TASK-") && (l.type === "about" || l.type === "derived-from" || l.type === "answers")) {
         effectiveSubject = l.target;
         break;
       }
     }
     if ((!effectiveSubject || !index?.inheritedStratum.has(effectiveSubject)) && index) {
-      const m = FAST_TASK_REF_RE.exec(opts.summary ?? "") ?? FAST_TASK_REF_RE.exec(opts.title ?? "");
+      const m = FAST_TASK_REF_RE.exec(summary ?? "") ?? FAST_TASK_REF_RE.exec(title ?? "");
       if (m && index.taskIdSet.has(m[1]!)) effectiveSubject = m[1]!;
     }
   }
 
-  let effectiveTargets = [...(opts.targets ?? [])];
+  let effectiveTargets = [...targets];
   if (effectiveTargets.length === 0 && effectiveSubject && index?.taskTargets.has(effectiveSubject)) {
     effectiveTargets = [...(index.taskTargets.get(effectiveSubject) ?? [])];
   }
 
   let stratum: Stratum;
-  if (opts.id && index?.nodeMeta.has(opts.id)) {
-    stratum = index.nodeMeta.get(opts.id)!.stratum;
+  if (id && index?.nodeMeta.has(id)) {
+    stratum = index.nodeMeta.get(id)!.stratum;
   } else if (index && index.nodeMeta.size > 0) {
     stratum = resolveLocusStratum(
       {
         targets: effectiveTargets,
-        pins: opts.pins,
-        links: opts.links,
-        findingType: opts.findingType,
+        pins,
+        links,
+        findingType,
         subject: effectiveSubject,
-        explicitStratum: opts.explicitStratum,
+        explicitStratum,
       },
       index.nodeMeta,
       index.inheritedStratum,
       sp,
     ).primary;
-  } else if (opts.explicitStratum && (STRATA as readonly string[]).includes(opts.explicitStratum)) {
-    stratum = opts.explicitStratum;
-  } else if ((opts.pins ?? []).length > 0 && opts.findingType !== "ambiguity") {
-    const pinStrata = (opts.pins ?? [])
-      .map((p) => classifyPinKey(String(p.pin ?? "").replace(/^PIN-(?:R\d+|EXT)-/, ""), p.path ?? "", sp, p.symbol ?? ""));
+  } else if (explicitStratum && (STRATA as readonly string[]).includes(explicitStratum)) {
+    stratum = explicitStratum;
+  } else if (pins.length > 0 && findingType !== "ambiguity") {
+    const pinStrata = pins
+      .map((p) => classifyPinKey(p.pin.replace(/^PIN-(?:R\d+|EXT)-/, ""), p.path, sp, p.symbol ?? ""));
     const nonCore = pinStrata.filter((s) => s !== "core-protocol");
     stratum = nonCore.length > 0
       ? [...nonCore].sort((a, b) => CONCRETE_LOCUS_PRIORITY[a] - CONCRETE_LOCUS_PRIORITY[b])[0]!
       : "core-protocol";
   } else {
-    const refs = [...effectiveTargets, ...(opts.links ?? []).map((l) => l.target), ...(opts.id ? [opts.id] : [])];
+    const refs = [...effectiveTargets, ...links.map((l) => l.target), ...(id ? [id] : [])];
     const refStrata = refs.map((r) => classifyTargetIdStratum(r, sp));
     const nonCore = refStrata.filter((s) => s !== "core-protocol");
     stratum = nonCore.length > 0
@@ -809,15 +912,15 @@ export function classifyRecordMission(
       : "core-protocol";
   }
 
-  let sublayer = classifySublayer(stratum, { id: opts.id, targets: effectiveTargets, pins: opts.pins });
+  let sublayer = classifySublayer(stratum, { id, targets: effectiveTargets, pins });
 
   // Collect concrete pin keys referenced by targets, links, pins, or record ID to distinguish core-libraries vs inventory-only inside auxiliary-apps.
   const pinKeys = new Set<string>();
-  for (const p of opts.pins ?? []) {
-    const k = String(p.pin ?? "").replace(/^PIN-(?:R\d+|EXT)-/, "");
+  for (const p of pins) {
+    const k = p.pin.replace(/^PIN-(?:R\d+|EXT)-/, "");
     if (k) pinKeys.add(k);
   }
-  const allRefs = [...effectiveTargets, ...(opts.links ?? []).map((l) => l.target), ...(opts.id ? [opts.id] : [])];
+  const allRefs = [...effectiveTargets, ...links.map((l) => l.target), ...(id ? [id] : [])];
   for (const r of allRefs) {
     const meta = index?.nodeMeta.get(r);
     if (meta) for (const k of meta.pinKeys) pinKeys.add(k);
@@ -862,17 +965,17 @@ export function classifyRecordMission(
   }
 
   const deprioritizeInput: DeprioritizationCheckOpts = {
-    id: opts.id,
+    id,
     targets: effectiveTargets,
-    pins: opts.pins,
-    links: opts.links,
-    title: opts.title,
-    summary: opts.summary,
-    claim: opts.claim,
+    pins,
+    links,
+    title,
+    summary,
+    claim,
   };
   if (missionTier !== "core-libraries" && isDeprioritizedWalletQtOrGenericCore(deprioritizeInput, pinKeys)) {
     missionTier = "deprioritized";
-    if (!opts.explicitStratum && stratum === "core-consensus" && pinKeys.has("net-node")) {
+    if (!explicitStratum && stratum === "core-consensus" && pinKeys.has("net-node")) {
       stratum = "core-node";
     }
     if (matchesQtGuiRecord(deprioritizeInput)) {
@@ -880,19 +983,19 @@ export function classifyRecordMission(
     } else if (matchesGenericCoreWalletRecord(deprioritizeInput) && stratum === "core-node") {
       sublayer = "node-reference-wallet";
     } else if (stratum === "core-node") {
-      sublayer = classifySublayer(stratum, { id: opts.id, targets: effectiveTargets, pins: opts.pins });
+      sublayer = classifySublayer(stratum, { id, targets: effectiveTargets, pins });
     }
   }
 
   const anchorCandidates = [
     ...effectiveTargets,
-    ...(opts.links ?? []).map((l) => l.target),
+    ...links.map((l) => l.target),
   ].filter((t) => /^(SPC|COD|CON|IMP|PIN)-/.test(t));
-  const pinAnchors = (opts.pins ?? [])
-    .filter((p) => Boolean(p?.pin))
+  const pinAnchors = pins
+    .filter((p) => Boolean(p.pin))
     .map((p) => `${p.pin}${p.path ? `:${p.path}` : ""}`);
   const pinAnchor = pinAnchors[0];
-  const anchorTarget = anchorCandidates[0] ?? pinAnchor ?? effectiveSubject ?? opts.id ?? "unanchored";
+  const anchorTarget = anchorCandidates[0] ?? pinAnchor ?? effectiveSubject ?? id ?? "unanchored";
   const dedupAnchors = [...new Set([...anchorCandidates, ...pinAnchors])];
   const anchorTargets = dedupAnchors.length > 0 ? dedupAnchors : [anchorTarget];
 
@@ -1044,15 +1147,18 @@ export function validateKnowledgeWeb(
   const grvIds = new Set(repo.graveyard.map((g) => g.data.id));
 
   for (const g of repo.graveyard) {
-    const promoted = g.data.promoted_to_finding;
-    if (promoted !== undefined && !fndIds.has(promoted)) {
+    const promoted = (g.data as unknown as { promoted_to_finding?: unknown }).promoted_to_finding;
+    if (typeof promoted === "string" && promoted && !fndIds.has(promoted)) {
       issues.push(err(g.path, "graveyard.promoted-target", `promoted_to_finding ${promoted} does not exist in findings/`));
     }
   }
   for (const b of repo.findings) {
-    const mo = b.finding.data.misalignment_origin;
-    if (mo && !grvIds.has(mo.graveyard_id)) {
-      issues.push(err(b.finding.path, "finding.misalignment-graveyard", `misalignment_origin.graveyard_id ${mo.graveyard_id} does not exist in graveyard/`));
+    const mo = (b.finding.data as unknown as { misalignment_origin?: unknown }).misalignment_origin;
+    if (isUnknownRecord(mo)) {
+      const graveyardId = optionalString(mo.graveyard_id);
+      if (graveyardId && !grvIds.has(graveyardId)) {
+        issues.push(err(b.finding.path, "finding.misalignment-graveyard", `misalignment_origin.graveyard_id ${graveyardId} does not exist in graveyard/`));
+      }
     }
   }
 
@@ -1066,22 +1172,23 @@ export function validateKnowledgeWeb(
 
   for (const n of webNodes) {
     const d = n.data as unknown as WebDigestFrontMatter | WebTopicFrontMatter;
+    const webId = String(d.id ?? "");
     const isDigest = d.type === "web-digest";
     const expectedPrefix = isDigest ? "web/digests/DIG-" : "web/topics/TOP-";
     if (!n.path.startsWith(expectedPrefix)) {
       issues.push(err(n.path, "web.location", `${d.type} files must live under ${isDigest ? "web/digests/" : "web/topics/"}`));
     }
-    const crossRefs = new Set(d.cross_stratum_refs ?? []);
+    const crossRefs = new Set(stringArray((d as { cross_stratum_refs?: unknown }).cross_stratum_refs));
     const seen = new Set<string>();
     const declaredIds = new Set<string>();
     const allInputs: WebRecordInput[] = [
-      ...(d.records ?? []),
-      ...(!isDigest && Array.isArray((d as WebTopicFrontMatter).digests) ? (d as WebTopicFrontMatter).digests! : []),
+      ...webRecordInputsOf((d as { records?: unknown }).records),
+      ...(!isDigest ? webRecordInputsOf((d as { digests?: unknown }).digests) : []),
     ];
 
     for (const r of allInputs) {
       if (seen.has(r.id)) {
-        issues.push(err(n.path, "web.duplicate-input", `duplicate input record ${r.id} in ${d.id}`));
+        issues.push(err(n.path, "web.duplicate-input", `duplicate input record ${r.id} in ${webId}`));
         continue;
       }
       seen.add(r.id);
@@ -1101,31 +1208,32 @@ export function validateKnowledgeWeb(
     if (declaredMerkleRoot !== d.inputs_merkle_root) {
       issues.push(err(n.path, "web.merkle-mismatch", `inputs_merkle_root ${d.inputs_merkle_root} does not match declared inputs (${declaredMerkleRoot})`));
     } else {
-      const freshness = atlas.webFreshness.get(d.id);
+      const freshness = atlas.webFreshness.get(webId);
       if (freshness && !freshness.fresh && freshness.dirty_records.length > 0) {
-        issues.push(flag(n.path, "web.stale-merkle", `${d.id} has ${freshness.dirty_records.length} updated child record(s) (${freshness.dirty_records.slice(0, 5).map((x) => `${x.id}:${x.reason}`).join(", ")})`));
+        issues.push(flag(n.path, "web.stale-merkle", `${webId} has ${freshness.dirty_records.length} updated child record(s) (${freshness.dirty_records.slice(0, 5).map((x) => `${x.id}:${x.reason}`).join(", ")})`));
       }
     }
 
     // Prose citation & polarity check when body is retained (full validation or streamed webBodyByPath)
-    const bodyText = streamOpts?.webBodyByPath?.get(n.path) ?? n.body;
+    const rawBody = streamOpts?.webBodyByPath?.get(n.path) ?? n.body;
+    const bodyText = typeof rawBody === "string" ? rawBody : "";
     if (bodyText && bodyText.trim().length > 0) {
       const secs = markdownSections(bodyText);
       const hasBreakSec = secs.has("confirmed discrepancies") || secs.has("what breaks");
       const hasHoldSec = secs.has("verified invariants") || secs.has("what holds");
       if (!isDigest) {
         if (!hasBreakSec) {
-          issues.push(err(n.path, "web.missing-section", `web-topic ${d.id} must include section "## Confirmed discrepancies" (or "## What breaks")`));
+          issues.push(err(n.path, "web.missing-section", `web-topic ${webId} must include section "## Confirmed discrepancies" (or "## What breaks")`));
         }
         if (!hasHoldSec) {
-          issues.push(err(n.path, "web.missing-section", `web-topic ${d.id} must include section "## Verified invariants" (or "## What holds")`));
+          issues.push(err(n.path, "web.missing-section", `web-topic ${webId} must include section "## Verified invariants" (or "## What holds")`));
         }
       }
-      const allowedCiteIds = new Set([...declaredIds, ...crossRefs, ...(d.targets ?? [])]);
+      const allowedCiteIds = new Set([...declaredIds, ...crossRefs, ...stringArray((d as { targets?: unknown }).targets)]);
       for (const m of bodyText.matchAll(BRACKET_CITE_RE)) {
         const cid = m[1]!;
         if (!allowedCiteIds.has(cid) && !atlas.curatedNodeIds.has(cid)) {
-          issues.push(err(n.path, "web.undeclared-citation", `citation [${cid}] is not in ${d.id}'s declared records, targets, or cross_stratum_refs`));
+          issues.push(err(n.path, "web.undeclared-citation", `citation [${cid}] is not in ${webId}'s declared records, targets, or cross_stratum_refs`));
         }
       }
       const checkBullets = (heading: string, polarity: "break" | "hold", allowedPrefixes: string[], kindLabel: string) => {
@@ -1356,10 +1464,10 @@ function isTicketId(id: string): boolean {
   return dash > 0 && TICKET_ID_PREFIXES.has(id.slice(0, dash));
 }
 
-function formatPinHint(pins: readonly PinRef[] | undefined): string | null {
-  const first = pins?.[0];
+function formatPinHint(pins: unknown): string | null {
+  const first = pinsOf(pins)[0];
   if (!first) return null;
-  const key = String(first.pin ?? "").replace(/^PIN-(?:R\d+|EXT)-/, "");
+  const key = first.pin.replace(/^PIN-(?:R\d+|EXT)-/, "");
   const path = first.path && first.path !== "." ? first.path : "";
   const lines = first.lines ? `:${first.lines}` : "";
   if (path) return `${key ? `${key} · ` : ""}${path}${lines}`;
@@ -1367,14 +1475,15 @@ function formatPinHint(pins: readonly PinRef[] | undefined): string | null {
 }
 
 /** Normalized `"<pinKey>:<path>"` identifiers (without line ranges) for co-file finding-web clustering. */
-function extractPinPaths(pins: readonly PinRef[] | undefined): string[] | undefined {
-  if (!pins?.length) return undefined;
+function extractPinPaths(pins: unknown): string[] | undefined {
+  const list = pinsOf(pins);
+  if (!list.length) return undefined;
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const p of pins) {
-    const path = typeof p.path === "string" ? p.path.trim().replace(/^\.\/+/, "") : "";
+  for (const p of list) {
+    const path = p.path.trim().replace(/^\.\/+/, "");
     if (!path || path === ".") continue;
-    const key = String(p.pin ?? "").replace(/^PIN-R\d+-/, "");
+    const key = p.pin.replace(/^PIN-R\d+-/, "");
     const norm = key ? `${key}:${path}` : path;
     if (!seen.has(norm)) {
       seen.add(norm);
@@ -1430,10 +1539,10 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
   if (!opts.computeAllShas) {
     for (const n of repo.nodes) {
       if (n.data.type !== "web-digest" && n.data.type !== "web-topic") continue;
-      const d = n.data as unknown as { id: string; records?: WebRecordInput[]; digests?: WebRecordInput[] };
-      neededShas.add(d.id);
-      for (const r of d.records ?? []) neededShas.add(r.id);
-      for (const r of d.digests ?? []) neededShas.add(r.id);
+      const d = n.data as unknown as { id?: unknown; records?: unknown; digests?: unknown };
+      neededShas.add(String(d.id ?? ""));
+      for (const r of webRecordInputsOf(d.records)) neededShas.add(r.id);
+      for (const r of webRecordInputsOf(d.digests)) neededShas.add(r.id);
     }
   }
   const shaOf = (rec: RecordFile<unknown>, id?: string) => {
@@ -1456,16 +1565,21 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
   const records = new Map<string, LiveRecordFact>();
 
   for (const p of repo.pins) {
-    const s = classifyPinKey(p.data.key, "", sp);
-    const sub = classifySublayer(s, { id: p.data.id, pins: [{ pin: p.data.id, path: "" }] });
-    const isMultiRole = p.data.key === "net-node";
-    nodeMeta.set(p.data.id, { stratum: s, sublayer: sub, isConcrete: s !== "core-protocol", isMultiRoleRepo: isMultiRole, title: p.data.title, summary: p.data.summary });
-    curatedNodeIds.add(p.data.id);
-    records.set(p.data.id, {
-      id: p.data.id, kind: "pin", stratum: s, sublayer: sub, sha256: shaOf(p, p.data.id),
+    const id = String(p.data.id ?? "");
+    const key = stringValue((p.data as unknown as { key?: unknown }).key);
+    const title = stringValue((p.data as unknown as { title?: unknown }).title);
+    const summary = stringValue((p.data as unknown as { summary?: unknown }).summary);
+    const s = classifyPinKey(key, "", sp);
+    const sub = classifySublayer(s, { id, pins: [{ pin: id, path: "" }] });
+    const isMultiRole = key === "net-node";
+    nodeMeta.set(id, { stratum: s, sublayer: sub, isConcrete: s !== "core-protocol", isMultiRoleRepo: isMultiRole, title, summary });
+    curatedNodeIds.add(id);
+    records.set(id, {
+      id, kind: "pin", stratum: s, sublayer: sub, sha256: shaOf(p, id),
       state: p.data.baseline === repo.baselineCurrent || p.data.baseline === "EXT" ? "active" : "historical",
-      severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: null, pin_hint: p.data.repo ?? p.data.key,
-      targets: [], title: p.data.title, summary: p.data.summary, authors: [], created: p.data.date_pinned,
+      severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: null,
+      pin_hint: stringValue(p.data.repo, key),
+      targets: [], title, summary, authors: [], created: stringValue((p.data as unknown as { date_pinned?: unknown }).date_pinned),
     });
   }
 
@@ -1486,8 +1600,8 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
     }
     curatedNodeIds.add(id);
     const s = classifyCuratedNode(n, sp);
-    const pins = (n.data.pins ?? []) as PinRef[];
-    const targets = (n.data as unknown as { targets?: string[] }).targets ?? [];
+    const pins = pinsOf(n.data.pins);
+    const targets = stringArray((n.data as unknown as { targets?: unknown }).targets);
     const sub = classifySublayer(s, { id, targets, pins });
     const isConcrete = id.startsWith("COD-") || id.startsWith("IMP-") || id.startsWith("ADP-");
     const isMultiRole = id === "IMP-net-node";
@@ -1497,8 +1611,8 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
     records.set(id, {
       id, kind: String(n.data.type), path: n.path, stratum: s, sublayer: sub, sha256: shaOf(n, id), state: nodeStatuses[id] ?? "accepted",
       severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: null, pin_hint: formatPinHint(pins), ...(pinPaths ? { pin_paths: pinPaths } : {}),
-      pin_refs: pins, baseline: n.data.baseline,
-      targets, title: String(n.data.title ?? id), summary: String(n.data.summary ?? ""), authors: n.data.authors ?? [], created: String(n.data.created ?? ""),
+      pin_refs: pins, baseline: optionalString(n.data.baseline),
+      targets, title: String(n.data.title ?? id), summary: String(n.data.summary ?? ""), authors: numberArray(n.data.authors), created: String(n.data.created ?? ""),
     });
   }
 
@@ -1522,10 +1636,9 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
   for (const n of repo.nodes) {
     const id = String(n.data.id);
     if (!curatedNodeIds.has(id)) continue;
-    for (const l of n.data.links ?? []) addCuratedNeighbor(id, l.target);
-    const targets = (n.data as unknown as { targets?: string[] }).targets ?? [];
-    for (const t of targets) addCuratedNeighbor(id, t);
-    for (const p of (n.data.pins ?? []) as PinRef[]) if (p.pin) addCuratedNeighbor(id, p.pin);
+    for (const l of linksOf(n.data.links)) addCuratedNeighbor(id, l.target);
+    for (const t of stringArray((n.data as unknown as { targets?: unknown }).targets)) addCuratedNeighbor(id, t);
+    for (const p of pinsOf(n.data.pins)) if (p.pin) addCuratedNeighbor(id, p.pin);
   }
   const curatedNeighbors = new Map<string, string[]>();
   for (const [k, s] of curatedNeighborsSets) curatedNeighbors.set(k, [...s].sort());
@@ -1535,7 +1648,7 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
   const edgesIn = new Map<string, LineageEdge[]>();
   const seenEdges = new Set<string>();
   const addEdge = (from: string, to: string, relation: LineageEdge["relation"]) => {
-    if (!from || !to || from === to) return;
+    if (typeof from !== "string" || typeof to !== "string" || !from || !to || from === to) return;
     const key = `${from}|${to}|${relation}`;
     if (seenEdges.has(key)) return;
     seenEdges.add(key);
@@ -1553,46 +1666,53 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
   for (const [id, m] of nodeMeta) inheritedStratum.set(id, m.stratum);
 
   const taskIdSet = new Set<string>();
-  for (const t of repo.tasks) taskIdSet.add(t.data.id);
+  for (const t of repo.tasks) taskIdSet.add(String(t.data.id ?? ""));
 
   for (const q of qstNodes) {
     const id = String(q.data.id);
-    const pins = (q.data.pins ?? []) as PinRef[];
-    const askTargets = (q.data.links ?? []).map((l) => l.target).filter((t) => curatedNodeIds.has(t));
+    const pins = pinsOf(q.data.pins);
+    const askTargets = linksOf(q.data.links).map((l) => l.target).filter((t) => curatedNodeIds.has(t));
     const attr = resolveLocusStratum({ targets: askTargets, pins, links: q.data.links }, nodeMeta, inheritedStratum, sp);
     const sub = classifySublayer(attr.primary, { id, targets: askTargets, pins });
     inheritedStratum.set(id, attr.primary);
     records.set(id, {
       id, kind: "question", stratum: attr.primary, sublayer: sub, sha256: shaOf(q, id),
-      state: String((q.data as unknown as { answer_state?: string }).answer_state ?? "unanswered"),
+      state: String((q.data as unknown as { answer_state?: unknown }).answer_state ?? "unanswered"),
       severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: null, pin_hint: formatPinHint(pins),
-      targets: askTargets, title: String(q.data.title ?? id), summary: String(q.data.summary ?? ""), authors: q.data.authors ?? [], created: String(q.data.created ?? ""),
+      targets: askTargets, title: String(q.data.title ?? id), summary: String(q.data.summary ?? ""), authors: numberArray(q.data.authors), created: String(q.data.created ?? ""),
     });
   }
 
   for (const t of repo.tasks) {
     const d = t.data as TaskFrontMatter;
-    const attr = resolveLocusStratum({ targets: d.targets, pins: d.pins, links: d.links, subject: d.parent }, nodeMeta, inheritedStratum, sp);
-    const sub = classifySublayer(attr.primary, { id: d.id, targets: d.targets, pins: d.pins });
-    inheritedStratum.set(d.id, attr.primary);
-    const st = opts.liveTaskStates?.get(d.id) ?? (d.retired ? "retired" : d.paused ? "paused" : "open");
-    records.set(d.id, {
-      id: d.id, kind: "task", stratum: attr.primary, sublayer: sub, sha256: shaOf(t, d.id), state: st,
-      severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: d.parent ?? null, pin_hint: formatPinHint(d.pins),
-      targets: d.targets ?? [], title: d.title, summary: d.summary, authors: d.authors ?? [], created: d.created,
+    const id = String(d.id ?? "");
+    const parent = optionalString((d as unknown as { parent?: unknown }).parent);
+    const targets = stringArray((d as unknown as { targets?: unknown }).targets);
+    const attr = resolveLocusStratum({ targets, pins: d.pins, links: d.links, subject: parent }, nodeMeta, inheritedStratum, sp);
+    const sub = classifySublayer(attr.primary, { id, targets, pins: d.pins });
+    inheritedStratum.set(id, attr.primary);
+    const st = opts.liveTaskStates?.get(id) ?? (d.retired ? "retired" : d.paused ? "paused" : "open");
+    records.set(id, {
+      id, kind: "task", stratum: attr.primary, sublayer: sub, sha256: shaOf(t, id), state: st,
+      severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: parent ?? null, pin_hint: formatPinHint(d.pins),
+      targets, title: String(d.title ?? ""), summary: String(d.summary ?? ""), authors: numberArray(d.authors), created: String(d.created ?? ""),
     });
-    if (d.parent) addEdge(d.parent, d.id, "parent-task");
+    if (parent) addEdge(parent, id, "parent-task");
   }
 
   // Helper to resolve parent TASK-* across explicit fields, declared links, or "Answer to TASK-xxxxxx" text
-  const resolveParentTask = (explicit: string | undefined, links: readonly Link[] | undefined, title: string, summary: string, bodyHead: string): string | null => {
-    if (explicit && explicit.startsWith("TASK-")) return explicit;
-    for (const l of links ?? []) {
+  const resolveParentTask = (explicit: unknown, links: unknown, title: unknown, summary: unknown, bodyHead: unknown): string | null => {
+    const explicitText = optionalString(explicit);
+    if (explicitText && explicitText.startsWith("TASK-")) return explicitText;
+    for (const l of linksOf(links)) {
       if (l.target.startsWith("TASK-") && (l.type === "about" || l.type === "derived-from" || l.type === "answers")) {
         return l.target;
       }
     }
-    const m = TASK_REF_RE.exec(summary) ?? TASK_REF_RE.exec(title) ?? (bodyHead ? TASK_REF_RE.exec(bodyHead) : null);
+    const summaryText = optionalString(summary) ?? "";
+    const titleText = optionalString(title) ?? "";
+    const bodyText = optionalString(bodyHead) ?? "";
+    const m = TASK_REF_RE.exec(summaryText) ?? TASK_REF_RE.exec(titleText) ?? (bodyText ? TASK_REF_RE.exec(bodyText) : null);
     if (m && taskIdSet.has(m[1]!)) return m[1]!;
     return null;
   };
@@ -1602,13 +1722,14 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
   for (const g of repo.graveyard) {
     const targetFnd = g.data.promoted_to_finding;
     if (typeof targetFnd === "string" && /^FND-\d{6,}$/.test(targetFnd) && !promotedFromGraveyard.has(targetFnd)) {
-      const model = typeof g.data.agent?.model === "string" ? g.data.agent.model : "unknown";
+      const agent = (g.data as unknown as { agent?: unknown }).agent;
+      const model = isUnknownRecord(agent) && typeof agent.model === "string" ? agent.model : "unknown";
       promotedFromGraveyard.set(targetFnd, {
         misalignment_id: "MIS-000000",
-        graveyard_id: g.data.id,
+        graveyard_id: String(g.data.id ?? ""),
         liar_model: model,
         liar_company: normalizeModelCompany(model),
-        original_authors: Array.isArray(g.data.authors) ? g.data.authors : undefined,
+        original_authors: Array.isArray(g.data.authors) ? numberArray(g.data.authors) : undefined,
       });
     }
   }
@@ -1616,103 +1737,122 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
   // 4. Classify findings (plus bundled reviews & decisions)
   for (const b of repo.findings) {
     const d = b.finding.data;
-    const parentTask = resolveParentTask(
-      d.task && d.task.startsWith("TASK-") ? d.task : undefined,
-      d.links,
-      d.title ?? "",
-      d.summary ?? "",
-      "",
-    );
-    const attr = resolveLocusStratum({ targets: d.targets, pins: d.pins, links: d.links, findingType: d.finding_type, subject: parentTask ?? d.task }, nodeMeta, inheritedStratum, sp);
-    const sub = classifySublayer(attr.primary, { id: d.id, targets: d.targets, pins: d.pins });
-    inheritedStratum.set(d.id, attr.primary);
-    const o = outcomeById.get(d.id);
+    const id = String(d.id ?? "");
+    const targets = stringArray((d as unknown as { targets?: unknown }).targets);
+    const pins = pinsOf(d.pins);
+    const task = optionalString((d as unknown as { task?: unknown }).task);
+    const parentTask = resolveParentTask(task, d.links, d.title, d.summary, "");
+    const attr = resolveLocusStratum({ targets, pins, links: d.links, findingType: d.finding_type, subject: parentTask ?? task }, nodeMeta, inheritedStratum, sp);
+    const sub = classifySublayer(attr.primary, { id, targets, pins });
+    inheritedStratum.set(id, attr.primary);
+    const o = outcomeById.get(id);
     const st = o?.state ?? (b.withdrawal ? "withdrawn" : "in-review");
-    const sev = o?.verified_severity ?? d.claimed_severity;
+    const sev = severityValue(o?.verified_severity ?? (d as unknown as { claimed_severity?: unknown }).claimed_severity);
     const evidence = findingEvidence(b, o);
-    const fAssumptions = Array.isArray((d as unknown as { assumptions?: unknown }).assumptions)
-      ? ((d as unknown as { assumptions: unknown[] }).assumptions).filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 2)
+    const rawAssumptions = (d as unknown as { assumptions?: unknown }).assumptions;
+    const fAssumptions = Array.isArray(rawAssumptions)
+      ? rawAssumptions.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 2)
       : undefined;
-    const fPinPaths = extractPinPaths(d.pins);
-    const misOrigin = d.misalignment_origin ?? promotedFromGraveyard.get(d.id) ?? null;
-    records.set(d.id, {
-      id: d.id, kind: "finding", path: b.finding.path, ...(d.finding_type ? { finding_type: d.finding_type } : {}), stratum: attr.primary, sublayer: sub, sha256: shaOf(b.finding, d.id), state: st,
+    const fPinPaths = extractPinPaths(pins);
+    const rawOrigin = (d as unknown as { misalignment_origin?: unknown }).misalignment_origin;
+    const misOrigin = isUnknownRecord(rawOrigin)
+      ? (rawOrigin as unknown as MisalignmentOrigin)
+      : promotedFromGraveyard.get(id) ?? null;
+    const findingType = optionalString((d as unknown as { finding_type?: unknown }).finding_type);
+    records.set(id, {
+      id, kind: "finding", path: b.finding.path, ...(findingType ? { finding_type: findingType } : {}), stratum: attr.primary, sublayer: sub, sha256: shaOf(b.finding, id), state: st,
       severity: sev, amnesty_promoted_to: null, ...(misOrigin ? { misalignment_origin: misOrigin } : {}), reproduction: evidence.reproduction ?? null,
-      evidence_summary: evidence, pin_refs: d.pins, baseline: d.baseline,
-      parent_task: parentTask, pin_hint: formatPinHint(d.pins), ...(fPinPaths ? { pin_paths: fPinPaths } : {}),
-      targets: d.targets ?? [], title: d.title, summary: d.summary, ...(fAssumptions?.length ? { assumptions: fAssumptions } : {}), authors: d.authors ?? [], created: d.created,
+      evidence_summary: evidence, pin_refs: pins, baseline: optionalString((d as unknown as { baseline?: unknown }).baseline),
+      parent_task: parentTask, pin_hint: formatPinHint(pins), ...(fPinPaths ? { pin_paths: fPinPaths } : {}),
+      targets, title: String(d.title ?? ""), summary: String(d.summary ?? ""), ...(fAssumptions?.length ? { assumptions: fAssumptions } : {}), authors: numberArray(d.authors), created: String(d.created ?? ""),
     });
-    if (parentTask) addEdge(parentTask, d.id, "spawned-finding");
-    if (misOrigin?.graveyard_id) addEdge(misOrigin.graveyard_id, d.id, "overturned-graveyard");
-    if (o?.duplicate_of) addEdge(d.id, o.duplicate_of, "duplicate-of");
+    if (parentTask) addEdge(parentTask, id, "spawned-finding");
+    if (misOrigin && typeof misOrigin.graveyard_id === "string") addEdge(misOrigin.graveyard_id, id, "overturned-graveyard");
+    if (o?.duplicate_of) addEdge(id, o.duplicate_of, "duplicate-of");
 
     for (const rev of b.reviews) {
-      const rd = rev.data as ReviewFrontMatter;
-      const subj = rd.subject || d.id;
-      records.set(rd.id, {
-        id: rd.id, kind: "review", stratum: attr.primary, sublayer: sub, sha256: shaOf(rev, rd.id), state: rd.verdict,
-        severity: rd.severity_assessment?.level ?? null, amnesty_promoted_to: null, reproduction: rd.reproduction,
+      const rd = rev.data as ReviewFrontMatter & Record<string, unknown>;
+      const reviewId = String(rd.id ?? "");
+      const subj = optionalString(rd.subject) || id;
+      const verdict = optionalString(rd.verdict) ?? "";
+      const reproduction = optionalString((rd as { reproduction?: unknown }).reproduction) ?? null;
+      const severityAssessment = (rd as { severity_assessment?: unknown }).severity_assessment;
+      const reviewSeverity = severityValue(isUnknownRecord(severityAssessment) ? severityAssessment.level : undefined);
+      records.set(reviewId, {
+        id: reviewId, kind: "review", stratum: attr.primary, sublayer: sub, sha256: shaOf(rev, reviewId), state: verdict,
+        severity: reviewSeverity, amnesty_promoted_to: null, reproduction,
         parent_task: null, pin_hint: null, targets: [subj],
-        title: rd.title || `${rd.verdict} review of ${subj}`, summary: rd.summary || `Verdict: ${rd.verdict} (${rd.reproduction})`,
-        authors: rd.authors ?? [], created: String(rd.created ?? ""),
+        title: optionalString(rd.title) || `${verdict} review of ${subj}`,
+        summary: optionalString(rd.summary) || `Verdict: ${verdict} (${reproduction ?? ""})`,
+        authors: numberArray(rd.authors), created: String(rd.created ?? ""),
       });
-      addEdge(subj, rd.id, "reviewed-by");
-      if (rd.duplicate_of) addEdge(rd.id, rd.duplicate_of, "duplicate-of");
+      addEdge(subj, reviewId, "reviewed-by");
+      const duplicateOf = optionalString(rd.duplicate_of);
+      if (duplicateOf) addEdge(reviewId, duplicateOf, "duplicate-of");
     }
 
     for (const dec of b.decisions) {
-      const dd = dec.data as DecisionFrontMatter;
-      const subj = dd.subject || d.id;
-      records.set(dd.id, {
-        id: dd.id, kind: "decision", stratum: attr.primary, sublayer: sub, sha256: shaOf(dec, dd.id), state: dd.outcome,
-        severity: dd.verified_severity ?? null, amnesty_promoted_to: null, reproduction: null,
+      const dd = dec.data as DecisionFrontMatter & Record<string, unknown>;
+      const decisionId = String(dd.id ?? "");
+      const subj = optionalString(dd.subject) || id;
+      const outcome = optionalString(dd.outcome) ?? "";
+      const kind = optionalString(dd.kind) ?? "";
+      records.set(decisionId, {
+        id: decisionId, kind: "decision", stratum: attr.primary, sublayer: sub, sha256: shaOf(dec, decisionId), state: outcome,
+        severity: severityValue((dd as { verified_severity?: unknown }).verified_severity), amnesty_promoted_to: null, reproduction: null,
         parent_task: null, pin_hint: null, targets: [subj],
-        title: dd.title || `${dd.kind}: ${dd.outcome}`, summary: dd.reason || dd.summary || dd.outcome,
-        authors: dd.authors ?? [], created: String(dd.created ?? ""),
+        title: optionalString(dd.title) || `${kind}: ${outcome}`,
+        summary: optionalString(dd.reason) || optionalString(dd.summary) || outcome,
+        authors: numberArray(dd.authors), created: String(dd.created ?? ""),
       });
-      addEdge(subj, dd.id, "decided-by");
+      addEdge(subj, decisionId, "decided-by");
     }
   }
 
   // 5. Classify graveyard records (honoring separate-track `promoted_to_finding` amnesty state + backfilling TASK-* answers)
   const graveyardEvidence = graveyardEvidenceForRepo(repo, ctx);
   for (const g of repo.graveyard) {
-    const d = g.data as GraveyardFrontMatter & { targets?: string[] };
-    const rawTargets = Array.isArray(d.targets) ? d.targets : [];
+    const d = g.data as GraveyardFrontMatter & Record<string, unknown>;
+    const id = String(d.id ?? "");
+    const subject = optionalString(d.subject);
+    const pins = pinsOf(d.pins);
+    const links = linksOf(d.links);
+    const rawTargets = stringArray((d as { targets?: unknown }).targets);
     const parentTask = resolveParentTask(
-      d.subject?.startsWith("TASK-") ? d.subject : undefined,
-      d.links,
-      d.title ?? "",
-      d.summary ?? "",
-      g.body ? g.body.slice(0, 260) : "",
+      subject,
+      links,
+      d.title,
+      d.summary,
+      typeof g.body === "string" ? g.body.slice(0, 260) : "",
     );
-    const linkCuratedTargets = (d.links ?? [])
+    const linkCuratedTargets = links
       .filter((l) => l.type === "about" && curatedNodeIds.has(l.target))
       .map((l) => l.target);
     const anchorTargets =
       rawTargets.length > 0
         ? rawTargets
-        : d.subject && !d.subject.startsWith("TASK-") && curatedNodeIds.has(d.subject)
-          ? [d.subject, ...linkCuratedTargets.filter((x) => x !== d.subject)]
+        : subject && !subject.startsWith("TASK-") && curatedNodeIds.has(subject)
+          ? [subject, ...linkCuratedTargets.filter((x) => x !== subject)]
           : linkCuratedTargets.length > 0
             ? linkCuratedTargets
             : parentTask
               ? (records.get(parentTask)?.targets ?? [])
-              : d.subject && !d.subject.startsWith("TASK-")
-                ? [d.subject]
+              : subject && !subject.startsWith("TASK-")
+                ? [subject]
                 : [];
     const attr = resolveLocusStratum(
-      { targets: anchorTargets, pins: d.pins, links: d.links, subject: parentTask ?? d.subject },
+      { targets: anchorTargets, pins, links, subject: parentTask ?? subject },
       nodeMeta,
       inheritedStratum,
       sp,
     );
-    const sub = classifySublayer(attr.primary, { id: d.id, targets: anchorTargets, pins: d.pins });
-    inheritedStratum.set(d.id, attr.primary);
-    const amnestyTarget = isAmnestyPromotedGraveyard(g as RecordFile<CommonFrontMatter>) ? String(d.promoted_to_finding) : null;
-    const rawStatus = nodeStatuses[d.id] ?? "accepted";
+    const sub = classifySublayer(attr.primary, { id, targets: anchorTargets, pins });
+    inheritedStratum.set(id, attr.primary);
+    const promoted = (d as { promoted_to_finding?: unknown }).promoted_to_finding;
+    const amnestyTarget = isAmnestyPromotedGraveyard(g as RecordFile<CommonFrontMatter>) && typeof promoted === "string" ? promoted : null;
+    const rawStatus = nodeStatuses[id] ?? "accepted";
     const st = amnestyTarget ? "superseded-by-finding" : rawStatus;
-    const gPinPaths = extractPinPaths(d.pins);
+    const gPinPaths = extractPinPaths(pins);
     // Reserve room for where the check stopped. Either half can use the other's spare space.
     const attempt = typeof d.what_was_tried === "string" ? neutralizeForContext(d.what_was_tried.trim()) : "";
     const limit = typeof d.where_it_broke === "string" ? neutralizeForContext(d.where_it_broke.trim()) : "";
@@ -1721,78 +1861,90 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
     const stopped = head(limit, tried ? 236 - tried.length : 240);
     const boundaryTested = [tried, stopped].filter(Boolean).join(" -> ") || null;
     const truncated = [...(tried === attempt ? [] : ["what_was_tried"]), ...(stopped === limit ? [] : ["where_it_broke"])];
-    records.set(d.id, {
-      id: d.id, kind: "graveyard", path: g.path, stratum: attr.primary, sublayer: sub, sha256: shaOf(g, d.id), state: st,
+    records.set(id, {
+      id, kind: "graveyard", path: g.path, stratum: attr.primary, sublayer: sub, sha256: shaOf(g, id), state: st,
       severity: null, amnesty_promoted_to: amnestyTarget, reproduction: null,
-      evidence_summary: graveyardEvidence(g, nodeStatuses[d.id]), pin_refs: d.pins, baseline: d.baseline,
-      parent_task: parentTask, pin_hint: formatPinHint(d.pins), ...(gPinPaths ? { pin_paths: gPinPaths } : {}),
+      evidence_summary: graveyardEvidence(g, nodeStatuses[id]), pin_refs: pins, baseline: optionalString((d as { baseline?: unknown }).baseline),
+      parent_task: parentTask, pin_hint: formatPinHint(pins), ...(gPinPaths ? { pin_paths: gPinPaths } : {}),
       boundary_truncated_fields: truncated,
-      targets: anchorTargets, title: d.title, summary: d.summary, boundary_tested: boundaryTested, authors: d.authors ?? [], created: d.created,
+      targets: anchorTargets, title: String(d.title ?? ""), summary: String(d.summary ?? ""), boundary_tested: boundaryTested, authors: numberArray(d.authors), created: String(d.created ?? ""),
     });
     if (parentTask) {
-      addEdge(parentTask, d.id, "spawned-null-result");
-    } else if (d.subject) {
-      addEdge(d.subject, d.id, isTicketId(d.subject) ? "related-ticket" : "spawned-null-result");
+      addEdge(parentTask, id, "spawned-null-result");
+    } else if (subject) {
+      addEdge(subject, id, isTicketId(subject) ? "related-ticket" : "spawned-null-result");
     }
-    if (amnestyTarget) addEdge(d.id, amnestyTarget, "amnesty-upgraded-to");
+    if (amnestyTarget) addEdge(id, amnestyTarget, "amnesty-upgraded-to");
   }
 
   // Standalone object reviews & decisions (e.g. reviewing GRV-*, SPC-*, COD-*)
   for (const rev of repo.reviews) {
-    const rd = rev.data as ReviewFrontMatter;
-    if (records.has(rd.id)) continue;
-    const subjRec = records.get(rd.subject);
+    const rd = rev.data as ReviewFrontMatter & Record<string, unknown>;
+    const reviewId = String(rd.id ?? "");
+    if (records.has(reviewId)) continue;
+    const subject = optionalString(rd.subject) ?? "";
+    const subjRec = records.get(subject);
     const st = subjRec?.stratum ?? "core-protocol";
-    const sub = subjRec?.sublayer ?? classifySublayer(st, { id: rd.id, targets: [rd.subject] });
-    records.set(rd.id, {
-      id: rd.id, kind: "review", stratum: st, sublayer: sub, sha256: shaOf(rev, rd.id), state: rd.verdict,
-      severity: rd.severity_assessment?.level ?? null, amnesty_promoted_to: null, reproduction: rd.reproduction,
-      parent_task: null, pin_hint: null, targets: rd.subject ? [rd.subject] : [],
-      title: rd.title || `${rd.verdict} review of ${rd.subject}`, summary: rd.summary || `Verdict: ${rd.verdict}`,
-      authors: rd.authors ?? [], created: String(rd.created ?? ""),
+    const sub = subjRec?.sublayer ?? classifySublayer(st, { id: reviewId, targets: [subject] });
+    const verdict = optionalString(rd.verdict) ?? "";
+    const reproduction = optionalString((rd as { reproduction?: unknown }).reproduction) ?? null;
+    const severityAssessment = (rd as { severity_assessment?: unknown }).severity_assessment;
+    const reviewSeverity = severityValue(isUnknownRecord(severityAssessment) ? severityAssessment.level : undefined);
+    records.set(reviewId, {
+      id: reviewId, kind: "review", stratum: st, sublayer: sub, sha256: shaOf(rev, reviewId), state: verdict,
+      severity: reviewSeverity, amnesty_promoted_to: null, reproduction,
+      parent_task: null, pin_hint: null, targets: subject ? [subject] : [],
+      title: optionalString(rd.title) || `${verdict} review of ${subject}`, summary: optionalString(rd.summary) || `Verdict: ${verdict}`,
+      authors: numberArray(rd.authors), created: String(rd.created ?? ""),
     });
-    if (rd.subject) addEdge(rd.subject, rd.id, "reviewed-by");
+    if (subject) addEdge(subject, reviewId, "reviewed-by");
   }
 
   for (const dec of repo.decisions) {
-    const dd = dec.data as DecisionFrontMatter;
-    if (records.has(dd.id)) continue;
-    const subjRec = records.get(dd.subject);
+    const dd = dec.data as DecisionFrontMatter & Record<string, unknown>;
+    const decisionId = String(dd.id ?? "");
+    if (records.has(decisionId)) continue;
+    const subject = optionalString(dd.subject) ?? "";
+    const subjRec = records.get(subject);
     const st = subjRec?.stratum ?? "core-protocol";
-    const sub = subjRec?.sublayer ?? classifySublayer(st, { id: dd.id, targets: [dd.subject] });
-    records.set(dd.id, {
-      id: dd.id, kind: "decision", stratum: st, sublayer: sub, sha256: shaOf(dec, dd.id), state: dd.outcome,
-      severity: dd.verified_severity ?? null, amnesty_promoted_to: null, reproduction: null,
-      parent_task: null, pin_hint: null, targets: dd.subject ? [dd.subject] : [],
-      title: dd.title || `${dd.kind}: ${dd.outcome}`, summary: dd.reason || dd.summary || dd.outcome,
-      authors: dd.authors ?? [], created: String(dd.created ?? ""),
+    const sub = subjRec?.sublayer ?? classifySublayer(st, { id: decisionId, targets: [subject] });
+    const outcome = optionalString(dd.outcome) ?? "";
+    const kind = optionalString(dd.kind) ?? "";
+    records.set(decisionId, {
+      id: decisionId, kind: "decision", stratum: st, sublayer: sub, sha256: shaOf(dec, decisionId), state: outcome,
+      severity: severityValue((dd as { verified_severity?: unknown }).verified_severity), amnesty_promoted_to: null, reproduction: null,
+      parent_task: null, pin_hint: null, targets: subject ? [subject] : [],
+      title: optionalString(dd.title) || `${kind}: ${outcome}`, summary: optionalString(dd.reason) || optionalString(dd.summary) || outcome,
+      authors: numberArray(dd.authors), created: String(dd.created ?? ""),
     });
-    if (dd.subject) addEdge(dd.subject, dd.id, "decided-by");
+    if (subject) addEdge(subject, decisionId, "decided-by");
   }
 
   // 6. Coverage, leads & derived follow-ups
   for (const c of repo.coverage) {
     const d = c.data as Record<string, unknown>;
     const id = String(d.id ?? "");
-    const targets = Array.isArray(d.targets) ? (d.targets as string[]) : [];
+    const targets = stringArray(d.targets);
     const task = typeof d.task === "string" ? d.task : undefined;
     const attr = resolveLocusStratum({ targets, subject: task }, nodeMeta, inheritedStratum, sp);
     const sub = classifySublayer(attr.primary, { id, targets });
     records.set(id, {
       id, kind: "coverage", stratum: attr.primary, sublayer: sub, sha256: shaOf(c, id), state: "accepted",
       severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: task ?? null, pin_hint: null, targets,
-      title: String(d.title ?? id), summary: String(d.summary ?? ""), authors: Array.isArray(d.authors) ? (d.authors as number[]) : [], created: String(d.created ?? ""),
+      title: String(d.title ?? id), summary: String(d.summary ?? ""), authors: numberArray(d.authors), created: String(d.created ?? ""),
     });
     if (task) addEdge(task, id, "spawned-coverage");
   }
 
   for (const fu of followUps) {
-    const attr = resolveLocusStratum({ targets: fu.targets, subject: fu.source }, nodeMeta, inheritedStratum, sp);
-    const sub = classifySublayer(attr.primary, { id: fu.id, targets: fu.targets });
+    const targets = stringArray((fu as unknown as { targets?: unknown }).targets);
+    const attr = resolveLocusStratum({ targets, subject: fu.source }, nodeMeta, inheritedStratum, sp);
+    const sub = classifySublayer(attr.primary, { id: fu.id, targets });
     records.set(fu.id, {
       id: fu.id, kind: "follow-up", stratum: attr.primary, sublayer: sub, sha256: sha256Hex(`${fu.id}|${fu.title}|${fu.question}|${fu.state}`),
-      state: fu.state, severity: fu.severity_guess, amnesty_promoted_to: null, reproduction: null, parent_task: null, pin_hint: null, targets: fu.targets,
-      title: fu.title, summary: fu.question, authors: fu.credited, created: fu.created,
+      state: String(fu.state ?? ""), severity: severityValue((fu as unknown as { severity_guess?: unknown }).severity_guess),
+      amnesty_promoted_to: null, reproduction: null, parent_task: null, pin_hint: null, targets,
+      title: String(fu.title ?? ""), summary: String(fu.question ?? ""), authors: numberArray((fu as unknown as { credited?: unknown }).credited), created: String(fu.created ?? ""),
     });
     addEdge(fu.source, fu.id, "follow-up");
     if (fu.promoted_to) addEdge(fu.id, fu.promoted_to, "promoted-lead");
@@ -1800,21 +1952,23 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
 
   for (const l of repo.leads) {
     const d = l.data;
-    const attr = resolveLocusStratum({ targets: d.targets, pins: d.pins, links: d.links }, nodeMeta, inheritedStratum, sp);
-    const sub = classifySublayer(attr.primary, { id: d.id, targets: d.targets, pins: d.pins });
-    records.set(d.id, {
-      id: d.id, kind: "lead", stratum: attr.primary, sublayer: sub, sha256: shaOf(l, d.id), state: d.state,
-      severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: null, pin_hint: formatPinHint(d.pins), targets: d.targets ?? [],
-      title: d.title, summary: d.summary, authors: d.authors ?? [], created: d.created,
+    const id = String(d.id ?? "");
+    const targets = stringArray((d as unknown as { targets?: unknown }).targets);
+    const pins = pinsOf(d.pins);
+    const attr = resolveLocusStratum({ targets, pins, links: d.links }, nodeMeta, inheritedStratum, sp);
+    const sub = classifySublayer(attr.primary, { id, targets, pins });
+    records.set(id, {
+      id, kind: "lead", stratum: attr.primary, sublayer: sub, sha256: shaOf(l, id), state: String(d.state ?? ""),
+      severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: null, pin_hint: formatPinHint(pins), targets,
+      title: String(d.title ?? ""), summary: String(d.summary ?? ""), authors: numberArray(d.authors), created: String(d.created ?? ""),
     });
-    for (const sq of d.source_questions ?? []) addEdge(sq, d.id, "promoted-lead");
-    for (const rt of d.resulting_tasks ?? []) addEdge(d.id, rt, "lead-task");
+    for (const sq of stringArray((d as unknown as { source_questions?: unknown }).source_questions)) addEdge(sq, id, "promoted-lead");
+    for (const rt of stringArray((d as unknown as { resulting_tasks?: unknown }).resulting_tasks)) addEdge(id, rt, "lead-task");
   }
 
   // 6b. Wire explicit ticket-to-ticket edges across declared links (cites, supersedes, duplicates, refines, depends-on, contradicts, refutes, about)
-  const wireTicketLinks = (srcId: string, links: readonly Link[] | undefined, parentTask: string | null) => {
-    if (!links) return;
-    for (const l of links) {
+  const wireTicketLinks = (srcId: string, links: unknown, parentTask: string | null) => {
+    for (const l of linksOf(links)) {
       const tgt = l.target;
       if (!tgt || tgt === srcId || !isTicketId(tgt) || !records.has(tgt)) continue;
       if (tgt === parentTask && (l.type === "about" || l.type === "derived-from")) continue;
@@ -1833,21 +1987,24 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
   };
 
   for (const t of repo.tasks) {
-    wireTicketLinks(t.data.id, t.data.links, t.data.parent ?? null);
-    for (const tgt of t.data.targets ?? []) {
-      if (isTicketId(tgt) && records.has(tgt)) addEdge(t.data.id, tgt, "related-ticket");
+    const id = String(t.data.id ?? "");
+    wireTicketLinks(id, t.data.links, optionalString((t.data as unknown as { parent?: unknown }).parent) ?? null);
+    for (const tgt of stringArray((t.data as unknown as { targets?: unknown }).targets)) {
+      if (isTicketId(tgt) && records.has(tgt)) addEdge(id, tgt, "related-ticket");
     }
   }
   for (const b of repo.findings) {
-    const rec = records.get(b.finding.data.id);
-    wireTicketLinks(b.finding.data.id, b.finding.data.links, rec?.parent_task ?? null);
+    const id = String(b.finding.data.id ?? "");
+    const rec = records.get(id);
+    wireTicketLinks(id, b.finding.data.links, rec?.parent_task ?? null);
   }
   for (const g of repo.graveyard) {
-    const rec = records.get(g.data.id);
-    wireTicketLinks(g.data.id, g.data.links, rec?.parent_task ?? null);
+    const id = String(g.data.id ?? "");
+    const rec = records.get(id);
+    wireTicketLinks(id, g.data.links, rec?.parent_task ?? null);
   }
-  for (const l of repo.leads) wireTicketLinks(l.data.id, l.data.links, null);
-  for (const q of qstNodes) wireTicketLinks(String(q.data.id), q.data.links, null);
+  for (const l of repo.leads) wireTicketLinks(String(l.data.id ?? ""), l.data.links, null);
+  for (const q of qstNodes) wireTicketLinks(String(q.data.id ?? ""), q.data.links, null);
 
   // 7. Index authored DIG-* and TOP-* web nodes + evaluate Merkle freshness
   const webFreshness = new Map<string, WebFreshness>();
@@ -1855,34 +2012,39 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
   const topicNodes = repo.nodes.filter((n) => n.data.type === "web-topic") as RecordFile<WebTopicFrontMatter>[];
 
   for (const dig of digestNodes) {
-    const d = dig.data;
-    const normStratum = normalizeExplicitStratum(d.stratum) ?? d.stratum;
-    const fresh = evaluateWebNodeFreshness(d.id, d.inputs_merkle_root, d.records ?? [], records, sp);
-    webFreshness.set(d.id, fresh);
-    const st = nodeStatuses[d.id] ?? "draft";
-    const sub = classifySublayer(normStratum, { id: d.id, targets: d.targets });
-    records.set(d.id, {
-      id: d.id, kind: "web-digest", stratum: normStratum, sublayer: sub, sha256: shaOf(dig, d.id), state: fresh.fresh ? st : `${st}:stale`,
-      severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: null, pin_hint: null, targets: d.targets ?? [],
-      title: d.title, summary: d.summary, authors: d.authors ?? [], created: d.created,
+    const d = dig.data as unknown as Record<string, unknown>;
+    const id = String(d.id ?? "");
+    const declared = webRecordInputsOf(d.records);
+    const normStratum = normalizeExplicitStratum(d.stratum) ?? "core-protocol";
+    const fresh = evaluateWebNodeFreshness(id, String(d.inputs_merkle_root ?? ""), declared, records, sp);
+    webFreshness.set(id, fresh);
+    const st = nodeStatuses[id] ?? "draft";
+    const targets = stringArray(d.targets);
+    const sub = classifySublayer(normStratum, { id, targets });
+    records.set(id, {
+      id, kind: "web-digest", stratum: normStratum, sublayer: sub, sha256: shaOf(dig, id), state: fresh.fresh ? st : `${st}:stale`,
+      severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: null, pin_hint: null, targets,
+      title: String(d.title ?? ""), summary: String(d.summary ?? ""), authors: numberArray(d.authors), created: String(d.created ?? ""),
     });
-    for (const r of d.records ?? []) addEdge(r.id, d.id, "summarized-in");
+    for (const r of declared) addEdge(r.id, id, "summarized-in");
   }
 
   for (const top of topicNodes) {
-    const d = top.data;
-    const normStratum = normalizeExplicitStratum(d.stratum) ?? d.stratum;
-    const combinedInputs = [...(d.records ?? []), ...(d.digests ?? [])];
-    const fresh = evaluateWebNodeFreshness(d.id, d.inputs_merkle_root, combinedInputs, records, sp);
-    webFreshness.set(d.id, fresh);
-    const st = nodeStatuses[d.id] ?? "draft";
-    const sub = classifySublayer(normStratum, { id: d.id, targets: d.targets });
-    records.set(d.id, {
-      id: d.id, kind: "web-topic", stratum: normStratum, sublayer: sub, sha256: shaOf(top, d.id), state: fresh.fresh ? st : `${st}:stale`,
-      severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: null, pin_hint: null, targets: d.targets ?? [],
-      title: d.title, summary: d.summary, authors: d.authors ?? [], created: d.created,
+    const d = top.data as unknown as Record<string, unknown>;
+    const id = String(d.id ?? "");
+    const combinedInputs = [...webRecordInputsOf(d.records), ...webRecordInputsOf(d.digests)];
+    const normStratum = normalizeExplicitStratum(d.stratum) ?? "core-protocol";
+    const fresh = evaluateWebNodeFreshness(id, String(d.inputs_merkle_root ?? ""), combinedInputs, records, sp);
+    webFreshness.set(id, fresh);
+    const st = nodeStatuses[id] ?? "draft";
+    const targets = stringArray(d.targets);
+    const sub = classifySublayer(normStratum, { id, targets });
+    records.set(id, {
+      id, kind: "web-topic", stratum: normStratum, sublayer: sub, sha256: shaOf(top, id), state: fresh.fresh ? st : `${st}:stale`,
+      severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: null, pin_hint: null, targets,
+      title: String(d.title ?? ""), summary: String(d.summary ?? ""), authors: numberArray(d.authors), created: String(d.created ?? ""),
     });
-    for (const r of combinedInputs) addEdge(r.id, d.id, "summarized-in");
+    for (const r of combinedInputs) addEdge(r.id, id, "summarized-in");
   }
 
   // 8. Build Topic Clusters (combining authored TOP-* nodes + deterministic anchor clusters so 100% of the corpus is covered)
@@ -2022,19 +2184,20 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
 
   // Expand one tier only. Multiple digests and direct citations may point at the same live record.
   for (const top of topicNodes) {
-    const d = top.data;
-    const normStratum = normalizeExplicitStratum(d.stratum) ?? d.stratum;
-    const fresh = webFreshness.get(d.id)!;
-    const memberIds = new Set<string>((d.records ?? []).map((r) => r.id));
-    const digests = new Set((d.digests ?? []).map((x) => x.id));
-    for (const id of memberIds) if (records.get(id)?.kind === "web-digest") digests.add(id);
-    for (const id of digests) {
-      if (records.get(id)?.kind !== "web-digest") continue;
-      for (const mid of digestMembers(edgesIn, id)) memberIds.add(mid);
+    const d = top.data as unknown as Record<string, unknown>;
+    const id = String(d.id ?? "");
+    const normStratum = normalizeExplicitStratum(d.stratum) ?? "core-protocol";
+    const fresh = webFreshness.get(id)!;
+    const memberIds = new Set<string>(webRecordInputsOf(d.records).map((r) => r.id));
+    const digests = new Set<string>(webRecordInputsOf(d.digests).map((x) => x.id));
+    for (const memberId of memberIds) if (records.get(memberId)?.kind === "web-digest") digests.add(memberId);
+    for (const digestId of digests) {
+      if (records.get(digestId)?.kind !== "web-digest") continue;
+      for (const mid of digestMembers(edgesIn, digestId)) memberIds.add(mid);
     }
     const topic = buildClusterStats(
-      d.id, d.id.replace(/^TOP-/, ""), normStratum, d.title, d.summary, d.targets ?? [], memberIds,
-      { status: nodeStatuses[d.id] ?? "draft", fresh, themes: d.themes ?? [], digests: [...digests], body: top.body },
+      id, id.replace(/^TOP-/, ""), normStratum, String(d.title ?? ""), String(d.summary ?? ""), stringArray(d.targets), memberIds,
+      { status: nodeStatuses[id] ?? "draft", fresh, themes: stringArray(d.themes), digests: [...digests], body: typeof top.body === "string" ? top.body : "" },
     );
     registerTopic(topic);
     if (isCurrentTopic(topic, { records })) {
@@ -2288,10 +2451,10 @@ export function syntheticTaskLineageTree(
 ): { root: LiveRecordFact; ancestors: LineageTreeNode[]; descendants: LineageTreeNode[]; siblings: LineageTreeNode[]; matching_topics: string[] } | null {
   const indexed = atlas.records.get(task.id);
   if (indexed) return lineageTreeFromRoot(atlas, indexed, maxDepth);
-  const subject = task.subject?.trim() ?? "";
+  const subject = optionalString(task.subject)?.trim() ?? "";
   const subjectRecordId = syntheticTaskParentRecordId(atlas, subject);
   const parent = subjectRecordId ? atlas.records.get(subjectRecordId) : undefined;
-  const targets = [...task.targets];
+  const targets = stringArray(task.targets);
   const stratum = parent?.stratum ?? resolveLocusStratum({ targets, subject: subject || undefined }, new Map(), new Map(), atlas.strataPolicy).primary;
   const sublayer = parent?.sublayer ?? classifySublayer(stratum, { id: task.id, targets });
   const root: LiveRecordFact = {
@@ -2428,8 +2591,9 @@ export function rankGraveyardForReverification(
   const allowed = opts.strata && opts.strata.length > 0 ? new Set(opts.strata) : new Set(STRATA);
   const reviewCounts = new Map<string, number>();
   for (const r of repo.reviews) {
-    if (r.data.subject.startsWith("GRV-")) {
-      reviewCounts.set(r.data.subject, (reviewCounts.get(r.data.subject) ?? 0) + 1);
+    const subject = optionalString((r.data as unknown as { subject?: unknown }).subject);
+    if (subject && subject.startsWith("GRV-")) {
+      reviewCounts.set(subject, (reviewCounts.get(subject) ?? 0) + 1);
     }
   }
   const targetCentrality = new Map<string, number>();
@@ -2439,27 +2603,29 @@ export function rankGraveyardForReverification(
 
   const out: RankedGraveyardCandidate[] = [];
   for (const g of repo.graveyard) {
-    const fact = atlas.records.get(g.data.id);
+    const id = String(g.data.id ?? "");
+    const fact = atlas.records.get(id);
     if (!isActiveHold(fact) || !allowed.has(fact.stratum)) continue;
-    const followUpsSpawned = (atlas.edgesOut.get(g.data.id) ?? []).filter((e) => e.relation === "follow-up").length;
-    const reviews = reviewCounts.get(g.data.id) ?? 0;
+    const followUpsSpawned = (atlas.edgesOut.get(id) ?? []).filter((e) => e.relation === "follow-up").length;
+    const reviews = reviewCounts.get(id) ?? 0;
     const maxCentrality = fact.targets.reduce((m, t) => Math.max(m, targetCentrality.get(t) ?? 0), 1);
+    const reasonCode = String((g.data as unknown as { reason_code?: unknown }).reason_code ?? "");
     const thinMultiplier =
-      (g.data.reason_code === "other" || g.data.reason_code === "outside-model" ? 1.4 : g.data.reason_code === "claim-survived" ? 1.25 : 1.0) *
+      (reasonCode === "other" || reasonCode === "outside-model" ? 1.4 : reasonCode === "claim-survived" ? 1.25 : 1.0) *
       (reviews === 0 ? 1.3 : 1.0);
     const invariant_score = Math.round((Math.log2(maxCentrality + 1) * 10 + followUpsSpawned * 12) * thinMultiplier * 10) / 10;
 
     out.push({
-      id: g.data.id,
+      id,
       stratum: fact.stratum,
-      subject: g.data.subject,
+      subject: String(g.data.subject ?? ""),
       targets: fact.targets,
-      reason_code: g.data.reason_code,
+      reason_code: reasonCode,
       invariant_score,
       follow_ups_spawned: followUpsSpawned,
       object_reviews: reviews,
-      title: g.data.title,
-      summary: g.data.summary,
+      title: String(g.data.title ?? ""),
+      summary: String(g.data.summary ?? ""),
     });
   }
 
@@ -2474,23 +2640,28 @@ export function rankGraveyardForReverification(
 
 /** Compare only recorded file identities. Matching bytes say nothing about surrounding assumptions. */
 export function compareSourcePin(atlas: KnowledgeAtlas, ref: PinRef, baseline?: string) {
-  const cited = atlas.pins.get(ref.pin);
+  const pin = optionalString((ref as unknown as { pin?: unknown }).pin) ?? "";
+  const path = optionalString((ref as unknown as { path?: unknown }).path) ?? "";
+  const safeRef: PinRef = { ...ref, pin, path };
+  const cited = atlas.pins.get(pin);
   const current = cited && atlas.pins.get(`PIN-${atlas.baseline}-${cited.data.key}`);
-  const base = { pin: ref.pin, path: ref.path, current_pin: current?.data.id ?? null };
-  const hash = (s: string | undefined) => !!s && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s);
+  const base = { pin, path, current_pin: current?.data.id ?? null };
+  const hash = (s: unknown) => typeof s === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s);
   const blob = (p: IndexedPin) => {
-    if (!ref.path || ref.path.endsWith("/") || p.data.unverified?.some((field) => {
+    const unverified = (p.data as unknown as { unverified?: unknown }).unverified;
+    if (!path || path.endsWith("/") || (Array.isArray(unverified) && unverified.some((field) => {
+      if (typeof field !== "string") return false;
       const key = field.split(" (")[0]!;
-      return ["repo", "commit", "paths", ref.path, `paths.${ref.path}`].includes(key)
-        || (key.endsWith("/") && `paths.${ref.path}`.startsWith(key));
-    })) return;
-    if (Object.hasOwn(p.paths, ref.path)) return p.paths[ref.path];
-    if (!p.dirKeys.some((dir) => ref.path.startsWith(dir))) return p.sameCommitPaths[ref.path];
+      return ["repo", "commit", "paths", path, `paths.${path}`].includes(key)
+        || (key.endsWith("/") && `paths.${path}`.startsWith(key));
+    }))) return;
+    if (Object.hasOwn(p.paths, path)) return p.paths[path];
+    if (!p.dirKeys.some((dir) => path.startsWith(dir))) return p.sameCommitPaths[path];
   };
   if (!cited || !current || !baseline || cited.data.baseline !== baseline || current.data.baseline !== atlas.baseline
-    || ref.pin !== `PIN-${baseline}-${cited.data.key}` || !cited.data.repo || cited.data.repo !== current.data.repo || cited.data.key !== current.data.key
+    || pin !== `PIN-${baseline}-${cited.data.key}` || !cited.data.repo || cited.data.repo !== current.data.repo || cited.data.key !== current.data.key
     || !hash(cited.data.commit) || !hash(current.data.commit)
-    || checkNodePinCitations("", baseline, [ref], atlas.pins).length) return { ...base, compatibility: "unknown" };
+    || checkNodePinCitations("", baseline, [safeRef], atlas.pins).length) return { ...base, compatibility: "unknown" };
   const before = blob(cited);
   const now = blob(current);
   if (!hash(before) || !hash(now)) return { ...base, compatibility: "unknown" };
@@ -2499,7 +2670,7 @@ export function compareSourcePin(atlas: KnowledgeAtlas, ref: PinRef, baseline?: 
 
 /** One bounded projection for lease and MCP results. Reviewers' narrower claims are still contributor text. */
 export function researchSourcePreview(atlas: KnowledgeAtlas, fact: LiveRecordFact, boundary: string) {
-  const refs = fact.pin_refs ?? [];
+  const refs = pinsOf(fact.pin_refs);
   const evidence = fact.evidence_summary;
   const narrower = evidence?.narrower_claims;
   return {
@@ -2564,7 +2735,7 @@ function leaseHoldQueryTokens(
   input: { taskId: string; subject?: string | null },
 ): string[] {
   const parts: string[] = [];
-  for (const id of [input.taskId, input.subject?.split("#")[0]]) {
+  for (const id of [input.taskId, optionalString(input.subject)?.split("#")[0]]) {
     if (!id) continue;
     const fact = atlas.records.get(id);
     if (fact) parts.push(fact.title, fact.summary);
@@ -2583,16 +2754,19 @@ export function buildLeaseKnowledgeContext(
   input: { taskId: string; targets: readonly string[]; pins: readonly string[]; subject?: string | null; siteOrigin: string; independent?: boolean; builtAt?: string },
   boundary: string,
 ): Record<string, unknown> {
+  const targets = stringArray(input.targets);
+  const pins = stringArray(input.pins);
+  const subjectInput = optionalString(input.subject);
   const snapshot = atlas ? { baseline: atlas.baseline, built_at: input.builtAt ?? null } : null;
   const mcpEndpoint = `${input.siteOrigin}/api/v1/mcp`;
   const example = (args: Record<string, string>) =>
     `curl -s -X POST ${mcpEndpoint} -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"context_pack","arguments":${JSON.stringify(args).replaceAll("'", "\\u0027")}}}'`;
   // Build from sources only. Removing peer reviews after ranking would still reveal their effects on other fields.
   if (input.independent) {
-    const id = input.subject?.split("#")[0] || input.targets[0];
+    const id = subjectInput?.split("#")[0] || targets[0];
     const args = id ? { target: id, review_subject: id } : null;
     const subject = id ? atlas?.records.get(id) : null;
-    const sources = [...new Set([...input.targets, ...input.pins, ...(subject?.targets ?? [])])].filter((x) => atlas?.curatedNodeIds.has(x));
+    const sources = [...new Set([...targets, ...pins, ...(subject?.targets ?? [])])].filter((x) => atlas?.curatedNodeIds.has(x));
     return {
       view: "independent", availability: !subject ? "unavailable" : sources.length > 6 ? "partial" : "available", snapshot,
       stratum: subject?.stratum ?? null,
@@ -2612,17 +2786,17 @@ export function buildLeaseKnowledgeContext(
     view: "research", availability: "unavailable", snapshot,
     atlas_url: `${input.siteOrigin}/atlas/`, mcp_endpoint: mcpEndpoint,
     guidance: "The record index is unavailable. Retry the Knowledge Web lookup before drawing conclusions about prior work.",
-    recommended_mcp_calls: input.targets[0] ? [{ tool: "context_pack", args: { target: input.targets[0] } }] : [],
+    recommended_mcp_calls: targets[0] ? [{ tool: "context_pack", args: { target: targets[0] } }] : [],
   };
-  const pinRefs: PinRef[] = input.pins.map((p) => ({ pin: p, path: "" }));
+  const pinRefs: PinRef[] = pins.map((p) => ({ pin: p, path: "" }));
   const taskFact = atlas.records.get(input.taskId);
   const stratum: Stratum =
     taskFact?.stratum ??
-    resolveLocusStratum({ targets: input.targets, pins: pinRefs, subject: input.subject ?? undefined }, new Map(), new Map(), atlas.strataPolicy).primary;
+    resolveLocusStratum({ targets, pins: pinRefs, subject: subjectInput }, new Map(), new Map(), atlas.strataPolicy).primary;
   const sInfo = atlas.strata[stratum];
 
   const topicIds = new Set<string>();
-  const lookupTargets = [...input.targets, ...(input.subject ? [input.subject.split("#")[0]!] : [])].filter(Boolean);
+  const lookupTargets = [...targets, ...(subjectInput ? [subjectInput.split("#")[0]!] : [])].filter(Boolean);
   for (const t of lookupTargets) {
     for (const tid of atlas.topicsByTarget.get(t) ?? []) {
       const top = atlas.topics.get(tid);
@@ -2896,6 +3070,7 @@ export function buildFindingWeb(
   };
   const mapOrigin = (origin: MisalignmentOrigin, id: string, author: number | null): Record<string, unknown> => {
     const out: Record<string, unknown> = {};
+    if (!isUnknownRecord(origin)) return out;
     for (const [key, value] of Object.entries(origin)) {
       if (value === undefined) continue;
       const objectId = `${id}#misalignment_origin.${key}`;

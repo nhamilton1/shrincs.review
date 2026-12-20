@@ -62,7 +62,25 @@ export function intEnv(v: string | undefined, dflt: number, min = 0, max = Numbe
 
 // ---------------------------------------------------------------- logger
 
+const NON_TOKEN_SECRET_KEY = /secret|jwt|authorization|signature|password|passwd|private|credential|cookie|^key$|_key(?:_|$)|apikey/i;
 const SECRET_KEY = /token|secret|jwt|authorization|signature|password|passwd|private|credential|cookie|^key$|_key$|apikey/i;
+// Token-count telemetry keys are not credentials when their value is a number (or null for an absent usage field).
+// Explicit provider keys plus non-secret `*_tokens` numeric counts are safe; any non-token secret keyword,
+// credential-looking token names (`token`, `access_token`, `api_tokens`, ...), and any string/object under a
+// token-named key stay redacted.
+const TELEMETRY_TOKEN_KEYS = new Set([
+  "input_tokens", "output_tokens",
+  "cache_read_input_tokens", "cache_write_input_tokens",
+  "cache_read_tokens", "cache_write_tokens", "cache_creation_input_tokens",
+  "total_tokens", "max_tokens", "reasoning_tokens", "thinking_tokens",
+  "prompt_tokens", "completion_tokens", "cached_tokens",
+]);
+const SECRET_TOKEN_KEY = /(?:^|_)(?:access|auth|bearer|refresh|id|session|api|csrf|oauth|github|gitlab|secret|private|signing|encryption|delivery|hmac|poll|device|reset|invite|recovery|verify|verification|webhook|install|installation|pat|bot)_?tokens?$/i;
+function isTelemetryTokenCount(key: string, value: unknown): boolean {
+  if (value !== null && typeof value !== "number") return false;
+  if (NON_TOKEN_SECRET_KEY.test(key) || SECRET_TOKEN_KEY.test(key)) return false;
+  return TELEMETRY_TOKEN_KEYS.has(key.toLowerCase()) || /^[A-Za-z][A-Za-z0-9_]*_tokens$/i.test(key);
+}
 // GitHub tokens (ghs_/ghp_/gho_/ghu_/ghr_/github_pat_), JWTs, PEM blocks, sha256= HMACs.
 const SECRET_VALUE = /\b(?:gh[psoure]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*|-----BEGIN [A-Z ]+-----[\s\S]*?(?:-----END [A-Z ]+-----|$)|sha256=[0-9a-f]{64}/g;
 
@@ -73,7 +91,10 @@ export function redact(value: unknown, depth = 0): unknown {
   if (value instanceof Error) return { name: value.name, message: redact(value.message, depth + 1) };
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = SECRET_KEY.test(k) ? "[redacted]" : redact(v, depth + 1);
+    for (const [k, v] of Object.entries(value)) {
+      if (isTelemetryTokenCount(k, v)) out[k] = v;
+      else out[k] = SECRET_KEY.test(k) ? "[redacted]" : redact(v, depth + 1);
+    }
     return out;
   }
   return value;

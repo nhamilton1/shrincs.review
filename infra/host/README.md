@@ -54,8 +54,8 @@ that fails goes back to the release before by itself. By hand: `sudo shrincs-rel
 |---|---|
 | `shrincs-api.service` | `bin/shrincs-api` on `0.0.0.0:$API_PORT`. `ExecStartPre` = `hostctl fetch-secrets` writes `/run/shrincs/api-secrets.env` (tmpfs, 0600, removed once the service has started). Hardened: `NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, `ReadWritePaths=/var/lib/shrincs` only, empty capability set, `MemoryMax=24G`, `Restart=always` |
 | `litestream.service` | `litestream replicate`, 60 s sync to `s3://$BACKUP_BUCKET/backups/web-wal/` |
-| `shrincs-snapshot.timer/.service` | every 15 min: `VACUUM INTO` + `integrity_check` + zstd → `s3://$BACKUP_BUCKET/backups/web-snapshots/YYYY/MM/DD/api-<ts>.sqlite.zst` with a 30-day Governance Object Lock, `If-None-Match: *` |
-| `shrincs-export.timer/.service` | every 15 min (offset 7 min): `shrincs-api ctl export` writes the files, `hostctl export` sends them → `s3://$SITE_BUCKET/data/api/<kind>-<sha256>.json` (immutable), then `data/api-manifest.json` last |
+| `shrincs-snapshot.timer/.service` | every 15 min: `VACUUM INTO` + `integrity_check` + zstd → `s3://$BACKUP_BUCKET/backups/web-snapshots/YYYY/MM/DD/api-<ts>.sqlite.zst` with a 30-day Governance Object Lock, `If-None-Match: *`; hardened with `MemoryMax=6G`, `TimeoutStartSec=900` |
+| `shrincs-export.timer/.service` | every 15 min (offset 7 min): `shrincs-api ctl export` writes the files (streaming audit and ledger rows to disk), `hostctl export` sends them → `s3://$SITE_BUCKET/data/api/<kind>-<sha256>.json` (immutable), then `data/api-manifest.json` last; hardened with `MemoryMax=8G`, `TimeoutStartSec=600` |
 
 Uploads from the host: `app/hostctl.js` is a small Bun program with a hand-written SigV4 signer (tested against the
 AWS published vectors) and `fetch`; credentials come from the instance role over IMDSv2. No AWS CLI or SDK is

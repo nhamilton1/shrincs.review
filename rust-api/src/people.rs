@@ -203,8 +203,19 @@ impl ProjectInputs {
     }
 }
 
-fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInputRow], since30: &str, links: Option<&LinkedAccounts>) -> ProjectInputs {
-    let reviews = reviews_by_subject(review_rows, links);
+/// The ledger side of the tier inputs, and the newest qualifying credit-reversal time. The time is kept so the
+/// rolling 30-day flag can be re-evaluated without recomputing the rest when only the clock crossed a boundary.
+#[derive(Clone)]
+struct LedgerProjection {
+    watermark: (i64, i64),
+    inputs: ProjectInputs,
+    latest_credit_reversal_at: Option<String>,
+}
+
+#[derive(Default)]
+struct TierLedgerCache(Mutex<HashMap<i64, LedgerProjection>>);
+
+fn compute_ledger_part(entries: &[LedgerInputRow]) -> (ProjectInputs, Option<String>) {
     let distinct_days = |at: &mut dyn Iterator<Item = &String>| at.map(|a| js::parse_date(a).map(utc_day).unwrap_or_default()).collect::<FxHashSet<_>>().len() as f64;
     let reversed: FxHashSet<i64> = entries.iter().filter_map(|e| e.reverses).collect();
     let accepted: Vec<&LedgerInputRow> = entries.iter().filter(|e| ACCEPTED_EVENTS.contains(&e.event.as_str()) && e.centipoints > 0.0 && !reversed.contains(&e.seq)).collect();
@@ -274,20 +285,36 @@ fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInput
         credit > r.seq && credit > latest_reversal.get(&key(o)).copied().unwrap_or(-1)
     });
     let is_credit_reversal = |e: &LedgerInputRow| original(e).map_or(e.centipoints < 0.0, |o| o.centipoints > 0.0 && o.event != PASSIVE_ORIGIN_CREDIT_EVENT);
-    let decided: Vec<&SubjectReview> = reviews.iter().filter(|r| r.matched.is_some() && !r.linked).collect();
-    let matched: Vec<&&SubjectReview> = decided.iter().filter(|r| r.matched == Some(1)).collect();
-    ProjectInputs {
+    let latest_credit_reversal_at = entries.iter()
+        .filter(|e| e.event == REVERSAL_EVENT && !paired.contains(&e.seq) && is_credit_reversal(e) && !restored(e))
+        .map(|e| e.at.as_str()).max().map(str::to_owned);
+    (ProjectInputs {
         accepted_outputs: accepted.len() as f64,
         accepted_distinct_days: distinct_days(&mut accepted.iter().map(|e| &e.at)),
-        reversal_last_30d: entries.iter().any(|e| e.event == REVERSAL_EVENT && !paired.contains(&e.seq) && e.at.as_str() >= since30 && is_credit_reversal(e) && !restored(e)),
-        matched_reviews: matched.len() as f64,
-        matched_distinct_days: distinct_days(&mut matched.iter().map(|r| &r.at)),
-        match_rate: if decided.is_empty() { 0.0 } else { js::round(matched.len() as f64 / decided.len() as f64 * 1000.0) / 1000.0 },
-        independence_violations: reviews.iter().filter(|r| r.violation).count() as f64,
+        matched_reviews: 0.0, matched_distinct_days: 0.0, match_rate: 0.0, independence_violations: 0.0,
         centipoints: entries.iter().map(|e| e.centipoints).sum(),
         findings_refuted: entries.iter().filter(|e| e.event == "finding-refuted").count() as f64,
         findings_accepted: entries.iter().filter(|e| e.event == "finding-accepted" && !reversed.contains(&e.seq)).count() as f64,
-    }
+        ..ProjectInputs::default()
+    }, latest_credit_reversal_at)
+}
+
+fn fill_review_part(inputs: &mut ProjectInputs, review_rows: &[ReviewInputRow], links: Option<&LinkedAccounts>) {
+    let reviews = reviews_by_subject(review_rows, links);
+    let distinct_days = |at: &mut dyn Iterator<Item = &String>| at.map(|a| js::parse_date(a).map(utc_day).unwrap_or_default()).collect::<FxHashSet<_>>().len() as f64;
+    let decided: Vec<&SubjectReview> = reviews.iter().filter(|r| r.matched.is_some() && !r.linked).collect();
+    let matched: Vec<&&SubjectReview> = decided.iter().filter(|r| r.matched == Some(1)).collect();
+    inputs.matched_reviews = matched.len() as f64;
+    inputs.matched_distinct_days = distinct_days(&mut matched.iter().map(|r| &r.at));
+    inputs.match_rate = if decided.is_empty() { 0.0 } else { js::round(matched.len() as f64 / decided.len() as f64 * 1000.0) / 1000.0 };
+    inputs.independence_violations = reviews.iter().filter(|r| r.violation).count() as f64;
+}
+
+fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInputRow], since30: &str, links: Option<&LinkedAccounts>) -> ProjectInputs {
+    let (mut inputs, latest) = compute_ledger_part(entries);
+    inputs.reversal_last_30d = latest.as_deref().is_some_and(|at| at >= since30);
+    fill_review_part(&mut inputs, review_rows, links);
+    inputs
 }
 
 const LEDGER_COLUMNS: &str = "SELECT person, seq, event, subject, centipoints, at, reverses FROM ledger";
@@ -440,22 +467,60 @@ pub fn refresh_all_tiers(ctx: &Ctx, request_id: &str) -> Res<usize> {
     if people.is_empty() {
         return Ok(0);
     }
-    let mut ledger: FxHashMap<i64, Vec<LedgerInputRow>> = FxHashMap::default();
-    let ledger_rows = ctx.db.all::<LedgerInputRow>(&format!("{LEDGER_COLUMNS} ORDER BY person, seq"), [])?;
-    for e in ledger_rows {
-        ledger.entry(e.person).or_default().push(e);
+    // Cheap per-person ledger watermark from the covering `ledger_person_seq` index: append-only rows mean an
+    // unchanged (count, max seq) leaves the person's whole ledger projection unchanged. Only dirty people's rows
+    // are read; 247k ledger rows were loaded and recomputed on every content sync before.
+    let watermarks: FxHashMap<i64, (i64, i64)> = ctx.db.all::<(i64, i64, i64)>(
+        "SELECT person, COUNT(*), COALESCE(MAX(seq), 0) FROM ledger GROUP BY person", [],
+    )?.into_iter().map(|(person, count, max)| (person, (count, max))).collect();
+    let cache = ctx.app.state.get(TierLedgerCache::default);
+    let cached: HashMap<i64, LedgerProjection> = cache.0.lock().clone();
+    let mut projections: FxHashMap<i64, LedgerProjection> = FxHashMap::default();
+    let mut pending: Vec<(i64, LedgerProjection)> = Vec::new();
+    // Most people never change between syncs; only read dirty rows below after watermarks are compared.
+    let dirty: Vec<i64> = people.iter().filter_map(|p| {
+        let wm = watermarks.get(&p.id).copied().unwrap_or((0, 0));
+        if cached.get(&p.id).is_some_and(|lp| lp.watermark == wm) { None } else { Some(p.id) }
+    }).collect();
+    if !dirty.is_empty() {
+        for id in dirty {
+            let wm = watermarks.get(&id).copied().unwrap_or((0, 0));
+            let mut entries = Vec::new();
+            ctx.db.each(&format!("{LEDGER_COLUMNS} WHERE person = ? ORDER BY seq"), [id], |row| {
+                entries.push(LedgerInputRow {
+                    person: row.get(0)?, seq: row.get(1)?, event: row.text(2)?.into_owned(), subject: row.text(3)?.into_owned(),
+                    centipoints: row.get(4)?, at: row.text(5)?.into_owned(), reverses: row.get(6)?,
+                });
+                Ok(())
+            })?;
+            let (inputs, latest_credit_reversal_at) = compute_ledger_part(&entries);
+            let lp = LedgerProjection { watermark: wm, inputs, latest_credit_reversal_at };
+            projections.insert(id, lp.clone());
+            pending.push((id, lp));
+        }
     }
     let mut reviews: FxHashMap<i64, Vec<ReviewInputRow>> = FxHashMap::default();
-    for r in ctx.db.all::<ReviewInputRow>(REVIEW_COLUMNS, [])? {
+    ctx.db.each(REVIEW_COLUMNS, [], |row| {
+        let r = ReviewInputRow {
+            reviewer: row.get(0)?, author: row.get(1)?, subject: row.text(2)?.into_owned(), matched: row.get(3)?,
+            at: row.text(4)?.into_owned(), violation: row.get(5)?,
+        };
         reviews.entry(r.reviewer).or_default().push(r);
-    }
+        Ok(())
+    })?;
     let now = ctx.now();
     let since30 = iso(now - 30 * DAY);
     let links = if reviews.is_empty() { None } else { Some(linked_accounts(ctx, ctx.repo.as_deref())?) };
     let (mut updates, mut audits, mut changed) = (vec![], vec![], 0);
     for p in &people {
-        let rows = (ledger.get(&p.id).map_or(&[][..], Vec::as_slice), reviews.get(&p.id).map_or(&[][..], Vec::as_slice));
-        let mut t = compute_tier_refresh(ctx, p, now, &compute_project_inputs(rows.0, rows.1, &since30, links.as_ref()), None, request_id, true);
+        let lp = projections.get(&p.id).or_else(|| cached.get(&p.id));
+        let (mut inputs, latest) = match lp {
+            Some(lp) => (lp.inputs.clone(), lp.latest_credit_reversal_at.as_deref()),
+            None => (ProjectInputs::default(), None),
+        };
+        inputs.reversal_last_30d = latest.is_some_and(|at| at >= since30.as_str());
+        fill_review_part(&mut inputs, reviews.get(&p.id).map_or(&[][..], Vec::as_slice), links.as_ref());
+        let mut t = compute_tier_refresh(ctx, p, now, &inputs, None, request_id, true);
         audits.extend(t.exception_audit.take());
         if t.prior != t.tier {
             changed += 1;
@@ -473,6 +538,17 @@ pub fn refresh_all_tiers(ctx: &Ctx, request_id: &str) -> Res<usize> {
             updates.iter().try_for_each(|(id, t)| store_tier(ctx, *id, t, now))?;
             audits.into_iter().try_for_each(|a| append_audit(ctx, a).map(drop))
         })?;
+    }
+    if !pending.is_empty() {
+        let cache2 = cache.clone();
+        // Only remember the new ledger projections once the transaction commits, so a rolled-back import cannot
+        // leave a projection matching a later row count/seq with different contents.
+        ctx.db.after_commit(move || {
+            let mut guard = cache2.0.lock();
+            for (id, lp) in pending {
+                guard.insert(id, lp);
+            }
+        });
     }
     Ok(changed)
 }

@@ -17,7 +17,7 @@ Environment=EXPORT_DIR=/var/lib/shrincs/export
 EnvironmentFile=/etc/shrincs/api.env
 ExecStart=/opt/shrincs/current/bin/bun /opt/shrincs/current/app/hostctl.js export
 TimeoutStartSec=600
-MemoryMax=4G
+MemoryMax=8G
 TasksMax=256
 UMask=0027
 Nice=10
