@@ -40,7 +40,7 @@ describe("Two-VM BuildVM -> ChkVM proof verification policy (T-12, T-18)", () =>
     expect(p).not.toMatch(/sqs:|ec2:|lambda:|dynamodb:|secretsmanager:/i);
   });
 
-  it("run-harness.sh runs lean-check and rocq-check without compiling or running lake build / coqc / rocq compile", () => {
+  it("run-harness.sh enforces ChkVM isolation: lean-check avoids lake build, and rocq-check rejects PR-supplied .vo binaries before compiling fresh", () => {
     const harness = read(join(INFRA, "images/runner/agent/run-harness.sh"));
     const stripShellComments = (s: string) => s.replace(/^\s*#.*$/gm, "");
     const leanCheck = stripShellComments(/^\s*lean-check\)([\s\S]*?);;\n/m.exec(harness)?.[1] ?? "");
@@ -51,6 +51,7 @@ describe("Two-VM BuildVM -> ChkVM proof verification policy (T-12, T-18)", () =>
     const rocqCheck = stripShellComments(/^\s*rocq-check\)([\s\S]*?);;\n/m.exec(harness)?.[1] ?? "");
     expect(rocqCheck).toContain("check-rocq-axioms.py");
     expect(rocqCheck).toContain("--run-rocq");
-    expect(rocqCheck).not.toMatch(/\bcoqc\b|\brocq\b\s+compile/);
+    // T-18: never load untrusted PR-supplied .vo/.vos/.vok/.vio binaries on ChkVM.
+    expect(rocqCheck).toContain("*.vo");
   });
 });

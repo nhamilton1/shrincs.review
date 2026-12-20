@@ -40,7 +40,16 @@ export async function requireNativeQueueCi(gh: GitHubClient) {
 }
 
 // Each attempt has its own check ID. An old completion can never PATCH a newer attempt.
-const queueChecksEffect = Effect.fnUntraced(function* (gh: GitHubClient, sha: string, prefix: string) {
+// Conflict detection is scoped to `queue:<branch>:` (not the mutable PR head SHA) so a moved PR head
+// can still revoke/correct prior-head successes on the same synthetic merge-group SHA.
+const QUEUE_HEAD_OID = /^[0-9a-f]{40}$/;
+
+const queueChecksEffect = Effect.fnUntraced(function* (
+  gh: GitHubClient,
+  sha: string,
+  matchPrefix: string,
+  allowOtherHeadsOnBranch = false,
+) {
   const { data, headers } = yield* port(() => gh.request<{ total_count: number; check_runs: QueueCheck[] }>(
     "GET", `/repos/${gh.repo}/commits/${sha}/check-runs`,
     { query: { check_name: CHECK_NAME, filter: "all", per_page: 100 } },
@@ -49,17 +58,24 @@ const queueChecksEffect = Effect.fnUntraced(function* (gh: GitHubClient, sha: st
     return yield* Effect.fail(new Error("hygiene: incomplete queue checks"));
   }
   const owned = data.check_runs.filter(c => c.app?.id === 6153614 && c.name === CHECK_NAME && c.head_sha === sha);
-  if (owned.some(c => c.external_id?.startsWith("queue:") && !c.external_id.startsWith(prefix))) {
+  if (owned.some(c => c.external_id?.startsWith("queue:") && !c.external_id.startsWith(matchPrefix))) {
     return yield* Effect.fail(new Error("hygiene: conflicting queue check identity"));
   }
   return yield* Effect.try({
-    try: () => owned.filter(c => c.external_id?.startsWith(prefix))
+    try: () => owned.filter(c => c.external_id?.startsWith(matchPrefix))
       .map(c => {
-        const parts = c.external_id!.slice(prefix.length).split(":");
+        const parts = c.external_id!.slice(matchPrefix.length).split(":");
+        if (allowOtherHeadsOnBranch) {
+          if (parts.length !== 4 || !QUEUE_HEAD_OID.test(parts[0]!) ||
+            !parts.slice(1).every(p => /^[1-9]\d*$/.test(p) && Number.isSafeInteger(Number(p))) ||
+            !Number.isSafeInteger(c.id) || c.id <= 0) throw new Error("hygiene: invalid queue attempt ID");
+          return { ...c, number: Number(parts[1]), attempt: Number(parts[2]), runId: Number(parts[3]) };
+        }
         if (parts.length !== 3 || !parts.every(p => /^[1-9]\d*$/.test(p) && Number.isSafeInteger(Number(p))) ||
           !Number.isSafeInteger(c.id) || c.id <= 0) throw new Error("hygiene: invalid queue attempt ID");
         return { ...c, number: Number(parts[0]), attempt: Number(parts[1]), runId: Number(parts[2]) };
-      }).sort((a, b) => b.number - a.number || b.attempt - a.attempt || b.id - a.id),
+      })
+      .sort((a, b) => b.number - a.number || b.attempt - a.attempt || b.id - a.id),
     catch: error => error,
   });
 });
@@ -86,9 +102,9 @@ const publishQueueRevocationEffect = Effect.fnUntraced(function* (
     yield* markRevocationPublishedEffect(checkpoint, group.sha);
   }
   // Acknowledging the separate failure doesn't settle an older success still in flight.
-  // Reconcile visible successes on every retry, including after a rejected correction.
+  // Reconcile visible successes for any head on this queue branch on every retry, including after a rejected correction.
   const outstanding = new Set(yield* pendingQueueCorrectionsEffect(checkpoint, group.sha));
-  for (const check of yield* queueChecksEffect(gh, group.sha, `queue:${group.branch}:${head}:`)) {
+  for (const check of yield* queueChecksEffect(gh, group.sha, `queue:${group.branch}:`, true)) {
     if (!outstanding.delete(check.id) && check.conclusion !== "success") continue;
     yield* setQueueCorrectionEffect(checkpoint, group.sha, check.id, true);
     yield* port(() => gh.updateCheckRun(check.id, failure, { noRetry: true }));

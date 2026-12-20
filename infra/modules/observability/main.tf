@@ -525,12 +525,12 @@ resource "aws_cloudwatch_event_rule" "root_and_storage_changes" {
         {
           eventSource = ["events.amazonaws.com"]
           readOnly    = [false]
-          eventName   = ["PutRule", "DeleteRule", "DisableRule", "PutTargets", "RemoveTargets"]
+          eventName   = ["PutRule", "DeleteRule", "DisableRule", "PutTargets", "RemoveTargets", "PutPermission", "DeletePermission"]
         },
         {
           eventSource = ["sns.amazonaws.com"]
           readOnly    = [false]
-          eventName   = ["SetTopicAttributes", "SetSubscriptionAttributes", "Subscribe", "Unsubscribe", "DeleteTopic"]
+          eventName   = ["SetTopicAttributes", "SetSubscriptionAttributes", "Subscribe", "Unsubscribe", "DeleteTopic", "AddPermission", "RemovePermission"]
         },
         {
           eventSource = ["secretsmanager.amazonaws.com"]
@@ -595,6 +595,7 @@ resource "aws_cloudwatch_event_rule" "compute_edge_changes" {
           eventName = [
             "AuthorizeSecurityGroupIngress",
             "AuthorizeSecurityGroupEgress",
+            "ModifySecurityGroupRules",
             "CreateLaunchTemplateVersion",
             "ModifyLaunchTemplate",
             "ModifyInstanceAttribute",
@@ -641,6 +642,7 @@ resource "aws_cloudwatch_event_rule" "alert_tampering_changes" {
           eventName = [
             "DisableAlarmActions",
             "DeleteAlarms",
+            "SetAlarmState",
           ]
         },
         {
@@ -648,6 +650,7 @@ resource "aws_cloudwatch_event_rule" "alert_tampering_changes" {
           readOnly    = [false]
           eventName = [
             "DeleteMetricFilter",
+            "PutMetricFilter",
             "DeleteLogGroup",
             "DeleteSubscriptionFilter",
           ]
@@ -674,6 +677,7 @@ resource "aws_cloudwatch_event_rule" "alert_tampering_changes" {
           eventSource = ["ses.amazonaws.com", "sesv2.amazonaws.com"]
           readOnly    = [false]
           eventName = [
+            "CreateReceiptRule",
             "DeleteReceiptRule",
             "DeleteReceiptRuleSet",
             "UpdateReceiptRule",
@@ -684,6 +688,7 @@ resource "aws_cloudwatch_event_rule" "alert_tampering_changes" {
           eventSource = ["route53resolver.amazonaws.com"]
           readOnly    = [false]
           eventName = [
+            "CreateFirewallRule",
             "DisassociateFirewallRuleGroup",
             "DeleteFirewallRule",
             "UpdateFirewallRule",
@@ -699,6 +704,29 @@ resource "aws_cloudwatch_event_rule" "alert_tampering_changes" {
 
 resource "aws_cloudwatch_event_target" "alert_tampering_changes" {
   rule = aws_cloudwatch_event_rule.alert_tampering_changes.name
+  arn  = aws_sns_topic.alerts.arn
+}
+
+# Alert specifically when PutMetricAlarm or PutCompositeAlarm disables alarm actions (actionsEnabled = false),
+# catching silent alarm neutralization without firing on routine deploy-time alarm updates.
+resource "aws_cloudwatch_event_rule" "alarm_silencing_changes" {
+  name        = "${var.name_prefix}-alarm-silencing-changes"
+  description = "CloudWatch PutMetricAlarm/PutCompositeAlarm calls that disable alarm actions"
+  event_pattern = jsonencode({
+    "detail-type" = ["AWS API Call via CloudTrail"]
+    detail = {
+      eventSource = ["monitoring.amazonaws.com"]
+      readOnly    = [false]
+      eventName   = ["PutMetricAlarm", "PutCompositeAlarm"]
+      requestParameters = {
+        actionsEnabled = [false]
+      }
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "alarm_silencing_changes" {
+  rule = aws_cloudwatch_event_rule.alarm_silencing_changes.name
   arn  = aws_sns_topic.alerts.arn
 }
 

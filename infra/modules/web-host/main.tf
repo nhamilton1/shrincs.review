@@ -353,6 +353,17 @@ resource "aws_s3_bucket_policy" "backups" {
         Condition = {
           NumericGreaterThan = { "s3:object-lock-remaining-retention-days" = tostring(var.snapshot_lock_days + 5) }
         }
+      },
+      {
+        # Write-once enforcement: deny overwriting an existing snapshot key without exact `If-None-Match: *`.
+        Sid       = "SnapshotsMustBeConditional"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutObject"
+        Resource  = "${aws_s3_bucket.backups.arn}/backups/web-snapshots/*"
+        Condition = {
+          StringNotEquals = { "s3:if-none-match" = "*" }
+        }
       }
     ]
   })
@@ -1439,6 +1450,13 @@ data "aws_iam_policy_document" "api" {
     sid       = "ApiDataExport"
     actions   = ["s3:PutObject"]
     resources = ["${aws_s3_bucket.site.arn}/data/api/*.json", "${aws_s3_bucket.site.arn}/data/api-manifest.json"]
+  }
+  # Keep the API host's `data/api/*.json` wildcard out of the merge-train's status prefix.
+  statement {
+    sid       = "DenyMergeTrainStatusOverwrite"
+    effect    = "Deny"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.site.arn}/data/api/merge-train/*"]
   }
   statement {
     sid       = "OwnSecrets"

@@ -395,6 +395,10 @@ function isTooLargeError(error: unknown): boolean {
   return typeof message === "string" && /larger than|maxOutputLength|Cannot create a Buffer/i.test(message);
 }
 
+const PDF_MAX_OBJSTM_HEADER_BYTES = 256 * 1024;
+const PDF_MAX_CMAP_ENTRY_CHARS = 256;
+const PDF_MAX_CMAP_VALUE_BYTES = 2 * 1024 * 1024;
+
 function expandObjectStreams(
   objects: Map<number, PdfObject>,
   decodeStream: (obj: PdfObject) => Buffer | undefined,
@@ -411,15 +415,25 @@ function expandObjectStreams(
     const count = countMatch ? Number(countMatch[1]) : 0;
     const first = firstMatch ? Number(firstMatch[1]) : 0;
     if (!Number.isFinite(count) || !Number.isFinite(first) || count <= 0 || first <= 0 || first > text.length) continue;
-    const pairs = [...text.slice(0, first).matchAll(/(\d+)\s+(\d+)/g)];
-    const limit = Math.min(count, pairs.length);
+    const remainingObjects = Math.max(0, PDF_MAX_OBJECTS - objects.size);
+    const maxPairs = Math.min(count, remainingObjects);
+    if (maxPairs <= 0) { state.truncated = true; break; }
+    // Collect at most maxPairs + 1 pairs lazily (one extra for nextStart) without materializing all regex matches.
+    const headerSlice = text.slice(0, Math.min(first, PDF_MAX_OBJSTM_HEADER_BYTES));
+    const pairs: Array<[number, number]> = [];
+    const pairRe = /(\d+)\s+(\d+)/g;
+    let pm: RegExpExecArray | null;
+    while (pairs.length <= maxPairs && (pm = pairRe.exec(headerSlice)) !== null) {
+      pairs.push([Number(pm[1]), Number(pm[2])]);
+    }
+    const limit = Math.min(maxPairs, pairs.length);
     for (let k = 0; k < limit; k++) {
       if (objects.size >= PDF_MAX_OBJECTS) { state.truncated = true; break; }
-      const num = Number(pairs[k]![1]);
-      const offset = Number(pairs[k]![2]);
+      const num = pairs[k]![0];
+      const offset = pairs[k]![1];
       if (objects.has(num)) continue;
       const start = first + offset;
-      const nextStart = k + 1 < pairs.length ? first + Number(pairs[k + 1]![2]) : text.length;
+      const nextStart = k + 1 < pairs.length ? first + pairs[k + 1]![1] : text.length;
       if (start < 0 || start >= text.length) continue;
       const body = text.slice(start, Math.max(start, Math.min(text.length, nextStart))).trim();
       if (body.startsWith("<<")) {
@@ -521,9 +535,15 @@ function parseCMap(raw: string): PdfCMap {
   const ranges: CMapRange[] = [];
   const entries = new Map<string, string>();
   const widths = new Set<number>();
-  const addEntry = (width: number, code: number, value: string) => {
-    if (entries.size >= PDF_MAX_CMAP_ENTRIES) return;
-    entries.set(`${width}:${code}`, value);
+  let totalValueBytes = 0;
+  const addEntry = (width: number, code: number, value: string): boolean => {
+    if (entries.size >= PDF_MAX_CMAP_ENTRIES || totalValueBytes >= PDF_MAX_CMAP_VALUE_BYTES) return false;
+    const clipped = value.length > PDF_MAX_CMAP_ENTRY_CHARS ? value.slice(0, PDF_MAX_CMAP_ENTRY_CHARS) : value;
+    const bytes = clipped.length * 2;
+    if (totalValueBytes + bytes > PDF_MAX_CMAP_VALUE_BYTES) return false;
+    totalValueBytes += bytes;
+    entries.set(`${width}:${code}`, clipped);
+    return true;
   };
 
   for (const block of raw.matchAll(/begincodespacerange([\s\S]*?)endcodespacerange/g)) {
@@ -568,11 +588,12 @@ function parseCMap(raw: string): PdfCMap {
       const width = lo.hex.length / 2;
       const dst = tokens[i + 2]!;
       if (dst.kind === "hex") {
-        const base = hexToUtf16Units(dst.hex);
+        // Bound destination hex length before UTF-16 expansion so bfrange cannot amplify memory.
+        const boundedHex = dst.hex.length > PDF_MAX_CMAP_ENTRY_CHARS * 4 ? dst.hex.slice(0, PDF_MAX_CMAP_ENTRY_CHARS * 4) : dst.hex;
+        const base = hexToUtf16Units(boundedHex);
         const cappedHigh = Math.min(high, low + 65_535);
         for (let code = low; code <= cappedHigh; code++) {
-          addEntry(width, code, incrementUnits(base, code - low));
-          if (entries.size >= PDF_MAX_CMAP_ENTRIES) break;
+          if (!addEntry(width, code, incrementUnits(base, code - low))) break;
         }
         i += 3;
       } else if (dst.kind === "lbracket") {

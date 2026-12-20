@@ -168,8 +168,9 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
     const dmarcStatus = n.receipt?.dmarcVerdict?.status;
     if (dmarcStatus === "FAIL" && lower(n.receipt?.dmarcPolicy ?? "") === "reject") return "dropped-dmarc";
 
-    if (n.receipt?.virusVerdict?.status === "FAIL") {
-      return yield* notice(n, loc, "virus scan failed", "notice-virus");
+    if (n.receipt?.virusVerdict?.status === "FAIL" || n.receipt?.virusVerdict?.status === "PROCESSING_FAILED") {
+      const reason = n.receipt.virusVerdict.status === "FAIL" ? "virus scan failed" : "virus scan processing failed";
+      return yield* notice(n, loc, reason, "notice-virus");
     }
     const head = yield* Effect.tryPromise({ try: () => ports.store.head(loc.bucket, loc.key), catch: (error) => error });
     if (!head) return yield* Effect.fail(new Error(`mail-forwarder: s3://${loc.bucket}/${loc.key} not found`));
@@ -180,8 +181,10 @@ export function makeForwarder(cfg: ForwarderConfig, ports: ForwarderPorts) {
     const raw = yield* Effect.tryPromise({ try: () => ports.store.get(loc.bucket, loc.key), catch: (error) => error });
     if (!raw) return yield* Effect.fail(new Error(`mail-forwarder: s3://${loc.bucket}/${loc.key} vanished`));
 
-    const authFailed = spfStatus === "FAIL" || dkimStatus === "FAIL" || dmarcStatus === "FAIL";
-    const hasAuthVerdict = spfStatus !== undefined || dkimStatus !== undefined || dmarcStatus !== undefined;
+    const authStatuses = [spfStatus, dkimStatus, dmarcStatus];
+    const hasAuthVerdict = authStatuses.some((s) => s !== undefined);
+    const authFailed = authStatuses.some((s) => s === "FAIL" || s === "PROCESSING_FAILED")
+      || (hasAuthVerdict && !authStatuses.some((s) => s === "PASS"));
     const extra: Record<string, string> = { "X-Shrincs-Forwarded-From-Key": `s3://${loc.bucket}/${loc.key}` };
     if (hasAuthVerdict || authFailed) {
       extra["X-Shrincs-Original-Auth"] = `spf=${lower(spfStatus ?? "none")}; dkim=${lower(dkimStatus ?? "none")}; dmarc=${lower(dmarcStatus ?? "none")}`;

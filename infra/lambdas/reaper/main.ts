@@ -59,11 +59,25 @@ export function makeReaperHandlerEffect(env: Record<string, string | undefined>,
   const emit = ports.emit ?? ((l: string) => console.log(l));
 
   const describeJobInstancesEffect = Effect.fn("reaper.ec2.describeJobInstances")(function* () {
-    const instances = yield* Effect.tryPromise({
-      try: () => ports.compute.describe({ tags: { "shrincs:role": "job" } }),
-      catch: (error) => error,
+    // Discover both BuildVM (`shrincs:role=job`) and ChkVM (`shrincs:role=checker`) instances so checker VMs
+    // are tracked under the same deadline, orphan sweep, and MAX_RUNNING_VMS cap enforcement.
+    const [jobInstances, checkerInstances] = yield* Effect.all([
+      Effect.tryPromise({
+        try: () => ports.compute.describe({ tags: { "shrincs:role": "job" } }),
+        catch: (error) => error,
+      }),
+      Effect.tryPromise({
+        try: () => ports.compute.describe({ tags: { "shrincs:role": "checker" } }),
+        catch: (error) => error,
+      }),
+    ], { concurrency: 2 });
+    const seen = new Set<string>();
+    const combined = [...jobInstances, ...checkerInstances].filter((i) => {
+      if (seen.has(i.id)) return false;
+      seen.add(i.id);
+      return true;
     });
-    return instances.map((i): Ec2Instance => ({
+    return combined.map((i): Ec2Instance => ({
       InstanceId: i.id,
       State: { Name: i.state as Ec2Instance["State"]["Name"] },
       LaunchTime: (i.launchTime ?? new Date(0)).toISOString(),

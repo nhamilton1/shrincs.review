@@ -720,36 +720,44 @@ export function isAllowedClassCUrl(rawUrl: string): boolean {
   return false;
 }
 
-function extractUrls(text: string): string[] {
+interface ExtractedUrls {
+  readonly urls: string[];
+  readonly truncated: boolean;
+}
+
+const MAX_EXTRACTED_URLS = 200;
+
+function extractUrls(text: string): ExtractedUrls {
   const urls: string[] = [];
+  const pushUrl = (u: string): boolean => {
+    if (urls.length >= MAX_EXTRACTED_URLS) return true;
+    urls.push(u);
+    return false;
+  };
   if (text.includes("://")) {
     for (const m of text.matchAll(STANDARD_URL_RE)) {
-      urls.push(trimTrailingUrlPunct(m[0]!));
-      if (urls.length >= 200) return urls;
+      if (pushUrl(trimTrailingUrlPunct(m[0]!))) return { urls, truncated: true };
     }
   }
   if (text.includes("](")) {
     for (const m of text.matchAll(MARKDOWN_LINK_URL_RE)) {
       const target = m[1]!.replace(/^<|>$/g, "");
       // Ignore pure anchor links like (#section)
-      if (!target.startsWith("#")) urls.push(target);
-      if (urls.length >= 200) return urls;
+      if (!target.startsWith("#") && pushUrl(target)) return { urls, truncated: true };
     }
   }
   if (text.includes("]:")) {
     for (const m of text.matchAll(MARKDOWN_REF_DEF_RE)) {
       const target = (m[1] ?? m[2] ?? "").trim();
-      if (target && !target.startsWith("#")) urls.push(trimTrailingUrlPunct(target));
-      if (urls.length >= 200) return urls;
+      if (target && !target.startsWith("#") && pushUrl(trimTrailingUrlPunct(target))) return { urls, truncated: true };
     }
   }
   if (text.includes("www.") || text.includes("WWW.") || text.includes("Www.")) {
     for (const m of text.matchAll(BARE_WWW_RE)) {
-      urls.push(trimTrailingUrlPunct(m[0]!));
-      if (urls.length >= 200) return urls;
+      if (pushUrl(trimTrailingUrlPunct(m[0]!))) return { urls, truncated: true };
     }
   }
-  return urls;
+  return { urls, truncated: false };
 }
 
 function hasDisallowedDefangedDomain(text: string, allowFn: (url: string) => boolean): boolean {
@@ -773,13 +781,21 @@ function hasDisallowedDefangedDomain(text: string, allowFn: (url: string) => boo
   return false;
 }
 
-function extractUrlsAllViews(views: NormalizedViews): string[] {
-  const urls = extractUrls(views.normalized);
-  if (views.entityDecoded !== views.normalized) urls.push(...extractUrls(views.entityDecoded));
-  if (views.deobfuscated !== views.entityDecoded && views.deobfuscated !== views.normalized) {
-    urls.push(...extractUrls(views.deobfuscated));
+function extractUrlsAllViews(views: NormalizedViews): ExtractedUrls {
+  const first = extractUrls(views.normalized);
+  const urls = [...first.urls];
+  let truncated = first.truncated;
+  if (views.entityDecoded !== views.normalized) {
+    const dec = extractUrls(views.entityDecoded);
+    urls.push(...dec.urls);
+    truncated = truncated || dec.truncated;
   }
-  return urls;
+  if (views.deobfuscated !== views.entityDecoded && views.deobfuscated !== views.normalized) {
+    const deob = extractUrls(views.deobfuscated);
+    urls.push(...deob.urls);
+    truncated = truncated || deob.truncated;
+  }
+  return { urls, truncated };
 }
 
 function hasRawHtml(views: NormalizedViews): boolean {
@@ -805,8 +821,8 @@ function detectUntrustedNonText(views: NormalizedViews): string[] {
   if (hasRawHtml(views)) reasons.push("raw-html");
   if (hasImageOrAttachment(views)) reasons.push("image-or-attachment");
 
-  const urls = extractUrlsAllViews(views);
-  if (urls.some((u) => !isAllowedClassBUrl(u))) {
+  const { urls, truncated } = extractUrlsAllViews(views);
+  if (truncated || urls.some((u) => !isAllowedClassBUrl(u))) {
     reasons.push("external-url");
   } else if (
     hasDisallowedDefangedDomain(norm, isAllowedClassBUrl) ||
@@ -825,8 +841,8 @@ function detectUntrustedIssueMarkup(views: NormalizedViews): string[] {
   if (hasRawHtml(views)) reasons.push("raw-html");
   if (hasImageOrAttachment(views)) reasons.push("image-or-attachment");
 
-  const urls = extractUrlsAllViews(views);
-  if (urls.some((u) => !isAllowedClassCUrl(u))) {
+  const { urls, truncated } = extractUrlsAllViews(views);
+  if (truncated || urls.some((u) => !isAllowedClassCUrl(u))) {
     reasons.push("external-url");
   } else if (
     hasDisallowedDefangedDomain(norm, isAllowedClassCUrl) ||
@@ -852,8 +868,8 @@ function detectPromptInjection(views: NormalizedViews): string[] {
   if (PI_SYSTEM_OVERRIDE_RE.test(norm)) reasons.push("prompt-system-override");
   if (PI_FAKE_SYSTEM_TAG_RE.test(norm)) reasons.push("prompt-system-tag");
   if (PI_FAKE_PROTOCOL_UPDATE_RE.test(norm) || (views.entityDecoded !== norm && PI_FAKE_PROTOCOL_UPDATE_RE.test(views.entityDecoded))) {
-    const urls = extractUrlsAllViews(views);
-    const hasExternal = urls.some((u) => !isAllowedClassBUrl(u)) ||
+    const { urls, truncated } = extractUrlsAllViews(views);
+    const hasExternal = truncated || urls.some((u) => !isAllowedClassBUrl(u)) ||
       hasDisallowedDefangedDomain(norm, isAllowedClassBUrl) ||
       (views.entityDecoded !== norm && hasDisallowedDefangedDomain(views.entityDecoded, isAllowedClassBUrl));
     if (hasExternal) reasons.push("fake-protocol-update");

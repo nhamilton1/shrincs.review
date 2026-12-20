@@ -40,6 +40,11 @@ resource "aws_kms_key" "state" {
   enable_key_rotation = true
 }
 
+resource "aws_kms_alias" "state" {
+  name          = "alias/shrincs-review-tofu-state"
+  target_key_id = aws_kms_key.state.key_id
+}
+
 resource "aws_s3_bucket" "state" {
   bucket = local.state_bucket_name
   lifecycle {
@@ -116,7 +121,8 @@ resource "aws_s3_bucket_versioning" "trail" {
 
 # COMPLIANCE, not GOVERNANCE: the admin role holds s3:BypassGovernanceRetention (03 §1.1, §2.3 G).
 resource "aws_s3_bucket_object_lock_configuration" "trail" {
-  bucket = aws_s3_bucket.trail.id
+  bucket     = aws_s3_bucket.trail.id
+  depends_on = [aws_s3_bucket_versioning.trail]
   rule {
     default_retention {
       mode = "COMPLIANCE"
@@ -234,7 +240,7 @@ resource "aws_cloudtrail" "management" {
     }
   }
 
-  depends_on = [aws_s3_bucket_policy.trail]
+  depends_on = [aws_s3_bucket_policy.trail, aws_s3_bucket_object_lock_configuration.trail]
 }
 
 # ---------------------------------------------------------------- monthly budget alerts (03 §2.3 H)

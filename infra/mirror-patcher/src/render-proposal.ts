@@ -134,7 +134,20 @@ export function renderGroupedDecisionIssue(opts: {
 }): { title: string; body: string; labels: string[] } {
   const origin = opts.siteOrigin.replace(/\/$/, "");
   const shortSha = opts.pinnedCommit.slice(0, 12);
-  const title = sanitizeMirrorOutbound(opts.plan.title).slice(0, 180);
+  const rawTitle = opts.plan.title.replace(/\r\n?/g, "\n").replace(/\n+/g, " ").replace(/<!--/g, "&lt;!--").replace(/-->/g, "--&gt;").trim();
+  const title = (() => {
+    const direct = sanitizeMirrorOutbound(rawTitle);
+    if (direct.length <= 180) return direct;
+    let lo = 0;
+    let hi = Math.min(rawTitle.length, 180);
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (sanitizeMirrorOutbound(rawTitle.slice(0, mid)).length <= 180) lo = mid;
+      else hi = mid - 1;
+    }
+    return sanitizeMirrorOutbound(rawTitle.slice(0, lo));
+  })();
+  const noComments = (s: string) => s.replace(/<!--/g, "&lt;!--").replace(/-->/g, "--&gt;");
 
   const hasReviewNeeded = opts.findings.some((f) => f.reviewNeeded);
   const lines: string[] = [
@@ -144,15 +157,15 @@ export function renderGroupedDecisionIssue(opts: {
           "",
         ]
       : []),
-    `**${opts.plan.question}**`,
+    `**${noComments(opts.plan.question)}**`,
     "",
-    opts.plan.summary,
+    noComments(opts.plan.summary),
     "",
     `> **Grouped design question from [shrincs.review](${origin}/findings/)** · Highest severity: **${opts.plan.severity}** · Pinned commit: \`${shortSha}\` (\`${opts.sourceRepo}\`)`,
     "",
     "## Why this is an issue instead of a PR",
     "",
-    opts.plan.rationale || "Addressing these findings requires an upstream maintainer design choice before proposing a code or specification patch.",
+    noComments(opts.plan.rationale || "Addressing these findings requires an upstream maintainer design choice before proposing a code or specification patch."),
     "",
     "## Grouped findings",
     "",
@@ -161,7 +174,7 @@ export function renderGroupedDecisionIssue(opts: {
   ];
 
   for (const f of opts.findings) {
-    const cleanTitle = f.title.replace(/\|/g, "\\|");
+    const cleanTitle = noComments(f.title.replace(/\|/g, "\\|"));
     const statusTag = f.reviewNeeded ? ` _(review-needed: ${f.reviewNeededReason ?? "awaiting final review"})_` : "";
     lines.push(`| [${f.findingId}](${origin}/findings/${f.findingId}/) | ${f.severity} | ${cleanTitle}${statusTag} |`);
   }
@@ -192,7 +205,7 @@ export function renderGroupedDecisionIssue(opts: {
     ]),
   ];
 
-  const lint = lintMirrorText(`${title}\n${body}`);
+  const lint = [...lintMirrorText(title), ...lintMirrorText(body)];
   if (lint.length > 0) {
     throw new Error(`Decision issue failed F5/jargon lint (${opts.plan.slug}): ${lint.map((i) => i.rule).join(",")}`);
   }

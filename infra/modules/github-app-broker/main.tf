@@ -56,6 +56,8 @@ locals {
     orchestrator = { enabled = var.enable_orchestrator, app = "orchestrator", caller = var.callers.orchestrator, mode = "installation-token", permissions = { contents = "write", pull_requests = "write", issues = "write", discussions = "write" } }
     # Merge-train host (ADR 5098): read-only in dry-run; contents and pull_requests write only when live.
     train = { enabled = var.enable_merge_train, app = local.train_app, caller = var.callers.train, mode = "installation-token", permissions = local.train_permissions }
+    # Read-only broker dedicated to the isolated train-verdict Lambda so merge-train can never invoke write-capable hygiene.
+    "train-verdict" = { enabled = var.enable_merge_train, app = local.train_app, caller = one(aws_iam_role.train_verdict[*].arn), mode = "installation-token", permissions = { contents = "read", pull_requests = "read" } }
     # broker-backup is disabled (owner decision): no caller exists.
   }
   # One read-only broker per extra reader App (var.reader_apps): the gate spreads its reads over all of them.
@@ -636,13 +638,74 @@ resource "aws_lambda_function_url" "webhook" {
   authorization_type = "NONE"
 }
 
-# Merge train (ADR 5098): the train host's role may invoke hygiene synchronously for train.verdict. Hygiene's handler
-# answers that kind with an evaluation only (no check run, label or comment).
+# Merge train (ADR 5098): dedicated read-only verdict Lambda reusing hygiene.zip with TRAIN_VERDICT_ONLY=true and
+# its own read-only broker (`broker-train-verdict`). The train host role can invoke only this function, never the
+# write-capable hygiene Lambda.
+resource "aws_cloudwatch_log_group" "train_verdict" {
+  count             = var.enable_merge_train ? 1 : 0
+  name              = "/aws/lambda/${var.name_prefix}-train-verdict"
+  retention_in_days = var.lambda_log_retention_days
+}
+
+resource "aws_iam_role" "train_verdict" {
+  count              = var.enable_merge_train ? 1 : 0
+  name               = "${var.name_prefix}-train-verdict"
+  assume_role_policy = data.aws_iam_policy_document.lambda_assume.json
+  tags               = { "shrincs:role" = "train-verdict" }
+}
+
+resource "aws_iam_role_policy" "train_verdict" {
+  count = var.enable_merge_train ? 1 : 0
+  name  = "train-verdict"
+  role  = aws_iam_role.train_verdict[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      { Sid = "BrokerTrainVerdictReadOnly", Effect = "Allow", Action = "lambda:InvokeFunction", Resource = aws_lambda_function.broker["train-verdict"].arn },
+      { Sid = "InternalHmac", Effect = "Allow", Action = "secretsmanager:GetSecretValue", Resource = aws_secretsmanager_secret.internal_hmac.arn },
+      { Sid = "Logs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.train_verdict[0].arn}:*" },
+    ]
+  })
+}
+
+resource "aws_lambda_function" "train_verdict" {
+  count                          = var.enable_merge_train ? 1 : 0
+  function_name                  = "${var.name_prefix}-train-verdict"
+  role                           = aws_iam_role.train_verdict[0].arn
+  filename                       = local.zips["hygiene"]
+  source_code_hash               = fileexists(local.zips["hygiene"]) ? filebase64sha256(local.zips["hygiene"]) : null
+  handler                        = "index.handler"
+  runtime                        = "nodejs22.x"
+  architectures                  = ["arm64"]
+  memory_size                    = local.fn_settings["hygiene"].memory
+  timeout                        = local.fn_settings["hygiene"].timeout
+  reserved_concurrent_executions = var.hygiene_reserved_concurrency
+
+  ephemeral_storage {
+    size = 10240
+  }
+
+  environment {
+    variables = {
+      CONTENT_REPO             = var.content_repo
+      PLATFORM_REPO            = var.platform_repo
+      TASK_API_BASE            = var.task_api_base
+      INTERNAL_HMAC_SECRET_ARN = aws_secretsmanager_secret.internal_hmac.arn
+      BROKER_FUNCTION_NAME     = aws_lambda_function.broker["train-verdict"].function_name
+      ORCHESTRATOR_BOT_USER_ID = var.orchestrator_bot_user_id
+      TRAIN_VERDICT_ONLY       = "true"
+    }
+  }
+
+  depends_on = [aws_cloudwatch_log_group.train_verdict]
+  tags       = { "shrincs:role" = "train-verdict" }
+}
+
 resource "aws_lambda_permission" "hygiene_train_verdict" {
   count         = var.enable_merge_train ? 1 : 0
   statement_id  = "merge-train-verdict"
   action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.fn["hygiene"].function_name
+  function_name = aws_lambda_function.train_verdict[0].function_name
   principal     = var.callers.train
 }
 

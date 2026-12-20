@@ -71,15 +71,17 @@ if ! getent passwd "$SVC_USER" >/dev/null; then
   useradd --system --user-group --home-dir "$DATA_DIR" --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
 fi
 # Require real directories: reject symlinks before creating or traversing them.
-for d in "$DATA_DIR" "$DATA_DIR/export" "$DATA_DIR/tmp"; do
-  if [ -L "$d" ]; then die "$d must not be a symlink"; fi
-done
+if [ -L "$DATA_DIR" ]; then die "$DATA_DIR must not be a symlink"; fi
 if [ -e "$DATA_DIR" ] && [ ! -d "$DATA_DIR" ]; then die "$DATA_DIR must be a directory"; fi
-install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA_DIR"
+if [ ! -e "$DATA_DIR" ]; then
+  install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA_DIR"
+fi
+# Create subdirectories inside $DATA_DIR unprivileged as $SVC_USER so root never follows or chowns
+# a symlink planted inside $SVC_USER-writable $DATA_DIR.
 for d in "$DATA_DIR/export" "$DATA_DIR/tmp"; do
   if [ -L "$d" ]; then die "$d must not be a symlink"; fi
   if [ -e "$d" ] && [ ! -d "$d" ]; then die "$d must be a directory"; fi
-  install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$d"
+  runuser -u "$SVC_USER" -g "$SVC_USER" -- mkdir -p -m 0750 "$d"
 done
 install -d -o root -g "$SVC_USER" -m 0750 "$(dirname "$ENV_FILE")"
 chown root:"$SVC_USER" "$ENV_FILE"

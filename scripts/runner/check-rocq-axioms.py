@@ -57,9 +57,12 @@ SECTION_OR_VAR_RE = re.compile(
 )
 DECL_RE = re.compile(
     r"(?:\A|(?<=\.))\s*(?:(?:Local|Global|Program|Polymorphic|Monomorphic)\s+)*"
-    r"(?:Theorem|Lemma|Proposition|Corollary|Fact|Remark|Example|Definition|Fixpoint|CoFixpoint)\s+"
+    r"(?:Theorem|Lemma|Proposition|Corollary|Fact|Remark|Example|Definition|Fixpoint|CoFixpoint|Instance|Let|Equations)\s+"
     r"([A-Za-z_][A-Za-z0-9_']*)"
 )
+ANONYMOUS_GOAL_RE = re.compile(r"(?:\A|(?<=\.))\s*Goal\b")
+PROOF_BODY_RE = re.compile(r"(?:\A|(?<=\.))\s*(?:Proof|Qed|Defined)\b")
+PREBUILT_ROCQ_SUFFIXES = {".vo", ".vos", ".vok", ".vio", ".glob"}
 PROJECT_FILE_NAMES = {"_CoqProject", "_RocqProject"}
 
 
@@ -429,9 +432,26 @@ def run_rocq_kernel_check(rocq_dir: Path, files: list[Path]) -> list[dict]:
             })
             continue
 
-        # 2. `Print Assumptions` check across all declared theorems/lemmas/definitions.
+        # 2. `Print Assumptions` check across all declared theorems/lemmas/definitions/instances.
+        raw_text = f.read_text(encoding="utf-8", errors="replace")
+        code_view = mask_rocq_strings(strip_rocq_comments(raw_text))
+        if ANONYMOUS_GOAL_RE.search(code_view):
+            violations.append({
+                "file": str(f),
+                "line": 0,
+                "kind": "anonymous-goal-rejected",
+                "detail": "anonymous `Goal` declarations cannot be audited with `Print Assumptions`; use a named Theorem/Lemma",
+            })
+            continue
         decls = extract_declarations(f)
         if not decls:
+            if PROOF_BODY_RE.search(code_view):
+                violations.append({
+                    "file": str(f),
+                    "line": 0,
+                    "kind": "unaudited-proof-declarations",
+                    "detail": "file contains Proof/Qed/Defined but no named declarations were extracted for `Print Assumptions`",
+                })
             continue
         if not compiler_cmd:
             violations.append({

@@ -49,6 +49,34 @@ export interface CheckOutcome extends Schema.Schema.Type<typeof CheckOutcome> {}
 // One validate error is about 400 bytes and a batch of 300 can have one per PR.
 const TAIL = 512 * 1024;
 
+const ALLOWED_CHECK_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "LANG",
+  "LC_ALL",
+  "TZ",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "NODE_ENV",
+  "BUN_INSTALL",
+  "BUN_INSTALL_CACHE_DIR",
+  "XDG_CACHE_HOME",
+  "XDG_CONFIG_HOME",
+  "NO_COLOR",
+  "CI",
+]);
+
+/** Build an explicit non-secret child environment so untrusted PR trees never inherit operator tokens (e.g. GH_TOKEN, AWS_*). */
+export function sanitizeCheckEnv(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v !== "string") continue;
+    if (ALLOWED_CHECK_ENV_KEYS.has(k)) out[k] = v;
+  }
+  return out;
+}
+
 export const runStep = Effect.fn("TrainChecks.runStep")(function* (
   step: CheckStep,
   cwd: string,
@@ -56,9 +84,10 @@ export const runStep = Effect.fn("TrainChecks.runStep")(function* (
   timeoutMs = 10 * 60_000,
 ) {
   const start = yield* Clock.currentTimeMillis;
+  const childEnv = sanitizeCheckEnv(env);
   const runChild = Effect.callback<StepResult>((resume) => {
     const [bin, ...args] = step.argv;
-    const child = spawn(bin!, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const child = spawn(bin!, args, { cwd, env: childEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
     let out = "";
     const take = (b: Buffer) => {
       out = (out + b.toString("utf8")).slice(-TAIL);

@@ -54,20 +54,32 @@ export function parseMessage(raw: Buffer): ParsedMessage {
   const head = text.slice(0, headEnd);
   const eol = head.includes("\r\n") || sepLen === 4 ? "\r\n" : "\n";
   // Normalize line endings and bare CR bytes while parsing so no lone `\r` survives parsing or re-serialization (SEC-32).
+  // Accumulate folded continuation lines in arrays and join once (O(N)) to avoid quadratic string reallocation DoS.
   const lines = head.split(/\r?\n/).map(normalizeHeaderLine);
-  const headers: Header[] = [];
+  const acc: Array<{ name: string; rawParts: string[]; valueParts: string[] }> = [];
   for (const line of lines) {
     if (line === "") continue;
-    const last = headers[headers.length - 1];
+    const last = acc[acc.length - 1];
     if ((line.startsWith(" ") || line.startsWith("\t")) && last) {
-      last.raw += eol + line;
-      last.value = `${last.value} ${line.trim()}`.trim();
+      last.rawParts.push(line);
+      const trimmed = line.trim();
+      if (trimmed.length > 0) last.valueParts.push(trimmed);
       continue;
     }
     const colon = line.indexOf(":");
     if (colon <= 0) continue; // not a header field (mbox "From " line, garbage): dropped
-    headers.push({ name: line.slice(0, colon).trim().toLowerCase(), raw: line, value: line.slice(colon + 1).trim() });
+    const initVal = line.slice(colon + 1).trim();
+    acc.push({
+      name: line.slice(0, colon).trim().toLowerCase(),
+      rawParts: [line],
+      valueParts: initVal.length > 0 ? [initVal] : [],
+    });
   }
+  const headers: Header[] = acc.map((h) => ({
+    name: h.name,
+    raw: h.rawParts.join(eol),
+    value: h.valueParts.join(" "),
+  }));
   const body = sepLen === 0 ? Buffer.alloc(0) : raw.subarray(Buffer.byteLength(text.slice(0, headEnd + sepLen), "latin1"));
   return { headers, eol, body };
 }

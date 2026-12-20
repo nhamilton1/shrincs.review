@@ -281,7 +281,7 @@ module "merge_train" {
   release_sha256        = var.merge_train_release_sha256
   boot_dependencies     = [module.egress_proxy.instance_id, module.network.main_s3_endpoint_id, module.network.main_dynamodb_endpoint_id, module.network.train_route_table_association_id]
   broker_function_name  = local.brokers["train"]
-  hygiene_function_name = "${var.name_prefix}-hygiene" # deterministic name of module.github_app_broker's hygiene
+  hygiene_function_name = "${var.name_prefix}-train-verdict" # isolated read-only verdict Lambda (TRAIN_VERDICT_ONLY=true)
   content_repo          = var.content_repo
   platform_repo         = var.platform_repo
   task_api_base         = local.task_api

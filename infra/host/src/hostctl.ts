@@ -306,8 +306,16 @@ export async function exportAndUpload(env: Env, f: Fetch, write: WriteExport = r
   const uploaded = new Set<string>(existsSync(statePath) ? (JSON.parse(readFileSync(statePath, "utf8")) as string[]) : []);
   const a = await aws(env, f);
   const todo = planUploads(files, uploaded);
-  const put = (path: string, cacheControl: string) => Effect.tryPromise({
-    try: () => s3Put(a, bucket, `data/${path}`, readFileSync(join(dir, path)), { contentType: "application/json", cacheControl }),
+  const put = (path: string, cacheControl: string, ifNoneMatch = false) => Effect.tryPromise({
+    try: async () => {
+      try {
+        await s3Put(a, bucket, `data/${path}`, readFileSync(join(dir, path)), { contentType: "application/json", cacheControl, ifNoneMatch });
+      } catch (err) {
+        // Immutable content-addressed segments already uploaded return 412 under If-None-Match: *.
+        if (ifNoneMatch && err instanceof Error && /HTTP 412\b/.test(err.message)) return;
+        throw err;
+      }
+    },
     catch: (cause) => cause,
   });
   const checkpoint = (path: string) => Effect.try({
@@ -319,10 +327,10 @@ export async function exportAndUpload(env: Env, f: Fetch, write: WriteExport = r
   });
   const segments = Effect.forEach(
     todo,
-    ({ path }) => Effect.andThen(put(path, "public, max-age=31536000, immutable"), checkpoint(path)),
+    ({ path }) => Effect.andThen(put(path, "public, max-age=31536000, immutable", true), checkpoint(path)),
     { concurrency: 1, discard: true },
   );
-  await Effect.runPromise(Effect.andThen(segments, put("api-manifest.json", "public, max-age=60")));
+  await Effect.runPromise(Effect.andThen(segments, put("api-manifest.json", "public, max-age=60", false)));
   // Keep only what the current manifest references locally (old status/tasks segments accumulate otherwise).
   const keep = new Set(files.map((x) => x.path));
   for (const n of readdirSync(join(dir, "api"))) if (!keep.has(`api/${n}`)) rmSync(join(dir, "api", n), { force: true });

@@ -473,13 +473,21 @@ export class Dispatcher {
     if (livePr.base_ref !== undefined && this.d.config.baseRef && livePr.base_ref !== this.d.config.baseRef) return "ignored";
     if (livePr.head_sha !== undefined && livePr.head_sha !== msg.head_sha) return "superseded";
 
+    // Require an authoritative, non-failed BuildVM parent row in DynamoDB; never trust an unverified SQS body.
     const parent = yield* dispatchCall(() => this.d.jobs.getItem(msg.build_job_id));
-    if (parent && parent.kind === "job") {
-      if (parent.pr !== msg.pr || parent.head_sha !== msg.head_sha || checkerTypeForBuild(parent.job_type) !== msg.checker_type) {
-        return "ignored:build-mismatch";
-      }
+    if (!parent || parent.kind !== "job") return "ignored:missing-parent-build";
+    if (
+      parent.role === "checker" ||
+      parent.state === "FAILED" ||
+      parent.state === "TIMED_OUT" ||
+      parent.state === "CANCELLED" ||
+      parent.pr !== msg.pr ||
+      parent.head_sha !== msg.head_sha ||
+      checkerTypeForBuild(parent.job_type) !== msg.checker_type
+    ) {
+      return "ignored:build-mismatch";
     }
-    const buildJob = parent && parent.kind === "job" ? parent : undefined;
+    const buildJob = parent;
     const id = jobId(msg.pr, msg.checker_type, msg.head_sha);
     const existing = yield* dispatchCall(() => this.d.jobs.getItem(id));
     if (existing && existing.kind === "job" && existing.state !== "QUEUED") return `exists:${id}`;
@@ -489,12 +497,13 @@ export class Dispatcher {
       return yield* this.defer(body, deferrals, cap);
     }
     // No second quota consumption: contributor quota was already charged by the parent BuildVM job.
-    const authorId = buildJob?.author_id ?? msg.author_id ?? 0;
-    const checkRunId = buildJob?.check_run_id ?? msg.check_run_id;
-    const objectId = buildJob?.object_id ?? msg.object_id;
-    const contentHash = buildJob?.content_hash ?? msg.content_hash;
-    const inputKey = buildJob?.input_key ?? msg.input_key;
-    const inputSha256 = buildJob?.input_sha256 ?? msg.input_sha256;
+    // Derive all attestation/check-run/input metadata strictly from the trusted parent DynamoDB row.
+    const authorId = buildJob.author_id;
+    const checkRunId = buildJob.check_run_id;
+    const objectId = buildJob.object_id;
+    const contentHash = buildJob.content_hash;
+    const inputKey = buildJob.input_key;
+    const inputSha256 = buildJob.input_sha256;
     const now = this.d.now();
     const job: JobRecord = existing && existing.kind === "job" ? existing : {
       kind: "job",

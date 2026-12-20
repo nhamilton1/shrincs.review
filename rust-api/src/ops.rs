@@ -757,6 +757,11 @@ fn pr_opened(ctx: &Ctx, ev: &Object, pr: i64, author: i64, request_id: &str) -> 
 fn pr_ended(ctx: &Ctx, ev: &Object, pr: i64, merged: bool, request_id: &str) -> Res<Value> {
     let now = ctx.now_iso();
     ctx.db.tx(|| {
+        // Mirror `pr_opened`'s monotonicity guard: a stale redelivered `pr.closed` must never regress a
+        // `merged` PR back to `closed`, mark its intake `withdrawn`, or release fulfilled leases/slots.
+        if !merged && ctx.db.get::<String>("SELECT state FROM prs WHERE pr = ?", [pr])?.as_deref() == Some("merged") {
+            return Ok(json!({ "pr": pr, "recorded": false, "state": "merged" }));
+        }
         let state = if merged { "merged" } else { "closed" };
         ctx.db.run("UPDATE prs SET state = ?, failing_since = NULL, updated_at = ? WHERE pr = ?", params![state, now, pr])?;
         let intake = ctx.db.get::<(String, String)>("SELECT id, state FROM intake WHERE pr = ?", [pr])?;

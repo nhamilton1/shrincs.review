@@ -326,16 +326,26 @@ sys.exit(0)
     expect(rAdmit.out).toContain("admitted");
     expect(rAdmit.out).not.toContain("UNTRUSTED_NIX_EXECUTED");
 
-    // 4. `rocq-check` runs static + dynamic kernel/assumptions check without recompiling `.v`.
-    const sCheck = setup(
+    // 4. `rocq-check` refuses PR-supplied prebuilt `.vo` binaries (T-18) and compiles `.v` fresh from source.
+    const sPrebuilt = setup(
       {
         "proofs/rocq/Demo.v": "Theorem ok : True. Proof. exact I. Qed.\n",
         "proofs/rocq/Demo.vo": "prebuilt-vo",
+      },
+      { ...rocqJob, job_id: "rocq-chk-vo", job_type: "rocq-check" },
+    );
+    const rPrebuilt = runHarness({ ...sPrebuilt, extraEnv: { SHRINCS_HARNESS_DIR: harnessDir, PATH: testPath } });
+    expect(rPrebuilt.code, rPrebuilt.out).toBe(1);
+    expect(rPrebuilt.out).toContain("pre-existing compiled Rocq artifact");
+
+    const sCheck = setup(
+      {
+        "proofs/rocq/Demo.v": "Theorem ok : True. Proof. exact I. Qed.\n",
       },
       { ...rocqJob, job_id: "rocq-chk", job_type: "rocq-check" },
     );
     const rCheck = runHarness({ ...sCheck, extraEnv: { SHRINCS_HARNESS_DIR: harnessDir, PATH: testPath } });
     expect(rCheck.code, rCheck.out).toBe(0);
-    expect(rCheck.out).not.toContain("COQC_COMPILED=");
+    expect(rCheck.out).toContain("COQC_COMPILED=Demo.v");
   });
 });

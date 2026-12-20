@@ -532,7 +532,7 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
           // Reconcile drifted severity/body, missing color labels, or bot-closed issue that returned to `accepted`.
           // Never overwrite curated Decision Issues or curated Draft PRs with single-finding bodies/labels.
           if (opts.reconcile && ex.kind === "issue" && !isCurated && !report.rateLimited) {
-            const lintIssues = lintMirrorText(`${rendered.title}\n${rendered.body}`);
+            const lintIssues = [...lintMirrorText(rendered.title), ...lintMirrorText(rendered.body)];
             if (lintIssues.length === 0) {
               const preservedLabels = (ex.labels ?? []).filter((l) => !isManagedTaxonomyLabel(l));
               const mergedLabels = [...new Set([...preservedLabels, ...desiredTaxonomyLabels])];
@@ -640,7 +640,7 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
           continue;
         }
 
-        const lintIssues = lintMirrorText(`${rendered.title}\n${rendered.body}`);
+        const lintIssues = [...lintMirrorText(rendered.title), ...lintMirrorText(rendered.body)];
         if (lintIssues.length > 0) {
           const rules = [...new Set(lintIssues.map((i) => i.rule))];
           summary.blockedByLint.push({ findingId: f.findingId, rules });

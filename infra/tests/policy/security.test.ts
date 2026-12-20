@@ -169,7 +169,7 @@ describe("edge WAFv2 and security EventBridge feeds", () => {
     const mainRuleset = resources(gh, "github_repository_ruleset").find((r) => r.name === "main")?.body ?? "";
     expect(mainRuleset).toMatch(/require_last_push_approval\s*=\s*true\b/);
     const allTags = resources(gh, "github_repository_ruleset").find((r) => r.name === "all_tags")?.body ?? "";
-    expect(allTags).toMatch(/include\s*=\s*\["refs\/tags\/\*"\]/);
+    expect(allTags).toMatch(/include\s*=\s*\["~ALL"\]/);
   });
 
   it("runner nftables, squid private_dst, release installers, S3/IAM/SES conditions and systemd units enforce defense-in-depth (SEC-25, SEC-26)", () => {
@@ -196,8 +196,24 @@ describe("edge WAFv2 and security EventBridge feeds", () => {
     expect(read(join(INFRA, "host/systemd/shrincs-api.service"))).toMatch(/^ExecStartPost=\/bin\/rm -f \/run\/shrincs\/api-secrets\.env$/m);
     const install = read(join(INFRA, "host/install.sh"));
     expect(install).toContain('runuser -u "$SVC_USER"');
+    expect(install).toContain('runuser -u "$SVC_USER" -g "$SVC_USER" -- mkdir -p -m 0750 "$d"');
     expect(install).toContain('chmod 0600 "${CFG[DB_PATH]}"');
     expect(install).toContain('grep -Fvx "$VERSION"');
+    // Audit hardening: backups conditional write-once, merge-train prefix deny, control-plane alert rules, and KMS state alias.
+    expect(web).toMatch(/Sid\s*=\s*"SnapshotsMustBeConditional"[\s\S]*?"s3:if-none-match"\s*=\s*"\*"/);
+    expect(web).toMatch(/sid\s*=\s*"DenyMergeTrainStatusOverwrite"[\s\S]*?data\/api\/merge-train\/\*/);
+    const obs = tf.find((t) => t.path === "modules/observability/main.tf")?.code ?? "";
+    expect(obs).toContain('"SetAlarmState"');
+    expect(obs).toContain('"PutMetricFilter"');
+    expect(obs).toContain('"CreateReceiptRule"');
+    expect(obs).toContain('"CreateFirewallRule"');
+    expect(obs).toContain('"ModifySecurityGroupRules"');
+    expect(obs).toContain('"AddPermission"');
+    expect(obs).toContain('"PutPermission"');
+    expect(resources(obs, "aws_cloudwatch_event_rule").some((b) => b.name === "alarm_silencing_changes")).toBe(true);
+    const boot = tf.find((t) => t.path === "bootstrap/main.tf")?.code ?? "";
+    expect(boot).toContain('name          = "alias/shrincs-review-tofu-state"');
+    expect(boot).toMatch(/depends_on\s*=\s*\[aws_s3_bucket_policy\.trail,\s*aws_s3_bucket_object_lock_configuration\.trail\]/);
   });
 });
 
@@ -212,7 +228,14 @@ describe("site content security policy (03 §2.3 A)", () => {
   const served = literal(web, /\bsite_csp\s*=\s*"([^"]+)"/, "modules/web-host/main.tf");
 
   it("lets the browser fetch from the site's own origin only", () => {
-    const directives = new Map(served.split(";").map((d) => d.trim().split(/\s+/)).map(([name, ...values]) => [name, values.join(" ")]));
+    const directives = new Map<string, string>();
+    for (const raw of served.split(";")) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const [name, ...values] = trimmed.split(/\s+/);
+      expect(directives.has(name!), `duplicate CSP directive ${name}`).toBe(false);
+      directives.set(name!, values.join(" "));
+    }
     expect(directives.get("connect-src")).toBe("'self'");
     expect(served).not.toMatch(/https?:/);
     expect(resources(web, "aws_cloudfront_response_headers_policy").find((r) => r.name === "site")?.body).toMatch(/content_security_policy\s*=\s*local\.site_csp\b/);

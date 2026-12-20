@@ -487,6 +487,12 @@ case "$JOB_TYPE" in
     [ -d "$ROCQ_DIR" ] || { echo "shrincs-harness: refused (proofs/rocq is not a directory)"; exit 1; }
     FAILED=0
     # Static scan before compilation so build-time commands cannot tamper with files before inspection.
+    # Never trust PR-supplied compiled Rocq binaries (.vo/.vos/.vok/.vio) (THREAT-MODEL T-18).
+    PREBUILT_VO=$(find "$ROCQ_DIR" \( -name '*.vo' -o -name '*.vos' -o -name '*.vok' -o -name '*.vio' \) -print -quit)
+    if [ -n "$PREBUILT_VO" ]; then
+      echo "shrincs-harness: refused (pre-existing compiled Rocq artifact found in PR input: $PREBUILT_VO)"
+      exit 1
+    fi
     python3 -I "$ROCQ_CHECK" --rocq-dir "$ROCQ_DIR" "$ROCQ_DIR" 2>&1 || FAILED=1
     ROCQ_BIN=$(command -v rocq || true)
     COQC_BIN=$(command -v coqc || true)
@@ -518,7 +524,8 @@ case "$JOB_TYPE" in
     ;;
 
   rocq-check)
-    # Isolated ChkVM verification: static scan + dynamic `rocqchk`/`coqchk` + `Print Assumptions` without compiling.
+    # Isolated ChkVM verification (T-18): reject PR-supplied .vo binaries, compile .v fresh from source in the
+    # isolated container, then run static scan + `rocqchk`/`coqchk` + `Print Assumptions`.
     ROCQ_CHECK="$HARNESS_DIR/check-rocq-axioms.py"
     [ -f "$ROCQ_CHECK" ] || { echo "shrincs-harness: missing read-only harness script $ROCQ_CHECK"; exit 3; }
     if [ ! -e "$SRC/proofs/rocq" ] && [ ! -L "$SRC/proofs/rocq" ]; then
@@ -530,13 +537,39 @@ case "$JOB_TYPE" in
       exit 1
     }
     [ -d "$ROCQ_DIR" ] || { echo "shrincs-harness: refused (proofs/rocq is not a directory)"; exit 1; }
-    V_COUNT=$(find "$ROCQ_DIR" -name '*.v' -print | wc -l)
-    if [ "$V_COUNT" -eq 0 ]; then
+    PREBUILT_VO=$(find "$ROCQ_DIR" \( -name '*.vo' -o -name '*.vos' -o -name '*.vok' -o -name '*.vio' \) -print -quit)
+    if [ -n "$PREBUILT_VO" ]; then
+      echo "shrincs-harness: refused (pre-existing compiled Rocq artifact found in PR input: $PREBUILT_VO)"
+      exit 1
+    fi
+    FAILED=0
+    python3 -I "$ROCQ_CHECK" --rocq-dir "$ROCQ_DIR" "$ROCQ_DIR" 2>&1 || FAILED=1
+    ROCQ_BIN=$(command -v rocq || true)
+    COQC_BIN=$(command -v coqc || true)
+    if [ -z "$ROCQ_BIN" ] && [ -z "$COQC_BIN" ]; then
+      echo "shrincs-harness: neither rocq nor coqc toolchain installed in container"
+      exit 1
+    fi
+    RAN=0
+    while IFS= read -r -d '' vf; do
+      if ! resolve_under_src "$vf" >/dev/null; then
+        echo "shrincs-harness: refused ($vf is a symlink or escapes the source tree)"
+        FAILED=1
+        continue
+      fi
+      RAN=$((RAN + 1))
+      if [ -n "$ROCQ_BIN" ]; then
+        (cd -- "$ROCQ_DIR" && "$ROCQ_BIN" compile -Q "$ROCQ_DIR" "" "$vf") </dev/null 2>&1 || FAILED=1
+      else
+        (cd -- "$ROCQ_DIR" && "$COQC_BIN" -Q "$ROCQ_DIR" "" "$vf") </dev/null 2>&1 || FAILED=1
+      fi
+    done < <(find "$ROCQ_DIR" -name '*.v' -print0 | sort -z)
+    if [ "$RAN" -eq 0 ]; then
       echo "shrincs-harness: no .v files found in proofs/rocq"
       exit 5
     fi
-    python3 -I "$ROCQ_CHECK" --rocq-dir "$ROCQ_DIR" --run-rocq "$ROCQ_DIR" 2>&1
-    exit $?
+    python3 -I "$ROCQ_CHECK" --rocq-dir "$ROCQ_DIR" --run-rocq "$ROCQ_DIR" 2>&1 || FAILED=1
+    exit "$FAILED"
     ;;
 
   *)

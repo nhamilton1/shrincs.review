@@ -41,7 +41,11 @@ output "function_names" {
 
 output "all_function_names" {
   description = "Every Lambda in this module (for the error alarms)."
-  value       = concat([for f in aws_lambda_function.fn : f.function_name], [for f in aws_lambda_function.broker : f.function_name])
+  value = concat(
+    [for f in aws_lambda_function.fn : f.function_name],
+    [for f in aws_lambda_function.train_verdict : f.function_name],
+    [for f in aws_lambda_function.broker : f.function_name],
+  )
 }
 
 output "audit_bucket" {

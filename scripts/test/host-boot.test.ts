@@ -220,15 +220,14 @@ describe("cloud-init and install.sh wiring", () => {
 describe("install.sh symlink handling", () => {
   const installSrc = readFileSync(join(repoRoot, "infra/host/install.sh"), "utf8");
 
-  it("rejects symlinked data paths before install -d or chown", () => {
-    const dataCheck = installSrc.indexOf('for d in "$DATA_DIR" "$DATA_DIR/export" "$DATA_DIR/tmp"; do');
+  it("rejects symlinked data paths before install -d or chown and creates subdirs unprivileged", () => {
+    const dataCheck = installSrc.indexOf('if [ -L "$DATA_DIR" ]; then die "$DATA_DIR must not be a symlink"; fi');
     const dataInstall = installSrc.indexOf('install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA_DIR"');
-    const subInstall = installSrc.indexOf('install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$d"');
+    const subInstall = installSrc.indexOf('runuser -u "$SVC_USER" -g "$SVC_USER" -- mkdir -p -m 0750 "$d"');
     expect(dataCheck).toBeGreaterThan(0);
     expect(dataInstall).toBeGreaterThan(dataCheck);
     expect(subInstall).toBeGreaterThan(dataInstall);
     const preData = installSrc.slice(dataCheck, dataInstall);
-    expect(preData).toContain('if [ -L "$d" ]; then die "$d must not be a symlink"; fi');
     expect(preData).toContain('[ -e "$DATA_DIR" ] && [ ! -d "$DATA_DIR" ]');
     const preSub = installSrc.slice(dataInstall, subInstall);
     expect(preSub).toContain('for d in "$DATA_DIR/export" "$DATA_DIR/tmp"; do');
@@ -236,6 +235,9 @@ describe("install.sh symlink handling", () => {
     expect(preSub).toContain('[ -e "$d" ] && [ ! -d "$d" ]');
     expect(installSrc).not.toContain(
       'install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA_DIR" "$DATA_DIR/export" "$DATA_DIR/tmp"',
+    );
+    expect(installSrc).not.toContain(
+      'install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$d"',
     );
   });
 

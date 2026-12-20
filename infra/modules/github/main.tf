@@ -263,7 +263,7 @@ resource "github_repository_ruleset" "site_current_tag" {
   }
 }
 
-# Catch-all tag protection so compromised contents:write Apps cannot create arbitrary v*/release-* tags (SEC-23).
+# Catch-all tag protection so compromised contents:write Apps cannot create arbitrary v*/release-* or nested tags (SEC-23).
 resource "github_repository_ruleset" "all_tags" {
   name        = "T2-protected-tags-all"
   repository  = local.repo_name
@@ -272,7 +272,7 @@ resource "github_repository_ruleset" "all_tags" {
 
   conditions {
     ref_name {
-      include = ["refs/tags/*"]
+      include = ["~ALL"]
       exclude = []
     }
   }

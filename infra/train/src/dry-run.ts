@@ -7,7 +7,7 @@ import { join } from "node:path";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { runRecordGroupChecks } from "./checks.ts";
+import { runRecordGroupChecks, sanitizeCheckEnv } from "./checks.ts";
 import { TrainGit } from "./git.ts";
 import { TrainGitHub } from "./github.ts";
 import {
@@ -57,7 +57,9 @@ const program = Effect.gen(function* () {
       const git = yield* TrainGit.Service;
       return CheckRunner.of({
         run: Effect.fn("DryRun.checkRunner.run")(function* (batch) {
-          const deps = yield* ensureDeps(batch.tip, join(work, "deps"), process.env).pipe(
+          // Strip operator credentials (GH_TOKEN, AWS_*, SSH_AUTH_SOCK) before invoking bun/git/tar on PR-derived trees.
+          const safeEnv = sanitizeCheckEnv(process.env);
+          const deps = yield* ensureDeps(batch.tip, join(work, "deps"), safeEnv).pipe(
             Effect.provideService(TrainGit.Service, git),
             Effect.mapError((cause) => new TrainCheckError({ message: String(cause), cause })),
           );
@@ -66,7 +68,7 @@ const program = Effect.gen(function* () {
             Effect.provideService(TrainGit.Service, git),
             Effect.mapError((cause) => new TrainCheckError({ message: String(cause), cause })),
           );
-          yield* materialize(mirrorDir, batch.tip, tree, deps, manifests, process.env).pipe(
+          yield* materialize(mirrorDir, batch.tip, tree, deps, manifests, safeEnv).pipe(
             Effect.mapError((cause) => new TrainCheckError({ message: String(cause), cause })),
           );
           // ci.yml: the public index, else shape-only checks.
@@ -81,7 +83,7 @@ const program = Effect.gen(function* () {
             },
             catch: () => null,
           }).pipe(Effect.catch(() => Effect.succeed(null as string | null)));
-          return yield* runRecordGroupChecks(tree, process.env as Record<string, string>, ctx);
+          return yield* runRecordGroupChecks(tree, safeEnv, ctx);
         }),
       });
     }),

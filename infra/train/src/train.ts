@@ -1285,19 +1285,26 @@ export const layer = Layer.effect(
             `train-${batch.tip.slice(0, 12)}`,
           );
           ms.verdict += (yield* Clock.currentTimeMillis) - t;
+          const isHeadMovedVerdict = (verdict: VerdictDecision | undefined): boolean =>
+            verdict?.conclusion === "failure" && verdict.reasons.length > 0 && verdict.reasons.every((r) => r === "head-moved");
+          const headMoved = batch.entries.filter((e) => isHeadMovedVerdict(v.get(e.number))).map((e) => e.number);
           const failed = batch.entries.filter((e) => {
             const verdict = v.get(e.number);
-            return verdict?.conclusion === "failure" && !isWaitOnlyDecision(verdict);
+            return verdict?.conclusion === "failure" && !isWaitOnlyDecision(verdict) && !isHeadMovedVerdict(verdict);
           }).map((e) => e.number);
           const unavailable = batch.entries.filter((e) => {
             const verdict = v.get(e.number);
             return !verdict || verdict.conclusion === "unavailable" || isWaitOnlyDecision(verdict);
           }).map((e) => e.number);
-          if (failed.length === 0 && unavailable.length === 0) {
+          if (failed.length === 0 && unavailable.length === 0 && headMoved.length === 0) {
             if (b.verdict === undefined) b.verdict = "passed";
             break;
           }
-          b.verdict = { failed, unavailable };
+          b.verdict = { failed, unavailable: [...unavailable, ...headMoved] };
+          for (const n of headMoved) {
+            b.dropped.push({ number: n, reason: "head-moved", detail: "changed before verdict" });
+            yield* park(n, "head-moved", true);
+          }
           for (const n of failed) {
             yield* park(n, "gate-failed");
             const reasons = [...(v.get(n)?.reasons ?? [])];
@@ -1310,7 +1317,7 @@ export const layer = Layer.effect(
           // The verdict is per PR, so the PRs that passed keep theirs. Rebuild the batch from them alone and run the
           // checks again on that tree (seconds), then push in this cycle: what is pushed is still exactly a tree the
           // checks passed.
-          const out = new Set([...failed, ...unavailable]);
+          const out = new Set([...failed, ...unavailable, ...headMoved]);
           const keep = batch.entries
             .filter((e) => !out.has(e.number))
             .map((e) => ({ number: e.number, headOid: e.headOid, title: st.eligible.get(e.number)?.title ?? "" }));

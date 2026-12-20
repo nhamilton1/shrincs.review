@@ -136,9 +136,9 @@ export interface MirrorLintIssue {
 }
 
 const EXTERNAL_GH_LINK_RE =
-  /https?:\/\/(?:www\.)?github\.com\/(?!shrincsnet\/)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull|pulls|discussions|commit|commits)\b(?:[^\s)\]`"'<>]*[^\s)\]`"'<>.,;:!?])?/gi;
+  /(?:https?:\/\/[^\s)\]`"'<>]*?github\.com\.?(?::\d+)?\/+[^\s)\]`"'<>]*[^\s)\]`"'<>.,;:!?]|(?<![A-Za-z0-9._:/-])www\.github\.com\/[^\s)\]`"'<>]*[^\s)\]`"'<>.,;:!?])/gi;
 const EXTERNAL_GH_MD_LINK_RE =
-  /\[([^\]]+)\]\((https?:\/\/(?:www\.)?github\.com\/(?!shrincsnet\/)[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull|pulls|discussions|commit|commits)[^)\s]*)\)/gi;
+  /\[([^\]]+)\]\(((?:https?:\/\/[^\s)\]`"'<>]*?github\.com\.?(?::\d+)?\/+|www\.github\.com\/)[^)\s]*)\)/gi;
 const BARE_MENTION_RE = /(?<![A-Za-z0-9_/-])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\/[A-Za-z0-9_.-]+)?)\b/g;
 const CROSS_REF_RE = /(?<![A-Za-z0-9_/-])(?!shrincsnet\/)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\b/gi;
 const COMMIT_REF_RE = /(?<![A-Za-z0-9_/-])(?!shrincsnet\/)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)@([0-9a-f]{7,40})\b/gi;
@@ -146,6 +146,63 @@ const SANITIZE_COMBINED_RE = new RegExp(
   [EXTERNAL_GH_LINK_RE.source, COMMIT_REF_RE.source, CROSS_REF_RE.source, BARE_MENTION_RE.source].join("|"),
   "gi",
 );
+
+const EXTERNAL_GH_ACTIVITY_SEGS = new Set(["issues", "pull", "pulls", "discussions", "commit", "commits"]);
+
+/** Normalize CRLF and bare CR line endings to LF so CR cannot hide links/mentions from line-oriented Markdown parsing. */
+function normalizeMirrorNewlines(s: string): string {
+  return s.replace(/\r\n?/g, "\n");
+}
+
+/**
+ * URL-aware F5 check for GitHub activity links: resolves dot-segments (`/shrincsnet/../SHRINCS/...`),
+ * double slashes, trailing DNS dots (`github.com.`), ports, userinfo, percent-encoding, and scheme-less `www.github.com/...`.
+ * Returns true if the URL points to an issue/PR/discussion/commit outside `shrincsnet/`.
+ */
+function isExternalGithubActivityUrl(raw: string): boolean {
+  const withScheme = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    return true;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (host !== "github.com" && host !== "www.github.com") return false;
+  const segments = parsed.pathname
+    .split("/")
+    .filter(Boolean)
+    .map((s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    });
+  if (segments.length < 3) return false;
+  if (segments[0]!.toLowerCase() === "shrincsnet") return false;
+  return EXTERNAL_GH_ACTIVITY_SEGS.has(segments[2]!.toLowerCase());
+}
+
+/** Neutralize HTML comment delimiters in untrusted contributor fields so they cannot smuggle `<!-- shrincs-* -->` markers. */
+function neutralizeHtmlComments(text: string): string {
+  return text.replace(/<!--/g, "&lt;!--").replace(/-->/g, "--&gt;");
+}
+
+/** Truncate raw text BEFORE F5 sanitization so code-span backtick wrappers are never split across the cutoff. */
+function sanitizeBoundedTitle(raw: string, maxChars = 180): string {
+  const clean = neutralizeHtmlComments(normalizeMirrorNewlines(raw)).replace(/\n+/g, " ").trim();
+  const direct = sanitizeMirrorOutbound(clean);
+  if (direct.length <= maxChars) return direct;
+  let lo = 0;
+  let hi = Math.min(clean.length, maxChars);
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (sanitizeMirrorOutbound(clean.slice(0, mid)).length <= maxChars) lo = mid;
+    else hi = mid - 1;
+  }
+  return sanitizeMirrorOutbound(clean.slice(0, lo));
+}
 
 const JARGON_PATTERNS: ReadonlyArray<{ re: RegExp; label: string }> = [
   { re: /\bREQ-\d{3,}\b/g, label: "internal requirement code (REQ-*)" },
@@ -164,8 +221,21 @@ interface MarkdownSegment {
   isCode: boolean;
 }
 
-const FENCE_OPEN_RE = /^(?: {0,3}(?:> ?)*) {0,3}(`{3,}|~{3,})(.*)$/;
-const FENCE_CLOSE_RE = /^(?: {0,3}(?:> ?)*) {0,3}(`{3,}|~{3,})[ \t]*$/;
+const FENCE_OPEN_RE = /^((?: {0,3}> ?)*) {0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^((?: {0,3}> ?)*) {0,3}(`{3,}|~{3,})[ \t]*$/;
+
+function blockquoteDepth(prefix: string): number {
+  let depth = 0;
+  for (let i = 0; i < prefix.length; i++) {
+    if (prefix[i] === ">") depth++;
+  }
+  return depth;
+}
+
+function lineBlockquoteDepth(line: string): number {
+  const m = /^((?: {0,3}> ?)*)/.exec(line);
+  return m ? blockquoteDepth(m[1]!) : 0;
+}
 
 /**
  * Scan inline CommonMark/GFM code spans (§6.1) within a non-fenced text chunk.
@@ -229,12 +299,14 @@ function scanInlineCodeSpans(chunk: string, out: MarkdownSegment[]): void {
  * Partition Markdown into CommonMark/GFM code blocks/spans (`isCode: true`) and live prose (`isCode: false`),
  * handling both backtick and tilde fenced code blocks (§4.5) and arbitrary-length backtick inline code spans (§6.1).
  */
-function tokenizeMarkdownCode(md: string): MarkdownSegment[] {
+function tokenizeMarkdownCode(rawMd: string): MarkdownSegment[] {
+  const md = normalizeMirrorNewlines(rawMd);
   const out: MarkdownSegment[] = [];
   const lineRe = /[^\n]*(?:\n|$)/g;
   let plainBuf = "";
   let fenceChar: "`" | "~" | null = null;
   let fenceLen = 0;
+  let fenceQuoteDepth = 0;
   let fenceBuf = "";
 
   const flushPlain = () => {
@@ -248,29 +320,49 @@ function tokenizeMarkdownCode(md: string): MarkdownSegment[] {
   while ((m = lineRe.exec(md)) !== null) {
     const rawLine = m[0];
     if (rawLine.length === 0) break;
-    const strippedLine = rawLine.replace(/\r?\n$/, "");
+    const strippedLine = rawLine.replace(/\n$/, "");
 
     if (fenceChar !== null) {
-      fenceBuf += rawLine;
-      const closeMatch = FENCE_CLOSE_RE.exec(strippedLine);
-      if (closeMatch && closeMatch[1]![0] === fenceChar && closeMatch[1]!.length >= fenceLen) {
-        out.push({ text: fenceBuf, isCode: true });
+      // Fail closed if a blockquote container ends or an HTML comment closes before the fence closes:
+      // treat the unclosed fence buffer as live prose so trailing mentions/URLs can never be hidden.
+      const depth = lineBlockquoteDepth(strippedLine);
+      if (depth < fenceQuoteDepth) {
+        plainBuf += fenceBuf;
         fenceChar = null;
         fenceLen = 0;
+        fenceQuoteDepth = 0;
         fenceBuf = "";
+        // Fall through to process current line as plain/opening line.
+      } else {
+        fenceBuf += rawLine;
+        const closeMatch = FENCE_CLOSE_RE.exec(strippedLine);
+        if (
+          closeMatch &&
+          blockquoteDepth(closeMatch[1]!) === fenceQuoteDepth &&
+          closeMatch[2]![0] === fenceChar &&
+          closeMatch[2]!.length >= fenceLen
+        ) {
+          out.push({ text: fenceBuf, isCode: true });
+          fenceChar = null;
+          fenceLen = 0;
+          fenceQuoteDepth = 0;
+          fenceBuf = "";
+        }
+        continue;
       }
-      continue;
     }
 
     const openMatch = FENCE_OPEN_RE.exec(strippedLine);
     if (openMatch) {
-      const marker = openMatch[1]!;
-      const info = openMatch[2] ?? "";
+      const qPrefix = openMatch[1] ?? "";
+      const marker = openMatch[2]!;
+      const info = openMatch[3] ?? "";
       // Per CommonMark §4.5, info strings for backtick code fences cannot contain backtick characters.
       if (marker[0] === "~" || !info.includes("`")) {
         flushPlain();
         fenceChar = marker[0] as "`" | "~";
         fenceLen = marker.length;
+        fenceQuoteDepth = blockquoteDepth(qPrefix);
         fenceBuf = rawLine;
         continue;
       }
@@ -279,8 +371,10 @@ function tokenizeMarkdownCode(md: string): MarkdownSegment[] {
     plainBuf += rawLine;
   }
 
+  // Fail closed on unclosed fences at EOF: treat as live prose so an unclosed fence (e.g., inside an HTML comment)
+  // can never hide downstream mentions or external URLs from sanitization/linting.
   if (fenceChar !== null && fenceBuf) {
-    out.push({ text: fenceBuf, isCode: true });
+    plainBuf += fenceBuf;
   }
   flushPlain();
   return out;
@@ -301,14 +395,17 @@ function stripCodeSpans(md: string): string {
  * - defangs bare `@username` mentions to `` `@username` `` so upstream authors are never pinged,
  * - wraps external `owner/repo#123` and `owner/repo@<sha>` references in backticks.
  */
-export function sanitizeMirrorOutbound(md: string): string {
+export function sanitizeMirrorOutbound(rawMd: string): string {
+  const md = normalizeMirrorNewlines(rawMd);
   // Pass 1: unwrap external GitHub markdown links `[label](url)` in plain prose so `url` becomes a code span
   // while `label` stays eligible for mention/cross-ref sanitization in Pass 2.
   const unwrapped = tokenizeMarkdownCode(md)
     .map((seg) =>
       seg.isCode
         ? seg.text
-        : seg.text.replace(EXTERNAL_GH_MD_LINK_RE, (_m, label: string, url: string) => `${label} (\`${url}\`)`),
+        : seg.text.replace(EXTERNAL_GH_MD_LINK_RE, (full, label: string, url: string) =>
+            isExternalGithubActivityUrl(url) ? `${label} (\`${url}\`)` : full,
+          ),
     )
     .join("");
 
@@ -321,7 +418,12 @@ export function sanitizeMirrorOutbound(md: string): string {
       // Escape any unclosed stray backticks in this plain segment so newly inserted code spans cannot desync.
       const safe = seg.text.replace(/(?<!\\)`/g, "\\`");
       SANITIZE_COMBINED_RE.lastIndex = 0;
-      return safe.replace(SANITIZE_COMBINED_RE, (match) => `\`${match}\``);
+      return safe.replace(SANITIZE_COMBINED_RE, (match) => {
+        if (/^(?:https?:\/\/|www\.github\.com\/)/i.test(match) && !isExternalGithubActivityUrl(match)) {
+          return match;
+        }
+        return `\`${match}\``;
+      });
     })
     .join("");
 }
@@ -330,11 +432,13 @@ export function sanitizeMirrorOutbound(md: string): string {
  * Lint mirror-bound Markdown for F5 notification leaks and internal jargon.
  * Returns an empty array when safe and human-friendly.
  */
-export function lintMirrorText(md: string): MirrorLintIssue[] {
+export function lintMirrorText(rawMd: string): MirrorLintIssue[] {
+  const md = normalizeMirrorNewlines(rawMd);
   const issues: MirrorLintIssue[] = [];
   const plain = stripCodeSpans(md);
 
   for (const m of plain.matchAll(EXTERNAL_GH_LINK_RE)) {
+    if (!isExternalGithubActivityUrl(m[0])) continue;
     issues.push({
       rule: "f5.upstream-url",
       match: m[0],
@@ -731,27 +835,27 @@ export function renderMirrorFindingPost(input: MirrorFindingInput): { title: str
   const findingUrl = `${input.siteOrigin.replace(/\/$/, "")}/findings/${input.findingId}/`;
   const humanType = HUMAN_TYPE[input.findingType] ?? input.findingType;
   const prefix = input.kind === "fix-pr" ? "Fix: " : input.kind === "draft-pr" ? "Repro: " : "";
-  const title = sanitizeMirrorOutbound(`${prefix}${input.title}`).slice(0, 180);
+  const title = sanitizeBoundedTitle(`${prefix}${input.title}`, 180);
 
   const sections: string[] = [
     `> **Confirmed finding from [shrincs.review](${findingUrl})** · Severity: **${input.severity}** · Category: **${humanType}** · Pinned commit: \`${shortSha}\` (\`${input.sourceRepo}\`)`,
     "",
     "## Summary",
     "",
-    input.summary.trim(),
+    neutralizeHtmlComments(input.summary.trim()),
   ];
 
   if (input.theIssue?.trim()) {
-    sections.push("", "## What is happening", "", input.theIssue.trim());
+    sections.push("", "## What is happening", "", neutralizeHtmlComments(input.theIssue.trim()));
   }
   if (input.doesItMatter?.trim()) {
-    sections.push("", "## Why it matters", "", input.doesItMatter.trim());
+    sections.push("", "## Why it matters", "", neutralizeHtmlComments(input.doesItMatter.trim()));
   }
   if (input.reproSummary?.trim()) {
-    sections.push("", "## Reproduction", "", input.reproSummary.trim());
+    sections.push("", "## Reproduction", "", neutralizeHtmlComments(input.reproSummary.trim()));
   }
   if (input.whatWouldFixIt?.trim()) {
-    sections.push("", "## Suggested fix", "", input.whatWouldFixIt.trim());
+    sections.push("", "## Suggested fix", "", neutralizeHtmlComments(input.whatWouldFixIt.trim()));
   }
 
   sections.push(

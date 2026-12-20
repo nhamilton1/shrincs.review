@@ -33,6 +33,7 @@ import {
   createMirrorLinkTargetExists,
   extractMirrorFindingIds,
   lintMirrorText,
+  sanitizeMirrorOutbound,
   mirrorLabelsForFinding,
 } from "../../checker/src/mirror-docs.ts";
 import { loadMirrorsConfig, type MirrorEntryConfig } from "../../checker/src/mirrors.ts";
@@ -984,7 +985,8 @@ async function processMirror(opts: {
       testSummary: v.testSummary,
       evidence: { ref: "review-evidence" },
     });
-    const lint = lintMirrorText(`${v.plan.title}\n${previewBody}`);
+    const sanitizedTitle = sanitizeMirrorOutbound(v.plan.title);
+    const lint = [...lintMirrorText(sanitizedTitle), ...lintMirrorText(previewBody)];
     if (lint.length > 0) {
       console.warn(`  SKIP PR proposal/${v.plan.slug} due to F5/jargon lint:`, lint.map((i) => i.rule));
       skippedProposalSlugs.add(v.plan.slug);
@@ -1058,7 +1060,8 @@ async function processMirror(opts: {
       testSummary: v.testSummary,
       evidence: evidenceBase,
     });
-    const finalLint = lintMirrorText(`${v.plan.title}\n${prBody}`);
+    const sanitizedTitle = sanitizeMirrorOutbound(v.plan.title);
+    const finalLint = [...lintMirrorText(sanitizedTitle), ...lintMirrorText(prBody)];
     if (finalLint.length > 0) {
       throw new Error(
         `Pre-linted proposal/${v.plan.slug} unexpectedly failed F5/jargon lint: ${finalLint.map((i) => i.rule).join(",")}`,
@@ -1075,7 +1078,7 @@ async function processMirror(opts: {
           .join(", ")}`,
       );
     }
-    const preparedTitle = preparePublishedBody(v.plan.title, {
+    const preparedTitle = preparePublishedBody(sanitizedTitle, {
       mirrorRepo: mirror.mirror_repo,
       targetExists: publishLinkTargetExists,
     });

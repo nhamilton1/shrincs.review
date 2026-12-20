@@ -207,7 +207,7 @@ function supersedesTargets(data: Record<string, unknown>): string {
 }
 
 const FOREIGN_FROZEN_FIELDS = [
-  "kind", "follow_ups", "stratum", "promoted_to_finding", "subject", "task", "lease",
+  "kind", "follow_ups", "stratum", "promoted_to_finding", "points_basis", "subject", "task", "lease",
   "statement_ref", "assumptions", "kernel_type_hash", "system", "model_scope", "origin",
 ] as const;
 
@@ -407,7 +407,8 @@ function checkRecordOwnershipAndImmutability(
       }
     }
     const setsTrusted = Boolean(head.scope_author_maintainer) && !(base && base.scope_author_maintainer);
-    const setsBasis = typeof head.points_basis === "number" && head.points_basis !== base?.points_basis;
+    const setsBasis = (typeof head.points_basis === "number" || typeof base?.points_basis === "number")
+      && head.points_basis !== base?.points_basis;
     const rewritesMaintainerTask = Boolean(base?.scope_author_maintainer) && f.status === "modified";
     if (setsTrusted || setsBasis || rewritesMaintainerTask) {
       out.push({
@@ -833,10 +834,11 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   // (GitHub forbids non-collaborators from reopening PRs closed by a bot; issues #36055, #36599, #36715, #36726).
   // Only unfixable-in-place failures (`naming`/invalid branch, `tier-t0`, `no-lease` set above) auto-close.
 
-  // submission-gate for findings (REQ-1211, 03 §2.3 A): T1+, valid lease owning the ID, lint clean.
+  // submission-gate for findings (REQ-1211, 03 §2.3 A): T1+, verified author/lease owning the ID, lint clean.
   let intake: GateDecision["intake"] = null;
   const fid = r.branch?.finding;
   if (input.event === "pull_request" && kind === "finding" && fid && close === null && errors.length === 0
+      && !reasons.has("author-unverified") && !reasons.has("lease-unverified")
       && (input.lease.status === "active" || input.lease.status === "grace") && input.lease.owns_finding_id === true) {
     intake = { finding_id: fid, pr: input.pr.number, head_sha: input.pr.head_sha, author_id: input.pr.author_id };
   }

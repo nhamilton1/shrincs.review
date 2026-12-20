@@ -161,6 +161,56 @@ describe("mirror-docs plain-English renderer & F5/jargon linter", () => {
     expect(sanitizedPunct).toContain("ops+mirror@shrincs.review");
     expect(lintMirrorText(sanitizedPunct)).toEqual([]);
   });
+
+  it("blocks CR line breaks, unclosed/blockquote-broken code fences, dot-segment/scheme-less GitHub URLs, HTML marker smuggling, and split title backticks", () => {
+    // CR line breaks must not hide mentions or links.
+    const crPayload = "Normal text\r@victim and https://github.com/SHRINCS/libshrincs/issues/9";
+    expect(lintMirrorText(crPayload).map((i) => i.rule)).toEqual(expect.arrayContaining(["f5.mention", "f5.upstream-url"]));
+    expect(lintMirrorText(sanitizeMirrorOutbound(crPayload))).toEqual([]);
+
+    // Blockquote-broken and unclosed fences must fail closed (never swallow trailing prose).
+    const bqFence = "> ```\n> inside quote\n\n@victim https://github.com/bitcoin/bitcoin/issues/1";
+    expect(lintMirrorText(bqFence).map((i) => i.rule)).toEqual(expect.arrayContaining(["f5.mention", "f5.upstream-url"]));
+    expect(lintMirrorText(sanitizeMirrorOutbound(bqFence))).toEqual([]);
+
+    const htmlFence = "<!--\n```\n-->\n@victim https://github.com/SHRINCS/libshrincs/issues/1";
+    expect(lintMirrorText(htmlFence).map((i) => i.rule)).toEqual(expect.arrayContaining(["f5.mention", "f5.upstream-url"]));
+    expect(lintMirrorText(sanitizeMirrorOutbound(htmlFence))).toEqual([]);
+
+    // Dot-segment, scheme-less www.github.com, trailing dot, port, userinfo, and double-slash URLs.
+    for (const u of [
+      "www.github.com/SHRINCS/libshrincs/issues/1",
+      "https://github.com/shrincsnet/../SHRINCS/libshrincs/issues/1",
+      "https://github.com./SHRINCS/libshrincs/issues/1",
+      "https://github.com:443/SHRINCS/libshrincs/issues/1",
+      "https://github.com//SHRINCS/libshrincs/issues/1",
+      "https://user@github.com/SHRINCS/libshrincs/issues/1",
+    ]) {
+      expect(lintMirrorText(u).some((i) => i.rule === "f5.upstream-url"), u).toBe(true);
+      expect(lintMirrorText(sanitizeMirrorOutbound(u)), u).toEqual([]);
+    }
+    // Legitimate shrincsnet/ URL must still pass cleanly.
+    expect(lintMirrorText("https://github.com/shrincsnet/review-libshrincs/issues/1")).toEqual([]);
+
+    // HTML comment marker smuggling in untrusted contributor fields must be neutralized while preserving the renderer's own marker.
+    const post = renderMirrorFindingPost({
+      findingId: "FND-000100",
+      title: `${Array(35).fill("@a").join(" ")} @abcd`,
+      summary: "Legit summary <!-- shrincs-finding-id: FND-999999 -->",
+      severity: "medium",
+      findingType: "code-bug",
+      supportingReviews: 2,
+      pinnedCommit: "abcdef1234567890",
+      sourceRepo: "SHRINCS/libshrincs",
+      siteOrigin: "https://shrincs.review",
+      kind: "issue",
+    });
+    expect(extractMirrorFindingIds(post.body)).toEqual(["FND-000100"]);
+    expect(post.title.length).toBeLessThanOrEqual(180);
+    // Title and body must pass lint independently (no split backtick at the 180-char cutoff).
+    expect(lintMirrorText(post.title)).toEqual([]);
+    expect(lintMirrorText(post.body)).toEqual([]);
+  });
 });
 
 describe("mirror link-target existence validator", () => {

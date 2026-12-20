@@ -83,9 +83,18 @@ export async function queuedHead(gh: GitHubClient, groupSha: string, prFiles: re
           if (prevBlob !== undefined && prevBlob !== null) return "changed";
         }
       }
-      if (!group.has(f.filename) && oid.test(f.sha ?? "")) {
-        const blob = await readBlob(f.filename);
-        if (blob !== undefined && blob !== f.sha) return "changed";
+      if (oid.test(f.sha ?? "")) {
+        const g = group.get(f.filename);
+        if (g && (g.status === "added" || g.status === "renamed")) {
+          if (!oid.test(g.sha ?? "")) {
+            unknown = true;
+          } else if (g.sha !== f.sha) {
+            return "changed";
+          }
+        } else {
+          const blob = await readBlob(f.filename);
+          if (blob !== undefined && blob !== f.sha) return "changed";
+        }
       }
       continue;
     }
@@ -101,7 +110,16 @@ export async function queuedHead(gh: GitHubClient, groupSha: string, prFiles: re
     if (f.status !== "added" || !oid.test(f.sha ?? "")) continue;
     const g = group.get(f.filename);
     if (g) {
-      if (g.status === "added" && oid.test(g.sha ?? "") && g.sha !== f.sha) return "changed";
+      if (g.status === "added" || g.status === "renamed") {
+        if (!oid.test(g.sha ?? "")) {
+          unknown = true;
+        } else if (g.sha !== f.sha) {
+          return "changed";
+        }
+        continue;
+      }
+      const blob = await readBlob(f.filename);
+      if (blob !== undefined && blob !== f.sha) return "changed";
       continue;
     }
     // The group does not change this path, so it has the parent's file there. That is right only when `main`

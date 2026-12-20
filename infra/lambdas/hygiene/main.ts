@@ -65,6 +65,7 @@ export const OPTIONAL_ENV = [
   "QUEUE_CI_BUCKET",
   "ORCHESTRATOR_BOT_USER_ID",
   "READ_BROKER_FUNCTION_NAME",
+  "TRAIN_VERDICT_ONLY",
   "SPAM_GUARD_EXTRA_DOMAINS",
   "SPAM_GUARD_MAX_WRITES_PER_MIN",
   "SPAM_GUARD_GUIDANCE_REPLIES",
@@ -112,8 +113,12 @@ const defaultPeopleCacheGet = PeopleCache.prototype.get;
  */
 export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts): (event: HygieneEvent) => Effect.Effect<HygieneHandlerOutput, unknown> {
   const verifyCi = cfg.VERIFY_MERGE_GROUP_CI === "true";
+  const trainVerdictOnly = cfg.TRAIN_VERDICT_ONLY === "true";
   if (cfg.VERIFY_MERGE_GROUP_CI !== undefined && !verifyCi && cfg.VERIFY_MERGE_GROUP_CI !== "false") {
     throw new Error("hygiene: invalid VERIFY_MERGE_GROUP_CI");
+  }
+  if (cfg.TRAIN_VERDICT_ONLY !== undefined && !trainVerdictOnly && cfg.TRAIN_VERDICT_ONLY !== "false") {
+    throw new Error("hygiene: invalid TRAIN_VERDICT_ONLY");
   }
   if (verifyCi && !cfg.QUEUE_CI_BUCKET) throw new Error("hygiene: missing QUEUE_CI_BUCKET");
   const checkpoint = verifyCi ? { bucket: cfg.QUEUE_CI_BUCKET!, store: ports.queueStore ?? new S3ObjectStore() } : undefined;
@@ -735,6 +740,12 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
   return Effect.fn("hygiene.handleEvent")(function* (
     event: HygieneEvent,
   ): Effect.fn.Return<HygieneHandlerOutput, unknown> {
+    if (trainVerdictOnly) {
+      if (!isTrainVerdictRequest(event)) {
+        return yield* Effect.fail(new Error("hygiene: train-verdict-only mode rejects non-verdict events"));
+      }
+      return yield* verdictEffect(event);
+    }
     if (isSqs(event)) {
       log.warn("hygiene.sqs-ignored", { records: event.Records.length });
       return { batchItemFailures: [] };
