@@ -18,7 +18,7 @@ import type { Batch } from "../src/batch.ts";
 import type { GqlPull } from "../src/candidates.ts";
 import type { CheckOutcome } from "../src/checks.ts";
 import { TrainGit } from "../src/git.ts";
-import { GitHubHttpError, TrainGitHub, type GitHubError, type RateLimit } from "../src/github.ts";
+import { GitHubGraphQLError, GitHubHttpError, TrainGitHub, type GitHubError, type RateLimit } from "../src/github.ts";
 import {
   CheckRunner,
   createCycleVerdictMemo,
@@ -1766,12 +1766,12 @@ describe("Train.cycle (ADR 5098)", () => {
 
     expect(out.r1.candidates).toBe(0);
     expect(out.r2.pushed?.prs).toEqual([501]);
-    // Pass 1 refreshed 1..500; pass 2 refreshed 501 + 1..499 (and verify refresh of 501).
-    const pass1Nums = refreshedBatches.slice(0, 10).flat();
+    // Pass 1 refreshed 1..500 (20 chunks of 25); pass 2 refreshed 501 + 1..499 (and verify refresh of 501).
+    const pass1Nums = refreshedBatches.slice(0, 20).flat();
     expect(pass1Nums).toHaveLength(500);
     expect(pass1Nums[0]).toBe(1);
     expect(pass1Nums[499]).toBe(500);
-    const pass2Nums = refreshedBatches.slice(10, 20).flat();
+    const pass2Nums = refreshedBatches.slice(20, 40).flat();
     expect(pass2Nums).toHaveLength(500);
     expect(pass2Nums[0]).toBe(501);
     expect(new Set(pass2Nums).size).toBe(500);
@@ -1782,5 +1782,206 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(out.afterPass2.get(500)?.checkedAtMs).toBe(t0);
     expect(out.afterPass2.get(1)?.checkedAtMs).toBe(t0 + 6 * 60_000);
     expect(out.afterPass2.get(501)?.checkedAtMs).toBe(t0 + 6 * 60_000);
+  });
+
+  it("preserves scanCheckpoint, falls back to incremental scan, and backs off when a periodic full scan fails", async () => {
+    setup([1, 2, 3]);
+    const allPulls = [
+      pull(1, { updatedAt: "2026-12-20T10:00:03Z" }),
+      pull(2, { updatedAt: "2026-12-20T10:00:02Z" }),
+      pull(3, { updatedAt: "2026-12-20T10:00:01Z" }),
+    ];
+    let failPage2 = false;
+    let page2Calls = 0;
+    const ghLayer = Layer.succeed(
+      TrainGitHub.Service,
+      TrainGitHub.Service.of({
+        graphql: ((q: string, vars?: Record<string, unknown>) => {
+          if (q.includes("mergeQueue")) return Effect.succeed({ repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } } } });
+          if (q.includes("pullRequests(")) {
+            const after = vars?.after as string | null | undefined;
+            if (!after) {
+              return Effect.succeed({
+                repository: { pullRequests: { nodes: [allPulls[0]!, allPulls[1]!], pageInfo: { hasNextPage: true, endCursor: "p2" } } },
+              });
+            }
+            page2Calls++;
+            if (failPage2) return Effect.fail(new GitHubGraphQLError({ message: "empty GraphQL response" }));
+            return Effect.succeed({
+              repository: { pullRequests: { nodes: [allPulls[2]!], pageInfo: { hasNextPage: false, endCursor: null } } },
+            });
+          }
+          const repoObj: Record<string, GqlPull | null> = {};
+          for (const p of allPulls) repoObj[`p${p.number}`] = p;
+          return Effect.succeed({ repository: repoObj });
+        }) as never,
+        rest: () => Effect.succeed({ check_runs: [] }) as never,
+        gitEnv: () => Effect.succeed(ENV),
+        stats: () => Effect.succeed({ spent: 0, restCalls: 0, lastRate: { remaining: 5000, resetAt: "2099-01-01T00:00:00Z" } } as never),
+      }),
+    );
+
+    const layer = makeTrainLayer(cfg("live", { maxBatch: 1 }), ghLayer).pipe(Layer.merge(TestClock.layer()));
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-20T10:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // Cycle 1: initial full scan succeeds (page2Calls=1), merges PR 1.
+        const r1 = yield* t.cycle();
+        expect(r1.pushed?.prs).toEqual([1]);
+        expect(page2Calls).toBe(1);
+
+        // +125 min: periodic full scan is due, page 2 fails -> keeps scanCheckpoint, falls back to incremental, merges PR 2!
+        failPage2 = true;
+        yield* TestClock.adjust(Duration.minutes(125));
+        const r2 = yield* t.cycle();
+        expect(r2.pushed?.prs).toEqual([2]);
+        expect(page2Calls).toBe(2);
+
+        // +1 min (within 15-min full-scan backoff): stays incremental (does NOT call page 2 again), merges PR 3!
+        yield* TestClock.adjust(Duration.minutes(1));
+        const r3 = yield* t.cycle();
+        expect(r3.pushed?.prs).toEqual([3]);
+        expect(page2Calls).toBe(2);
+
+        // +16 min (past 15-min backoff): periodic full scan retries and succeeds (page2Calls=3).
+        failPage2 = false;
+        yield* TestClock.adjust(Duration.minutes(16));
+        yield* t.cycle();
+        expect(page2Calls).toBe(3);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it("cold-start partial full scan proceeds with ready PRs already read without advancing lastScanAt", async () => {
+    setup([1, 2]);
+    const p1 = pull(1, { updatedAt: "2026-12-20T10:00:02Z" });
+    const p2 = pull(2, { updatedAt: "2026-12-20T10:00:01Z" });
+    const ghLayer = Layer.succeed(
+      TrainGitHub.Service,
+      TrainGitHub.Service.of({
+        graphql: ((q: string, vars?: Record<string, unknown>) => {
+          if (q.includes("mergeQueue")) return Effect.succeed({ repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } } } });
+          if (q.includes("pullRequests(")) {
+            if (!vars?.after) {
+              return Effect.succeed({
+                repository: { pullRequests: { nodes: [p1], pageInfo: { hasNextPage: true, endCursor: "p2" } } },
+              });
+            }
+            return Effect.fail(new GitHubGraphQLError({ message: "empty GraphQL response" }));
+          }
+          return Effect.succeed({ repository: { p1, p2 } });
+        }) as never,
+        rest: () => Effect.succeed({ check_runs: [] }) as never,
+        gitEnv: () => Effect.succeed(ENV),
+        stats: () => Effect.succeed({ spent: 0, restCalls: 0, lastRate: undefined } as never),
+      }),
+    );
+
+    const layer = makeTrainLayer(cfg("live", { maxBatch: 1 }), ghLayer).pipe(Layer.merge(TestClock.layer()));
+    const { r1, lastScanAt } = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-20T12:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const r1 = yield* t.cycle();
+        return { r1, lastScanAt: yield* t.lastScanAt() };
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r1.pushed?.prs).toEqual([1]);
+    expect(lastScanAt).toBe(0);
+  });
+
+  it("drops a poison-pill PR whose older-dated follow-up collides with an already-merged main record without halving the batch", async () => {
+    setup([1, 2, 3], {
+      1: { "graveyard/GRV-081008.md": "grv 1\n" },
+      2: { "reviews/REV-000002.md": "rev 2\n" },
+      3: { "reviews/REV-000003.md": "rev 3\n" },
+    });
+    let calls = 0;
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) => Effect.sync(() => {
+          calls++;
+          if (batch.entries.some((e) => e.number === 1)) {
+            return {
+              ok: false,
+              steps: [{
+                name: "validate" as const,
+                ok: false,
+                code: 1,
+                ms: 1,
+                tail: "error findings/FND-131469/finding.md: [follow-up.duplicate] follow_ups[1] (LEAD-auto-FND-131469-2) duplicates LEAD-auto-GRV-081008-2; link to it in your notes instead",
+              }],
+            };
+          }
+          return passOutcome;
+        }),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2), pull(3)]), { checks: checksLayer });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r.pushed?.prs).toEqual([2, 3]);
+    expect(r.batch?.rebuilds).toBe(1);
+    expect(calls).toBe(2); // initial 3-PR batch + rebuilt 2-PR batch; zero halving and zero solo checks
+    expect(r.batch?.dropped).toEqual([
+      expect.objectContaining({
+        number: 1,
+        reason: "checks-failed",
+        detail: expect.stringContaining("conflicts with findings/FND-131469/finding.md"),
+      }),
+    ]);
+  });
+
+  it("checks bare base on unattributed failures and aborts without bisecting or auto-closing PRs when base/env is broken (#108047)", async () => {
+    setup([1, 2, 3]);
+    const restCalls: string[] = [];
+    let checkCalls = 0;
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: () => Effect.sync(() => {
+          checkCalls++;
+          return {
+            ok: false,
+            steps: [{
+              name: "seed-baseline" as const,
+              ok: false,
+              code: 1,
+              ms: 1,
+              tail: "Error: EACCES: permission denied, open '/var/lib/shrincs-train/work/batch-current/vitest.config.ts.timestamp.mjs'",
+            }],
+          };
+        }),
+      }),
+    );
+    const ghLayer = fakeGitHubLayer(() => [pull(1), pull(2), pull(3)], {
+      rest: (path) => {
+        restCalls.push(path);
+        return {};
+      },
+    });
+    const layer = makeTrainLayer(cfg("live", { closeDropped: true }), ghLayer, { checks: checksLayer });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r.pushed).toBeUndefined();
+    expect(r.batch?.dropped).toEqual([]);
+    expect(r.batch?.rebuilds).toBe(1);
+    expect(checkCalls).toBe(2); // 1 batch check + 1 bare-base check, then immediate abort
+    expect(restCalls).toEqual([]); // zero PRs auto-closed!
+    expect(r.batch?.failures).toContainEqual(expect.stringContaining("base: seed-baseline: Error: EACCES"));
   });
 });

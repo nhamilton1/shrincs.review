@@ -514,13 +514,19 @@ export function selectWaitingForRecheck(waiting: readonly number[], closedPrNumb
   return out;
 }
 
+const isMergeResultPendingError = (err: unknown): boolean => {
+  const inner = err instanceof HttpPortFailure ? err.cause : err;
+  return inner instanceof Error && inner.name === "MergeResultPendingError";
+};
+
 /**
  * A PR of `authorLogin` was merged or closed, so the author may be back under the open-PR limit: evaluate the
  * author's PRs that wait on it (label `hygiene:open-pr-limit`) again, oldest first (staggered across the oldest
  * `RECHECK_SPREAD_WINDOW` entries when many PRs wait so batch merges do not stampede on index 0). Like a review
  * event this only re-posts `shrincs-gate` and the labels; it never closes a PR and records no intake. Each PR counts
  * the author's open PRs afresh, so the ones still over the limit keep waiting. One failed evaluation does not stop
- * the others.
+ * the others; a pending GitHub test merge (`MergeResultPendingError`) is skipped cleanly so one recomputing PR does
+ * not fail the closed-PR invocation or starve the rest.
  */
 const recheckWaiting = Effect.fnUntraced(function* (deps: HygieneDeps, authorLogin: string, closedPrNumber: number | undefined, res: HygieneResult) {
   if (!deps.github.listOpenPrsByAuthor || !authorLogin) return res;
@@ -534,8 +540,17 @@ const recheckWaiting = Effect.fnUntraced(function* (deps: HygieneDeps, authorLog
     if (Exit.isSuccess(result)) {
       res.evaluated.push(...result.value.evaluated);
     } else {
+      const squashed = Cause.squash(result.cause);
       // Out of GitHub calls for this invocation: the rest wait for the next closed PR (or their own next event).
-      if (Cause.squash(result.cause) instanceof BudgetExhaustedError) break;
+      if (squashed instanceof BudgetExhaustedError) break;
+      // GitHub recomputes test merges lazily after main advances (such as right after a train push): skip this PR
+      // cleanly and continue to the remaining waiting PRs rather than failing the whole pull_request.closed invoke.
+      if (isMergeResultPendingError(squashed)) {
+        yield* Effect.logWarning("hygiene.recheck_merge_pending").pipe(
+          Effect.annotateLogs({ pr: n, author: authorLogin }),
+        );
+        continue;
+      }
       failure ??= result.cause;
     }
   }

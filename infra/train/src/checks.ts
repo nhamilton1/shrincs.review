@@ -146,19 +146,57 @@ export const runRecordGroupChecks = Effect.fn("TrainChecks.runRecordGroupChecks"
 });
 
 const ERROR_LINE = /^error ([^\s:]+): (.*)$/gm;
+const RECORD_ID_IN_PATH = /(?:^|\/)((?:GRV|FND|LEAD|REV|COV)-\d+)(?:\/|\.md$)/;
+const FOLLOW_UP_DUP_ID = /\[follow-up\.duplicate\].*\bduplicates\s+(?:LEAD-auto-)?((?:GRV|FND|LEAD|REV|COV)-\d+)/;
+const FOLLOW_UP_PROMOTED_TWICE_ID = /\[follow-up\.promoted-twice\].*\balready promoted by\s+((?:GRV|FND|LEAD|REV|COV)-\d+)/;
+const PRIOR_WORK_CITED_IDS = /\[prior-work\.citation-required\].*\(([^)]+)\)/;
+const SINGLE_RECORD_ID = /^(?:GRV|FND|COV)-\d+$/;
 
 /**
  * The added paths a failed step blames, each with its reason. `validate` prints `error <path>: [rule] message`; only
- * that path is at fault. The message can name other records (a citation error lists the earlier ones) and warnings
- * name records that are fine: matching the whole output refused 38 good PRs on 2026-12-15. Other steps have no such
- * format, so there a path counts when the output contains it.
+ * that path is at fault when it is one the batch added. The message can name other records (a citation error lists the
+ * earlier ones) and warnings name records that are fine: matching the whole output refused 38 good PRs on 2026-12-15.
+ *
+ * Exception for whole-tree cross-record collisions whose reported `<path>` is already on `main` (not in `added`): when
+ * an older-dated PR collides with a newer already-merged record on `main` (incident 2026-12-20: PR #96965 / GRV-081008
+ * created 2026-12-19 collided with already-merged FND-131469 created 2026-12-20), `validate` sorts by `created` and
+ * prints the error on the already-merged `main` path. For `[follow-up.duplicate]`, `[follow-up.promoted-twice]`, and
+ * `[prior-work.citation-required]`, if the message names a record ID added by this batch, blame that batch-added path
+ * so the offending PR is dropped instead of triggering blind batch halving.
  */
 export function failingRecordPaths(step: Pick<StepResult, "name" | "tail">, added: Iterable<string>): Map<string, string> {
   const out = new Map<string, string>();
   const paths = new Set(added);
   if (step.name === "validate") {
+    const addedById = new Map<string, string>();
+    for (const p of paths) {
+      const m = RECORD_ID_IN_PATH.exec(p);
+      if (m && !addedById.has(m[1]!)) addedById.set(m[1]!, p);
+    }
     for (const [, path, message] of step.tail.matchAll(ERROR_LINE)) {
-      if (paths.has(path!) && !out.has(path!)) out.set(path!, message!.slice(0, 300));
+      if (paths.has(path!)) {
+        if (!out.has(path!)) out.set(path!, message!.slice(0, 300));
+        continue;
+      }
+      const dupMatch = FOLLOW_UP_DUP_ID.exec(message!) ?? FOLLOW_UP_PROMOTED_TWICE_ID.exec(message!);
+      if (dupMatch) {
+        const culpritPath = addedById.get(dupMatch[1]!);
+        if (culpritPath && !out.has(culpritPath)) {
+          out.set(culpritPath, `conflicts with ${path}: ${message}`.slice(0, 300));
+        }
+        continue;
+      }
+      const citeMatch = PRIOR_WORK_CITED_IDS.exec(message!);
+      if (citeMatch) {
+        for (const rawId of citeMatch[1]!.split(",")) {
+          const id = rawId.trim();
+          if (!SINGLE_RECORD_ID.test(id)) continue;
+          const culpritPath = addedById.get(id);
+          if (culpritPath && !out.has(culpritPath)) {
+            out.set(culpritPath, `conflicts with ${path}: ${message}`.slice(0, 300));
+          }
+        }
+      }
     }
   } else {
     for (const p of paths) if (step.tail.includes(p)) out.set(p, `named in the ${step.name} output`);

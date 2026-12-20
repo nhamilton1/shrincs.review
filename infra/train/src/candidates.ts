@@ -14,24 +14,24 @@ export const FULL_CI_CHECK = "check";
 export const ACTIONS_APP = "github-actions";
 
 const PR_FIELDS = `number id isDraft headRefName headRefOid baseRefName isCrossRepository mergeable changedFiles isInMergeQueue title updatedAt
-  labels(first: 50) { pageInfo { hasNextPage } nodes { name } }
+  labels(first: 20) { pageInfo { hasNextPage } nodes { name } }
   files(first: 20) { nodes { path changeType } }
   commits(last: 1) { nodes { commit { oid
-    checkSuites(first: 30) { pageInfo { hasNextPage } nodes { app { slug } checkRuns(last: 50) { pageInfo { hasNextPage } nodes { databaseId name status conclusion externalId completedAt } } } }
+    checkSuites(first: 10) { pageInfo { hasNextPage } nodes { app { slug } checkRuns(last: 20) { pageInfo { hasNextPage } nodes { databaseId name status conclusion externalId completedAt } } } }
   } } }`;
 
 /** Open PRs to `base`, most recently updated first: a scan stops at its previous checkpoint. */
 export const OPEN_PRS_QUERY = `query($owner: String!, $name: String!, $base: String!, $after: String) {
   rateLimit { cost remaining resetAt }
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, baseRefName: $base, first: 50, after: $after, orderBy: { field: UPDATED_AT, direction: DESC }) {
+    pullRequests(states: OPEN, baseRefName: $base, first: 25, after: $after, orderBy: { field: UPDATED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
       nodes { ${PR_FIELDS} }
     }
   }
 }`;
 
-/** The same fields for named PRs (webhook wake-ups), up to 50 per query. */
+/** The same fields for named PRs (webhook wake-ups), up to 25 per query. */
 export function pullsByNumberQuery(numbers: readonly number[]): string {
   const fields = numbers.map((n) => `p${n}: pullRequest(number: ${Math.trunc(n)}) { state ${PR_FIELDS} }`).join("\n");
   return `query($owner: String!, $name: String!) { rateLimit { cost remaining resetAt } repository(owner: $owner, name: $name) { ${fields} } }`;

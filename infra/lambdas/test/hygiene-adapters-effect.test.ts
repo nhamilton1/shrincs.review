@@ -693,6 +693,30 @@ describe("PeopleCache.getEffect & port adapters", () => {
     listShouldFail = true;
     const failPort = makeTaskApiPort(api, gh, new PeopleCache(), trusted, ev, async () => {});
     await expect(failPort.person(1, 101)).resolves.toEqual({ tier: "T1", open_prs: 4 });
+
+    // Throughput profiles above 1,000 open PRs request enough pages (up to 25 = 2,500) to rank PRs past 1,000.
+    const requestedPages: number[] = [];
+    const highLimitApi = {
+      publicGet: async () => ({
+        people: [{ id: 1, login: "alice", tier: "T2" as const, throughput: { limits: { open_prs: 1500 } } }],
+      }),
+    } as unknown as TaskApiClient;
+    const highLimitGh = {
+      repo: "shrincsnet/shrincs.review",
+      searchIssuesCount: async () => 1600,
+      listOpenPrNumbers: async (_login: string, _label?: string, maxPages?: number) => {
+        requestedPages.push(maxPages ?? 0);
+        return Array.from({ length: 1500 }, (_, i) => 1000 + i);
+      },
+    } as unknown as GitHubClient;
+    const highPort = makeTaskApiPort(highLimitApi, highLimitGh, new PeopleCache(), trusted, ev, async () => {});
+    await expect(highPort.person(1, 2200)).resolves.toEqual({
+      tier: "T2",
+      open_prs: 1600,
+      open_prs_limit: 1500,
+      open_pr_rank: 1201,
+    });
+    expect(requestedPages).toEqual([16]);
   });
 });
 

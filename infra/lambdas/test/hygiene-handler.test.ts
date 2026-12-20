@@ -399,6 +399,19 @@ describe("open-PR limit: the PR stays open and is evaluated again (owner decisio
     const getPrD = d.deps.github.getPr;
     d.deps.github.getPr = async (n) => { if (n === 8) throw new BudgetExhaustedError(120); return { ...(await getPrD(n)), number: n }; };
     expect((await handleHygiene(ev("pull_request.closed"), d.deps)).evaluated).toEqual([7]); // out of calls: stop quietly
+
+    const e = fake({ gh: { listOpenPrsByAuthor: async () => [7, 8, 9] } });
+    const getPrE = e.deps.github.getPr;
+    e.deps.github.getPr = async (n) => ({ ...(await getPrE(n)), number: n });
+    e.deps.validateTree = async (pr) => {
+      if (pr.number === 8) {
+        const pending = new Error("hygiene: merge result of PR 8 not yet available");
+        pending.name = "MergeResultPendingError";
+        throw pending;
+      }
+      return [];
+    };
+    expect((await handleHygiene(ev("pull_request.closed"), e.deps)).evaluated).toEqual([7, 9]);
   });
 
   it("spreads concurrent closed-PR rechecks deterministically across the oldest RECHECK_SPREAD_WINDOW waiting PRs", async () => {

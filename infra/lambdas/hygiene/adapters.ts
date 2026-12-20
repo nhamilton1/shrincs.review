@@ -1338,8 +1338,8 @@ export function makeTaskApiPort(
     const open_prs_limit = tpActive ? tp.limits.open_prs : undefined;
     const tierLimit = trusted.policy?.tiers?.tiers?.[p.tier]?.open_prs ?? 0;
     const effectiveLimit = Math.max(tierLimit, open_prs_limit ?? 0);
-    // Cover at least `effectiveLimit + 100` oldest open issues/PRs (min 3 pages = 300, max 10 pages = 1000).
-    const maxPages = Math.max(3, Math.min(10, Math.ceil((effectiveLimit + 100) / 100)));
+    // Cover at least `effectiveLimit + 100` oldest open issues/PRs (min 3 pages = 300, max 25 pages = 2500).
+    const maxPages = Math.max(3, Math.min(25, Math.ceil((effectiveLimit + 100) / 100)));
     const listOldest = () => {
       const cacheKey = `${p.login}:${maxPages}`;
       const hit = oldestPrsCache.get(cacheKey);

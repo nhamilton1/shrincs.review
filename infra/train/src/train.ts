@@ -322,6 +322,8 @@ interface TrainInternalState {
   readonly checkedAtMs: Map<number, number>;
   scanCheckpoint: string;
   lastFullScan: number;
+  /** Earliest epoch ms to retry a periodic full scan after a transient full-scan failure. */
+  fullScanRetryAt: number;
   lastWaitingRefresh: number;
   /** Last PR number refreshed by a waiting-refresh pass; the next pass starts strictly above it (#72840). */
   waitingRefreshCursor: number;
@@ -351,6 +353,8 @@ interface PendingClose {
 
 /** Cycles in which a dropped PR's comment and close are tried before the train gives up (logged with `final: true`). */
 const CLOSE_ATTEMPTS = 10;
+/** Cooldown before retrying a periodic full open-PR scan after a transient GitHub failure. */
+const FULL_SCAN_RETRY_BACKOFF_MS = 15 * 60_000;
 
 function loadParkedMap(parkFile: string | undefined): Map<number, ParkedEntry> {
   const parked = new Map<number, ParkedEntry>();
@@ -404,6 +408,7 @@ export const layer = Layer.effect(
       checkedAtMs: new Map(),
       scanCheckpoint: "",
       lastFullScan: 0,
+      fullScanRetryAt: 0,
       lastWaitingRefresh: 0,
       waitingRefreshCursor: 0,
       lastScanAt: 0,
@@ -506,40 +511,94 @@ export const layer = Layer.effect(
       yield* git.run(["config", "gc.auto", "0"]);
     });
 
-    const scan = Effect.fn("Train.scan")(function* () {
+    const scan = Effect.fn("Train.scan")(function* (fullScan: boolean) {
       const st = yield* Ref.get(stRef);
-      const fullScan = st.scanCheckpoint === "";
       const seenNumbers = fullScan ? new Set<number>() : undefined;
       let after: string | null = null;
       let newest = "";
       let seen = 0;
+      let reachedCheckpoint = false;
       type OpenPrsPage = { repository: { pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: GqlPull[] } } };
       const scanNowMs = yield* Clock.currentTimeMillis;
-      for (;;) {
-        const data: OpenPrsPage = yield* gh.graphql<OpenPrsPage>(
-          OPEN_PRS_QUERY,
-          { owner: cfg.owner, name: cfg.name, base: cfg.base, after },
-        );
-        const page = data.repository.pullRequests;
-        let stop = false;
-        for (const p of page.nodes) {
-          if (!newest) newest = p.updatedAt;
-          if (st.scanCheckpoint && p.updatedAt < st.scanCheckpoint) {
-            stop = true;
-            break;
+      const runPages = Effect.gen(function* () {
+        for (;;) {
+          const data: OpenPrsPage = yield* gh.graphql<OpenPrsPage>(
+            OPEN_PRS_QUERY,
+            { owner: cfg.owner, name: cfg.name, base: cfg.base, after },
+          );
+          const page = data.repository.pullRequests;
+          let stop = false;
+          for (const p of page.nodes) {
+            if (!newest) newest = p.updatedAt;
+            if (st.scanCheckpoint && p.updatedAt < st.scanCheckpoint) {
+              reachedCheckpoint = true;
+              if (!fullScan) {
+                stop = true;
+                break;
+              }
+            }
+            seenNumbers?.add(p.number);
+            applyPull(st, p, scanNowMs);
+            seen++;
           }
-          seenNumbers?.add(p.number);
-          applyPull(st, p, scanNowMs);
-          seen++;
+          if (stop || !page.pageInfo.hasNextPage) return "completed" as const;
+          const ghStats = yield* gh.stats();
+          if ((ghStats.lastRate?.remaining ?? Infinity) < (cfg.minGraphqlRemaining ?? 0)) return "budget-floor" as const;
+          after = page.pageInfo.endCursor;
+          if (cfg.scanPageDelayMs) yield* Effect.sleep(Duration.millis(cfg.scanPageDelayMs));
         }
-        if (stop || !page.pageInfo.hasNextPage) break;
-        const ghStats = yield* gh.stats();
-        if ((ghStats.lastRate?.remaining ?? Infinity) < (cfg.minGraphqlRemaining ?? 0)) return seen;
-        after = page.pageInfo.endCursor;
-        if (cfg.scanPageDelayMs) yield* Effect.sleep(Duration.millis(cfg.scanPageDelayMs));
-      }
+      });
+
+      const outcome = yield* runPages.pipe(
+        Effect.catchTag(
+          ["TrainGitHub.HttpError", "TrainGitHub.GraphQLError", "TrainGitHub.TransportError"],
+          (e) =>
+            Effect.gen(function* () {
+              if (!fullScan) return yield* Effect.fail(e);
+              const detail = e._tag === "TrainGitHub.TransportError" ? String(e.cause) : e.message;
+              if (st.scanCheckpoint && reachedCheckpoint) {
+                // We already read every PR updated since the previous checkpoint before the deeper full-scan page
+                // failed: advance the incremental checkpoint, back off the full scan, and keep batching (2026-12-20).
+                if (newest) st.scanCheckpoint = newest;
+                st.lastScanAt = scanNowMs;
+                st.fullScanRetryAt = scanNowMs + FULL_SCAN_RETRY_BACKOFF_MS;
+                yield* Effect.logWarning("train.full-scan-failed").pipe(
+                  Effect.annotateLogs({ error: e._tag, detail: detail.slice(0, 200), seen, fallback: "incremental-covered" }),
+                );
+                return "incremental-covered" as const;
+              }
+              if (st.scanCheckpoint && seen > 0) {
+                // Keep the previous checkpoint intact and fall back to an incremental scan on later cycles so a flaky
+                // full scan never stalls batching (incident 2026-12-20).
+                st.fullScanRetryAt = scanNowMs + FULL_SCAN_RETRY_BACKOFF_MS;
+                yield* Effect.logWarning("train.full-scan-failed").pipe(
+                  Effect.annotateLogs({ error: e._tag, detail: detail.slice(0, 200), seen, fallback: "incremental" }),
+                );
+                return "fallback-incremental" as const;
+              }
+              const ready = pick(st, scanNowMs).length;
+              if (!st.scanCheckpoint && newest && ready > 0) {
+                // Cold-start partial scan already populated ready PRs: keep the top checkpoint so incremental scans
+                // can drain the backlog while retrying the full sweep after cooldown, without advancing lastScanAt.
+                st.scanCheckpoint = newest;
+                st.fullScanRetryAt = scanNowMs + FULL_SCAN_RETRY_BACKOFF_MS;
+                yield* Effect.logWarning("train.full-scan-partial").pipe(
+                  Effect.annotateLogs({ error: e._tag, detail: detail.slice(0, 200), seen, ready }),
+                );
+                return "partial-cold-start" as const;
+              }
+              return yield* Effect.fail(e);
+            }),
+        ),
+      );
+      if (outcome !== "completed") return { seen, fallbackIncremental: outcome === "fallback-incremental" };
+
       if (newest) st.scanCheckpoint = newest;
       st.lastScanAt = scanNowMs;
+      if (fullScan) {
+        st.lastFullScan = scanNowMs;
+        st.fullScanRetryAt = 0;
+      }
       // Completed full open-PR scan: sweep entries for PRs that closed externally and no longer appear in OPEN_PRS_QUERY.
       if (seenNumbers) {
         for (const [num, el] of st.eligible) {
@@ -577,7 +636,7 @@ export const layer = Layer.effect(
           if (!activeGateKeys.has(key)) st.confirmedGates.delete(key);
         }
       }
-      return seen;
+      return { seen, fallbackIncremental: false };
     });
 
     const refresh = Effect.fn("Train.refresh")(function* (numbers: readonly number[]) {
@@ -585,7 +644,7 @@ export const layer = Layer.effect(
       const refreshNowMs = yield* Clock.currentTimeMillis;
       const out = new Map<number, GqlPull>();
       const chunks: number[][] = [];
-      for (let i = 0; i < numbers.length; i += 50) chunks.push(numbers.slice(i, i + 50));
+      for (let i = 0; i < numbers.length; i += 25) chunks.push(numbers.slice(i, i + 25));
       const pages = yield* Effect.forEach(
         chunks,
         (chunk) =>
@@ -647,13 +706,13 @@ export const layer = Layer.effect(
       const readyCount = pick(st, nowMs).length;
       const fullScanDue =
         !st.scanCheckpoint ||
-        nowMs - st.lastFullScan >= 120 * 60_000 ||
-        (nowMs - st.lastFullScan >= 30 * 60_000 && readyCount < cfg.maxBatch);
-      if (fullScanDue) {
-        st.scanCheckpoint = "";
-        st.lastFullScan = nowMs;
+        (nowMs >= st.fullScanRetryAt &&
+          (nowMs - st.lastFullScan >= 120 * 60_000 ||
+            (nowMs - st.lastFullScan >= 30 * 60_000 && readyCount < cfg.maxBatch)));
+      const scanRes = yield* scan(fullScanDue);
+      if (scanRes.fallbackIncremental) {
+        yield* scan(false);
       }
-      yield* scan();
       const waitingDue =
         nowMs - st.lastWaitingRefresh >= 30 * 60_000 ||
         (nowMs - st.lastWaitingRefresh >= 5 * 60_000 && pick(st, nowMs).length < cfg.maxBatch);
@@ -902,6 +961,7 @@ export const layer = Layer.effect(
       ms: CycleReport["ms"],
     ) {
       let pool: readonly Candidate[] = cands;
+      let baseChecked = false;
       for (let round = 0; pool.length > 0 && round < 12; round++) {
         let t = yield* Clock.currentTimeMillis;
         const batch = yield* buildBatch(base, pool, { ...cfg.identity, when }).pipe(
@@ -957,7 +1017,7 @@ export const layer = Layer.effect(
           // on its own is dropped as `checks-failed`, which closes it. One that passes alone waits for the next cycle.
           for (const [n, why] of named) {
             if (entries.length > 1) {
-              const dupMatch = /\[follow-up\.duplicate\].*\bduplicates\s+(?:LEAD-auto-)?((?:GRV|FND|LEAD|REV)-\d+)/.exec(why);
+              const dupMatch = /\[follow-up\.duplicate\].*\bduplicates\s+(?:LEAD-auto-)?((?:GRV|FND|LEAD|REV|COV)-\d+)/.exec(why);
               if (dupMatch) {
                 const dupOwner = addedRecordOwner.get(dupMatch[1]!);
                 if (dupOwner !== undefined && dupOwner !== n) continue;
@@ -992,10 +1052,37 @@ export const layer = Layer.effect(
             report.dropped.push({ number: n, reason: "checks-failed", detail: why });
           }
           pool = pool.filter((c) => entries.includes(c.number) && !named.has(c.number));
-        } else if (entries.length === 1) {
-          report.dropped.push({ number: entries[0]!, reason: "checks-failed", detail: report.failures.at(-1)! });
-          return Option.none<Batch>();
         } else {
+          // Verify bare `base` once before blaming or bisecting unattributed failures so an environmental or base-tree
+          // crash (e.g. Vitest EACCES, #108047) aborts cleanly instead of bisecting and auto-closing innocent PRs.
+          if (!baseChecked) {
+            baseChecked = true;
+            t = yield* Clock.currentTimeMillis;
+            const baseResult = yield* checks.run({
+              base,
+              tip: base,
+              entries: [],
+              dropped: [],
+              scope: { records: true, graph: false },
+            });
+            ms.checks += (yield* Clock.currentTimeMillis) - t;
+            if (!baseResult.ok) {
+              const baseDetail =
+                baseResult.steps
+                  .filter((x) => !x.ok)
+                  .map((x) => `${x.name}: ${failureLine(x)}`)
+                  .join("; ") || "base checks failed";
+              yield* Effect.logError("train.base-checks-failed").pipe(
+                Effect.annotateLogs({ base, detail: baseDetail }),
+              );
+              (report.failures ??= []).push(`base: ${baseDetail}`);
+              return Option.none<Batch>();
+            }
+          }
+          if (entries.length === 1) {
+            report.dropped.push({ number: entries[0]!, reason: "checks-failed", detail: report.failures.at(-1)! });
+            return Option.none<Batch>();
+          }
           // Nothing named: keep the older half; the rest waits for the next cycle.
           pool = pool.filter((c) => entries.includes(c.number)).slice(0, Math.ceil(entries.length / 2));
         }

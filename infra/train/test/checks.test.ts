@@ -24,6 +24,30 @@ describe("failingRecordPaths", () => {
     expect(failingRecordPaths({ name: "validate", tail: "error graveyard/GRV-000009.md: bad" }, added).size).toBe(0);
   });
 
+  it("attributes whole-tree cross-record errors on an already-merged main path back to the batch-added culprit record", () => {
+    const dupTail =
+      "error findings/FND-131469/finding.md: [follow-up.duplicate] follow_ups[1] (LEAD-auto-FND-131469-2) duplicates LEAD-auto-GRV-000002-2; link to it in your notes instead";
+    const dupNamed = failingRecordPaths({ name: "validate", tail: dupTail }, added);
+    expect([...dupNamed.keys()]).toEqual(["graveyard/GRV-000002.md"]);
+    expect(dupNamed.get("graveyard/GRV-000002.md")).toContain("conflicts with findings/FND-131469/finding.md:");
+    expect(dupNamed.get("graveyard/GRV-000002.md")).toContain("[follow-up.duplicate]");
+
+    const promoTail =
+      "error leads/LEAD-009999.md: [follow-up.promoted-twice] from_follow_ups: LEAD-auto-FND-1-1 is already promoted by FND-000001";
+    const promoNamed = failingRecordPaths({ name: "validate", tail: promoTail }, added);
+    expect([...promoNamed.keys()]).toEqual(["findings/FND-000001/finding.md"]);
+
+    const citeTail =
+      "error findings/FND-131469/finding.md: [prior-work.citation-required] target SPC-1 already has prior swarm records (GRV-000001); cite at least one";
+    const citeNamed = failingRecordPaths({ name: "validate", tail: citeTail }, added);
+    expect([...citeNamed.keys()]).toEqual(["graveyard/GRV-000001.md"]);
+
+    // Main-only duplicate referencing another record already on main (not in added) still names nothing.
+    const mainOnlyTail =
+      "error findings/FND-131469/finding.md: [follow-up.duplicate] follow_ups[1] (LEAD-auto-FND-131469-2) duplicates LEAD-auto-GRV-999999-2; link to it in your notes instead";
+    expect(failingRecordPaths({ name: "validate", tail: mainOnlyTail }, added).size).toBe(0);
+  });
+
   it("takes a full path from the output of a step without error lines", () => {
     const named = failingRecordPaths({ name: "seed-baseline", tail: "FAIL findings/FND-000001/finding.md\na finding" }, added);
     expect([...named.keys()]).toEqual(["findings/FND-000001/finding.md"]);

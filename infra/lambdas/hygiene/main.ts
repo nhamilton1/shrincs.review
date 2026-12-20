@@ -697,6 +697,9 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
               return yield* validateMergeTreeEffect(gh, trees, trusted, pr, paths, {
                 groupSha,
                 sleep: timedSleep,
+                // Best-effort waiting rechecks after pull_request.closed share a 25 s deadline across up to 5 PRs:
+                // keep test-merge polling bounded so one PR with mergeable=null cannot burn the entire budget.
+                ...(event.kind === "pull_request.closed" ? { attempts: 2, delayMs: 1000 } : {}),
                 tiers: tiers.size > 0 ? tiers : undefined,
                 designations: designations.size > 0 ? designations : undefined,
                 memo: treeValidation,

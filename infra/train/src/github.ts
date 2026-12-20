@@ -105,13 +105,14 @@ const isRetryable5xx = (status: number): boolean =>
   status === 500 || status === 502 || status === 503 || status === 504;
 
 /**
- * A response the shared retry policy may send again: one of GitHub's transient 5xx or a rate limit. Internal to this
- * module: when the policy stops (or the request may not be retried) it becomes a `GitHubHttpError`.
+ * A response the shared retry policy may send again: one of GitHub's transient 5xx, an empty 200 GraphQL body, or a
+ * rate limit. Internal to this module: when the policy stops (or the request may not be retried) it becomes a
+ * `GitHubHttpError` or `GitHubGraphQLError`.
  */
 class GitHubRetryableResponse extends Schema.TaggedError<GitHubRetryableResponse>()(
   "TrainGitHub.RetryableResponse",
   {
-    kind: Schema.Literals(["server-error", "rate-limit"]),
+    kind: Schema.Literals(["server-error", "rate-limit", "empty-graphql"]),
     status: Schema.Number,
     path: Schema.String,
     message: Schema.String,
@@ -120,24 +121,26 @@ class GitHubRetryableResponse extends Schema.TaggedError<GitHubRetryableResponse
   },
 ) {}
 
-const asHttpError = <A, E, R>(self: Effect.Effect<A, E | GitHubRetryableResponse, R>) =>
+const asFinalError = <A, E, R>(self: Effect.Effect<A, E | GitHubRetryableResponse, R>) =>
   self.pipe(
-    Effect.mapError((e): Exclude<E, GitHubRetryableResponse> | GitHubHttpError =>
+    Effect.mapError((e): Exclude<E, GitHubRetryableResponse> | GitHubHttpError | GitHubGraphQLError =>
       e instanceof GitHubRetryableResponse
-        ? new GitHubHttpError({ status: e.status, path: e.path, message: e.message })
+        ? e.kind === "empty-graphql"
+          ? new GitHubGraphQLError({ message: e.message })
+          : new GitHubHttpError({ status: e.status, path: e.path, message: e.message })
         : (e as Exclude<E, GitHubRetryableResponse>)),
   );
 
-/** At most this many waits after a 5xx, 2 s longer each time (2, 4, 6 s). */
+/** At most this many waits after a 5xx or empty 200 GraphQL body, 2 s longer each time (2, 4, 6 s). */
 export const SERVER_ERROR_RETRIES = 3;
 /** At most this many rate-limit waits, each as long as GitHub asks (`rateLimitWaitMs`). */
 export const RATE_LIMIT_RETRIES = 8;
 
 /**
- * The shared retry policy for GitHub requests (GraphQL and idempotent REST): a 5xx is sent again up to 3 times after
- * 2, 4 and 6 s; a rate limit up to 8 times, each after the wait GitHub asked for. The two budgets are separate, as they
- * were in the GraphQL loop this replaces. Anything else (transport errors, other statuses) stops at once. Each wait for
- * a rate limit is counted and reported through `onRateLimit` before the wait.
+ * The shared retry policy for GitHub requests (GraphQL and idempotent REST): a 5xx or empty 200 GraphQL response is
+ * sent again up to 3 times after 2, 4 and 6 s; a rate limit up to 8 times, each after the wait GitHub asked for. The
+ * two budgets are separate, as they were in the GraphQL loop this replaces. Anything else (transport errors, other
+ * statuses) stops at once. Each wait for a rate limit is counted and reported through `onRateLimit` before the wait.
  */
 const retryPolicy = (onRateLimit: (event: RateLimitEvent) => Effect.Effect<void>) =>
   Schedule.fromStep(
@@ -146,7 +149,7 @@ const retryPolicy = (onRateLimit: (event: RateLimitEvent) => Effect.Effect<void>
       let limited = 0;
       return (_now: number, input: unknown) => {
         if (!(input instanceof GitHubRetryableResponse)) return Cause.done(0);
-        if (input.kind === "server-error") {
+        if (input.kind === "server-error" || input.kind === "empty-graphql") {
           if (serverErrors >= SERVER_ERROR_RETRIES) return Cause.done(serverErrors);
           serverErrors++;
           return Effect.succeed([serverErrors, Duration.millis(2000 * serverErrors)] as [number, Duration.Duration]);
@@ -227,7 +230,7 @@ export const layer = (options: GitHubOptions = {}) =>
        * request: it takes a token and counts in the stats like the first one.
        */
       const withRetry = <A, E>(attempt: Effect.Effect<A, E | GitHubRetryableResponse>, retry: boolean) =>
-        asHttpError<A, E, never>(retry ? attempt.pipe(Effect.retry(retryPolicy(reportRateLimit))) : attempt);
+        asFinalError<A, E, never>(retry ? attempt.pipe(Effect.retry(retryPolicy(reportRateLimit))) : attempt);
 
       /** Classifies a non-OK response: retryable (5xx, rate limit) or a final `GitHubHttpError`. */
       const failedResponse = Effect.fnUntraced(function* (res: Response, path: string, finalMessage?: string) {
@@ -283,32 +286,63 @@ export const layer = (options: GitHubOptions = {}) =>
               continue;
             }
             if (!res.ok) return yield* failedResponse(res, "/graphql");
-            return res;
+            const rawBody = yield* Effect.tryPromise({
+              try: () => res.json() as Promise<unknown>,
+              catch: (cause) => new GitHubTransportError({ url: "https://api.github.com/graphql", cause }),
+            });
+            // GitHub can answer 200 with a null or non-object body (incident 2026-12-17: `body.errors` on null threw a
+            // TypeError that failed 25 cycles; incident 2026-12-20: deep full scans hit transient empty 200 bodies).
+            // Retry empty/null bodies under the shared retry policy so scans keep their cursor instead of restarting.
+            if (typeof rawBody !== "object" || rawBody === null || Array.isArray(rawBody)) {
+              return yield* new GitHubRetryableResponse({
+                kind: "empty-graphql",
+                status: res.status,
+                path: "/graphql",
+                message: "empty GraphQL response",
+                waitMs: 0,
+              });
+            }
+            const body = rawBody as {
+              data?: (T & { rateLimit?: RateLimit }) | null;
+              errors?: ({ message: string; type?: string } | null)[] | null;
+            };
+            const errors = Array.isArray(body.errors)
+              ? body.errors.filter((e): e is { message: string; type?: string } => e !== null && e !== undefined)
+              : [];
+            const fatalErrors = errors.filter((e) => e.type !== "NOT_FOUND");
+            const data = typeof body.data === "object" && body.data !== null ? body.data : undefined;
+            if (!data || fatalErrors.length > 0) {
+              const errs = fatalErrors.length > 0 ? fatalErrors : errors;
+              const message = errs.map((e) => e.type ?? e.message).filter(Boolean).join("; ").slice(0, 300) || "empty GraphQL response";
+              if (fatalErrors.length === 0) {
+                return yield* new GitHubRetryableResponse({
+                  kind: "empty-graphql",
+                  status: res.status,
+                  path: "/graphql",
+                  message,
+                  waitMs: 0,
+                });
+              }
+              const isGqlRateLimit = fatalErrors.some(
+                (e) => e.type === "RATE_LIMITED" || /rate limit|abuse detection/i.test(e.message ?? ""),
+              );
+              if (isGqlRateLimit) {
+                const nowMs = yield* Clock.currentTimeMillis;
+                return yield* new GitHubRetryableResponse({
+                  kind: "rate-limit",
+                  status: res.status,
+                  path: "/graphql",
+                  message,
+                  waitMs: rateLimitWaitMs(res.headers, nowMs),
+                });
+              }
+              return yield* new GitHubGraphQLError({ message });
+            }
+            return data;
           }
         });
         // The train's GraphQL queries only read, so the whole policy applies.
-        const res = yield* withRetry(attempt, true);
-        const rawBody = yield* Effect.tryPromise({
-          try: () => res.json() as Promise<unknown>,
-          catch: (cause) => new GitHubTransportError({ url: "https://api.github.com/graphql", cause }),
-        });
-        // GitHub can answer 200 with a null or non-object body (incident 2026-12-17: `body.errors` on null threw a
-        // TypeError that failed 25 cycles). Treat anything but a JSON object as an empty GraphQL answer.
-        if (typeof rawBody !== "object" || rawBody === null || Array.isArray(rawBody)) {
-          return yield* new GitHubGraphQLError({ message: "empty GraphQL response" });
-        }
-        const body = rawBody as {
-          data?: (T & { rateLimit?: RateLimit }) | null;
-          errors?: ({ message: string; type?: string } | null)[] | null;
-        };
-        const errors = Array.isArray(body.errors) ? body.errors.filter((e): e is { message: string; type?: string } => e !== null && e !== undefined) : [];
-        const fatalErrors = errors.filter((e) => e.type !== "NOT_FOUND");
-        const data = typeof body.data === "object" && body.data !== null ? body.data : undefined;
-        if (!data || fatalErrors.length > 0) {
-          const errs = fatalErrors.length > 0 ? fatalErrors : errors;
-          const message = errs.map((e) => e.type ?? e.message).filter(Boolean).join("; ").slice(0, 300) || "empty GraphQL response";
-          return yield* new GitHubGraphQLError({ message });
-        }
+        const data = yield* withRetry(attempt, true);
         if (data.rateLimit) {
           const rateLimit = data.rateLimit;
           yield* Ref.update(statsRef, (s) => ({
