@@ -4,6 +4,7 @@
 //! The scripts beside this file make the input under Bun, with the answers of TypeScript. A difference is printed with its input.
 //!
 //!     cargo test --release --test rules -- [NAME ...]       only these: cases content atlas schema ...
+//!     SHRINCS_RULES_SHARD=generated                        restrict to content, cases or generated (all other parts)
 //!     RULES_SEED=7 RULES_SCALE=10                           other random input, ten times as much
 //!     BUN=<path>                                            another Bun than the one in PATH
 mod atlas;
@@ -45,6 +46,16 @@ struct Part {
     parser: f64,
 }
 
+impl Part {
+    /// Only content and cases read the whole checkout. All other parts share the sample.
+    fn shard(&self) -> &'static str {
+        match self.name {
+            "content" | "cases" => self.name,
+            _ => "generated",
+        }
+    }
+}
+
 /// `name`.ts, and how many random inputs it makes.
 const PARTS: &[Part] = &[
     Part { name: "content", count: 0, compare: Compare::All(content::compare), parser: 0.0 },
@@ -82,19 +93,20 @@ fn bun() -> Option<String> {
 /// first ones: they stay the same when records are added, so a merge of records does not change the random input.
 fn sample(to: &Path) {
     const EACH: usize = 200;
-    for dir in ["baseline", "governance", "policy", "config"] {
-        assert!(Command::new("cp").arg("-r").arg(checkout().join(dir)).arg(to).status().unwrap().success());
-    }
+    let whole = ["baseline", "governance", "policy", "config"].map(|dir| checkout().join(dir));
+    assert!(Command::new("cp").arg("-r").args(whole).arg(to).status().unwrap().success());
     for dir in [
         "findings", "findings/coverage", "graveyard", "tasks", "leads", "reviews", "decisions", "people", "web", "graph/concepts", "graph/spec", "graph/code", "graph/implementations", "graph/questions", "explainer", "proofs",
         "crosstest/adapters", "crosstest/vectors", "campaigns",
     ] {
-        let Ok(entries) = std::fs::read_dir(checkout().join(dir)) else { continue };
+        let source = checkout().join(dir);
+        let Ok(entries) = std::fs::read_dir(&source) else { continue };
         let mut names: Vec<String> = entries.flatten().map(|e| e.file_name().into_string().unwrap()).filter(|n| dir != "findings" || n.starts_with("FND-")).collect();
         names.sort();
         std::fs::create_dir_all(to.join(dir)).unwrap();
-        for name in names.iter().take(EACH) {
-            assert!(Command::new("cp").arg("-r").arg(checkout().join(dir).join(name)).arg(to.join(dir)).status().unwrap().success());
+        if !names.is_empty() {
+            let paths = names.iter().take(EACH).map(|name| source.join(name));
+            assert!(Command::new("cp").arg("-r").args(paths).arg(to.join(dir)).status().unwrap().success());
         }
     }
 }
@@ -102,19 +114,25 @@ fn sample(to: &Path) {
 /// How many lines were compared, and what differs.
 fn run(part: &Part, bun: &str, dir: &Path, sample: &Path) -> (usize, Vec<String>) {
     let (seed, scale) = (std::env::var("RULES_SEED").unwrap_or("1".into()), std::env::var("RULES_SCALE").map_or(1, |s| s.parse().expect("RULES_SCALE")));
-    let out = dir.join(format!("{}.jsonl", part.name));
-    let script = checkout().join(format!("rust-api/tests/rules/{}.ts", part.name));
-    // Only these two read the whole content.
-    let content = if matches!(part.name, "content" | "cases") { checkout() } else { sample };
-    let made = Command::new(bun).arg(script).arg(&out).arg((part.count * scale).to_string()).arg(seed).arg(content).output().unwrap();
-    if !made.status.success() {
-        return (0, vec![format!("{}.ts failed:\n{}", part.name, String::from_utf8_lossy(&made.stderr))]);
-    }
+    let count = part.count * scale;
+    let out = if let Some(input) = std::env::var_os("SHRINCS_RULES_INPUT_DIR") {
+        // ci-rust-tests.ts ran the same generator alongside cargo test --no-run.
+        PathBuf::from(input).join(format!("{}-{count}-{seed}.jsonl", part.name))
+    } else {
+        let out = dir.join(format!("{}.jsonl", part.name));
+        let script = checkout().join(format!("rust-api/tests/rules/{}.ts", part.name));
+        let content = if part.shard() == "generated" { sample } else { checkout() };
+        let made = Command::new(bun).arg(script).arg(&out).arg(count.to_string()).arg(seed).arg(content).output().unwrap();
+        if !made.status.success() {
+            return (0, vec![format!("{}.ts failed:\n{}", part.name, String::from_utf8_lossy(&made.stderr))]);
+        }
+        out
+    };
     let parse = |l: std::io::Result<Vec<u8>>| js::parse(&js::from_utf8(&l.unwrap())).expect("JSON");
     let mut lines = BufReader::new(std::fs::File::open(&out).unwrap()).split(b'\n');
     let number = |(i, found): (usize, Found)| found.map(|f| format!("line {}: {f}", i + 1));
     let caught = |f: &dyn Fn() -> Found| catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Some(format!("Rust panics: {}", p.downcast_ref::<String>().map(String::as_str).or(p.downcast_ref::<&str>().copied()).unwrap_or("?"))));
-    let result = match part.compare {
+    match part.compare {
         Compare::All(f) => { let all: Vec<Value> = lines.map(parse).collect(); (all.len(), f(&all)) }
         Compare::Line(f) => { let all: Vec<_> = lines.collect(); (all.len(), all.into_par_iter().enumerate().filter_map(|(i, l)| { let v = parse(l); number((i, caught(&|| f(&v)))) }).collect()) }
         Compare::After(f) => {
@@ -122,9 +140,7 @@ fn run(part: &Part, bun: &str, dir: &Path, sample: &Path) -> (usize, Vec<String>
             let all: Vec<_> = lines.collect();
             (all.len(), all.into_par_iter().enumerate().filter_map(|(i, l)| { let v = parse(l); number((i + 1, caught(&|| f(&first, &v)))) }).collect())
         }
-    };
-    let _ = std::fs::remove_file(out);
-    result
+    }
 }
 
 struct Temp(PathBuf);
@@ -135,8 +151,18 @@ impl Drop for Temp {
 }
 
 fn main() -> ExitCode {
+    let shard = std::env::var("SHRINCS_RULES_SHARD");
+    let shard = match shard.as_deref() {
+        Err(std::env::VarError::NotPresent) => None,
+        Ok(s @ ("content" | "cases" | "generated")) => Some(s),
+        _ => {
+            eprintln!("SHRINCS_RULES_SHARD must be content, cases or generated when set");
+            return ExitCode::FAILURE;
+        }
+    };
     let names: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
-    let parts: Vec<&Part> = PARTS.iter().filter(|p| names.is_empty() || names.iter().any(|n| n == p.name)).collect();
+    let parts: Vec<&Part> = PARTS.iter().filter(|p| shard.is_none_or(|s| s == p.shard()))
+        .filter(|p| names.is_empty() || names.iter().any(|n| n == p.name)).collect();
     if parts.is_empty() {
         // `cargo test NAME` for a test elsewhere.
         return ExitCode::SUCCESS;
@@ -155,7 +181,9 @@ fn main() -> ExitCode {
     let temp = Temp(std::env::temp_dir().join(format!("shrincs-rules-{}", std::process::id())));
     let records = temp.0.join("content");
     std::fs::create_dir_all(&records).unwrap();
-    sample(&records);
+    if parts.iter().any(|p| p.shard() == "generated") {
+        sample(&records);
+    }
     // Each Bun process needs up to some GB for the whole content: two at a time.
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);

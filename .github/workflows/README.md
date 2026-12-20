@@ -29,7 +29,7 @@ strictly aligned with ADR 5098's merge-train scope) and fast-track through `vali
 renames, evidence files on PRs, or an unavailable diff) and pushes run `check-unit`, `check-e2e`, `check-rust` (aggregated into `check`)
 and `infra` (using sparse `infra/` checkout and shared OpenTofu provider caching). On `pull_request` and `push` to `main`,
 `check-e2e` installs only `chromium-headless-shell` (`--only-shell`, reusing the runner's pre-installed Chrome system
-libraries without `apt-get`) and builds the fixture site once (`scripts/e2e-build.sh`);
+libraries without `apt-get`) while each shard builds its fixture site (`scripts/e2e-build.sh`);
 `queue-build` runs a stratified live-corpus verification build (`SITE_SAMPLE_ROUTES=1`) and `site.yml` renders and
 publishes the full sharded static tree on `main`. Setting the repository variable `CI_PLATFORM_RUNNER` (for example
 `shrincs-platform`, a GitHub-hosted Larger Runner) isolates `check-unit`, `check-e2e`, `queue-build`, `queue-test` and
@@ -38,7 +38,28 @@ publishes the full sharded static tree on `main`. Setting the repository variabl
 Merge groups run `queue-build`, `queue-test` and `queue-rust`, then `ci-merge-group`, which succeeds only if all three
 succeeded. They do not run `record-pr`, `check-unit`, `check-e2e`, `check-rust`, `check` or `infra`.
 
-`check-rust` and `queue-rust` keep the compiled dependencies in the Actions cache, by `Cargo.lock` and compiler version. A
+Platform checks trade runner minutes for elapsed time. `check` requires all three matrices, each with fail-fast
+disabled. Fixture jobs omit only the root tasks, findings, graveyard and reviews trees; nested fixtures stay present.
+
+- `check-unit`: lint and typecheck, full validation with four Bun workers, live Vitest suites, subprocess-heavy
+  suites and four fixture shards. Put tests that inspect live records in `LIVE_SUITES` in `vitest.config.ts`.
+  All records are checked out. Clean task and graveyard batches use paths, kinds and blob IDs from the
+  exact commit as cache keys. Other batches use file bytes. Cache misses run the original per-record checks.
+  The cache also depends on the checker, lockfile, runtime, policy and baseline pins. Cross-record checks and
+  the implementer context lookup run every time. Duplicate searches run alongside knowledge-web validation;
+  open work still takes precedence over earlier proposals. Merge groups run the independent uncached validator.
+- `check-e2e`: 24 Playwright shards across both Chromium projects. `tests/e2e/shard-reporter.ts` balances
+  parallel tests by estimated cost and keeps describe blocks together. The browser install reuses a lockfile-keyed
+  download cache. On `build/**` one runner also builds the sampled live site.
+- `check-rust`: Clippy, library/binaries/examples/doctests, four integration shards discovered from Cargo metadata
+  plus dedicated snapshot, replay, server and three rules shards. `content` and `cases` compare the full tree, generating
+  TypeScript inputs during toolchain restore and compilation. `generated` checks out the sorted sample and runs the other parts,
+  `kat_pin` and `import_prepared`. Without `SHRINCS_RULES_SHARD`, `cargo test --locked` still runs the complete suite.
+
+Live platform jobs reuse Git object packs. Git checks out the current commit and fetches any missing
+blobs during runtime setup. Live checks wait for the checkout to finish successfully.
+
+`check-rust` caches the pinned toolchain. It and `queue-rust` keep the compiled dependencies in the Actions cache, by `Cargo.lock` and compiler version. A
 PR and a merge group can read the cache of `main` but not write to it. Without it the job takes longer and checks the same.
 
 ## Record-only pushes to `main` (merge train, ADR 5098)

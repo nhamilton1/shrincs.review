@@ -21,6 +21,24 @@ const ISOLATED_SUITES = [
   "scripts/test/upstream-drift.test.ts",
 ];
 
+// These suites inspect live records or run git grep over the entire checkout. Keep them
+// on a full tree even when CI uses sparse checkout for the fixture-based tests.
+const LIVE_SUITES = [
+  "checker/test/task-pin-data-cleanout.test.ts",
+  "scripts/test/site-snapshot-fallback.test.ts",
+  "scripts/test/seed.test.ts",
+  "scripts/test/baseline-r1.test.ts",
+  "scripts/test/baseline-r3.test.ts",
+  "scripts/test/baseline-r4.test.ts",
+  "scripts/test/neutral-project.test.ts",
+  "site/test/reading-notes.test.ts",
+  "site/test/report-example.test.ts",
+];
+
+// These subprocess-heavy integration suites dominate ordinary file-count shards.
+const PROCESS_SUITES = ["infra/tests/runner-bake.test.ts", "infra/train/test/train.test.ts"];
+const INTEGRATION_SUITES = ["infra/lambdas/test/hygiene-main.test.ts", "infra/tests/phase4.test.ts"];
+
 function resolveMaxWorkers(): number {
   const override = Number(process.env.SHRINCS_VITEST_MAX_WORKERS);
   if (Number.isInteger(override) && override > 0) return override;
@@ -57,7 +75,40 @@ export default defineConfig({
           sequence: { groupOrder: 0 },
           execArgv: WORKER_EXEC_ARGV,
           include: ALL_INCLUDES,
-          exclude: ISOLATED_SUITES,
+          exclude: [...ISOLATED_SUITES, ...LIVE_SUITES, ...PROCESS_SUITES, ...INTEGRATION_SUITES],
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "integration",
+          pool: "forks",
+          isolate: false,
+          sequence: { groupOrder: 0 },
+          execArgv: WORKER_EXEC_ARGV,
+          include: INTEGRATION_SUITES,
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "process",
+          pool: "forks",
+          isolate: false,
+          sequence: { groupOrder: 0 },
+          execArgv: WORKER_EXEC_ARGV,
+          include: PROCESS_SUITES,
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "live",
+          pool: "forks",
+          isolate: false,
+          sequence: { groupOrder: 0 },
+          execArgv: WORKER_EXEC_ARGV,
+          include: LIVE_SUITES,
         },
       },
       {

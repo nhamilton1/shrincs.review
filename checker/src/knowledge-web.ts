@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import { defaultContext, deriveAll, isAmnestyPromotedGraveyard, type DeriveContext, type FindingOutcome } from "./derive.ts";
 import { envelope, type Envelope } from "./envelope.ts";
-import { deriveFollowUps, tokens, type DerivedLead } from "./follow-ups.ts";
+import { deriveFollowUps, FOLLOW_UP_SUBJECT_PREFIX, tokens, type DerivedLead } from "./follow-ups.ts";
 import { err, flag, type Issue } from "./issues.ts";
 import { neutralizeForContext } from "./lint-content.ts";
 import { buildPinMap, checkNodePinCitations, type IndexedPin } from "./pins.ts";
@@ -1139,6 +1139,7 @@ export function validateKnowledgeWeb(
   streamOpts?: {
     shaByPath?: ReadonlyMap<string, string>;
     webBodyByPath?: ReadonlyMap<string, string>;
+    prechecked?: WeakMap<RecordFile<unknown>, { sha256?: string; webBody?: string }>;
     designation?: DeriveContext["designation"];
   },
 ): Issue[] {
@@ -1168,7 +1169,7 @@ export function validateKnowledgeWeb(
   const ctx = streamOpts?.designation
     ? { ...defaultContext(policy, repo), designation: streamOpts.designation }
     : undefined;
-  const atlas = buildKnowledgeAtlas(repo, { policy, ctx, shaByPath: streamOpts?.shaByPath });
+  const atlas = indexKnowledgeWeb(repo, { policy, ctx, shaByPath: streamOpts?.shaByPath, prechecked: streamOpts?.prechecked }, true);
 
   for (const n of webNodes) {
     const d = n.data as unknown as WebDigestFrontMatter | WebTopicFrontMatter;
@@ -1214,8 +1215,8 @@ export function validateKnowledgeWeb(
       }
     }
 
-    // Prose citation & polarity check when body is retained (full validation or streamed webBodyByPath)
-    const rawBody = streamOpts?.webBodyByPath?.get(n.path) ?? n.body;
+    // Streamed validation retains prose only for web nodes.
+    const rawBody = streamOpts?.prechecked?.get(n)?.webBody ?? streamOpts?.webBodyByPath?.get(n.path) ?? n.body;
     const bodyText = typeof rawBody === "string" ? rawBody : "";
     if (bodyText && bodyText.trim().length > 0) {
       const secs = markdownSections(bodyText);
@@ -1530,11 +1531,22 @@ export interface BuildAtlasOptions {
   liveTaskStates?: ReadonlyMap<string, string>;
   /** Precomputed record SHA-256 digests when bodies were dropped during streaming validation. */
   shaByPath?: ReadonlyMap<string, string>;
+  /** Look up streamed digests directly without copying every record into a path index. */
+  prechecked?: WeakMap<RecordFile<unknown>, { sha256?: string }>;
   /** Compute SHA-256 over every record body eagerly (needed only when generating shard Merkle roots). Default false. */
   computeAllShas?: boolean;
 }
 
+/** Build the full knowledge atlas, including lineage, topics and per-stratum statistics. */
 export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions = {}): KnowledgeAtlas {
+  return indexKnowledgeWeb(repo, opts, false);
+}
+
+// Validation needs live input facts and citation states, but never traverses lineage or ranks topics.
+type ValidationIndex = Pick<KnowledgeAtlas, "records" | "curatedNodeIds" | "webFreshness">;
+function indexKnowledgeWeb(repo: RepoContent, opts: BuildAtlasOptions, validationOnly: true): ValidationIndex;
+function indexKnowledgeWeb(repo: RepoContent, opts: BuildAtlasOptions, validationOnly: false): KnowledgeAtlas;
+function indexKnowledgeWeb(repo: RepoContent, opts: BuildAtlasOptions, validationOnly: boolean): ValidationIndex | KnowledgeAtlas {
   const neededShas = new Set<string>();
   if (!opts.computeAllShas) {
     for (const n of repo.nodes) {
@@ -1545,11 +1557,11 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
       for (const r of webRecordInputsOf(d.digests)) neededShas.add(r.id);
     }
   }
-  const shaOf = (rec: RecordFile<unknown>, id?: string) => {
-    const pre = opts.shaByPath?.get(rec.path);
-    if (pre) return pre;
-    if (opts.computeAllShas || (id !== undefined && neededShas.has(id))) return recordContentSha256(rec);
-    return "";
+  const shaOf = (rec: RecordFile<unknown>, id: string) => {
+    const needed = opts.computeAllShas || neededShas.has(id);
+    if (validationOnly && !needed) return "";
+    const pre = opts.prechecked?.get(rec)?.sha256 ?? opts.shaByPath?.get(rec.path);
+    return pre || (needed ? recordContentSha256(rec) : "");
   };
   const sp = strataPolicy(opts.policy);
   const ctx = opts.ctx ?? (opts.policy ? defaultContext(opts.policy, repo) : undefined);
@@ -1557,7 +1569,6 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
   const outcomesList = opts.outcomes ?? derived?.findings ?? [];
   const outcomeById = new Map(outcomesList.map((o) => [o.id, o]));
   const nodeStatuses = opts.nodeStatuses ?? derived?.nodes ?? {};
-  const followUps = opts.followUps ?? deriveFollowUps(repo);
 
   // 1. Classify pins and curated nodes first
   const nodeMeta = new Map<string, { stratum: Stratum; sublayer: string; isConcrete: boolean; isMultiRoleRepo: boolean; title: string; summary: string }>();
@@ -1648,6 +1659,7 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
   const edgesIn = new Map<string, LineageEdge[]>();
   const seenEdges = new Set<string>();
   const addEdge = (from: string, to: string, relation: LineageEdge["relation"]) => {
+    if (validationOnly) return;
     if (typeof from !== "string" || typeof to !== "string" || !from || !to || from === to) return;
     const key = `${from}|${to}|${relation}`;
     if (seenEdges.has(key)) return;
@@ -1689,12 +1701,13 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
     const parent = optionalString((d as unknown as { parent?: unknown }).parent);
     const targets = stringArray((d as unknown as { targets?: unknown }).targets);
     const attr = resolveLocusStratum({ targets, pins: d.pins, links: d.links, subject: parent }, nodeMeta, inheritedStratum, sp);
-    const sub = classifySublayer(attr.primary, { id, targets, pins: d.pins });
+    // Graveyards can inherit targets and stratum even from tasks absent from all web inputs.
+    const sub = validationOnly ? "" : classifySublayer(attr.primary, { id, targets, pins: d.pins });
     inheritedStratum.set(id, attr.primary);
     const st = opts.liveTaskStates?.get(id) ?? (d.retired ? "retired" : d.paused ? "paused" : "open");
     records.set(id, {
       id, kind: "task", stratum: attr.primary, sublayer: sub, sha256: shaOf(t, id), state: st,
-      severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: parent ?? null, pin_hint: formatPinHint(d.pins),
+      severity: null, amnesty_promoted_to: null, reproduction: null, parent_task: parent ?? null, pin_hint: validationOnly ? null : formatPinHint(d.pins),
       targets, title: String(d.title ?? ""), summary: String(d.summary ?? ""), authors: numberArray(d.authors), created: String(d.created ?? ""),
     });
     if (parent) addEdge(parent, id, "parent-task");
@@ -1810,7 +1823,7 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
   }
 
   // 5. Classify graveyard records (honoring separate-track `promoted_to_finding` amnesty state + backfilling TASK-* answers)
-  const graveyardEvidence = graveyardEvidenceForRepo(repo, ctx);
+  const graveyardEvidence = validationOnly ? undefined : graveyardEvidenceForRepo(repo, ctx);
   for (const g of repo.graveyard) {
     const d = g.data as GraveyardFrontMatter & Record<string, unknown>;
     const id = String(d.id ?? "");
@@ -1846,12 +1859,22 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
       inheritedStratum,
       sp,
     );
-    const sub = classifySublayer(attr.primary, { id, targets: anchorTargets, pins });
     inheritedStratum.set(id, attr.primary);
     const promoted = (d as { promoted_to_finding?: unknown }).promoted_to_finding;
     const amnestyTarget = isAmnestyPromotedGraveyard(g as RecordFile<CommonFrontMatter>) && typeof promoted === "string" ? promoted : null;
     const rawStatus = nodeStatuses[id] ?? "accepted";
     const st = amnestyTarget ? "superseded-by-finding" : rawStatus;
+    // A prose citation may refer to a record outside the declared inputs. Keep its
+    // state and promotion, but leave evidence and display fields to full atlas builds.
+    if (validationOnly) {
+      records.set(id, {
+        id, kind: "graveyard", stratum: attr.primary, sha256: shaOf(g, id), state: st,
+        severity: null, amnesty_promoted_to: amnestyTarget, targets: anchorTargets,
+        sublayer: "", reproduction: null, parent_task: parentTask, pin_hint: null, title: "", summary: "", authors: [], created: "",
+      });
+      continue;
+    }
+    const sub = classifySublayer(attr.primary, { id, targets: anchorTargets, pins });
     const gPinPaths = extractPinPaths(pins);
     // Reserve room for where the check stopped. Either half can use the other's spare space.
     const attempt = typeof d.what_was_tried === "string" ? neutralizeForContext(d.what_was_tried.trim()) : "";
@@ -1864,7 +1887,7 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
     records.set(id, {
       id, kind: "graveyard", path: g.path, stratum: attr.primary, sublayer: sub, sha256: shaOf(g, id), state: st,
       severity: null, amnesty_promoted_to: amnestyTarget, reproduction: null,
-      evidence_summary: graveyardEvidence(g, nodeStatuses[id]), pin_refs: pins, baseline: optionalString((d as { baseline?: unknown }).baseline),
+      evidence_summary: graveyardEvidence?.(g, nodeStatuses[id]), pin_refs: pins, baseline: optionalString((d as { baseline?: unknown }).baseline),
       parent_task: parentTask, pin_hint: formatPinHint(pins), ...(gPinPaths ? { pin_paths: gPinPaths } : {}),
       boundary_truncated_fields: truncated,
       targets: anchorTargets, title: String(d.title ?? ""), summary: String(d.summary ?? ""), boundary_tested: boundaryTested, authors: numberArray(d.authors), created: String(d.created ?? ""),
@@ -1936,7 +1959,12 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
     if (task) addEdge(task, id, "spawned-coverage");
   }
 
+  // LEAD-auto-* records can be declared inputs but are never prose polarity citations
+  // or sources of inherited strata. Only build the ones validation can look up.
+  const needsFollowUps = !validationOnly || [...neededShas].some((id) => id.startsWith(FOLLOW_UP_SUBJECT_PREFIX));
+  const followUps = needsFollowUps ? opts.followUps ?? deriveFollowUps(repo) : [];
   for (const fu of followUps) {
+    if (validationOnly && !neededShas.has(fu.id)) continue;
     const targets = stringArray((fu as unknown as { targets?: unknown }).targets);
     const attr = resolveLocusStratum({ targets, subject: fu.source }, nodeMeta, inheritedStratum, sp);
     const sub = classifySublayer(attr.primary, { id: fu.id, targets });
@@ -1968,6 +1996,7 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
 
   // 6b. Wire explicit ticket-to-ticket edges across declared links (cites, supersedes, duplicates, refines, depends-on, contradicts, refutes, about)
   const wireTicketLinks = (srcId: string, links: unknown, parentTask: string | null) => {
+    if (validationOnly) return;
     for (const l of linksOf(links)) {
       const tgt = l.target;
       if (!tgt || tgt === srcId || !isTicketId(tgt) || !records.has(tgt)) continue;
@@ -2046,6 +2075,8 @@ export function buildKnowledgeAtlas(repo: RepoContent, opts: BuildAtlasOptions =
     });
     for (const r of combinedInputs) addEdge(r.id, id, "summarized-in");
   }
+
+  if (validationOnly) return { records, curatedNodeIds, webFreshness };
 
   // 8. Build Topic Clusters (combining authored TOP-* nodes + deterministic anchor clusters so 100% of the corpus is covered)
   const topics = new Map<string, TopicCluster>();

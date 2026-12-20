@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
-  checkFollowUpCap, checkFollowUpCreated, checkFollowUpTaskBounds, deriveFollowUps, followUpPolicy, followUpTaskBounds, followUpViews, normaliseText, similar, validateFollowUps,
+  checkFollowUpCap, checkFollowUpCreated, checkFollowUpTaskBounds, deriveFollowUps, followUpPolicy, followUpTaskBounds, followUpViews, matchEarlier, matchOpenWork, normaliseText, similar, validateFollowUps,
 } from "../src/follow-ups.ts";
 import type { FollowUp, LeadFrontMatter, RepoContent, TaskFrontMatter } from "../src/model.ts";
 import { pointsForOutcomes } from "../src/points.ts";
 import { deriveFinding } from "../src/derive.ts";
 import { RecordCache } from "../src/record-cache.ts";
 import { validateRecord } from "../src/schema.ts";
-import { validateContent } from "../src/validate.ts";
+import { validateContent, validateContentInParallel } from "../src/validate.ts";
 import { bundle, common, conRec, ctx, decisionRec, emptyRepo, findingData, pinRec, policy, rec, reviewRec, spcRec } from "./fixtures.ts";
 
 const fu = (n: number, extra: Partial<FollowUp> = {}): FollowUp => ({
@@ -226,6 +226,32 @@ describe("follow-up validator rules", () => {
     expect(rules(over)).not.toContain("follow-up.rate-limit"); // the same 15 in 7 days are within the limit in force
     expect(hits.map((i) => i.path)).toEqual(["findings/FND-000003/finding.md"]);
   });
+  it("counts all distinct sources at a tied instant for headroom, but only the prefix for the rolling window", () => {
+    const eight = { ...policy, rates: { ...policy.rates, follow_ups: { ...followUpPolicy(policy), per_person_window: 8 } } };
+    const at = (id: string, created: string, count = 1) =>
+      bundle(findingData(id, { created, follow_ups: Array.from({ length: count }, (_, i) => fu(i)) }));
+    const findings = Array.from({ length: 8 }, (_, i) => at(`FND-00000${i}`, "2026-12-01"));
+    findings.push(at("FND-000008", "2026-12-02", 2));
+    const messages = () => validateFollowUps(emptyRepo({ findings }), eight)
+      .filter((i) => i.rule === "follow-up.rate-limit").map((i) => i.message);
+    expect(messages()).toEqual(["u1 has more than 8 follow-ups in 7 days (LEAD-auto-FND-000008-1 is number 9)"]);
+    findings.push(at("FND-000009", "2026-12-02T00:00:00Z"));
+    expect(messages()).toEqual([]);
+  });
+  it("preserves issue order and prefix counts when parsed times go backwards or are invalid", () => {
+    const small = { ...policy, rates: { ...policy.rates, follow_ups: { ...followUpPolicy(policy), per_person_window: 7 } } };
+    const dates = [
+      "2026-11-24T23:00:00Z", ...Array<string>(6).fill("2026-12-01"), "2026-12-01Tinvalid",
+      "2026-12-02T00:00:00Z", // Gets headroom from the last two records, which parse to earlier instants.
+      "2026-12-02T01:00:00+01:00", "2026-12-02T02:00:00+03:00", "2026-12-02T03:00:00+05:00",
+    ];
+    const findings = dates.map((created, i) => bundle(findingData(`FND-${i}`, { created, follow_ups: [fu(i)] })));
+    const hits = validateFollowUps(emptyRepo({ findings }), small).filter((i) => i.rule === "follow-up.rate-limit");
+    expect(hits.map((i) => i.message)).toEqual([
+      "u1 has more than 7 follow-ups in 7 days (LEAD-auto-FND-10-1 is number 9)",
+      "u1 has more than 7 follow-ups in 7 days (LEAD-auto-FND-11-1 is number 11)",
+    ]);
+  });
   it("raises a person's rolling follow-up window limit when an active throughput profile grants follow_ups_per_window on the record's created date", () => {
     const small = {
       ...policy,
@@ -320,5 +346,30 @@ describe("follow-up validator rules", () => {
       expect.stringContaining("TASK-000010"),
       expect.stringContaining("FND-000002"),
     ]);
+  });
+  it("compares earlier follow-ups only within a field and prefers open work over an earlier match", async () => {
+    const title = "alpha beta gamma delta";
+    const question = "How many windows remain?";
+    const work = "Count seasonal variations";
+    const r = repoWith([fu(1, { title, question })]);
+    r.findings.push(bundle(findingData("FND-000002", { created: "2026-12-02", follow_ups: [
+      fu(2, { title: question, question: title }), // Neither field matches its counterpart.
+      fu(3, { title: `${title} epsilon`, question: title }), // 4/5, not a same-source match.
+      fu(4, { title: work, question }),
+    ] })));
+    // More tasks + findings than follow-ups selects the streaming inverted pass.
+    r.tasks = [work, "Other work", "Another topic"].map((title, i) =>
+      rec(`tasks/TASK-00000${i + 1}.md`, { id: `TASK-00000${i + 1}`, title, created: "2026-11-28" } as TaskFrontMatter));
+    const streaming = validateFollowUps(r, policy);
+    expect(streaming).toEqual(validateFollowUps(r, policy, undefined, new RecordCache()));
+    expect(streaming.filter((i) => i.rule === "follow-up.duplicate").map((i) => i.message)).toEqual([
+      expect.stringContaining("duplicates LEAD-auto-FND-000001-1"),
+      expect.stringContaining("duplicates TASK-000001"),
+    ]);
+    r.leads.push(promotingLead("LEAD-000001", ["LEAD-auto-FND-999999-1"]));
+    const expected = validateContent(r, policy);
+    expect(expected.at(-1)?.rule).toBe("follow-up.promotes-unknown");
+    expect(await validateContentInParallel(r, policy, {}, async input => [matchOpenWork(input), matchEarlier(input)])).toEqual(expected);
+    await expect(validateContentInParallel(r, policy, {}, async () => [[], []])).rejects.toThrow("Incomplete follow-up duplicate search");
   });
 });

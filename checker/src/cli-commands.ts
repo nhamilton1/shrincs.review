@@ -2,6 +2,8 @@
 // Uses synchronous streaming I/O (loader.ts) so the CLI avoids Effect/Promise/AbortSignal overhead on 25k+ files.
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { Worker } from "node:worker_threads";
+import type { DuplicateHits, DuplicateSearch } from "./follow-ups.ts";
 import type { ImplementerContextIndex } from "./implementer-context.ts";
 import type { Issue } from "./issues.ts";
 import { buildKnowledgeAtlas, planDigestShards, rankGraveyardForReverification } from "./knowledge-web.ts";
@@ -13,7 +15,7 @@ import { loadRepo } from "./loader.ts";
 import { loadPolicy } from "./policy.ts";
 import { NOT_CHECKED, PresubmitUsageError, presubmitFromGit } from "./presubmit.ts";
 import { loadValidatedRepoAsync } from "./validate-cache.ts";
-import { validateContent } from "./validate.ts";
+import { type ValidateOptions, validateContent, validateContentInParallel } from "./validate.ts";
 import {
   changedRepoPaths,
   parseValidateScopeFlags,
@@ -26,6 +28,23 @@ class CommandError extends Error {
   constructor(message: string, readonly code: 1 | 2) {
     super(message);
   }
+}
+
+async function searchDuplicates(input: DuplicateSearch): Promise<[DuplicateHits, DuplicateHits]> {
+  const run = async (workerData: DuplicateSearch | Pick<DuplicateSearch, "proposals" | "policy">) => {
+    const worker = new Worker(new URL("./validate-duplicates-worker.ts", import.meta.url), { workerData });
+    try {
+      return await new Promise<DuplicateHits>((resolve, reject) => {
+        worker.once("message", resolve);
+        worker.once("error", reject);
+        worker.once("messageerror", reject);
+        worker.once("exit", code => reject(new Error(`Duplicate search worker exited without results (${code})`)));
+      });
+    } finally {
+      await worker.terminate();
+    }
+  };
+  return Promise.all([run(input), run({ proposals: input.proposals, policy: input.policy })]);
 }
 
 /** `validate`: the record rules on the whole tree at `root`. Resolves to the exit code. */
@@ -55,22 +74,24 @@ async function runValidate(root: string, args: string[], flags: Set<string>, sha
       true,
     );
     const isPresubmitValidate = flags.has("--validate");
-    issues.push(
-      ...validateContent(repo, policy, {
-        citationSubmissionPaths: new Set(
-          isPresubmitValidate
-            ? changedRepoPaths(root, args.find((a) => a.startsWith("--base="))?.slice("--base=".length))
-            : scopePaths
-              ? [...scopePaths]
-              : [],
-        ),
-        ...((isPresubmitValidate || Boolean(scopePaths)) ? { submissionDate: new Date().toISOString().slice(0, 10) } : {}),
-        implementerContext,
-        prechecked,
-        pinIssuesByPath,
-        onProgress: (phase) => progress.phase(phase, true),
-      }),
-    );
+    const options: ValidateOptions = {
+      citationSubmissionPaths: new Set(
+        isPresubmitValidate
+          ? changedRepoPaths(root, args.find((a) => a.startsWith("--base="))?.slice("--base=".length))
+          : scopePaths
+            ? [...scopePaths]
+            : [],
+      ),
+      ...((isPresubmitValidate || Boolean(scopePaths)) ? { submissionDate: new Date().toISOString().slice(0, 10) } : {}),
+      implementerContext,
+      prechecked,
+      pinIssuesByPath,
+      onProgress: (phase) => progress.phase(phase, true),
+    };
+    const parallel = process.versions.bun && process.env.SHRINCS_VALIDATE_WORKERS === "4" && repo.tasks.length > 1000;
+    issues.push(...(parallel
+      ? await validateContentInParallel(repo, policy, options, searchDuplicates)
+      : validateContent(repo, policy, options)));
     progress.phase("writing result", true);
     const errors = issues.filter((i) => i.level === "error");
     const warnings = issues.filter((i) => i.level === "flag");

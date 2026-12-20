@@ -1379,7 +1379,7 @@ fn main() -> ExitCode {
         return if plain { ExitCode::SUCCESS } else { ExitCode::from(2) };
     }
     // Largest first, so that no thread is left alone with a long one at the end.
-    order.sort_by_key(|i| std::cmp::Reverse(archive.lines(&archive.traces[*i]).iter().map(|l| l.len()).sum::<usize>()));
+    order.sort_by_cached_key(|i| std::cmp::Reverse(archive.lines(&archive.traces[*i]).iter().map(|l| l.len()).sum::<usize>()));
     let broken = AtomicUsize::new(0);
     let ran: Vec<(usize, Vec<Done>, Vec<String>)> = if o.job == Job::Remove { vec![] } else {
         order.par_iter().with_max_len(1).map(|i| {

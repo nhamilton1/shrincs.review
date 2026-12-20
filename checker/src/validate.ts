@@ -7,7 +7,7 @@ import { campaignById, validateCampaigns } from "./campaigns.ts";
 import { recordContentSha256, validateKnowledgeWeb } from "./knowledge-web.ts";
 import { checkPlainWriting, checkPlainWritingAll } from "./plain-writing.ts";
 import { checkImplementerContext, type ImplementerContextIndex } from "./implementer-context.ts";
-import { validateFollowUps } from "./follow-ups.ts";
+import { type DeferDuplicates, type DuplicateHits, type DuplicateSearch, validateFollowUps } from "./follow-ups.ts";
 import { activeException, validateGovernance } from "./governance.ts";
 import { validateThroughput } from "./throughput.ts";
 import { indexRepo } from "./graph.ts";
@@ -423,6 +423,25 @@ export interface ValidateOptions {
 
 /** All checks over loaded content. Pure apart from `checkBaselineCurrent`'s directory probe. */
 export function validateContent(repo: RepoContent, policy: Policy, opts: ValidateOptions = {}): Issue[] {
+  return runChecks(repo, policy, opts);
+}
+
+/** Overlap both duplicate searches with the knowledge web. Join before returning any verdict. */
+export async function validateContentInParallel(
+  repo: RepoContent, policy: Policy, opts: ValidateOptions,
+  search: (input: DuplicateSearch) => Promise<[DuplicateHits, DuplicateHits]>,
+): Promise<Issue[]> {
+  let pending: Promise<Issue[]> | undefined;
+  let position = 0;
+  const issues = runChecks(repo, policy, opts, (input, offset, combine) => {
+    position = offset;
+    pending = search(input).then(([work, earlier]) => combine(work, earlier));
+  });
+  if (!pending) return issues;
+  return issues.slice(0, position).concat(await pending, issues.slice(position));
+}
+
+function runChecks(repo: RepoContent, policy: Policy, opts: ValidateOptions, defer?: DeferDuplicates): Issue[] {
   const issues: Issue[] = [];
   const report = (phase: string) => opts.onProgress?.(phase);
   const cache = opts.cache;
@@ -572,28 +591,13 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
     issues.push(...checkCycles(links, policy, index));
     issues.push(...checkRequiredLinks(index, links));
   }
-  issues.push(...validateFollowUps(repo, policy, index, opts.cache, opts.tiers));
+  const followUpStart = issues.length;
+  issues.push(...validateFollowUps(repo, policy, index, opts.cache, opts.tiers,
+    defer && ((input, offset, combine) => defer(input, followUpStart + offset, combine))));
   issues.push(...checkImplementerContext(repo, opts.implementerContext));
   const designation = opts.designations ? (id: string) => opts.designations!.get(id) : undefined;
-  let streamOpts: {
-    shaByPath?: Map<string, string>;
-    webBodyByPath?: Map<string, string>;
-    designation?: (id: string) => Designation | undefined;
-  } | undefined;
-  if (opts.prechecked) {
-    const shaByPath = new Map<string, string>();
-    const webBodyByPath = new Map<string, string>();
-    for (const [, rec] of allRecords) {
-      const done = opts.prechecked.get(rec);
-      if (done?.sha256) shaByPath.set(rec.path, done.sha256);
-      if (done?.webBody !== undefined) webBodyByPath.set(rec.path, done.webBody);
-    }
-    streamOpts = { shaByPath, webBodyByPath, designation };
-  } else if (designation) {
-    streamOpts = { designation };
-  }
   report(`checking knowledge web (${repo.nodes.length} nodes)`);
-  issues.push(...validateKnowledgeWeb(repo, policy, streamOpts));
+  issues.push(...validateKnowledgeWeb(repo, policy, { prechecked: opts.prechecked, designation }));
   report("checking prior-work citations");
   issues.push(...checkPriorWorkCitations(repo, opts.prechecked, opts.citationSubmissionPaths, opts.submissionDate));
   return issues;

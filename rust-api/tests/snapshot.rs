@@ -24,6 +24,7 @@ struct Setup {
     _tmp: Temp,
     writer: Shared,
     reader: Shared,
+    reference: Shared,
     beside: Beside,
 }
 impl Setup {
@@ -37,7 +38,7 @@ impl Setup {
         let repo = env.app.content.read().repo.clone();
         import_repo(&env.app.ctx(Db::hold(&writer)), "startup", "system:import", repo, true).unwrap();
         let reader = || open_reader(&file).unwrap();
-        Setup { reader: reader(), beside: Beside((0..3).map(|_| reader()).collect()), env, _tmp: tmp, writer }
+        Setup { reader: reader(), reference: reader(), beside: Beside((0..3).map(|_| reader()).collect()), env, _tmp: tmp, writer }
     }
     fn db(&self) -> Db {
         Db::hold(&self.writer)
@@ -56,12 +57,21 @@ impl Setup {
     /// Compares the next build with one from nothing on one thread, and with the JSON value.
     fn check(&self, kept: &mut Kept, what: &str) {
         let app = &self.env.app;
-        let next = self.build(app, &self.beside, kept).unwrap();
-        let ctx = app.ctx(Db::hold_reader(&self.reader)).deferring_throughput_audit(self.now());
-        let value = js::stringify(&build_snapshot(&ctx, 500, false).unwrap()).into_utf8();
-        drop(ctx);
+        // No mutations until check returns. Use an independent reader for the reference
+        // while the incremental and from-scratch builders run in their usual order.
+        let (next, fresh, value) = std::thread::scope(|scope| {
+            let reference = &self.reference;
+            let now = self.now();
+            let expected = scope.spawn(move || {
+                let ctx = app.ctx(Db::hold_reader(reference)).deferring_throughput_audit(now);
+                js::stringify(&build_snapshot(&ctx, 500, false).unwrap()).into_utf8()
+            });
+            let next = self.build(app, &self.beside, kept).unwrap();
+            let fresh = self.build(app, &Beside(vec![]), &mut Kept::default()).unwrap();
+            (next, fresh, expected.join().unwrap())
+        });
         same(&next, &value, what);
-        same(&self.build(app, &Beside(vec![]), &mut Kept::default()).unwrap(), &value, &format!("{what}, from nothing"));
+        same(&fresh, &value, &format!("{what}, from nothing"));
     }
 }
 /// Each build draws its own boundaries for the envelopes.

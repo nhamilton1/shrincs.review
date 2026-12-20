@@ -1,7 +1,7 @@
 // Cross-worktree SQLite cache + bounded async loader (validate-cache.ts):
 // verifies L1 stat hits, cross-worktree L2 hits, invalidation on file/policy/pin/symlink changes,
 // strict adapter errors, malformed finding child skipping, corrupt DB fail-open, and CI/env toggles.
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,6 +68,108 @@ describe("validate-cache", () => {
     expect(resolveCacheDir(root, { SHRINCS_VALIDATE_CACHE: "off" })).toBeUndefined();
     expect(resolveCacheDir(root, { SHRINCS_VALIDATE_CACHE: "0" })).toBeUndefined();
     expect(resolveCacheDir(root, { SHRINCS_VALIDATE_CACHE_DIR: "/tmp/custom-cache" })).toBe("/tmp/custom-cache");
+  });
+
+  it("merges Bun worker checks in serial order, skipping children of failed findings across batches", () => {
+    const { root, write } = makeCheckout();
+    // The three nodes/pins and these tasks put the broken parent at the end of a 512-file chunk.
+    mkdirSync(join(root, "tasks"));
+    for (let i = 0; i < 508; i++) {
+      const id = `TASK-${String(i).padStart(6, "0")}`;
+      const text = i === 4 ? "---\nid: a\nid: b\n---\n" : i === 380 ? "broken" : `---\nid: ${id}\ntype: task\n---\n`;
+      writeFileSync(join(root, `tasks/${id}.md`), text);
+    }
+    const badPins = [{ pin: "PIN-R0-missing" }];
+    write("graph/concepts/CON-a.md", conRec("a", { pins: badPins }).data, "<!-- hidden -->\n");
+    writeFileSync(join(root, "findings/FND-000001/finding.md"), "not front matter");
+    writeFileSync(join(root, "findings/FND-000001/reviews/REV-000001.md"), "broken child");
+    write("findings/FND-000001/reviews/REV-000002.md", { pins: badPins });
+    write("findings/FND-000002/finding.md", findingData("FND-000002"), "Finding.\n");
+    writeFileSync(join(root, "findings/FND-000002/withdrawal.md"), "---\nunterminated");
+    mkdirSync(join(root, "findings/FND-000003/finding.md"), { recursive: true }); // read error
+    write("graveyard/GRV-000001.md", common("GRV-000001", "graveyard", { pins: badPins }));
+
+    const script = `
+      import assert from "node:assert/strict";
+      import { loadPolicy } from "./checker/src/policy.ts";
+      import { loadValidatedRepoAsync } from "./checker/src/validate-cache.ts";
+      import { recordsWithKinds, validateContent } from "./checker/src/validate.ts";
+      const root = process.argv.at(-1);
+      const policy = loadPolicy(root);
+      async function check(env) {
+        const issues = [], phases = [];
+        const result = await loadValidatedRepoAsync(root, policy, issues, { env, onProgress: p => phases.push(p) });
+        const { repo, prechecked, pinIssuesByPath } = result;
+        const checks = recordsWithKinds(repo).map(([, rec]) => prechecked.get(rec));
+        const validation = validateContent(repo, policy, { prechecked, pinIssuesByPath });
+        return { phases, output: { repo, checks, pins: [...pinIssuesByPath], issues, validation } };
+      }
+      const serial = await check({ CI: "true" });
+      const parallel = await check({ CI: "true", SHRINCS_VALIDATE_WORKERS: "3" });
+      assert.ok(!serial.phases.some(p => p.includes("workers")));
+      assert.ok(parallel.phases.some(p => p.includes("3 workers")));
+      assert.deepEqual(parallel.output, serial.output);
+      assert.equal(parallel.output.pins.length, 2);
+      assert.equal(parallel.output.issues.length, 5);
+
+      const batches = { CI: "true", SHRINCS_VALIDATE_WORKERS: "3", SHRINCS_VALIDATE_BATCH_DIR: root + "/batches" };
+      const cold = await check(batches);
+      const warm = await check(batches);
+      assert.deepEqual(cold.output, serial.output);
+      assert.deepEqual(warm.output, serial.output);
+      assert.ok(warm.phases.some(p => /batch cache: [1-9]/.test(p)));
+      const { writeFileSync } = await import("node:fs");
+      writeFileSync(root + "/tasks/TASK-000200.md", "broken");
+      const changed = await check(batches);
+      assert.deepEqual(changed.output, (await check({ CI: "true" })).output);
+      assert.equal(changed.output.issues.length, 6);
+
+      const phases = [];
+      const onProgress = p => phases.push(p);
+      await loadValidatedRepoAsync(root, policy, [], { env: { SHRINCS_VALIDATE_CACHE: "off", SHRINCS_VALIDATE_WORKERS: "5" }, onProgress });
+      const cached = await loadValidatedRepoAsync(root, policy, [], {
+        env: { SHRINCS_VALIDATE_CACHE_DIR: root + "/cache", SHRINCS_VALIDATE_WORKERS: "4" }, onProgress,
+      });
+      assert.ok(cached.cacheStats?.misses > 0);
+      assert.ok(!phases.some(p => p.includes("workers")));
+    `;
+    const result = spawnSync("bun", ["--smol", "-e", script, root], { cwd: ROOT, encoding: "utf8", timeout: 30_000 });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it("uses blob IDs only for clean batches and checks edited and newly committed records", () => {
+    const { root, write } = makeCheckout();
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.org", "-c", "commit.gpgsign=false", ...args], { cwd: root, encoding: "utf8" }).trim();
+    git("init", "-q");
+    const batches = mkdtempSync(join(tmpdir(), "vcache-batches-"));
+    dirs.push(batches);
+    const commit = () => {
+      git("add", ".");
+      git("commit", "-qm", "records");
+    };
+    const validate = () => JSON.parse(execFileSync("bun", ["-e", `
+      import { loadValidatedRepoAsync } from "./checker/src/validate-cache.ts";
+      import { loadPolicy } from "./checker/src/policy.ts";
+      const root = process.argv.at(-1), issues = [];
+      const {repo} = await loadValidatedRepoAsync(root, loadPolicy(root), issues);
+      console.log(JSON.stringify([repo.tasks.length, repo.graveyard.length, issues.map(i => i.path)]));
+    `, root], { cwd: ROOT, encoding: "utf8", env: {
+      ...process.env, CI: "true", SHRINCS_VALIDATE_CACHE: "off", SHRINCS_VALIDATE_COMMIT: git("rev-parse", "HEAD"),
+      SHRINCS_VALIDATE_WORKERS: "2", SHRINCS_VALIDATE_BATCH_DIR: batches,
+    } }));
+    for (let i = 1; i <= 512; i++) {
+      const id = "TASK-" + String(i).padStart(6, "0");
+      write(`tasks/${id}.md`, common(id, "task"));
+    }
+    write("graveyard/GRV-000001.md", common("GRV-000001", "graveyard"));
+    commit();
+    expect(validate()).toEqual([512, 1, []]);
+    expect(validate()).toEqual([512, 1, []]);
+    writeFileSync(join(root, "tasks/TASK-000001.md"), "broken");
+    expect(validate()).toEqual([511, 1, ["tasks/TASK-000001.md"]]);
+    commit();
+    expect(validate()).toEqual([511, 1, ["tasks/TASK-000001.md"]]);
   });
 
   it("matches uncached validation identically across cold, warm L1, and cross-worktree L2 runs", async () => {

@@ -78,4 +78,18 @@ describe("SimilarTexts", () => {
     index.add(11, "something else entirely about seeds");
     expect([...index.ownersOfSimilar("check the chain hash at every height")].sort()).toEqual([7, 9]);
   });
+
+  it("checks exact overlap at the threshold even when token IDs collide modulo 64", () => {
+    const index = new SimilarTexts();
+    const words = Array.from({ length: 128 }, (_, i) => `word${i}`);
+    index.add(0, words.join(" ")); // Intern contiguous IDs across both halves of the mask.
+    const query = words.slice(26, 36).join(" ");
+    index.add(1, words.slice(90, 99).concat("word35").join(" ")); // Same bits, just one shared token.
+    index.add(2, words.slice(26, 34).join(" ")); // 8/10 exactly.
+    index.add(3, words.slice(26, 33).join(" "));
+    index.add(4, `${query} word54 word55 word56`);
+    index.add(5, `${query} word54 word55`);
+    expect([...index.ownersOfSimilar(query)].sort()).toEqual([2, 5]);
+    expect([...index.ownersOfSimilar(`${query} unseen`)].sort()).toEqual([]);
+  });
 });

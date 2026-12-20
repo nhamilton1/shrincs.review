@@ -1,8 +1,14 @@
 //! Derivation, strata, points and the rules of evidence, with every lookup of the context given as data. The first line is the policy.
 use super::Found;
+use rayon::prelude::*;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use shrincs_api::{checker::{auto_review::Designation, derive as d, loader, locus::{self, MissionInput, Strata}, model::{RecordFile, RepoContent}, policy::Policy, replenish::{MirrorUtility, rank_areas}, points::{self as pts, ObjectPointsFacts, OutcomePointsOptions, PaidSoFar, PointsHistory}}, js, util::Error};
 use std::{collections::HashSet, path::Path, rc::Rc};
+
+// The generated cases and small fixtures already run in parallel by line.
+const PARALLEL_RECORDS: usize = 1_000;
+
 fn set(v: &Value) -> Option<HashSet<String>> { v.as_array().map(|a| a.iter().map(|x| x.as_str().unwrap().to_owned()).collect()) }
 fn input(r: &RecordFile) -> MissionInput {
     let t = |k: &str| r.str(k).map(str::to_owned);
@@ -28,7 +34,60 @@ pub fn compare(base: &Value, c: &Value) -> Found {
         pp.shift_remove("bug_report_cap_7d"); pp.insert("duplicate_free_count_30d".into(), json!(0));
         if let Some(b) = pp.get_mut("breadth_bonus") { b["include_graph_nodes"] = json!(true); b["min_finding_severity"] = json!("informational"); }
     }
-    let repo: RepoContent = match c["root"].as_str() { Some(root) => loader::load_repo(Path::new(root)).unwrap(), None => serde_json::from_value(c["repo"].clone()).unwrap() };
+    let repo = match c["root"].as_str() { Some(root) => loader::load_repo(Path::new(root)).unwrap(), None => RepoContent::deserialize(&c["repo"]).unwrap() };
+    // For the whole-tree line, use the same pool within the case. Rc lookups
+    // stay on one worker and differences keep the original check order.
+    let derive = || compare_derivation(c, &repo, &policy);
+    let classify = || compare_classification(c, &repo, &policy);
+    let ((mut found, rest), classifications) = if repo.tasks.len() >= PARALLEL_RECORDS {
+        rayon::join(derive, classify)
+    } else {
+        (derive(), classify())
+    };
+    found.extend(classifications);
+    found.extend(rest);
+    (!found.is_empty()).then(|| found.join("\n  "))
+}
+
+// TypeScript leaves out what takes long on the whole content.
+fn compare_output(c: &Value, k: &str, got: &dyn Fn() -> Result<Value, Error>) -> Found {
+    let want = c["out"].get(k)?;
+    let got = match got() { Ok(v) => js::stringify(&v), Err(Error::Internal(_)) => "\"throws\"".into(), Err(e) => format!("{e:?}") };
+    super::different(k, &js::stringify(want), &got)
+}
+
+fn compare_classification(c: &Value, repo: &RepoContent, policy: &Policy) -> Vec<String> {
+    let mut found = vec![];
+    let mut check = |k: &str, got: &dyn Fn() -> Result<Value, Error>| found.extend(compare_output(c, k, got));
+    let sp = Strata::of(policy);
+    let index = locus::build_locus_index(Some(repo), policy);
+    check("locus", &|| { let ix = index.as_ref().map_err(Clone::clone)?; Ok(json!({
+        "meta": ix.node_meta.iter().map(|(k, m)| json!([k, { "stratum": m.stratum, "isConcrete": m.is_concrete, "isMultiRoleRepo": m.is_multi_role_repo, "pinKeys": m.pin_keys }])).collect::<Vec<_>>(),
+        "inherited": ix.inherited_stratum.iter().collect::<Vec<_>>(), "targets": ix.task_targets.iter().collect::<Vec<_>>(), "tasks": ix.task_ids.len() })) });
+    check("curated", &|| repo.nodes.iter().map(|n| Ok(json!(locus::classify_curated_node(n, policy)?))).collect());
+    let pp = policy.at(&["points"]).unwrap();
+    if c["out"]["locus"] != "throws" {
+        check("mission", &|| {
+            let (sp, ix) = (sp.as_ref().map_err(Clone::clone)?, index.as_ref().map_err(Clone::clone)?);
+            let records = repo.findings.iter().map(|b| &b.finding).chain(&repo.nodes).chain(&repo.graveyard);
+            let classify = |r: &RecordFile| {
+                let o = input(r);
+                [sp.classify_record_mission(&o, Some(ix), Some(pp)), sp.classify_record_mission(&o, None, None)].map(|m| m.map(|m| json!(m)))
+            };
+            if records.size_hint().0 < PARALLEL_RECORDS {
+                return records.flat_map(|r| classify(r)).collect();
+            }
+            // Keep each indexed pair together and report the first error in input order.
+            let pairs: Vec<_> = records.collect::<Vec<_>>().into_par_iter().map(|r| classify(r)).collect();
+            pairs.into_iter().flatten().collect()
+        });
+        check("targets", &|| c["out"]["targets"].as_array().unwrap().iter().map(|t| Ok(json!([t[0], locus::classify_target_id_stratum(t[0].as_str().unwrap(), policy)?]))).collect());
+    }
+    found
+}
+
+fn compare_derivation(c: &Value, repo: &RepoContent, policy: &Policy) -> (Vec<String>, Vec<String>) {
+    let f = &c["facts"];
     let by_id = |k: &str| set(&f[k]).map(|s| Rc::new(move |i: &str| Ok(s.contains(i))) as d::ById<bool>);
     let by_round = |k: &str| set(&f[k]).map(|s| Rc::new(move |i: &str, _: i64| Ok(s.contains(i))) as d::ByRound);
     let (people, des, rec) = (f["people"].clone(), f["designation"].clone(), f["recorded"].clone());
@@ -44,29 +103,16 @@ pub fn compare(base: &Value, c: &Value) -> Found {
         review_recorded_at: if rec.is_null() { None } else { Some(Rc::new(move |i, _, _| Ok(rec.get(i).and_then(Value::as_str).map(str::to_owned)))) },
         human_confirmed: set(&f["confirmed"]).map(|s| Rc::new(move |i: &str, _: i64| Ok(s.contains(i))) as Rc<dyn Fn(&str, i64) -> _>),
     };
-    let mut found = vec![];
-    // TypeScript leaves out what takes long on the whole content.
-    let mut check = |k: &str, got: &dyn Fn() -> Result<Value, Error>| {
-        let Some(want) = c["out"].get(k) else { return };
-        let got = match got() { Ok(v) => js::stringify(&v), Err(Error::Internal(_)) => "\"throws\"".into(), Err(e) => format!("{e:?}") };
-        found.extend(super::different(k, &js::stringify(want), &got));
-    };
+    let mut first = vec![];
+    let mut check = |k: &str, got: &dyn Fn() -> Result<Value, Error>| first.extend(compare_output(c, k, got));
     let list = |m: indexmap::IndexMap<String, Vec<String>>| m.into_iter().map(|e| json!(e)).collect::<Value>();
-    check("derive", &|| d::derive_all(&repo, &dctx, &[]).map(|v| json!(v)));
-    check("sup", &|| d::supersessions(&repo, Some(&dctx)).map(list));
-    check("supNoCtx", &|| d::supersessions(&repo, None).map(list));
+    check("derive", &|| d::derive_all(repo, &dctx, &[]).map(|v| json!(v)));
+    check("sup", &|| d::supersessions(repo, Some(&dctx)).map(list));
+    check("supNoCtx", &|| d::supersessions(repo, None).map(list));
     check("acceptedAt", &|| repo.nodes.iter().chain(&repo.graveyard).map(|x| Ok(json!(d::node_accepted_at(x, &repo.reviews, &dctx, &repo.decisions)?))).collect());
-    let sp = Strata::of(&policy);
-    check("locus", &|| { let ix = locus::build_locus_index(Some(&repo), &policy)?; Ok(json!({
-        "meta": ix.node_meta.iter().map(|(k, m)| json!([k, { "stratum": m.stratum, "isConcrete": m.is_concrete, "isMultiRoleRepo": m.is_multi_role_repo, "pinKeys": m.pin_keys }])).collect::<Vec<_>>(),
-        "inherited": ix.inherited_stratum.iter().collect::<Vec<_>>(), "targets": ix.task_targets.iter().collect::<Vec<_>>(), "tasks": ix.task_ids.len() })) });
-    check("curated", &|| repo.nodes.iter().map(|n| Ok(json!(locus::classify_curated_node(n, &policy)?))).collect());
+    let mut found = vec![];
+    let mut check = |k: &str, got: &dyn Fn() -> Result<Value, Error>| found.extend(compare_output(c, k, got));
     let pp = policy.at(&["points"]).unwrap();
-    if c["out"]["locus"] != "throws" {
-        check("mission", &|| { let (sp, ix) = (sp.as_ref().map_err(Clone::clone)?, locus::build_locus_index(Some(&repo), &policy)?);
-            repo.findings.iter().map(|b| &b.finding).chain(&repo.nodes).chain(&repo.graveyard).flat_map(|r| { let o = input(r); [sp.classify_record_mission(&o, Some(&ix), Some(pp)), sp.classify_record_mission(&o, None, None)] }).map(|m| m.map(|m| json!(m))).collect() });
-        check("targets", &|| c["out"]["targets"].as_array().unwrap().iter().map(|t| Ok(json!([t[0], locus::classify_target_id_stratum(t[0].as_str().unwrap(), &policy)?]))).collect());
-    }
     check("points", &|| {
         let outcomes = repo.findings.iter().map(|b| d::derive_finding(b, &dctx)).collect::<Result<Vec<_>, _>>()?;
         let linked: Option<HashSet<(i64, i64)>> = f["linked"].as_array().map(|a| a.iter().map(|k| pair(k.as_str().unwrap())).collect());
@@ -76,18 +122,18 @@ pub fn compare(base: &Value, c: &Value) -> Found {
             duplicates_30d: dup.map(|m| Rc::new(move |p: i64| Ok(m.get(&p.to_string()).and_then(Value::as_f64).unwrap_or(0.0))) as Rc<dyn Fn(i64) -> _>), ..Default::default()
         };
         let paid = PaidSoFar { in_call: counts(&f["preset"]).unwrap_or_default().into(), ..Default::default() };
-        let a = pts::points_for_outcomes(&repo.findings, &outcomes, pp, OutcomePointsOptions { dctx: &dctx, history: &history, repo: (f["noIndex"] != true).then_some(&repo), locus_index: None, paid: &paid })?;
+        let a = pts::points_for_outcomes(&repo.findings, &outcomes, pp, OutcomePointsOptions { dctx: &dctx, history: &history, repo: (f["noIndex"] != true).then_some(repo), locus_index: None, paid: &paid })?;
         let locked = |id: &str| Ok(f["locked"][id].as_f64());
         let proofs = set(&f["proofs"]);
-        let b = pts::object_points(&repo, &dctx, pp, ObjectPointsFacts { points_locked: if f["locked"].is_null() { None } else { Some(&locked) }, finding_outcomes: (f["passOutcomes"] == true).then_some(&outcomes), history: &history, paid: &paid, accepted_proof_subjects: proofs.as_ref() })?;
+        let b = pts::object_points(repo, &dctx, pp, ObjectPointsFacts { points_locked: if f["locked"].is_null() { None } else { Some(&locked) }, finding_outcomes: (f["passOutcomes"] == true).then_some(&outcomes), history: &history, paid: &paid, accepted_proof_subjects: proofs.as_ref() })?;
         Ok(json!([a, b]))
     });
     check("assessments", &|| repo.nodes.iter().chain(&repo.graveyard).map(|x| { let a = d::derive_node_assessment(x, &repo.reviews, &dctx, &[], &repo.decisions)?; Ok(json!([a.status, a.basis, a.counted_reviews, a.disputed])) }).collect());
     check("evidence", &|| {
         use shrincs_api::checker::research_evidence::{GraveyardEvidence, finding_evidence};
-        let all = d::derive_all(&repo, &dctx, &[])?;
+        let all = d::derive_all(repo, &dctx, &[])?;
         // With what derive_all found, as the atlas asks, and derived again.
-        let (known, own) = (GraveyardEvidence::of(&repo, Some(&dctx), Some(&all.assessments)), GraveyardEvidence::of(&repo, Some(&dctx), None));
+        let (known, own) = (GraveyardEvidence::of(repo, Some(&dctx), Some(&all.assessments)), GraveyardEvidence::of(repo, Some(&dctx), None));
         let mut out = vec![];
         for g in &repo.graveyard {
             let status = all.nodes[g.id()].as_str();
@@ -102,8 +148,8 @@ pub fn compare(base: &Value, c: &Value) -> Found {
     });
     check("areas", &|| {
         let said: indexmap::IndexMap<String, MirrorUtility> = f["said"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), MirrorUtility { useful: v["useful"].as_i64().unwrap(), not_useful: v["not_useful"].as_i64().unwrap(), needs_info: 0 })).collect();
-        Ok(json!(rank_areas(&repo, &[], &policy, &said)?))
+        Ok(json!(rank_areas(repo, &[], policy, &said)?))
     });
     check("rounds", &|| Ok(repo.findings.iter().map(|b| json!(d::current_round(b))).collect()));
-    (!found.is_empty()).then(|| found.join("\n  "))
+    (first, found)
 }

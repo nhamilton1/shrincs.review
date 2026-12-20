@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
+import { rustTestShards } from "../ci-rust-tests.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const WF_DIR = join(ROOT, ".github", "workflows");
@@ -175,7 +176,7 @@ describe("workflow files", () => {
       expect(jobs[lane]!.if).toBe("github.event_name == 'merge_group'");
       expect(jobs[lane]!.needs).toBeUndefined();
       const steps = jobs[lane]!.steps!;
-      expect(steps[1]).toEqual(jobs["record-pr"]!.steps![1]);
+      expect(steps[1]).toEqual(jobs["record-pr"]!.steps!.find(s => s.id === "scope"));
       expect(steps.some(step => step["continue-on-error"])).toBe(false);
       for (const step of steps) {
         if (["bun run lint", "bun run typecheck", "bun run test", "bun run build"].includes(step.run ?? "")) {
@@ -189,11 +190,12 @@ describe("workflow files", () => {
     const rust = jobs["queue-rust"]!;
     expect(rust.if).toBe("github.event_name == 'merge_group'");
     expect(rust.needs).toBeUndefined();
-    expect(rust.steps![1]).toEqual(jobs["record-pr"]!.steps![1]);
+    expect(rust.steps![1]).toEqual(jobs["record-pr"]!.steps!.find(s => s.id === "scope"));
     for (const step of rust.steps!.slice(2)) expect(step.if, String(step.name ?? step.run ?? step.uses)).toBe("steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'");
     for (const lane of ["check-rust", "queue-rust"]) {
       const runs = jobs[lane]!.steps!.map((s) => s.run ?? "");
-      for (const run of ["bun install --frozen-lockfile --ignore-scripts", "cargo clippy --locked --all-targets -- -D warnings", "cargo test --locked"]) expect(runs, lane).toContain(run);
+      for (const run of ["bun install --frozen-lockfile --ignore-scripts", "cargo clippy --locked --all-targets -- -D warnings"]) expect(runs, lane).toContain(run);
+      if (lane === "queue-rust") expect(runs).toContain("cargo test --locked");
       expect(jobs[lane]!.steps!.some((step) => step["continue-on-error"])).toBe(false);
     }
     expect(jobs["queue-test"]!.steps!.map(s => s.run)).toEqual(expect.arrayContaining([
@@ -225,7 +227,7 @@ describe("workflow files", () => {
       records: "${{ steps.scope.outputs.records }}",
       tasks: "${{ steps.scope.outputs.tasks }}",
     });
-    expect(jobs["push-scope"]!.steps![1]).toEqual(jobs["record-pr"]!.steps![1]);
+    expect(jobs["push-scope"]!.steps![1]).toEqual(jobs["record-pr"]!.steps!.find(s => s.id === "scope"));
     expect(jobs["push-scope"]!.steps!.length).toBe(2);
     // The ruleset checklist names these jobs; keep the set stable.
     expect(Object.keys(jobs).sort()).toEqual(["check", "check-e2e", "check-rust", "check-unit", "ci-merge-group", "infra", "push-scope", "queue-build", "queue-rust", "queue-test", "record-pr"]);
@@ -240,6 +242,55 @@ describe("workflow files", () => {
     }
     const infra = JSON.stringify(jobs.infra);
     for (const s of ["tofu fmt -check", "infra/bootstrap", "infra/envs/prod", "-backend=false", "validate", '"1.13.11"']) expect(infra, s).toContain(s);
+  });
+
+  it("keeps every platform shard in the verdict and runs each fixture partition once", () => {
+    const jobs = parsed.get("ci.yml")!.jobs!;
+    for (const lane of ["check-unit", "check-e2e", "check-rust"]) {
+      expect(jobs[lane]!.strategy).toMatchObject({ "fail-fast": false });
+      expect(jobs[lane]!["continue-on-error"]).toBeUndefined();
+      expect(jobs[lane]!.steps!.some(step => step["continue-on-error"])).toBe(false);
+    }
+    const unit = jobs["check-unit"]!;
+    expect(unit.strategy).toMatchObject({ matrix: { suite: ["validate", "live", "static", "process", "integration", 1, 2, 3, 4] } });
+    expect(unit.steps![0]!.with?.["sparse-checkout"]).toBe("${{ env.PLATFORM_PATHS }}");
+    expect(unit.steps!.find(step => step.name === "validate")!.env).toMatchObject({ SHRINCS_VALIDATE_COMMIT: "${{ github.sha }}" });
+    const restore = unit.steps!.find(step => step.name === "check out every live record")!;
+    expect(restore.if).toBe("matrix.suite == 'validate' || matrix.suite == 'live'");
+    expect(restore.run).toBe("bash scripts/ci-live-tree.sh start");
+    const complete = unit.steps!.find(step => step.name === "require complete checkout")!;
+    expect(complete.if).toBe(restore.if);
+    expect(complete.run).toBe("bash scripts/ci-live-tree.sh finish unit");
+    expect(unit.steps!.indexOf(complete)).toBeLessThan(unit.steps!.findIndex(step => step.name === "validate"));
+    expect(unit.steps!.indexOf(complete)).toBeLessThan(unit.steps!.findIndex(step => step.name === "live record tests"));
+    expect(unit.steps!.map(step => step.run)).toEqual(expect.arrayContaining([
+      'bun run --cwd "$LIVE_ROOT" test --project live', "bun run test --project process", "bun run test --project integration", "bun run test --project fast --project isolated --shard=${{ matrix.suite }}/4",
+    ]));
+    const e2e = jobs["check-e2e"]!;
+    const command = e2e.steps!.find(step => step.name === "e2e")!.run!;
+    const total = Number(command.match(/--shard=\$\{\{ matrix.shard \}\}\/(\d+)/)?.[1]);
+    expect(total).toBeGreaterThan(0);
+    expect(e2e.strategy).toMatchObject({ matrix: { shard: Array.from({ length: total }, (_, i) => i + 1) } });
+  });
+
+  it("partitions Cargo targets, including newly discovered tests, and keeps all three rules partitions", () => {
+    const rust = parsed.get("ci.yml")!.jobs!["check-rust"]!;
+    const targets = ["snapshot", "replay", "server", "content_sync_lock", "import_prepared", "kat_pin", "rules", "new-test", "other"];
+    const groups = rustTestShards(targets);
+    const matrix = (rust.strategy as { matrix: { suite: string[] } }).matrix.suite;
+    expect(matrix.toSorted()).toEqual(["clippy", "library", ...groups.keys()].sort());
+    expect([...groups.values()].flat().sort()).toEqual([...targets, "rules", "rules"].sort());
+    for (const name of ["content", "cases", "generated"]) expect(groups.get(name)).toContain("rules");
+    expect(groups.get("generated")).toContain("import_prepared");
+    expect(groups.get("generated")).toContain("kat_pin");
+    expect(rust.steps![0]!.with?.["sparse-checkout"]).toBe("${{ env.PLATFORM_PATHS }}");
+    expect(rust.steps!.find(step => step.name === "integration tests")?.env).toMatchObject({
+      SHRINCS_CI_SPARSE: "1",
+    });
+    const runs = rust.steps!.map(step => step.run).join("\n");
+    for (const command of ["cargo test --locked --lib --bins", "cargo build --locked --profile test --examples", "cargo test --locked --doc", "bun ../scripts/ci-rust-tests.ts ${{ matrix.suite }}"]) {
+      expect(runs).toContain(command);
+    }
   });
 
   it("rejects a failed, cancelled, skipped or missing result in any queue job or check lane", () => {
@@ -515,11 +566,17 @@ describe("ci.yml: record PR routing", () => {
     const runs = jobs[job]!.steps!.map(s => s.run ?? "");
     const context = runs.findIndex(run => run.includes("https://shrincs.review/api/v1/implementer/context-index"));
     expect(runs[context]).toContain("IC_ARG=--implementer-context=$RUNNER_TEMP/implementer-context.json");
-    expect(runs.indexOf("bun run validate ${IC_ARG:-}")).toBeGreaterThan(context);
+    const validate = job === "check-unit" ? 'bun run validate "$LIVE_ROOT" ${IC_ARG:-}' : "bun run validate ${IC_ARG:-}";
+    expect(runs.indexOf(validate)).toBeGreaterThan(context);
   });
 
   it("runs the workflow's classifier against real merge trees, including mixed and non-regular additions", () => {
     expect(steps[0]!.with?.["fetch-depth"]).toBe(2);
+    expect(steps[1]!.with).toMatchObject({ "fetch-depth": 2, "sparse-checkout": ".github" });
+    expect(steps[0]!.if).toBe(`!${steps[1]!.if}`);
+    expect(steps.find(s => s.run === "git sparse-checkout disable")?.if).toBe(
+      "startsWith(github.head_ref, 'm/') && (steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true')",
+    );
     expect(steps.find(s => s.name === "validate")?.if).toBe("steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'");
     expect(steps.find(s => s.name === "graph consistency")?.if).toBe("steps.scope.outputs.graph == 'true' && steps.scope.outputs.tasks != 'true'");
     expect(steps.find(s => s.name === "task proposal invariants")?.if).toBe("steps.scope.outputs.tasks == 'true'");

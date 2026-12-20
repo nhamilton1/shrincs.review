@@ -60,13 +60,16 @@ impl<'a> Checkout<'a> {
     fn contained(&self, p: &Path) -> Option<PathBuf> {
         p.canonicalize().ok().filter(|real| self.real.as_ref().is_some_and(|root| real.starts_with(root)))
     }
-    fn text(&self, p: &Path) -> Result<String, String> {
+    fn read(&self, p: &Path) -> Result<Vec<u8>, String> {
         let read = match &self.real { Some(root) => read_within(root, p), None => Err(std::io::ErrorKind::NotFound.into()) };
-        read.map(|b| js::from_utf8(&b).into_owned()).map_err(|e| format!("{}: {e}", self.path(p)))
+        read.map_err(|e| format!("{}: {e}", self.path(p)))
+    }
+    fn text(&self, p: &Path) -> Result<String, String> {
+        Ok(js::from_utf8(&self.read(p)?).into_owned())
     }
     fn record(&self, p: &Path) -> Result<Arc<RecordFile>, String> {
         let path = self.path(p);
-        let (data, body) = parse_front_matter(&self.text(p)?, &path)?;
+        let (data, body) = parse_front_matter(&js::from_utf8(&self.read(p)?), &path)?;
         if let Some(old) = self.known.get(path.as_str()).filter(|old| old.body == body && same(&old.data, &data)) {
             return Ok(Arc::clone(old));
         }
@@ -85,7 +88,8 @@ impl<'a> Checkout<'a> {
     fn walk(&self, dir: &Path, keep: &dyn Fn(&Path) -> bool, visited: &mut Option<HashSet<(u64, u64)>>, out: &mut Vec<PathBuf>) {
         let Ok(read) = std::fs::read_dir(dir) else { return };
         let mut entries: Vec<_> = read.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
+        // DirEntry::file_name allocates. A flat tasks/ can have 100,000 entries.
+        entries.sort_by_cached_key(|e| e.file_name());
         for e in entries {
             let (p, Ok(t)) = (e.path(), e.file_type()) else { continue };
             if t.is_dir() {
@@ -108,7 +112,9 @@ impl<'a> Checkout<'a> {
     }
     /// Records below `dir` whose file name matches.
     fn records(&self, dir: &str, name: &str) -> Result<Records, String> {
-        let name = Regex::new(name).unwrap();
+        self.matching_records(dir, &Regex::new(name).unwrap())
+    }
+    fn matching_records(&self, dir: &str, name: &Regex) -> Result<Records, String> {
         in_order(self.files(dir, &|p| p.file_name().is_some_and(|n| name.is_match(&n.to_string_lossy()))).par_iter().map(|p| self.record(p)))
     }
 
@@ -121,13 +127,15 @@ impl<'a> Checkout<'a> {
         let mut dirs: Vec<String> = std::fs::read_dir(&base).into_iter().flatten().flatten()
             .filter_map(|e| e.file_name().into_string().ok()).filter(|n| name.is_match(n)).collect();
         dirs.sort();
+        let review = Regex::new(r"^REV-[0-9]+\.md$").unwrap();
+        let decision = Regex::new(r"^DEC-[0-9]+\.md$").unwrap();
         in_order(dirs.par_iter().filter(|n| self.exists(&base.join(n).join("finding.md"))).map(|n| {
             let dir = format!("findings/{n}");
             let withdrawal = base.join(n).join("withdrawal.md");
             Ok(FindingBundle {
                 finding: self.record(&base.join(n).join("finding.md"))?,
-                reviews: self.records(&format!("{dir}/reviews"), r"^REV-[0-9]+\.md$")?,
-                decisions: self.records(&format!("{dir}/decisions"), r"^DEC-[0-9]+\.md$")?,
+                reviews: self.matching_records(&format!("{dir}/reviews"), &review)?,
+                decisions: self.matching_records(&format!("{dir}/decisions"), &decision)?,
                 withdrawal: if self.exists(&withdrawal) { Some(self.record(&withdrawal)?) } else { None },
                 evidence: self.files(&format!("{dir}/evidence"), &|_| true).iter().map(|p| self.path(p)).collect(),
                 dir,

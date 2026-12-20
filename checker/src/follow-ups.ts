@@ -189,55 +189,12 @@ export function deriveFollowUps(repo: RepoContent): DerivedLead[] {
 
 // ---------------------------------------------------------------- dedupe
 
+const NON_ASCII = /[\u0080-\uffff]/;
+
 /** Lowercase, Unicode-normalised, punctuation to spaces, collapsed. Fast ASCII path avoids NFKC + Unicode regex. */
 export function normaliseText(s: string): string {
-  const len = s.length;
-  let allAscii = true;
-  for (let i = 0; i < len; i++) {
-    if (s.charCodeAt(i) >= 128) {
-      allAscii = false;
-      break;
-    }
-  }
-  if (!allAscii) return s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-  let out = "";
-  let hasOutput = false;
-  let needSpace = false;
-  let runStart = -1;
-  for (let i = 0; i < len; i++) {
-    const c = s.charCodeAt(i);
-    const isLower = c >= 97 && c <= 122;
-    const isDigit = c >= 48 && c <= 57;
-    const isUpper = c >= 65 && c <= 90;
-    if (isLower || isDigit) {
-      if (runStart < 0) {
-        if (needSpace) {
-          out += " ";
-          needSpace = false;
-        }
-        runStart = i;
-        hasOutput = true;
-      }
-    } else if (isUpper) {
-      if (runStart >= 0) {
-        out += s.slice(runStart, i);
-        runStart = -1;
-      } else if (needSpace) {
-        out += " ";
-        needSpace = false;
-      }
-      out += String.fromCharCode(c + 32);
-      hasOutput = true;
-    } else {
-      if (runStart >= 0) {
-        out += s.slice(runStart, i);
-        runStart = -1;
-      }
-      if (hasOutput) needSpace = true;
-    }
-  }
-  if (runStart >= 0) out += s.slice(runStart, len);
-  return out;
+  if (NON_ASCII.test(s)) return s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
 /** Distinct words of three or more characters (drops "a", "of", "to", "in", ...). */
@@ -317,6 +274,13 @@ function jaccardSortedSlice(a: readonly number[], a0: number, a1: number, b: rea
   return inter / (la + lb - inter);
 }
 
+/** Count differing bits in two 32-bit token masks, summing pairs, nibbles and bytes in parallel. */
+function tokenMaskDistance(bits: number): number {
+  bits -= (bits >>> 1) & 0x55555555;
+  bits = (bits & 0x33333333) + ((bits >>> 2) & 0x33333333);
+  return Math.imul((bits + (bits >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
+}
+
 /**
  * Finds, among the texts added so far, the ones `similar` to a given text, without comparing it to each of them.
  * Stores all texts' distinct token IDs in one flat array of interned word IDs instead of retaining tens of thousands
@@ -326,6 +290,7 @@ export class SimilarTexts {
   private readonly norms: string[] = [];
   private readonly tokenBuf: number[] = [];
   private readonly tokenOff: number[] = [0];
+  private readonly tokenMasks: number[] = [];
   private readonly owners: number[] = [];
   private readonly wordToId = new Map<string, number>();
   private readonly byNorm = new Map<string, number | number[]>();
@@ -364,16 +329,11 @@ export class SimilarTexts {
     this.owners.push(owner);
     if (!norm) {
       this.tokenOff.push(this.tokenBuf.length);
+      this.tokenMasks.push(0, 0);
       return;
     }
     const ids: number[] = [];
-    let isAsciiNorm = true;
-    for (let k = 0; k < norm.length; k++) {
-      if (norm.charCodeAt(k) >= 128) {
-        isAsciiNorm = false;
-        break;
-      }
-    }
+    const isAsciiNorm = !NON_ASCII.test(norm);
     for (let pos = 0, nLen = norm.length; pos < nLen; ) {
       let end = norm.indexOf(" ", pos);
       if (end < 0) end = nLen;
@@ -393,16 +353,17 @@ export class SimilarTexts {
       pos = end + 1;
     }
     ids.sort((a, b) => a - b);
-    let prev = -1;
-    for (let k = 0; k < ids.length; k++) {
-      const id = ids[k]!;
-      if (id !== prev) {
-        this.tokenBuf.push(id);
-        this.byToken[id]!.push(i);
-        prev = id;
-      }
+    let low = 0, high = 0, prev = -1;
+    for (const id of ids) {
+      if (id === prev) continue;
+      prev = id;
+      if (id & 32) high ^= 1 << (id & 31);
+      else low ^= 1 << (id & 31);
+      this.tokenBuf.push(id);
+      this.byToken[id]!.push(i);
     }
     this.tokenOff.push(this.tokenBuf.length);
+    this.tokenMasks.push(low, high);
     const same = this.byNorm.get(norm);
     if (same === undefined) this.byNorm.set(norm, i);
     else if (typeof same === "number") this.byNorm.set(norm, [same, i]);
@@ -417,13 +378,7 @@ export class SimilarTexts {
     const unseenBuf = this.unseenBuf;
     qIds.length = 0;
     unseenBuf.length = 0;
-    let isAsciiNorm = true;
-    for (let k = 0; k < norm.length; k++) {
-      if (norm.charCodeAt(k) >= 128) {
-        isAsciiNorm = false;
-        break;
-      }
-    }
+    const isAsciiNorm = !NON_ASCII.test(norm);
     let unseen = -1;
     for (let pos = 0, nLen = norm.length; pos < nLen; ) {
       let end = norm.indexOf(" ", pos);
@@ -473,36 +428,43 @@ export class SimilarTexts {
     if (qIds.length < this.p.min_tokens) return;
     const need = Math.ceil(this.p.similarity * qIds.length - 1e-9);
     const probes = Math.min(qIds.length, Math.max(1, qIds.length - need + 1));
-    // Count how many query tokens are unseen (absent from index -> empty posting list of length 0).
-    let unseenCount = 0;
-    for (let k = 0; k < qIds.length; k++) {
-      if (qIds[k]! < 0) unseenCount++;
-      else break;
-    }
-    if (unseenCount >= probes) return;
-    const needLists = probes - unseenCount;
+    // Jaccard >= s requires >= ceil(s * query size) shared tokens. Probe the rarest
+    // lists, counting any unseen tokens as empty lists.
     const lists = this.listBuf;
     lists.length = 0;
-    for (let k = unseenCount; k < qIds.length; k++) {
-      const list = this.byToken[qIds[k]!];
-      if (list) lists.push(list);
+    let needLists = probes;
+    for (const id of qIds) {
+      if (id < 0) needLists--;
+      else lists.push(this.byToken[id]!);
     }
+    if (needLists <= 0) return;
     if (lists.length > needLists) lists.sort((a, b) => a.length - b.length);
     const nNorms = this.norms.length;
-    if (this.seenStamp.length < nNorms) this.seenStamp = new Int32Array(nNorms);
+    // Earlier follow-ups are indexed one at a time. Grow geometrically; stamps only matter within a query.
+    if (this.seenStamp.length < nNorms) this.seenStamp = new Int32Array(Math.max(nNorms, this.seenStamp.length * 2));
     if (++this.stamp === 0x7fffffff) {
       this.seenStamp.fill(0);
       this.stamp = 1;
     }
     const curStamp = this.stamp;
     const seen = this.seenStamp;
-    const limit = Math.min(needLists, lists.length);
-    for (let li = 0; li < limit; li++) {
+    // XOR cancels shared tokens. Collisions can only reduce the number of differing bits, so
+    // this lower bound on the symmetric difference can reject candidates but never accept one.
+    // Jaccard >= s implies union - intersection <= (1 - s) * union <= query size / s - query size.
+    let low = 0, high = 0;
+    for (const id of qIds) {
+      if (id & 32) high ^= 1 << (id & 31);
+      else low ^= 1 << (id & 31);
+    }
+    const maxDifference = Math.ceil(qIds.length / this.p.similarity) - qIds.length;
+    for (let li = 0; li < needLists; li++) {
       const list = lists[li]!;
       for (let k = 0; k < list.length; k++) {
         const i = list[k]!;
         if (seen[i] === curStamp) continue;
         seen[i] = curStamp;
+        const distance = tokenMaskDistance(this.tokenMasks[2 * i]! ^ low) + tokenMaskDistance(this.tokenMasks[2 * i + 1]! ^ high);
+        if (distance > maxDifference) continue;
         if (this.matches(i, norm, qIds)) visit(this.owners[i]!);
       }
     }
@@ -557,6 +519,54 @@ function openFindingWork(repo: RepoContent): Comparable[] {
   return out;
 }
 
+// The CLI can search open work and earlier proposals independently. Keep only the
+// fields needed by those searches when sending the inputs to other threads.
+type Proposal = Pick<DerivedLead, "id" | "source" | "created" | "state" | "title" | "question">;
+export interface DuplicateSearch {
+  proposals: Proposal[];
+  policy: FollowUpPolicy;
+  work: Comparable[];
+  excluded: (Set<string> | undefined)[];
+}
+
+export function matchOpenWork({ proposals, policy, work, excluded }: DuplicateSearch): (string | undefined)[] {
+  const texts = new SimilarTexts(policy);
+  for (const [j, d] of proposals.entries()) {
+    texts.add(j, d.title);
+    texts.add(j, d.question);
+  }
+  const hits: (string | undefined)[] = Array.from({ length: proposals.length });
+  for (const { id, created, texts: candidates } of work) {
+    for (const text of candidates) {
+      texts.forEachSimilarOwner(text, (j) => {
+        if (hits[j] !== undefined) return;
+        const d = proposals[j]!;
+        if (id !== d.source && !excluded[j]?.has(id) && created <= d.created) hits[j] = id;
+      });
+    }
+  }
+  return hits;
+}
+
+export function matchEarlier({ proposals, policy }: Pick<DuplicateSearch, "proposals" | "policy">): (string | undefined)[] {
+  const titles = new SimilarTexts(policy);
+  const questions = new SimilarTexts(policy);
+  return proposals.map((d, j) => {
+    let best = j;
+    const consider = (i: number) => {
+      if (i < best && proposals[i]!.state === "proposed" && proposals[i]!.source !== d.source) best = i;
+    };
+    titles.forEachSimilarOwner(d.title, consider);
+    questions.forEachSimilarOwner(d.question, consider);
+    titles.add(j, d.title);
+    questions.add(j, d.question);
+    return best < j ? proposals[best]!.id : undefined;
+  });
+}
+
+export type DuplicateHits = (string | undefined)[];
+export type DeferDuplicates = (input: DuplicateSearch, offset: number, combine: (work: DuplicateHits, earlier: DuplicateHits) => Issue[]) => void;
+
 interface FollowUpMemo {
   policyKey: string;
   tasks: readonly RecordFile<unknown>[];
@@ -592,6 +602,24 @@ function sameNodeIds(index: ReadonlyMap<string, unknown>, prev: readonly string[
 // ---------------------------------------------------------------- validation
 
 const DAY_MS = 86_400_000;
+
+/** Count qualifying entries in each original prefix when parsed times are out of order. */
+function unorderedWindowCounts(times: number[], chronological: number[], windowMs: number): Uint32Array {
+  const counts = new Uint32Array(times.length);
+  // Sweep backwards in time. As the cutoff falls, add newly eligible positions to a Fenwick tree
+  // so a prefix query counts only j <= i, even when times[j] is later than times[i].
+  const tree = new Uint32Array(times.length + 1);
+  let next = chronological.length;
+  for (let k = chronological.length - 1; k >= 0; k--) {
+    const i = chronological[k]!;
+    while (next > 0 && times[i]! - times[chronological[next - 1]!]! < windowMs) {
+      const j = chronological[--next]!;
+      for (let pos = j + 1; pos < tree.length; pos += pos & -pos) tree[pos]!++;
+    }
+    for (let pos = i + 1; pos > 0; pos -= pos & -pos) counts[i]! += tree[pos]!;
+  }
+  return counts;
+}
 
 /** Per-task `follow_up_min` / `follow_up_max` bounds for campaign and fan-out tasks, keyed by task ID. */
 export interface TaskFollowUpBounds {
@@ -680,6 +708,7 @@ export function validateFollowUps(
   repoIndex?: { nodes: ReadonlyMap<string, unknown> },
   cache?: RecordCache,
   tiers?: ReadonlyMap<number, Tier>,
+  deferDuplicates?: DeferDuplicates,
 ): Issue[] {
   const p = followUpPolicy(policy);
   const all = carriers(repo, true);
@@ -771,12 +800,6 @@ export function validateFollowUps(
     if (!cache && derived.length < repo.tasks.length + repo.findings.length) {
       // Streaming inverted pass: index the smaller `derived` set and stream leads/tasks/findings against it so CLI
       // `bun run validate` never builds a 15k+ entry SimilarTexts index over every task and finding in RAM.
-      const derivedTexts = new SimilarTexts(p);
-      for (let j = 0; j < derived.length; j++) {
-        const d = derived[j]!;
-        derivedTexts.add(j, d.title);
-        derivedTexts.add(j, d.question);
-      }
       const extraExcluded: (Set<string> | undefined)[] = Array.from({ length: derived.length });
       for (let j = 0; j < derived.length; j++) {
         const promos = promoting.get(derived[j]!.id);
@@ -786,54 +809,21 @@ export function validateFollowUps(
           extraExcluded[j] = s;
         }
       }
-      const bestHitId: (string | undefined)[] = Array.from({ length: derived.length });
-      const checkWork = (id: string, created: string, text: string) => {
-        derivedTexts.forEachSimilarOwner(text, (j) => {
-          if (bestHitId[j] !== undefined) return;
-          const d = derived[j]!;
-          if (id === d.source || extraExcluded[j]?.has(id)) return;
-          if (created <= d.created) bestHitId[j] = id;
-        });
+      const search = {
+        proposals: derived.map(({ id, source, created, state, title, question }) => ({ id, source, created, state, title, question })),
+        policy: p, work: openLeadWork(repo).concat(openTaskWork(repo), openFindingWork(repo)), excluded: extraExcluded,
       };
-      for (const l of repo.leads) {
-        const s = l.data.state;
-        if (s !== "proposed" && s !== "open" && s !== "investigating") continue;
-        const created = String(l.data.created ?? "");
-        if (typeof l.data.title === "string") checkWork(l.data.id, created, l.data.title);
-        if (typeof l.data.hypothesis === "string") checkWork(l.data.id, created, l.data.hypothesis);
-      }
-      for (const t of repo.tasks) {
-        if (t.data.retired) continue;
-        if (typeof t.data.title === "string") checkWork(t.data.id, String(t.data.created ?? ""), t.data.title);
-      }
-      for (const b of repo.findings) {
-        const f = b.finding.data;
-        const created = String(f.created ?? "");
-        if (typeof f.title === "string") checkWork(f.id, created, f.title);
-        if (typeof f.claim === "string") checkWork(f.id, created, f.claim);
-      }
-      const earlier: DerivedLead[] = [];
-      const earlierTitles = new SimilarTexts(p);
-      const earlierQuestions = new SimilarTexts(p);
-      for (let j = 0; j < derived.length; j++) {
-        const d = derived[j]!;
-        let hitId = bestHitId[j];
-        if (hitId === undefined) {
-          let bestIdx = -1;
-          const consider = (idx: number) => {
-            if ((bestIdx < 0 || idx < bestIdx) && earlier[idx]!.state === "proposed" && earlier[idx]!.source !== d.source) {
-              bestIdx = idx;
-            }
-          };
-          earlierTitles.forEachSimilarOwner(d.title, consider);
-          earlierQuestions.forEachSimilarOwner(d.question, consider);
-          if (bestIdx >= 0) hitId = earlier[bestIdx]!.id;
+      const combine = (work: DuplicateHits, earlier: DuplicateHits) => {
+        if (work.length !== derived.length || earlier.length !== derived.length) throw new Error("Incomplete follow-up duplicate search");
+        const issues: Issue[] = [];
+        for (const [j, d] of derived.entries()) {
+          const hitId = work[j] ?? earlier[j];
+          if (hitId !== undefined) issues.push(err(d.source_path, "follow-up.duplicate", `follow_ups[${d.index - 1}] (${d.id}) duplicates ${hitId}; link to it in your notes instead`));
         }
-        if (hitId !== undefined) out.push(err(d.source_path, "follow-up.duplicate", `follow_ups[${d.index - 1}] (${d.id}) duplicates ${hitId}; link to it in your notes instead`));
-        earlierTitles.add(earlier.length, d.title);
-        earlierQuestions.add(earlier.length, d.question);
-        earlier.push(d);
-      }
+        return issues;
+      };
+      if (deferDuplicates) deferDuplicates(search, out.length, combine);
+      else out.push(...combine(matchOpenWork(search), matchEarlier(search)));
     } else {
       const leadWork = openLeadWork(repo);
       const leadTexts = new SimilarTexts(p);
@@ -891,23 +881,29 @@ export function validateFollowUps(
   const windowMs = p.window_days * DAY_MS;
   for (const [who, list] of byPerson) {
     const times = list.map((d) => Date.parse(d.created));
-    let monotonic = true;
-    for (let i = 1; i < times.length; i++) {
-      if (Number.isNaN(times[i]!) || Number.isNaN(times[i - 1]!) || times[i]! < times[i - 1]!) {
-        monotonic = false;
-        break;
-      }
+    const monotonic = times.every((t, i) => i === 0 || t >= times[i - 1]!);
+    const chronological: number[] = [];
+    for (let i = 0; i < times.length; i++) if (!Number.isNaN(times[i]!)) chronological.push(i);
+    if (!monotonic) chronological.sort((a, b) => times[a]! - times[b]!);
+    // Headroom includes every source at or before t, even later entries tied at t. Only the
+    // rolling window and issue emission use the original list order.
+    const sources = new Set<string>();
+    const carrierCounts = new Map<number, number>();
+    for (const i of chronological) {
+      sources.add(list[i]!.source);
+      carrierCounts.set(times[i]!, sources.size);
     }
+    const unordered = monotonic ? undefined : unorderedWindowCounts(times, chronological, windowMs);
     let left = 0;
     list.forEach((d, i) => {
       const t = times[i] ?? Number.NaN;
       if (Number.isNaN(t)) return;
-      let n = 0;
-      if (monotonic) {
+      let n: number;
+      if (unordered) {
+        n = unordered[i]!;
+      } else {
         while (left <= i && t - times[left]! >= windowMs) left++;
         n = i - left + 1;
-      } else {
-        for (let j = 0; j <= i; j++) if (t - (times[j] ?? Number.NaN) < windowMs) n++;
       }
       const now = new Date(t);
       const grant = repo.governance ? throughputGrant(repo.governance, who, now) : null;
@@ -915,7 +911,7 @@ export function validateFollowUps(
       const tierKey = isMaint ? "M" : (tiers?.get(who) ?? (repo.governance ? (activeException(repo.governance, who, now)?.tier ?? "T1") : "T1"));
       const baseLimit = resolveThroughput(policy, tierKey, grant?.active ? grant.grant.profile : null).follow_ups_per_window ?? p.per_person_window;
       // High-clip merged contributors earn dynamic follow-up headroom proportional to their merged deliverables on main.
-      const mergedCarrierCount = new Set(list.filter((_, k) => (times[k] ?? Number.NaN) <= t).map((x) => x.source)).size;
+      const mergedCarrierCount = carrierCounts.get(t)!;
       const limit = Math.max(baseLimit, mergedCarrierCount >= 10 ? mergedCarrierCount * p.per_pr * 2 : baseLimit);
       if (n > limit && !flagged.has(d.source_path)) {
         flagged.add(d.source_path);

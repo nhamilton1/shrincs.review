@@ -13,11 +13,17 @@
 //
 // SHRINCS_VALIDATE_CACHE      0 or "off" to disable (default: on locally, off when CI is set)
 // SHRINCS_VALIDATE_CACHE_DIR  override directory for cache.sqlite (default: <git-common-dir>/shrincs-validate)
+// SHRINCS_VALIDATE_WORKERS    opt in to 2–4 Bun workers for uncached loads (default: serial)
+// SHRINCS_VALIDATE_BATCH_DIR  optional content-addressed worker cache; never uses file timestamps
+// SHRINCS_VALIDATE_COMMIT     CI only: use blob IDs for batches in a fresh, clean checkout
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { deserialize } from "node:v8";
+import { Worker } from "node:worker_threads";
 import { loadCampaignsSync } from "./campaigns.ts";
 import { parseFrontMatter } from "./frontmatter.ts";
 import { PIN_FILE } from "./ids.ts";
@@ -40,6 +46,7 @@ import type {
 } from "./model.ts";
 import type { Policy } from "./policy.ts";
 import { nodeKindOf, type RecordKind } from "./schema.ts";
+import type { CheckedRecord } from "./validate-worker.ts";
 import { type PrecheckedRecord, streamChecksWhileLoading } from "./validate.ts";
 import { gitCommonDir } from "./validation-slot.ts";
 
@@ -70,6 +77,25 @@ interface WalkItem {
   isSymlink: boolean;
   /** For finding children (reviews/decisions/withdrawal): index of the parent finding.md item. */
   parentFindingIdx?: number;
+}
+
+// Only reuse Git identities on an unmodified CI checkout. A link may point at
+// different bytes even if its blob didn't change; filters can alter checked-out bytes.
+function validationBlobs(root: string, commit: string) {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 128 << 20 });
+  if (git("rev-parse", "HEAD").trim() !== commit) throw new Error("Validation checkout does not match SHRINCS_VALIDATE_COMMIT");
+  if (git("diff", "--name-only", "HEAD", "--", "tasks", "graveyard")) return undefined;
+  const blobs = new Map<string, string>();
+  for (const entry of git("ls-tree", "-rz", "HEAD").split("\0")) {
+    if (!entry) continue;
+    const tab = entry.indexOf("\t");
+    const rel = entry.slice(tab + 1);
+    if (/(^|\/)\.gitattributes$/.test(rel)) return undefined;
+    if (/^(tasks\/TASK-|graveyard\/GRV-)\d+\.md$/.test(rel) && entry.startsWith("100644 blob ")) {
+      blobs.set(rel, entry.slice("100644 blob ".length, tab));
+    }
+  }
+  return blobs;
 }
 
 function walkItems(
@@ -700,7 +726,18 @@ export async function loadValidatedRepoAsync(
       try { db.close(); } catch { /* ignore */ }
     }
   } else {
-    await loadUncachedAsync(items, loaded, issues, streamed.onRecord, report);
+    const workers = Number(env.SHRINCS_VALIDATE_WORKERS);
+    const useWorkers = !cacheDir && process.versions.bun && items.length > UNCACHED_CHUNK
+      && Number.isInteger(workers) && workers >= 2 && workers <= 4;
+    if (useWorkers) {
+      const batchDir = env.SHRINCS_VALIDATE_BATCH_DIR;
+      const cache = batchDir ? join(batchDir, computeContextSha(root, pinItems, pinBuffers).toString("hex")) : undefined;
+      if (cache) mkdirSync(cache, { recursive: true });
+      const blobs = cache && env.SHRINCS_VALIDATE_COMMIT ? validationBlobs(root, env.SHRINCS_VALIDATE_COMMIT) : undefined;
+      await loadWithValidationWorkers(workers, items, loaded, issues, pinData, policy, streamed, report, cache, blobs);
+    } else {
+      await loadUncachedAsync(items, loaded, issues, streamed.onRecord, report);
+    }
   }
   report("assembling repository records");
 
@@ -755,6 +792,113 @@ export async function loadValidatedRepoAsync(
   };
 
   return { repo, prechecked: streamed.results, pinIssuesByPath: streamed.pinIssuesByPath, cacheStats };
+}
+
+/** Each worker holds at most one batch until earlier batches have been merged in discovery order. */
+async function loadWithValidationWorkers(
+  count: number,
+  items: WalkItem[],
+  loaded: (RecordFile<unknown> | undefined)[],
+  issues: Issue[],
+  pins: PinFrontMatter[],
+  policy: Policy,
+  streamed: ReturnType<typeof streamChecksWhileLoading>,
+  report: (phase: string) => void,
+  cache?: string,
+  blobs?: Map<string, string>,
+): Promise<void> {
+  const batchSize = 128;
+  const cached = new Map<number, CheckedRecord[]>();
+  const batches: { offset: number; end: number; path?: string }[] = [];
+  for (let offset = 0; offset < items.length;) {
+    const first = items[offset]!;
+    const prefix = first.rel.split("/", 1)[0] + "/";
+    let end = offset + 1;
+    while (end < items.length && end - offset < batchSize && items[end]!.rel.startsWith(prefix)) end++;
+    let path: string | undefined;
+    const batch = items.slice(offset, end);
+    if (cache && blobs && batch.every(it => !it.isSymlink && blobs.has(it.rel))) {
+      const key = JSON.stringify(batch.map(it => [it.rel, it.kind, blobs.get(it.rel)]));
+      path = join(cache, `git-${sha256Bytes(key).toString("hex")}`);
+      try {
+        const rows = deserialize(readFileSync(path)) as CheckedRecord[];
+        if (rows.length === batch.length && rows.every((row, i) => "rec" in row && row.pre && row.rec.path === batch[i]!.rel)) {
+          cached.set(offset, rows);
+        }
+      } catch { /* Missing or unreadable: workers check the original files. */ }
+    }
+    if (!cached.has(offset)) batches.push({ offset, end, path });
+    offset = end;
+  }
+  const workers: Worker[] = [];
+  const pending = new Map<number, { worker: Worker; rows: CheckedRecord[] }>();
+  let next = 0;
+  let merged = 0;
+  let reused = 0;
+  const merge = (rows: CheckedRecord[]) => {
+    if (merged % UNCACHED_CHUNK < rows.length) report(`reading and checking records: ${merged}/${items.length} files (${count} workers)`);
+    for (const row of rows) {
+      const idx = merged++;
+      const it = items[idx]!;
+      // Children can finish before their parent. Suppress all their results if the parent failed.
+      if (it.parentFindingIdx !== undefined && !loaded[it.parentFindingIdx]) continue;
+      if ("error" in row) {
+        if (it.strict) throw row.error;
+        issues.push(err(it.rel, "schema.front-matter", row.error.message.replace(`${it.rel}: `, "")));
+        continue;
+      }
+      loaded[idx] = row.rec;
+      if (row.pre) streamed.results.set(row.rec, row.pre);
+      if (row.pre?.pinCitations?.length) streamed.pinIssuesByPath.set(it.rel, row.pre.pinCitations);
+    }
+  };
+  const dispatch = (worker: Worker) => {
+    if (next === batches.length) return;
+    const { offset, end, path } = batches[next++]!;
+    worker.postMessage({ offset, items: items.slice(offset, end), path });
+  };
+  const drain = () => {
+    while (cached.has(merged) || pending.has(merged)) {
+      const rows = cached.get(merged);
+      if (rows) {
+        cached.delete(merged);
+        reused += rows.length;
+        merge(rows);
+      } else {
+        const batch = pending.get(merged)!;
+        pending.delete(merged);
+        dispatch(batch.worker);
+        merge(batch.rows);
+      }
+    }
+  };
+  drain();
+  if (merged === items.length) return;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      for (let i = 0; i < count; i++) {
+        const worker = new Worker(new URL("./validate-worker.ts", import.meta.url), { workerData: { pins, policy, cache } });
+        workers.push(worker);
+        worker.once("error", reject);
+        worker.once("messageerror", reject);
+        worker.once("exit", (code) => reject(new Error(`Validation worker exited unexpectedly (${code})`)));
+        worker.on("message", ({ offset, rows, hit }: { offset: number; rows: CheckedRecord[]; hit: boolean }) => {
+          try {
+            if (hit) reused += rows.length;
+            pending.set(offset, { worker, rows });
+            drain();
+            if (merged === items.length) resolve();
+          } catch (e) {
+            reject(e);
+          }
+        });
+        dispatch(worker);
+      }
+    });
+    if (cache) report(`validation batch cache: ${reused}/${items.length} records matched by content`);
+  } finally {
+    await Promise.all(workers.map((worker) => worker.terminate()));
+  }
 }
 
 /** Bounded async uncached loader with double-buffered chunk reads (used in CI, when cache is disabled, or on SQLite fallback). */

@@ -26,6 +26,7 @@ import {
   type WebTopicFrontMatter,
 } from "../src/index.ts";
 import { BLOB, common, findingData, pinRec, policy, rec, spcRec } from "./fixtures.ts";
+import { streamChecksWhileLoading } from "../src/validate.ts";
 
 function minimalRepo(overrides: Partial<RepoContent> = {}): RepoContent {
   return {
@@ -110,6 +111,19 @@ describe("Published digest membership and topic coverage", () => {
       records, inputs_merkle_root: computeInputsMerkleRoot(records),
     });
   }
+
+  it("uses the original child hash and digest prose after streamed compaction", () => {
+    const child = grv(1);
+    const dig = digest("DIG-000001", [1]);
+    dig.body = "## What holds\n- See [GRV-999999].\n";
+    const repo = minimalRepo({ graveyard: [child] });
+    repo.nodes.push(dig);
+    const streamed = streamChecksWhileLoading(repo.pins.map((p) => p.data), policy);
+    streamed.onRecord(child, "graveyard");
+    streamed.onRecord(dig, "web-digest");
+    const issues = validateContent(repo, policy, { prechecked: streamed.results });
+    expect(issues.filter((i) => i.rule.startsWith("web.")).map((i) => i.rule)).toEqual(["web.undeclared-citation"]);
+  });
   const first = digest("DIG-core-protocol-0001", [101, 102]);
   const second = digest("DIG-core-protocol-0003", [102, 103]);
 
@@ -260,6 +274,28 @@ describe("4-stratum Locus-of-Defect attribution & Q&A connectivity", () => {
     const atlas = buildKnowledgeAtlas(repo, { policy });
     expect(atlas.records.get("GRV-020004")?.parent_task).toBe("TASK-026276");
     expect(atlas.edgesOut.get("TASK-026276")?.some((e) => e.to === "GRV-020004" && e.relation === "spawned-null-result")).toBe(true);
+  });
+
+  it("validates a digest of a follow-up inheriting its stratum through a graveyard and task", () => {
+    const task = rec("tasks/TASK-000001.md", common("TASK-000001", "task", { targets: ["COD-flockroot-signer"] }));
+    const graveyard = makeGraveyard("GRV-000001", {
+      subject: "TASK-000001",
+      follow_ups: [{ title: "Check other cases", question: "Which cases remain?", why: "Extend coverage", targets: [] }],
+    });
+    const repo = minimalRepo({ tasks: [task as never], graveyard: [graveyard] });
+    const id = "LEAD-auto-GRV-000001-1";
+    const live = buildKnowledgeAtlas(repo, { policy }).records.get(id)!;
+    expect(live.stratum).toBe("auxiliary-apps");
+    const records = [{ id, sha256: live.sha256, state: live.state }];
+    repo.nodes.push(rec<WebDigestFrontMatter>("web/digests/DIG-example.md", {
+      ...(common("DIG-example", "web-digest") as unknown as CommonFrontMatter),
+      type: "web-digest", stratum: "auxiliary-apps", targets: ["COD-flockroot-signer"], themes: ["coverage"],
+      records, inputs_merkle_root: computeInputsMerkleRoot(records),
+    }));
+    const webIssues = () => validateContent(repo, policy).filter((i) => i.rule.startsWith("web."));
+    expect(webIssues()).toEqual([]);
+    repo.tasks[0]!.data.targets = ["SPC-fxmss"];
+    expect(webIssues().map((i) => i.rule)).toEqual(["web.stratum-boundary"]);
   });
 });
 

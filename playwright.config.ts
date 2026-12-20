@@ -12,7 +12,10 @@ export default defineConfig({
   workers: process.env.CI ? Math.max(4, availableParallelism()) : undefined,
   timeout: 30000,
   retries: 0,
-  reporter: [["list"]],
+  // The list reporter never uses a Git diff. Collecting it fetches the missing
+  // PR base and its blobs in every shallow Actions checkout.
+  ...(process.env.GITHUB_ACTIONS ? { captureGitInfo: { diff: false } } : {}),
+  reporter: [["list"], ["./tests/e2e/shard-reporter.ts"]],
   use: {
     baseURL: `http://127.0.0.1:${PORT}`,
     javaScriptEnabled: true,
