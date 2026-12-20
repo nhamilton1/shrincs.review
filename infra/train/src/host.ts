@@ -172,8 +172,17 @@ const HygieneVerdictResponse = Schema.Struct({
 });
 const decodeHygieneVerdictResponse = Schema.decodeUnknownEffect(HygieneVerdictResponse);
 
-/** hygiene's train.verdict, 10 PRs per synchronous invoke, the chunks in parallel. */
-export const hygieneVerdictLayer = (fn: string, repo: string) =>
+/** Maximum parallel `train.verdict` Lambda invocations per batch (matches `broker-train-verdict` reserved concurrency). */
+export const VERDICT_CONCURRENCY = 8;
+
+/** Bounded backoff for transient `TrainAws.FunctionError` responses (e.g. cold-start broker concurrency burst). */
+const VERDICT_FUNCTION_ERROR_RETRY = Schedule.exponential(Duration.millis(500)).pipe(
+  Schedule.jittered,
+  Schedule.upTo({ times: 2 }),
+);
+
+/** hygiene's train.verdict, 10 PRs per synchronous invoke, with bounded chunk concurrency. */
+export const hygieneVerdictLayer = (fn: string, repo: string, concurrency = VERDICT_CONCURRENCY) =>
   Layer.effect(
     VerdictProvider,
     Effect.gen(function* () {
@@ -203,6 +212,10 @@ export const hygieneVerdictLayer = (fn: string, repo: string) =>
               repo,
               train: { prs: chunk },
             }).pipe(
+              Effect.retry({
+                schedule: VERDICT_FUNCTION_ERROR_RETRY,
+                while: (e) => e._tag === "TrainAws.FunctionError",
+              }),
               Effect.flatMap(decodeHygieneVerdictResponse),
               Effect.map((r) =>
                 (r.verdicts ?? []).map((v) => [v.number, { conclusion: v.conclusion, reasons: v.reasons }] as const),
@@ -214,7 +227,7 @@ export const hygieneVerdictLayer = (fn: string, repo: string) =>
                 ),
               ),
             ),
-          { concurrency: "unbounded" },
+          { concurrency },
         );
 
         return new Map<number, VerdictDecision>(chunkResults.flat()) as ReadonlyMap<number, VerdictDecision>;

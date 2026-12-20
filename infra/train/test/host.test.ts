@@ -15,7 +15,7 @@ import * as References from "effect/References";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { AwsConditionalCheckFailed, AwsRequestError, timeoutFor, TrainAws } from "../src/aws.ts";
+import { AwsConditionalCheckFailed, AwsFunctionError, AwsRequestError, timeoutFor, TrainAws } from "../src/aws.ts";
 import { checkRequest, MAX_CHECKER_REQUEST_BYTES, serve } from "../src/checker-main.ts";
 import { TrainDynamoState } from "../src/dynamo-state.ts";
 import {
@@ -36,6 +36,7 @@ import {
   readHostConfig,
   STALE_MARGIN_MS,
   syncStatusBookVerdicts,
+  VERDICT_CONCURRENCY,
   withLockHeartbeat,
   writeContextFileAtomic,
 } from "../src/host.ts";
@@ -593,6 +594,49 @@ describe("host helpers (ADR 5098)", () => {
     );
     expect(sent).toEqual([[1, 2]]);
     expect(v.size).toBe(2);
+  });
+
+  it("hygieneVerdictLayer bounds parallel Lambda invocations to VERDICT_CONCURRENCY and retries transient FunctionError", async () => {
+    let active = 0;
+    let peak = 0;
+    const attempts = new Map<number, number>();
+    const awsLayer = TrainAws.testLayer({
+      invoke: (_fn, payload) =>
+        Effect.gen(function* () {
+          const req = payload as { train: { prs: { number: number }[] } };
+          const nums = req.train.prs.map((p) => p.number);
+          const first = nums[0]!;
+          active++;
+          peak = Math.max(peak, active);
+          try {
+            yield* Effect.sleep(Duration.millis(10));
+            const n = (attempts.get(first) ?? 0) + 1;
+            attempts.set(first, n);
+            if (first === 1 && n === 1) {
+              return yield* new AwsFunctionError({ functionName: "h", errorType: "Unhandled" });
+            }
+            return { verdicts: nums.map((num) => ({ number: num, conclusion: "success", reasons: ["ok"] })) } as never;
+          } finally {
+            active--;
+          }
+        }),
+    });
+
+    const prs = Array.from({ length: 250 }, (_, i) => ({ number: i + 1, head_sha: "a".repeat(40) }));
+    const v = await Effect.runPromise(
+      Effect.gen(function* () {
+        const provider = yield* VerdictProvider;
+        const fiber = yield* Effect.forkChild(provider.evaluate(prs, "train-bounded"));
+        for (let i = 0; i < 40; i++) {
+          yield* TestClock.adjust(Duration.millis(200));
+        }
+        return yield* Fiber.join(fiber);
+      }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), hygieneVerdictLayer("h", "o/r").pipe(Layer.provide(awsLayer))))),
+    );
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(VERDICT_CONCURRENCY);
+    expect(attempts.get(1)).toBe(2);
+    expect(v.size).toBe(250);
   });
 
   it("pruneStatusBook drops closed open-PR entries, expired final states, and entries above maxEntries", () => {

@@ -200,12 +200,13 @@ variable "broker_reserved_concurrency_overrides" {
   description = "Per-broker dedicated reserved concurrency overrides for high-throughput or critical callers. hygiene-read applies to each reader App's broker as well."
   type        = map(number)
   default = {
-    hygiene        = 10
-    merge          = 5
-    "hygiene-read" = 10
-    collector      = 5
-    reporter       = 5
-    train          = 5
+    hygiene         = 10
+    merge           = 5
+    "hygiene-read"  = 10
+    collector       = 5
+    reporter        = 3
+    train           = 2
+    "train-verdict" = 8
   }
   validation {
     condition     = alltrue([for v in values(var.broker_reserved_concurrency_overrides) : v >= 1])

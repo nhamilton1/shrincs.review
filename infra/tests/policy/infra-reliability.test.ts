@@ -35,7 +35,7 @@ describe("Lambda concurrency isolation and account limit math", () => {
     expect(gabMain).toMatch(/reserved_concurrent_executions\s*=\s*lookup\(var\.broker_reserved_concurrency_overrides,\s*startswith\(each\.key, "hygiene-read"\) \? "hygiene-read" : each\.key,\s*var\.broker_reserved_concurrency\)/);
 
     const overridesBlock = /variable\s+"broker_reserved_concurrency_overrides"\s*\{[\s\S]*?default\s*=\s*\{([\s\S]*?)\n\s*\}/.exec(code(gabVars))?.[1] ?? "";
-    for (const critical of ["hygiene", "merge", "collector", "reporter", "train"]) {
+    for (const critical of ["hygiene", "merge", "collector", "reporter", "train", "train-verdict"]) {
       expect(overridesBlock, critical).toMatch(new RegExp(`(?:"${critical}"|${critical})\\s*=\\s*[1-9]\\d*`));
     }
 
@@ -73,6 +73,7 @@ describe("Lambda concurrency isolation and account limit math", () => {
       "reporter",
       "orchestrator",
       "train",
+      "train-verdict",
     ];
     const READER_APPS = 2; // reader1 and reader2 in production: one hygiene-read broker each
     const reservedFor = (name: string) => overrides.get(name) ?? brokerDefault;
