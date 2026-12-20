@@ -86,10 +86,19 @@ write({ policy });
       file("graph/CON-xmss-state.md", { id: "CON-xmss-state", type: "concept", title: "XMSS state", summary: "State concept", baseline: "R1", authors: [1], created: "2026-12-01" }),
       file("graph/COD-fxmss-sign.md", { id: "COD-fxmss-sign", type: "code-location", title: "FXMSS sign", summary: "Code", baseline: "R1", links: [{ type: "about", target: "SPC-fxmss" }], authors: [1], created: "2026-12-01" }),
       file("graph/IMP-fxmss-ref.md", { id: "IMP-fxmss-ref", type: "implementation", title: "FXMSS ref", summary: "Impl", baseline: "R1", links: [{ type: "about", target: "SPC-fxmss" }], authors: [1], created: "2026-12-01" }),
+      // The atlas runs before schema validation. Keep these deterministic without consuming random input.
+      { path: "graph/IMP-partial.md", body: "", data: { id: "IMP-partial", type: "implementation", pins: [{ path: "src/a", lines: 3 }, { pin: "PIN-R1-bip" }] } },
+      { path: "graph/COD-mixed.md", body: "", data: { id: "COD-mixed", type: "code-location", pins: [null, "bad", { pin: "PIN-R1-net-node", path: "src/wallet/a", symbol: false }] } },
       file("graph/PRF-fxmss-bound.md", { id: "PRF-fxmss-bound", type: "proof", title: "FXMSS proof", summary: "Proof", baseline: "R1", targets: ["SPC-fxmss"], authors: [1], created: "2026-12-01" }),
     ],
     tasks: [],
-    findings: [],
+    findings: [{
+      dir: "findings/FND-900001", reviews: [], decisions: [], evidence: [],
+      finding: {
+        path: "findings/FND-900001/finding.md", body: "",
+        data: { id: "FND-900001", type: "finding", title: "Partial record", links: [{ type: "about" }, { type: "about", target: "TASK-900001" }] },
+      },
+    }],
     graveyard: [],
     leads: [],
     coverage: [],

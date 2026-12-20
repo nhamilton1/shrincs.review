@@ -4,7 +4,7 @@
 //! `strataPolicy(policy)` is not a parameter here: the functions take the policy and read `strata`, or the default
 //! (`strataPolicy(undefined)` is `&Policy::default()`). A caller with many records makes one `Strata` and calls its methods.
 //!
-//! An input that makes the TypeScript throw (a link without a target, a policy without its lists) gives an internal error.
+//! Malformed record fields are tolerated before schema validation; missing policy lists are internal errors.
 use super::{model::{RecordFile, RepoContent, STRATA, Stratum}, points::PointsPolicy, policy::{DEFAULT_STRATA_POLICY, Policy}};
 use crate::{js::{self, Folded}, util::{Error, Res, strings}};
 use indexmap::{IndexMap, IndexSet};
@@ -138,11 +138,6 @@ fn broken<T>(what: &str) -> Res<T> {
 /// A field that is a string, or "" (`x.field ?? ""`).
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
-}
-
-/// `l.target` of each link.
-fn link_targets(links: &[Value]) -> Res<Vec<&str>> {
-    links.iter().map(|l| l.get("target").and_then(Value::as_str).map_or_else(|| broken("a link has no target"), Ok)).collect()
 }
 
 /// `id.replace(/^PIN-(?:R\d+|EXT)-/, "")`.
@@ -357,10 +352,8 @@ impl<'a> Strata<'a> {
         if let Some(s) = self.concept_strata.get(id) {
             return Ok(s);
         }
-        let first_pin = || {
-            let p = pins.first()?;
-            Some(if p.get("pin").is_some_and(Value::is_string) { Ok(self.classify_pin(p)) } else { broken(&format!("{id}: a pin has no pin ID")) })
-        };
+        // `pinsOf` skips non-objects but keeps a partial object with an empty pin ID.
+        let first_pin = pins.iter().find(|p| p.is_object());
         if (id.starts_with("DIG-") || id.starts_with("TOP-")) && let Some(s) = normalize_explicit_stratum(n.str("stratum")) {
             return Ok(s);
         }
@@ -371,19 +364,16 @@ impl<'a> Strata<'a> {
             if id.starts_with("COD-net-node-") {
                 return Ok(self.net_node_cod(id));
             }
-            return first_pin().unwrap_or(Ok("auxiliary-apps"));
+            return Ok(first_pin.map_or("auxiliary-apps", |p| self.classify_pin(p)));
         }
         if let Some(key) = id.strip_prefix("IMP-") {
-            if let Some(s) = first_pin() {
-                return s;
-            }
-            return Ok(self.classify_pin_key(key, "", ""));
+            return Ok(first_pin.map_or_else(|| self.classify_pin_key(key, "", ""), |p| self.classify_pin(p)));
         }
         if id.starts_with("SPC-") || id.starts_with("PRF-") {
-            return Ok(pins.first().filter(|p| !text(p, "pin").is_empty()).map_or("core-protocol", |p| self.classify_pin(p)));
+            return Ok(first_pin.filter(|p| !text(p, "pin").is_empty()).map_or("core-protocol", |p| self.classify_pin(p)));
         }
-        if let Some(s) = first_pin() {
-            return s;
+        if let Some(p) = first_pin {
+            return Ok(self.classify_pin(p));
         }
         if ["TVS-", "ADP-", "EXP-", "DIG-", "TOP-"].iter().any(|p| id.starts_with(p)) {
             let mut refs = n.strings("targets");
@@ -537,7 +527,7 @@ impl<'a> Strata<'a> {
     /// Resolve `(stratum, sublayer, mission_tier, anchor_target)` for any finding, curated node, deliverable, or graveyard record.
     /// Works both with a loaded `LocusIndex` and standalone (falling back to target/pin prefix rules).
     pub fn classify_record_mission(&self, o: &MissionInput, index: Option<&LocusIndex>, pp: Option<&PointsPolicy>) -> Res<MissionClassification> {
-        let links = link_targets(&o.links)?;
+        let links: Vec<_> = o.links.iter().filter_map(|l| l.get("target")?.as_str()).collect();
         let id = o.id.as_deref().filter(|id| !id.is_empty());
         let explicit = o.explicit_stratum.as_deref().filter(|s| !s.is_empty());
         let keys = |key: &str, default: &[String]| match pp.and_then(|pp| pp.get(key)) { None | Some(Value::Null) => default.to_vec(), v => strings(v) };
@@ -547,9 +537,8 @@ impl<'a> Strata<'a> {
         let mut subject: Option<&str> = o.subject.as_deref();
         let given = subject.filter(|s| !s.is_empty());
         if given.is_none_or(|s| !s.starts_with("TASK-") && index.is_some()) {
-            let about = o.links.iter().zip(&links).find(|(l, t)| t.starts_with("TASK-") && matches!(text(l, "type"), "about" | "derived-from" | "answers"));
-            if let Some((_, target)) = about {
-                subject = Some(target);
+            if let Some(link) = o.links.iter().find(|l| text(l, "target").starts_with("TASK-") && matches!(text(l, "type"), "about" | "derived-from" | "answers")) {
+                subject = Some(text(link, "target"));
             }
             if let Some(index) = index && subject.is_none_or(|s| s.is_empty() || !index.inherited_stratum.contains_key(s))
                 && let Some(task) = named_task(&o.summary).or_else(|| named_task(&o.title)).filter(|t| index.task_ids.contains(*t))
@@ -571,8 +560,8 @@ impl<'a> Strata<'a> {
             self.resolve_locus_stratum(input, &index.node_meta, &index.inherited_stratum).primary
         } else if let Some(s) = explicit.and_then(stratum) {
             s
-        } else if !o.pins.is_empty() && o.finding_type.as_deref() != Some("ambiguity") {
-            most_concrete(o.pins.iter().map(|p| self.classify_pin(p))).unwrap()
+        } else if o.finding_type.as_deref() != Some("ambiguity") && let Some(s) = most_concrete(o.pins.iter().filter(|p| p.is_object()).map(|p| self.classify_pin(p))) {
+            s
         } else {
             let refs = targets.iter().map(String::as_str).chain(links.iter().copied()).chain(id);
             most_concrete(refs.map(|r| self.classify_target_id_stratum(r))).unwrap_or("core-protocol")
@@ -768,6 +757,18 @@ mod tests {
 
     fn node(id: &str, pins: Value) -> RecordFile {
         RecordFile { path: format!("graph/implementations/{id}.md"), data: json!({ "id": id, "type": "implementation", "pins": pins }), body: String::new() }
+    }
+
+    #[test]
+    fn mission_skips_invalid_links_without_losing_the_next_task() {
+        let policy = Policy::default();
+        let input = MissionInput {
+            pins: vec![Value::Null],
+            links: vec![json!({"type": "about"}), json!({"type": "answers", "target": "TASK-000001"})],
+            ..Default::default()
+        };
+        let mission = classify_record_mission(&input, None, &policy, None).unwrap();
+        assert_eq!(mission.anchor_target, "TASK-000001");
     }
 
     #[test]

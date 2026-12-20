@@ -194,8 +194,8 @@ impl FindingWebIndex {
                         }
                     }
                     for p in r.pin_refs() {
-                        if let Some(pin) = p.get("pin").and_then(Value::as_str).filter(|s| s.starts_with("PIN-")) {
-                            push_idx(&mut findings_by_pin_key, strip_pin(pin), idx);
+                        if p.pin.starts_with("PIN-") {
+                            push_idx(&mut findings_by_pin_key, strip_pin(p.pin), idx);
                         }
                     }
                 }
@@ -211,8 +211,8 @@ impl FindingWebIndex {
                     push_idx(&mut holds_by_pin_path, p, idx);
                 }
                 for p in r.pin_refs() {
-                    if let Some(pin) = p.get("pin").and_then(Value::as_str).filter(|s| s.starts_with("PIN-")) {
-                        push_idx(&mut holds_by_pin_key, strip_pin(pin), idx);
+                    if p.pin.starts_with("PIN-") {
+                        push_idx(&mut holds_by_pin_key, strip_pin(p.pin), idx);
                     }
                 }
             }

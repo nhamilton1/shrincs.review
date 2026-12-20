@@ -8,7 +8,7 @@ use super::{
     pins::{IndexedPin, build_pin_map, check_node_pin_citations}, policy::{DEFAULT_STRATA_POLICY, Policy},
     research_evidence::{GraveyardEvidence, ResearchEvidence, finding_evidence}, text::{ascii_runs, has_word, locale_cmp, neutralize, tokens},
 };
-use crate::{context::Ctx, js, util::{Error, Object, Res, sha256}};
+use crate::{context::Ctx, js, util::{Object, Res, sha256}};
 use indexmap::{IndexMap, IndexSet};
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -109,9 +109,35 @@ pub struct LiveRecordFact {
     pub created: String,
 }
 
+/// `pinsOf` in knowledge-web.ts. Borrow the fields so indexing the atlas doesn't copy every citation.
+#[derive(Serialize)]
+pub struct AtlasPinRef<'a> {
+    pub pin: &'a str,
+    path: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blob: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lines: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbol: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permalink: Option<&'a str>,
+}
+
+fn atlas_pins(pins: &[Value]) -> impl Iterator<Item = AtlasPinRef<'_>> {
+    pins.iter().filter(|p| p.is_object()).map(|p| {
+        let optional = |key: &str| p.get(key).and_then(Value::as_str);
+        AtlasPinRef {
+            pin: text(p, "pin"), path: text(p, "path"), blob: optional("blob"),
+            lines: optional("lines"), symbol: optional("symbol"), permalink: optional("permalink"),
+        }
+    })
+}
+
 impl LiveRecordFact {
-    pub fn pin_refs(&self) -> &[Value] {
-        self.pinned.as_ref().map_or(&[], |r| list(r, "pins"))
+    /// Project partial pins before validation, leaving the source record intact for hashing.
+    pub fn pin_refs(&self) -> impl Iterator<Item = AtlasPinRef<'_>> {
+        atlas_pins(self.pinned.as_ref().map_or(&[], |r| list(r, "pins")))
     }
     /// `evidence_summary?.group`
     pub fn evidence_group(&self) -> Option<&'static str> {
@@ -386,12 +412,12 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 fn format_pin_hint(pins: &[Value]) -> Option<String> {
-    let first = pins.first()?;
-    let key = strip_pin(text(first, "pin"));
-    match text(first, "path") {
+    let first = atlas_pins(pins).next()?;
+    let key = strip_pin(first.pin);
+    match first.path {
         "" | "." => Some(key.to_owned()).filter(|k| !k.is_empty()),
         path => {
-            let lines = first.get("lines").filter(|l| js::truthy(Some(l))).map_or(String::new(), |l| format!(":{}", js::text_of(Some(l))));
+            let lines = first.lines.filter(|l| !l.is_empty()).map_or(String::new(), |l| format!(":{l}"));
             Some(if key.is_empty() { format!("{path}{lines}") } else { format!("{key} · {path}{lines}") })
         }
     }
@@ -550,27 +576,27 @@ impl<'a> Builder<'a> {
     }
 
     /// The parent TASK-* of a record: the explicit field, a declared link, or "Answer to TASK-xxxxxx" in a text.
-    fn resolve_parent_task(&self, explicit: Option<&str>, r: &RecordFile, body_head: &str, task_ids: &HashSet<&str>) -> Res<Option<String>> {
+    fn resolve_parent_task(&self, explicit: Option<&str>, r: &RecordFile, body_head: &str, task_ids: &HashSet<&str>) -> Option<String> {
         if let Some(t) = explicit.filter(|t| t.starts_with("TASK-")) {
-            return Ok(Some(t.to_owned()));
+            return Some(t.to_owned());
         }
         for l in list(r, "links") {
-            let Some(target) = l.get("target").and_then(Value::as_str) else { return Err(Error::Internal("TypeError: a link has no target".into())) };
+            let target = text(l, "target");
             if target.starts_with("TASK-") && matches!(text(l, "type"), "about" | "derived-from" | "answers") {
-                return Ok(Some(target.to_owned()));
+                return Some(target.to_owned());
             }
         }
         let named = named_task(r.str("summary").unwrap_or("")).or_else(|| named_task(r.str("title").unwrap_or(""))).or_else(|| named_task(body_head));
-        Ok(named.filter(|t| task_ids.contains(t)).map(str::to_owned))
+        named.filter(|t| task_ids.contains(t)).map(str::to_owned)
     }
 
     /// None: the record inherits from one of `later`.
-    fn graveyard_fact(&self, g: &Arc<RecordFile>, task_ids: &HashSet<&str>, status: Option<&str>, later: Option<&Set<&str>>) -> Res<Option<LiveRecordFact>> {
+    fn graveyard_fact(&self, g: &Arc<RecordFile>, task_ids: &HashSet<&str>, status: Option<&str>, later: Option<&Set<&str>>) -> Option<LiveRecordFact> {
         let subject = g.str("subject").filter(|s| !s.is_empty());
-        let parent_task = self.resolve_parent_task(subject, g, &js::slice(&g.body, 0, 260), task_ids)?;
+        let parent_task = self.resolve_parent_task(subject, g, &js::slice(&g.body, 0, 260), task_ids);
         let inherits = parent_task.as_deref().or(subject);
         if inherits.is_some_and(|s| later.is_some_and(|l| l.contains(s))) {
-            return Ok(None);
+            return None;
         }
         let (pins, links) = (list(g, "pins"), list(g, "links"));
         let mut targets = g.strings("targets");
@@ -598,12 +624,12 @@ impl<'a> Builder<'a> {
         let stopped = head(&limit, if tried.is_empty() { 240 } else { 236_usize.saturating_sub(js::len(&tried)) });
         let cut = [(tried.len() < attempt.len(), "what_was_tried"), (stopped.len() < limit.len(), "where_it_broke")];
         let tested = [tried, stopped].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" -> ");
-        Ok(Some(LiveRecordFact {
+        Some(LiveRecordFact {
             path: Some(g.path.clone()), sha256: self.sha_of(g), state: if amnesty.is_some() { "superseded-by-finding" } else { status.unwrap_or("accepted") }.to_owned(),
             amnesty_promoted_to: amnesty.map(str::to_owned), parent_task, pin_hint: format_pin_hint(pins), pin_paths: extract_pin_paths(pins), targets,
             pinned: Some(g.clone()), baseline: g.str("baseline").map(str::to_owned), boundary_tested: Some(tested).filter(|t| !t.is_empty()),
             boundary_truncated_fields: Some(cut.into_iter().filter(|c| c.0).map(|c| c.1).collect()), ..fact(g, "graveyard", stratum, sublayer)
-        }))
+        })
     }
 
     fn review_fact(&self, r: &RecordFile, stratum: Stratum, sublayer: &str, targets: Vec<String>, title_of: &str, summary: String) -> LiveRecordFact {
@@ -887,7 +913,7 @@ pub fn build_knowledge_atlas(repo: &RepoContent, opts: BuildAtlasOptions) -> Res
     for bundle in &repo.findings {
         let (f, id) = (&bundle.finding, bundle.finding.id());
         let (targets, task, finding_type) = (f.strings("targets"), f.str("task"), f.str("finding_type"));
-        let parent_task = b.resolve_parent_task(task, f, "", &task_ids)?;
+        let parent_task = b.resolve_parent_task(task, f, "", &task_ids);
         let (stratum, sublayer) = b.classify(f, &targets, finding_type, parent_task.as_deref().or(task));
         let o = outcome_by_id.get(id);
         let assumptions: Vec<String> = list(f, "assumptions").iter().filter_map(Value::as_str).filter(|x| !js::trim(x).is_empty()).take(2).map(str::to_owned).collect();
@@ -920,9 +946,9 @@ pub fn build_knowledge_atlas(repo: &RepoContent, opts: BuildAtlasOptions) -> Res
     // 5. Classify graveyard records (honoring separate-track `promoted_to_finding` amnesty state + backfilling TASK-* answers)
     // A record that inherits from another null result waits for that one; the others are read at the same time.
     let graveyard_ids: Set<&str> = repo.graveyard.iter().map(|g| g.id()).collect();
-    let ready = repo.graveyard.par_iter().map(|g| b.graveyard_fact(g, &task_ids, status_of(g.id()), Some(&graveyard_ids))).collect::<Res<Vec<_>>>()?;
+    let ready = repo.graveyard.par_iter().map(|g| b.graveyard_fact(g, &task_ids, status_of(g.id()), Some(&graveyard_ids))).collect::<Vec<_>>();
     for (g, fact) in repo.graveyard.iter().zip(ready) {
-        let mut fact = match fact { Some(f) => f, None => b.graveyard_fact(g, &task_ids, status_of(g.id()), None)?.unwrap() };
+        let mut fact = fact.unwrap_or_else(|| b.graveyard_fact(g, &task_ids, status_of(g.id()), None).unwrap());
         fact.evidence_summary = Some(graveyard_evidence.evidence(g, status_of(g.id()))?);
         b.inherited.insert(g.id().to_owned(), fact.stratum);
         if let Some(task) = &fact.parent_task {
@@ -1162,12 +1188,7 @@ pub fn compare_source_pin(atlas: &KnowledgeAtlas, r: &Value, baseline: Option<&s
         }
         Some(if blob(cited)? != blob(current)? { "changed" } else if then == now { "exact" } else { "same-blob" })
     };
-    let mut v = json!({});
-    for key in ["pin", "path"] {
-        if let Some(x) = r.get(key) {
-            v[key] = x.clone();
-        }
-    }
+    let mut v = json!({ "pin": text(r, "pin"), "path": path });
     v["current_pin"] = json!(current.and_then(|p| p.data.get("id")));
     v["compatibility"] = compatibility().unwrap_or("unknown").into();
     v
@@ -1175,11 +1196,13 @@ pub fn compare_source_pin(atlas: &KnowledgeAtlas, r: &Value, baseline: Option<&s
 
 /// One bounded projection for lease and MCP results. Reviewers' narrower claims are still contributor text.
 pub fn research_source_preview(ctx: &Ctx, atlas: &KnowledgeAtlas, r: &LiveRecordFact, boundary: &str) -> Object {
-    let refs = r.pin_refs();
+    let mut refs = r.pin_refs();
     let mut out = Object::new();
     out.insert("source_baseline".into(), json!(r.baseline));
-    out.insert("pin_comparison".into(), refs.iter().take(6).map(|p| compare_source_pin(atlas, p, r.baseline.as_deref())).collect());
-    out.insert("pins_total".into(), refs.len().into());
+    let comparisons: Vec<_> = refs.by_ref().take(6).map(|p| compare_source_pin(atlas, &json!(p), r.baseline.as_deref())).collect();
+    let total = comparisons.len() + refs.count();
+    out.insert("pin_comparison".into(), Value::Array(comparisons));
+    out.insert("pins_total".into(), total.into());
     if let Some(e) = &r.evidence_summary {
         let mut summary = json!(e);
         if let Some(claims) = &e.narrower_claims {
