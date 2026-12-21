@@ -50,6 +50,7 @@ const isScalarList = (v: unknown): v is (string | number | boolean)[] => Array.i
 const isScalarMap = (v: unknown): v is Record<string, string | number | boolean> => typeof v === "object" && v !== null && !Array.isArray(v) && Object.keys(v).length > 0 && Object.values(v).every(isScalar);
 const updated = typeof node.data.updated === "string" ? node.data.updated : "";
 const authorAgent = authorAgentOf(node);
+const body = node.body;
 ---
 <div class="record" data-record={node.id}>
   <header class="page-head record-head">
@@ -95,7 +96,7 @@ const authorAgent = authorAgentOf(node);
 
   <section aria-labelledby="body-h">
     <h2 id="body-h">Content</h2>
-    {node.body.trim() ? <Md text={fitHeadings(node.body, 3, node.title)} /> : <p class="muted">No body text.</p>}
+    {body.trim() ? <Md text={fitHeadings(body, 3, node.title)} /> : <p class="muted">No body text.</p>}
   </section>
 
   {designation && <AutoReviewSection id={node.id} d={designation} />}

@@ -81,6 +81,7 @@ const plainHeading = (line: string) => line.replace(ATX, "").replace(/[ \t]+#+[ 
  * already at or below `top` stay where they are.
  */
 export function fitHeadings(md: string, top: number, title?: string): string {
+  if (!md.includes("#")) return md;
   const lines = md.split("\n");
   // Drop a leading heading that repeats the page title.
   const first = lines.findIndex((l) => l.trim() !== "");

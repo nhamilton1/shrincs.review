@@ -145,34 +145,115 @@ function linkifyRecordIds(resolveHref: RecordHrefResolver) {
   };
 }
 
-const baseProcessor = unified()
-  .use(remarkParse)
-  .use(remarkGfm)
-  .use(remarkRehype, { allowDangerousHtml: false })
-  .use(rehypeSanitize, schema)
-  .use(relUgc)
-  .use(rehypeStringify);
+function buildProcessor(useGfm: boolean, resolveHref?: RecordHrefResolver) {
+  const p = unified().use(remarkParse);
+  if (useGfm) p.use(remarkGfm);
+  p.use(remarkRehype, { allowDangerousHtml: false }).use(rehypeSanitize, schema).use(relUgc);
+  if (resolveHref) p.use(() => linkifyRecordIds(resolveHref));
+  return p.use(rehypeStringify);
+}
 
-const resolverProcessors = new WeakMap<RecordHrefResolver, typeof baseProcessor>();
+const gfmBaseProcessor = buildProcessor(true);
+const cmBaseProcessor = buildProcessor(false);
+const gfmResolverProcessors = new WeakMap<RecordHrefResolver, typeof gfmBaseProcessor>();
+const cmResolverProcessors = new WeakMap<RecordHrefResolver, typeof cmBaseProcessor>();
 
-function processorFor(resolveHref: RecordHrefResolver) {
-  let proc = resolverProcessors.get(resolveHref);
+function processorFor(useGfm: boolean, resolveHref?: RecordHrefResolver) {
+  if (!resolveHref) return useGfm ? gfmBaseProcessor : cmBaseProcessor;
+  const cache = useGfm ? gfmResolverProcessors : cmResolverProcessors;
+  let proc = cache.get(resolveHref);
   if (!proc) {
-    proc = unified()
-      .use(remarkParse)
-      .use(remarkGfm)
-      .use(remarkRehype, { allowDangerousHtml: false })
-      .use(rehypeSanitize, schema)
-      .use(relUgc)
-      .use(() => linkifyRecordIds(resolveHref))
-      .use(rehypeStringify);
-    resolverProcessors.set(resolveHref, proc);
+    proc = buildProcessor(useGfm, resolveHref);
+    cache.set(resolveHref, proc);
   }
   return proc;
 }
 
+// Strict single-paragraph plain-text guard: rejects any ASCII control char (\r, \n, \t, \0, etc.), any CommonMark/GFM
+// inline/block metacharacter, any HTML/entity char, and any GFM autolink prefix.
+// Matches hast-util-to-html byte-for-byte when the guard passes.
+// eslint-disable-next-line no-control-regex
+const PLAIN_DISALLOW_RE = /[\u0000-\u001f*_~`[\]()<>\\#!&|@]/;
+const PLAIN_AUTOLINK_RE = /(?:https?:\/\/|www\.|mailto:|xmpp:)/i;
+const PLAIN_BLOCK_PREFIX_RE = /^(?:[-+]|\d{1,9}[.)](?: |$))/;
+// Features added by remark-gfm beyond CommonMark: tables (| or pipe-less alignment delimiter), strikethrough (~), autolinks, task lists, footnotes.
+const GFM_SYNTAX_RE = /[|~@]|(?:^|\n)[ \t]*(?::-+|-+:|:-+:)[ \t]*(?:\n|$)|(?:https?:\/\/|www\.|mailto:|xmpp:)|\[[ xX]\]|\[\^/i;
+
+function escapeHtmlText(s: string): string {
+  return s.replace(/[&<>]/g, (ch) => (ch === "&" ? "&#x26;" : ch === "<" ? "&lt;" : "&gt;"));
+}
+
+function escapeHtmlAttr(s: string): string {
+  return s.replace(/[&"]/g, (ch) => (ch === "&" ? "&#x26;" : "&#x22;"));
+}
+
+/** Fast path for strictly plain single-paragraph text; returns null if full Markdown parsing is needed. */
+function tryRenderPlainParagraph(md: string, resolveHref?: RecordHrefResolver): string | null {
+  if (md.length === 0) return "";
+  if (PLAIN_DISALLOW_RE.test(md)) return null;
+  // Four or more leading spaces starts an indented code block in CommonMark.
+  if (md.startsWith("    ")) return null;
+  // CommonMark strips leading/trailing ASCII spaces on paragraphs (preserving Unicode whitespace like NBSP).
+  const trimmed = md.replace(/^ +| +$/g, "");
+  if (trimmed.length === 0) return "";
+  if (PLAIN_BLOCK_PREFIX_RE.test(trimmed)) return null;
+  if (PLAIN_AUTOLINK_RE.test(trimmed)) return null;
+
+  if (!resolveHref) {
+    return `<p>${escapeHtmlText(trimmed)}</p>`;
+  }
+  const segments = splitTextWithRecordLinks(trimmed, resolveHref);
+  if (segments.length === 1 && segments[0]!.href === null) {
+    return `<p>${escapeHtmlText(trimmed)}</p>`;
+  }
+  let out = "<p>";
+  for (const seg of segments) {
+    if (seg.href) {
+      out += `<a href="${escapeHtmlAttr(seg.href)}" class="id-ref mono" data-record-ref="${escapeHtmlAttr(seg.text)}">${escapeHtmlText(seg.text)}</a>`;
+    } else {
+      out += escapeHtmlText(seg.text);
+    }
+  }
+  out += "</p>";
+  return out;
+}
+
+const RENDER_CACHE_MAX = 4096;
+const RENDER_CACHE_MAX_INPUT_LEN = 8192;
+const defaultRenderCache = new Map<string, string>();
+const resolverRenderCaches = new WeakMap<RecordHrefResolver, Map<string, string>>();
+
+function renderCacheFor(resolveHref?: RecordHrefResolver): Map<string, string> {
+  if (!resolveHref) return defaultRenderCache;
+  let cache = resolverRenderCaches.get(resolveHref);
+  if (!cache) {
+    cache = new Map<string, string>();
+    resolverRenderCaches.set(resolveHref, cache);
+  }
+  return cache;
+}
+
+function renderMarkdownUncached(md: string, resolveHref?: RecordHrefResolver): string {
+  const plain = tryRenderPlainParagraph(md, resolveHref);
+  if (plain !== null) return plain;
+  const useGfm = GFM_SYNTAX_RE.test(md);
+  return String(processorFor(useGfm, resolveHref).processSync(md));
+}
+
 /** Render untrusted Markdown to safe HTML. Never use for trusted templates; those are Astro components. */
 export function renderMarkdown(md: string, opts?: RenderMarkdownOptions): string {
-  if (!opts?.resolveHref) return String(baseProcessor.processSync(md));
-  return String(processorFor(opts.resolveHref).processSync(md));
+  const resolveHref = opts?.resolveHref;
+  if (md.length <= RENDER_CACHE_MAX_INPUT_LEN) {
+    const cache = renderCacheFor(resolveHref);
+    const cached = cache.get(md);
+    if (cached !== undefined) return cached;
+    const html = renderMarkdownUncached(md, resolveHref);
+    if (cache.size >= RENDER_CACHE_MAX) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) cache.delete(oldestKey);
+    }
+    cache.set(md, html);
+    return html;
+  }
+  return renderMarkdownUncached(md, resolveHref);
 }

@@ -63,7 +63,7 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.SITE_SCHEDULE_ENABLED == 'true')
     runs-on: ${{ vars.CI_SITE_RUNNER || vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     concurrency:
       group: site-build
       cancel-in-progress: ${{ github.event_name == 'push' }}
@@ -126,9 +126,9 @@ jobs:
         run: |
           set -euo pipefail
           if command -v pigz >/dev/null 2>&1; then
-            COMPRESS=(pigz -n -6)
+            COMPRESS=(pigz -n -3)
           else
-            COMPRESS=(gzip -n -6)
+            COMPRESS=(gzip -n -3)
           fi
           tar -C site/dist --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - . | "${COMPRESS[@]}" > site.tgz
       - name: verify site.tgz fits site-deployer limits

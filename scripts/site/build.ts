@@ -22,7 +22,7 @@ import { availableParallelism, tmpdir, totalmem } from "node:os";
 import { isAbsolute, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadRepo } from "../../checker/src/loader.ts";
-import { writePreloadedRepo } from "../../site/src/lib/preload.ts";
+import { computeAskMentionsIndex, writePreloadedRepo } from "../../site/src/lib/preload.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
 const SITE_DIR = join(REPO_ROOT, "site");
@@ -31,6 +31,16 @@ const ASTRO_BIN = join(SITE_DIR, "node_modules", ".bin", "astro");
 /** Output subdirectories merged back from shards 1..N-1 into shard 0 (must cover every `partitionShardedRoute` page). */
 export const SHARD_MERGE_DIRS = ["node", "findings", "questions", "leads", "people", join("activity", "page")] as const;
 
+/** Exact sharded pages copied into worker shards (k >= 1), avoiding atlas/export/graph-data imports in workers. */
+export const SHARD_WORKER_PAGES = [
+  "node/[id].astro",
+  "findings/[id].astro",
+  "questions/[id].astro",
+  "leads/[id].astro",
+  "people/[key].astro",
+  "activity/page/[page].astro",
+] as const;
+
 const SHARD_COPY_ENTRIES = [
   "astro.config.mjs",
   "package.json",
@@ -38,7 +48,6 @@ const SHARD_COPY_ENTRIES = [
   "brand",
   "public",
   "reading-notes",
-  "src",
 ];
 
 function resolveFromCwd(value: string | undefined, fallback: string): string {
@@ -100,6 +109,23 @@ function prepareShardRoot(shardIndex: number): string {
       cpSync(src, join(shardRoot, entry), { recursive: true });
     }
   }
+  // Copy `src/` without `src/pages/`, then copy ONLY the 6 sharded routes into `src/pages/` so workers never
+  // import/evaluate non-sharded index, Atlas, Graph, or bulk-export modules.
+  const srcDir = join(SITE_DIR, "src");
+  const dstSrcDir = join(shardRoot, "src");
+  mkdirSync(dstSrcDir, { recursive: true });
+  for (const entry of readdirSync(srcDir)) {
+    if (entry === "pages") continue;
+    cpSync(join(srcDir, entry), join(dstSrcDir, entry), { recursive: true });
+  }
+  const srcPagesDir = join(srcDir, "pages");
+  const dstPagesDir = join(dstSrcDir, "pages");
+  for (const relPage of SHARD_WORKER_PAGES) {
+    const srcPage = join(srcPagesDir, relPage);
+    const dstPage = join(dstPagesDir, relPage);
+    mkdirSync(resolve(dstPage, ".."), { recursive: true });
+    copyFileSync(srcPage, dstPage);
+  }
   symlinkSync(join(SITE_DIR, "node_modules"), join(shardRoot, "node_modules"), "dir");
   return shardRoot;
 }
@@ -115,6 +141,7 @@ function runAstroWorker(opts: {
   children: Set<ChildProcess>;
 }): Promise<void> {
   return new Promise((done, fail) => {
+    const workerStart = performance.now();
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       SHRINCS_PRELOADED_REPO_JSON: opts.preloadedJson,
@@ -140,8 +167,13 @@ function runAstroWorker(opts: {
     });
     child.on("close", (code, signal) => {
       opts.children.delete(child);
-      if (code === 0) done();
-      else fail(new Error(`astro build shard ${opts.shardIndex}/${opts.shardCount} exited with code ${code ?? signal ?? 1}`));
+      if (code === 0) {
+        const elapsedSec = ((performance.now() - workerStart) / 1000).toFixed(2);
+        console.log(`[site-build] shard ${opts.shardIndex}/${opts.shardCount} completed in ${elapsedSec}s`);
+        done();
+      } else {
+        fail(new Error(`astro build shard ${opts.shardIndex}/${opts.shardCount} exited with code ${code ?? signal ?? 1}`));
+      }
     });
   });
 }
@@ -171,7 +203,8 @@ async function main(): Promise<void> {
 
   try {
     const repo = loadRepo(contentRoot);
-    writePreloadedRepo(preloadedJson, repo);
+    const askMentionsIndex = computeAskMentionsIndex(repo);
+    writePreloadedRepo(preloadedJson, repo, { askMentionsIndex });
     const preloadSec = ((performance.now() - t0) / 1000).toFixed(2);
 
     const totalRecords =
@@ -184,22 +217,29 @@ async function main(): Promise<void> {
 
     const isSampled = process.env.SITE_SAMPLE_ROUTES === "1";
     const totalMemMb = Math.floor(totalmem() / (1024 * 1024));
-    const maxShardsByMem = Math.max(1, Math.floor((totalMemMb - 2048) / 4800));
+    const maxShardsByMem = Math.max(1, Math.floor((totalMemMb - 2048) / 2800));
     const requestedShards = process.env.SITE_SHARDS ? Number.parseInt(process.env.SITE_SHARDS, 10) : 0;
-    const shardCount = isSampled || totalRecords < 2000
+    const shardCount = isSampled
       ? 1
-      : Math.max(1, requestedShards || Math.min(availableParallelism(), maxShardsByMem, 8));
+      : requestedShards > 0
+        ? Math.max(1, requestedShards)
+        : totalRecords < 2000
+          ? 1
+          : Math.max(1, Math.min(availableParallelism(), maxShardsByMem, 8));
 
-    const workerHeapMb = shardCount === 1
-      ? Math.min(16384, Math.max(4096, Math.floor(totalMemMb * 0.75)))
-      : Math.min(10240, Math.max(3072, Math.floor((totalMemMb - 2048) / shardCount)));
-    // Shard 0 renders all non-sharded index/aggregate pages (/graveyard/, /findings/, /atlas/, /results.txt) in
-    // addition to its sharded slice; give it extra V8 headroom on >=32 GiB runners so 180k+ records never OOM it.
+    // Budget V8 heaps from runner RAM. With lazy bodies.bin + shard-only worker pages, 16 GiB ubuntu-24.04 runs
+    // 4 shards cleanly (primary=4400 MB, 3 workers=2800 MB each => 12.8 GB ceiling, leaving ~3.2 GB for OS/page cache).
+    // On >=24 GiB / 64 GiB runners, scale proportionally with clean caps (primary<=14336 MB, workers<=8192 MB).
     const primaryHeapMb = shardCount === 1
-      ? workerHeapMb
-      : totalMemMb >= 32768
-        ? Math.min(14336, Math.max(workerHeapMb, Math.floor(totalMemMb * 0.25)))
-        : workerHeapMb;
+      ? Math.min(16384, Math.max(4096, Math.floor(totalMemMb * 0.75)))
+      : totalMemMb < 24576
+        ? 4400
+        : Math.min(14336, Math.max(4400, Math.floor(totalMemMb * 0.25)));
+    const workerHeapMb = shardCount === 1
+      ? primaryHeapMb
+      : totalMemMb < 24576
+        ? Math.max(2048, Math.min(2800, Math.floor((totalMemMb - 2048 - primaryHeapMb) / (shardCount - 1))))
+        : Math.min(8192, Math.max(2800, Math.floor((totalMemMb - 2048 - primaryHeapMb) / (shardCount - 1))));
 
     rmSync(primaryOutAbs, { recursive: true, force: true });
 

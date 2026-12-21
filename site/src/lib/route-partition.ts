@@ -8,14 +8,46 @@ const shardCount = Math.max(1, Number.parseInt(process.env.SITE_SHARD_COUNT ?? "
 const shardIndex = Math.max(0, Number.parseInt(process.env.SITE_SHARD_INDEX ?? "0", 10) || 0);
 export const isSampledBuild = process.env.SITE_SAMPLE_ROUTES === "1";
 
+export const NODE_PRIMARY_SHARD_SHARE = 0.14;
+
+export interface PartitionOptions {
+  /** Share of items assigned to shard 0 when `shardCount >= 3` (interleaved across the full array); workers split the rest evenly. */
+  primaryShare?: number;
+}
+
 export function isPrimaryShard(): boolean {
   return shardIndex === 0;
 }
 
-export function partitionShardedRoute<T>(items: T[], sample?: (all: T[]) => T[]): T[] {
+/** Deterministic total mapping from item index to a single shard in `0..totalShards-1`. */
+export function shardForIndex(index: number, totalShards: number, primaryShare?: number): number {
+  if (totalShards <= 1) return 0;
+  if (primaryShare === undefined || totalShards < 3) return index % totalShards;
+  const primarySlots = Math.max(1, Math.min(99, Math.round(primaryShare * 100)));
+  const cur = Math.floor(((index + 1) * primarySlots) / 100);
+  const prev = Math.floor((index * primarySlots) / 100);
+  if (cur > prev) return 0;
+  const workerOrdinal = index - cur;
+  return 1 + (workerOrdinal % (totalShards - 1));
+}
+
+export function partitionItemsForShard<T>(
+  items: T[],
+  targetShard: number,
+  totalShards: number,
+  primaryShare?: number,
+): T[] {
+  if (totalShards <= 1) return targetShard === 0 ? items : [];
+  return items.filter((_, idx) => shardForIndex(idx, totalShards, primaryShare) === targetShard);
+}
+
+export function partitionShardedRoute<T>(
+  items: T[],
+  sample?: (all: T[]) => T[],
+  opts?: PartitionOptions,
+): T[] {
   if (isSampledBuild && sample) return sample(items);
-  if (shardCount <= 1) return items;
-  return items.filter((_, idx) => idx % shardCount === shardIndex);
+  return partitionItemsForShard(items, shardIndex, shardCount, opts?.primaryShare);
 }
 
 export function sampleNodeEntries(nodes: NodeEntry[]): NodeEntry[] {
@@ -30,12 +62,18 @@ export function sampleNodeEntries(nodes: NodeEntry[]): NodeEntry[] {
     bucket.push(n);
   }
   const picked = new Map<string, NodeEntry>();
+  const sizeOf = (n: NodeEntry) => n.bodyBytes ?? Buffer.byteLength(n.body);
   for (const list of byType.values()) {
     for (const n of list.slice(0, 6)) picked.set(n.id, n);
     for (const n of list.slice(-4)) picked.set(n.id, n);
     let longest = list[0]!;
+    let longestSize = sizeOf(longest);
     for (const n of list) {
-      if (n.body.length > longest.body.length) longest = n;
+      const sz = sizeOf(n);
+      if (sz > longestSize) {
+        longest = n;
+        longestSize = sz;
+      }
     }
     picked.set(longest.id, longest);
   }

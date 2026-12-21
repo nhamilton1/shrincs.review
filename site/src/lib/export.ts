@@ -65,14 +65,17 @@ export function shardedFiles(
 }
 
 const strip = <T extends { body?: string }>(x: T): Omit<T, "body"> => {
-  const { body: _body, ...rest } = x;
-  return rest;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(x)) {
+    if (k !== "body") out[k] = (x as Record<string, unknown>)[k];
+  }
+  return out as Omit<T, "body">;
 };
 
 const nodeExportRows = !isPrimaryShard()
   ? []
   : (isSampledBuild ? sampleNodeEntries([...nodeIndex.values()]) : [...nodeIndex.values()]).map((n) => ({
-      id: n.id, type: n.type, path: n.path, data: n.data, body_bytes: Buffer.byteLength(n.body),
+      id: n.id, type: n.type, path: n.path, data: n.data, body_bytes: n.bodyBytes ?? Buffer.byteLength(n.body),
     }));
 
 export const exportFiles: ExportFile[] = !isPrimaryShard() ? [] : [

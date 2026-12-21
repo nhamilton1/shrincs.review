@@ -6,10 +6,10 @@ import { join } from "node:path";
 import { gunzipSync, inflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import {
-  FINISHED_LEAF_KINDS,
   GRAPH_MAGIC,
   GRAPH_VERSION,
   KIND,
+  OMIT_TITLE_KINDS,
   BASE_R,
   DRAW_ORDER,
   KIND_COUNT,
@@ -189,7 +189,7 @@ describe("graph files", () => {
     }
     expect(text.reviews["7"]).toEqual([3, 0]);
     for (let i = 0; i < N; i++) {
-      if (FINISHED_LEAF_KINDS.has(m.kind[i]!)) expect(text.titles[i], m.ids[i]).toBe("");
+      if (OMIT_TITLE_KINDS.has(m.kind[i]!)) expect(text.titles[i], m.ids[i]).toBe("");
       else expect(text.titles[i], m.ids[i]).toBe(m.titles[i]);
     }
   });
@@ -231,9 +231,9 @@ describe("graph files", () => {
     expect(defaultHref("REV-000007")).toBe("/node/REV-000007/");
     expect(defaultHref("GRV-auto-FND-000001")).toBe("/graveyard/#GRV-auto-FND-000001");
     expect(decodedText.titles[0]).toBe("Title of SPC-000001");
-    expect(decodedText.titles[1]).toBe("Title of QST-000002");
+    expect(decodedText.titles[1]).toBe("");
     expect(decodedText.titles[2]).toBe("");
-    expect(decodedText.titles[3]).toBe("Title of ASK-000004");
+    expect(decodedText.titles[3]).toBe("");
     expect(decodedText.titles[4]).toBe("");
     expect(decodedText.titles[5]).toBe("");
     expect(decodedText.titles[6]).toBe("");

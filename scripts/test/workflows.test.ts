@@ -374,8 +374,8 @@ describe("workflow files", () => {
     expect(build.concurrency).toEqual({ group: "site-build", "cancel-in-progress": "${{ github.event_name == 'push' }}" });
     const packStep = (build.steps ?? []).find((s) => s.name === "pack site.tgz")!;
     expect(packStep.run).toContain("set -euo pipefail");
-    expect(packStep.run).toContain("COMPRESS=(pigz -n -6)");
-    expect(packStep.run).toContain("COMPRESS=(gzip -n -6)");
+    expect(packStep.run).toContain("COMPRESS=(pigz -n -3)");
+    expect(packStep.run).toContain("COMPRESS=(gzip -n -3)");
     expect(packStep.run).toContain('tar -C site/dist --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - . | "${COMPRESS[@]}" > site.tgz');
     expect(packStep.run).not.toMatch(/pigz[^|]*\|\|\s*gzip/);
     const uploadStep = (build.steps ?? []).find((s) => s.uses?.startsWith("actions/upload-artifact@"))!;

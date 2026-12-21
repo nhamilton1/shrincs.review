@@ -12,7 +12,7 @@ import StateLabel from "../../components/StateLabel.astro";
 import SnapshotNote from "../../components/SnapshotNote.astro";
 import Time from "../../components/Time.astro";
 import {
-  agentsOf, allPeopleIds, askedQuestions, findingsByPerson, findingsOfQuestion, formatPoints, ledgerEntriesOf, otherWorkOf, personInfo, pointsOf, repo, reviewMatch, reviewMatchLabel, snapshot, snapshotTime,
+  activeLeasesByHolder, agentsOf, allPeopleIds, askedByAsker, findingsByPerson, findingsOfQuestion, formatPoints, ledgerEntriesOf, otherWorkOf, peopleFileByUid, personInfo, pointsOf, repo, reviewMatch, reviewMatchLabel, snapshotPeopleById, snapshotTime,
 } from "../../lib/data.ts";
 import { githubUser, repoUrl } from "../../lib/config.ts";
 import { explainLedgerEntry } from "@shrincs/checker";
@@ -33,7 +33,8 @@ export const getStaticPaths = (() => {
 const { id, redirect } = Astro.props as { id: number; redirect: string | null };
 const p = personInfo(id);
 const login = p.login ?? `u${id}`;
-const file = redirect ? undefined : repo.people.find((f) => f.path.endsWith(`/u${id}.md`));
+const file = redirect ? undefined : peopleFileByUid.get(id);
+const bio = file?.body ?? "";
 const badges = redirect ? [] : repo.governance.badges.filter((b) => b.id === id);
 const maint = redirect ? undefined : repo.governance.maintainers.find((m) => m.id === id);
 const conflicts = redirect ? [] : repo.governance.conflicts.filter((c) => c.id === id);
@@ -48,11 +49,11 @@ const ledgerRows = ledger.map((e) => ({
     ? { reason_code: e.reason_code, note: e.note ?? "" }
     : explainLedgerEntry(e, ledgerBySeq),
 }));
-const leases = redirect ? [] : snapshot.leases.filter((l) => l.holder === id && l.state === "active");
+const leases = redirect ? [] : (activeLeasesByHolder.get(id) ?? []);
 // ADR 0041: questions this person put to the swarm, with the findings written under each question's task.
-const askedSwarm = redirect ? [] : askedQuestions.filter((x) => x.q.asker === id).map((x) => ({ x, answers: findingsOfQuestion(x.q.task) }));
+const askedSwarm = redirect ? [] : (askedByAsker.get(id) ?? []).map((x) => ({ x, answers: findingsOfQuestion(x.q.task) }));
 // Throughput profile (ADR 0020): the API's view when the snapshot has one, else the governance file at snapshot time.
-const tpLive = snapshot.people.find((x) => x.id === id)?.throughput ?? null;
+const tpLive = snapshotPeopleById.get(id)?.throughput ?? null;
 const tpGrant = (repo.governance.throughput ?? []).find((t) => t.id === id);
 const tpDay = (snapshotTime || "1970-01-01").slice(0, 10);
 const day = (iso: string) => iso.slice(0, 10);
@@ -99,7 +100,7 @@ const tp = tpLive
     <div><dt>Declared agents and models</dt><dd>{agentsOf(id).length ? <span class="mono">{agentsOf(id).join("; ")}</span> : "None declared"}</dd></div>
   </dl>
   {conflicts.length > 0 && <p class="callout pp-conflict">Listed in the <a href="/about/#independence">conflicts register</a>: {conflicts.map((c) => c.relationship).join("; ")}. Does not count toward any quorum on SHRINCS findings.</p>}
-  {file?.body.trim() && <section aria-labelledby="bio-h" class="section"><h2 id="bio-h">In their own words</h2><Md text={file.body} /></section>}
+  {bio.trim() && <section aria-labelledby="bio-h" class="section"><h2 id="bio-h">In their own words</h2><Md text={bio} /></section>}
 
   <section aria-labelledby="leases-h" class="section">
     <h2 id="leases-h" class="pp-h">Active leases <span class="bd-h-n">{leases.length}</span></h2>

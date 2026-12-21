@@ -2,7 +2,7 @@ import { FINDING_STATES, FINDING_TYPES, SEVERITIES } from "@shrincs/checker";
 import { findings, personKey, subjectsOfFinding, type FindingRow } from "./data.ts";
 import { isSafeLabelSegment, isSafeSegment } from "./safe-path.ts";
 import { SUBJECTS, SUBJECT_KEYS, type SubjectKey } from "./subject.ts";
-import { facetCounts, type FacetCount } from "./work.ts";
+import type { FacetCount } from "./work.ts";
 
 // Severities are listed worst first (critical ... informational), the order a reader scans them in.
 const WORST_FIRST: string[] = [...SEVERITIES].reverse();
@@ -52,16 +52,75 @@ export const FACETS = {
 } as const satisfies Record<string, Facet>;
 export type FacetKey = keyof typeof FACETS;
 
+const facetIndexCache = new Map<FacetKey, Map<string, FindingRow[]>>();
+
+function valuesOfFinding(facet: FacetKey, f: FindingRow): readonly string[] {
+  switch (facet) {
+    case "about": {
+      const subs = subjectsOfFinding(f);
+      return subs.length <= 1 ? subs : [...new Set(subs)];
+    }
+    case "type":
+      return [f.finding_type];
+    case "state":
+      return [f.state];
+    case "claimed":
+      return [f.claimed];
+    case "verified":
+      return [f.verified === null ? "unverified" : f.verified];
+    case "target":
+      return f.targets.length <= 1 ? f.targets : [...new Set(f.targets)];
+    case "finder":
+      return f.authors[0] !== undefined ? [personKey(f.authors[0])] : [];
+    case "origin":
+      return [f.misalignment_origin ? "misalignment" : "direct"];
+    case "liar":
+      return f.misalignment_origin?.liar_company ? [f.misalignment_origin.liar_company] : [];
+  }
+}
+
+function facetIndex(facet: FacetKey): Map<string, FindingRow[]> {
+  let idx = facetIndexCache.get(facet);
+  if (!idx) {
+    idx = new Map<string, FindingRow[]>();
+    for (const f of findings) {
+      for (const v of valuesOfFinding(facet, f)) {
+        let list = idx.get(v);
+        if (!list) {
+          list = [];
+          idx.set(v, list);
+        }
+        list.push(f);
+      }
+    }
+    facetIndexCache.set(facet, idx);
+  }
+  return idx;
+}
+
+/** Pre-indexed findings matching a single `(facet, value)` pair in O(1) lookup after one O(N) pass per facet. */
+export function facetRows(facet: FacetKey, value: string): FindingRow[] {
+  return facetIndex(facet).get(value) ?? [];
+}
+
 const baseGlobalCounts = new Map<FacetKey, FacetCount[]>();
 /** Memoized global facet counts across `findings` so all 500+ facet filter pages share one pass per facet. */
 export function globalFacetCounts(k: FacetKey, keep?: string): FacetCount[] {
   let base = baseGlobalCounts.get(k);
   if (!base) {
-    base = facetCounts(FACETS[k].values(), findings, FACETS[k].match);
+    const idx = facetIndex(k);
+    base = FACETS[k]
+      .values()
+      .map((value) => ({ value, n: idx.get(value)?.length ?? 0 }))
+      .filter((c) => c.n > 0);
     baseGlobalCounts.set(k, base);
   }
   if (!keep || base.some((c) => c.value === keep)) return base;
-  return facetCounts(FACETS[k].values(), findings, FACETS[k].match, keep);
+  const idx = facetIndex(k);
+  return FACETS[k]
+    .values()
+    .map((value) => ({ value, n: idx.get(value)?.length ?? 0 }))
+    .filter((c) => c.n > 0 || c.value === keep);
 }
 
 /** A facet value in the words a reader sees. */

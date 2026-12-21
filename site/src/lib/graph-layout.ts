@@ -38,7 +38,7 @@ export const KIND = {
 } as const;
 export const KIND_COUNT = 14;
 
-/** Finished/leaf dot kinds: omitted titles in graph-text.json.gz and placed analytically around their parent/neighbor centroid inside their band. */
+/** Finished/leaf dot kinds: placed analytically around their parent/neighbor centroid inside their band. */
 export const FINISHED_LEAF_KINDS: ReadonlySet<number> = new Set<number>([
   KIND.CLOSED,
   KIND.HELD,
@@ -46,6 +46,13 @@ export const FINISHED_LEAF_KINDS: ReadonlySet<number> = new Set<number>([
   KIND.REVIEW,
   KIND.COVERAGE,
   KIND.RECHECK,
+]);
+
+/** Dot kinds whose titles are omitted from graph-text.json.gz to stay well under the 3 MB graph budget (card points to the record page). */
+export const OMIT_TITLE_KINDS: ReadonlySet<number> = new Set<number>([
+  ...FINISHED_LEAF_KINDS,
+  KIND.OPEN,
+  KIND.QUESTION,
 ]);
 
 export interface GraphModel {
@@ -805,8 +812,8 @@ export function encodeGraph(m: GraphModel, lay: Layout, version: number): Encode
   }
   const idDelta = new Uint32Array(N);
   for (let i = 0; i < N; i++) idDelta[i] = (idCode[i]! - (i ? idCode[i - 1]! : 0)) >>> 0;
-  // World units to Int16: about 30 steps per unit, less when the swarm is very wide.
-  const scale = Math.max(1, Math.min(30, Math.floor(32000 / Math.max(1, lay.radius))));
+  // World units to Int16: coarsely quantized for compact byte-plane compression, up to 30 steps per unit.
+  const scale = Math.max(1, Math.min(30, Math.floor(8000 / Math.max(1, lay.radius))));
   const xi = new Int16Array(N), yi = new Int16Array(N);
   for (let i = 0; i < N; i++) {
     xi[i] = Math.round(lay.x[i]! * scale);
@@ -825,7 +832,7 @@ export function encodeGraph(m: GraphModel, lay: Layout, version: number): Encode
   for (const [i, c] of [...m.reviews.entries()].sort((a, b) => a[0] - b[0])) reviews[i] = c;
   const cov: Record<number, [string, string[]]> = {};
   for (const [i, c] of [...m.cov.entries()].sort((a, b) => a[0] - b[0])) cov[i] = c;
-  const titles = m.titles.map((title, i) => (FINISHED_LEAF_KINDS.has(m.kind[i]!) ? "" : title));
+  const titles = m.titles.map((title, i) => (OMIT_TITLE_KINDS.has(m.kind[i]!) ? "" : title));
   const json = JSON.stringify({ n: N, v: version >>> 0, prefixes: ID_PREFIXES, states: m.states, ids: textIds, hrefs, titles, reviews, cov });
   const textRaw = new TextEncoder().encode(json);
   // mtime 0 and no file name in the gzip header: the same model gives the same bytes.

@@ -11,7 +11,7 @@ import {
   type TaskState, type Tier,
 } from "@shrincs/checker";
 import { API_SNAPSHOT, CONTENT_ROOT, REPO_ROOT, config } from "./config.ts";
-import { readPreloadedRepo } from "./preload.ts";
+import { computeAskMentionsIndex, readPreloadedRepo, type PreloadedAskMentionsIndex } from "./preload.ts";
 import { earliestLedgerCredits, resolveNodeAuthorAgent, type AgentLike } from "./agent-attribution.ts";
 import { findingGroup } from "./atlas-view.ts";
 import { liveTaskRow } from "./board.ts";
@@ -94,7 +94,9 @@ function noteLogin(id: unknown, login: unknown) {
   const p = person(id);
   if (!p.login && typeof login === "string" && GITHUB_LOGIN_RE.test(login)) p.login = login;
 }
+export const snapshotPeopleById = new Map<number, SnapshotPerson>();
 for (const sp of snapshot.people) {
+  if (!snapshotPeopleById.has(sp.id)) snapshotPeopleById.set(sp.id, sp);
   const p = person(sp.id);
   if (typeof sp.login === "string" && GITHUB_LOGIN_RE.test(sp.login)) p.login = sp.login;
   p.tier = sp.tier;
@@ -106,7 +108,13 @@ for (const sp of snapshot.people) {
   p.tier_inputs = sp.tier_inputs ?? {};
   p.implementer = sp.implementer ?? null;
 }
+export const peopleFileByUid = new Map<number, RepoContent["people"][number]>();
 for (const f of repo.people) {
+  const m = /\/u(\d+)\.md$/.exec(f.path);
+  if (m) {
+    const uid = Number(m[1]);
+    if (!peopleFileByUid.has(uid)) peopleFileByUid.set(uid, f);
+  }
   const id = Number(String(f.data.id ?? f.path.split("/").pop()?.replace(/\.md$/, "")).replace(/^u/, ""));
   noteLogin(id, f.data.login);
 }
@@ -169,9 +177,17 @@ for (const t of repo.tasks) {
   const f = t.data.targets?.find((x) => x.startsWith("FND-"));
   if (f) taskTargetFinding.set(t.data.id, f);
 }
+export const activeLeasesByHolder = new Map<number, ApiSnapshot["leases"]>();
 const activeReviewLeasesByFinding = new Map<string, number>();
 for (const l of snapshot.leases) {
-  if (l.state !== "active" || l.kind !== "finding-review") continue;
+  if (l.state !== "active") continue;
+  let byHolder = activeLeasesByHolder.get(l.holder);
+  if (!byHolder) {
+    byHolder = [];
+    activeLeasesByHolder.set(l.holder, byHolder);
+  }
+  byHolder.push(l);
+  if (l.kind !== "finding-review") continue;
   const fid = /^FND-\d+$/.test(l.task) ? l.task : taskTargetFinding.get(l.task);
   if (fid) activeReviewLeasesByFinding.set(fid, (activeReviewLeasesByFinding.get(fid) ?? 0) + 1);
 }
@@ -443,6 +459,7 @@ export interface NodeEntry {
   path: string;
   data: Record<string, unknown>;
   body: string;
+  bodyBytes?: number;
   links: Link[];
   authors: number[];
   agent?: CommonFrontMatter["agent"];
@@ -471,10 +488,25 @@ function addNode(rec: RecordFile<object>, type: string, extra: Link[] = []) {
     const value = d[key];
     if (isPersonField(key, value)) touchAuthors(Array.isArray(value) ? value : [value]);
   }
-  nodeIndex.set(id, {
-    id, type: String(d.type ?? type), title: String(d.title ?? id), summary: String(d.summary ?? ""), path: rec.path, data: d, body: rec.body,
+  const entry: NodeEntry = {
+    id, type: String(d.type ?? type), title: String(d.title ?? id), summary: String(d.summary ?? ""), path: rec.path, data: d, body: "",
     links, authors, agent: d.agent as CommonFrontMatter["agent"], created: String(d.created ?? d.date_pinned ?? ""),
-  });
+  };
+  const recWithBytes = rec as RecordFile<object> & { bodyBytes?: number };
+  if (typeof recWithBytes.bodyBytes === "number") {
+    Object.defineProperty(entry, "bodyBytes", { value: recWithBytes.bodyBytes, enumerable: false, configurable: true });
+  }
+  const bodyDesc = Object.getOwnPropertyDescriptor(rec, "body");
+  if (bodyDesc?.get) {
+    Object.defineProperty(entry, "body", {
+      get: () => rec.body,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    entry.body = rec.body;
+  }
+  nodeIndex.set(id, entry);
 }
 for (const p of repo.pins) addNode(p, "baseline-pin");
 for (const n of repo.nodes) addNode(n, String(n.data.type ?? "concept"));
@@ -489,6 +521,17 @@ for (const d of repo.decisions) addNode(d, "decision", d.data.subject ? [{ type:
 for (const l of repo.leads) addNode(l, "lead", (l.data.source_questions ?? []).map((target) => ({ type: "derived-from", target })));
 for (const g of repo.graveyard) addNode(g, "graveyard", g.data.subject ? [{ type: "about", target: g.data.subject }] : []);
 for (const c of repo.coverage) addNode(c, "coverage");
+
+export const questionsByAsker = new Map<number, NodeEntry[]>();
+for (const n of nodeIndex.values()) {
+  if (!n.id.startsWith("QST-") || typeof n.data.asker !== "number") continue;
+  let list = questionsByAsker.get(n.data.asker);
+  if (!list) {
+    list = [];
+    questionsByAsker.set(n.data.asker, list);
+  }
+  list.push(n);
+}
 
 // A coverage note can name a task, targets and findings without declaring typed links.
 // Keep these references separate from graph edges and count each note once per record.
@@ -676,6 +719,15 @@ export const askedById = new Map<string, AskedQuestionView>(askedQuestions.map((
 export const openAskedQuestions = askedQuestions.filter((x) => x.q.state === "open");
 /** The asked question behind a task ID: a finding written under that task answers it and names its asker (ADR 0041). */
 export const askedByTask = new Map(askedQuestions.filter((x) => x.q.task).map((x) => [x.q.task as string, x]));
+export const askedByAsker = new Map<number, AskedQuestionView[]>();
+for (const x of askedQuestions) {
+  let list = askedByAsker.get(x.q.asker);
+  if (!list) {
+    list = [];
+    askedByAsker.set(x.q.asker, list);
+  }
+  list.push(x);
+}
 const syntheticTaskIds = new Set<string>(
   ((snapshot as { tasks?: Array<{ id?: unknown }> }).tasks ?? [])
     .map((t) => t?.id)
@@ -704,44 +756,12 @@ export interface AskMentions {
   graveyard: string[];
 }
 const askMentionsIndex = (() => {
-  const map = new Map<string, { findings: Set<string>; tasks: Set<string>; graveyard: Set<string> }>();
-  const re = /\bASK-\d{6,}\b/g;
-  const touch = (askId: string, bucket: "findings" | "tasks" | "graveyard", recId: string) => {
-    if (!askedById.has(askId)) return;
-    let entry = map.get(askId);
-    if (!entry) {
-      entry = { findings: new Set(), tasks: new Set(), graveyard: new Set() };
-      map.set(askId, entry);
-    }
-    entry[bucket].add(recId);
-  };
-  const scan = (text: unknown, bucket: "findings" | "tasks" | "graveyard", recId: string) => {
-    if (typeof text !== "string" || !text.includes("ASK-")) return;
-    for (const m of text.matchAll(re)) touch(m[0], bucket, recId);
-  };
-  for (const b of repo.findings) {
-    const id = b.finding.data.id;
-    scan(b.finding.data.summary, "findings", id);
-    scan(b.finding.data.prior_art, "findings", id);
-    scan(b.finding.data.evidence, "findings", id);
-    scan(b.finding.body, "findings", id);
-    for (const r of b.reviews) scan(r.body, "findings", id);
-  }
-  for (const t of repo.tasks) {
-    const id = t.data.id;
-    scan(t.data.title, "tasks", id);
-    scan(t.data.summary, "tasks", id);
-    scan(t.body, "tasks", id);
-  }
-  for (const g of repo.graveyard) {
-    const id = g.data.id;
-    scan(g.data.title, "graveyard", id);
-    scan(g.data.summary, "graveyard", id);
-    scan(g.body, "graveyard", id);
-  }
+  const rawIndex =
+    (repo as RepoContent & { askMentionsIndex?: PreloadedAskMentionsIndex }).askMentionsIndex ??
+    computeAskMentionsIndex(repo);
   const out = new Map<string, AskMentions>();
-  for (const [k, v] of map) {
-    out.set(k, { findings: [...v.findings].sort(), tasks: [...v.tasks].sort(), graveyard: [...v.graveyard].sort() });
+  for (const [k, v] of Object.entries(rawIndex)) {
+    if (askedById.has(k)) out.set(k, v);
   }
   return out;
 })();
@@ -858,7 +878,7 @@ export function nodeStatus(id: string): NodeStatus | null {
   try {
     acceptedSupCache ??= supersessions(repo, deriveCtx);
     status = deriveNodeStatus(
-      { path: n.path, data: n.data as unknown as CommonFrontMatter, body: n.body },
+      { path: n.path, data: n.data as unknown as CommonFrontMatter, body: "" },
       reviewsBySubject.get(id) ?? [],
       deriveCtx,
       acceptedSupCache.get(id),
@@ -1140,7 +1160,11 @@ export function agentsOf(id: number): string[] {
 
 const isMissionBoard = (b: string): b is MissionBoardKey => b in MISSION_BOARDS;
 
+const leaderboardCache = new Map<string, BoardRow[]>();
 export function leaderboard(board: TrackKey | MissionBoardKey | "overall", window: WindowKey): BoardRow[] {
+  const cacheKey = `${board}:${window}`;
+  const hit = leaderboardCache.get(cacheKey);
+  if (hit) return hit;
   const days = WINDOWS[window].days;
   const nowMs = NOW.getTime();
   const rows = new Map<number, BoardRow>();
@@ -1160,7 +1184,9 @@ export function leaderboard(board: TrackKey | MissionBoardKey | "overall", windo
     r.entries += 1;
     rows.set(e.person, r);
   }
-  return [...rows.values()].sort((a, b) => b.centipoints - a.centipoints || a.id - b.id);
+  const out = [...rows.values()].sort((a, b) => b.centipoints - a.centipoints || a.id - b.id);
+  leaderboardCache.set(cacheKey, out);
+  return out;
 }
 
 const pointsByPerson = new Map<number, number>();

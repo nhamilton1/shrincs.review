@@ -1,9 +1,9 @@
 ---
-import { nodeIndex } from "../lib/data.ts";
+import { questionsByAsker } from "../lib/data.ts";
 
 interface Props { id: number }
 const { id } = Astro.props;
-const captured = [...nodeIndex.values()].filter((n) => n.id.startsWith("QST-") && n.data.asker === id);
+const captured = questionsByAsker.get(id) ?? [];
 ---
 {captured.length > 0 && (
   <p class="note" data-questions-asked>

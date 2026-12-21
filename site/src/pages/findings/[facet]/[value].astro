@@ -5,8 +5,7 @@ import type { GetStaticPaths } from "astro";
 import "../../../styles/pages-b.css";
 import Base from "../../../layouts/Base.astro";
 import FindingsList from "../../../components/FindingsList.astro";
-import { FACETS, facetValueLabel, type FacetKey } from "../../../lib/facets.ts";
-import { findings } from "../../../lib/data.ts";
+import { FACETS, facetRows, facetValueLabel, type FacetKey } from "../../../lib/facets.ts";
 import { isPrimaryShard } from "../../../lib/route-partition.ts";
 import { assertSafeLabelSegment, assertSafeSegment } from "../../../lib/safe-path.ts";
 
@@ -25,7 +24,7 @@ export const getStaticPaths = (() =>
 
 const facet = Astro.params.facet as FacetKey;
 const { value } = Astro.props as { value: string };
-const rows = findings.filter((f) => FACETS[facet].match(f, value));
+const rows = facetRows(facet, value);
 const label = FACETS[facet].label.toLowerCase();
 const shown = facetValueLabel(facet, value);
 ---
