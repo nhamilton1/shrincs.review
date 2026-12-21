@@ -110,7 +110,7 @@ describe("systemd units", () => {
       expect(t.Persistent).toEqual(["yes"]);
       expect(t.Unit).toEqual([n.replace(".timer", ".service")]);
     }
-    expect(units["shrincs-snapshot.service"]!.unit.Service!.MemoryMax).toEqual(["6G"]);
+    expect(units["shrincs-snapshot.service"]!.unit.Service!.MemoryMax).toEqual(["12G"]);
     expect(units["shrincs-snapshot.service"]!.unit.Service!.TimeoutStartSec).toEqual(["900"]);
     expect(units["shrincs-export.service"]!.unit.Service!.MemoryMax).toEqual(["8G"]);
     expect(units["shrincs-export.service"]!.unit.Service!.TimeoutStartSec).toEqual(["600"]);

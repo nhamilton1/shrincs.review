@@ -2734,9 +2734,10 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
     let lease_ids = &prepared.lease_ids;
     let mut lease_to_task: FxHashMap<String, String> = FxHashMap::default();
     if !lease_ids.is_empty() {
-        let mut a = Args::default();
-        let sql = format!("SELECT id, task FROM leases WHERE id IN {}", a.list(lease_ids.iter().cloned()));
-        lease_to_task.extend(ctx.db.all::<(String, String)>(&sql, a.params())?);
+        let ids = js::stringify(&json!(lease_ids));
+        lease_to_task.extend(ctx.db.all::<(String, String)>(
+            "SELECT id, task FROM leases WHERE id IN (SELECT value FROM json_each(?))", [ids],
+        )?);
     }
     let task_of = |source: &str| {
         let o = origins.get(source)?;
@@ -2747,9 +2748,10 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
     let parent_ids: IndexSet<String> = all.iter().filter_map(|d| task_of(&d.source)).collect();
     let mut parents: FxHashMap<String, ParentLineage> = FxHashMap::default();
     if !parent_ids.is_empty() {
-        let mut a = Args::default();
-        let sql = format!("SELECT id, campaign, follow_up_depth, max_follow_up_depth, pins, skill_track FROM tasks WHERE id IN {}", a.list(parent_ids));
-        parents.extend(ctx.db.all::<ParentLineage>(&sql, a.params())?.into_iter().map(|p| (p.id.clone(), p)));
+        let ids = js::stringify(&json!(parent_ids));
+        parents.extend(ctx.db.all::<ParentLineage>(
+            "SELECT id, campaign, follow_up_depth, max_follow_up_depth, pins, skill_track FROM tasks WHERE id IN (SELECT value FROM json_each(?))", [ids],
+        )?.into_iter().map(|p| (p.id.clone(), p)));
     }
     let mut campaign_counts: FxHashMap<String, i64> =
         ctx.db.all::<(String, i64)>("SELECT campaign, COUNT(*) AS n FROM tasks WHERE campaign IS NOT NULL GROUP BY campaign", [])?.into_iter().collect();

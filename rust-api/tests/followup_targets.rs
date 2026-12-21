@@ -246,3 +246,68 @@ fn followup_targets_deduplicate_pins_stably_across_targets_and_parent_context() 
         .unwrap();
     assert_eq!(count, 1);
 }
+
+#[test]
+fn followup_synthesis_handles_more_than_sqlite_variable_limit_of_parents_and_leases() {
+    let env = Env::new();
+    // Both lease_ids and parent_ids exceed SQLite's default SQLITE_MAX_VARIABLE_NUMBER (32,766).
+    let over_limit = 33_000usize;
+    import_in_place(&env, "followup-over-sqlite-max-vars", |repo| {
+        repo.graveyard.reserve(over_limit * 2);
+        for i in 1..=over_limit {
+            let grv_id = format!("GRV-{i:06}");
+            repo.graveyard.push(Arc::new(RecordFile {
+                path: format!("graveyard/{grv_id}.md"),
+                body: String::new(),
+                data: json!({
+                    "id": grv_id,
+                    "title": "Null check",
+                    "summary": "Holds.",
+                    "authors": [9000003],
+                    "baseline": "R0",
+                    "lease": format!("L-{i:06}"),
+                    "targets": ["SPC-state"],
+                    "follow_ups": [{
+                        "title": format!("Lease follow-up {i}"),
+                        "question": format!("Does lease invariant {i} hold?"),
+                        "targets": ["SPC-state"],
+                        "suggested_kind": "lead-research"
+                    }]
+                }),
+            }));
+        }
+        for i in (over_limit + 1)..=(over_limit * 2) {
+            let grv_id = format!("GRV-{i:06}");
+            repo.graveyard.push(Arc::new(RecordFile {
+                path: format!("graveyard/{grv_id}.md"),
+                body: String::new(),
+                data: json!({
+                    "id": grv_id,
+                    "title": "Null check",
+                    "summary": "Holds.",
+                    "authors": [9000003],
+                    "baseline": "R0",
+                    "task": format!("TASK-{i:06}"),
+                    "targets": ["SPC-state"],
+                    "follow_ups": [{
+                        "title": format!("Task follow-up {i}"),
+                        "question": format!("Does task invariant {i} hold?"),
+                        "targets": ["SPC-state"],
+                        "suggested_kind": "lead-research"
+                    }]
+                }),
+            }));
+        }
+        // Also verify a real parent task's pins still inherit through the json_each lookup.
+        set_follow_ups(
+            repo,
+            json!([{
+                "title": "Verify parent pin inheritance past variable limit",
+                "question": "Does parent lineage still resolve when >32,766 parent IDs are queried?",
+                "targets": ["SPC-state"],
+                "suggested_kind": "lead-research"
+            }]),
+        );
+    });
+    assert_eq!(follow_up_pins(&env, "LEAD-auto-FND-000001-1"), ["PIN-R0-bip"]);
+}

@@ -335,6 +335,35 @@ async fn a_failed_publication_rolls_everything_back() {
 }
 
 #[tokio::test]
+async fn failed_publications_bound_the_cache_and_keep_the_retry() {
+    for published in [false, true] {
+        let s = setup();
+        if published {
+            s.f.tar(B, tarball(None, B));
+            assert_eq!(s.sync.sync(Some(B.into())).await.status(), "imported");
+            fs::File::open(s.state(B)).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        Db::hold(&s.env.db).batch("CREATE TRIGGER refuse BEFORE INSERT ON audit WHEN NEW.op = 'content.sync' AND NEW.new_state = 'imported' BEGIN SELECT RAISE(ABORT, 'publication failed'); END").unwrap();
+        for digit in ["c", "d", "e", "f"] {
+            let sha = digit.repeat(40);
+            s.f.tar(&sha, tarball(None, &sha));
+            assert!(error(&s.sync.sync(Some(sha.clone())).await).contains("publication failed"));
+            assert!(s.names().iter().filter(|n| n.len() == 40).count() <= 3);
+            assert!(s.state(&sha).is_dir());
+            if published {
+                assert_eq!(fs::read_link(s.state("current")).unwrap(), Path::new(B));
+                assert!(s.state(B).is_dir());
+            } else {
+                s.untouched();
+            }
+        }
+        Db::hold(&s.env.db).batch("DROP TRIGGER refuse").unwrap();
+        s.f.tars.lock().unwrap().clear();
+        assert_eq!(s.sync.sync(Some("f".repeat(40))).await.status(), "imported");
+    }
+}
+
+#[tokio::test]
 async fn a_failed_commit_restores_the_link_and_the_state() {
     let s = setup();
     fs::create_dir_all(s.state("")).unwrap();

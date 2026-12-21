@@ -46,14 +46,11 @@ pub fn queue_snapshot(ctx: &Ctx) -> Res<Value> {
     }
     let mut taken_badge_slots: HashMap<String, HashSet<i64>> = HashMap::new();
     if !badge_task_ids.is_empty() {
-        let mut a = Args::default();
         let sql = format!(
-            "SELECT l.task, l.slot FROM leases l, (SELECT {} AS now) clock
-             WHERE l.task IN {} AND (l.state = 'fulfilled' OR ({LIVE_LEASE_SQL}))",
-            a.put(now.clone()),
-            a.list(badge_task_ids),
+            "SELECT l.task, l.slot FROM leases l, (SELECT ?1 AS now) clock
+             WHERE l.task IN (SELECT value FROM json_each(?2)) AND (l.state = 'fulfilled' OR ({LIVE_LEASE_SQL}))",
         );
-        for (task, slot) in ctx.db.all::<(String, i64)>(&sql, a.params())? {
+        for (task, slot) in ctx.db.all::<(String, i64)>(&sql, params![&now, js::stringify(&json!(badge_task_ids))])? {
             taken_badge_slots.entry(task).or_default().insert(slot);
         }
     }

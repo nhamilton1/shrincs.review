@@ -972,14 +972,11 @@ fn review_counts(ctx: &Ctx, live: &LiveOverlay) -> Res<Value> {
         let mut taken_slots: HashMap<String, HashSet<i64>> = HashMap::new();
         let bounded_ids: Vec<String> = active_rows.iter().filter(|(_, _, slots, _)| *slots != UNBOUNDED).map(|(id, _, _, _)| id.clone()).collect();
         if !bounded_ids.is_empty() {
-            let mut sa = Args::default();
             let ssql = format!(
-                "SELECT l.task, l.slot FROM leases l, (SELECT {} AS now) clock
-                 WHERE l.task IN {} AND (l.state = 'fulfilled' OR ({LIVE_LEASE_SQL}))",
-                sa.put(live.now_iso.clone()),
-                sa.list(bounded_ids),
+                "SELECT l.task, l.slot FROM leases l, (SELECT ?1 AS now) clock
+                 WHERE l.task IN (SELECT value FROM json_each(?2)) AND (l.state = 'fulfilled' OR ({LIVE_LEASE_SQL}))",
             );
-            for (task, slot) in ctx.db.all::<(String, i64)>(&ssql, sa.params())? {
+            for (task, slot) in ctx.db.all::<(String, i64)>(&ssql, params![&live.now_iso, js::stringify(&json!(bounded_ids))])? {
                 taken_slots.entry(task).or_default().insert(slot);
             }
         }

@@ -578,6 +578,15 @@ impl ContentSync {
                 request_id: "content-sync".into(), data, ..Default::default()
             }).map(drop).map_err(internal)
         }).await;
+        // Verification already cached a full tree before publication started. Bound the cache even when
+        // repeated publications fail, staying inside the single-flight run after the writer is released.
+        if stage == "publish" && !self.stop.stopped() {
+            let this = self.clone();
+            let keep = candidate.clone();
+            if blocking(move || this.prune(keep.as_deref())).await.is_err() {
+                self.log("{\"msg\":\"content-sync.prune_failed\"}");
+            }
+        }
         Ok(SyncOutcome::Failed { sha: candidate, error })
     }
 
@@ -641,7 +650,8 @@ impl ContentSync {
         self.log(&js::stringify(&line));
         // Keep cleanup inside the single-flight run so a new import cannot reuse a directory being removed.
         let this = self.clone();
-        if blocking(move || this.prune()).await.is_err() {
+        let keep = target.sha.clone();
+        if blocking(move || this.prune(Some(&keep))).await.is_err() {
             self.log("{\"msg\":\"content-sync.prune_failed\"}");
         }
         Ok(Ok(SyncOutcome::Imported { sha: target.sha, result }))
@@ -880,21 +890,29 @@ impl ContentSync {
         result.map(|r| Some((r, writer_ms))).map_err(|e| failed.unwrap_or(e))
     }
 
-    /// Keeps the content in use and the two newest others.
-    fn prune(&self) -> Result<(), SyncError> {
+    /// Keep current and the latest attempt (even with an older commit date), then the newest remaining trees.
+    fn prune(&self, candidate: Option<&str>) -> Result<(), SyncError> {
         let state_dir = &self.opts.state_dir;
-        let Ok(keep) = fs::read_link(state_dir.join("current")) else { return Ok(()) };
-        let mut dirs: Vec<(SystemTime, PathBuf)> = vec![];
+        let current = match fs::read_link(state_dir.join("current")) {
+            Ok(link) if link.to_str().is_some_and(is_commit_sha) => Some(link),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !state_dir.join("state.json").try_exists().map_err(|e| SyncError::io(&e))? => None,
+            _ => return Ok(()), // Inconsistent publication: preserve the evidence for recovery.
+        };
+        let boot = read_state(state_dir).map(|s| s.sha);
+        let mut dirs: Vec<(bool, SystemTime, PathBuf)> = vec![];
         for e in fs::read_dir(state_dir).map_err(|e| SyncError::io(&e))?.flatten() {
-            if e.file_name().to_str().is_some_and(is_commit_sha) && Path::new(&e.file_name()) != keep {
-                dirs.push((e.metadata().and_then(|m| m.modified()).map_err(|e| SyncError::io(&e))?, e.path()));
-            }
+            let name = e.file_name();
+            let Some(sha) = name.to_str().filter(|s| is_commit_sha(s)) else { continue };
+            if !e.file_type().map_err(|e| SyncError::io(&e))?.is_dir() { continue }
+            let meta = e.metadata().map_err(|e| SyncError::io(&e))?;
+            let keep = current.as_deref() == Some(Path::new(sha)) || boot.as_deref() == Some(sha) || candidate == Some(sha);
+            dirs.push((keep, meta.modified().map_err(|e| SyncError::io(&e))?, e.path()));
         }
-        dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
+        dirs.sort_by_key(|d| std::cmp::Reverse((d.0, d.1)));
         let in_use = PathBuf::from(&*self.app.content.read().repo_root);
         let same = |a: &Path, b: &Path| fs::metadata(a).ok().zip(fs::metadata(b).ok()).is_some_and(|(a, b)| (a.dev(), a.ino()) == (b.dev(), b.ino()));
-        for (_, dir) in dirs.iter().skip(KEEP - 1).filter(|d| !same(&d.1, &in_use)) {
-            let _ = fs::remove_dir_all(dir);
+        for (_, _, dir) in dirs.iter().skip(KEEP).filter(|d| !same(&d.2, &in_use)) {
+            self.remove(dir);
         }
         Ok(())
     }
