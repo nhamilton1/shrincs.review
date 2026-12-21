@@ -7,7 +7,7 @@ import {
   brokerReservations, checkBrokerConcurrency, checkLiveLambdas, checkReleasePlan, lambdaHashes, releaseTargets,
   reviewerFunction, stateFunctions, type ReleaseMigration,
 } from "./release-plan.ts";
-import type { ReleaseBundle, ReleasePlan, ReleaseState } from "./release-json.ts";
+import { orderedReleaseState, type ReleaseBundle, type ReleasePlan, type ReleaseState } from "./release-json.ts";
 import {
   fileDigest, readReleasePins, releaseHosts, releasePhase, replaceReleasePin, requireRelease, writeReleaseFile,
   type ReleaseHost, type ReleasePins,
@@ -145,7 +145,7 @@ export async function deployRelease(session: ReleaseSession, bundle: ReleaseBund
   session.signal.throwIfAborted();
   await releasePhase("apply approved plan", () => session.tofu("apply", "-input=false", saved));
   await checkReviewer();
-  const current = await session.state();
+  const current = orderedReleaseState(await session.state());
   requireRelease(equal(current.outputs, state.outputs), "Deployment targets moved");
   const applied = await session.inventory(Object.keys(lambdaHashes(stateFunctions(current), bundle.zips)));
   checkLiveLambdas(expected, applied);
@@ -157,8 +157,14 @@ export async function deployRelease(session: ReleaseSession, bundle: ReleaseBund
     const { probe, original } = evidence.get(host)!;
     if (host === "api-host") await waitForBackup();
     await session.publicHealth();
-    requireRelease(await session.remote(ids[host], probe) === original && equal(await session.inventory(names), applied)
-      && equal(await session.state(), current) && launchText() === text, `Deployment changed before ${host} activation`);
+    const unchanged = (matches: boolean, source: string) => {
+      if (!matches) session.record("activation-drift", { host, source });
+      requireRelease(matches, `Deployment changed before ${host} activation: ${source}`);
+    };
+    unchanged(await session.remote(ids[host], probe) === original, "host configuration");
+    unchanged(equal(await session.inventory(names), applied), "Lambda inventory");
+    unchanged(equal(orderedReleaseState(await session.state()), current), "OpenTofu state");
+    unchanged(launchText() === text, "launch pins");
     await releasePhase(`install and verify ${host} ${pin.version}`, async () => {
       session.signal.throwIfAborted();
       const evidence = { host, instance: ids[host], pin, file_manifest_sha256: sums, plan_sha256: planHash };

@@ -418,6 +418,50 @@ test("an interruption during approval cannot apply or activate anything", async 
   expect(sim.text()).toBe(baseline);
 });
 
+function stateWithChecks() {
+  const sim = simulation();
+  const checks = [
+    { object_kind: "var", config_addr: "var.region", status: "pass" },
+    { object_kind: "resource", config_addr: "aws_instance.host", status: "pass", objects: [
+      { object_addr: "aws_instance.host[0]", status: "pass" },
+      { object_addr: "aws_instance.host[1]", status: "pass" },
+    ] },
+  ];
+  const original = { ...sim.state, serial: 42, check_results: checks };
+  const next = structuredClone(original);
+  next.check_results.reverse();
+  next.check_results[0]!.objects!.reverse();
+  let reads = 0;
+  sim.session.state = async () => parseReleaseJson(releaseState, JSON.stringify(++reads > 2 ? next : original), "state");
+  return { ...sim, next };
+}
+
+test("independent OpenTofu reads may reorder check results and checked objects", async () => {
+  const sim = stateWithChecks();
+  await sim.run();
+  expect(sim.installs).toHaveLength(1);
+});
+
+test.each(["status", "missing", "duplicate", "serial", "resource"])(
+  "reordered checks still reject %s drift before installation", async change => {
+    const sim = stateWithChecks();
+    const objects = sim.next.check_results[0]!.objects!;
+    if (change === "status") objects[0]!.status = "fail";
+    if (change === "missing") objects.pop();
+    if (change === "duplicate") objects.push(objects[0]!);
+    if (change === "serial") sim.next.serial++;
+    if (change === "resource") {
+      const fn = sim.next.resources[0]!;
+      sim.next.resources[0] = { ...fn, instances: [{ attributes: { ...fn.instances[0]!.attributes, timeout: 60 } }] };
+    }
+    await expect(sim.run()).rejects.toThrow(/before api-host activation: OpenTofu state/);
+    const last = readFileSync(sim.receipt.path, "utf8").trim().split("\n").at(-1)!;
+    expect(JSON.parse(last)).toMatchObject({ phase: "activation-drift", host: "api-host", source: "OpenTofu state" });
+    expect(sim.installs).toEqual([]);
+    expect(sim.text()).toBe(baseline);
+  },
+);
+
 test("drift even during an idle backup check prevents install and pin save", async () => {
   const sim = simulation();
   let checks = 0;

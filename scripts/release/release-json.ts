@@ -74,8 +74,22 @@ export type ReleasePlan = typeof releasePlan.Type;
 /** Preserve the full state including serial, lineage, nested attributes and provider metadata. */
 export const releaseState = Schema.Struct({
   outputs: values,
+  check_results: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.Struct({
+    config_addr: Schema.NonEmptyString,
+    objects: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.Struct({ object_addr: Schema.NonEmptyString })))),
+  })))),
   resources: Schema.Array(Schema.Struct({
     mode, type: Schema.NonEmptyString, instances: Schema.Array(Schema.Struct({ attributes })),
   })),
 });
 export type ReleaseState = typeof releaseState.Type;
+
+/** OpenTofu state pull emits the two address maps in arbitrary order. Preserve every other field and array. */
+export function orderedReleaseState(state: ReleaseState): ReleaseState {
+  if (!state.check_results) return state;
+  const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+  const checks = state.check_results.map(check => check.objects ? {
+    ...check, objects: [...check.objects].sort((a, b) => compare(a.object_addr, b.object_addr)),
+  } : check);
+  return { ...state, check_results: checks.sort((a, b) => compare(a.config_addr, b.config_addr)) };
+}
