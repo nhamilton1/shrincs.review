@@ -1,0 +1,41 @@
+// CloudFront Function (cloudfront-js-2.0), viewer request for /node/* (ADR 0050).
+// Redirects alias hosts to the canonical name, rejects malformed /node/* paths with a synthetic 404 at
+// the edge (0 origin hits against 404 floods), and redirects /node/<id> -> /node/<id>/ with 308 at the edge.
+var CANONICAL = ${jsonencode(canonical)};
+var REDIRECT_HOSTS = ${jsonencode(redirect_hosts)};
+var NODE_PATH_RE = /^\/node\/[A-Z]{2,5}-[A-Za-z0-9-]+\/?$/;
+
+function handler(event) {
+  var request = event.request;
+  var host = request.headers.host ? request.headers.host.value.toLowerCase() : "";
+  if (REDIRECT_HOSTS.indexOf(host) !== -1) {
+    return {
+      statusCode: 301,
+      statusDescription: "Moved Permanently",
+      headers: { location: { value: "https://" + CANONICAL + request.uri } },
+    };
+  }
+  var uri = request.uri;
+  if (!NODE_PATH_RE.test(uri)) {
+    return {
+      statusCode: 404,
+      statusDescription: "Not Found",
+      headers: {
+        "content-type": { value: "text/html; charset=utf-8" },
+        "cache-control": { value: "public, max-age=60, s-maxage=60" },
+      },
+      body: "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Not found · shrincs.review</title></head><body><h1>Not found</h1><p>No record at this address.</p></body></html>",
+    };
+  }
+  if (!uri.endsWith("/")) {
+    return {
+      statusCode: 308,
+      statusDescription: "Permanent Redirect",
+      headers: {
+        location: { value: uri + "/" },
+        "cache-control": { value: "public, max-age=300, s-maxage=300" },
+      },
+    };
+  }
+  return request;
+}

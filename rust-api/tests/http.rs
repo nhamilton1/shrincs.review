@@ -288,7 +288,7 @@ fn a_command_sent_twice_is_done_once() {
 #[test]
 fn what_the_edge_keeps_is_the_same_for_everybody() {
     let header = |r: &Reply, name: &str| r.headers.iter().find(|h| h.0 == name).map(|h| h.1.clone());
-    for path in ["/api/v1/snapshot", "/api/v1/snapshot/site", "/api/v1/status", "/api/v1/queue", "/api/v1/board", "/api/v1/leaderboards", "/api/v1/leaderboards/overall/all", "/api/v1/designations", "/api/v1/guardrails"] {
+    for path in ["/api/v1/snapshot", "/api/v1/snapshot/site", "/api/v1/status", "/api/v1/queue", "/api/v1/board", "/api/v1/leaderboards", "/api/v1/leaderboards/overall/all", "/api/v1/designations", "/api/v1/guardrails", "/node/TASK-000001/"] {
         let api = Api::new();
         let Who::Token(token) = api.sign_in(9_500_001) else { unreachable!() };
         let Who::Browser { cookie, .. } = api.browser(MAINTAINER) else { unreachable!() };
@@ -297,7 +297,7 @@ fn what_the_edge_keeps_is_the_same_for_everybody() {
             api.pass(16_000);
             let r = api.send("GET", path, &[&[("x-forwarded-for", "10.5.0.1")], extra].concat(), "");
             assert!(r.status == 200 && header(&r, "set-cookie").is_none(), "{path}");
-            assert!(header(&r, "cache-control").is_some_and(|c| c.starts_with("public, max-age=")), "{path}");
+            assert!(header(&r, "cache-control").is_some_and(|c| c.starts_with("public, ") && c.contains("max-age=")), "{path}");
             // The time of the answer and the boundaries are new each time.
             let body = js::from_utf8(&r.body).into_owned();
             js::regex(r"[0-9a-f]{32}|\d{4}-\d\d-\d\dT[\d:.]+Z", "").unwrap().replace_all(&body, "X")

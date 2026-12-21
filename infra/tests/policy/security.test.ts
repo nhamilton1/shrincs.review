@@ -420,7 +420,7 @@ describe("Wave 1 infra, edge, observability, mirror-bridge, and release installe
     expect(backupPol).toMatch(/NumericGreaterThan\s*=\s*\{\s*"s3:object-lock-remaining-retention-days"\s*=\s*tostring\(var\.snapshot_lock_days \+ 5\)\s*\}/);
 
     const waf = resources(web, "aws_wafv2_web_acl").find((r) => r.name === "site")?.body ?? "";
-    for (const ruleName of ["rate-limit-auth", "rate-limit-api", "rate-limit-internal", "rate-limit-findings"]) {
+    for (const ruleName of ["rate-limit-auth", "rate-limit-api", "rate-limit-internal", "rate-limit-findings", "rate-limit-node"]) {
       const m = new RegExp(`name\\s*=\\s*"${ruleName}"[\\s\\S]*?visibility_config`).exec(waf);
       expect(m, ruleName).not.toBeNull();
       expect(m?.[0], ruleName).toMatch(/text_transformation\s*\{\s*priority\s*=\s*0\s+type\s*=\s*"URL_DECODE"\s*\}\s*text_transformation\s*\{\s*priority\s*=\s*1\s+type\s*=\s*"LOWERCASE"\s*\}/);

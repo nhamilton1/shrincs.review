@@ -552,6 +552,29 @@ resource "aws_cloudfront_cache_policy" "findings" {
   }
 }
 
+# Server-rendered /node/* detail pages from the Rust API (ADR 0050). Default 5m edge TTL, up to 7d max TTL
+# so CloudFront honors stale-while-revalidate and 72h stale-if-error across origin outages (ADR 5097).
+resource "aws_cloudfront_cache_policy" "node_ssr" {
+  name        = "${var.name_prefix}-node-ssr-7d"
+  comment     = "Cache SSR /node/* HTML pages (default 5m, max 7d) with gzip and brotli"
+  min_ttl     = 0
+  default_ttl = 300
+  max_ttl     = 604800
+  parameters_in_cache_key_and_forwarded_to_origin {
+    enable_accept_encoding_brotli = true
+    enable_accept_encoding_gzip   = true
+    cookies_config {
+      cookie_behavior = "none"
+    }
+    headers_config {
+      header_behavior = "none"
+    }
+    query_strings_config {
+      query_string_behavior = "none"
+    }
+  }
+}
+
 resource "aws_cloudfront_origin_access_control" "s3" {
   name                              = "${var.name_prefix}-s3"
   origin_access_control_origin_type = "s3"
@@ -707,6 +730,18 @@ resource "aws_cloudfront_function" "viewer_request" {
   publish = true
   comment = "redirect hosts to the canonical name; map directory URIs to index.html"
   code = templatefile("${path.module}/viewer-request.js.tftpl", {
+    canonical      = local.canonical
+    redirect_hosts = var.redirect_hostnames
+  })
+}
+
+# Viewer request for /node/* (ADR 0050): edge 404 on malformed IDs and edge 308 redirect for missing trailing slash.
+resource "aws_cloudfront_function" "node_viewer_request" {
+  name    = "${var.name_prefix}-node-viewer-request"
+  runtime = "cloudfront-js-2.0"
+  publish = true
+  comment = "validate /node/<id>/ paths at the edge (404 invalid, 308 missing slash)"
+  code = templatefile("${path.module}/node-viewer-request.js.tftpl", {
     canonical      = local.canonical
     redirect_hosts = var.redirect_hostnames
   })
@@ -1010,6 +1045,43 @@ resource "aws_wafv2_web_acl" "site" {
     }
   }
 
+  # Per-IP rate limit covering SSR /node/* detail pages (ADR 0050).
+  rule {
+    name     = "rate-limit-node"
+    priority = 75
+    action {
+      block {}
+    }
+    statement {
+      rate_based_statement {
+        limit              = 300
+        aggregate_key_type = "IP"
+        scope_down_statement {
+          byte_match_statement {
+            search_string         = "/node/"
+            positional_constraint = "STARTS_WITH"
+            field_to_match {
+              uri_path {}
+            }
+            text_transformation {
+              priority = 0
+              type     = "URL_DECODE"
+            }
+            text_transformation {
+              priority = 1
+              type     = "LOWERCASE"
+            }
+          }
+        }
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name_prefix}-waf-rate-node"
+      sampled_requests_enabled   = true
+    }
+  }
+
   # Catch-all per-IP rate limit covering default /* paths to cap cache-busting 404 floods
   # hitting edge-not-found Lambda@Edge (SEC-21).
   rule {
@@ -1196,6 +1268,23 @@ resource "aws_cloudfront_distribution" "site" {
     function_association {
       event_type   = "viewer-request"
       function_arn = aws_cloudfront_function.viewer_request.arn
+    }
+  }
+
+  # CloudFront-cached SSR /node/* record pages from the private API VPC origin (ADR 0050).
+  ordered_cache_behavior {
+    path_pattern               = "/node/*"
+    target_origin_id           = "api"
+    viewer_protocol_policy     = "redirect-to-https"
+    allowed_methods            = ["GET", "HEAD"]
+    cached_methods             = ["GET", "HEAD"]
+    cache_policy_id            = aws_cloudfront_cache_policy.node_ssr.id
+    origin_request_policy_id   = aws_cloudfront_origin_request_policy.api_public.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+    compress                   = true
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.node_viewer_request.arn
     }
   }
 

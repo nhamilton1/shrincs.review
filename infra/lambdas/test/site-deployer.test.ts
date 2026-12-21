@@ -604,15 +604,83 @@ describe("deploy", () => {
     s.github.publish({ sha: SHA2, runId: 4243, files: SITE_V2 });
     s.store.puts = [];
     const r2 = await deploy(CFG, s.deps, now);
-    expect(r2).toMatchObject({ outcome: "deployed", sha: SHA2, uploaded: 2, deleted: 2 });
+    // old.html is deleted immediately; _astro/app.Ab12Cd34.css is retained for 24h (ADR 0050).
+    expect(r2).toMatchObject({ outcome: "deployed", sha: SHA2, uploaded: 2, deleted: 1 });
     expect(s.store.puts.sort()).toEqual(["site/_astro/app.Zz98Yy76.css", "site/index.html"]);
     expect(s.store.objects.has("site/old.html")).toBe(false);
-    expect(s.store.objects.has("site/_astro/app.Ab12Cd34.css")).toBe(false);
+    expect(s.store.objects.has("site/_astro/app.Ab12Cd34.css")).toBe(true);
     expect(s.store.objects.has(`site/_deploy/${STATE_KEY_NAME}`)).toBe(true);
     expect(s.invalidations[1]!.paths.sort()).toEqual(["/", "/index.html", "/old", "/old.html"]);
     // data/ untouched throughout.
     expect(s.store.objects.has("data/api-manifest.json") && s.store.objects.has("data/content/abc")).toBe(true);
     expect([...s.store.puts, ...s.store.deletes].some((k) => !k.startsWith("site/"))).toBe(false);
+  });
+
+  it("retains removed _astro/*.css, _astro/*.woff2, and fonts/* for 24h before S3 deletion (ADR 0050)", async () => {
+    const SHA3 = "3333333333333333333333333333333333333333";
+    const SHA4 = "4444444444444444444444444444444444444444";
+    const s = setup();
+    const v1 = {
+      "index.html": "<h1>v1</h1>",
+      "_astro/Base.AAA111.css": "body{}",
+      "_astro/font.AAA111.woff2": "woff2-v1",
+      "_astro/app.AAA111.js": "console.log(1)",
+      "fonts/custom-v1.woff2": "custom-v1",
+      "data/ssr-assets.json": '{"schema":"shrincs-ssr-assets/1","stylesheets":["/_astro/Base.AAA111.css"],"fonts":["/_astro/font.AAA111.woff2"]}',
+    };
+    const v2 = {
+      "index.html": "<h1>v2</h1>",
+      "_astro/Base.BBB222.css": "body{color:#fff}",
+      "_astro/font.BBB222.woff2": "woff2-v2",
+      "_astro/app.BBB222.js": "console.log(2)",
+      "fonts/custom-v2.woff2": "custom-v2",
+      "data/ssr-assets.json": '{"schema":"shrincs-ssr-assets/1","stylesheets":["/_astro/Base.BBB222.css"],"fonts":["/_astro/font.BBB222.woff2"]}',
+    };
+    const v3 = { ...v2, "index.html": "<h1>v3</h1>" };
+    const v4 = { ...v2, "index.html": "<h1>v4</h1>" };
+
+    // Deploy 1 at T0.
+    s.github.publish({ sha: SHA1, runId: 4242, files: v1 });
+    expect(await deploy(CFG, s.deps, () => T0)).toMatchObject({ outcome: "deployed", sha: SHA1, deleted: 0 });
+    expect(s.store.objects.get("site/data/ssr-assets.json")!.cacheControl).toBe("public, max-age=60, must-revalidate");
+    expect(s.invalidations[0]!.paths).toContain("/data/ssr-assets.json");
+
+    // Deploy 2 at T0 + 1h: rotates CSS, fonts, and JS. JS is deleted immediately; CSS + fonts are retained for 7 days.
+    const t1 = new Date(T0.getTime() + 60 * MIN);
+    s.github.status[`${SHA1}...${SHA2}`] = "ahead";
+    s.github.publish({ sha: SHA2, runId: 4243, files: v2 });
+    const r2 = await deploy(CFG, s.deps, () => t1);
+    expect(r2).toMatchObject({ outcome: "deployed", sha: SHA2, deleted: 1 });
+    expect(s.store.objects.has("site/_astro/app.AAA111.js")).toBe(false);
+    expect(s.store.objects.has("site/_astro/Base.AAA111.css")).toBe(true);
+    expect(s.store.objects.has("site/_astro/font.AAA111.woff2")).toBe(true);
+    expect(s.store.objects.has("site/fonts/custom-v1.woff2")).toBe(true);
+    const state2 = await decodeDeployStateNdjsonGz((await s.store.get(`site/_deploy/${STATE_KEY_NAME}`))!.body);
+    expect(state2.retired_assets?.get("_astro/Base.AAA111.css")).toBe(t1.toISOString());
+    expect(state2.retired_assets?.get("_astro/font.AAA111.woff2")).toBe(t1.toISOString());
+    expect(state2.retired_assets?.get("fonts/custom-v1.woff2")).toBe(t1.toISOString());
+
+    // Deploy 3 at t1 + 7d - 1m: still retained.
+    const t2 = new Date(t1.getTime() + 7 * 24 * 60 * MIN - MIN);
+    s.github.status[`${SHA2}...${SHA3}`] = "ahead";
+    s.github.publish({ sha: SHA3, runId: 4244, files: v3 });
+    const r3 = await deploy(CFG, s.deps, () => t2);
+    expect(r3).toMatchObject({ outcome: "deployed", sha: SHA3, deleted: 0 });
+    expect(s.store.objects.has("site/_astro/Base.AAA111.css")).toBe(true);
+    expect(s.store.objects.has("site/_astro/font.AAA111.woff2")).toBe(true);
+    expect(s.store.objects.has("site/fonts/custom-v1.woff2")).toBe(true);
+
+    // Deploy 4 at t1 + 7d: retention window elapsed, all three retired assets are now deleted from S3.
+    const t3 = new Date(t1.getTime() + 7 * 24 * 60 * MIN);
+    s.github.status[`${SHA3}...${SHA4}`] = "ahead";
+    s.github.publish({ sha: SHA4, runId: 4245, files: v4 });
+    const r4 = await deploy(CFG, s.deps, () => t3);
+    expect(r4).toMatchObject({ outcome: "deployed", sha: SHA4, deleted: 3 });
+    expect(s.store.objects.has("site/_astro/Base.AAA111.css")).toBe(false);
+    expect(s.store.objects.has("site/_astro/font.AAA111.woff2")).toBe(false);
+    expect(s.store.objects.has("site/fonts/custom-v1.woff2")).toBe(false);
+    const state4 = await decodeDeployStateNdjsonGz((await s.store.get(`site/_deploy/${STATE_KEY_NAME}`))!.body);
+    expect(state4.retired_assets).toBeUndefined();
   });
 
   it.each(["behind", "diverged", "identical"] as const)("rejects a commit that is %s relative to the deployed one", async (status) => {
@@ -929,9 +997,9 @@ describe("deploy", () => {
     s.github.status[`${SHA1}...${SHA2}`] = "ahead";
     s.github.publish({ sha: SHA2, runId: 4243, files: SITE_V2 });
     const r2 = await deploy(CFG, s.deps, now);
-    expect(r2).toMatchObject({ outcome: "deployed", sha: SHA2, uploaded: 2, deleted: 2 });
+    expect(r2).toMatchObject({ outcome: "deployed", sha: SHA2, uploaded: 2, deleted: 1 });
     expect(s.store.objects.has("site/old.html")).toBe(false);
-    expect(s.store.objects.has("site/_astro/app.Ab12Cd34.css")).toBe(false);
+    expect(s.store.objects.has("site/_astro/app.Ab12Cd34.css")).toBe(true);
   });
 
   it("storePort.putState forwards contentEncoding to putIfAbsent and putIfMatch", async () => {
@@ -1213,8 +1281,9 @@ describe("main handler with lib fakes", () => {
     expect(rejected[0]).toMatchObject({ level: "warn", fn: "site-deployer", code: "not-ancestor" });
     expect(typeof rejected[0].reason).toBe("string");
     w.compare[`${SHA1}...${SHA2}`] = "ahead";
-    expect(await w.run()).toMatchObject({ outcome: "deployed", sha: SHA2, uploaded: 2, deleted: 2 });
+    expect(await w.run()).toMatchObject({ outcome: "deployed", sha: SHA2, uploaded: 2, deleted: 1 });
     expect(w.store.objects.has("public-site/site/old.html")).toBe(false);
+    expect(w.store.objects.has("public-site/site/_astro/app.Ab12Cd34.css")).toBe(true);
     expect((await w.store.get("public-site", "data/api-manifest.json"))!.toString()).toBe("{}");
     expect(w.fetch.requests.every((r) => r.method === "GET")).toBe(true);
   });

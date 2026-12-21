@@ -736,6 +736,8 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
     let bye = |name: &str| log(&format!("task api shutting down ({name})"));
     let stop = Stop::default();
     let (hooks, kicks) = Hooks::new();
+    let ssr_assets_base = s.outside.ssr_assets_base.clone();
+    let ssr_assets_proxy = s.outside.proxy.clone();
     let (clients, fetcher) = clients(&mut s, &stop, &hooks, &log)?;
     let s = Arc::new(s);
 
@@ -765,6 +767,9 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
             content_sync: syncs, pull_reader: outbound.pull_reader.is_some(), started_at: js::iso(host.now()),
         };
         let app = Arc::new(App::new(Box::new(host), Box::new(Shares(outbound)), Box::new(DiskLoader), s.config.clone(), s.secrets.clone(), flags, content));
+        if let Some(path) = &s.ssr_assets_path {
+            crate::node_ssr::load_ssr_assets_from_file(&app, path);
+        }
         links::watch(&app, &writer, |_| {});
         let repo = load(root, None)?;
         {
@@ -831,6 +836,9 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
         reconcile_interval_seconds: Some(pr_reconcile::INTERVAL_SECONDS as f64),
         log: log.clone(),
     };
+    if let Some(base) = ssr_assets_base {
+        crate::node_ssr::spawn_ssr_assets_poller(server.app.clone(), base, ssr_assets_proxy, stop.clone());
+    }
     let workers = start_api_workers(jobs, listener.clone(), (hooks, kicks), stop);
     log(&format!("task api listening on {}:{}", s.hostname, listener.addr.port()));
     (parts.listening)(listener.addr, &server);

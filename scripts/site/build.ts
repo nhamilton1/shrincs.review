@@ -183,6 +183,90 @@ function runAstroWorker(opts: {
   });
 }
 
+export const SSR_ASSETS_SCHEMA = "shrincs-ssr-assets/1";
+
+export interface SsrAssetsManifest {
+  schema: typeof SSR_ASSETS_SCHEMA;
+  stylesheets: string[];
+  fonts: string[];
+}
+
+function findFirstIndexHtml(dir: string): string | null {
+  if (!existsSync(dir)) return null;
+  const entries = readdirSync(dir).sort();
+  for (const name of entries) {
+    const candidate = join(dir, name, "index.html");
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function parseLinkTagAttr(tag: string, name: string): string | null {
+  const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i").exec(tag);
+  return m?.[1] ?? m?.[2] ?? m?.[3] ?? null;
+}
+
+/**
+ * Inspect built HTML (preferring `/node/<id>/index.html`, with fallback to `/findings/<id>/index.html` and `/_astro/`)
+ * and emit `data/ssr-assets.json` so `rust-api` SSR pages load the exact hashed stylesheets and fonts (ADR 0050).
+ */
+export function extractNodeSsrAssets(outDir: string): SsrAssetsManifest {
+  const stylesheets: string[] = [];
+  const fonts: string[] = [];
+  const sampleHtml =
+    findFirstIndexHtml(join(outDir, "node")) ??
+    findFirstIndexHtml(join(outDir, "findings")) ??
+    (existsSync(join(outDir, "index.html")) ? join(outDir, "index.html") : null);
+
+  if (sampleHtml) {
+    const html = readFileSync(sampleHtml, "utf8");
+    const headEnd = html.indexOf("</head>");
+    const head = headEnd >= 0 ? html.slice(0, headEnd) : html;
+    for (const m of head.matchAll(/<link\b[^>]*>/gi)) {
+      const tag = m[0];
+      const rel = (parseLinkTagAttr(tag, "rel") ?? "").toLowerCase();
+      const href = parseLinkTagAttr(tag, "href") ?? "";
+      if (!href.startsWith("/_astro/") && !href.startsWith("/fonts/")) continue;
+      if (rel === "stylesheet" && href.endsWith(".css")) {
+        if (!stylesheets.includes(href)) stylesheets.push(href);
+      } else if (rel === "preload" && (parseLinkTagAttr(tag, "as") ?? "").toLowerCase() === "font") {
+        if (!fonts.includes(href)) fonts.push(href);
+      }
+    }
+  }
+
+  const astroDir = join(outDir, "_astro");
+  if (existsSync(astroDir)) {
+    const assets = readdirSync(astroDir).sort();
+    if (stylesheets.length === 0) {
+      for (const re of [/^Base\.[^/]+\.css$/, /^pages-b\.[^/]+\.css$/]) {
+        const hit = assets.find((a) => re.test(a));
+        if (hit) stylesheets.push(`/_astro/${hit}`);
+      }
+    }
+    if (fonts.length === 0) {
+      for (const prefix of [
+        "ibm-plex-sans-latin-400-normal.",
+        "ibm-plex-sans-latin-600-normal.",
+        "ibm-plex-mono-latin-400-normal.",
+      ]) {
+        const hit = assets.find((a) => a.startsWith(prefix) && a.endsWith(".woff2"));
+        if (hit) fonts.push(`/_astro/${hit}`);
+      }
+    }
+  }
+
+  return { schema: SSR_ASSETS_SCHEMA, stylesheets, fonts };
+}
+
+export function writeSsrAssetsManifest(outDir: string): SsrAssetsManifest {
+  const manifest = extractNodeSsrAssets(outDir);
+  const dataDir = join(outDir, "data");
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(dataDir, "ssr-assets.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+  return manifest;
+}
+
 function mergeDirectoryChildren(srcDir: string, dstDir: string): void {
   if (!existsSync(srcDir)) return;
   mkdirSync(dstDir, { recursive: true });
@@ -329,8 +413,9 @@ async function main(): Promise<void> {
       }
     }
 
+    const ssrAssets = writeSsrAssetsManifest(primaryOutAbs);
     const totalSec = ((performance.now() - t0) / 1000).toFixed(2);
-    console.log(`[site-build] completed in ${totalSec}s`);
+    console.log(`[site-build] wrote data/ssr-assets.json (${ssrAssets.stylesheets.length} stylesheets, ${ssrAssets.fonts.length} fonts); completed in ${totalSec}s`);
   } finally {
     for (const root of shardRoots) {
       rmSync(root, { recursive: true, force: true });

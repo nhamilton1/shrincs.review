@@ -27,11 +27,13 @@ export const MAX_WILDCARD_INVALIDATION_PATHS = 15;
 /** Paths whose caches a site deploy must never invalidate (API snapshots and immutable hashed assets). */
 const PROTECTED_INVALIDATION_PREFIXES = ["/api/", "/data/api/", "/_astro/"] as const;
 /** Root files and protocol mirrors that stay exact even when a large deploy collapses directories to wildcards. */
-const EXACT_COLLAPSED_PATHS = new Set(["/", "/index.html", "/protocol.txt", "/swarm/protocol.txt", "/data/content-manifest.json"]);
+const EXACT_COLLAPSED_PATHS = new Set(["/", "/index.html", "/protocol.txt", "/swarm/protocol.txt", "/data/content-manifest.json", "/data/ssr-assets.json"]);
 /** First path segments never collapsed to a wildcard (`data/` holds API exports). */
 const NEVER_COLLAPSE_SEGMENTS = new Set(["api", "_astro", "data"]);
 /** Bounded concurrency for parallel S3 PutObject uploads so large static builds stay well within Lambda's 300 s timeout. */
 export const PUT_CONCURRENCY = 48;
+/** Minimum S3 retention window (7 days, matching CloudFront node_ssr max_ttl) for retired CSS/font assets so CloudFront-cached SSR HTML never 404s a rotated asset (ADR 0050). */
+export const RETIRED_ASSET_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface ReleaseAsset {
   id: number;
@@ -177,13 +179,17 @@ const HASHED_CONTENT_EXPORT_RE = /^data\/content\/[0-9a-f]{64}\.json$/;
 /** Content-hashed assets whose filenames change whenever their bytes do (`_astro/*` bundles and `data/content/<sha256>.json` exports). */
 export const isHashedAsset = (path: string) =>
   path.startsWith("_astro/") || HASHED_CONTENT_EXPORT_RE.test(path);
+/** Hashed CSS and font assets retained for 24 hours after removal so CloudFront-cached SSR pages keep styling cleanly (ADR 0050). */
+export const isRetainedSsrAsset = (path: string) =>
+  (path.startsWith("_astro/") && (path.endsWith(".css") || path.endsWith(".woff2") || path.endsWith(".woff"))) ||
+  path.startsWith("fonts/");
 /** The two unversioned mirrors of protocol/protocol.txt; their URL bytes must change as soon as a release changes them. */
 export const isProtocolMirror = (path: string) => path === "protocol.txt" || path === "swarm/protocol.txt";
 
 export function cacheControl(path: string): string {
   // Bound mirror staleness to the same 60 s as HTML and the content manifest; publication also invalidates them.
   if (isProtocolMirror(path)) return "public, max-age=60, must-revalidate";
-  if (isHtml(path) || path === "data/content-manifest.json") return "public, max-age=60, must-revalidate";
+  if (isHtml(path) || path === "data/content-manifest.json" || path === "data/ssr-assets.json") return "public, max-age=60, must-revalidate";
   if (isHashedAsset(path)) return "public, max-age=31536000, immutable";
   return "public, max-age=300";
 }
@@ -209,7 +215,7 @@ export function htmlPaths(path: string): string[] {
 export function invalidationPaths(path: string): string[] {
   const norm = path.replace(/^\/+/, "");
   if (isHtml(norm)) return htmlPaths(norm);
-  if (isProtocolMirror(norm) || norm === "data/content-manifest.json") return [`/${norm}`];
+  if (isProtocolMirror(norm) || norm === "data/content-manifest.json" || norm === "data/ssr-assets.json") return [`/${norm}`];
   return [];
 }
 
@@ -500,19 +506,46 @@ function* run(
   // Stale objects last. Never the deployer's own namespace, never outside the prefix.
   // When prior state exists, diff its recorded file map in memory instead of listing 100k+ S3 keys every run.
   // Only fall back to a full paginated S3 list on cold bootstrap when no prior state exists.
+  // Retired `_astro/*.css`, `_astro/*.woff2`, `_astro/*.woff`, and `fonts/*` assets are retained for 24h
+  // (ADR 0050) so CloudFront-cached SSR pages never 404 a rotated stylesheet or font.
   const reserved = `${prefix}${RESERVED_TOP}/`;
-  let stale: string[];
-  if (state) {
-    stale = [];
-    for (const rel of state.files.keys()) {
+  const deployTime = now();
+  const deployTimeMs = deployTime.getTime();
+  const deployTimeIso = deployTime.toISOString();
+  const nextRetired = new Map<string, string>();
+  const stale: string[] = [];
+
+  if (state?.retired_assets) {
+    for (const [rel, retiredAt] of state.retired_assets) {
       if (next.has(rel)) continue;
-      const k = `${prefix}${rel}`;
-      if (k.startsWith(prefix) && !k.startsWith(reserved)) stale.push(k);
+      const retiredMs = Date.parse(retiredAt);
+      if (!Number.isFinite(retiredMs) || deployTimeMs - retiredMs >= RETIRED_ASSET_RETENTION_MS) {
+        const k = `${prefix}${rel}`;
+        if (k.startsWith(prefix) && !k.startsWith(reserved)) stale.push(k);
+      } else {
+        nextRetired.set(rel, retiredAt);
+      }
+    }
+  }
+
+  let candidateRemoved: string[];
+  if (state) {
+    candidateRemoved = [];
+    for (const rel of state.files.keys()) {
+      if (!next.has(rel)) candidateRemoved.push(rel);
     }
   } else {
-    stale = (yield* port(() => deps.store.list(prefix))).filter(
-      (k) => k.startsWith(prefix) && !k.startsWith(reserved) && !next.has(k.slice(prefix.length)),
-    );
+    candidateRemoved = (yield* port(() => deps.store.list(prefix)))
+      .filter((k) => k.startsWith(prefix) && !k.startsWith(reserved) && !next.has(k.slice(prefix.length)))
+      .map((k) => k.slice(prefix.length));
+  }
+  for (const rel of candidateRemoved) {
+    if (isRetainedSsrAsset(rel)) {
+      if (!nextRetired.has(rel)) nextRetired.set(rel, deployTimeIso);
+      continue;
+    }
+    const k = `${prefix}${rel}`;
+    if (k.startsWith(prefix) && !k.startsWith(reserved)) stale.push(k);
   }
   if (stale.length) yield* port(() => deps.store.delete(stale));
 
@@ -527,7 +560,15 @@ function* run(
     const pathsHash = sha256(new TextEncoder().encode(batch.join("\0"))).slice(0, 12);
     yield* port(() => deps.cdn.invalidate(batch, `site-${pointer.sha}-${pointer.run_id}-${pathsHash}`));
   }
-  const newState: DeployState = { sha: pointer.sha, run_id: pointer.run_id, digest, deployed_at: now().toISOString(), signed_at: verified.signedAt.toISOString(), files: next };
+  const newState: DeployState = {
+    sha: pointer.sha,
+    run_id: pointer.run_id,
+    digest,
+    deployed_at: deployTimeIso,
+    signed_at: verified.signedAt.toISOString(),
+    files: next,
+    ...(nextRetired.size > 0 ? { retired_assets: nextRetired } : {}),
+  };
   const encodedState = yield* port(() => stateCodec.encodeDeployStateNdjsonGz(newState));
   yield* port(() => deps.store.putState(stateKey, encodedState, stateIfMatch, {
     contentType: stateCodec.STATE_CONTENT_TYPE,

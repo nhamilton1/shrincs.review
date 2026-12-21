@@ -74,6 +74,9 @@ rustc-hash = "2"
 unicode-normalization = "0.1"
 # `new URL(s)`: the same standard (WHATWG).
 url = "2"
+# SSR Markdown rendering and HTML sanitization for /node/:id/ (ADR 0050).
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+ammonia = "4"
 mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]

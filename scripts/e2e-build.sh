@@ -8,4 +8,5 @@ fi
 export CONTENT_ROOT="$PWD/tests/fixtures/content"
 export API_SNAPSHOT="$PWD/tests/fixtures/api-snapshot.json"
 export SITE_OUT_DIR="dist-e2e"
-cd site && node node_modules/.bin/astro build --outDir dist-e2e >/dev/null
+(cd site && node node_modules/.bin/astro build --outDir dist-e2e >/dev/null)
+bun -e 'import { writeSsrAssetsManifest } from "./scripts/site/build.ts"; writeSsrAssetsManifest("site/dist-e2e");'

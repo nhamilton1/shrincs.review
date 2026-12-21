@@ -118,6 +118,8 @@ pub struct Outside {
     pub lambda: Option<LambdaSettings>,
     pub broker: Option<String>,
     pub broker_reporter_mode: BrokerReporterMode,
+    /// Optional base origin for polling `/data/ssr-assets.json` every 60 s via conditional ETag (ADR 0050).
+    pub ssr_assets_base: Option<Base>,
     /// HTTPS_PROXY, NO_PROXY and their lower-case forms.
     pub proxy: HashMap<String, String>,
 }
@@ -130,6 +132,8 @@ pub struct Settings {
     pub hostname: String,
     pub repo_root: PathBuf,
     pub export_dir: Option<PathBuf>,
+    /// Optional local path to `ssr-assets.json` for `/node/:id/` SSR stylesheet links.
+    pub ssr_assets_path: Option<PathBuf>,
     pub boot: Boot,
     pub content_sync: Option<SyncSettings>,
     pub auto_review: Option<AutoReview>,
@@ -176,8 +180,17 @@ fn outside(env: &Env) -> Result<Outside, String> {
         Some("installation-token") => BrokerReporterMode::InstallationToken,
         Some(_) => return Err("invalid environment variable BROKER_REPORTER_MODE".into()),
     };
+    let ssr_assets_base = match base("SSR_ASSETS_BASE", false)? {
+        Some(b) => Some(b),
+        None if real && env.get("SSR_ASSETS_POLL").is_none_or(|v| v != "0") => {
+            env.get("SITE_ORIGIN")
+                .filter(|v| !v.is_empty())
+                .and_then(|v| Base::parse("SITE_ORIGIN", v, real, false).ok())
+        }
+        None => None,
+    };
     Ok(Outside {
-        github_api, github_downloads: base("GITHUB_DOWNLOAD_BASE", false)?, sign_in, lambda, broker, broker_reporter_mode, read_token: env.get("GITHUB_APP_READ_TOKEN").filter(|t| !t.is_empty()).cloned(), proxy,
+        github_api, github_downloads: base("GITHUB_DOWNLOAD_BASE", false)?, sign_in, lambda, broker, broker_reporter_mode, read_token: env.get("GITHUB_APP_READ_TOKEN").filter(|t| !t.is_empty()).cloned(), ssr_assets_base, proxy,
     })
 }
 
@@ -252,6 +265,7 @@ pub fn load_api_config(env: &Env, log: &dyn Fn(&str)) -> Result<Settings, String
         // TypeScript listens on 0.0.0.0. This is an experiment: another address has to be asked for.
         hostname: env.get("HOST").cloned().unwrap_or_else(|| "127.0.0.1".into()),
         export_dir: env.get("EXPORT_DIR").filter(|d| !d.is_empty()).map(PathBuf::from),
+        ssr_assets_path: env.get("SSR_ASSETS_PATH").filter(|d| !d.is_empty()).map(PathBuf::from),
         fixed_now: env.get("FIXED_NOW").map(|s| js::parse_date(s).ok_or("invalid environment variable FIXED_NOW")).transpose()?,
         snapshots_aside: env.get("READ_WORKERS").is_none_or(|v| v != "0"),
         max_connections: number(env, "MAX_CONNECTIONS", |n| n.fract() == 0.0 && (1.0..=100_000.0).contains(&n))?.map_or(800, |n| n as usize),

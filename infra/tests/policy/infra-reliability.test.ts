@@ -263,6 +263,61 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
     expect(monitoring).toMatch(/distribution_id\s*=\s*aws_cloudfront_distribution\.site\.id/);
     expect(monitoring).toMatch(/monitoring_subscription\s*\{[\s\S]*realtime_metrics_subscription_config\s*\{[\s\S]*realtime_metrics_subscription_status\s*=\s*"Enabled"/);
   });
+
+  it("routes /node/* SSR through CloudFront with 7d max_ttl, site_csp, edge-404/308 function, and WAF rate limit (ADR 0050)", () => {
+    const web = "modules/web-host/main.tf";
+    const nodePolicy = block(web, "aws_cloudfront_cache_policy", "node_ssr");
+    expect(nodePolicy).toMatch(/min_ttl\s*=\s*0\b/);
+    expect(nodePolicy).toMatch(/default_ttl\s*=\s*300\b/);
+    expect(nodePolicy).toMatch(/max_ttl\s*=\s*604800\b/);
+    expect(nodePolicy).toMatch(/enable_accept_encoding_gzip\s*=\s*true/);
+    expect(nodePolicy).toMatch(/enable_accept_encoding_brotli\s*=\s*true/);
+    expect(nodePolicy).toMatch(/cookie_behavior\s*=\s*"none"/);
+    expect(nodePolicy).toMatch(/query_string_behavior\s*=\s*"none"/);
+    expect(nodePolicy).toMatch(/header_behavior\s*=\s*"none"/);
+
+    const fn = block(web, "aws_cloudfront_function", "node_viewer_request");
+    expect(fn).toMatch(/runtime\s*=\s*"cloudfront-js-2\.0"/);
+    expect(fn).toMatch(/publish\s*=\s*true/);
+    expect(fn).toContain("node-viewer-request.js.tftpl");
+
+    const fnSrc = read(join(INFRA, "modules/web-host/node-viewer-request.js.tftpl"));
+    expect(fnSrc).toContain("/^\\/node\\/[A-Z]{2,5}-[A-Za-z0-9-]+\\/?$/");
+    expect(fnSrc).toContain("statusCode: 404");
+    expect(fnSrc).toContain("statusCode: 308");
+    // Execute the CloudFront Function body against representative edge inputs.
+    const rendered = fnSrc
+      .replace("${jsonencode(canonical)}", JSON.stringify("shrincs.review"))
+      .replace("${jsonencode(redirect_hosts)}", JSON.stringify(["www.shrincs.review"]));
+    const runEdge = new Function("event", `${rendered}\nreturn handler(event);`) as (event: {
+      request: { uri: string; headers: Record<string, { value: string }> };
+    }) => { statusCode?: number; headers?: Record<string, { value: string }>; uri?: string };
+    expect(runEdge({ request: { uri: "/node/TASK-000001/", headers: { host: { value: "shrincs.review" } } } })).toMatchObject({ uri: "/node/TASK-000001/" });
+    expect(runEdge({ request: { uri: "/node/TASK-000001", headers: { host: { value: "shrincs.review" } } } })).toMatchObject({
+      statusCode: 308,
+      headers: { location: { value: "/node/TASK-000001/" } },
+    });
+    for (const bad of ["/node/", "/node/invalid", "/node/TASK-000001/extra", "/node/../etc/passwd", "/node/a-1/"]) {
+      expect(runEdge({ request: { uri: bad, headers: { host: { value: "shrincs.review" } } } }), bad).toMatchObject({ statusCode: 404 });
+    }
+    expect(runEdge({ request: { uri: "/node/TASK-000001/", headers: { host: { value: "www.shrincs.review" } } } })).toMatchObject({
+      statusCode: 301,
+      headers: { location: { value: "https://shrincs.review/node/TASK-000001/" } },
+    });
+
+    const siteDist = block(web, "aws_cloudfront_distribution", "site");
+    expect(siteDist).toMatch(
+      /path_pattern\s*=\s*"\/node\/\*"[\s\S]*?target_origin_id\s*=\s*"api"[\s\S]*?cache_policy_id\s*=\s*aws_cloudfront_cache_policy\.node_ssr\.id[\s\S]*?origin_request_policy_id\s*=\s*aws_cloudfront_origin_request_policy\.api_public\.id[\s\S]*?response_headers_policy_id\s*=\s*aws_cloudfront_response_headers_policy\.site\.id[\s\S]*?event_type\s*=\s*"viewer-request"[\s\S]*?function_arn\s*=\s*aws_cloudfront_function\.node_viewer_request\.arn/,
+    );
+
+    const siteHeaders = block(web, "aws_cloudfront_response_headers_policy", "site");
+    expect(siteHeaders).toMatch(/content_security_policy\s*=\s*local\.site_csp[\s\S]*?override\s*=\s*true/);
+
+    const waf = block(web, "aws_wafv2_web_acl", "site");
+    expect(waf).toMatch(
+      /name\s*=\s*"rate-limit-node"[\s\S]*?limit\s*=\s*300\b[\s\S]*?search_string\s*=\s*"\/node\/"[\s\S]*?positional_constraint\s*=\s*"STARTS_WITH"/,
+    );
+  });
 });
 
 describe("billing cost guardrails (right-sizing, S3 lifecycle, async retries, cost alerts)", () => {
