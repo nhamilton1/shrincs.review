@@ -69,7 +69,7 @@ variable "instance_type" {
 variable "root_volume_gib" {
   description = "Encrypted gp3 root volume size (03 §2.3 A)."
   type        = number
-  default     = 64
+  default     = 128
 }
 
 variable "api_port" {
