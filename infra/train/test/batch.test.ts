@@ -105,6 +105,31 @@ describe("buildBatch (ADR 5098)", async () => {
   it("keeps the title on one line", () => {
     expect(mergeMessage({ number: 9, title: "a\nb" }, "")).toBe("a b (#9)\n");
   });
+
+  it("merges a single-commit PR adding tasks/TASK-123456.md via both fast-import and mergeSingle", async () => {
+    const hTask = pr(90, old, { "tasks/TASK-123456.md": "---\nid: TASK-123456\n---\n" });
+
+    // Default fast-import path (singleCommitHistoryCheck -> applyFastImportRun).
+    const fastBatch = await Effect.runPromise(
+      buildBatch(base, [c(90, hTask)], who).pipe(Effect.provide(gitLayer)),
+    );
+    expect(fastBatch.dropped).toEqual([]);
+    expect(fastBatch.entries.map((e) => e.number)).toEqual([90]);
+    expect(fastBatch.entries[0]?.paths).toEqual(["tasks/TASK-123456.md"]);
+    expect(fastBatch.scope).toEqual({ records: true, graph: false });
+    expect(sh("show", `${fastBatch.tip}:tasks/TASK-123456.md`)).toContain("TASK-123456");
+
+    // mergeSingle fallback path (trailing dot disables fast-import while keeping singleChecks active).
+    const fallbackWho = { ...who, name: `${who.name}.` };
+    const fallbackBatch = await Effect.runPromise(
+      buildBatch(base, [c(90, hTask)], fallbackWho).pipe(Effect.provide(gitLayer)),
+    );
+    expect(fallbackBatch.dropped).toEqual([]);
+    expect(fallbackBatch.entries.map((e) => e.number)).toEqual([90]);
+    expect(fallbackBatch.entries[0]?.paths).toEqual(["tasks/TASK-123456.md"]);
+    expect(fallbackBatch.scope).toEqual({ records: true, graph: false });
+    expect(sh("show", `${fallbackBatch.tip}:tasks/TASK-123456.md`)).toContain("TASK-123456");
+  });
 });
 
 describe("buildBatch D/F collision guard (fast-import -> mergeSingle fallback)", () => {

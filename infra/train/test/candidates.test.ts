@@ -122,7 +122,7 @@ describe("evaluate: the merge-queue Lambda's rules plus the train's (ADR 5098)",
     expect(evaluate(pull({ changedFiles: 30 })).ok).toBe(true);
   });
 
-  it("refuses PRs with pending check runs and requires completed green `check` from github-actions for evidence PRs (SEC-18)", () => {
+  it("refuses PRs with pending check runs and requires completed green `record-pr` or `check` from github-actions for evidence PRs with no grace bypass (SEC-18)", () => {
     // Any pending check run on head blocks early merge.
     expect(evaluate(pull({}, [
       { app: "shrincs-review-bot", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] },
@@ -144,37 +144,36 @@ describe("evaluate: the merge-queue Lambda's rules plus the train's (ADR 5098)",
       },
     };
 
-    // No-op `record-pr` success alone is NOT enough for evidence PRs.
+    // Completed green `record-pr` (now validating evidence PRs) passes with `check` skipped.
     expect(evaluate(pull(evidenceFiles, [
       { app: "shrincs-review-bot", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] },
-      { app: "github-actions", runs: [run("record-pr", "SUCCESS")] },
-    ]))).toMatchObject({ ok: false, skip: "check-missing" });
+      { app: "github-actions", runs: [run("record-pr", "SUCCESS"), run("check", "SKIPPED")] },
+    ]))).toMatchObject({ ok: true, number: 7, recordPrOk: true });
 
-    // Grace period for missing Actions runs does NOT bypass full CI on evidence PRs.
+    // Grace period for missing Actions runs does NOT bypass Actions validation on evidence PRs.
     expect(evaluate(
       pull(evidenceFiles, [{ app: "shrincs-review-bot", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] }]),
       "main",
       { allowMissingActionsAfterMs: 10 * 60_000, nowMs: Date.parse("2026-12-14T10:15:00Z") },
     )).toMatchObject({ ok: false, skip: "check-missing" });
 
-    // A `check` run from another app is not accepted.
+    // A `record-pr` or `check` run from another app is not accepted.
     expect(evaluate(pull(evidenceFiles, [
       { app: "shrincs-review-bot", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] },
-      { app: "github-actions", runs: [run("record-pr", "SUCCESS")] },
-      { app: "impostor-app", runs: [run("check", "SUCCESS")] },
+      { app: "impostor-app", runs: [run("record-pr", "SUCCESS"), run("check", "SUCCESS")] },
     ]))).toMatchObject({ ok: false, skip: "check-missing" });
 
-    // Skipped or cancelled `check` is not accepted.
+    // Skipped or cancelled `record-pr` and `check` are not accepted.
     expect(evaluate(pull(evidenceFiles, [
       { app: "shrincs-review-bot", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] },
-      { app: "github-actions", runs: [run("record-pr", "SUCCESS"), run("check", "SKIPPED")] },
+      { app: "github-actions", runs: [run("record-pr", "SKIPPED"), run("check", "SKIPPED")] },
     ]))).toMatchObject({ ok: false, skip: "check-missing" });
 
-    // Completed green `check` from `github-actions` passes.
+    // Completed green `check` from `github-actions` also passes (legacy runs).
     expect(evaluate(pull(evidenceFiles, [
       { app: "shrincs-review-bot", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] },
       { app: "github-actions", runs: [run("record-pr", "SUCCESS"), run("check", "SUCCESS")] },
-    ]))).toMatchObject({ ok: true, number: 7, fullCheckOk: true });
+    ]))).toMatchObject({ ok: true, number: 7, recordPrOk: true, fullCheckOk: true });
   });
 
   it("builds a per-number query with integer numbers only", () => {

@@ -98,9 +98,9 @@ export function touchesPlatform(paths: string[], isPlatformPath: (p: string) => 
   return paths.some((p) => isPlatformPath(p) && !p.startsWith("baseline/"));
 }
 
-/** Exact record-only path allowlist matching `.github/workflows/ci.yml`'s `record-pr` scope. */
+/** Exact record-only path allowlist matching `.github/workflows/ci.yml`'s `record-pr` scope (brand-new additions). */
 export const RECORD_ONLY_PATH_RE =
-  /^(?:(?:graveyard\/GRV-[0-9]{6,}|reviews\/REV-[0-9]{6,}|findings\/coverage\/COV-(?:LSE-)?[0-9]{6,}|findings\/FND-[0-9]{6,}\/finding|findings\/FND-[0-9]{6,}\/reviews\/REV-[0-9]{6,}|graph\/code\/COD-[a-z0-9-]+)\.md|findings\/FND-[0-9]{6,}\/evidence\/[A-Za-z0-9._/-]+)$/;
+  /^(?:(?:graveyard\/GRV-[0-9]{6,}|reviews\/REV-[0-9]{6,}|leads\/LEAD-[0-9]{6,}|web\/digests\/DIG-[a-z0-9-]+|findings\/coverage\/COV-(?:LSE-)?[0-9]{6,}|findings\/FND-[0-9]{6,}\/(?:finding|withdrawal)|findings\/FND-[0-9]{6,}\/reviews\/REV-[0-9]{6,}|graph\/(?:code\/COD|concepts\/CON|implementations\/IMP|spec\/SPC|questions\/QST)-[a-z0-9-]+|explainer\/modules\/EXP-[a-z0-9-]+|proofs\/registry\/PRF-[0-9]{6,}|crosstest\/vectors\/TVS-[0-9]{6,}|tasks\/TASK-[0-9]{6,})\.md|findings\/FND-[0-9]{6,}\/evidence\/[A-Za-z0-9_-][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*)$/;
 
 /** Only brand-new record additions on non-platform branches qualify for direct AWS squash-merging. */
 export function isDirectMergeRecordFiles(

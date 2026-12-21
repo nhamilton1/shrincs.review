@@ -1015,11 +1015,15 @@ export const layer = Layer.effect(
           return yield* new TrainInvariantError({ message: `batch scope is not record-only: ${batch.scope.reason}` });
         }
         // Defense-in-depth for SEC-18: if a PR with >20 files hid an evidence path past GraphQL's `files(first: 20)`
-        // window, require completed green `check` once the mirror diff reveals all paths.
+        // window (e.g. entering via the missing-Actions grace period), require completed green `record-pr` or `check`
+        // once the mirror diff reveals all paths.
         const st = yield* Ref.get(stRef);
         const unverifiedEvidence = new Set(
           batch.entries
-            .filter((e) => e.paths.some((p) => EVIDENCE_PATH.test(p)) && !st.eligible.get(e.number)?.fullCheckOk)
+            .filter((e) => {
+              const v = st.eligible.get(e.number);
+              return e.paths.some((p) => EVIDENCE_PATH.test(p)) && !v?.recordPrOk && !v?.fullCheckOk;
+            })
             .map((e) => e.number),
         );
         if (unverifiedEvidence.size > 0) {

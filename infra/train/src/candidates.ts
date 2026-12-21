@@ -92,7 +92,7 @@ export type Skip =
  * over GraphQL). The train confirms its source over REST before the PR goes into a batch (Train.confirmGates).
  */
 export type Verdict =
-  | { readonly ok: true; readonly number: number; readonly headOid: string; readonly title: string; readonly gateAt: string; readonly gateUnverified?: boolean; readonly fullCheckOk?: boolean }
+  | { readonly ok: true; readonly number: number; readonly headOid: string; readonly title: string; readonly gateAt: string; readonly gateUnverified?: boolean; readonly recordPrOk?: boolean; readonly fullCheckOk?: boolean }
   | { readonly ok: false; readonly number: number; readonly skip: Skip; readonly detail?: string };
 
 /** GraphQL check runs in the merge-queue Lambda's REST shape, so its predicates apply unchanged. */
@@ -153,14 +153,15 @@ export function evaluate(p: GqlPull, base = "main", opts?: EvaluateOptions): Ver
   const touchesEvidence = files.some((f) => EVIDENCE_PATH.test(f.path));
   const fullCheck = newest(runs, FULL_CI_CHECK, ACTIONS_APP);
   const fullCheckOk = Boolean(fullCheck && fullCheck.status === "completed" && fullCheck.conclusion === "success");
+  const rec = newest(runs, RECORD_PR_CHECK, ACTIONS_APP);
+  const recordPrOk = Boolean(rec && rec.status === "completed" && rec.conclusion === "success");
   if (touchesEvidence) {
-    // Evidence PRs skip `records=true` in PR CI (`record-pr` finishes in ~5s as a no-op): require the full `check`
-    // aggregate run from `github-actions` to complete green, with no grace-period bypass (SEC-18).
-    if (!fullCheckOk) return no("check-missing");
+    // Evidence PRs fast-track through `record-pr` (or `check` on legacy runs): require completed green Actions
+    // validation from `github-actions`, with no grace-period bypass (SEC-18).
+    if (!recordPrOk && !fullCheckOk) return no("check-missing");
   } else {
     const hasActionsRun = runs.some((r) => r.app?.slug === ACTIONS_APP);
-    const rec = newest(runs, RECORD_PR_CHECK, ACTIONS_APP);
-    if (!rec || rec.status !== "completed" || rec.conclusion !== "success") {
+    if (!recordPrOk) {
       const gateDoneMs = gate.completed_at ? Date.parse(gate.completed_at) : NaN;
       const graceOk =
         !hasActionsRun &&
@@ -177,6 +178,7 @@ export function evaluate(p: GqlPull, base = "main", opts?: EvaluateOptions): Ver
     title: p.title,
     gateAt: gate.completed_at ?? "",
     ...(gate.app === null ? { gateUnverified: true } : {}),
+    ...(recordPrOk ? { recordPrOk: true } : {}),
     ...(fullCheckOk ? { fullCheckOk: true } : {}),
   };
 }

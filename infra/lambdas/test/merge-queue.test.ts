@@ -1003,6 +1003,14 @@ describe("merge-queue", () => {
       { filename: "findings/FND-028897/evidence/poc.txt", status: "added" },
     ], "t/TASK-905408/034056/FND-028897")).toBe(true);
     expect(isDirectMergeRecordFiles([{ filename: "graph/code/COD-foo-bar.md", status: "added" }], "t/TASK-1/000001")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "tasks/TASK-038015.md", status: "added" }], "p/add-task")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "tasks/TASK-038015.md", status: "modified" }], "p/edit-task")).toBe(false);
+    expect(isDirectMergeRecordFiles([{ filename: "leads/LEAD-000123.md", status: "added" }], "p/add-lead")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "web/digests/DIG-core-protocol-0001.md", status: "added" }], "t/TASK-1/000001")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "explainer/modules/EXP-01-intro.md", status: "added" }], "t/TASK-1/000001")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "proofs/registry/PRF-000001.md", status: "added" }], "t/TASK-1/000001")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "crosstest/vectors/TVS-000001.md", status: "added" }], "t/TASK-1/000001")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "findings/FND-028897/evidence/.gitconfig", status: "added" }], "t/TASK-1/000001")).toBe(false);
     expect(isDirectMergeRecordFiles([{ filename: "graveyard/GRV-021759.md", status: "modified" }], "t/TASK-1/000001")).toBe(false);
     expect(isDirectMergeRecordFiles([{ filename: "graveyard/GRV-021759.md", status: "added" }], "m/platform-fix")).toBe(false);
     expect(isDirectMergeRecordFiles([{ filename: "baseline/foo.md", status: "added" }], "t/TASK-1/000001")).toBe(false);

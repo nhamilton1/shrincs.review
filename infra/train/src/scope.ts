@@ -7,9 +7,10 @@ import * as Schema from "effect/Schema";
 
 /** `:000000 100644 0000… <blob> A`: a brand-new regular, non-executable file. */
 export const ADDED_REGULAR = /^:000000 100644 0+ [0-9a-f]+ A$/;
-export const GRAPH_PATH = /^graph\/code\/COD-[a-z0-9-]+\.md$/;
+export const TASK_PATH = /^tasks\/TASK-[0-9]{6,}\.md$/;
+export const GRAPH_PATH = /^(graph\/(code\/COD|concepts\/CON|implementations\/IMP|spec\/SPC|questions\/QST)-[a-z0-9-]+|explainer\/modules\/EXP-[a-z0-9-]+|proofs\/registry\/PRF-[0-9]{6,}|crosstest\/vectors\/TVS-[0-9]{6,})\.md$/;
 export const EVIDENCE_PATH = /^findings\/FND-[0-9]{6,}\/evidence\/[A-Za-z0-9_-][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/;
-export const RECORD_PATH = /^(graveyard\/GRV-[0-9]{6,}|reviews\/REV-[0-9]{6,}|findings\/coverage\/COV-(LSE-)?[0-9]{6,}|findings\/FND-[0-9]{6,}\/finding|findings\/FND-[0-9]{6,}\/reviews\/REV-[0-9]{6,})\.md$/;
+export const RECORD_PATH = /^(graveyard\/GRV-[0-9]{6,}|reviews\/REV-[0-9]{6,}|leads\/LEAD-[0-9]{6,}|web\/digests\/DIG-[a-z0-9-]+|findings\/coverage\/COV-(LSE-)?[0-9]{6,}|findings\/FND-[0-9]{6,}\/(finding|withdrawal)|findings\/FND-[0-9]{6,}\/reviews\/REV-[0-9]{6,})\.md$/;
 
 export class ScopeParseError extends Schema.TaggedError<ScopeParseError>()(
   "TrainScope.ParseError",
@@ -53,7 +54,7 @@ export function classify(changes: readonly RawChange[]): Scope {
   for (const c of changes) {
     if (!ADDED_REGULAR.test(c.meta)) return { records: false, graph, reason: `not a regular-file addition: ${c.path}` };
     if (GRAPH_PATH.test(c.path)) graph = true;
-    else if (EVIDENCE_PATH.test(c.path)) continue;
+    else if (EVIDENCE_PATH.test(c.path) || TASK_PATH.test(c.path)) continue;
     else if (!RECORD_PATH.test(c.path)) return { records: false, graph, reason: `not a record path: ${c.path}` };
   }
   return { records: true, graph };

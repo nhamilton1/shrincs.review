@@ -81,7 +81,7 @@ describe("workflow files", () => {
   it("comment the version next to each pin", () => {
     for (const [f, text] of raw) {
       for (const m of text.matchAll(/uses:\s*([^\s@]+)@([0-9a-f]{40})(.*)$/gm)) {
-        const pin = PINS[m[1]!];
+        const pin = PINS[m[1]!.split("/").slice(0, 2).join("/")];
         if (pin) expect(m[3], `${f}: ${m[1]}`).toContain(`# ${pin.version}`);
       }
     }
@@ -149,9 +149,18 @@ describe("workflow files", () => {
       const p = perms(job.permissions) as Record<string, string>;
       if (p["id-token"] === "write") expect(`${f}#${id}`).toBe("site.yml#site-publish");
     }
-    // issue-hygiene-guard.yml runs on free ubuntu-24.04 (never vars.CI_PLATFORM_RUNNER).
+    // issue-hygiene-guard.yml and every ci.yml job run on free ubuntu-24.04 (never vars.CI_PLATFORM_RUNNER).
     const guard = parsed.get("issue-hygiene-guard.yml");
     expect(guard?.jobs?.enforce?.["runs-on"]).toBe("ubuntu-24.04");
+    for (const [id, job] of Object.entries(parsed.get("ci.yml")!.jobs ?? {})) {
+      expect(job["runs-on"], `ci.yml#${id}`).toBe("ubuntu-24.04");
+      for (const s of job.steps ?? []) {
+        if (s.uses?.startsWith("actions/cache/save@")) {
+          expect(String(s.if ?? ""), `ci.yml#${id} cache save`).toContain("github.ref == 'refs/heads/main'");
+        }
+        expect(s.uses?.startsWith("actions/cache@") ?? false, `ci.yml#${id}: split actions/cache into restore + main-only save`).toBe(false);
+      }
+    }
   });
 
   it("checkout never persists credentials", () => {
@@ -176,20 +185,28 @@ describe("workflow files", () => {
       expect(jobs[lane]!.if).toBe("github.event_name == 'merge_group'");
       expect(jobs[lane]!.needs).toBeUndefined();
       const steps = jobs[lane]!.steps!;
+      expect(steps[0]!.with).toMatchObject({ "fetch-depth": 64, filter: "blob:none", "sparse-checkout-cone-mode": false });
       expect(steps[1]).toEqual(jobs["record-pr"]!.steps!.find(s => s.id === "scope"));
       expect(steps.some(step => step["continue-on-error"])).toBe(false);
       for (const step of steps) {
-        if (["bun run lint", "bun run typecheck", "bun run test", "bun run build"].includes(step.run ?? "")) {
+        if (["bun run lint", "bun run typecheck", 'bun run --cwd "$LIVE_ROOT" test', 'bun run --cwd "$LIVE_ROOT" build'].includes(step.run ?? "")) {
           expect(step.if).toBe("steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'");
-        } else if (step.run?.startsWith("bunx vitest")) {
+        } else if (step.run?.includes("scripts/test/seed.test.ts")) {
           expect(step.if).toBe("steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'");
-        } else expect(step.if).toBeUndefined();
+        } else if (lane === "queue-build" && step.id === "node") {
+          expect(step.if).toBe("steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'");
+        } else if (lane === "queue-build" && step.uses?.startsWith("actions/setup-node@")) {
+          expect(step.if).toBe("steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true' && steps.node.outputs.found != 'true'");
+        } else if (lane === "queue-test" && step.uses?.startsWith("actions/setup-node@")) {
+          expect(step.if).toBe("steps.node.outputs.found != 'true'");
+        } else expect(step.if, `${lane}: ${String(step.name ?? step.run ?? step.uses)}`).toBeUndefined();
       }
     }
     // It always reports, also when there is nothing to do: a skipped job would fail the verdict of a group of records.
     const rust = jobs["queue-rust"]!;
     expect(rust.if).toBe("github.event_name == 'merge_group'");
     expect(rust.needs).toBeUndefined();
+    expect(rust.steps![0]!.with).toMatchObject({ "fetch-depth": 64, filter: "blob:none", "sparse-checkout-cone-mode": false });
     expect(rust.steps![1]).toEqual(jobs["record-pr"]!.steps!.find(s => s.id === "scope"));
     for (const step of rust.steps!.slice(2)) expect(step.if, String(step.name ?? step.run ?? step.uses)).toBe("steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'");
     for (const lane of ["check-rust", "queue-rust"]) {
@@ -199,10 +216,10 @@ describe("workflow files", () => {
       expect(jobs[lane]!.steps!.some((step) => step["continue-on-error"])).toBe(false);
     }
     expect(jobs["queue-test"]!.steps!.map(s => s.run)).toEqual(expect.arrayContaining([
-      "bun run test", "bunx vitest run scripts/test/seed.test.ts scripts/test/baseline-r1.test.ts scripts/test/baseline-r3.test.ts scripts/test/baseline-r4.test.ts",
+      'bun run --cwd "$LIVE_ROOT" test', 'bun run --cwd "$LIVE_ROOT" test scripts/test/seed.test.ts scripts/test/baseline-r1.test.ts scripts/test/baseline-r3.test.ts scripts/test/baseline-r4.test.ts',
     ]));
     expect(jobs["queue-build"]!.steps!.map(s => s.run)).toEqual(expect.arrayContaining([
-      "bun run lint", "bun run typecheck", "bun run validate ${IC_ARG:-}", "bun run build",
+      "bun run lint", "bun run typecheck", 'bun run validate "$LIVE_ROOT" ${IC_ARG:-}', 'bun run --cwd "$LIVE_ROOT" build',
     ]));
     expect(jobs["record-pr"]!.if).toBe("github.event_name == 'pull_request'");
     expect(jobs["record-pr"]!.outputs).toEqual({
@@ -253,11 +270,11 @@ describe("workflow files", () => {
       expect(jobs[lane]!.steps!.some(step => step["continue-on-error"])).toBe(false);
     }
     const unit = jobs["check-unit"]!;
-    expect(unit.strategy).toMatchObject({ matrix: { suite: ["validate", "live", "static", "process", "integration", 1, 2, 3, 4] } });
+    expect(unit.strategy).toMatchObject({ matrix: { suite: ["meta", "tests"] } });
     expect(unit.steps![0]!.with?.["sparse-checkout"]).toBe("${{ env.PLATFORM_PATHS }}");
     expect(unit.steps!.find(step => step.name === "validate")!.env).toMatchObject({ SHRINCS_VALIDATE_COMMIT: "${{ github.sha }}" });
     const restore = unit.steps!.find(step => step.name === "check out every live record")!;
-    expect(restore.if).toBe("matrix.suite == 'validate' || matrix.suite == 'live'");
+    expect(restore.if).toBe("matrix.suite == 'meta'");
     expect(restore.run).toBe("bash scripts/ci-live-tree.sh start");
     const complete = unit.steps!.find(step => step.name === "require complete checkout")!;
     expect(complete.if).toBe(restore.if);
@@ -265,25 +282,24 @@ describe("workflow files", () => {
     expect(unit.steps!.indexOf(complete)).toBeLessThan(unit.steps!.findIndex(step => step.name === "validate"));
     expect(unit.steps!.indexOf(complete)).toBeLessThan(unit.steps!.findIndex(step => step.name === "live record tests"));
     expect(unit.steps!.map(step => step.run)).toEqual(expect.arrayContaining([
-      'bun run --cwd "$LIVE_ROOT" test --project live', "bun run test --project process", "bun run test --project integration", "bun run test --project fast --project isolated --shard=${{ matrix.suite }}/4",
+      'bun run --cwd "$LIVE_ROOT" test --project live', "bun run test --project process", "bun run test --project integration", "bun run test --project fast --project isolated",
     ]));
     const e2e = jobs["check-e2e"]!;
     const command = e2e.steps!.find(step => step.name === "e2e")!.run!;
     const total = Number(command.match(/--shard=\$\{\{ matrix.shard \}\}\/(\d+)/)?.[1]);
-    expect(total).toBeGreaterThan(0);
+    expect(total).toBe(4);
     expect(e2e.strategy).toMatchObject({ matrix: { shard: Array.from({ length: total }, (_, i) => i + 1) } });
   });
 
-  it("partitions Cargo targets, including newly discovered tests, and keeps all three rules partitions", () => {
+  it("partitions Cargo targets, including newly discovered tests, across rules and core shards", () => {
     const rust = parsed.get("ci.yml")!.jobs!["check-rust"]!;
     const targets = ["snapshot", "replay", "server", "content_sync_lock", "import_prepared", "kat_pin", "rules", "new-test", "other"];
     const groups = rustTestShards(targets);
     const matrix = (rust.strategy as { matrix: { suite: string[] } }).matrix.suite;
-    expect(matrix.toSorted()).toEqual(["clippy", "library", ...groups.keys()].sort());
-    expect([...groups.values()].flat().sort()).toEqual([...targets, "rules", "rules"].sort());
-    for (const name of ["content", "cases", "generated"]) expect(groups.get(name)).toContain("rules");
-    expect(groups.get("generated")).toContain("import_prepared");
-    expect(groups.get("generated")).toContain("kat_pin");
+    expect(matrix.toSorted()).toEqual([...groups.keys()].sort());
+    expect([...groups.values()].flat().sort()).toEqual(targets.toSorted());
+    expect(groups.get("rules")).toEqual(["rules", "import_prepared", "kat_pin"]);
+    expect(groups.get("core")).toEqual(["content_sync_lock", "new-test", "other", "replay", "server", "snapshot"]);
     expect(rust.steps![0]!.with?.["sparse-checkout"]).toBe("${{ env.PLATFORM_PATHS }}");
     expect(rust.steps!.find(step => step.name === "integration tests")?.env).toMatchObject({
       SHRINCS_CI_SPARSE: "1",
@@ -567,17 +583,12 @@ describe("ci.yml: record PR routing", () => {
     const runs = jobs[job]!.steps!.map(s => s.run ?? "");
     const context = runs.findIndex(run => run.includes("https://shrincs.review/api/v1/implementer/context-index"));
     expect(runs[context]).toContain("IC_ARG=--implementer-context=$RUNNER_TEMP/implementer-context.json");
-    const validate = job === "check-unit" ? 'bun run validate "$LIVE_ROOT" ${IC_ARG:-}' : "bun run validate ${IC_ARG:-}";
-    expect(runs.indexOf(validate)).toBeGreaterThan(context);
+    expect(runs.indexOf('bun run validate "$LIVE_ROOT" ${IC_ARG:-}')).toBeGreaterThan(context);
   });
 
   it("runs the workflow's classifier against real merge trees, including mixed and non-regular additions", () => {
-    expect(steps[0]!.with?.["fetch-depth"]).toBe(2);
-    expect(steps[1]!.with).toMatchObject({ "fetch-depth": 2, "sparse-checkout": ".github" });
-    expect(steps[0]!.if).toBe(`!${steps[1]!.if}`);
-    expect(steps.find(s => s.run === "git sparse-checkout disable")?.if).toBe(
-      "startsWith(github.head_ref, 'm/') && (steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true')",
-    );
+    expect(steps[0]!.with).toMatchObject({ "fetch-depth": 2, filter: "blob:none", "sparse-checkout-cone-mode": false });
+    expect(steps[1]!.id).toBe("scope");
     expect(steps.find(s => s.name === "validate")?.if).toBe("steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'");
     expect(steps.find(s => s.name === "graph consistency")?.if).toBe("steps.scope.outputs.graph == 'true' && steps.scope.outputs.tasks != 'true'");
     expect(steps.find(s => s.name === "task proposal invariants")?.if).toBe("steps.scope.outputs.tasks == 'true'");
@@ -651,19 +662,23 @@ describe("ci.yml: record PR routing", () => {
       git("-C", checkout, "remote", "remove", "origin");
       expect(route(undefined, { before: first, after: last }, checkout), "local parent without origin").toBe("graph=false\nrecords=true\n");
       expect(route({ base: head, head: mixed }), "unrelated base").toBe("");
-      // Evidence beside a finding is a record addition in a merge group only; a PR that adds it runs the full suite.
+      // Regular non-executable evidence beside a finding is a record addition on PRs, merge groups and pushes.
       const evidence = ["findings/FND-000123/finding.md", "findings/FND-000123/evidence/check.py", "findings/FND-000123/evidence/out/run-1.txt"];
-      expect(classify(evidence), "evidence in a PR").toBe("");
+      expect(classify(evidence), "evidence in a PR").toBe("graph=false\nrecords=true\n");
       const withEvidence = git("rev-parse", "HEAD");
       expect(route({ base, head: withEvidence }), "evidence in a merge group").toBe("graph=false\nrecords=true\n");
       for (const [path, mode] of [
         ["findings/FND-000123/evidence/run.sh", "100755"], ["findings/FND-000123/evidence/link", "120000"],
         ["findings/FND-000123/evidence/a b.txt", "100644"], ["findings/FND-000123/evidence/x.txt\n", "100644"],
+        ["findings/FND-000123/evidence/.gitconfig", "100644"], ["findings/FND-000123/evidence/.hidden/log.txt", "100644"],
         ["findings/FND-000123/notes.md", "100644"], ["findings/evidence/x.txt", "100644"], ["findings/FND-12/evidence/x.txt", "100644"],
       ] as const) {
-        classify([path], mode);
+        expect(classify([path], mode), `PR ${JSON.stringify(path)}`).toBe("");
         expect(route({ base, head: git("rev-parse", "HEAD") }), JSON.stringify(path)).toBe("");
       }
+      // Additional pure-markdown record and graph node types fast-track cleanly.
+      expect(classify(["leads/LEAD-000123.md", "findings/FND-000123/withdrawal.md", "web/digests/DIG-core-protocol-0001.md"])).toBe("graph=false\nrecords=true\n");
+      expect(classify(["explainer/modules/EXP-01-intro.md", "proofs/registry/PRF-000123.md", "crosstest/vectors/TVS-000123.md", "graph/concepts/CON-qrom.md"])).toBe("graph=true\nrecords=true\n");
       // A push to main (a merge-train batch, ADR 5098) is judged as a merge group over before..after.
       git("update-ref", "HEAD", withEvidence);
       expect(route(undefined, { before: base, after: withEvidence }), "train push").toBe("graph=false\nrecords=true\n");
@@ -681,7 +696,7 @@ describe("ci.yml: record PR routing", () => {
       expect(classify([review], "100644", true), "rename").toBe("");
       expect(classify([existing], "100755"), "mode change").toBe("");
       for (const mode of ["100755", "120000"]) expect(classify([graph], mode)).toBe("");
-      for (const path of ["site/src/page.ts", "protocol/README.md", "reviews/REV-000003.md\n", "findings/FND-000123/evidence/results.md"]) {
+      for (const path of ["site/src/page.ts", "protocol/README.md", "reviews/REV-000003.md\n", "crosstest/harness/run_tvs.py", "proofs/lean/lakefile.toml", "proofs/rocq/makefile"]) {
         expect(classify([graph, path]), path).toBe("");
       }
       // Task proposals (regular 100644 additions or updates to tasks/TASK-<6+ digits>.md, optionally alongside record additions)

@@ -1297,14 +1297,38 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(bodies[0]).not.toContain("`](https://evil.example)`");
   });
 
-  it("holds out an evidence PR whose GraphQL file list was omitted when full `check` has not passed (SEC-18)", async () => {
+  it("holds out an evidence PR whose GraphQL file list was omitted when Actions never ran (SEC-18 grace-period defense)", async () => {
     setup([1, 2], {
       1: { "reviews/REV-000001.md": "ok\n" },
       2: { "findings/FND-000002/finding.md": "f\n", "findings/FND-000002/evidence/repro.sh": "echo hi\n" },
     });
-    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2, { files: null, changedFiles: 25 })]));
+    // PR 2 has zero Actions runs and enters only via the missing-Actions grace period, with >20 files hiding evidence.
+    const pr2NoActions = pull(2, {
+      files: null,
+      changedFiles: 25,
+      commits: {
+        nodes: [{
+          commit: {
+            oid: heads.get(2)!,
+            checkSuites: {
+              nodes: [{
+                app: { slug: "shrincs-review-bot" },
+                checkRuns: {
+                  nodes: [{ databaseId: 20, name: "shrincs-gate", status: "COMPLETED", conclusion: "SUCCESS", externalId: "pr:2", completedAt: "2026-12-14T10:00:02Z" }],
+                },
+              }],
+            },
+          },
+        }],
+      },
+    });
+    const layer = makeTrainLayer(
+      cfg("live", { allowMissingActionsAfterMs: 10 * 60_000 }),
+      fakeGitHubLayer(() => [pull(1), pr2NoActions]),
+    ).pipe(Layer.merge(TestClock.layer()));
     const r = await Effect.runPromise(
       Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-14T10:15:00Z"));
         const t = yield* Train.Service;
         yield* t.ensureMirror();
         return yield* t.cycle();

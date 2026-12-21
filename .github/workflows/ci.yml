@@ -49,18 +49,16 @@ jobs:
       records: ${{ steps.scope.outputs.records }}
       tasks: ${{ steps.scope.outputs.tasks }}
     steps:
+      # The raw diff only reads trees. Avoid downloading live records on platform PRs and seed from live-pack-v1 on record PRs.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: "!startsWith(github.head_ref, 'm/')"
         with:
           persist-credentials: false
           fetch-depth: 2
-      # The raw diff only reads trees. Avoid downloading all records twice on platform PRs.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: startsWith(github.head_ref, 'm/')
-        with:
-          persist-credentials: false
-          fetch-depth: 2
-          sparse-checkout: .github
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/
+            /bun.lock
       - &record-scope
         name: Detect record additions in the complete merge
         id: scope
@@ -108,14 +106,13 @@ jobs:
               continue
             fi
             [[ $change =~ ^:000000\ 100644\ 0+\ [0-9a-f]+\ A$ ]] || exit 0
-            if [[ $path =~ ^graph/code/COD-[a-z0-9-]+\.md$ ]]; then
+            if [[ $path =~ ^(graph/(code/COD|concepts/CON|implementations/IMP|spec/SPC|questions/QST)-[a-z0-9-]+|explainer/modules/EXP-[a-z0-9-]+|proofs/registry/PRF-[0-9]{6,}|crosstest/vectors/TVS-[0-9]{6,})\.md$ ]]; then
               graph=true
-            elif [[ $GITHUB_EVENT_NAME != pull_request && $path =~ ^findings/FND-[0-9]{6,}/evidence/[A-Za-z0-9._/-]+$ ]]; then
-              # Evidence added beside a finding. Nothing in the suite or the site build reads its content (the site
-              # links to the path), and the PR ran the full suite. Without this, one such entry held the head of the
-              # queue for 4.5 minutes on 2026-12-13 while every other group took 47 s. PRs keep the full suite.
+            elif [[ $path =~ ^findings/FND-[0-9]{6,}/evidence/[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$ ]]; then
+              # Regular non-executable evidence files added beside a finding (dotfile and traversal segments excluded).
+              # Nothing in the platform suite or site build reads their content (harness-untrusted runs separately).
               :
-            elif [[ ! $path =~ ^(graveyard/GRV-[0-9]{6,}|reviews/REV-[0-9]{6,}|findings/coverage/COV-(LSE-)?[0-9]{6,}|findings/FND-[0-9]{6,}/finding|findings/FND-[0-9]{6,}/reviews/REV-[0-9]{6,})\.md$ ]]; then
+            elif [[ ! $path =~ ^(graveyard/GRV-[0-9]{6,}|reviews/REV-[0-9]{6,}|leads/LEAD-[0-9]{6,}|web/digests/DIG-[a-z0-9-]+|findings/coverage/COV-(LSE-)?[0-9]{6,}|findings/FND-[0-9]{6,}/(finding|withdrawal)|findings/FND-[0-9]{6,}/reviews/REV-[0-9]{6,})\.md$ ]]; then
               exit 0
             fi
           done < "$RUNNER_TEMP/changes"
@@ -125,11 +122,42 @@ jobs:
           else
             echo "records=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: restore all records before fast-track checks
-        if: startsWith(github.head_ref, 'm/') && (steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true')
-        run: git sparse-checkout disable
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      # Reuse immutable Git objects, never the index, working tree, refs or Git configuration.
+      # The sparse clone fetches any missing blobs from the current commit on a warm run.
+      - name: live Git objects
         if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
+        id: records
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &record-pack
+          path: .git/objects/pack
+          key: live-pack-v1-${{ hashFiles('bun.lock') }}
+      - name: restore platform files
+        if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
+        run: &restore-platform printf '%s\n' "$PLATFORM_PATHS" | git -c checkout.workers=0 sparse-checkout set --no-cone --stdin
+      - name: check out every live record
+        if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
+        env: &record-pack-hit
+          PACK_HIT: ${{ steps.records.outputs.cache-hit }}
+        run: bash scripts/ci-live-tree.sh start
+      - name: content-addressed validation batches
+        if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
+        id: validation
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &validation-cache
+          path: ${{ runner.temp }}/checked
+          key: validation-v1-${{ hashFiles('checker/src/**', 'checker/package.json', 'bun.lock', 'policy/**', 'baseline/**') }}
+      - name: use hosted Node 22 when available
+        id: node
+        if: steps.scope.outputs.graph == 'true' || steps.scope.outputs.tasks == 'true'
+        run: &hosted-node |
+          for bin in "$RUNNER_TOOL_CACHE"/node/22.*/x64/bin; do
+            if [[ -x "$bin/node" ]]; then
+              echo "$bin" >> "$GITHUB_PATH"
+              echo "found=true" >> "$GITHUB_OUTPUT"
+            fi
+          done
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: (steps.scope.outputs.graph == 'true' || steps.scope.outputs.tasks == 'true') && steps.node.outputs.found != 'true'
         with:
           node-version: "22"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -148,15 +176,22 @@ jobs:
           else
             echo "::warning::implementer context index unavailable; review.implementer-context checks shape only"
           fi
+      - name: require complete checkout
+        if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
+        run: bash scripts/ci-live-tree.sh finish unit
       - name: validate
         if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
-        run: bun run validate ${IC_ARG:-}
+        env: &validate-env
+          SHRINCS_VALIDATE_WORKERS: "4"
+          SHRINCS_VALIDATE_BATCH_DIR: ${{ runner.temp }}/checked
+          SHRINCS_VALIDATE_COMMIT: ${{ github.sha }}
+        run: bun run validate "$LIVE_ROOT" ${IC_ARG:-}
       - name: graph consistency
         if: steps.scope.outputs.graph == 'true' && steps.scope.outputs.tasks != 'true'
-        run: bunx vitest run scripts/test/seed.test.ts -t 'graph seed'
+        run: bun run --cwd "$LIVE_ROOT" test scripts/test/seed.test.ts -t 'graph seed'
       - name: task proposal invariants
         if: steps.scope.outputs.tasks == 'true'
-        run: bunx vitest run scripts/test/seed.test.ts scripts/test/baseline-r1.test.ts scripts/test/baseline-r3.test.ts scripts/test/baseline-r4.test.ts
+        run: bun run --cwd "$LIVE_ROOT" test scripts/test/seed.test.ts scripts/test/baseline-r1.test.ts scripts/test/baseline-r3.test.ts scripts/test/baseline-r4.test.ts
 
   # A push to main that only adds records (a merge-train batch, ADR 5098) or fast-tracked task proposals already passed
   # checks on its combined tree before it merged; check and infra would run them again. Classification only.
@@ -179,15 +214,14 @@ jobs:
 
   # A skipped record-pr (push or merge group) or missing output must not suppress full checks.
   # Matrix results feed the same three required lanes. Finish all shards even when one fails.
-  # Optional repository variable CI_PLATFORM_RUNNER (e.g. an 8/16-core Larger Runner label) upgrades platform lanes only.
   check-unit:
     strategy:
       fail-fast: false
       matrix:
-        suite: [validate, live, static, process, integration, 1, 2, 3, 4]
+        suite: [meta, tests]
     needs: [record-pr, push-scope]
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.record-pr.outputs.records != 'true' && needs.record-pr.outputs.tasks != 'true' && needs.push-scope.outputs.records != 'true' && needs.push-scope.outputs.tasks != 'true' }}
-    runs-on: ${{ vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -202,22 +236,17 @@ jobs:
           fetch-depth: 1
           sparse-checkout-cone-mode: false
           sparse-checkout: ${{ env.PLATFORM_PATHS }}
-      # Reuse immutable Git objects, never the index, working tree, refs or Git configuration.
-      # The sparse clone fetches any missing blobs from the current commit on a warm run.
       - name: live Git objects
-        if: matrix.suite == 'validate' || matrix.suite == 'live'
+        if: matrix.suite == 'meta'
         id: records
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with: &record-pack
-          path: .git/objects/pack
-          key: live-pack-v1-${{ hashFiles('bun.lock') }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *record-pack
       - name: check out every live record
-        if: matrix.suite == 'validate' || matrix.suite == 'live'
-        env: &record-pack-hit
-          PACK_HIT: ${{ steps.records.outputs.cache-hit }}
+        if: matrix.suite == 'meta'
+        env: *record-pack-hit
         run: bash scripts/ci-live-tree.sh start
       - name: start implementer context lookup
-        if: matrix.suite == 'validate'
+        if: matrix.suite == 'meta'
         run: |
           mkfifo "$RUNNER_TEMP/context-status"
           (
@@ -228,23 +257,15 @@ jobs:
             fi
           ) > "$RUNNER_TEMP/context.log" 2>&1 < /dev/null &
       - name: content-addressed validation batches
-        if: matrix.suite == 'validate'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/checked
-          key: validation-v1-${{ hashFiles('checker/src/**', 'checker/package.json', 'bun.lock', 'policy/**', 'baseline/**') }}
+        if: matrix.suite == 'meta'
+        id: validation
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *validation-cache
       - name: use hosted Node 22 when available
         id: node
-        if: matrix.suite != 'validate'
-        run: &hosted-node |
-          for bin in "$RUNNER_TOOL_CACHE"/node/22.*/x64/bin; do
-            if [[ -x "$bin/node" ]]; then
-              echo "$bin" >> "$GITHUB_PATH"
-              echo "found=true" >> "$GITHUB_OUTPUT"
-            fi
-          done
+        run: *hosted-node
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: matrix.suite != 'validate' && steps.node.outputs.found != 'true'
+        if: steps.node.outputs.found != 'true'
         with:
           node-version: "22"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -253,13 +274,13 @@ jobs:
       - name: install
         run: bun install --frozen-lockfile --ignore-scripts
       - name: lint
-        if: matrix.suite == 'static'
+        if: matrix.suite == 'meta'
         run: bun run lint
       - name: typecheck
-        if: matrix.suite == 'static'
+        if: matrix.suite == 'meta'
         run: bun run typecheck
       - name: implementer context index
-        if: matrix.suite == 'validate'
+        if: matrix.suite == 'meta'
         run: |
           result=$(timeout 25 cat "$RUNNER_TEMP/context-status")
           if [[ "$result" == unavailable ]]; then
@@ -269,36 +290,47 @@ jobs:
             echo "$result" >> "$GITHUB_ENV"
           fi
       - name: require complete checkout
-        if: matrix.suite == 'validate' || matrix.suite == 'live'
+        if: matrix.suite == 'meta'
         run: bash scripts/ci-live-tree.sh finish unit
       - name: validate
-        if: matrix.suite == 'validate'
-        env:
-          SHRINCS_VALIDATE_WORKERS: "4"
-          SHRINCS_VALIDATE_BATCH_DIR: ${{ runner.temp }}/checked
-          SHRINCS_VALIDATE_COMMIT: ${{ github.sha }}
+        if: matrix.suite == 'meta'
+        env: *validate-env
         run: bun run validate "$LIVE_ROOT" ${IC_ARG:-}
       - name: live record tests
-        if: matrix.suite == 'live'
+        if: matrix.suite == 'meta'
         run: bun run --cwd "$LIVE_ROOT" test --project live
+      - name: save live Git objects
+        if: matrix.suite == 'meta' && github.ref == 'refs/heads/main' && steps.records.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *record-pack
+      - name: save validation batches
+        if: matrix.suite == 'meta' && github.ref == 'refs/heads/main' && steps.validation.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *validation-cache
       - name: subprocess tests
-        if: matrix.suite == 'process'
+        if: matrix.suite == 'tests'
+        env:
+          SHRINCS_VITEST_MAX_WORKERS: "4"
         run: bun run test --project process
       - name: integration tests
-        if: matrix.suite == 'integration'
+        if: matrix.suite == 'tests'
+        env:
+          SHRINCS_VITEST_MAX_WORKERS: "4"
         run: bun run test --project integration
       - name: fixture tests
-        if: matrix.suite != 'validate' && matrix.suite != 'live' && matrix.suite != 'static' && matrix.suite != 'process' && matrix.suite != 'integration'
-        run: bun run test --project fast --project isolated --shard=${{ matrix.suite }}/4
+        if: matrix.suite == 'tests'
+        env:
+          SHRINCS_VITEST_MAX_WORKERS: "4"
+        run: bun run test --project fast --project isolated
 
   check-e2e:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+        shard: [1, 2, 3, 4]
     needs: [record-pr, push-scope]
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.record-pr.outputs.records != 'true' && needs.record-pr.outputs.tasks != 'true' && needs.push-scope.outputs.records != 'true' && needs.push-scope.outputs.tasks != 'true' }}
-    runs-on: ${{ vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -336,8 +368,8 @@ jobs:
           ) > "$RUNNER_TEMP/site.log" 2>&1 < /dev/null &
       - name: Playwright browser binaries
         id: browsers
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &playwright-cache
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
       - name: install Playwright Chromium and require a successful build
@@ -360,10 +392,14 @@ jobs:
           status=$(timeout 180 cat "$RUNNER_TEMP/site-status")
           cat "$RUNNER_TEMP/site.log"
           [[ "$status" == 0 ]]
+      - name: save Playwright browser binaries
+        if: matrix.shard == 1 && github.ref == 'refs/heads/main' && steps.browsers.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *playwright-cache
       - name: e2e
         env:
           E2E_SKIP_BUILD: "1"
-        run: bun run e2e --shard=${{ matrix.shard }}/24
+        run: bun run e2e --shard=${{ matrix.shard }}/4
 
   # The Task API (rust-api/). Its tests also replay the recorded requests, and run the rules of checker/ (TypeScript) and of the API
   # (Rust) on the same input: a change of checker/ or policy/ can fail here.
@@ -371,11 +407,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [content, cases, generated, snapshot, replay, server, a, b, c, d, library, clippy]
+        suite: [rules, core]
     needs: [record-pr, push-scope]
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.record-pr.outputs.records != 'true' && needs.record-pr.outputs.tasks != 'true' && needs.push-scope.outputs.records != 'true' && needs.push-scope.outputs.tasks != 'true' }}
-    runs-on: ${{ vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
     env: &rust-env
@@ -392,12 +428,12 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: ${{ env.PLATFORM_PATHS }}
       - name: live Git objects
-        if: matrix.suite == 'content' || matrix.suite == 'cases'
+        if: matrix.suite == 'rules'
         id: records
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: *record-pack
       - name: check out every live record
-        if: matrix.suite == 'content' || matrix.suite == 'cases'
+        if: matrix.suite == 'rules'
         env: *record-pack-hit
         run: bash scripts/ci-live-tree.sh start
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -406,7 +442,7 @@ jobs:
       - name: install
         run: bun install --frozen-lockfile --ignore-scripts
       - name: start live rules generator during Rust cache restore
-        if: matrix.suite == 'content' || matrix.suite == 'cases'
+        if: matrix.suite == 'rules'
         working-directory: rust-api
         run: |
           dir=$(mktemp -d "$RUNNER_TEMP/rules.XXXXXXXX")
@@ -415,36 +451,37 @@ jobs:
           (
             trap 'echo "$?" > "$dir/status"' EXIT
             bash ../scripts/ci-live-tree.sh finish
-            bun ../scripts/ci-rust-tests.ts ${{ matrix.suite }} generate "$dir"
+            bun ../scripts/ci-rust-tests.ts rules generate "$dir"
           ) > "$dir/generator.log" 2>&1 < /dev/null &
       - name: read pinned Rust version
         id: compiler
-        run: |
+        run: &read-rust-version |
           channel=$(sed -nE 's/^channel = "([0-9.]+)"$/\1/p' rust-api/rust-toolchain.toml)
           [[ "$channel" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
       - name: pinned Rust toolchain
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
+        id: rustup
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &rustup-cache
           path: ~/.rustup/toolchains/${{ steps.compiler.outputs.channel }}-*
           key: rustup-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-api/rust-toolchain.toml') }}
       - name: compiled dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: rust-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: &rust-cache-paths |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             rust-api/target
-          # Keep Clippy metadata and both Cargo profiles distinct. Seed from the existing
-          # cache on the first build; only the missing dependencies need to compile.
-          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-api/Cargo.lock', 'rust-api/rust-toolchain.toml') }}-${{ matrix.suite == 'clippy' && 'clippy' || 'test0' }}-v2
+          # Keep compiled test0 dependencies and Clippy metadata together under one main-seeded key.
+          key: &rust-cache-key rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-api/Cargo.lock', 'rust-api/rust-toolchain.toml') }}-test0-v2
           restore-keys: &rust-cache-base rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-api/Cargo.lock', 'rust-api/rust-toolchain.toml') }}
       - name: clippy
-        if: matrix.suite == 'clippy'
+        if: matrix.suite == 'core'
         working-directory: rust-api
         run: &clippy-command cargo clippy --locked --all-targets -- -D warnings
       - name: library, binaries, examples and doctests
-        if: matrix.suite == 'library'
+        if: matrix.suite == 'core'
         working-directory: rust-api
         env:
           # Keep Cargo.toml's optimized third-party dependencies, assertions and overflow checks.
@@ -456,15 +493,16 @@ jobs:
           cargo build --locked --profile test --examples
           cargo test --locked --doc
       - name: integration tests
-        if: matrix.suite != 'library' && matrix.suite != 'clippy'
         working-directory: rust-api
         env:
           CARGO_PROFILE_TEST_OPT_LEVEL: "0"
+          RUST_MIN_STACK: "16777216"
           SHRINCS_CI_SPARSE: "1"
         run: bun ../scripts/ci-rust-tests.ts ${{ matrix.suite }}
       - name: keep only the dependencies for the cache
+        if: matrix.suite == 'core' && github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true'
         working-directory: rust-api
-        run: |
+        run: &rust-clean |
           # tests/http.rs shares its target name with the http crate. cargo clean
           # removes both, forcing a rebuild of hyper, axum and reqwest too.
           mkdir "$RUNNER_TEMP/http-dep"
@@ -478,6 +516,16 @@ jobs:
           done
           cargo clean -p shrincs-api
           find "$RUNNER_TEMP/http-dep" -type f -exec mv -t target/debug/deps {} +
+      - name: save pinned Rust toolchain
+        if: matrix.suite == 'core' && github.ref == 'refs/heads/main' && steps.rustup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *rustup-cache
+      - name: save compiled dependencies
+        if: matrix.suite == 'core' && github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *rust-cache-paths
+          key: *rust-cache-key
 
   check:
     needs: [record-pr, push-scope, check-unit, check-e2e, check-rust]
@@ -498,7 +546,7 @@ jobs:
   # Independent runners keep Vitest off the site build's critical path.
   queue-build:
     if: github.event_name == 'merge_group'
-    runs-on: ${{ vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -507,11 +555,32 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # Bound history; missing group base falls back to full checks.
+          # Bound history with blobless metadata; missing group base falls back to full checks.
           fetch-depth: 64
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/
+            /bun.lock
       - *record-scope
-      - &queue-node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - name: live Git objects
+        id: records
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *record-pack
+      - name: restore platform files
+        run: *restore-platform
+      - name: check out every live record
+        env: *record-pack-hit
+        run: bash scripts/ci-live-tree.sh start
+      - name: content-addressed validation batches
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *validation-cache
+      - name: use hosted Node 22 when available
+        id: node
+        if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
+        run: *hosted-node
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true' && steps.node.outputs.found != 'true'
         with:
           node-version: "22"
       - &queue-bun
@@ -526,54 +595,92 @@ jobs:
         if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
       - name: implementer context index (merge group)
         run: *context-index
-      - run: bun run validate ${IC_ARG:-}
+      - name: require complete checkout
+        run: bash scripts/ci-live-tree.sh finish unit
+      - name: validate
+        env: *validate-env
+        run: bun run validate "$LIVE_ROOT" ${IC_ARG:-}
       # Loads and derives 100% of live records in data.ts while rendering a stratified template sample across every
       # record kind and finding state; site.yml renders and publishes the full static tree after merge.
       - env:
           SITE_SAMPLE_ROUTES: "1"
-        run: bun run build
+        run: bun run --cwd "$LIVE_ROOT" build
         if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
 
   queue-test:
     if: github.event_name == 'merge_group'
-    runs-on: ${{ vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
       - *queue-checkout
       - *record-scope
-      - *queue-node
+      - name: live Git objects
+        id: records
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *record-pack
+      - name: restore platform files
+        run: *restore-platform
+      - name: check out every live record
+        env: *record-pack-hit
+        run: bash scripts/ci-live-tree.sh start
+      - name: use hosted Node 22 when available
+        id: node
+        run: *hosted-node
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.node.outputs.found != 'true'
+        with:
+          node-version: "22"
       - *queue-bun
       - *queue-install
-      - run: bun run test
+      - name: require complete checkout
+        run: bash scripts/ci-live-tree.sh finish unit
+      - env:
+          SHRINCS_VITEST_MAX_WORKERS: "4"
+        run: bun run --cwd "$LIVE_ROOT" test
         if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
-      - run: bunx vitest run scripts/test/seed.test.ts scripts/test/baseline-r1.test.ts scripts/test/baseline-r3.test.ts scripts/test/baseline-r4.test.ts
+      - run: bun run --cwd "$LIVE_ROOT" test scripts/test/seed.test.ts scripts/test/baseline-r1.test.ts scripts/test/baseline-r3.test.ts scripts/test/baseline-r4.test.ts
         if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
 
   # In a group that only adds records this job finds nothing to do and ends after its first steps: a skipped job would fail the verdict.
   queue-rust:
     if: github.event_name == 'merge_group'
-    runs-on: ${{ vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
     env: *rust-env
     steps:
       - *queue-checkout
       - *record-scope
+      - name: restore platform files
+        if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
+        run: *restore-platform
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
         with:
           bun-version: "1.4.5"
       - run: bun install --frozen-lockfile --ignore-scripts
         if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
-      - name: compiled dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: check out rule sample
         if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
+        run: bun scripts/ci-rust-tests.ts sample
+      - name: read pinned Rust version
+        id: compiler
+        if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
+        run: *read-rust-version
+      - name: pinned Rust toolchain
+        if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *rustup-cache
+      - name: compiled dependencies
+        if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: *rust-cache-paths
-          key: *rust-cache-base
+          key: *rust-cache-key
+          restore-keys: *rust-cache-base
       - name: clippy
         if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
         working-directory: rust-api
@@ -581,11 +688,10 @@ jobs:
       - name: test
         if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
         working-directory: rust-api
+        env:
+          CARGO_PROFILE_TEST_OPT_LEVEL: "0"
+          RUST_MIN_STACK: "16777216"
         run: cargo test --locked
-      - name: keep only the dependencies for the cache
-        if: steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'
-        working-directory: rust-api
-        run: cargo clean -p shrincs-api
 
   # A skipped required check can admit a group. Even on failure or cancellation,
   # report a verdict for merge groups; keep the intentional skip on PRs.

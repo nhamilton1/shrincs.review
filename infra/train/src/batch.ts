@@ -4,7 +4,7 @@
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { OID, TrainGit, type Identity } from "./git.ts";
-import { ADDED_REGULAR, classify, EVIDENCE_PATH, GRAPH_PATH, parseRawZ, RECORD_PATH, type RawChange, type Scope } from "./scope.ts";
+import { ADDED_REGULAR, classify, EVIDENCE_PATH, GRAPH_PATH, parseRawZ, RECORD_PATH, TASK_PATH, type RawChange, type Scope } from "./scope.ts";
 
 export interface Candidate {
   readonly number: number;
@@ -106,7 +106,7 @@ export const historyOffence = Effect.fn("TrainBatch.historyOffence")(function* (
       : yield* git.run(["diff-tree", "-r", "-z", "--raw", "--no-renames", parents[0]!, c!]);
     const changes = yield* Effect.fromResult(parseRawZ(raw.stdout));
     for (const ch of changes) {
-      if (!RECORD_PATH.test(ch.path) && !EVIDENCE_PATH.test(ch.path) && !GRAPH_PATH.test(ch.path)) {
+      if (!RECORD_PATH.test(ch.path) && !EVIDENCE_PATH.test(ch.path) && !GRAPH_PATH.test(ch.path) && !TASK_PATH.test(ch.path)) {
         return Option.some(`commit ${c!.slice(0, 12)} touches ${ch.path}`);
       }
       if (ADDED_REGULAR.test(ch.meta)) {
@@ -245,7 +245,7 @@ const singleCommitHistoryCheck = Effect.fnUntraced(function* (parent: string, he
   const raw = yield* git.run(["diff-tree", "-r", "-z", "--raw", "--no-renames", parent, head]);
   const changes = yield* Effect.fromResult(parseRawZ(raw.stdout));
   for (const ch of changes) {
-    if (!RECORD_PATH.test(ch.path) && !EVIDENCE_PATH.test(ch.path) && !GRAPH_PATH.test(ch.path)) {
+    if (!RECORD_PATH.test(ch.path) && !EVIDENCE_PATH.test(ch.path) && !GRAPH_PATH.test(ch.path) && !TASK_PATH.test(ch.path)) {
       return { offence: Option.some(`commit ${head.slice(0, 12)} touches ${ch.path}`), changes } satisfies SingleCommitCheck;
     }
     if (!ADDED_REGULAR.test(ch.meta)) {
