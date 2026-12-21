@@ -25,6 +25,8 @@ export interface SideRouteConfig {
   platformRepo: string;
   /** The merge-train queue exists (TRAIN_QUEUE_URL is not `disabled`). Off: no `train` route at all (ADR 5098). */
   train?: boolean;
+  /** Forward merge-group `workflow_run` events to hygiene (`VERIFY_MERGE_GROUP_CI`). */
+  verifyMergeGroupCi?: boolean;
 }
 
 export interface NormalizedEvent {
@@ -166,11 +168,13 @@ export interface IngestDeps {
   prBrokerBotUserIds?: ReadonlySet<number> | readonly number[];
   /** When set, also route to merge-queue / site-deployer / orchestrator (sideRoutesFor). */
   sideRoutes?: SideRouteConfig;
+  /** Queue routes whose consumer is disabled (`disabled` URL): dropped before any S3 or fan-out work. */
+  disabledRoutes?: ReadonlySet<Route>;
 }
 
 export interface IngestResult {
   status: number;
-  outcome: "accepted" | "duplicate" | "in-progress" | "ignored-bot-label" | "ignored-event" | "bad-signature" | "too-large" | "bad-request";
+  outcome: "accepted" | "duplicate" | "in-progress" | "ignored-bot-label" | "ignored-bot-review" | "ignored-event" | "bad-signature" | "too-large" | "bad-request";
   routes?: Route[];
 }
 
@@ -357,10 +361,14 @@ export function normalize(
 }
 
 /** Fan-out table: which internal consumers see which events. */
+const PR_HYGIENE_ACTIONS = new Set(["opened", "reopened", "synchronize", "edited", "ready_for_review", "labeled", "unlabeled", "closed"]);
+
 export function routesFor(eventName: string, action: string | null, p: Json): Route[] {
   switch (eventName) {
     case "pull_request": {
-      const r: Route[] = ["hygiene", "api"];
+      const r: Route[] = [];
+      if (action !== null && PR_HYGIENE_ACTIONS.has(action)) r.push("hygiene");
+      if (action === "closed") r.push("api");
       if (action === "opened" || action === "synchronize" || action === "reopened") r.push("jobs");
       return r;
     }
@@ -369,13 +377,25 @@ export function routesFor(eventName: string, action: string | null, p: Json): Ro
     case "push":
       return typeof p.ref === "string" && p.ref === `refs/heads/${p.repository?.default_branch ?? "main"}` ? ["api", "jobs"] : [];
     case "pull_request_review":
-    case "check_suite":
+      // Include `edited` so hygiene's spam-guard moderates edited review bodies; merge-queue/train ignore `edited`.
+      return action === "submitted" || action === "dismissed" || action === "edited" ? ["hygiene"] : [];
     case "check_run":
+      return action === "completed" &&
+        str(p.check_run?.name) === "record-pr" &&
+        str(p.check_run?.conclusion) === "failure" &&
+        str(p.check_run?.app?.slug) === "github-actions" &&
+        Array.isArray(p.check_run?.pull_requests) &&
+        p.check_run.pull_requests.length > 0
+        ? ["hygiene"]
+        : [];
+    case "check_suite":
     case "workflow_run":
+      return [];
     case "issues":
+      return action === "opened" || action === "edited" || action === "reopened" ? ["hygiene"] : [];
     case "discussion":
     case "discussion_comment":
-      return ["hygiene"];
+      return action === "created" || action === "edited" ? ["hygiene"] : [];
     case "issue_comment":
     case "pull_request_review_comment":
       return action === "created" || action === "edited" ? ["hygiene"] : [];
@@ -397,7 +417,9 @@ const TRAIN_PR_ACTIONS = new Set(["opened", "reopened", "synchronize", "closed",
 export const TRAIN_CHECKS: ReadonlySet<string> = new Set(["shrincs-gate", "record-pr", "ci-merge-group"]);
 export const TRAIN_EVENTS: Readonly<Record<string, (action: string | null, p: Json) => boolean>> = {
   pull_request: (a) => a !== null && TRAIN_PR_ACTIONS.has(a),
-  pull_request_review: (a) => a === "submitted" || a === "dismissed",
+  // A COMMENTED review changes no approval, so it never wakes the train (matches sideRoutesFor's merge-queue rule).
+  pull_request_review: (a, p) => (a === "submitted" || a === "dismissed") &&
+    !(a === "submitted" && str(p.review?.state)?.toLowerCase() === "commented"),
   check_run: (a, p) => a === "completed" && TRAIN_CHECKS.has(str(p.check_run?.name) ?? ""),
   merge_group: () => true,
   // The default branch only: merge-queue branches (gh-readonly-queue/*) and other refs move all the time.
@@ -405,8 +427,8 @@ export const TRAIN_EVENTS: Readonly<Record<string, (action: string | null, p: Js
 };
 
 /** Extra fan-out for main.ts: merge-queue, site-deployer, the orchestrator event queue (ADR 5024) and the train queue (ADR 5098). */
-export function sideRoutesFor(eventName: string, action: string | null, p: Json, cfg: SideRouteConfig): SideRoute[] {
-  const r: SideRoute[] = [];
+export function sideRoutesFor(eventName: string, action: string | null, p: Json, cfg: SideRouteConfig): Route[] {
+  const r: Route[] = [];
   // merge-queue re-evaluates when something that gates enqueueing changes.
   // Only the required `shrincs-gate` run gates enqueueing; informational job checks (`shrincs-job/*`) do not.
   // Mirror the consumer's no-candidate case only when the group gate carries no PRs.
@@ -433,6 +455,16 @@ export function sideRoutesFor(eventName: string, action: string | null, p: Json,
   if (eventName === "workflow_run" && action === "completed" && w && str(p.repository?.full_name) === cfg.platformRepo &&
       str(w.path) === cfg.siteWorkflowPath && str(w.head_branch) === SITE_BRANCH && SITE_TRIGGERS.includes(str(w.event) ?? "") && str(w.conclusion) === "success") {
     r.push("site-deployer");
+  }
+  // Optional merge-group CI verification: hygiene only consumes in_progress/completed runs of ci-merge-group (VERIFY_MERGE_GROUP_CI).
+  if (
+    cfg.verifyMergeGroupCi === true &&
+    eventName === "workflow_run" &&
+    (action === "completed" || action === "in_progress") &&
+    str(w?.event) === "merge_group" &&
+    (w?.path === undefined || str(w.path) === ".github/workflows/ci.yml")
+  ) {
+    r.push("hygiene");
   }
   // Orchestrator event passes are triggered by new submissions (03 §2.3 C); it debounces itself.
   if (eventName === "pull_request" && (action === "opened" || action === "reopened" || action === "closed")) r.push("orchestrator");
@@ -477,8 +509,19 @@ export async function ingest(req: IngestRequest, deps: IngestDeps): Promise<Inge
   if ((action === "labeled" || action === "unlabeled") && isBotSender(payload, deps.botSenderIds, deps.botSenderLogins)) {
     return { status: 202, outcome: "ignored-bot-label" };
   }
-  const routes: Route[] = routesFor(eventName, action, payload);
-  if (deps.sideRoutes) routes.push(...sideRoutesFor(eventName, action, payload, deps.sideRoutes));
+  // Bot "commented" reviews never wake hygiene or the train (human commented reviews still reach hygiene's spam-guard).
+  if (
+    eventName === "pull_request_review" && action === "submitted" &&
+    str(payload.review?.state)?.toLowerCase() === "commented" &&
+    isBotSender(payload, deps.botSenderIds, deps.botSenderLogins)
+  ) {
+    return { status: 202, outcome: "ignored-bot-review" };
+  }
+  const allRoutes: Route[] = routesFor(eventName, action, payload);
+  if (deps.sideRoutes) allRoutes.push(...sideRoutesFor(eventName, action, payload, deps.sideRoutes));
+  const routes = allRoutes.filter((route) => !deps.disabledRoutes?.has(route));
+  // No consumer: return before any lock, audit or dedup S3 write.
+  if (routes.length === 0) return { status: 202, outcome: "ignored-event" };
   return Effect.runPromise(deliverWebhook(req.body, delivery, eventName, payload, routes, deps));
 }
 
@@ -531,19 +574,17 @@ const deliverWebhook = Effect.fnUntraced(function* (
   }
   const archived = yield* fanoutIO({ operation: "audit" }, () => deps.putIfAbsent(`audit/${delivery}`, body));
   if (!dd && !archived) return { status: 200, outcome: "duplicate" };
-  if (dd || routes.length) {
-    const ev = normalize(
-      eventName,
-      delivery,
-      payload,
-      deps.prBrokerBotUserIds !== undefined ? { prBrokerBotUserIds: deps.prBrokerBotUserIds } : undefined,
-    );
-    for (const route of routes) {
-      if (dd && (yield* fanoutIO({ operation: "route-done", route }, () => dd.routeDone(h, route)))) continue;
-      yield* fanoutIO({ operation: "send", route }, () => deps.send(route, ev));
-      if (dd) yield* fanoutIO({ operation: "mark-route", route }, () => dd.markRoute(h, route));
-    }
-    if (dd) yield* fanoutIO({ operation: "finish" }, () => dd.finish(h));
+  const ev = normalize(
+    eventName,
+    delivery,
+    payload,
+    deps.prBrokerBotUserIds !== undefined ? { prBrokerBotUserIds: deps.prBrokerBotUserIds } : undefined,
+  );
+  for (const route of routes) {
+    if (dd && (yield* fanoutIO({ operation: "route-done", route }, () => dd.routeDone(h, route)))) continue;
+    yield* fanoutIO({ operation: "send", route }, () => deps.send(route, ev));
+    if (dd) yield* fanoutIO({ operation: "mark-route", route }, () => dd.markRoute(h, route));
   }
-  return routes.length === 0 ? { status: 202, outcome: "ignored-event" } : { status: 202, outcome: "accepted", routes };
+  if (dd) yield* fanoutIO({ operation: "finish" }, () => dd.finish(h));
+  return { status: 202, outcome: "accepted", routes };
 }, Effect.scoped, Effect.uninterruptible);

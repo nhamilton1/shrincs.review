@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
-import { ingest, normalize, signGithub, signInternal, verifyGithubSignature, type NormalizedEvent, type Route } from "../webhook-ingest/core.ts";
+import { ingest, normalize, routesFor, signGithub, signInternal, sideRoutesFor, verifyGithubSignature, type NormalizedEvent, type Route } from "../webhook-ingest/core.ts";
 import { makeHandler } from "../webhook-ingest/handler.ts";
 
 const secret = `test-${Math.random()}`;
@@ -75,12 +75,12 @@ describe("webhook-ingest", () => {
     const { d, sent } = deps();
     const r1 = await ingest(req("pull_request", pr), d);
     expect(r1.outcome).toBe("accepted");
-    expect(r1.routes).toEqual(["hygiene", "api", "jobs"]);
+    expect(r1.routes).toEqual(["hygiene", "jobs"]);
     expect(sent[0]!.ev.pr?.author_id).toBe(7);
     expect(sent[0]!.ev.kind).toBe("pull_request.opened");
     const r2 = await ingest(req("pull_request", pr), d);
     expect(r2.outcome).toBe("duplicate");
-    expect(sent.length).toBe(3);
+    expect(sent.length).toBe(2);
   });
 
   it("drops self-triggered bot label events", async () => {
@@ -136,7 +136,7 @@ describe("webhook-ingest", () => {
         steps.push(`sent ${route}`);
       },
     });
-    await expect(h(req("pull_request", pr))).rejects.toBe(failure);
+    await expect(h(req("pull_request", { ...pr, action: "closed" }))).rejects.toBe(failure);
     expect(steps).toEqual(["hygiene", "sent hygiene", "marked hygiene", "api", "released"]);
   });
 
@@ -345,5 +345,78 @@ describe("webhook-ingest", () => {
       comment: { id: 1234, node_id: "IC_1234", body: "gone", author_association: "NONE", user: { id: 90, login: "burner", type: "User" } },
     }, "d-ic-del"), d);
     expect(rDel.outcome).toBe("ignored-event");
+  });
+
+  it("tightens the pure route table for noisy check/workflow/issue events", () => {
+    const recordPr = { name: "record-pr", conclusion: "failure", app: { slug: "github-actions" }, pull_requests: [{ number: 12 }] };
+    expect(routesFor("check_run", "completed", { check_run: recordPr })).toEqual(["hygiene"]);
+    expect(routesFor("check_run", "completed", { check_run: { ...recordPr, pull_requests: [] } })).toEqual([]);
+    expect(routesFor("check_run", "completed", { check_run: { ...recordPr, conclusion: "success" } })).toEqual([]);
+    expect(routesFor("check_run", "completed", { check_run: { ...recordPr, app: { slug: "other" } } })).toEqual([]);
+    expect(routesFor("check_run", "created", { check_run: recordPr })).toEqual([]);
+    expect(routesFor("check_suite", "completed", {})).toEqual([]);
+    expect(routesFor("workflow_run", "completed", {})).toEqual([]);
+    expect(routesFor("issues", "opened", {})).toEqual(["hygiene"]);
+    expect(routesFor("issues", "edited", {})).toEqual(["hygiene"]);
+    expect(routesFor("issues", "reopened", {})).toEqual(["hygiene"]);
+    expect(routesFor("issues", "labeled", {})).toEqual([]);
+    expect(routesFor("discussion", "created", {})).toEqual(["hygiene"]);
+    expect(routesFor("discussion", "edited", {})).toEqual(["hygiene"]);
+    expect(routesFor("discussion", "deleted", {})).toEqual([]);
+    expect(routesFor("discussion_comment", "created", {})).toEqual(["hygiene"]);
+    expect(routesFor("discussion_comment", "edited", {})).toEqual(["hygiene"]);
+    expect(routesFor("discussion_comment", "deleted", {})).toEqual([]);
+    expect(routesFor("pull_request", "opened", pr)).toEqual(["hygiene", "jobs"]);
+    expect(routesFor("pull_request", "closed", pr)).toEqual(["hygiene", "api"]);
+    expect(routesFor("pull_request", "converted_to_draft", pr)).toEqual([]);
+    expect(routesFor("pull_request_review", "submitted", { review: { state: "commented" } })).toEqual(["hygiene"]);
+    expect(routesFor("pull_request_review", "submitted", { review: { state: "approved" } })).toEqual(["hygiene"]);
+    expect(routesFor("pull_request_review", "dismissed", {})).toEqual(["hygiene"]);
+    expect(routesFor("pull_request_review", "edited", {})).toEqual(["hygiene"]);
+    expect(routesFor("pull_request_review", "unknown", {})).toEqual([]);
+    const cfg = { siteWorkflowPath: ".github/workflows/site.yml", platformRepo: "o/r" };
+    const wf = { repository: { full_name: "o/r" }, workflow_run: { event: "merge_group", path: ".github/workflows/ci.yml" } };
+    expect(sideRoutesFor("workflow_run", "completed", wf, cfg)).toEqual([]);
+    expect(sideRoutesFor("workflow_run", "completed", wf, { ...cfg, verifyMergeGroupCi: true })).toEqual(["hygiene"]);
+    expect(sideRoutesFor("workflow_run", "in_progress", wf, { ...cfg, verifyMergeGroupCi: true })).toEqual(["hygiene"]);
+    expect(sideRoutesFor("workflow_run", "requested", wf, { ...cfg, verifyMergeGroupCi: true })).toEqual([]);
+    expect(sideRoutesFor("workflow_run", "completed", { ...wf, workflow_run: { event: "merge_group", path: ".github/workflows/other.yml" } }, { ...cfg, verifyMergeGroupCi: true })).toEqual([]);
+    expect(sideRoutesFor("workflow_run", "completed", { ...wf, workflow_run: { event: "push" } }, { ...cfg, verifyMergeGroupCi: true })).toEqual([]);
+    expect(sideRoutesFor("pull_request_review", "submitted", { review: { state: "commented" } }, { ...cfg, train: true })).toEqual([]);
+    expect(sideRoutesFor("pull_request_review", "edited", { review: { state: "commented" } }, { ...cfg, train: true })).toEqual([]);
+  });
+
+  it("returns ignored-event before any audit, dedup or send work when no route remains", async () => {
+    let s3Calls = 0;
+    let sends = 0;
+    const d = {
+      webhookSecret: secret,
+      putIfAbsent: async () => { s3Calls++; return true; },
+      send: async () => { sends++; },
+      dedup: {
+        isDone: async () => { s3Calls++; return false; },
+        acquire: async () => { s3Calls++; return true; },
+        release: async () => { s3Calls++; },
+        routeDone: async () => { s3Calls++; return false; },
+        markRoute: async () => { s3Calls++; },
+        finish: async () => { s3Calls++; },
+      },
+      sideRoutes: { siteWorkflowPath: ".github/workflows/site.yml", platformRepo: "shrincs-review/shrincs.review" },
+      disabledRoutes: new Set<Route>(["jobs"]),
+    };
+    const ignored = [
+      req("check_run", { action: "created", repository: { full_name: "shrincs-review/shrincs.review" }, check_run: { name: "ci" } }, "ign-1"),
+      req("check_run", { action: "completed", repository: { full_name: "shrincs-review/shrincs.review" }, check_run: { name: "record-pr", conclusion: "skipped", app: { slug: "github-actions" }, pull_requests: [{ number: 1 }] } }, "ign-2"),
+      req("check_run", { action: "completed", repository: { full_name: "shrincs-review/shrincs.review" }, check_run: { name: "ci", conclusion: "success", app: { slug: "github-actions" }, pull_requests: [{ number: 1 }] } }, "ign-3"),
+      req("check_suite", { action: "completed", repository: { full_name: "shrincs-review/shrincs.review" }, check_suite: { conclusion: "success", app: { slug: "shrincs-review-bot" }, head_branch: "main" } }, "ign-4"),
+      req("workflow_run", { action: "completed", repository: { full_name: "shrincs-review/shrincs.review" }, workflow_run: { path: ".github/workflows/ci.yml", event: "pull_request", head_branch: "feature", conclusion: "success" } }, "ign-5"),
+      req("push", { repository: { full_name: "shrincs-review/shrincs.review", default_branch: "main" }, ref: "refs/heads/other" }, "ign-6"),
+    ];
+    for (const r of ignored) expect(await ingest(r, d)).toEqual({ status: 202, outcome: "ignored-event" });
+    expect(s3Calls).toBe(0);
+    expect(sends).toBe(0);
+    expect(await ingest(req("pull_request_review", { action: "submitted", repository: { full_name: "shrincs-review/shrincs.review" }, sender: { id: 1, login: "shrincs-review-bot[bot]" }, review: { state: "commented" } }, "ign-7"), d)).toEqual({ status: 202, outcome: "ignored-bot-review" });
+    expect(s3Calls).toBe(0);
+    expect(sends).toBe(0);
   });
 });

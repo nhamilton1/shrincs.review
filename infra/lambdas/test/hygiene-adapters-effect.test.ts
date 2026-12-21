@@ -367,7 +367,7 @@ describe("resolveMergeResultEffect & validateMergeTreeEffect (TestClock)", () =>
 
     yield* TestClock.adjust(2500);
     const res = yield* Fiber.join(fiber);
-    expect(res).toEqual({ state: "merged", sha: MERGE });
+    expect(res).toEqual({ state: "merged", sha: MERGE, baseSha: BASE });
     expect(calls).toBe(3);
 
     // Interruption during poll wait stops further getPr calls.

@@ -20,7 +20,9 @@ const env = {
   TASK_API_BASE: "https://staging.shrincs.test", INTERNAL_HMAC_SECRET_ARN: "arn:hmac", CONTENT_REPO: REPO, PLATFORM_REPO: REPO, AWS_REGION: "us-east-1",
 };
 
-function world(apiStatus = 200, over: Partial<typeof env> = {}) {
+type EnvOverrides = Partial<typeof env> & { VERIFY_MERGE_GROUP_CI?: string };
+
+function world(apiStatus = 200, over: EnvOverrides = {}) {
   const received: { delivery: string; body: Record<string, unknown> }[] = [];
   const f = fakeFetch((r) => {
     if (r.url.origin !== env.TASK_API_BASE || r.url.pathname !== "/internal/events") return undefined;
@@ -161,9 +163,9 @@ describe("webhook-ingest main", () => {
     expect(bad.statusCode).toBe(401);
     expect(w.store.objects.has("audit-bucket/audit/d-bad")).toBe(false);
     expect(w.logs).toStrictEqual([
-      { level: "info", msg: "webhook", fields: { outcome: "accepted", routes: ["hygiene", "api", "jobs", "train"] } },
-      { level: "info", msg: "webhook", fields: { outcome: "duplicate", routes: undefined } },
-      { level: "info", msg: "webhook", fields: { outcome: "bad-signature", routes: undefined } },
+      { level: "info", msg: "webhook", fields: { event: "pull_request", action: "synchronize", outcome: "accepted", routes: ["hygiene", "jobs", "train"] } },
+      { level: "info", msg: "webhook", fields: { event: "pull_request", action: "synchronize", outcome: "duplicate", routes: undefined } },
+      { level: "info", msg: "webhook", fields: { event: "pull_request", outcome: "bad-signature", routes: undefined } },
     ]);
   });
 
@@ -179,7 +181,7 @@ describe("webhook-ingest main", () => {
     expect(w.logs).toStrictEqual([
       { level: "warn", msg: "webhook.lock-release-failed", fields: { fanout: "failed", fallback: "lock-expiry" } },
       { level: "error", msg: "webhook.fanout-failed", fields: { operation: "send", route: "jobs" } },
-      { level: "info", msg: "webhook", fields: { outcome: "in-progress", routes: undefined } },
+      { level: "info", msg: "webhook", fields: { event: "pull_request", action: "opened", outcome: "in-progress", routes: undefined } },
     ]);
   });
 
@@ -209,8 +211,21 @@ describe("webhook-ingest main", () => {
       if (args[1].startsWith("audit/")) throw new Error("private audit details");
       return put(...args);
     });
-    expect((await w.h(event("private-event", {}, "private-delivery"))).statusCode).toBe(502);
+    const e = event("push", { ref: "refs/heads/main", repository }, "private-delivery");
+    expect((await w.h(e)).statusCode).toBe(502);
     expect(w.logs).toStrictEqual([{ level: "error", msg: "webhook.fanout-failed", fields: { operation: "audit" } }]);
+  });
+
+  it("returns ignored-event without touching S3 for an event with no consumer", async () => {
+    const w = world();
+    const put = vi.spyOn(w.store, "putIfAbsent");
+    const r = await w.h(event("private-event", {}, "private-delivery"));
+    expect(r.statusCode).toBe(202);
+    expect(JSON.parse(r.body)).toEqual({ outcome: "ignored-event" });
+    expect(put).not.toHaveBeenCalled();
+    expect(w.store.objects.size).toBe(0);
+    // A non-allowlisted header (hyphenated) is omitted from the log line.
+    expect(w.logs).toStrictEqual([{ level: "info", msg: "webhook", fields: { outcome: "ignored-event", routes: undefined } }]);
   });
 
   it("413 before reading secrets for oversized bodies", async () => {
@@ -269,7 +284,7 @@ describe("webhook-ingest main", () => {
     expect(w.invoker.calls.filter((c) => c.name === env.MERGE_QUEUE_FUNCTION_NAME)).toEqual([]);
     // Hygiene ignores check_run events on entry, so webhook-ingest skips invoking it for check_run.
     expect(w.invoker.calls.filter((c) => c.name === env.HYGIENE_FUNCTION_NAME)).toHaveLength(0);
-    // The audit record remains intact.
+    // The train wake-up route still consumes these events, so the audit record remains intact.
     expect(w.store.objects.has("audit-bucket/audit/d-gate-failed")).toBe(true);
     expect(w.store.objects.has("audit-bucket/audit/d-gate-group")).toBe(true);
   });
@@ -286,8 +301,8 @@ describe("webhook-ingest main", () => {
     expect(w.queue.json(env.JOB_QUEUE_URL)).toHaveLength(1);
   });
 
-  it.each(["in_progress", "completed"])("forwards the merge group run identity to hygiene on workflow_run.%s", async (action) => {
-    const w = world();
+  it.each(["in_progress", "completed"])("forwards the merge group run identity to hygiene on workflow_run.%s when VERIFY_MERGE_GROUP_CI is true", async (action) => {
+    const w = world(200, { VERIFY_MERGE_GROUP_CI: "true" });
     const run = {
       id: 17, workflow_id: 448495780, run_number: 20, run_attempt: 2, path: ".github/workflows/ci.yml",
       head_branch: `gh-readonly-queue/main/pr-12-${"a".repeat(40)}`, head_sha: "c".repeat(40),
@@ -296,6 +311,20 @@ describe("webhook-ingest main", () => {
     const r = await w.h(event("workflow_run", { action, repository, workflow_run: run }, "d-run-17"));
     expect(r.statusCode).toBe(202);
     expect(w.invoker.calls).toMatchObject([{ name: env.HYGIENE_FUNCTION_NAME, payload: { kind: `workflow_run.${action}`, workflow_run: run } }]);
+  });
+
+  it("ignores merge group workflow_run events when VERIFY_MERGE_GROUP_CI is unset", async () => {
+    const w = world();
+    const run = {
+      id: 17, workflow_id: 448495780, run_number: 20, run_attempt: 2, path: ".github/workflows/ci.yml",
+      head_branch: `gh-readonly-queue/main/pr-12-${"a".repeat(40)}`, head_sha: "c".repeat(40),
+      event: "merge_group", status: "completed", conclusion: "success",
+    };
+    const r = await w.h(event("workflow_run", { action: "completed", repository, workflow_run: run }, "d-run-17"));
+    expect(r.statusCode).toBe(202);
+    expect(JSON.parse(r.body)).toEqual({ outcome: "ignored-event" });
+    expect(w.invoker.calls).toEqual([]);
+    expect(w.store.objects.size).toBe(0);
   });
 
   it("invokes site-deployer for schedule and workflow_dispatch site runs on main, never for other triggers or branches", async () => {
@@ -322,10 +351,10 @@ describe("webhook-ingest main", () => {
     await w.h(event("pull_request", { ...pr("opened"), repository: { full_name: "evil/repo", default_branch: "main" } }, "d-foreign"));
     expect(w.invoker.calls).toEqual([]);
     expect(w.queue.json(env.JOB_QUEUE_URL)).toEqual([]);
-    const routes = ["hygiene", "api", "jobs", "orchestrator", "train"];
+    const routes = ["hygiene", "jobs", "orchestrator", "train"];
     expect(w.logs).toStrictEqual([
       ...routes.map((route) => ({ level: "warn", msg: "webhook.foreign-repo", fields: { route } })),
-      { level: "info", msg: "webhook", fields: { outcome: "accepted", routes } },
+      { level: "info", msg: "webhook", fields: { event: "pull_request", action: "opened", outcome: "accepted", routes } },
     ]);
   });
 
@@ -337,10 +366,10 @@ describe("webhook-ingest main", () => {
     expect(w.queue.json(env.JOB_QUEUE_URL)).toEqual([]);
     expect(w.queue.json(env.ORCHESTRATOR_QUEUE_URL)).toEqual([]);
     expect(w.queue.json(env.TRAIN_QUEUE_URL)).toEqual([]);
-    const routes = ["hygiene", "api", "jobs", "orchestrator", "train"];
+    const routes = ["hygiene", "jobs", "orchestrator", "train"];
     expect(w.logs).toStrictEqual([
       ...routes.map((route) => ({ level: "warn", msg: "webhook.missing-repo", fields: { route } })),
-      { level: "info", msg: "webhook", fields: { outcome: "accepted", routes } },
+      { level: "info", msg: "webhook", fields: { event: "pull_request", action: "opened", outcome: "accepted", routes } },
     ]);
 
     // installation / installation_repositories legitimately lack repository and are permitted on the `api` route.
@@ -359,8 +388,8 @@ describe("webhook-ingest main", () => {
     const r = await off.h(event("pull_request", pr("synchronize"), "d-train-2"));
     expect(r.statusCode).toBe(202);
     expect(off.queue.json(env.TRAIN_QUEUE_URL)).toEqual([]);
-    // Off is exactly the behaviour before the train existed: same routes, no extra dedup marker or log line.
-    expect(off.logs).toStrictEqual([{ level: "info", msg: "webhook", fields: { outcome: "accepted", routes: ["hygiene", "api", "jobs"] } }]);
+    // Off is exactly the behaviour before the train existed: the disabled route is dropped before any S3 write.
+    expect(off.logs).toStrictEqual([{ level: "info", msg: "webhook", fields: { event: "pull_request", action: "synchronize", outcome: "accepted", routes: ["hygiene", "jobs"] } }]);
     expect([...off.store.objects.keys()].filter((k) => k.includes("/route/train"))).toEqual([]);
   });
 
@@ -677,7 +706,7 @@ describe("webhook-ingest with disabled queues (no 502, every route still runs; A
 
   for (const st of settings) {
     for (const c of cases) {
-      it(`${st.name}: ${c.name} is 202, logs route-disabled at info, runs the other routes`, async () => {
+      it(`${st.name}: ${c.name} is 202 and drops disabled routes before any S3 or fan-out work`, async () => {
         const w = world(200, st.over);
         const r = await w.h(event(c.ev, c.payload, `d-case-${cases.indexOf(c)}-${settings.indexOf(st)}`));
         expect(r.statusCode, r.body).toBe(202);
@@ -689,9 +718,11 @@ describe("webhook-ingest with disabled queues (no 502, every route still runs; A
         const orchOn = !("ORCHESTRATOR_QUEUE_URL" in st.over);
         expect(w.queue.json(env.JOB_QUEUE_URL)).toHaveLength(jobsOn ? 1 : 0);
         expect(w.queue.json(env.ORCHESTRATOR_QUEUE_URL)).toHaveLength(c.orchestrator && orchOn ? 1 : 0);
-        const disabled = w.logs.filter((l) => l.msg === "webhook.route-disabled");
-        const want = [...(jobsOn ? [] : ["jobs"]), ...(c.orchestrator && !orchOn ? ["orchestrator"] : [])];
-        expect(disabled).toStrictEqual(want.map((route) => ({ level: "info", msg: "webhook.route-disabled", fields: { route } })));
+        expect(w.logs.filter((l) => l.msg === "webhook.route-disabled")).toEqual([]);
+        const logged = w.logs.find((l) => l.msg === "webhook");
+        const routes = logged?.fields?.routes as string[];
+        if (!jobsOn) expect(routes).not.toContain("jobs");
+        if (!orchOn) expect(routes).not.toContain("orchestrator");
       });
     }
   }
@@ -726,5 +757,116 @@ describe("webhook-ingest with disabled queues (no 502, every route still runs; A
     const r = await w.h(event("pull_request", pr("synchronize"), "d-bad-url"));
     expect(r.statusCode).toBe(502);
     expect(w.logs.some((l) => l.level === "error" && l.msg === "webhook.fanout-failed")).toBe(true);
+  });
+});
+
+// Workstream 2: noisy GitHub webhook classes are dropped inside ingest() before S3 lock/audit/dedup writes.
+describe("webhook-ingest early event filtering (zero S3 / fan-out for dead events)", () => {
+  function countingWorld(over: EnvOverrides = {}) {
+    const w = world(200, over);
+    const s3 = {
+      putIfAbsent: vi.spyOn(w.store, "putIfAbsent"),
+      get: vi.spyOn(w.store, "get"),
+      getVersioned: vi.spyOn(w.store, "getVersioned"),
+      putIfMatch: vi.spyOn(w.store, "putIfMatch"),
+      put: vi.spyOn(w.store, "put"),
+      delete: vi.spyOn(w.store, "delete"),
+      deleteIfMatch: vi.spyOn(w.store, "deleteIfMatch"),
+    };
+    const queueSend = vi.spyOn(w.queue, "send");
+    const invokeAsync = vi.spyOn(w.invoker, "invokeAsync");
+    const s3Calls = () => Object.values(s3).reduce((n, s) => n + s.mock.calls.length, 0);
+    return { ...w, s3, queueSend, invokeAsync, s3Calls };
+  }
+
+  const silentEvents: { name: string; ev: string; payload: unknown; over?: EnvOverrides; outcome?: string }[] = [
+    { name: "check_run.created", ev: "check_run", payload: { action: "created", repository, sender: { id: 1, login: "maint" }, check_run: { name: "ci", status: "queued", app: { slug: "github-actions" }, pull_requests: [{ number: 12 }] } } },
+    { name: "check_run.completed (skipped)", ev: "check_run", payload: { action: "completed", repository, sender: { id: 1, login: "maint" }, check_run: { name: "build", status: "completed", conclusion: "skipped", app: { slug: "github-actions" }, pull_requests: [{ number: 12 }] } } },
+    { name: "check_run.completed (success) non-gate", ev: "check_run", payload: { action: "completed", repository, sender: { id: 1, login: "maint" }, check_run: { name: "ci", status: "completed", conclusion: "success", app: { slug: "github-actions" }, pull_requests: [{ number: 12 }] } } },
+    { name: "check_suite from bot or default branch", ev: "check_suite", payload: { action: "completed", repository, sender: { id: 1, login: "maint" }, check_suite: { app: { slug: "shrincs-review-bot" }, conclusion: "success", head_branch: "main", pull_requests: [{ number: 12 }] } } },
+    { name: "workflow_run non-site with VERIFY_MERGE_GROUP_CI unset", ev: "workflow_run", payload: { action: "completed", repository, sender: { id: 1, login: "maint" }, workflow_run: { id: 5, path: ".github/workflows/ci.yml", head_branch: "main", head_sha: "a".repeat(40), event: "push", status: "completed", conclusion: "success" } } },
+    { name: "bot pull_request_review.submitted (commented)", ev: "pull_request_review", payload: { action: "submitted", repository, sender: { id: 1, login: "shrincs-review-bot[bot]" }, review: { state: "commented", user: { id: 1, login: "shrincs-review-bot[bot]" } }, pull_request: { number: 12 } }, outcome: "ignored-bot-review" },
+    { name: "non-default push", ev: "push", payload: { repository, sender: { id: 1, login: "maint" }, ref: "refs/heads/feature", before: "0".repeat(40), after: "b".repeat(40) } },
+    { name: "event whose only route is a disabled queue", ev: "check_run", payload: { action: "completed", repository, sender: { id: 1, login: "maint" }, check_run: { name: "ci-merge-group", status: "completed", conclusion: "failure", app: { slug: "github-actions" }, pull_requests: [] } }, over: { TRAIN_QUEUE_URL: "disabled" } },
+  ];
+
+  for (const [index, c] of silentEvents.entries()) {
+    it(`drops ${c.name} with zero S3, Lambda or SQS calls`, async () => {
+      const w = countingWorld(c.over);
+      const r = await w.h(event(c.ev, c.payload, `d-zero-${index}`));
+      expect(r.statusCode, r.body).toBe(202);
+      expect(JSON.parse(r.body).outcome).toBe(c.outcome ?? "ignored-event");
+      expect(w.s3Calls()).toBe(0);
+      expect(w.queueSend).not.toHaveBeenCalled();
+      expect(w.invokeAsync).not.toHaveBeenCalled();
+      expect(w.queue.queues.size).toBe(0);
+      expect(w.invoker.calls).toEqual([]);
+      expect(w.store.objects.size).toBe(0);
+    });
+  }
+
+  it("the ci-merge-group check_run does route to the train queue (and audit) when the train queue is enabled", async () => {
+    const w = countingWorld();
+    const r = await w.h(event("check_run", { action: "completed", repository, sender: { id: 1, login: "maint" }, check_run: { name: "ci-merge-group", status: "completed", conclusion: "failure", app: { slug: "github-actions" }, pull_requests: [] } }, "d-train-only"));
+    expect(JSON.parse(r.body)).toEqual({ outcome: "accepted" });
+    expect(w.store.objects.has("audit-bucket/audit/d-train-only")).toBe(true);
+    expect(w.queue.json(env.TRAIN_QUEUE_URL)).toHaveLength(1);
+  });
+
+  it("still routes and audits a failed record-pr check_run to hygiene (and train)", async () => {
+    const w = countingWorld();
+    const payload = { action: "completed", repository, sender: { id: 1, login: "maint" }, check_run: { name: "record-pr", head_sha: "c".repeat(40), status: "completed", conclusion: "failure", app: { slug: "github-actions" }, pull_requests: [{ number: 12 }] } };
+    const r = await w.h(event("check_run", payload, "d-record-pr-fail"));
+    expect(JSON.parse(r.body)).toEqual({ outcome: "accepted" });
+    expect(w.invoker.calls).toMatchObject([{ name: env.HYGIENE_FUNCTION_NAME, payload: { kind: "check_run.completed", check: { name: "record-pr", conclusion: "failure", pull_requests: [12] } } }]);
+    expect(w.store.objects.has("audit-bucket/audit/d-record-pr-fail")).toBe(true);
+    expect(w.queue.json(env.TRAIN_QUEUE_URL)).toHaveLength(1);
+  });
+
+  it("still routes and audits a passing shrincs-gate check_run to merge-queue", async () => {
+    const w = countingWorld();
+    const payload = { action: "completed", repository, sender: { id: 1, login: "maint" }, check_run: { name: "shrincs-gate", head_sha: "c".repeat(40), status: "completed", conclusion: "success", external_id: "pr:603", app: { slug: "shrincs-review-bot" }, pull_requests: [] } };
+    const r = await w.h(event("check_run", payload, "d-gate-pass"));
+    expect(JSON.parse(r.body)).toEqual({ outcome: "accepted" });
+    expect(w.invoker.calls).toMatchObject([{ name: env.MERGE_QUEUE_FUNCTION_NAME, payload: { kind: "check_run.completed", check: { name: "shrincs-gate", conclusion: "success", external_id: "pr:603" } } }]);
+    expect(w.store.objects.has("audit-bucket/audit/d-gate-pass")).toBe(true);
+  });
+
+  it("still routes and audits a passing site.yml workflow_run to site-deployer", async () => {
+    const w = countingWorld();
+    const run = { id: 99, path: ".github/workflows/site.yml", head_branch: "main", head_sha: "d".repeat(40), event: "push", status: "completed", conclusion: "success" };
+    const r = await w.h(event("workflow_run", { action: "completed", repository, workflow_run: run }, "d-site-pass"));
+    expect(JSON.parse(r.body)).toEqual({ outcome: "accepted" });
+    expect(w.invoker.calls).toMatchObject([{ name: env.SITE_DEPLOYER_FUNCTION_NAME, payload: { kind: "workflow_run.completed", workflow_run: { id: 99 } } }]);
+    expect(w.store.objects.has("audit-bucket/audit/d-site-pass")).toBe(true);
+  });
+
+  it("still routes and audits a human commented pull_request_review.submitted to hygiene only", async () => {
+    const w = countingWorld();
+    const payload = { action: "submitted", repository, sender: { id: 7, login: "alice" }, review: { state: "commented", user: { id: 7, login: "alice" } }, pull_request: { number: 12 } };
+    const r = await w.h(event("pull_request_review", payload, "d-human-comment"));
+    expect(JSON.parse(r.body)).toEqual({ outcome: "accepted" });
+    expect(w.logs.find((l) => l.msg === "webhook")?.fields?.routes).toEqual(["hygiene"]);
+    expect(w.invoker.calls).toMatchObject([{ name: env.HYGIENE_FUNCTION_NAME, payload: { kind: "pull_request_review.submitted", review: { state: "commented" } } }]);
+    expect(w.store.objects.has("audit-bucket/audit/d-human-comment")).toBe(true);
+    expect(w.queue.queues.size).toBe(0);
+  });
+
+  it("still routes and audits pull_request.opened and pull_request.closed identically", async () => {
+    const w = countingWorld();
+    const opened = await w.h(event("pull_request", pr("opened"), "d-pr-open"));
+    expect(JSON.parse(opened.body)).toEqual({ outcome: "accepted" });
+    expect(w.logs.find((l) => l.msg === "webhook")?.fields?.routes).toEqual(["hygiene", "jobs", "orchestrator", "train"]);
+    expect(w.store.objects.has("audit-bucket/audit/d-pr-open")).toBe(true);
+    expect(w.invoker.calls.map((c) => c.name)).toEqual([env.HYGIENE_FUNCTION_NAME]);
+    expect(w.queue.json(env.JOB_QUEUE_URL)).toHaveLength(1);
+    expect(w.queue.json(env.ORCHESTRATOR_QUEUE_URL)).toHaveLength(1);
+
+    const closed = await w.h(event("pull_request", pr("closed", { merged: true }), "d-pr-close"));
+    expect(JSON.parse(closed.body)).toEqual({ outcome: "accepted" });
+    expect(w.logs.filter((l) => l.msg === "webhook").at(-1)?.fields?.routes).toEqual(["hygiene", "api", "orchestrator", "train"]);
+    expect(w.store.objects.has("audit-bucket/audit/d-pr-close")).toBe(true);
+    expect(w.received.at(-1)?.body).toMatchObject({ type: "pr.merged", pr: 12 });
+    expect(w.invoker.calls.map((c) => c.name)).toEqual([env.HYGIENE_FUNCTION_NAME, env.HYGIENE_FUNCTION_NAME]);
   });
 });

@@ -44,14 +44,14 @@ describe("resolveMergeResult", () => {
 
   it("returns the test merge commit when it merges this head, whichever base commit GitHub built it on", async () => {
     const older = gh([{ mergeable: true, merge_commit_sha: MERGE }], ["9".repeat(40), HEAD]);
-    expect(await resolveMergeResult(older.client, 5, HEAD, { sleep: older.sleep })).toEqual({ state: "merged", sha: MERGE });
+    expect(await resolveMergeResult(older.client, 5, HEAD, { sleep: older.sleep })).toEqual({ state: "merged", sha: MERGE, baseSha: "9".repeat(40) });
     const g = gh([{ mergeable: true, merge_commit_sha: MERGE }]);
-    expect(await resolveMergeResult(g.client, 5, HEAD, { sleep: g.sleep })).toEqual({ state: "merged", sha: MERGE });
+    expect(await resolveMergeResult(g.client, 5, HEAD, { sleep: g.sleep })).toEqual({ state: "merged", sha: MERGE, baseSha: BASE });
     expect(g.calls).toEqual({ pr: 1, sleeps: [] });
   });
   it("reads the PR again while the merge is unknown, and gives up after the configured attempts", async () => {
     const later = gh([{ mergeable: null }, { mergeable: true, merge_commit_sha: MERGE }]);
-    expect(await resolveMergeResult(later.client, 5, HEAD, { sleep: later.sleep, delayMs: 7 })).toEqual({ state: "merged", sha: MERGE });
+    expect(await resolveMergeResult(later.client, 5, HEAD, { sleep: later.sleep, delayMs: 7 })).toEqual({ state: "merged", sha: MERGE, baseSha: BASE });
     expect(later.calls).toEqual({ pr: 2, sleeps: [7] });
     const never = gh([{ mergeable: null, merge_commit_sha: MERGE }]);
     await expect(resolveMergeResult(never.client, 5, HEAD, { sleep: never.sleep, attempts: 3 })).rejects.toBeInstanceOf(MergeResultPendingError);

@@ -118,8 +118,16 @@ export interface HygieneDeps {
    * `validate` on the merged tree, restricted to changed paths (plus tree-wide follow-up rules). The merged tree is
    * `mergeGroupSha` for a merge group, else the PR's current test merge; it throws while GitHub has none yet.
    * `tiers` carries live effective tiers from the Task API so computed T2/T3 authors pass OQ-15 (issue 2890).
+   * `overlay` carries all PR-affected paths (including deletions and rename sources) and completeness so base-tree
+   * overlays never validate against stale deleted/renamed files.
    */
-  validateTree(pr: PrDetails, paths: string[], mergeGroupSha?: string, tiers?: ReadonlyMap<number, Tier>): Promise<Issue[]>;
+  validateTree(
+    pr: PrDetails,
+    paths: string[],
+    mergeGroupSha?: string,
+    tiers?: ReadonlyMap<number, Tier>,
+    overlay?: { overlayPaths?: string[]; filesIncomplete?: boolean },
+  ): Promise<Issue[]>;
   repoUrl: string; // https://github.com/<CONTENT_REPO>, from configuration (ADR 0001)
   /** Clock for the re-evaluation deadline (tests); defaults to Date.now. */
   nowMs?: () => number;
@@ -410,12 +418,14 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
   // Wait for the lease read even if tree resolution fails: no retry should outlive this evaluation.
   const needsHolderIds = parsedBranch?.kind === "proposal" && deps.api.heldIds !== undefined
     && unreservedRecordIds(files, contents, new Set()).length > 0;
+  const filesIncomplete = pr.changed_files === undefined || files.length < pr.changed_files;
+  const overlayPaths = [...new Set(files.flatMap((f) => (f.previous ? [f.path, f.previous] : [f.path])))];
   const [lease, held, tree] = yield* Effect.all([
     verify(deps, pr, contents),
     needsHolderIds
       ? Effect.result(port(() => deps.api.heldIds!(pr.author_id)))
       : Effect.succeed(undefined),
-    Effect.result(port(() => deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers))),
+    Effect.result(port(() => deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers, { overlayPaths, filesIncomplete }))),
   ], { concurrency: 3 });
   if (Result.isFailure(tree)) return yield* Effect.fail(tree.failure);
   const treeIssues = tree.success;
@@ -434,7 +444,7 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
   const decision = evaluateGate({
     event,
     pr: { number, head_sha: pr.head_sha, branch: pr.head_ref, title: pr.title, body, author_id: pr.author_id, author_login: pr.author_login, draft: pr.draft },
-    commits, files, filesIncomplete: pr.changed_files === undefined || files.length < pr.changed_files,
+    commits, files, filesIncomplete,
     contents, ...(baseContents ? { baseContents } : {}), ...(bugCreditsBase !== undefined ? { bugCreditsBase } : {}), ...(amendmentBase ? { amendmentBase } : {}), form: parsePrForm(body), author: { ...author, maintainer, unverified: authorUnverified || heldIdsUnverified }, lease,
     ...(holderReservedIds !== undefined ? { holder_reserved_ids: holderReservedIds } : {}),
     approvals, treeIssues,
@@ -507,7 +517,17 @@ export interface HygieneResult {
   closed: number[];
   intake: string[];
   /** `queue-tip` skips only check publication; PR moderation still runs. */
-  skipped?: "base-missing" | "queue-tip" | "inactive-group" | "check-event";
+  skipped?:
+    | "base-missing"
+    | "queue-tip"
+    | "inactive-group"
+    | "check-event"
+    | "merge-pending"
+    | "head-changed"
+    | "rate-limited"
+    | "budget-exhausted"
+    | "diff-timeout"
+    | "github-5xx";
   merge_group?: "pending" | "success" | "failure";
   reason?: string;
 }
@@ -628,7 +648,7 @@ export const handleHygieneEffect = Effect.fnUntraced(function* (event: Normalize
     // One check run on the synthetic merge-group SHA: success only when every PR in the batch passes.
     const groupSha = event.merge_group.head_sha;
     const nums = yield* port(() => deps.github.prsForMergeGroup(groupSha));
-    const decisions = yield* Effect.forEach(nums, n => evaluatePrEffect(deps, "merge_group", n, groupSha), { concurrency: "unbounded" });
+    const decisions = yield* Effect.forEach(nums, n => evaluatePrEffect(deps, "merge_group", n, groupSha), { concurrency: 3 });
     // A green gate that still carries a wait reason (an unreachable lease or author lookup) must never pass a merge
     // group: holding the check keeps the group from merging until verification recovers.
     const failing = decisions.filter((x) => !gatePassedCleanly(x.decision));

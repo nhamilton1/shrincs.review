@@ -1,10 +1,13 @@
 // Lambda entrypoint for `webhook-ingest` (function URL; 03 §2.3 D "Webhook flow", ADR 5024).
-// 1 MiB cap before any work → X-Hub-Signature-256 (constant time) → bot label-loop drop → S3 conditional put on
-// `audit/<delivery>` (write-once raw payload) → body-hash dedup with per-route completion under `dedup/` (ADR 5026) → fan-out:
+// 1 MiB cap before any work → X-Hub-Signature-256 (constant time) → bot label-loop/review drop → route filter
+// (the pure table in core.ts). Events with no route to an enabled consumer return immediately with zero S3 calls.
+// Otherwise: S3 conditional put on `audit/<delivery>` (write-once raw payload) → body-hash dedup with per-route
+// completion under `dedup/` (ADR 5026) → fan-out:
 //   jobs → SQS JOB_QUEUE_URL; api → POST /internal/events (HMAC, delivery = X-GitHub-Delivery);
 //   hygiene / merge-queue / site-deployer → async Lambda invoke; orchestrator → SQS ORCHESTRATOR_QUEUE_URL;
 //   train → SQS TRAIN_QUEUE_URL (merge-train host, ADR 5098).
-// A queue set to `disabled` is a logged no-op route (`webhook.route-disabled`), not a failure.
+// A queue set to `disabled` is dropped from the route list before any S3 write (the legacy send-time no-op remains
+// as a fallback when ingest is called without `disabledRoutes`).
 // When a route fails, 502 is returned and the lock released; a redelivery (byte-identical body) re-runs only the routes
 // without a completion marker. A Lambda timeout leaves a lock that expires after DEDUP_LOCK_TTL_SECONDS.
 import { CachedSecretStore } from "../lib/aws/secrets.ts";
@@ -22,7 +25,7 @@ export const REQUIRED_ENV = [
   "WEBHOOK_SECRET_ARN", "AUDIT_BUCKET", "JOB_QUEUE_URL", "ORCHESTRATOR_QUEUE_URL", "TRAIN_QUEUE_URL", "HYGIENE_FUNCTION_NAME", "MERGE_QUEUE_FUNCTION_NAME",
   "SITE_DEPLOYER_FUNCTION_NAME", "TASK_API_BASE", "INTERNAL_HMAC_SECRET_ARN", "CONTENT_REPO", "PLATFORM_REPO", "AWS_REGION",
 ] as const;
-export const OPTIONAL_ENV = ["SITE_WORKFLOW_PATH", "BOT_SENDER_IDS", "BOT_SENDER_LOGINS", "MAX_BODY_BYTES", "DEDUP_LOCK_TTL_SECONDS"] as const;
+export const OPTIONAL_ENV = ["SITE_WORKFLOW_PATH", "BOT_SENDER_IDS", "BOT_SENDER_LOGINS", "MAX_BODY_BYTES", "DEDUP_LOCK_TTL_SECONDS", "VERIFY_MERGE_GROUP_CI"] as const;
 export const DEFAULT_SITE_WORKFLOW = ".github/workflows/site.yml";
 
 export type WebhookConfig = Record<(typeof REQUIRED_ENV)[number], string> & Partial<Record<(typeof OPTIONAL_ENV)[number], string>>;
@@ -66,6 +69,11 @@ export interface FunctionUrlResult {
 
 const reply = (statusCode: number, outcome: string): FunctionUrlResult => ({ statusCode, headers: { "content-type": "application/json" }, body: JSON.stringify({ outcome }) });
 
+/** Safe for logs: only short lowercase identifiers; unsigned headers never reach the log verbatim. */
+function logToken(v: unknown): string | undefined {
+  return typeof v === "string" && /^[a-z0-9_]{1,40}$/.test(v) ? v : undefined;
+}
+
 export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
   const log = ports.logger ?? makeLogger({ fn: "webhook-ingest" });
   const api = new TaskApiClient({ base: cfg.TASK_API_BASE, secret: () => ports.secrets.getString(cfg.INTERNAL_HMAC_SECRET_ARN), fetch: ports.fetch, sleep: ports.sleep, now: ports.now });
@@ -77,6 +85,16 @@ export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
   const maxBodyBytes = intEnv(cfg.MAX_BODY_BYTES, MAX_BODY_BYTES, 1024, 10 * 1024 * 1024);
   const lockTtlMs = intEnv(cfg.DEDUP_LOCK_TTL_SECONDS, 120, 31, 3600) * 1000;
   const nowMs = () => (ports.now ? ports.now().getTime() : Date.now());
+  const disabledRoutes = new Set<Route>();
+  if (isDisabledQueue(cfg.JOB_QUEUE_URL)) disabledRoutes.add("jobs");
+  if (isDisabledQueue(cfg.ORCHESTRATOR_QUEUE_URL)) disabledRoutes.add("orchestrator");
+  if (isDisabledQueue(cfg.TRAIN_QUEUE_URL)) disabledRoutes.add("train");
+  const sideRoutes = {
+    siteWorkflowPath: cfg.SITE_WORKFLOW_PATH ?? DEFAULT_SITE_WORKFLOW,
+    platformRepo: cfg.PLATFORM_REPO,
+    train: !isDisabledQueue(cfg.TRAIN_QUEUE_URL),
+    verifyMergeGroupCi: cfg.VERIFY_MERGE_GROUP_CI === "true",
+  };
 
   async function send(route: Route, ev: NormalizedEvent): Promise<void> {
     const msg = JSON.stringify(ev);
@@ -98,14 +116,17 @@ export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
         return;
       }
       case "hygiene":
-        // Hygiene processes pull_request, pull_request_review, merge_group, workflow_run, issues.(opened|edited|reopened),
-        // and comment/discussion events for real-time spam-guard; drop noisy check_run/check_suite events here.
+        // Hygiene processes pull_request, pull_request_review, merge_group, workflow_run,
+        // issues.(opened|edited|reopened), failed record-pr check_runs, and comment/discussion events for
+        // real-time spam-guard; drop noisy check_run/check_suite events here.
         if (
           !/^(pull_request|pull_request_review|merge_group|workflow_run)\./.test(ev.kind) &&
           !(ev.issue && /^issues\.(?:opened|edited|reopened)$/.test(ev.kind)) &&
           !(ev.issue_comment && /^issue_comment\.(?:created|edited)$/.test(ev.kind)) &&
           !(ev.pull_request_review_comment && /^pull_request_review_comment\.(?:created|edited)$/.test(ev.kind)) &&
-          !(ev.discussion && /^(?:discussion|discussion_comment)\.(?:created|edited)$/.test(ev.kind))
+          !(ev.discussion && /^(?:discussion|discussion_comment)\.(?:created|edited)$/.test(ev.kind)) &&
+          !(ev.kind === "check_run.completed" && ev.check?.name === "record-pr" && ev.check.conclusion === "failure" &&
+            ev.check.app_slug === "github-actions" && ev.check.pull_requests.length > 0)
         ) return;
         await ports.invoker.invokeAsync(cfg.HYGIENE_FUNCTION_NAME, ev);
         return;
@@ -127,13 +148,13 @@ export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
     for (const [k, v] of Object.entries(event.headers ?? {})) headers[k.toLowerCase()] = v;
 
     const webhookSecret = await ports.secrets.getString(cfg.WEBHOOK_SECRET_ARN);
-    const dedup = new S3Dedup(ports.store, cfg.AUDIT_BUCKET, lockTtlMs, nowMs);
     let failure: FanoutFailure | undefined;
     try {
       const r = await ingest({ headers, body }, {
         webhookSecret,
-        sideRoutes: { siteWorkflowPath: cfg.SITE_WORKFLOW_PATH ?? DEFAULT_SITE_WORKFLOW, platformRepo: cfg.PLATFORM_REPO, train: !isDisabledQueue(cfg.TRAIN_QUEUE_URL) },
-        dedup,
+        sideRoutes,
+        dedup: new S3Dedup(ports.store, cfg.AUDIT_BUCKET, lockTtlMs, nowMs),
+        disabledRoutes,
         logger: log,
         onFanoutFailure: (detail) => { failure = detail; },
         botSenderIds,
@@ -154,8 +175,24 @@ export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
           await send(route, ev);
         },
       });
-      // The signature covers neither header. Only log internal classifications, including the bad-signature alarm marker.
-      log.info("webhook", { outcome: r.outcome, routes: r.routes });
+      // The signature covers neither header. Only log internal classifications and allowlisted event/action tokens,
+      // including the bad-signature alarm marker. Avoid parsing unauthenticated/invalid bodies.
+      const event = logToken(headers["x-github-event"]);
+      let action: string | undefined;
+      if (r.outcome !== "bad-signature" && r.outcome !== "too-large" && r.outcome !== "bad-request") {
+        try {
+          const parsed: unknown = JSON.parse(body);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) action = logToken((parsed as { action?: unknown }).action);
+        } catch {
+          action = undefined;
+        }
+      }
+      log.info("webhook", {
+        ...(event ? { event } : {}),
+        ...(action ? { action } : {}),
+        outcome: r.outcome,
+        routes: r.routes,
+      });
       return reply(r.status, r.outcome);
     } catch {
       log.error("webhook.fanout-failed", failure ?? { operation: "ingest" });

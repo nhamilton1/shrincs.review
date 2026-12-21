@@ -754,7 +754,7 @@ describe("hygiene with verified merge group CI", () => {
 
     state.reviewState = "DISMISSED";
     state.rejectNextGroupFailure = true;
-    await expect(h(edit)).rejects.toMatchObject({ status: 503 });
+    await expect(h(edit)).resolves.toMatchObject({ skipped: "github-5xx" });
     expect(groupChecks()).toMatchObject([{ conclusion: "success" }]);
 
     state.reviewState = "APPROVED";
@@ -796,7 +796,7 @@ describe("hygiene with verified merge group CI", () => {
         await expect(h(completion)).rejects.toThrow("Connection reset after success PATCH");
       } else if (timing === "during PATCH with rejected correction") {
         state.rejectCorrection = true;
-        await expect(h(completion)).rejects.toMatchObject({ status: 503 });
+        await expect(h(completion)).resolves.toMatchObject({ skipped: "github-5xx" });
         expect(checks[0]!.conclusion).toBe("success");
         state.rejectCorrection = false;
         state.reviewState = "APPROVED";
@@ -1219,9 +1219,9 @@ None.
     it.each([
       ["GitHub has not computed it", { mergeable: [{ mergeable: null, merge_commit_sha: null }] }],
       ["the test merge is of an older head", { mergeParents: [MAIN, "9".repeat(40)] }],
-    ])("posts nothing and fails the invocation (so it is retried) when %s", async (_why, o) => {
+    ])("posts nothing and cleanly acknowledges (no retry) when %s", async (_why, o) => {
       const s = setup(true, { extra: [own], ...o });
-      await expect(s.h(prEvent())).rejects.toThrow("hygiene: merge result of PR 5 not yet available");
+      await expect(s.h(prEvent())).resolves.toMatchObject({ skipped: "merge-pending" });
       expect(s.gh.checks).toEqual([]);
       expect(s.gh.closed).toEqual([]);
       expect(s.api.events).toEqual([]);

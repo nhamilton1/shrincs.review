@@ -12,7 +12,7 @@ import { S3ObjectStore } from "../lib/aws/s3.ts";
 import { CachedSecretStore } from "../lib/aws/secrets.ts";
 import { BrokerTokenSource } from "../lib/broker-client.ts";
 import { DEFAULT_REPO, intEnv, makeLogger, readEnv, type Logger } from "../lib/env.ts";
-import { BaseBranchMissingError, GitHubClient } from "../lib/github.ts";
+import { BaseBranchMissingError, BudgetExhaustedError, GitHubClient, GitHubError } from "../lib/github.ts";
 import { HttpPortFailure, runHttpClient } from "../lib/http-attempt.ts";
 import type { FetchLike, FunctionInvoker, SecretStore, TokenSource } from "../lib/ports.ts";
 import { TaskApiClient } from "../lib/task-api.ts";
@@ -26,6 +26,8 @@ import {
   TreeValidation,
   TrustedConfigLoader,
   cleanupLeakedHygieneScratchDirs,
+  isGitHubRateLimitError,
+  MergeResultPendingError,
   makeGithubPort,
   makeTaskApiPort,
   validateMergeTreeEffect,
@@ -105,6 +107,29 @@ export type HygieneHandlerOutput = HygieneResult | TrainVerdictResult | { batchI
 const isSqs = (e: unknown): e is SqsEvent => !!e && typeof e === "object" && Array.isArray((e as SqsEvent).Records);
 const defaultTrustedLoad = TrustedConfigLoader.prototype.load;
 const defaultPeopleCacheGet = PeopleCache.prototype.get;
+
+/** Non-fatal errors acknowledged without Lambda retries; the 15-minute reconciler sweep is the recovery backstop. */
+export type TransientHygieneSkip =
+  | "merge-pending"
+  | "head-changed"
+  | "rate-limited"
+  | "budget-exhausted"
+  | "diff-timeout"
+  | "github-5xx";
+
+/** Classifies an error that should be cleanly acknowledged instead of failed (and retried twice by Lambda async invoke). */
+export function transientHygieneSkipReason(error: unknown): TransientHygieneSkip | undefined {
+  const e = error instanceof HttpPortFailure ? error.cause : error;
+  if (e instanceof MergeResultPendingError || (e instanceof Error && e.name === "MergeResultPendingError")) return "merge-pending";
+  if (isGitHubRateLimitError(e)) return "rate-limited";
+  if (e instanceof BudgetExhaustedError) return "budget-exhausted";
+  if (e instanceof Error && e.message === "hygiene: PR head changed during evaluation") return "head-changed";
+  if (e instanceof GitHubError) {
+    if (e.status === 422 && /diff is taking too long/i.test(e.message)) return "diff-timeout";
+    if (e.status === 502 || e.status === 503 || e.status === 504) return "github-5xx";
+  }
+  return undefined;
+}
 
 /**
  * Effect-native hygiene Lambda handler factory. Dispatches directly to `TrustedConfigLoader.loadEffect`,
@@ -622,7 +647,8 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
 
   const runNormalizedEventEffect = Effect.fn("hygiene.handleNormalizedEvent")(
     function* (event: NormalizedEvent) {
-      cleanupLeakedHygieneScratchDirs(ports.scratchDir);
+      const keep = treeValidation.baseArchives.activeRoot ? new Set([treeValidation.baseArchives.activeRoot]) : undefined;
+      cleanupLeakedHygieneScratchDirs(ports.scratchDir, keep);
       const steps = times = new StepTimes();
       const { lookupApi: api, writeApi } = createTaskApiClients();
       const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
@@ -664,7 +690,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
               : undefined,
             github: makeGithubPort(gh, trees, trusted, event),
             api: makeTaskApiPort(api, gh, people, trusted, event, timedSleep, writeApi),
-            validateTree: (pr, paths, groupSha, authorTiers) => runHttpClient(Effect.gen(function* () {
+            validateTree: (pr, paths, groupSha, authorTiers, overlay) => runHttpClient(Effect.gen(function* () {
               // Snapshot tiers for every person (cached), then the author's live tier on top (issue 2890).
               const tiers = new Map<number, Tier>();
               // Without the snapshot everyone but the author gets the stricter T1 default (fails closed), visibly.
@@ -703,6 +729,8 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
                 tiers: tiers.size > 0 ? tiers : undefined,
                 designations: designations.size > 0 ? designations : undefined,
                 memo: treeValidation,
+                ...(overlay?.overlayPaths ? { overlayPaths: overlay.overlayPaths } : {}),
+                ...(overlay?.filesIncomplete ? { filesIncomplete: overlay.filesIncomplete } : {}),
               });
             })),
             repoUrl: `https://github.com/${cfg.CONTENT_REPO}`,
@@ -731,6 +759,21 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
             // cleanly avoids a FunctionError and two async retries per event. Nothing is labelled or closed.
             log.warn("hygiene.base-missing", { delivery: event.delivery, kind: event.kind, pr: event.pr?.number ?? null, branch: e.branch, status: e.status, github_calls: gh.used });
             return Effect.succeed({ evaluated: [], closed: [], intake: [], skipped: "base-missing" });
+          }
+          const transient = transientHygieneSkipReason(e);
+          if (transient) {
+            // Retrying the whole 10 GiB invocation twice only amplifies storms; the reconciler backstop catches up.
+            log.warn("hygiene.transient-skipped", {
+              delivery: event.delivery,
+              kind: event.kind,
+              pr: event.pr?.number ?? null,
+              skipped: transient,
+              ...(e instanceof GitHubError ? { status: e.status } : {}),
+              github_calls: gh.used,
+              step_ms: steps.report(),
+              calls_by: gh.callsBy,
+            });
+            return Effect.succeed({ evaluated: [], closed: [], intake: [], skipped: transient });
           }
           log.error("hygiene.failed", { delivery: event.delivery, kind: event.kind, error: e, github_calls: gh.used, step_ms: steps.report(), calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
           return Effect.fail(raw); // async invoke: Lambda retries, then the reconciler's sweep catches up (REQ-741)
@@ -772,6 +815,13 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
     if (/^check_(?:run|suite)\./.test(event.kind) && !isFailedRecordPrCheck) {
       return { evaluated: [], closed: [], intake: [], skipped: "check-event" };
     }
+    // These events change nothing the gate decides or handles; return before scratch cleanup and client setup.
+    if (event.merge_group && event.kind !== "merge_group.checks_requested") {
+      return { evaluated: [], closed: [], intake: [] };
+    }
+    if (event.workflow_run && !checkpoint) {
+      return { evaluated: [], closed: [], intake: [] };
+    }
     // Spam-guard fast path: pure CPU first (zero GitHub/broker/Task API calls on benign comments).
     const spamTarget = extractSpamTarget(event);
     if (spamTarget) {
@@ -781,6 +831,10 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
       }
       // Clean or alert-only `issues.(opened|edited)` falls through to manual Protocol 9.5 c labelling,
       // and clean `pull_request_review` falls through to PR gate re-evaluation.
+    }
+    // A plain comment review changes no approval; spam-guard above still ran for human comments first.
+    if (event.review && event.kind === "pull_request_review.submitted" && event.review.state.toLowerCase() === "commented") {
+      return { evaluated: [], closed: [], intake: [] };
     }
     // Queue notifications and unrelated webhooks must not trigger a cold policy reload.
     // Workflow and group events have their own checkpoint handling below.
