@@ -16,8 +16,10 @@ export const STATE_CONTENT_ENCODING = "gzip";
 
 /** Flush buffered NDJSON text into zlib every ~64 KiB so no giant JS string is ever allocated. */
 const ENCODE_FLUSH_CHARS = 64 * 1024;
-/** Maximum characters permitted in a single NDJSON line (guards against malformed newline-free streams). */
-const MAX_STATE_LINE_CHARS = 64 * 1024;
+/** Maximum characters permitted in a single NDJSON file entry line (guards against malformed newline-free streams). */
+const MAX_STATE_LINE_CHARS = 16 * 1024;
+/** Maximum characters permitted in the NDJSON header line (accommodates optional retired_assets map). */
+const MAX_STATE_HEADER_CHARS = 64 * 1024;
 /** Upper bound on entries accepted while decoding a state manifest. */
 const MAX_STATE_FILES = 2_000_000;
 
@@ -33,7 +35,7 @@ export interface DeployStateHeader {
   deployed_at?: string;
   signed_at?: string;
   file_count: number;
-  /** Retired hashed CSS/font assets retained in S3 for 24h: site-relative path -> retired_at ISO timestamp (ADR 0050). */
+  /** Retired hashed CSS/font assets retained in S3 for 7d: site-relative path -> retired_at ISO timestamp (ADR 0050). */
   retired_assets?: Record<string, string>;
 }
 
@@ -46,7 +48,7 @@ export interface DeployState {
   signed_at?: string;
   /** Site-relative path -> sha256 hex of what was uploaded. */
   files: ReadonlyMap<string, string>;
-  /** Retired hashed CSS/font assets awaiting 24h S3 deletion grace period: site-relative path -> retired_at ISO timestamp. */
+  /** Retired hashed CSS/font assets awaiting 7d S3 deletion grace period: site-relative path -> retired_at ISO timestamp. */
   retired_assets?: ReadonlyMap<string, string>;
 }
 
@@ -236,9 +238,11 @@ export async function decodeDeployStateNdjsonGz(input: Uint8Array | Readable): P
   let header: DeployStateHeader | undefined;
   let files: Map<string, string> | undefined;
 
+  const maxLineChars = () => (lineNum === 0 ? MAX_STATE_HEADER_CHARS : MAX_STATE_LINE_CHARS);
   const processLine = (line: string) => {
-    if (line.length > MAX_STATE_LINE_CHARS) {
-      throw new StateFormatError(`state.ndjson.gz line ${lineNum + 1} exceeds ${MAX_STATE_LINE_CHARS} chars`);
+    const cap = maxLineChars();
+    if (line.length > cap) {
+      throw new StateFormatError(`state.ndjson.gz line ${lineNum + 1} exceeds ${cap} chars`);
     }
     lineNum++;
     if (lineNum === 1) {
@@ -268,14 +272,16 @@ export async function decodeDeployStateNdjsonGz(input: Uint8Array | Readable): P
       let start = 0;
       let nl = text.indexOf("\n");
       if (nl === -1) {
-        if (carry.length + text.length > MAX_STATE_LINE_CHARS) {
-          throw new StateFormatError(`state.ndjson.gz line ${lineNum + 1} exceeds ${MAX_STATE_LINE_CHARS} chars`);
+        const cap = maxLineChars();
+        if (carry.length + text.length > cap) {
+          throw new StateFormatError(`state.ndjson.gz line ${lineNum + 1} exceeds ${cap} chars`);
         }
         carry += text;
         continue;
       }
-      if (carry.length + nl > MAX_STATE_LINE_CHARS) {
-        throw new StateFormatError(`state.ndjson.gz line ${lineNum + 1} exceeds ${MAX_STATE_LINE_CHARS} chars`);
+      const cap = maxLineChars();
+      if (carry.length + nl > cap) {
+        throw new StateFormatError(`state.ndjson.gz line ${lineNum + 1} exceeds ${cap} chars`);
       }
       processLine(carry + text.slice(0, nl));
       carry = "";

@@ -180,14 +180,12 @@ fn outside(env: &Env) -> Result<Outside, String> {
         Some("installation-token") => BrokerReporterMode::InstallationToken,
         Some(_) => return Err("invalid environment variable BROKER_REPORTER_MODE".into()),
     };
-    let ssr_assets_base = match base("SSR_ASSETS_BASE", false)? {
-        Some(b) => Some(b),
-        None if real && env.get("SSR_ASSETS_POLL").is_none_or(|v| v != "0") => {
-            env.get("SITE_ORIGIN")
-                .filter(|v| !v.is_empty())
-                .and_then(|v| Base::parse("SITE_ORIGIN", v, real, false).ok())
-        }
-        None => None,
+    let ssr_assets_base = if real && env.get("SSR_ASSETS_POLL").is_none_or(|v| v != "0") {
+        env.get("SITE_ORIGIN")
+            .filter(|v| !v.is_empty())
+            .and_then(|v| Base::parse("SITE_ORIGIN", v, real, false).ok())
+    } else {
+        None
     };
     Ok(Outside {
         github_api, github_downloads: base("GITHUB_DOWNLOAD_BASE", false)?, sign_in, lambda, broker, broker_reporter_mode, read_token: env.get("GITHUB_APP_READ_TOKEN").filter(|t| !t.is_empty()).cloned(), ssr_assets_base, proxy,
