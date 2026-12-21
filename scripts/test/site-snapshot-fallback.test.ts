@@ -45,11 +45,23 @@ function deps(responses: (string | Error)[]): ResolveDeps & { calls: string[]; s
 const input = (over: Partial<ResolveInput> = {}): ResolveInput => ({ url: URL_OK, allowEmpty: false, contentHasTasks: true, lastGood, ...over });
 
 describe("API_SNAPSHOT_URL shape", () => {
-  it("accepts the production URL and fails the 2026-12-12 typo", () => {
+  it("accepts the production URL and /api/v1/snapshot/site and fails the 2026-12-12 typo", () => {
     expect(snapshotUrlProblem(URL_OK)).toBeUndefined();
     expect(snapshotUrlProblem("https://staging.shrincs.review/api/v1/snapshot")).toBeUndefined();
+    expect(snapshotUrlProblem("https://shrincs.review/api/v1/snapshot/site")).toBeUndefined();
+    expect(snapshotUrlProblem("https://staging.shrincs.review/api/v1/snapshot/site")).toBeUndefined();
     expect(snapshotUrlProblem("https://shrincs.review/api/v1/snapshotClick")).toMatch(/must end in \/api\/v1\/snapshot/);
-    for (const bad of ["http://shrincs.review/api/v1/snapshot", "https://shrincs.review/api/v1/snapshot/", "https://shrincs.review/api/v1/snapshot?x=1", "https://shrincs.review/api/v1/status", "shrincs.review/api/v1/snapshot"]) {
+    for (const bad of [
+      "http://shrincs.review/api/v1/snapshot",
+      "http://shrincs.review/api/v1/snapshot/site",
+      "https://shrincs.review/api/v1/snapshot/",
+      "https://shrincs.review/api/v1/snapshot/site/",
+      "https://shrincs.review/api/v1/snapshot?x=1",
+      "https://shrincs.review/api/v1/snapshot/site?x=1",
+      "https://shrincs.review/api/v1/snapshot/other",
+      "https://shrincs.review/api/v1/status",
+      "shrincs.review/api/v1/snapshot",
+    ]) {
       expect(snapshotUrlProblem(bad), bad).toBeDefined();
     }
   });
@@ -113,6 +125,21 @@ describe("snapshot shape check", () => {
         "invalid mirror publication github_url",
       ]);
     }
+  });
+  it("handles 160,000 ledger entries without stack overflow when validating ledger_max_seq", () => {
+    const count = 160_000;
+    const ledger = Array.from({ length: count }, (_, i) => ({
+      seq: i + 1,
+      person: 9000001,
+      centipoints: 100,
+      event: "finding-accepted",
+      subject: `FND-${String(i + 1).padStart(6, "0")}`,
+      policy_version: "0.1.0",
+      at: "2026-12-10T12:00:00Z",
+    }));
+    const large = { ...fresh, ledger, ledger_entry_count: count, ledger_max_seq: count };
+    expect(snapshotProblems(large, ctx, now)).toEqual([]);
+    expect(snapshotProblems({ ...large, ledger_max_seq: count - 1 }, ctx, now)).toEqual(["ledger_max_seq does not match ledger"]);
   });
   it("finds task records in a content checkout", () => {
     const dir = mkdtempSync(join(tmpdir(), "content-"));

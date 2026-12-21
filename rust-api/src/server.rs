@@ -792,6 +792,7 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
     let content_sync = s.content_sync.as_ref().zip(fetcher).map(|(c, fetcher)| {
         let opts = ContentSyncOptions {
             state_dir: c.state_dir.clone(), fetcher, log: log.clone(), min_gap: c.min_gap, load: parts.load.clone(), validate: Some(c.validate.clone()), sha: c.boot.sha.clone(), date: c.boot.date.clone(),
+            tarball_limits: c.tarball_limits,
         };
         ContentSync::new(server.app.clone(), server.writer.clone(), opts)
     });

@@ -20,6 +20,7 @@ locals {
   # variance are edge-cached by CloudFront to collapse concurrent fetches.
   public_cached_api_paths = [
     "/api/v1/snapshot",
+    "/api/v1/snapshot/site",
     "/api/v1/status",
     "/api/v1/queue",
     "/api/v1/board",
@@ -28,11 +29,12 @@ locals {
     "/api/v1/designations",
     "/api/v1/guardrails",
   ]
-  # Large payloads: /api/v1/snapshot (~20 MB gzipped, ~213 MB raw), /api/v1/board (~8 MB raw) and
-  # /api/v1/designations (~10 MB raw). Pinned to a 60s edge TTL so the origin's 30s stale-rebuild floor
-  # and the 15s in-process cache for board/designations do not pull them from the API every few seconds.
+  # Large payloads: /api/v1/snapshot (~20 MB gzipped, ~213 MB raw), /api/v1/snapshot/site (compact site view),
+  # /api/v1/board (~8 MB raw) and /api/v1/designations (~10 MB raw). Pinned to a 60s edge TTL so the origin's 30s
+  # stale-rebuild floor and the 15s in-process cache for board/designations do not pull them from the API every few seconds.
   public_large_api_paths = [
     "/api/v1/snapshot",
+    "/api/v1/snapshot/site",
     "/api/v1/board",
     "/api/v1/designations",
   ]

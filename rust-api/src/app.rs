@@ -235,7 +235,7 @@ pub fn from_cache(app: &App, call: &mut Call) -> Res<Option<Reply>> {
     take_public(app, &app.content.read().policy, &app.secrets.read(), app.host.now(), c)?;
     c.charged = true;
     // These two do not use this cache.
-    if http::is_lease_detail_path(&c.path) || (c.path == SNAPSHOT_PATH && app.snapshots.get().is_some()) {
+    if http::is_lease_detail_path(&c.path) || (is_snapshot_path(&c.path) && app.snapshots.get().is_some()) {
         return Ok(None);
     }
     Ok(cached_reply(app, &public_cache_key(app, c), c).map(|r| finish(c, Ok(r))))
@@ -327,13 +327,18 @@ pub fn lane(app: &App, call: &Call) -> Lane {
         // Two tools write, for signed-in callers only.
         _ if is_mcp(call.route) => if !call.signed_in { Lane::Read } else if crate::mcp::tools::is_write_call(&raw.body) { Lane::Write } else { Lane::Try },
         // Built beside the requests, the snapshot takes its own connections.
-        _ if call.route.path == SNAPSHOT_PATH && app.snapshots.get().is_some() => Lane::Read,
+        _ if is_snapshot_path(call.route.path) && app.snapshots.get().is_some() => Lane::Read,
         Lane::Caller if raw.has("authorization") || raw.has("cookie") => Lane::Try,
         Lane::Caller => Lane::Read,
         lane => lane,
     }
 }
 const SNAPSHOT_PATH: &str = "/api/v1/snapshot";
+const SNAPSHOT_SITE_PATH: &str = "/api/v1/snapshot/site";
+
+fn is_snapshot_path(path: &str) -> bool {
+    matches!(path, SNAPSHOT_PATH | SNAPSHOT_SITE_PATH)
+}
 
 // ---- who is calling -----------------------------------------------------------------------------------------------
 
@@ -670,8 +675,9 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
     if http::is_lease_detail_path(&c.path) || (c.path == "/api/v1/leases" && c.query("mine") == Some("1")) {
         return handler(ctx, c);
     }
-    if c.path == SNAPSHOT_PATH && ctx.app.snapshots.get().is_some() {
-        let body = |s: &BuiltSnapshot| Ok(snapshot_service::reply(s, c.header("accept-encoding").as_deref(), c.header("if-none-match").as_deref(), ctx.now()));
+    if is_snapshot_path(&c.path) && ctx.app.snapshots.get().is_some() {
+        let view = if c.path == SNAPSHOT_SITE_PATH { snapshot_service::View::Site } else { snapshot_service::View::Full };
+        let body = |s: &BuiltSnapshot| Ok(snapshot_service::reply(s, view, c.header("accept-encoding").as_deref(), c.header("if-none-match").as_deref(), ctx.now()));
         let mut waited = c.again;
         loop {
             match SnapshotService::look(&ctx.app, waited) {
@@ -718,7 +724,7 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
     let gzip = if r.body.len() < GZIP_CACHE_MIN_BYTES { None } else { Some(snapshot_service::gzip(&r.body)?) };
     let etag = (r.status == 200).then(|| {
         if page_etag_path(&c.path) { Some(semantic_etag(r.body.as_ref())) }
-        else if c.path == SNAPSHOT_PATH { Some(etag_for(r.body.as_ref())) }
+        else if is_snapshot_path(&c.path) { Some(etag_for(r.body.as_ref())) }
         else { None }
     }).flatten();
     let r = CachedReply { status: r.status, body: r.body, gzip, etag };

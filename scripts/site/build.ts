@@ -13,16 +13,19 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   renameSync,
   rmSync,
   statSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { availableParallelism, tmpdir, totalmem } from "node:os";
 import { isAbsolute, join, parse, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadRepo } from "../../checker/src/loader.ts";
 import { computeAskMentionsIndex, writePreloadedRepo } from "../../site/src/lib/preload.ts";
+import { trimSnapshotForSite } from "../../site/src/lib/snapshot-trim.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
 const SITE_DIR = join(REPO_ROOT, "site");
@@ -138,6 +141,7 @@ function runAstroWorker(opts: {
   shardCount: number;
   heapMb: number;
   preloadedJson: string;
+  apiSnapshot?: string;
   children: Set<ChildProcess>;
 }): Promise<void> {
   return new Promise((done, fail) => {
@@ -147,6 +151,7 @@ function runAstroWorker(opts: {
       SHRINCS_PRELOADED_REPO_JSON: opts.preloadedJson,
       SITE_SHARD_COUNT: String(opts.shardCount),
       SITE_SHARD_INDEX: String(opts.shardIndex),
+      ...(opts.apiSnapshot ? { API_SNAPSHOT: opts.apiSnapshot } : {}),
     };
     // Prevent an outer NODE_OPTIONS=--max-old-space-size=12288 from multiplying across N parallel workers on 16 GB runners.
     delete env.NODE_OPTIONS;
@@ -207,6 +212,33 @@ async function main(): Promise<void> {
     writePreloadedRepo(preloadedJson, repo, { askMentionsIndex });
     const preloadSec = ((performance.now() - t0) / 1000).toFixed(2);
 
+    // Trim API_SNAPSHOT once under Bun (which handles >512 MiB strings cleanly) so Node 22 Astro worker
+    // shards never hit V8's 512 MiB string limit, without modifying the original snapshot file.
+    let workerApiSnapshot: string | undefined;
+    const rawSnapshotEnv = process.env.API_SNAPSHOT?.trim();
+    if (rawSnapshotEnv) {
+      const fromCwd = resolveFromCwd(rawSnapshotEnv, "");
+      const snapshotSrcPath = existsSync(fromCwd)
+        ? fromCwd
+        : !isAbsolute(rawSnapshotEnv) && existsSync(resolve(SITE_DIR, rawSnapshotEnv))
+          ? resolve(SITE_DIR, rawSnapshotEnv)
+          : fromCwd;
+      if (existsSync(snapshotSrcPath)) {
+        const rawText = readFileSync(snapshotSrcPath, "utf8");
+        const rawBytes = Buffer.byteLength(rawText, "utf8");
+        const trimmed = trimSnapshotForSite(JSON.parse(rawText) as unknown);
+        const trimmedText = JSON.stringify(trimmed);
+        const trimmedBytes = Buffer.byteLength(trimmedText, "utf8");
+        const trimmedPath = join(tmpDir, "api-snapshot-site.json");
+        writeFileSync(trimmedPath, trimmedText);
+        workerApiSnapshot = trimmedPath;
+        const MiB = 1024 * 1024;
+        console.log(
+          `[site-build] trimmed snapshot ${(rawBytes / MiB).toFixed(1)} MiB -> ${(trimmedBytes / MiB).toFixed(1)} MiB`,
+        );
+      }
+    }
+
     const totalRecords =
       repo.tasks.length +
       repo.graveyard.length +
@@ -259,6 +291,7 @@ async function main(): Promise<void> {
         shardCount,
         heapMb: k === 0 ? primaryHeapMb : workerHeapMb,
         preloadedJson,
+        apiSnapshot: workerApiSnapshot,
         children,
       }),
     );

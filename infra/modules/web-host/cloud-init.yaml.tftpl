@@ -85,7 +85,8 @@ write_files:
     content: ${jsonencode(check_no_ssh_script)}
   # Journal ALERT marker shipper: follows _SYSTEMD_UNIT=shrincs-api.service across restarts and ships ONLY the
   # sanitized marker strings watched by CloudWatch metric filters (ALERT api-worker-failed /
-  # ALERT api-shutdown-failed / ALERT auto-review-failed / ALERT auto-review-budget-exhausted) to CloudWatch Logs
+  # ALERT api-shutdown-failed / ALERT content-sync-failed / ALERT bug-report-record-failed /
+  # ALERT auto-review-failed / ALERT auto-review-budget-exhausted) to CloudWatch Logs
   # through the egress proxy, keeping all error details local (infra/host/README.md). Zero external packages required.
   - path: /usr/local/sbin/shrincs-alert-shipper
     owner: root:root
@@ -97,7 +98,7 @@ write_files:
       REGION = os.environ["AWS_REGION"]
       LOG_GROUP = os.environ["LOG_GROUP_NAME"]
       CURSOR_FILE = os.environ.get("CURSOR_FILE", "/var/lib/shrincs-alert-shipper/cursor")
-      ALERT_RE = re.compile(r"^ALERT (?P<marker>api-worker-failed|api-shutdown-failed|auto-review-failed|auto-review-budget-exhausted)(?:[ :]|$)")
+      ALERT_RE = re.compile(r"^ALERT (?P<marker>api-worker-failed|api-shutdown-failed|content-sync-failed|bug-report-record-failed|auto-review-failed|auto-review-budget-exhausted)(?:[ :]|$)")
       DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
       def imds_get(path, token):

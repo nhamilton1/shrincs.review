@@ -7,7 +7,7 @@
 //!   A feature that is asked for without its address stops the start.
 //! - **An address that is not on 127.0.0.1 needs `ALLOW_REAL_CLIENTS=1` too** (http_client.rs).
 use crate::{
-    autoreview::{AutoReviewLimits, auto_review_enabled}, aws::{KeySource, Keys}, checker::{loader::read_content, minisign::{MinisignKey, parse_keyring}}, contentsync::{Boot, Validate, boot_content_root, release_info},
+    autoreview::{AutoReviewLimits, auto_review_enabled}, aws::{KeySource, Keys}, checker::{loader::read_content, minisign::{MinisignKey, parse_keyring}}, contentsync::{Boot, TarballLimits, Validate, boot_content_root, release_info},
     context::{ApiConfig, ApiSecrets}, http_client::{Base, check_proxy}, issuefiler::{BrokerReporterMode, issue_filer_enabled}, js::{self, Ms},
 };
 use serde_json::{Value, json};
@@ -83,6 +83,7 @@ pub struct SyncSettings {
     pub validate: Validate,
     pub min_gap: Duration,
     pub interval_seconds: Option<f64>,
+    pub tarball_limits: TarballLimits,
 }
 
 pub struct AutoReview {
@@ -223,6 +224,7 @@ pub fn load_api_config(env: &Env, log: &dyn Fn(&str)) -> Result<Settings, String
             validate: Arc::new(move |root| { project.read(root)?; read_keyring(root).map(drop) }),
             min_gap: Duration::try_from_secs_f64(seconds(env, "CONTENT_SYNC_MIN_GAP_SECONDS")?.unwrap_or(300.0).max(0.0)).map_err(|_| "invalid environment variable CONTENT_SYNC_MIN_GAP_SECONDS")?,
             interval_seconds: seconds(env, "CONTENT_SYNC_INTERVAL_SECONDS")?,
+            tarball_limits: TarballLimits::from_env_lookup(|k| env.get(k).cloned()),
         })
     } else { None };
     let auto_review = match auto_review_enabled(&|k| env.get(k).cloned()) {

@@ -2,7 +2,7 @@
 mod common;
 use common::{Env, NOW, Temp};
 use shrincs_api::{
-    checker::{loader, policy::Policy}, context::App, db::{Db, Shared, open_db, open_reader}, js::{self, Utf8}, snapshot::build_snapshot, snapshot_build::{Beside, Kept, build}, tasks::import_repo, util::Res,
+    checker::{loader, policy::Policy}, context::App, db::{Db, Shared, open_db, open_reader}, js::{self, Utf8}, snapshot::{build_site_snapshot, build_snapshot}, snapshot_build::{Beside, Kept, build}, tasks::import_repo, util::Res,
 };
 use std::{io::Read, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
@@ -46,25 +46,30 @@ impl Setup {
     fn now(&self) -> i64 {
         self.env.clock.load(Ordering::SeqCst)
     }
-    /// The text, which the compressed form gives too.
-    fn build(&self, app: &Arc<App>, beside: &Beside, kept: &mut Kept) -> Res<Vec<u8>> {
-        let body = build(app, &|| Db::hold_reader(&self.reader), beside, kept, self.now(), &|| {})?.body;
-        let mut text = vec![];
-        flate2::read::GzDecoder::new(&*body.gzip).read_to_end(&mut text).unwrap();
-        assert!(*body.raw() == *text, "the compressed text is another one");
-        Ok(text)
+    /// The full and site texts, which the compressed forms give too.
+    fn build(&self, app: &Arc<App>, beside: &Beside, kept: &mut Kept) -> Res<(Vec<u8>, Vec<u8>)> {
+        let built = build(app, &|| Db::hold_reader(&self.reader), beside, kept, self.now(), &|| {})?;
+        let verify = |body: &shrincs_api::snapshot_build::Body| {
+            let mut text = vec![];
+            flate2::read::GzDecoder::new(&*body.gzip).read_to_end(&mut text).unwrap();
+            assert!(*body.raw() == *text, "the compressed text is another one");
+            text
+        };
+        Ok((verify(&built.body), verify(&built.site)))
     }
     /// Compares the next build with one from nothing on one thread, and with the JSON value.
     fn check(&self, kept: &mut Kept, what: &str) {
         let app = &self.env.app;
         // No mutations until check returns. Use an independent reader for the reference
         // while the incremental and from-scratch builders run in their usual order.
-        let (next, fresh, value) = std::thread::scope(|scope| {
+        let ((next, next_site), (fresh, fresh_site), (value, site_value)) = std::thread::scope(|scope| {
             let reference = &self.reference;
             let now = self.now();
             let expected = scope.spawn(move || {
                 let ctx = app.ctx(Db::hold_reader(reference)).deferring_throughput_audit(now);
-                js::stringify(&build_snapshot(&ctx, 500, false).unwrap()).into_utf8()
+                let full = js::stringify(&build_snapshot(&ctx, 500, false).unwrap()).into_utf8();
+                let site = js::stringify(&build_site_snapshot(&ctx, 500, false).unwrap()).into_utf8();
+                (full, site)
             });
             let next = self.build(app, &self.beside, kept).unwrap();
             let fresh = self.build(app, &Beside(vec![]), &mut Kept::default()).unwrap();
@@ -72,6 +77,10 @@ impl Setup {
         });
         same(&next, &value, what);
         same(&fresh, &value, &format!("{what}, from nothing"));
+        same(&next_site, &site_value, &format!("{what} (site)"));
+        same(&fresh_site, &site_value, &format!("{what} (site), from nothing"));
+        let parsed_site: serde_json::Value = serde_json::from_slice(&next_site).unwrap();
+        assert!(parsed_site.get("follow_ups").is_none());
     }
 }
 /// Each build draws its own boundaries for the envelopes.
@@ -220,7 +229,13 @@ fn every_change_is_seen() {
 fn runs_and_focus_labs() {
     let s = Setup::new();
     fill(&s);
-    let v: serde_json::Value = serde_json::from_slice(&s.build(&s.env.app, &s.beside, &mut Kept::default()).unwrap()).unwrap();
+    let (full, site) = s.build(&s.env.app, &s.beside, &mut Kept::default()).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&full).unwrap();
+    let sv: serde_json::Value = serde_json::from_slice(&site).unwrap();
+    assert_eq!(sv["execution_attestations"].as_array().unwrap().len(), 300);
+    assert!(sv["execution_attestations"][0].get("log_excerpt").is_none());
+    assert!(sv.get("follow_ups").is_none());
+    assert!(site.len() < full.len());
     assert_eq!(v["execution_attestations"].as_array().unwrap().len(), 300);
     let effects: std::collections::HashSet<&str> = v["designations"].as_array().unwrap().iter().filter(|d| d["object"].as_str().unwrap().starts_with("TVS-")).map(|d| d["effect"].as_str().unwrap()).collect();
     assert!(effects.len() > 1, "{effects:?}");
@@ -282,7 +297,7 @@ fn one_state_for_all_threads() {
         for round in 0.. {
             if round >= 60 && seen.len() > 30 { break }
             if round == 2000 { done.store(true, Ordering::SeqCst); panic!("only {} states", seen.len()) }
-            let text = s.build(&s.env.app, &s.beside, &mut kept).unwrap();
+            let (text, _site) = s.build(&s.env.app, &s.beside, &mut kept).unwrap();
             let v: serde_json::Value = serde_json::from_slice(&text).unwrap();
             let find = |section: &str, key: &str, id: serde_json::Value, field: &str| v[section].as_array().unwrap().iter().find(|x| x[key] == id).unwrap_or_else(|| panic!("{id}"))[field].as_str().unwrap_or("").to_owned();
             let all = [

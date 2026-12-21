@@ -647,8 +647,8 @@ pub fn task_summary_counts(ctx: &Ctx) -> Res<Object> {
     Ok(out)
 }
 
-/// What `read_task_summaries` gives, as JSON.
-pub fn write_task_summaries(ctx: &Ctx, out: &mut Rows) -> Res {
+/// What `read_task_summaries` gives, as JSON. When `site` is provided, also writes the compact site projection (omitting `flagged`).
+pub fn write_task_summaries(ctx: &Ctx, out: &mut Rows, mut site: Option<&mut Rows>) -> Res {
     let window = task_window(ctx).enabled;
     let paused = paused_scopes(ctx)?;
     let (occupancy, nobody) = (read_all_occupancy(ctx)?, Occupancy::default());
@@ -668,6 +668,7 @@ pub fn write_task_summaries(ctx: &Ctx, out: &mut Rows) -> Res {
             &live
         };
         let w = out.row(&id);
+        let start = w.len();
         w.push_str("{\"id\":");
         js::quote(&id, w);
         w.push_str(",\"state\":");
@@ -683,7 +684,10 @@ pub fn write_task_summaries(ctx: &Ctx, out: &mut Rows) -> Res {
             if i > 0 { w.push(',') }
             js::write(h, w);
         }
-        w.push_str(if r.get::<_, i64>(3)? == 1 { "],\"flagged\":true" } else { "],\"flagged\":false" });
+        w.push(']');
+        let before_flagged = w.len();
+        w.push_str(if r.get::<_, i64>(3)? == 1 { ",\"flagged\":true" } else { ",\"flagged\":false" });
+        let after_flagged = w.len();
         if r.get::<_, i64>(11)? == 1 {
             let t = TaskRow { kind: r.get(5)?, title: r.get(6)?, synthetic: 1, subject: r.get(12)?, ..Default::default() };
             let mut put = |key: &str, text: &str| { w.push_str(key); js::quote(text, w) };
@@ -707,6 +711,11 @@ pub fn write_task_summaries(ctx: &Ctx, out: &mut Rows) -> Res {
             }
         }
         w.push('}');
+        if let Some(site_rows) = site.as_deref_mut() {
+            let sw = site_rows.row(&id);
+            sw.push_str(&w[start..before_flagged]);
+            sw.push_str(&w[after_flagged..]);
+        }
         Ok(())
     })
 }

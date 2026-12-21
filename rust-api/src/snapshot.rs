@@ -502,6 +502,147 @@ pub fn build_snapshot(source: &Ctx, audit_tail_size: i64, all_tasks: bool) -> Re
     Ok(out.into())
 }
 
+pub(crate) fn trim_agent_for_site(agent: Value) -> Value {
+    let Value::Object(mut obj) = agent else { return agent };
+    let mut out = Object::new();
+    for k in ["tool", "model", "autonomy"] {
+        if let Some(v) = obj.shift_remove(k) {
+            out.insert(k.into(), v);
+        }
+    }
+    Value::Object(out)
+}
+
+pub(crate) fn trim_lease_for_site(mut v: Value) -> Value {
+    let Value::Object(ref mut obj) = v else { return v };
+    let active = obj.get("state").and_then(Value::as_str) == Some("active");
+    for k in ["slot", "hard_deadline", "points_locked", "reserved_ids", "public_reason"] {
+        obj.shift_remove(k);
+    }
+    if active {
+        if let Some(agent) = obj.get_mut("agent_declared") {
+            let taken = std::mem::replace(agent, Value::Null);
+            *agent = trim_agent_for_site(taken);
+        }
+        if let Some(Value::Array(notes)) = obj.get_mut("notes") {
+            for note in notes.iter_mut() {
+                *note = json!({ "type": "", "at": "", "content": "" });
+            }
+        }
+    } else {
+        for k in ["agent_declared", "last_heartbeat_at", "expires_at", "extensions_used", "submissions", "notes"] {
+            obj.shift_remove(k);
+        }
+    }
+    v
+}
+
+pub(crate) fn trim_task_for_site(mut v: Value) -> Value {
+    if let Value::Object(ref mut obj) = v {
+        obj.shift_remove("flagged");
+    }
+    v
+}
+
+pub(crate) fn trim_audit_for_site(mut v: Value) -> Value {
+    if let Value::Object(ref mut obj) = v {
+        obj.shift_remove("prev_hash");
+        obj.shift_remove("request_id");
+    }
+    v
+}
+
+pub(crate) fn trim_person_for_site(mut v: Value) -> Value {
+    if let Value::Object(ref mut obj) = v
+        && let Some(Value::Object(tp)) = obj.get_mut("throughput")
+    {
+        tp.shift_remove("limits");
+    }
+    v
+}
+
+pub(crate) fn trim_designation_for_site(mut v: Value) -> Value {
+    let Value::Object(ref mut obj) = v else { return v };
+    for k in ["kind", "cost_usd", "automatic"] {
+        obj.shift_remove(k);
+    }
+    if let Some(Value::Array(citations)) = obj.get_mut("citations") {
+        for c in citations.iter_mut() {
+            if let Value::Object(cobj) = c {
+                cobj.shift_remove("check");
+                cobj.shift_remove("note");
+            }
+        }
+    }
+    if let Some(Value::Object(pv)) = obj.get_mut("prover_verification") {
+        pv.shift_remove("by");
+        pv.shift_remove("evidence");
+    }
+    v
+}
+
+pub(crate) fn trim_attestation_for_site(mut v: Value) -> Value {
+    if let Value::Object(ref mut obj) = v {
+        obj.shift_remove("log_excerpt");
+        obj.shift_remove("delivery_key");
+    }
+    v
+}
+
+pub(crate) fn trim_mirrors_for_site(mut v: Value) -> Value {
+    let Value::Object(ref mut obj) = v else { return v };
+    if let Some(Value::Array(pubs)) = obj.get_mut("publications") {
+        for p in pubs.iter_mut() {
+            if let Value::Object(pobj) = p {
+                for k in ["mirror_key", "branch", "published_at", "updated_at"] {
+                    pobj.shift_remove(k);
+                }
+            }
+        }
+    }
+    if let Some(Value::Array(fb)) = obj.get_mut("feedback") {
+        for f in fb.iter_mut() {
+            if let Value::Object(fobj) = f {
+                for k in ["mirror_key", "mirror_repo", "github_number", "labels", "created_at"] {
+                    fobj.shift_remove(k);
+                }
+            }
+        }
+    }
+    v
+}
+
+/// Compact site projection of a snapshot: preserves every field read by `site/` and
+/// `scripts/ops/site-snapshot-source.ts` while omitting `follow_ups` and unused sub-fields.
+pub fn trim_snapshot_for_site(mut snapshot: Value) -> Value {
+    let Value::Object(ref mut obj) = snapshot else { return snapshot };
+    obj.shift_remove("follow_ups");
+    let map_array = |obj: &mut Object, key: &str, f: fn(Value) -> Value| {
+        if let Some(Value::Array(items)) = obj.get_mut(key) {
+            for item in items.iter_mut() {
+                let taken = std::mem::replace(item, Value::Null);
+                *item = f(taken);
+            }
+        }
+    };
+    map_array(obj, "tasks", trim_task_for_site);
+    map_array(obj, "leases", trim_lease_for_site);
+    map_array(obj, "audit", trim_audit_for_site);
+    map_array(obj, "people", trim_person_for_site);
+    map_array(obj, "designations", trim_designation_for_site);
+    map_array(obj, "execution_attestations", trim_attestation_for_site);
+    if let Some(mirrors) = obj.get_mut("mirrors") {
+        let taken = std::mem::replace(mirrors, Value::Null);
+        *mirrors = trim_mirrors_for_site(taken);
+    }
+    snapshot
+}
+
+/// `GET /api/v1/snapshot/site` fallback builder (used when `SnapshotService` is disabled).
+pub fn build_site_snapshot(source: &Ctx, audit_tail_size: i64, all_tasks: bool) -> Res<Value> {
+    Ok(trim_snapshot_for_site(build_snapshot(source, audit_tail_size, all_tasks)?))
+}
+
 // ---- the export --------------------------------------------------------------------------------------------------------------
 
 /// Write data/api-manifest.json and content-addressed segments (REQ-612, REQ-1303). `segment_size` is 1000 by default.

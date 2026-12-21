@@ -1,6 +1,6 @@
 // Choose the API snapshot a `site.yml` build uses (see .github/workflows/README.md, "API snapshot").
 //
-// 1. API_SNAPSHOT_URL set but not an https URL ending in /api/v1/snapshot: fail at once (a mistyped variable).
+// 1. API_SNAPSHOT_URL set but not an https URL ending in /api/v1/snapshot or /api/v1/snapshot/site: fail at once (a mistyped variable).
 // 2. Fresh: GET API_SNAPSHOT_URL (3 attempts), valid and at most five minutes old.
 // 3. Else warn and use the newest valid data: the last good snapshot from the digest-checked `site-current`
 //    release or a newer, stale API response (ADR 5097). Never discard good fallback data for its age.
@@ -22,6 +22,7 @@ import { readTarGzEntry } from "../../infra/lambdas/site-deployer/untar.ts";
 
 export const SNAPSHOT_SCHEMA = "shrincs-api-snapshot/1";
 export const SNAPSHOT_URL_SUFFIX = "/api/v1/snapshot";
+export const SNAPSHOT_SITE_URL_SUFFIX = "/api/v1/snapshot/site";
 /** Where a build stores the snapshot it used, inside site/dist (and so inside site.tgz and on the site). */
 export const EMBEDDED_SNAPSHOT = "_build/api-snapshot.json.gz";
 const LEGACY_EMBEDDED_SNAPSHOT = "_build/api-snapshot.json";
@@ -37,8 +38,9 @@ export function snapshotUrlProblem(raw: string): string | undefined {
     return `API_SNAPSHOT_URL is not a URL: ${JSON.stringify(raw)}`;
   }
   if (url.protocol !== "https:") return `API_SNAPSHOT_URL must be https: ${raw}`;
-  if (!url.pathname.endsWith(SNAPSHOT_URL_SUFFIX) || url.search || url.hash) {
-    return `API_SNAPSHOT_URL must end in ${SNAPSHOT_URL_SUFFIX} (production: https://shrincs.review${SNAPSHOT_URL_SUFFIX}): got ${raw}`;
+  const okSuffix = url.pathname.endsWith(SNAPSHOT_URL_SUFFIX) || url.pathname.endsWith(SNAPSHOT_SITE_URL_SUFFIX);
+  if (!okSuffix || url.search || url.hash) {
+    return `API_SNAPSHOT_URL must end in ${SNAPSHOT_URL_SUFFIX} or ${SNAPSHOT_SITE_URL_SUFFIX} (production: https://shrincs.review${SNAPSHOT_URL_SUFFIX}): got ${raw}`;
   }
   return undefined;
 }
@@ -89,7 +91,10 @@ export function snapshotProblems(value: unknown, ctx: ShapeContext, now: number)
   if (!out.length && Array.isArray(value.ledger)) {
     const ledger = value.ledger as { seq: number }[];
     if ("ledger_entry_count" in value && value.ledger_entry_count !== ledger.length) out.push("ledger_entry_count does not match ledger");
-    const ledgerMax = ledger.length > 0 ? Math.max(...ledger.map((e) => e.seq)) : null;
+    let ledgerMax: number | null = null;
+    for (const e of ledger) {
+      if (ledgerMax === null || e.seq > ledgerMax) ledgerMax = e.seq;
+    }
     if ("ledger_max_seq" in value && value.ledger_max_seq !== ledgerMax) out.push("ledger_max_seq does not match ledger");
   }
   if ("mirrors" in value && value.mirrors !== undefined) {

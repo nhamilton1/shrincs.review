@@ -69,7 +69,7 @@ export interface TrainConfig {
   readonly gcIntervalMs?: number;
   /** Expiry passed to `git prune --expire=<v>` during mirror GC (default `1.hour.ago`). */
   readonly gcPruneExpire?: string;
-  /** Per-command timeout (ms) for mirror maintenance commands (default 2 minutes). */
+  /** Per-command timeout (ms) for mirror maintenance commands (default 10 minutes). */
   readonly gcTimeoutMs?: number;
   /**
    * Ask for the merge-group verdicts of the candidates while the batch is built and checked, not after (default true).
@@ -277,7 +277,7 @@ export const DEFAULT_REF_PRUNE_INTERVAL_MS = 10 * 60_000;
 export const DEFAULT_PRUNE_PACKED_INTERVAL_MS = 10 * 60_000;
 export const DEFAULT_GC_INTERVAL_MS = 6 * 3600_000;
 export const DEFAULT_GC_PRUNE_EXPIRE = "1.hour.ago";
-export const DEFAULT_GC_TIMEOUT_MS = 120_000;
+export const DEFAULT_GC_TIMEOUT_MS = 600_000;
 /** Consecutive identical `(headOid, fetchedRefOid)` `head-moved` drops before escalating to permanent park + close. */
 export const STALE_HEAD_MOVED_CLOSE_THRESHOLD = 3;
 export const MAX_HEADS_CACHE = 20_000;

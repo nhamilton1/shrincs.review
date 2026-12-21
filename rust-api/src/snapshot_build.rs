@@ -8,11 +8,15 @@
 //! - The ledger only grows, so its finished blocks are kept and only new entries are read (`Ledger`). Everything else is read anew for
 //!   each build: no change can be missed.
 use crate::{
-    attestations::all_execution_attestations, audit::{AuditRow, audit_tail}, autoreview::all_designations,
+    attestations::all_execution_attestations, audit::audit_tail, autoreview::all_designations,
     checker::{ledger_reasons::explain_ledger_entry, points::REVERSAL_EVENT}, context::{App, Ctx, Seed, Together}, db::{Db, Shared}, guardrail::guardrail_stats,
     implementers::snapshot_section, js::{self, Ms}, lease_totals, mirror_feedback::mirror_snapshot_data, people::{PersonRow, public_person}, questions::question_views, research::read_research_board,
     checker::model::RepoContent, settle::ReversalCauseHelper,
-    snapshot::{follow_up_items, intake_items, review_recorded_at, status_object}, task_catalog::write_task_summaries, tasks::{closed_escalations, require_final_auto_review}, throughput::preload_earned_activity,
+    snapshot::{
+        follow_up_items, intake_items, review_recorded_at, status_object, trim_agent_for_site, trim_attestation_for_site,
+        trim_audit_for_site, trim_designation_for_site, trim_mirrors_for_site, trim_person_for_site,
+    },
+    task_catalog::write_task_summaries, tasks::{closed_escalations, require_final_auto_review}, throughput::preload_earned_activity,
     util::{DAY, Error, Res, hex, iso, parse_json, parse_json_or},
 };
 use flate2::{Compress, Compression, Crc, Decompress, FlushCompress, FlushDecompress, Status};
@@ -493,7 +497,8 @@ fn strings_of(lease: &str, rows: &[(String, String)], next: &mut usize, out: &mu
 }
 
 /// What `read_leases` gives for `RecentSince`, of the leases with an ID from `from` until before `to`.
-fn write_leases(ctx: &Ctx, out: &mut Rows, since: &str, from: &str, to: &str) -> Res {
+/// Also writes the compact site projection into `site`.
+fn write_leases(ctx: &Ctx, out: &mut Rows, site: &mut Rows, since: &str, from: &str, to: &str) -> Res {
     let mut logins: HashMap<i64, String> = HashMap::new();
     ctx.db.each("SELECT id, login FROM people", [], |r| {
         let mut login = String::new();
@@ -505,8 +510,11 @@ fn write_leases(ctx: &Ctx, out: &mut Rows, since: &str, from: &str, to: &str) ->
     // Two can have the same time: then in the order of the primary key, as the query of `read_leases` gives them.
     let submissions = by_lease(ctx, "SELECT lease, pr_url FROM submissions WHERE lease >= ? AND lease < ? ORDER BY lease, at, pr", from, to)?;
     let mut notes: HashMap<String, String> = HashMap::new();
+    let mut note_counts: HashMap<String, usize> = HashMap::new();
     ctx.db.each("SELECT lease, type, at, content FROM notes WHERE lease IN (SELECT id FROM leases WHERE state = 'active' AND id >= ? AND id < ?) ORDER BY lease, seq", [from, to], |r| {
-        let w = notes.entry(r.get(0)?).or_default();
+        let lease: String = r.get(0)?;
+        *note_counts.entry(lease.clone()).or_default() += 1;
+        let w = notes.entry(lease).or_default();
         for (key, i) in [(if w.is_empty() { "{\"type\":" } else { ",{\"type\":" }, 1), (",\"at\":", 2), (",\"content\":", 3)] {
             w.push_str(key);
             js::quote(&r.text(i)?, w);
@@ -514,32 +522,46 @@ fn write_leases(ctx: &Ctx, out: &mut Rows, since: &str, from: &str, to: &str) ->
         w.push('}');
         Ok(())
     })?;
-    let (mut agents, mut next_id, mut next_submission) = (Json::default(), 0, 0);
+    let (mut agents, mut site_agents, mut next_id, mut next_submission) = (Json::default(), Json::default(), 0, 0);
     ctx.db.each(
         "SELECT id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, extensions_used, points_locked, state, release_reason, public_reason
         FROM leases INDEXED BY sqlite_autoindex_leases_1 WHERE id >= ? AND id < ? AND (state = 'active' OR ended_at >= ?) ORDER BY id", [from, to, since], |r| {
         let id = r.text(0)?;
-        let w = out.row(&id);
-        let text = |key: &str, i: usize, w: &mut String| -> Res { w.push_str(key); js::quote(&r.text(i)?, w); Ok(()) };
+        let task = r.text(1)?;
         let holder = r.get::<_, i64>(3)?;
-        text("{\"id\":", 0, w)?;
-        text(",\"task\":", 1, w)?;
-        let _ = write!(w, ",\"slot\":{},\"holder\":{holder},\"holder_login\":{}", r.get::<_, i64>(2)?, logins.get(&holder).map_or("\"\"", String::as_str));
-        text(",\"kind\":", 4, w)?;
+        let login = logins.get(&holder).map_or("\"\"", String::as_str);
+        let kind = r.text(4)?;
+        let agent_raw = r.text(5)?;
+        let issued_at = r.text(6)?;
+        let last_heartbeat_at = r.text(7)?;
+        let expires_at = r.text(8)?;
+        let hard_deadline = r.text(9)?;
+        let extensions_used = r.get::<_, i64>(10)?;
+        let state = r.text(12)?;
+        let release_reason = r.maybe_text(13)?;
+
+        let w = out.row(&id);
+        let put = |key: &str, val: &str, dst: &mut String| { dst.push_str(key); js::quote(val, dst); };
+        put("{\"id\":", &id, w);
+        put(",\"task\":", &task, w);
+        let _ = write!(w, ",\"slot\":{},\"holder\":{holder},\"holder_login\":{login}", r.get::<_, i64>(2)?);
+        put(",\"kind\":", &kind, w);
         w.push_str(",\"agent_declared\":");
-        w.push_str(agents.get(&r.text(5)?, |t| parse_json_or(t, json!({}))));
-        for (key, i) in [(",\"issued_at\":", 6), (",\"last_heartbeat_at\":", 7), (",\"expires_at\":", 8), (",\"hard_deadline\":", 9)] {
-            text(key, i, w)?;
+        w.push_str(agents.get(&agent_raw, |t| parse_json_or(t, json!({}))));
+        for (key, val) in [(",\"issued_at\":", &issued_at), (",\"last_heartbeat_at\":", &last_heartbeat_at), (",\"expires_at\":", &expires_at), (",\"hard_deadline\":", &hard_deadline)] {
+            put(key, val, w);
         }
-        let _ = write!(w, ",\"extensions_used\":{},\"points_locked\":", r.get::<_, i64>(10)?);
+        let _ = write!(w, ",\"extensions_used\":{extensions_used},\"points_locked\":");
         match r.get::<_, Option<f64>>(11)? { Some(n) => number(n, w), None => w.push_str("null") }
-        text(",\"state\":", 12, w)?;
+        put(",\"state\":", &state, w);
         w.push_str(",\"release_reason\":");
-        match r.maybe_text(13)? { Some(t) => js::quote(&t, w), None => w.push_str("null") }
+        match &release_reason { Some(t) => js::quote(t, w), None => w.push_str("null") }
         w.push_str(",\"reserved_ids\":");
         strings_of(&id, &reserved, &mut next_id, w);
         w.push_str(",\"submissions\":");
+        let sub_start = w.len();
         strings_of(&id, &submissions, &mut next_submission, w);
+        let sub_end = w.len();
         w.push_str(",\"notes\":[");
         if let Some(n) = notes.get(&*id) { w.push_str(n) }
         w.push(']');
@@ -548,6 +570,38 @@ fn write_leases(ctx: &Ctx, out: &mut Rows, since: &str, from: &str, to: &str) ->
             js::quote(&reason, w);
         }
         w.push('}');
+
+        let sw = site.row(&id);
+        put("{\"id\":", &id, sw);
+        put(",\"task\":", &task, sw);
+        let _ = write!(sw, ",\"holder\":{holder},\"holder_login\":{login}");
+        put(",\"kind\":", &kind, sw);
+        if &*state == "active" {
+            sw.push_str(",\"agent_declared\":");
+            sw.push_str(site_agents.get(&agent_raw, |t| trim_agent_for_site(parse_json_or(t, json!({})))));
+            put(",\"issued_at\":", &issued_at, sw);
+            put(",\"last_heartbeat_at\":", &last_heartbeat_at, sw);
+            put(",\"expires_at\":", &expires_at, sw);
+            let _ = write!(sw, ",\"extensions_used\":{extensions_used}");
+            put(",\"state\":", &state, sw);
+            sw.push_str(",\"release_reason\":");
+            match &release_reason { Some(t) => js::quote(t, sw), None => sw.push_str("null") }
+            sw.push_str(",\"submissions\":");
+            sw.push_str(&w[sub_start..sub_end]);
+            sw.push_str(",\"notes\":[");
+            let count = note_counts.get(&*id).copied().unwrap_or(0);
+            for i in 0..count {
+                if i > 0 { sw.push(',') }
+                sw.push_str("{\"type\":\"\",\"at\":\"\",\"content\":\"\"}");
+            }
+            sw.push(']');
+        } else {
+            put(",\"issued_at\":", &issued_at, sw);
+            put(",\"state\":", &state, sw);
+            sw.push_str(",\"release_reason\":");
+            match &release_reason { Some(t) => js::quote(t, sw), None => sw.push_str("null") }
+        }
+        sw.push('}');
         Ok(())
     })
 }
@@ -586,7 +640,7 @@ enum Job {
 
 /// What a job gives.
 enum Made {
-    Rows(Vec<Arc<Block>>),
+    Rows { full: Vec<Arc<Block>>, site: Option<Vec<Arc<Block>>> },
     Ledger(Entries),
 }
 
@@ -596,6 +650,19 @@ impl Job {
             Job::Links => "(links)", Job::Count(..) => "(count)", Job::Counted => "(counted)", Job::Status => "status", Job::Tasks => "tasks", Job::Leases(..) => "leases", Job::Audit => "audit", Job::Ledger(..) => "ledger", Job::People(..) => "people", Job::Intake => "intake",
             Job::Runs => "orchestrator_runs", Job::FollowUps => "follow_ups", Job::Escalations => "escalations_closed", Job::Implementer => "implementer", Job::Designations => "designations", Job::Attestations => "execution_attestations",
             Job::Questions => "questions", Job::Research => "research", Job::Guardrails => "guardrails", Job::Mirrors => "mirrors", Job::ReviewRecordedAt => "review_recorded_at",
+        }
+    }
+    /// Cache key in `Old` for sections whose compact `/api/v1/snapshot/site` blocks differ from the full snapshot.
+    fn site_cache_name(&self) -> Option<&'static str> {
+        match self {
+            Job::Tasks => Some("site:tasks"),
+            Job::Leases(..) => Some("site:leases"),
+            Job::Audit => Some("site:audit"),
+            Job::People(..) => Some("site:people"),
+            Job::Designations => Some("site:designations"),
+            Job::Attestations => Some("site:execution_attestations"),
+            Job::Mirrors => Some("site:mirrors"),
+            _ => None,
         }
     }
     /// The longest begin first, so that none of them is left over at the end. The leases are in parts that fill the gaps.
@@ -611,19 +678,31 @@ impl Job {
     }
     fn run(&self, ctx: &Ctx, old: &Old) -> Res<Made> {
         let mut out = Rows::new(self.name(), old);
+        let mut site_out = self.site_cache_name().map(|name| Rows::new(name, old));
         match self {
             Job::Links => lease_totals::read_links(ctx)?,
             Job::Count(from, to) => lease_totals::scan(ctx, *from, *to)?,
             Job::Counted => lease_totals::finish(ctx)?,
             Job::Ledger(after, until) => return write_ledger(ctx, old, *after, *until).map(Made::Ledger),
-            Job::Tasks => write_task_summaries(ctx, &mut out)?,
-            Job::Leases(from, to) => write_leases(ctx, &mut out, &iso(ctx.now() - 7 * DAY), from, to)?,
+            Job::Tasks => write_task_summaries(ctx, &mut out, site_out.as_mut())?,
+            Job::Leases(from, to) => write_leases(ctx, &mut out, site_out.as_mut().expect("site:leases"), &iso(ctx.now() - 7 * DAY), from, to)?,
             Job::Status => js::write(&status_object(ctx)?, out.row("")),
-            Job::Audit => out.values(audit_tail(&ctx.db, AUDIT_TAIL)?.iter().map(AuditRow::to_json), "at"),
+            Job::Audit => {
+                let sw = site_out.as_mut().expect("site:audit");
+                for row in audit_tail(&ctx.db, AUDIT_TAIL)? {
+                    let v = row.to_json();
+                    let id = v.get("at").and_then(Value::as_str).unwrap_or("").to_owned();
+                    js::write(&v, out.row(&id));
+                    js::write(&trim_audit_for_site(v), sw.row(&id));
+                }
+            }
             Job::People(from, to) => {
                 preload_earned_activity(ctx)?;
+                let sw = site_out.as_mut().expect("site:people");
                 for p in ctx.db.all::<PersonRow>("SELECT * FROM people WHERE id >= ? AND id < ? ORDER BY id", [*from, *to])? {
-                    js::write(&public_person(ctx, &p)?, out.row(&p.login));
+                    let v = public_person(ctx, &p)?;
+                    js::write(&v, out.row(&p.login));
+                    js::write(&trim_person_for_site(v), sw.row(&p.login));
                 }
             }
             Job::Intake => out.values(intake_items(ctx)?, "id"),
@@ -633,15 +712,33 @@ impl Job {
             Job::FollowUps => out.values(follow_up_items(ctx, None, None), "id"),
             Job::Escalations => out.values(closed_escalations(ctx)?.into_iter().map(|(finding, round)| json!({ "finding": finding, "round": round })), "finding"),
             Job::Implementer => js::write(&snapshot_section(ctx)?, out.row("")),
-            Job::Designations => out.values(all_designations(ctx)?, "object"),
-            Job::Attestations => out.values(all_execution_attestations(ctx)?, "object"),
+            Job::Designations => {
+                let sw = site_out.as_mut().expect("site:designations");
+                for v in all_designations(ctx)? {
+                    let id = v.get("object").and_then(Value::as_str).unwrap_or("").to_owned();
+                    js::write(&v, out.row(&id));
+                    js::write(&trim_designation_for_site(v), sw.row(&id));
+                }
+            }
+            Job::Attestations => {
+                let sw = site_out.as_mut().expect("site:execution_attestations");
+                for v in all_execution_attestations(ctx)? {
+                    let id = v.get("object").and_then(Value::as_str).unwrap_or("").to_owned();
+                    js::write(&v, out.row(&id));
+                    js::write(&trim_attestation_for_site(v), sw.row(&id));
+                }
+            }
             Job::Questions => out.values(question_views(ctx, None, None)?, "id"),
             Job::Research => js::write(&read_research_board(ctx, None)?, out.row("")),
             Job::Guardrails => js::write(&guardrail_stats(ctx)?, out.row("")),
-            Job::Mirrors => js::write(&mirror_snapshot_data(ctx)?, out.row("")),
+            Job::Mirrors => {
+                let v = mirror_snapshot_data(ctx)?;
+                js::write(&v, out.row(""));
+                js::write(&trim_mirrors_for_site(v), site_out.as_mut().expect("site:mirrors").row(""));
+            }
             Job::ReviewRecordedAt => js::write(&review_recorded_at(ctx)?.into(), out.row("")),
         }
-        Ok(Made::Rows(out.finish()))
+        Ok(Made::Rows { full: out.finish(), site: site_out.map(Rows::finish) })
     }
 }
 
@@ -659,6 +756,7 @@ pub type Times = Vec<(&'static str, Duration)>;
 
 pub struct Built {
     pub body: Body,
+    pub site: Body,
     /// People whose throughput audit entry is missing.
     pub people: Vec<i64>,
     pub times: Times,
@@ -709,8 +807,17 @@ impl Work<'_> {
             s.times.push((self.jobs[i].name(), t.elapsed()));
             match out {
                 Ok(made) => {
-                    let blocks = match &made { Made::Rows(b) => b, Made::Ledger(e) => &e.blocks };
-                    s.zip.extend(blocks.iter().filter(|b| b.zipped.get().is_none()).cloned());
+                    match &made {
+                        Made::Rows { full, site } => {
+                            s.zip.extend(full.iter().filter(|b| b.zipped.get().is_none()).cloned());
+                            if let Some(site) = site {
+                                s.zip.extend(site.iter().filter(|b| b.zipped.get().is_none()).cloned());
+                            }
+                        }
+                        Made::Ledger(e) => {
+                            s.zip.extend(e.blocks.iter().filter(|b| b.zipped.get().is_none()).cloned());
+                        }
+                    }
                     s.made[i] = Some(made);
                 }
                 Err(e) => s.failed = Some(e),
@@ -828,11 +935,11 @@ pub fn build(app: &Arc<App>, open: &dyn Fn() -> Db, beside: &Beside, kept: &mut 
         return Err(e);
     }
     let made = s.made.into_iter().map(|m| m.ok_or_else(|| Error::Internal("snapshot: a job is missing".into()))).collect::<Res<Vec<_>>>()?;
-    let body = assemble(&jobs, made, kept, now, final_review);
+    let (body, site) = assemble(&jobs, made, kept, now, final_review);
     if kept.ledger.legacy {
         kept.ledger.repo = content_repo;
     }
-    Ok(Built { body, people: s.people, times: s.times })
+    Ok(Built { body, site, people: s.people, times: s.times })
 }
 
 fn helper(app: &Arc<App>, seed: &Seed, c: &Shared, shared: &Together, now: Ms) -> Ctx {
@@ -876,8 +983,9 @@ fn jobs(ctx: &Ctx, ledger: &Ledger, threads: usize) -> Res<Vec<Job>> {
     Ok(jobs)
 }
 
-fn assemble(jobs: &[Job], made: Vec<Made>, kept: &mut Kept, now: Ms, final_review: bool) -> Body {
+fn assemble(jobs: &[Job], made: Vec<Made>, kept: &mut Kept, now: Ms, final_review: bool) -> (Body, Body) {
     let mut sections: Vec<(&'static str, Vec<Arc<Block>>)> = vec![];
+    let mut site_sections: Vec<(&'static str, Option<&'static str>, Vec<Arc<Block>>)> = vec![];
     let (mut entries, mut max, mut whole) = (kept.ledger.count, (kept.ledger.count > 0).then_some(kept.ledger.last), true);
     for (job, made) in jobs.iter().zip(made) {
         if matches!(job, Job::Links | Job::Count(..) | Job::Counted) { continue }
@@ -885,8 +993,13 @@ fn assemble(jobs: &[Job], made: Vec<Made>, kept: &mut Kept, now: Ms, final_revie
         if sections.last().is_none_or(|s| s.0 != name) {
             sections.push((name, if name == "ledger" { kept.ledger.blocks.clone() } else { vec![] }));
         }
-        let blocks = match made {
-            Made::Rows(blocks) => blocks,
+        let include_in_site = !matches!(job, Job::FollowUps);
+        let site_cache = job.site_cache_name();
+        if include_in_site && site_sections.last().is_none_or(|s| s.0 != name) {
+            site_sections.push((name, site_cache, if name == "ledger" { kept.ledger.blocks.clone() } else { vec![] }));
+        }
+        let (full_blocks, site_blocks) = match made {
+            Made::Rows { full, site } => (full, site),
             Made::Ledger(e) => {
                 (entries, max) = (entries + e.all, e.max.or(max));
                 let l = &mut kept.ledger;
@@ -897,23 +1010,45 @@ fn assemble(jobs: &[Job], made: Vec<Made>, kept: &mut Kept, now: Ms, final_revie
                 }
                 // What follows an unfinished block is not kept either.
                 whole &= e.finished == e.blocks.len();
-                e.blocks
+                (e.blocks, None)
             }
         };
-        sections.last_mut().expect("just added").1.extend(blocks);
+        if include_in_site {
+            let blocks_for_site = site_blocks.unwrap_or_else(|| full_blocks.clone());
+            site_sections.last_mut().expect("just added").2.extend(blocks_for_site);
+        }
+        sections.last_mut().expect("just added").1.extend(full_blocks);
     }
-    let mut pieces = vec![];
-    let mut glue = format!(
-        "{{\"schema\":\"shrincs-api-snapshot/1\",\"generated_at\":\"{}\",\"ledger_entry_count\":{entries},\"ledger_max_seq\":{}", iso(now), max.map_or("null".to_owned(), |n| n.to_string()),
+    let header = format!(
+        "{{\"schema\":\"shrincs-api-snapshot/1\",\"generated_at\":\"{}\",\"ledger_entry_count\":{entries},\"ledger_max_seq\":{}",
+        iso(now),
+        max.map_or("null".to_owned(), |n| n.to_string()),
     );
     kept.old.0.clear();
-    for (name, blocks) in sections {
+    let full_body = build_body(header.clone(), sections.into_iter().map(|(n, b)| (n, Some(n), b)), &mut kept.old, kept.ledger.blocks.len(), final_review);
+    let site_body = build_body(header, site_sections.into_iter(), &mut kept.old, kept.ledger.blocks.len(), final_review);
+    (full_body, site_body)
+}
+
+fn build_body(
+    mut glue: String,
+    sections: impl Iterator<Item = (&'static str, Option<&'static str>, Vec<Arc<Block>>)>,
+    old: &mut Old,
+    kept_ledger_blocks: usize,
+    final_review: bool,
+) -> Body {
+    let mut pieces = vec![];
+    for (name, cache_key, blocks) in sections {
         let list = !matches!(name, "status" | "implementer" | "research" | "guardrails" | "mirrors" | "review_recorded_at");
         let _ = write!(glue, ",\"{name}\":{}", if list { "[" } else { "" });
         for (i, b) in blocks.into_iter().enumerate() {
             if i > 0 { glue.push(',') }
             if !glue.is_empty() { pieces.push(Piece::Glue(std::mem::take(&mut glue).into())) }
-            if name != "ledger" || i >= kept.ledger.blocks.len() { kept.old.0.insert((name, b.raw[..b.raw.len().min(FIRST)].into()), b.clone()); }
+            if let Some(key) = cache_key
+                && (name != "ledger" || i >= kept_ledger_blocks)
+            {
+                old.0.insert((key, b.raw[..b.raw.len().min(FIRST)].into()), b.clone());
+            }
             pieces.push(Piece::Block(b));
         }
         if list { glue.push(']') }

@@ -22,6 +22,7 @@ import { GitHubGraphQLError, GitHubHttpError, TrainGitHub, type GitHubError, typ
 import {
   CheckRunner,
   createCycleVerdictMemo,
+  DEFAULT_GC_TIMEOUT_MS,
   selectWaitingRefresh,
   StateSink,
   Train,
@@ -1673,6 +1674,7 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(logs.filter((l) => l.msg === "train.gc").map((l) => l.repacked)).toEqual([false]);
     expect(readdirSync(join(mirrorDir, "objects", "pack"))).toContain("multi-pack-index");
     expect(existsSync(join(mirrorDir, "objects", "info", "commit-graph"))).toBe(true);
+    expect(DEFAULT_GC_TIMEOUT_MS).toBe(600_000);
   });
 
   it("memoizes (pr, head_sha) verdicts within a cycle across rebuilds without caching unavailable results", async () => {

@@ -175,7 +175,7 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
     expect(alarm).toMatch(/alarm_actions\s*=\s*\["arn:aws:automate:\$\{var\.region\}:ec2:recover"\]/);
   });
 
-  it("sets shrincs-api.service MemoryMax=24G, masks fwupd-refresh, bounds edge-not-found logs, and wires all four sanitized journal ALERT markers", () => {
+  it("sets shrincs-api.service MemoryMax=24G, masks fwupd-refresh, bounds edge-not-found logs, and wires all six sanitized journal ALERT markers", () => {
     const unit = read(join(INFRA, "host/systemd/shrincs-api.service"));
     expect(unit).toMatch(/^MemoryMax=24G$/m);
     expect(unit).toMatch(/^Environment=SQLITE_WAL_AUTOCHECKPOINT=0$/m);
@@ -188,9 +188,11 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
     expect(ci).toContain("path: /usr/local/sbin/shrincs-alert-shipper");
     expect(ci).toContain("path: /etc/systemd/system/shrincs-alert-shipper.service");
     expect(ci).toContain("_SYSTEMD_UNIT=shrincs-api.service");
-    expect(ci).toContain("^ALERT (?P<marker>api-worker-failed|api-shutdown-failed|auto-review-failed|auto-review-budget-exhausted)(?:[ :]|$)");
+    expect(ci).toContain("^ALERT (?P<marker>api-worker-failed|api-shutdown-failed|content-sync-failed|bug-report-record-failed|auto-review-failed|auto-review-budget-exhausted)(?:[ :]|$)");
     expect(ci).toContain("ALERT api-worker-failed");
     expect(ci).toContain("ALERT api-shutdown-failed");
+    expect(ci).toContain("ALERT content-sync-failed");
+    expect(ci).toContain("ALERT bug-report-record-failed");
     expect(ci).toContain("ALERT auto-review-failed");
     expect(ci).toContain("ALERT auto-review-budget-exhausted");
     expect(ci).toContain("shrincs-alert-shipper.service");
@@ -240,17 +242,21 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
     expect(apiLarge).toMatch(/enable_accept_encoding_gzip\s*=\s*true/);
     expect(apiLarge).toMatch(/enable_accept_encoding_brotli\s*=\s*false/);
 
-    for (const path of ["/api/v1/snapshot", "/api/v1/board", "/api/v1/designations"]) {
+    for (const path of ["/api/v1/snapshot", "/api/v1/snapshot/site", "/api/v1/board", "/api/v1/designations"]) {
       expect(web).toContain(`"${path}"`);
     }
     const cachedList = /public_cached_api_paths\s*=\s*\[([\s\S]*?)\]/.exec(web)?.[1] ?? "";
-    for (const path of ["/api/v1/leaderboards", "/api/v1/leaderboards/*"]) {
+    for (const path of ["/api/v1/snapshot", "/api/v1/snapshot/site", "/api/v1/leaderboards", "/api/v1/leaderboards/*"]) {
       expect(cachedList, path).toContain(`"${path}"`);
     }
     const largeList = /public_large_api_paths\s*=\s*\[([\s\S]*?)\]/.exec(web)?.[1] ?? "";
+    for (const path of ["/api/v1/snapshot", "/api/v1/snapshot/site"]) {
+      expect(largeList, path).toContain(`"${path}"`);
+    }
     for (const path of ["/api/v1/leaderboards", "/api/v1/leaderboards/*"]) {
       expect(largeList, path).not.toContain(`"${path}"`);
     }
+    expect(web).not.toContain("/api/v1/snapshot?");
     expect(web).toContain("contains(local.public_large_api_paths, ordered_cache_behavior.value) ? aws_cloudfront_cache_policy.api_large.id : aws_cloudfront_cache_policy.api_public.id");
 
     const monitoring = block("modules/web-host/main.tf", "aws_cloudfront_monitoring_subscription", "site");

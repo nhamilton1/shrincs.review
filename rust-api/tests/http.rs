@@ -288,7 +288,7 @@ fn a_command_sent_twice_is_done_once() {
 #[test]
 fn what_the_edge_keeps_is_the_same_for_everybody() {
     let header = |r: &Reply, name: &str| r.headers.iter().find(|h| h.0 == name).map(|h| h.1.clone());
-    for path in ["/api/v1/snapshot", "/api/v1/status", "/api/v1/queue", "/api/v1/board", "/api/v1/leaderboards", "/api/v1/leaderboards/overall/all", "/api/v1/designations", "/api/v1/guardrails"] {
+    for path in ["/api/v1/snapshot", "/api/v1/snapshot/site", "/api/v1/status", "/api/v1/queue", "/api/v1/board", "/api/v1/leaderboards", "/api/v1/leaderboards/overall/all", "/api/v1/designations", "/api/v1/guardrails"] {
         let api = Api::new();
         let Who::Token(token) = api.sign_in(9_500_001) else { unreachable!() };
         let Who::Browser { cookie, .. } = api.browser(MAINTAINER) else { unreachable!() };
@@ -488,4 +488,93 @@ fn progress_notes_enforce_finite_exempt_ceiling() {
     }
     let (status, body) = api.ask(&holder, "POST", &format!("/api/v1/leases/{lease_id}/notes"), json!({ "type": "progress", "text": "one too many" }));
     assert_eq!((status, body["error"].as_str(), body["reason"].as_str()), (403, Some("limit-reached"), Some("notes-per-lease")), "{body}");
+}
+
+#[test]
+fn snapshot_site_omits_bloat_and_preserves_site_contract() {
+    let api = Api::new();
+    let holder = api.sign_in(9_500_001);
+    assert_eq!(api.ask(&holder, "PUT", "/api/v1/me/profile", profile()).0, 200);
+    let (status, claimed) = api.ask(&holder, "POST", "/api/v1/leases/claim", claim("TASK-000002"));
+    assert_eq!(status, 200, "{claimed}");
+    let active_lease_id = claimed["lease"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        api.ask(&holder, "POST", &format!("/api/v1/leases/{active_lease_id}/notes"), json!({ "type": "progress", "text": "verbose secret-free progress note body" })).0,
+        200
+    );
+    // Seed an ended lease, a designation with citations + prover verification, and an execution attestation with a large log excerpt.
+    {
+        let db = Db::hold(&api.env.db);
+        db.run(
+            "INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, release_reason, ended_at, last_checkpoint_at, public_reason, points_locked)
+             VALUES ('LSE-999001', 'TASK-000002', 2, 9500001, 'lead-research', '{\"tool\":\"t\",\"model\":\"m\",\"autonomy\":\"supervised\",\"protocol_version\":\"0.1.0\"}', '2026-12-09T00:00:00.000Z', '2026-12-09T00:05:00.000Z', '2026-12-09T01:00:00.000Z', '2026-12-09T02:00:00.000Z', 'released', 'other', '2026-12-09T00:10:00.000Z', '', 'public', 10)",
+            [],
+        ).unwrap();
+        db.run(
+            "INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, citations, reasoning, model, cost_micros, effect, at, proof_related, prover_verified_by, prover_verified_at, prover_evidence)
+             VALUES ('FND-999001', 'finding', 'job-1', 'hash-1', 'accept', 'medium', 0.9, '[{\"pin\":\"PIN-1\",\"path\":\"a.rs\",\"lines\":\"1-2\",\"check\":\"supports\",\"note\":\"long unused note\",\"panel_counts\":{\"supports\":2,\"contradicts\":1,\"not-found\":0}}]', 'clear reasoning', 'm1+m2+m3', 42000, 'decides', '2026-12-09T00:00:00.000Z', 1, 'alice', '2026-12-09T01:00:00.000Z', 'large prover evidence')",
+            [],
+        ).unwrap();
+        db.run(
+            "INSERT INTO execution_attestations (object, content_hash, job_type, status, exit_code, duration_s, toolchain_digest, log_excerpt, check_url, at, delivery_key)
+             VALUES ('FND-999001', 'hash-1', 'crosstest', 'passed', 0, 12, 'sha256:tc', 'huge runner log output', 'https://example.com/run/1', '2026-12-09T00:00:00.000Z', 'dlv-1')",
+            [],
+        ).unwrap();
+    }
+
+    let full_reply = api.send("GET", "/api/v1/snapshot", &[("x-forwarded-for", "10.8.0.1")], "");
+    let site_reply = api.send("GET", "/api/v1/snapshot/site", &[("x-forwarded-for", "10.8.0.1")], "");
+    assert_eq!((full_reply.status, site_reply.status), (200, 200));
+
+    let full: Value = serde_json::from_slice(&full_reply.body).unwrap();
+    let site: Value = serde_json::from_slice(&site_reply.body).unwrap();
+
+    // Full snapshot remains unchanged and keeps follow_ups + full fields.
+    assert!(full.get("follow_ups").is_some());
+    assert!(full["execution_attestations"][0].get("log_excerpt").is_some());
+    assert!(full["designations"][0].get("cost_usd").is_some());
+
+    // Site snapshot preserves required top-level schema and omits follow_ups.
+    assert_eq!(site["schema"], "shrincs-api-snapshot/1");
+    assert_eq!(site["ledger_entry_count"], full["ledger_entry_count"]);
+    assert_eq!(site["ledger_max_seq"], full["ledger_max_seq"]);
+    assert!(site.get("follow_ups").is_none());
+    for key in ["generated_at", "status", "tasks", "leases", "audit", "ledger", "people", "intake", "orchestrator_runs", "designations", "execution_attestations", "mirrors", "review_recorded_at"] {
+        assert!(site.get(key).is_some(), "missing required site key {key}");
+    }
+
+    // Active lease retains dashboard fields + note count without note text; ended lease drops active-only fields.
+    let active_lease = site["leases"].as_array().unwrap().iter().find(|l| l["id"] == active_lease_id).unwrap();
+    assert!(active_lease.get("slot").is_none() && active_lease.get("hard_deadline").is_none() && active_lease.get("points_locked").is_none() && active_lease.get("reserved_ids").is_none());
+    assert_eq!(active_lease["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(active_lease["notes"][0]["content"], "");
+    assert!(active_lease["agent_declared"].get("tool").is_some() && active_lease["agent_declared"].get("protocol_version").is_none());
+
+    let ended_lease = site["leases"].as_array().unwrap().iter().find(|l| l["id"] == "LSE-999001").unwrap();
+    assert_eq!(ended_lease["state"], "released");
+    assert!(ended_lease.get("agent_declared").is_none() && ended_lease.get("submissions").is_none() && ended_lease.get("notes").is_none() && ended_lease.get("public_reason").is_none());
+
+    // Execution attestation omits log_excerpt and delivery_key while keeping site fields.
+    let att = &site["execution_attestations"][0];
+    assert_eq!(att["object"], "FND-999001");
+    assert!(att.get("log_excerpt").is_none() && att.get("delivery_key").is_none());
+    assert_eq!(att["status"], "passed");
+
+    // Designation omits cost_usd/kind/automatic, citation note/check, and prover_verification by/evidence.
+    let des = &site["designations"][0];
+    assert_eq!(des["object"], "FND-999001");
+    assert!(des.get("cost_usd").is_none() && des.get("kind").is_none() && des.get("automatic").is_none());
+    assert!(des["citations"][0].get("note").is_none() && des["citations"][0].get("check").is_none());
+    assert_eq!(des["citations"][0]["pin"], "PIN-1");
+    assert_eq!(des["prover_verification"]["at"], "2026-12-09T01:00:00.000Z");
+    assert!(des["prover_verification"].get("by").is_none() && des["prover_verification"].get("evidence").is_none());
+
+    // Audit entries drop prev_hash and request_id.
+    if let Some(a) = site["audit"].as_array().and_then(|arr| arr.first()) {
+        assert!(a.get("prev_hash").is_none() && a.get("request_id").is_none());
+        assert!(a.get("hash").is_some());
+    }
+
+    // Site payload is strictly smaller than full payload.
+    assert!(site_reply.body.len() < full_reply.body.len());
 }

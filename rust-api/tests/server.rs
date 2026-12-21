@@ -889,6 +889,24 @@ async fn snapshot_answers_conditional_get_with_304() {
         assert_eq!(mismatch.status().as_u16(), 200);
         assert_eq!(mismatch.headers()["etag"].to_str().unwrap(), etag);
         assert_eq!(mismatch.bytes().await.unwrap(), body);
+
+        // Compact `/api/v1/snapshot/site` serves from the same SnapshotService with its own ETag and no `follow_ups`.
+        let site_first = api.get("/api/v1/snapshot/site").await;
+        assert_eq!(site_first.status().as_u16(), 200, "{workers:?}");
+        let site_etag = site_first.headers()["etag"].to_str().unwrap().to_owned();
+        assert!(site_etag.starts_with("W/\"") && site_etag.len() == 68 && site_etag.ends_with('"'), "{workers:?} {site_etag}");
+        assert_ne!(site_etag, etag, "{workers:?}");
+        let site_body = site_first.bytes().await.unwrap();
+        let site_json: serde_json::Value = serde_json::from_slice(&site_body).unwrap();
+        assert_eq!(site_json["schema"], "shrincs-api-snapshot/1");
+        assert!(site_json.get("follow_ups").is_none());
+        let site_cached = api.request(Method::GET, "/api/v1/snapshot/site", None, None).header("if-none-match", &site_etag).send().await.unwrap();
+        assert_eq!(site_cached.status().as_u16(), 304, "{workers:?}");
+        if workers.is_none() {
+            let site_zipped = api.request(Method::GET, "/api/v1/snapshot/site", None, None).header("accept-encoding", "gzip").send().await.unwrap();
+            assert_eq!(site_zipped.headers()["etag"].to_str().unwrap(), site_etag);
+            assert_eq!(site_zipped.headers()["content-encoding"].to_str().unwrap(), "gzip");
+        }
         api.stop().await;
     }
 }

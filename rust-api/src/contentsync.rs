@@ -26,9 +26,52 @@ const KEEP: usize = 3;
 /// Maximum compressed tarball download size (512 MiB).
 pub const DEFAULT_MAX_TARBALL_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum number of file/directory entries permitted in a synced content tarball.
-pub const DEFAULT_MAX_TARBALL_ENTRIES: usize = 250_000;
-/// Maximum total uncompressed file bytes permitted in a synced content tarball (4 GiB).
-pub const DEFAULT_MAX_TARBALL_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_TARBALL_ENTRIES: usize = 2_000_000;
+/// Bounds for `SHRINCS_CONTENT_SYNC_MAX_ENTRIES`.
+pub const MIN_MAX_TARBALL_ENTRIES: usize = 10_000;
+pub const MAX_MAX_TARBALL_ENTRIES: usize = 10_000_000;
+/// Maximum total uncompressed file bytes permitted in a synced content tarball (16 GiB).
+pub const DEFAULT_MAX_TARBALL_EXTRACTED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Bounds for `SHRINCS_CONTENT_SYNC_MAX_BYTES` (64 MiB..=64 GiB).
+pub const MIN_MAX_TARBALL_EXTRACTED_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_MAX_TARBALL_EXTRACTED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Validation bounds for unpacking a synced content tarball.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TarballLimits {
+    pub max_entries: usize,
+    pub max_extracted_bytes: u64,
+}
+
+impl Default for TarballLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_MAX_TARBALL_ENTRIES,
+            max_extracted_bytes: DEFAULT_MAX_TARBALL_EXTRACTED_BYTES,
+        }
+    }
+}
+
+impl TarballLimits {
+    /// Parse optional `SHRINCS_CONTENT_SYNC_MAX_ENTRIES` and `SHRINCS_CONTENT_SYNC_MAX_BYTES`
+    /// overrides, clamping valid values to safe bounds and falling back to defaults on unset or
+    /// invalid inputs.
+    pub fn from_env_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let max_entries = get("SHRINCS_CONTENT_SYNC_MAX_ENTRIES")
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(MIN_MAX_TARBALL_ENTRIES, MAX_MAX_TARBALL_ENTRIES))
+            .unwrap_or(DEFAULT_MAX_TARBALL_ENTRIES);
+        let max_extracted_bytes = get("SHRINCS_CONTENT_SYNC_MAX_BYTES")
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .map(|n| n.clamp(MIN_MAX_TARBALL_EXTRACTED_BYTES, MAX_MAX_TARBALL_EXTRACTED_BYTES))
+            .unwrap_or(DEFAULT_MAX_TARBALL_EXTRACTED_BYTES);
+        Self { max_entries, max_extracted_bytes }
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_env_lookup(|k| std::env::var(k).ok())
+    }
+}
 
 pub fn is_commit_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -380,6 +423,8 @@ pub struct ContentSyncOptions {
     /// Commit the API's content is at when the process starts.
     pub sha: Option<String>,
     pub date: Option<String>,
+    /// Tarball entry-count and extracted-byte caps applied before unpacking.
+    pub tarball_limits: TarballLimits,
 }
 
 type Run = SharedFuture<BoxFuture<'static, SyncOutcome>>;
@@ -770,8 +815,8 @@ impl ContentSync {
     /// writes into the workspace.
     async fn untar(&self, file: &Path, out: &Path) -> Result<Result<(), SyncError>, Cancelled> {
         if fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_file()) {
-            let (path, stop) = (file.to_owned(), self.stop.clone());
-            let checked = blocking(move || validate_tar_gz(&path, DEFAULT_MAX_TARBALL_ENTRIES, DEFAULT_MAX_TARBALL_EXTRACTED_BYTES, &stop)).await;
+            let (path, stop, limits) = (file.to_owned(), self.stop.clone(), self.opts.tarball_limits);
+            let checked = blocking(move || validate_tar_gz(&path, limits.max_entries, limits.max_extracted_bytes, &stop)).await;
             self.check()?;
             if let Err(e) = checked {
                 return Ok(Err(e));
@@ -1164,6 +1209,82 @@ fn temp_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             out => return out.map(|()| dir),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn lookup(pairs: &[(&str, &str)]) -> TarballLimits {
+        let map: HashMap<&str, &str> = pairs.iter().copied().collect();
+        TarballLimits::from_env_lookup(|k| map.get(k).map(|v| (*v).to_owned()))
+    }
+
+    #[test]
+    fn default_tarball_limits_match_scaled_thresholds() {
+        assert_eq!(DEFAULT_MAX_TARBALL_ENTRIES, 2_000_000);
+        assert_eq!(DEFAULT_MAX_TARBALL_EXTRACTED_BYTES, 16 * 1024 * 1024 * 1024);
+        assert_eq!(
+            TarballLimits::default(),
+            TarballLimits {
+                max_entries: 2_000_000,
+                max_extracted_bytes: 16 * 1024 * 1024 * 1024,
+            }
+        );
+        assert_eq!(lookup(&[]), TarballLimits::default());
+    }
+
+    #[test]
+    fn env_overrides_parse_clamp_and_fall_back_cleanly() {
+        // Valid overrides within bounds (including surrounding whitespace).
+        assert_eq!(
+            lookup(&[
+                ("SHRINCS_CONTENT_SYNC_MAX_ENTRIES", " 3500000 "),
+                ("SHRINCS_CONTENT_SYNC_MAX_BYTES", " 21474836480 "),
+            ]),
+            TarballLimits {
+                max_entries: 3_500_000,
+                max_extracted_bytes: 20 * 1024 * 1024 * 1024,
+            }
+        );
+
+        // Below-minimum values clamp up to safe floors.
+        assert_eq!(
+            lookup(&[
+                ("SHRINCS_CONTENT_SYNC_MAX_ENTRIES", "0"),
+                ("SHRINCS_CONTENT_SYNC_MAX_BYTES", "1024"),
+            ]),
+            TarballLimits {
+                max_entries: MIN_MAX_TARBALL_ENTRIES,
+                max_extracted_bytes: MIN_MAX_TARBALL_EXTRACTED_BYTES,
+            }
+        );
+
+        // Above-maximum values clamp down to safe ceilings.
+        assert_eq!(
+            lookup(&[
+                ("SHRINCS_CONTENT_SYNC_MAX_ENTRIES", "999999999"),
+                ("SHRINCS_CONTENT_SYNC_MAX_BYTES", "999999999999999"),
+            ]),
+            TarballLimits {
+                max_entries: MAX_MAX_TARBALL_ENTRIES,
+                max_extracted_bytes: MAX_MAX_TARBALL_EXTRACTED_BYTES,
+            }
+        );
+
+        // Invalid, empty, negative, or overflowing values fall back to the new defaults.
+        for bad in ["", "   ", "-1", "abc", "1.5", "99999999999999999999999999"] {
+            assert_eq!(
+                lookup(&[
+                    ("SHRINCS_CONTENT_SYNC_MAX_ENTRIES", bad),
+                    ("SHRINCS_CONTENT_SYNC_MAX_BYTES", bad),
+                ]),
+                TarballLimits::default(),
+                "bad value {bad:?} should fall back to default"
+            );
         }
     }
 }

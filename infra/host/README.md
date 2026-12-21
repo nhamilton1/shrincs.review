@@ -120,9 +120,10 @@ Plain `KEY=VALUE` lines, no quotes, no secret values (install.sh refuses the fou
 `shrincs-api.service` writes to the systemd journal. **Check delivery first:** the stock host provisions
 `/<name_prefix>/api-host` and grants the instance role log writes. `modules/web-host/cloud-init.yaml.tftpl` installs
 `/usr/local/sbin/shrincs-alert-shipper` (`shrincs-alert-shipper.service`), which follows `_SYSTEMD_UNIT=shrincs-api.service`
-across restarts and ships only the four sanitized markers watched by CloudWatch metric filters to that group through the
+across restarts and ships only the six sanitized markers watched by CloudWatch metric filters to that group through the
 egress proxy, keeping all error details local: `ALERT api-worker-failed`, `ALERT api-shutdown-failed`,
-`ALERT auto-review-failed`, and `ALERT auto-review-budget-exhausted`.
+`ALERT content-sync-failed`, `ALERT bug-report-record-failed`, `ALERT auto-review-failed`, and
+`ALERT auto-review-budget-exhausted`.
 For example, with Fluent Bit's systemd input and a writable cursor directory (substitute the actual prefix):
 
 ```ini
@@ -206,6 +207,8 @@ content.
 | `CONTENT_SYNC_INTERVAL_SECONDS` | `150` | Fallback timer (minimum 30); a poll inside the gap below waits for the gap to pass |
 | `CONTENT_SYNC_MIN_GAP_SECONDS` | `300` | Least time from the end of one run to the start of the next; pushes inside it collapse into one run of the latest main |
 | `CONTENT_SYNC` | on | `0` disables the sync (the API then serves the release content only) |
+| `SHRINCS_CONTENT_SYNC_MAX_ENTRIES` | `2000000` | Optional override for maximum tarball entries before unpack (clamped `10000..=10000000`) |
+| `SHRINCS_CONTENT_SYNC_MAX_BYTES` | `17179869184` (16 GiB) | Optional override for maximum uncompressed tarball bytes before unpack (clamped `64 MiB..=64 GiB`) |
 
 - Which commit is live: `cat /var/lib/shrincs/content/state.json`; `readlink /var/lib/shrincs/content/current`.
 - Failures: `journalctl -u shrincs-api | grep 'ALERT content-sync-failed'`; audit op `content.sync` (state `failed`).
