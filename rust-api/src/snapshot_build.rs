@@ -15,7 +15,7 @@ use crate::{
     snapshot::{follow_up_items, intake_items, review_recorded_at, status_object}, task_catalog::write_task_summaries, tasks::{closed_escalations, require_final_auto_review}, throughput::preload_earned_activity,
     util::{DAY, Error, Res, hex, iso, parse_json, parse_json_or},
 };
-use flate2::{Compress, Compression, Crc, FlushCompress, Status};
+use flate2::{Compress, Compression, Crc, Decompress, FlushCompress, FlushDecompress, Status};
 use parking_lot::{Condvar, Mutex};
 use sha2::{Digest, Sha256};
 use serde_json::{Value, json};
@@ -38,22 +38,141 @@ struct Zipped {
     crc: Crc,
 }
 
+/// Compresses `raw` into a byte-aligned raw DEFLATE stream terminated by a sync-flush marker
+/// (`00 00 ff ff`). Uses two phases because `miniz_oxide` (flate2's default backend) can return
+/// `Status::Ok` with spare output capacity after only draining pending output from a previously
+/// filled buffer, before actually flushing the lookahead and sync-flush marker.
+fn compress_sync_block(raw: &[u8]) -> Vec<u8> {
+    let mut z = Compress::new(Compression::new(4), false);
+    let mut data = Vec::with_capacity(raw.len() / 6 + 1024);
+    loop {
+        if data.len() == data.capacity() {
+            data.reserve(data.capacity().max(4096));
+        }
+        let at = z.total_in() as usize;
+        let before = data.len();
+        let status = z
+            .compress_vec(&raw[at..], &mut data, FlushCompress::None)
+            .expect("raw deflate compress");
+        if z.total_in() as usize == raw.len()
+            && data.len() < data.capacity()
+            && (data.len() == before || matches!(status, Status::BufError | Status::StreamEnd))
+        {
+            break;
+        }
+    }
+    // 256 KiB exceeds miniz_oxide's internal output buffer (~85 KiB) plus remaining lookahead, so
+    // the sync flush completes in one call without filling the buffer mid-flush.
+    loop {
+        if data.capacity() - data.len() < (256 << 10) {
+            data.reserve(256 << 10);
+        }
+        let status = z
+            .compress_vec(&[], &mut data, FlushCompress::Sync)
+            .expect("raw deflate sync flush");
+        if data.len() < data.capacity() && matches!(status, Status::Ok | Status::BufError) {
+            if data.ends_with(&[0x00, 0x00, 0xff, 0xff]) {
+                break;
+            }
+            continue;
+        }
+        // If output still filled during Sync, drain pending bytes with None before re-checking so
+        // we do not emit a duplicate sync marker mid-drain.
+        loop {
+            if data.len() == data.capacity() {
+                data.reserve(data.capacity().max(64 << 10));
+            }
+            let before = data.len();
+            let drain = z
+                .compress_vec(&[], &mut data, FlushCompress::None)
+                .expect("raw deflate sync drain");
+            if data.len() < data.capacity()
+                && (data.len() == before || matches!(drain, Status::BufError | Status::StreamEnd))
+            {
+                break;
+            }
+        }
+        if data.ends_with(&[0x00, 0x00, 0xff, 0xff]) {
+            break;
+        }
+    }
+    data
+}
+
+/// Verifies that `deflated` is a self-contained, byte-aligned raw DEFLATE stream: appending the
+/// final empty stored block `[1, 0, 0, 0xff, 0xff]` must consume every byte, hit `StreamEnd`, and
+/// decode to `expected_len` bytes with CRC32 `expected_crc`.
+fn verify_sync_block(deflated: &[u8], expected_len: usize, expected_crc: u32) -> bool {
+    let mut d = Decompress::new(false);
+    let mut crc = Crc::new();
+    let mut out = [0u8; 16 << 10];
+    let tail = [1u8, 0, 0, 0xff, 0xff];
+    for (i, chunk) in [deflated, &tail[..]].into_iter().enumerate() {
+        let mut pos = 0;
+        let flush = if i == 0 { FlushDecompress::None } else { FlushDecompress::Finish };
+        loop {
+            let before_in = d.total_in();
+            let before_out = d.total_out();
+            let status = match d.decompress(&chunk[pos..], &mut out, flush) {
+                Ok(s) => s,
+                Err(_) => return false,
+            };
+            let consumed = (d.total_in() - before_in) as usize;
+            let produced = (d.total_out() - before_out) as usize;
+            pos += consumed;
+            if produced > 0 {
+                crc.update(&out[..produced]);
+            }
+            match status {
+                Status::StreamEnd => {
+                    return i == 1
+                        && pos == chunk.len()
+                        && d.total_out() as usize == expected_len
+                        && crc.sum() == expected_crc;
+                }
+                Status::Ok => {
+                    if pos == chunk.len() && produced == 0 {
+                        break;
+                    }
+                    if consumed == 0 && produced == 0 {
+                        return false;
+                    }
+                }
+                Status::BufError => {
+                    if pos == chunk.len() && i == 0 {
+                        break;
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Encodes `raw` as uncompressed stored DEFLATE blocks (always byte-aligned). Used as a safe
+/// fallback if `verify_sync_block` ever rejects a compressed block.
+fn store_deflate_blocks(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + (raw.len() / 0xffff + 1) * 5);
+    for part in raw.chunks(0xffff) {
+        let n = part.len() as u16;
+        out.push(0);
+        out.extend(n.to_le_bytes());
+        out.extend((!n).to_le_bytes());
+        out.extend(part);
+    }
+    out
+}
+
 impl Block {
     fn zip(&self) -> &Zipped {
         self.zipped.get_or_init(|| {
-            let mut z = Compress::new(Compression::new(4), false);
-            let mut data = Vec::with_capacity(self.raw.len() / 6 + 1024);
-            loop {
-                let at = z.total_in() as usize;
-                let status = z.compress_vec(&self.raw[at..], &mut data, FlushCompress::Sync);
-                // Room that is left means that the flush is complete.
-                if z.total_in() as usize == self.raw.len() && data.len() < data.capacity() && matches!(status, Ok(Status::Ok | Status::BufError)) {
-                    break;
-                }
-                data.reserve(data.capacity().max(4096));
-            }
             let mut crc = Crc::new();
             crc.update(&self.raw);
+            let mut data = compress_sync_block(&self.raw);
+            if !verify_sync_block(&data, self.raw.len(), crc.sum()) {
+                data = store_deflate_blocks(&self.raw);
+            }
             Zipped { data: data.into(), crc }
         })
     }
@@ -803,4 +922,95 @@ fn assemble(jobs: &[Job], made: Vec<Made>, kept: &mut Kept, now: Ms, final_revie
     glue.push('}');
     pieces.push(Piece::Glue(glue.into()));
     Body::new(pieces)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// Deterministic xorshift64 byte generator for reproducible compression-ratio sweeps.
+    fn pseudo_json(seed: u64, len: usize, alphabet: &[u8]) -> Vec<u8> {
+        let mut x = seed;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            out.push(alphabet[(x as usize) % alphabet.len()]);
+        }
+        out
+    }
+
+    fn gunzip_all(gz: &[u8]) -> Vec<u8> {
+        let mut dec = flate2::read::GzDecoder::new(gz);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).expect("valid gzip stream");
+        out
+    }
+
+    #[test]
+    fn sync_block_completes_across_output_growth_boundaries() {
+        // Sweep sizes and entropies (compressible, medium-entropy JSON-like, incompressible)
+        // including blocks that overflow the initial `raw.len() / 6 + 1024` buffer right at EOF,
+        // where miniz_oxide previously returned Status::Ok after only draining flush_remaining.
+        let hex = b"0123456789abcdef";
+        let ascii: Vec<u8> = (32u8..=126).collect();
+        let full: Vec<u8> = (0u8..=255).collect();
+        let cases: Vec<Vec<u8>> = vec![
+            vec![],
+            b"{}".to_vec(),
+            pseudo_json(1, 360_733, &ascii),
+            pseudo_json(2, 200_000, hex),
+            pseudo_json(3, 350_000, &ascii),
+            pseudo_json(4, 512 << 10, hex),
+            pseudo_json(5, 256 << 10, &full),
+            pseudo_json(6, 70_000, &full),
+            vec![b'a'; 300_000],
+        ];
+        // Also sweep fine-grained lengths around the ~122 KiB / ~244 KiB growth thresholds.
+        let mut sweep = cases;
+        for extra in (0..4096).step_by(137) {
+            sweep.push(pseudo_json(100 + extra as u64, 358_000 + extra, hex));
+        }
+
+        let mut pieces = vec![Piece::Glue("{\"blocks\":[".into())];
+        for (i, raw) in sweep.into_iter().enumerate() {
+            let mut crc = Crc::new();
+            crc.update(&raw);
+            let deflated = compress_sync_block(&raw);
+            assert!(
+                verify_sync_block(&deflated, raw.len(), crc.sum()),
+                "compress_sync_block failed verification for case {i} (raw len {})",
+                raw.len()
+            );
+            assert!(
+                deflated.ends_with(&[0x00, 0x00, 0xff, 0xff]),
+                "case {i} missing sync-flush marker"
+            );
+            if i > 0 {
+                pieces.push(Piece::Glue(",".into()));
+            }
+            pieces.push(Piece::Block(Arc::new(Block { raw: raw.into_boxed_slice(), zipped: OnceLock::new() })));
+        }
+        pieces.push(Piece::Glue("]}".into()));
+
+        let body = Body::new(pieces);
+        assert_eq!(gunzip_all(&body.gzip), &*body.raw());
+    }
+
+    #[test]
+    fn verify_sync_block_rejects_missing_sync_flush_and_stored_fallback_round_trips() {
+        let raw = pseudo_json(42, 150_000, b"0123456789abcdef");
+        let mut crc = Crc::new();
+        crc.update(&raw);
+        let deflated = compress_sync_block(&raw);
+        assert!(verify_sync_block(&deflated, raw.len(), crc.sum()));
+        // Dropping the sync-flush tail (as the old early-break bug did) must be rejected.
+        assert!(!verify_sync_block(&deflated[..deflated.len() - 4], raw.len(), crc.sum()));
+        assert!(!verify_sync_block(&deflated[..deflated.len() - 33], raw.len(), crc.sum()));
+        // Multi-chunk stored fallback (> 65535 bytes) must also verify and round-trip.
+        let stored = store_deflate_blocks(&raw);
+        assert!(verify_sync_block(&stored, raw.len(), crc.sum()));
+    }
 }

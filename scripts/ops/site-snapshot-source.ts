@@ -11,13 +11,13 @@
 // The CLI runs before `bun install` and holds no token: the workflow downloads the release with `gh` in an earlier
 // step that runs no repo code, and passes the directory here.
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, createReadStream, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { TASK_STATES } from "../../checker/src/model.ts";
 import { reviewRecordedAtProblems } from "../../checker/src/snapshot.ts";
 import { parsePointer } from "../../infra/lambdas/site-deployer/handler.ts";
-import { untarGz } from "../../infra/lambdas/site-deployer/untar.ts";
+import { readTarGzEntry } from "../../infra/lambdas/site-deployer/untar.ts";
 
 export const SNAPSHOT_SCHEMA = "shrincs-api-snapshot/1";
 export const SNAPSHOT_URL_SUFFIX = "/api/v1/snapshot";
@@ -112,19 +112,26 @@ export type LastGood =
   | { ok: true; text: string; value: Record<string, unknown>; sha: string }
   | { ok: false; reason: string };
 
+async function sha256File(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) {
+    hash.update(chunk as Uint8Array);
+  }
+  return hash.digest("hex");
+}
+
 /** Read the snapshot embedded in the downloaded `site-current` assets (site-current.json + site.tgz) in `dir`. */
-export function readLastGood(dir: string): LastGood {
+export async function readLastGood(dir: string): Promise<LastGood> {
   const pointerFile = join(dir, "site-current.json");
   const tgzFile = join(dir, "site.tgz");
   if (!existsSync(pointerFile) || !existsSync(tgzFile)) return { ok: false, reason: "no site-current release assets were downloaded" };
   try {
     const pointer = parsePointer(readFileSync(pointerFile));
-    const tgz = readFileSync(tgzFile);
-    const digest = createHash("sha256").update(tgz).digest("hex");
+    const digest = await sha256File(tgzFile);
     if (digest !== pointer.digest) return { ok: false, reason: "site.tgz does not match the site-current.json digest (release mid-update?)" };
-    const file = untarGz(tgz).find((f) => f.path === EMBEDDED_SNAPSHOT);
-    if (!file) return { ok: false, reason: `the published site.tgz (${pointer.sha.slice(0, 7)}) has no ${EMBEDDED_SNAPSHOT}` };
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(file.body);
+    const body = await readTarGzEntry(() => createReadStream(tgzFile), EMBEDDED_SNAPSHOT);
+    if (!body) return { ok: false, reason: `the published site.tgz (${pointer.sha.slice(0, 7)}) has no ${EMBEDDED_SNAPSHOT}` };
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(body);
     const value = JSON.parse(text) as unknown;
     if (!isRecord(value)) return { ok: false, reason: `${EMBEDDED_SNAPSHOT} is not a JSON object` };
     return { ok: true, text, value, sha: pointer.sha };
@@ -274,6 +281,19 @@ export function contentHasTasks(root: string): boolean {
   return existsSync(dir) && readdirSync(dir).some((f) => /^TASK-\d+\.md$/.test(f));
 }
 
+const DIAGNOSTIC_HEADERS = [
+  "content-encoding", "content-length", "content-type", "etag", "age", "x-cache", "x-amz-cf-pop", "x-request-id",
+] as const;
+
+function responseDiagnostics(res: Response): string {
+  const parts = [`status=${res.status}`];
+  for (const name of DIAGNOSTIC_HEADERS) {
+    const value = res.headers.get(name);
+    if (value !== null) parts.push(`${name}=${value}`);
+  }
+  return parts.join(" ");
+}
+
 async function fetchText(url: string, signal?: AbortSignal): Promise<string> {
   const timeout = AbortSignal.timeout(90_000);
   const res = await fetch(url, {
@@ -282,10 +302,16 @@ async function fetchText(url: string, signal?: AbortSignal): Promise<string> {
     headers: { accept: "application/json", "accept-encoding": "gzip" },
   });
   if (!res.ok) {
+    console.error(`API snapshot fetch failed (${responseDiagnostics(res)})`);
     await res.body?.cancel().catch(() => {});
     throw new Error(`HTTP ${res.status}`);
   }
-  return await res.text();
+  try {
+    return await res.text();
+  } catch (e) {
+    console.error(`API snapshot body decode failed (${responseDiagnostics(res)}): ${(e as Error).message}`);
+    throw e;
+  }
 }
 
 function arg(name: string): string | undefined {
@@ -306,7 +332,7 @@ async function main(): Promise<number> {
       url: (env.API_SNAPSHOT_URL ?? "").trim(),
       allowEmpty: !env.SITE_ORIGIN_VAR || env.SITE_ALLOW_EMPTY_SNAPSHOT === "true",
       contentHasTasks: contentHasTasks(resolve(arg("--content-root") ?? ".")),
-      lastGood: readLastGood(lastGoodDir),
+      lastGood: await readLastGood(lastGoodDir),
     },
     { fetchText },
   );

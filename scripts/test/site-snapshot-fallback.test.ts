@@ -311,14 +311,95 @@ describe("readLastGood (site-current assets)", () => {
     writeFileSync(join(dir, "site-current.json"), JSON.stringify({ sha: SHA, run_id: 7, digest: `sha256:${digest}` }));
     return dir;
   }
-  it("reads the embedded snapshot of a digest-matching release", () => {
-    const r = readLastGood(release([{ name: "index.html", body: "<p>" }, { name: EMBEDDED_SNAPSHOT, body: JSON.stringify(older) }]));
+  it("reads the embedded snapshot of a digest-matching release", async () => {
+    const r = await readLastGood(release([{ name: "index.html", body: "<p>" }, { name: EMBEDDED_SNAPSHOT, body: JSON.stringify(older) }]));
     expect(r).toMatchObject({ ok: true, sha: SHA, value: { generated_at: older.generated_at } });
   });
-  it("refuses a mismatched digest, a site built before this change, and nothing downloaded", () => {
-    expect(readLastGood(release([{ name: EMBEDDED_SNAPSHOT, body: "{}" }], "0".repeat(64)))).toMatchObject({ ok: false, reason: expect.stringMatching(/digest/) });
-    expect(readLastGood(release([{ name: "index.html", body: "<p>" }]))).toMatchObject({ ok: false, reason: expect.stringMatching(/has no _build\/api-snapshot\.json/) });
-    expect(readLastGood(release([{ name: EMBEDDED_SNAPSHOT, body: "not json" }]))).toMatchObject({ ok: false, reason: expect.stringMatching(/cannot read/) });
-    expect(readLastGood(mkdtempSync(join(tmpdir(), "none-")))).toMatchObject({ ok: false, reason: expect.stringMatching(/no site-current/) });
+  it("refuses a mismatched digest, a site built before this change, and nothing downloaded", async () => {
+    expect(await readLastGood(release([{ name: EMBEDDED_SNAPSHOT, body: "{}" }], "0".repeat(64)))).toMatchObject({ ok: false, reason: expect.stringMatching(/digest/) });
+    expect(await readLastGood(release([{ name: "index.html", body: "<p>" }]))).toMatchObject({ ok: false, reason: expect.stringMatching(/has no _build\/api-snapshot\.json/) });
+    expect(await readLastGood(release([{ name: EMBEDDED_SNAPSHOT, body: "not json" }]))).toMatchObject({ ok: false, reason: expect.stringMatching(/cannot read/) });
+    expect(await readLastGood(mkdtempSync(join(tmpdir(), "none-")))).toMatchObject({ ok: false, reason: expect.stringMatching(/no site-current/) });
   });
+  it("streams past the legacy 3 GiB gunzipSync cap before install", async () => {
+    const { createWriteStream } = await import("node:fs");
+    const { createGzip } = await import("node:zlib");
+    const dir = mkdtempSync(join(tmpdir(), "last-good-large-"));
+    try {
+      for (const path of [
+        "scripts/ops/site-snapshot-source.ts", "checker/src/model.ts", "checker/src/snapshot.ts",
+        ...["handler", "attestation", "der", "untar"].map((name) => `infra/lambdas/site-deployer/${name}.ts`),
+      ]) cpSync(join(import.meta.dirname, "../..", path), join(dir, path));
+
+      // Build a tar.gz whose uncompressed size exceeds SYNC_GUNZIP_MAX_OUTPUT (3,222,274,048 B)
+      // with the snapshot placed *after* >3.25 GiB of zero-filled padding entries, proving
+      // readLastGood streams through the entire >3 GiB prefix rather than buffering in gunzipSync.
+      const tgzPath = join(dir, "site.tgz");
+      const hash = createHash("sha256");
+      const gz = createGzip({ level: 1 });
+      const out = createWriteStream(tgzPath);
+      const done = new Promise<void>((res, rej) => {
+        out.on("finish", res);
+        out.on("error", rej);
+        gz.on("error", rej);
+      });
+      gz.on("data", (chunk: Buffer) => {
+        hash.update(chunk);
+        if (!out.write(chunk)) gz.pause();
+      });
+      out.on("drain", () => gz.resume());
+      gz.on("end", () => out.end());
+
+      const writeChunk = (buf: Uint8Array) => new Promise<void>((res) => {
+        if (gz.write(buf)) res();
+        else gz.once("drain", res);
+      });
+      const tarHeader = (name: string, size: number) => {
+        const h = new Uint8Array(512);
+        const put = (off: number, len: number, s: string) => h.set(new TextEncoder().encode(s).subarray(0, len), off);
+        put(0, 100, name);
+        put(100, 8, "0000644\0");
+        put(108, 8, "0000000\0");
+        put(116, 8, "0000000\0");
+        put(124, 12, `${size.toString(8).padStart(11, "0")}\0`);
+        put(136, 12, "00000000000\0");
+        h[156] = "0".charCodeAt(0);
+        put(257, 6, "ustar\0");
+        put(263, 2, "00");
+        for (let i = 148; i < 156; i++) h[i] = 0x20;
+        let sum = 0;
+        for (const b of h) sum += b;
+        put(148, 8, `${sum.toString(8).padStart(6, "0")}\0 `);
+        return h;
+      };
+
+      // 7 files × 480 MiB = 3,360 MiB (~3.52 GB) > 3,222,274,048 B
+      const zero1M = new Uint8Array(1024 * 1024);
+      const padBytes = 480 * 1024 * 1024;
+      for (let i = 0; i < 7; i++) {
+        await writeChunk(tarHeader(`./pad-${i}.bin`, padBytes));
+        for (let m = 0; m < 480; m++) await writeChunk(zero1M);
+      }
+      const snapBytes = new TextEncoder().encode(JSON.stringify(older));
+      await writeChunk(tarHeader(`./${EMBEDDED_SNAPSHOT}`, snapBytes.length));
+      await writeChunk(snapBytes);
+      const pad = (512 - (snapBytes.length % 512)) % 512;
+      if (pad) await writeChunk(new Uint8Array(pad));
+      await writeChunk(new Uint8Array(1024));
+      gz.end();
+      await done;
+
+      writeFileSync(join(dir, "site-current.json"), JSON.stringify({ sha: SHA, run_id: 7, digest: `sha256:${hash.digest("hex")}` }));
+
+      const run = spawnSync("bun", ["--no-install", "-e", `
+        import { readLastGood } from "./scripts/ops/site-snapshot-source.ts";
+        const r = await readLastGood(${JSON.stringify(dir)});
+        console.log(JSON.stringify({ ok: r.ok, sha: r.ok ? r.sha : undefined, generated_at: r.ok ? r.value.generated_at : undefined, reason: r.ok ? undefined : r.reason }));
+      `], { cwd: dir, encoding: "utf8", timeout: 60_000 });
+      expect(run.status, run.stderr).toBe(0);
+      expect(JSON.parse(run.stdout)).toEqual({ ok: true, sha: SHA, generated_at: older.generated_at });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
