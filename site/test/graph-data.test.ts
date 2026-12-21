@@ -51,6 +51,8 @@ describe("graph model: kinds", () => {
     expect(kindOf("QST-000002")).toBe(KIND.OPEN);
     expect(kindOf("LEAD-000001")).toBe(KIND.LEAD);
     expect(kindOf("ASK-000001")).toBe(KIND.QUESTION);
+    // Derived follow-ups (LEAD-auto-*) are excluded from the graph model.
+    expect(m.ids.some((id) => id.startsWith("LEAD-auto-"))).toBe(false);
   });
 
   it("held checks, coverage notes (with their task and findings), reviews and decisions", () => {

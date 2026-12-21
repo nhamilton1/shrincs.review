@@ -122,7 +122,7 @@ test("graph: the data files are compact, gzip, and agree with each other and wit
   const text = JSON.parse(gunzipSync(await (await request.get(textUrl)).body()).toString("utf8")) as { n: number; v: number; ids: (string | null)[]; titles: string[] };
   const head = new Uint32Array(bin.buffer, bin.byteOffset, 8);
   expect(head[0]).toBe(0x4d525753);
-  expect(head[1]).toBe(4);
+  expect(head[1]).toBe(5);
   const n = head[2]!, links = head[3]!;
   expect(text.n).toBe(n);
   expect(text.titles).toHaveLength(n);
@@ -341,6 +341,15 @@ test("graph deep links: ?zone= and ?area= pick out areas (several at once), ?nod
   await expect(page.locator("[data-card]")).toBeVisible();
   await expect(page.locator("[data-card-id]")).toHaveText(ex.id);
   await expect(page.locator("[data-card-agree]")).toHaveText(ex.agree);
+
+  // Finished leaf records omit their title from graph-text.json.gz and point readers to the record page.
+  await ready(page, "/atlas/graph/?node=GRV-000001");
+  await expect(page.locator("[data-card]")).toBeVisible();
+  await expect(page.locator("[data-card-id]")).toHaveText("GRV-000001");
+  await expect(page.locator("[data-card-title]")).toBeHidden();
+  await expect(page.locator("[data-card-more]")).toBeVisible();
+  await expect(page.locator("[data-card-more]")).toHaveText("Full title on the record page.");
+  await expect(page.locator("[data-card-link]")).toHaveAttribute("href", "/node/GRV-000001/");
 });
 
 test("graph on a phone: the picture fills the screen under the header, Filters is a bottom sheet, a tapped dot's card docks at the bottom", async ({ browser, javaScriptEnabled }) => {

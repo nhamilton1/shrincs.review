@@ -23,7 +23,7 @@
 #   valid API snapshot at most five minutes old        -> build with it
 #   only older valid data available                    -> warn and use the newer of the API and published snapshots
 #   fetch fails or snapshot invalid, last good exists  -> build with the snapshot the published site was built from
-#                                                         (site-current site.tgz, _build/api-snapshot.json), warn
+#                                                         (site-current site.tgz, _build/api-snapshot.json.gz), warn
 #                                                         "Stale API snapshot" and publish; pages show its older time
 #   neither                                            -> fail; nothing is published, the live site stays as it is
 #   API_SNAPSHOT_URL unset                             -> fail
@@ -105,7 +105,9 @@ jobs:
           API_SNAPSHOT_URL: ${{ vars.API_SNAPSHOT_URL }}
           SITE_ORIGIN_VAR: ${{ vars.SITE_ORIGIN }}
           SITE_ALLOW_EMPTY_SNAPSHOT: ${{ vars.SITE_ALLOW_EMPTY_SNAPSHOT }}
-        run: bun scripts/ops/site-snapshot-source.ts --out "$RUNNER_TEMP/api-snapshot.json" --last-good "$RUNNER_TEMP/last-good"
+        run: |
+          bun scripts/ops/site-snapshot-source.ts --out "$RUNNER_TEMP/api-snapshot.json" --last-good "$RUNNER_TEMP/last-good"
+          rm -rf "$RUNNER_TEMP/last-good"
       - name: install
         run: bun install --frozen-lockfile --ignore-scripts
       - name: build
@@ -116,7 +118,7 @@ jobs:
         run: bun run build
       # The snapshot travels with the site, so the next build can fall back on it. It is the public API's data.
       - name: embed the API snapshot this build used
-        run: if [ -n "${API_SNAPSHOT:-}" ]; then install -D -m 0644 "$API_SNAPSHOT" site/dist/_build/api-snapshot.json; fi
+        run: if [ -n "${API_SNAPSHOT:-}" ]; then mkdir -p site/dist/_build && gzip -n -9 -c "$API_SNAPSHOT" > site/dist/_build/api-snapshot.json.gz; fi
       - name: pack site.tgz
         run: tar -C site/dist --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - . | gzip -n -9 > site.tgz
       - name: verify site.tgz fits site-deployer limits

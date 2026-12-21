@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, createReadStream, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { gunzipSync } from "node:zlib";
 import { TASK_STATES } from "../../checker/src/model.ts";
 import { reviewRecordedAtProblems } from "../../checker/src/snapshot.ts";
 import { parsePointer } from "../../infra/lambdas/site-deployer/handler.ts";
@@ -22,7 +23,8 @@ import { readTarGzEntry } from "../../infra/lambdas/site-deployer/untar.ts";
 export const SNAPSHOT_SCHEMA = "shrincs-api-snapshot/1";
 export const SNAPSHOT_URL_SUFFIX = "/api/v1/snapshot";
 /** Where a build stores the snapshot it used, inside site/dist (and so inside site.tgz and on the site). */
-export const EMBEDDED_SNAPSHOT = "_build/api-snapshot.json";
+export const EMBEDDED_SNAPSHOT = "_build/api-snapshot.json.gz";
+const LEGACY_EMBEDDED_SNAPSHOT = "_build/api-snapshot.json";
 export const ATTEMPTS = 3;
 const ARRAYS = ["tasks", "leases", "audit", "ledger", "people", "intake", "orchestrator_runs"] as const;
 
@@ -129,11 +131,18 @@ export async function readLastGood(dir: string): Promise<LastGood> {
     const pointer = parsePointer(readFileSync(pointerFile));
     const digest = await sha256File(tgzFile);
     if (digest !== pointer.digest) return { ok: false, reason: "site.tgz does not match the site-current.json digest (release mid-update?)" };
-    const body = await readTarGzEntry(() => createReadStream(tgzFile), EMBEDDED_SNAPSHOT);
-    if (!body) return { ok: false, reason: `the published site.tgz (${pointer.sha.slice(0, 7)}) has no ${EMBEDDED_SNAPSHOT}` };
+    let body = await readTarGzEntry(() => createReadStream(tgzFile), EMBEDDED_SNAPSHOT);
+    let sourceName = EMBEDDED_SNAPSHOT;
+    if (body) {
+      body = gunzipSync(body);
+    } else {
+      body = await readTarGzEntry(() => createReadStream(tgzFile), LEGACY_EMBEDDED_SNAPSHOT);
+      sourceName = LEGACY_EMBEDDED_SNAPSHOT;
+    }
+    if (!body) return { ok: false, reason: `the published site.tgz (${pointer.sha.slice(0, 7)}) has no ${EMBEDDED_SNAPSHOT} or ${LEGACY_EMBEDDED_SNAPSHOT}` };
     const text = new TextDecoder("utf-8", { fatal: true }).decode(body);
     const value = JSON.parse(text) as unknown;
-    if (!isRecord(value)) return { ok: false, reason: `${EMBEDDED_SNAPSHOT} is not a JSON object` };
+    if (!isRecord(value)) return { ok: false, reason: `${sourceName} is not a JSON object` };
     return { ok: true, text, value, sha: pointer.sha };
   } catch (e) {
     return { ok: false, reason: `cannot read the published snapshot: ${(e as Error).message}` };

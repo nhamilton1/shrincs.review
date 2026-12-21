@@ -20,9 +20,40 @@ const facetKeys = Object.keys(FACETS) as FacetKey[];
 const FIRST: FacetKey[] = ["about", "state", "claimed"];
 const MORE = facetKeys.filter((k) => !FIRST.includes(k));
 const PILL_FACETS: FacetKey[] = ["about", "state", "claimed", "verified", "type", "origin"];
+const HIGH_CARDINALITY: FacetKey[] = ["target", "finder"];
 const MONO: FacetKey[] = ["target"];
-const counts = (k: FacetKey) => globalFacetCounts(k, active?.facet === k ? active.value : undefined);
-const localCounts = (k: FacetKey) => (active ? facetCounts(FACETS[k].values(), rows, FACETS[k].match) : globalFacetCounts(k));
+const globalCountMapCache = new Map<FacetKey, Map<string, number>>();
+const globalCountOf = (k: FacetKey, value: string): number => {
+  let map = globalCountMapCache.get(k);
+  if (!map) {
+    map = new Map(globalFacetCounts(k).map((c) => [c.value, c.n]));
+    globalCountMapCache.set(k, map);
+  }
+  return map.get(value) ?? 0;
+};
+const localCountsCache = new Map<FacetKey, ReturnType<typeof facetCounts>>();
+const localCounts = (k: FacetKey) => {
+  if (!active) return globalFacetCounts(k);
+  let cached = localCountsCache.get(k);
+  if (!cached) {
+    cached = facetCounts(FACETS[k].values(), rows, FACETS[k].match);
+    localCountsCache.set(k, cached);
+  }
+  return cached;
+};
+const localCountsWithActive = (k: FacetKey) => {
+  if (!active) return globalFacetCounts(k);
+  if (active.facet !== k) return localCounts(k);
+  return facetCounts(FACETS[k].values(), rows, FACETS[k].match, active.value);
+};
+const counts = (k: FacetKey) => {
+  if (active && HIGH_CARDINALITY.includes(k)) {
+    // Emit only values present on this page (plus the active value) to avoid O(N^2) HTML bloat,
+    // while keeping each link's displayed count equal to its global destination facet page count.
+    return localCountsWithActive(k).map((c) => ({ value: c.value, n: globalCountOf(k, c.value) }));
+  }
+  return globalFacetCounts(k, active?.facet === k ? active.value : undefined);
+};
 const isActive = (k: FacetKey, v: string) => active?.facet === k && active.value === v;
 const firstCounts = new Map<FacetKey, ReturnType<typeof counts>>(FIRST.map((k) => [k, counts(k)]));
 const moreCounts = new Map<FacetKey, ReturnType<typeof counts>>(MORE.map((k) => [k, counts(k)]));
@@ -105,7 +136,7 @@ const moreCounts = new Map<FacetKey, ReturnType<typeof counts>>(MORE.map((k) => 
               <span>{FACETS[k].label}</span>
               <select name={k}>
                 <option value="">any</option>
-                {FACETS[k].values().map((v) => <option value={v}>{facetValueLabel(k, v)}</option>)}
+                {localCountsWithActive(k).map((c) => <option value={c.value}>{facetValueLabel(k, c.value)}</option>)}
               </select>
             </label>
             <button

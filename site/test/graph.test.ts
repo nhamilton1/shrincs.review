@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { gunzipSync, inflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import {
+  FINISHED_LEAF_KINDS,
   GRAPH_MAGIC,
+  GRAPH_VERSION,
   KIND,
   BASE_R,
   DRAW_ORDER,
@@ -129,7 +131,8 @@ describe("graph files", () => {
 
   it("reads back: header, IDs, links, positions and codes (the layout public/js/graph.js reads)", () => {
     expect(head[0]).toBe(GRAPH_MAGIC);
-    expect(head[1]).toBe(4);
+    expect(head[1]).toBe(GRAPH_VERSION);
+    expect(GRAPH_VERSION).toBe(5);
     expect(N).toBe(m.ids.length);
     expect(L).toBe(m.linkFrom.length);
     expect(text.n).toBe(N);
@@ -185,6 +188,55 @@ describe("graph files", () => {
       expect(seen.has(`${a}:${b}:${m.linkType[e]}`)).toBe(true);
     }
     expect(text.reviews["7"]).toEqual([3, 0]);
+    for (let i = 0; i < N; i++) {
+      if (FINISHED_LEAF_KINDS.has(m.kind[i]!)) expect(text.titles[i], m.ids[i]).toBe("");
+      else expect(text.titles[i], m.ids[i]).toBe(m.titles[i]);
+    }
+  });
+
+  it("binary-encodes 6-digit QST/DEC/SPC IDs and maps defaultHref cleanly", () => {
+    const ids = ["SPC-000001", "QST-000002", "DEC-000003", "ASK-000004", "TASK-000005", "GRV-000006", "REV-000007", "GRV-auto-FND-000001"];
+    const kinds = [KIND.SPEC, KIND.OPEN, KIND.REVIEW, KIND.QUESTION, KIND.ANSWERED, KIND.HELD, KIND.REVIEW, KIND.HELD];
+    const small: GraphModel = {
+      ids,
+      kind: Uint8Array.from(kinds),
+      state: new Uint8Array(ids.length),
+      area: new Uint8Array(ids.length),
+      sev: new Uint8Array(ids.length),
+      states: ["open"],
+      titles: ids.map((id) => `Title of ${id}`),
+      hrefs: ids.map(defaultHref),
+      centreKey: new Float64Array(ids.length),
+      linkFrom: Int32Array.from([0, 0]),
+      linkTo: Int32Array.from([1, 2]),
+      linkType: Uint8Array.from([0, 2]),
+      reviews: new Map(),
+      cov: new Map(),
+    };
+    const smallLay = layoutGraph(small, { iterations: 10 });
+    const encoded = encodeGraph(small, smallLay, 42);
+    const decodedText = JSON.parse(gunzipSync(encoded.text).toString("utf8")) as {
+      ids: Record<string, string>;
+      hrefs: Record<string, string>;
+      titles: string[];
+    };
+    // Only GRV-auto-FND-000001 falls back to text.ids; all 6-digit SPC/QST/DEC/ASK/TASK/GRV/REV are binary-coded.
+    expect(Object.values(decodedText.ids)).toEqual(["GRV-auto-FND-000001"]);
+    expect(decodedText.hrefs).toEqual({});
+    expect(defaultHref("QST-000002")).toBe("/questions/QST-000002/");
+    expect(defaultHref("ASK-000004")).toBe("/questions/ASK-000004/");
+    expect(defaultHref("DEC-000003")).toBe("/node/DEC-000003/");
+    expect(defaultHref("TASK-000005")).toBe("/node/TASK-000005/");
+    expect(defaultHref("GRV-000006")).toBe("/node/GRV-000006/");
+    expect(defaultHref("REV-000007")).toBe("/node/REV-000007/");
+    expect(defaultHref("GRV-auto-FND-000001")).toBe("/graveyard/#GRV-auto-FND-000001");
+    expect(decodedText.titles[0]).toBe("Title of SPC-000001");
+    expect(decodedText.titles[1]).toBe("Title of QST-000002");
+    expect(decodedText.titles[2]).toBe("");
+    expect(decodedText.titles[3]).toBe("Title of ASK-000004");
+    expect(decodedText.titles[4]).toBe("");
+    expect(decodedText.titles[5]).toBe("");
+    expect(decodedText.titles[6]).toBe("");
   });
 
   it("the still picture is a PNG of the asked size", () => {

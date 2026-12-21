@@ -69,11 +69,12 @@
       }
       tasks.set(task.id, task);
     }
-    // Capped columns omit most tasks. Count the complete published set, including repo-only tasks
-    // not yet imported by the API, and never replace a good reading with a partial response.
-    const local = overview ? new Map(JSON.parse(summary.dataset.localSlots)) :
+    // Capped columns and capped facet tables omit most tasks. Count the complete published set, including
+    // repo-only tasks not yet imported by the API, and never replace a good reading with a partial response.
+    const hasSummarySet = summary.hasAttribute("data-live-tasks");
+    const local = hasSummarySet ? new Map(JSON.parse(summary.dataset.localSlots || "[]")) :
       new Map(rows.filter((r) => r.hasAttribute("data-local-slots")).map((r) => [r.dataset.task, Number(r.dataset.localSlots)]));
-    const ids = overview ? [...summary.dataset.liveTasks.split(" ").filter(Boolean), ...local.keys()] : rows.map((r) => r.dataset.task);
+    const ids = hasSummarySet ? [...summary.dataset.liveTasks.split(" ").filter(Boolean), ...local.keys()] : rows.map((r) => r.dataset.task);
     // A task with 0 slots has no slot limit: its leases fill no slot and are named apart (as totalsText in
     // src/lib/board.ts does for the built page).
     let active = 0, unlimited = 0, capacity = 0, fulfilled = 0;

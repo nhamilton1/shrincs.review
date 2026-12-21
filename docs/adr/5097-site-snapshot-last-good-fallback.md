@@ -24,7 +24,8 @@ Option 3 (owner decision, 2026-12-12). Implemented in `scripts/ops/site-snapshot
 - `API_SNAPSHOT_URL` must be `https` and end in `/api/v1/snapshot`; otherwise, or when unset, the build fails at once.
 - A fresh snapshot (3 attempts) must pass a shape check: schema, `generated_at`, `status`, the core arrays, and
   non-empty `tasks` and `people` once the project has any.
-- Each build stores the snapshot it used at `_build/api-snapshot.json` in `site.tgz`. When the fresh snapshot is
+- Each build stores the snapshot it used gzipped at `_build/api-snapshot.json.gz` in `site.tgz` (reading legacy
+  plain `_build/api-snapshot.json` as a zero-downtime fallback). When the fresh snapshot is
   unavailable or invalid, the build reads that file from the `site-current` release (`site.tgz` must match the
   pointer's digest), emits a `Stale API snapshot` warning and publishes. Pages show the older `generated_at`.
 - With neither, the build fails and the live site stays as it is.
@@ -34,7 +35,7 @@ Option 3 (owner decision, 2026-12-12). Implemented in `scripts/ops/site-snapshot
 ## Consequences
 - An API outage no longer blocks content merges from reaching the site; live counts lag and say so (snapshot time).
 - The release is read in a build step that runs no repo code; the snapshot script itself holds no token.
-- The snapshot is served publicly at `/_build/api-snapshot.json`; it is the public `GET /api/v1/snapshot` response.
+- The snapshot is served publicly at `/_build/api-snapshot.json.gz`; it is the gzipped public `GET /api/v1/snapshot` response.
 - A long outage keeps publishing an ever older snapshot. The `Stale API snapshot` warning (and #538's freshness
   monitor, if merged) is how operators notice.
 - Builds published before this change carry no snapshot, so the first build after it needs the API.

@@ -145,9 +145,10 @@ good snapshot had tasks. `people` may not be empty once there are ledger entries
 had people. Both sources must have valid status, task, person and ledger records and a timestamp no more than
 one minute in the future. The five-minute age limit applies only to fresh fetches, never to the fallback.
 
-The last good snapshot comes from the `site-current` release: every build stores the snapshot it used at
-`_build/api-snapshot.json` inside `site.tgz` (and so on the site, for example
-`https://shrincs.review/_build/api-snapshot.json`). The build downloads `site-current.json` and `site.tgz` in a step
+The last good snapshot comes from the `site-current` release: every build stores the snapshot it used gzipped at
+`_build/api-snapshot.json.gz` inside `site.tgz` (and so on the site, for example
+`https://shrincs.review/_build/api-snapshot.json.gz`; `site-snapshot-source.ts` also falls back to legacy plain
+`_build/api-snapshot.json` during transition). The build downloads `site-current.json` and `site.tgz` in a step
 that runs no repo code, and uses the snapshot only if `site.tgz` matches the pointer's digest. A fallback build
 stores the same older snapshot, so the next build can fall back again. Builds published before this change carry no
 snapshot, so the first build after it needs the API.

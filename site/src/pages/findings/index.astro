@@ -12,7 +12,7 @@ import Ref from "../../components/Ref.astro";
 import Time from "../../components/Time.astro";
 import UntrustedText from "../../components/UntrustedText.astro";
 import WrapId from "../../components/WrapId.astro";
-import { askedQuestions, findings, graveyard, misalignmentFindings, misalignmentHallOfShame, misalignmentPendingReview, nodeIndex, openAskedQuestions, openFollowUps, policy, repo } from "../../lib/data.ts";
+import { askedQuestions, findings, graveyard, hrefFor, misalignmentFindings, misalignmentHallOfShame, misalignmentPendingReview, nodeIndex, openAskedQuestions, openFollowUps, policy, repo } from "../../lib/data.ts";
 import { plural } from "../../lib/format.ts";
 import { dateOnly, isOpenQuestion, isQuestion, newest } from "../../lib/work.ts";
 
@@ -27,7 +27,7 @@ const openRows = newest(
   [
     ...openAskedQuestions.map((x) => ({ id: x.q.id, href: `/questions/#${x.q.id}`, when: x.q.at, title: x.title, followUp: null, asker: x.q.asker, asked: true })),
     ...openCaptured.map((q) => ({ id: q.id, href: `/questions/${q.id}/`, when: q.created, title: q.title, followUp: null, asker: num(q.data.asker), asked: false })),
-    ...openFollowUps.map((f) => ({ id: f.id, href: `/leads/${f.id}/`, when: f.created, title: f.title, followUp: f, asker: null, asked: false })),
+    ...openFollowUps.map((f) => ({ id: f.id, href: hrefFor(f.id) ?? hrefFor(f.source) ?? "/leads/", when: f.created, title: f.title, followUp: f, asker: null, asked: false })),
   ],
   (r) => r.when, (r) => r.id,
 );

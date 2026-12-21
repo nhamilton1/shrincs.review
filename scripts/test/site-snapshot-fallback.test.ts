@@ -303,7 +303,7 @@ describe("resolveSnapshot", () => {
 });
 
 describe("readLastGood (site-current assets)", () => {
-  function release(files: { name: string; body: string }[], digestOverride?: string): string {
+  function release(files: { name: string; body: string | Uint8Array }[], digestOverride?: string): string {
     const dir = mkdtempSync(join(tmpdir(), "last-good-"));
     const tgz = gzipSync(makeTar([{ name: "./", type: "5" }, ...files.map((f) => ({ name: `./${f.name}`, body: f.body }))]));
     writeFileSync(join(dir, "site.tgz"), tgz);
@@ -311,14 +311,19 @@ describe("readLastGood (site-current assets)", () => {
     writeFileSync(join(dir, "site-current.json"), JSON.stringify({ sha: SHA, run_id: 7, digest: `sha256:${digest}` }));
     return dir;
   }
-  it("reads the embedded snapshot of a digest-matching release", async () => {
-    const r = await readLastGood(release([{ name: "index.html", body: "<p>" }, { name: EMBEDDED_SNAPSHOT, body: JSON.stringify(older) }]));
+  it("reads the gzipped embedded snapshot of a digest-matching release", async () => {
+    const r = await readLastGood(release([{ name: "index.html", body: "<p>" }, { name: EMBEDDED_SNAPSHOT, body: gzipSync(JSON.stringify(older)) }]));
     expect(r).toMatchObject({ ok: true, sha: SHA, value: { generated_at: older.generated_at } });
   });
-  it("refuses a mismatched digest, a site built before this change, and nothing downloaded", async () => {
-    expect(await readLastGood(release([{ name: EMBEDDED_SNAPSHOT, body: "{}" }], "0".repeat(64)))).toMatchObject({ ok: false, reason: expect.stringMatching(/digest/) });
-    expect(await readLastGood(release([{ name: "index.html", body: "<p>" }]))).toMatchObject({ ok: false, reason: expect.stringMatching(/has no _build\/api-snapshot\.json/) });
-    expect(await readLastGood(release([{ name: EMBEDDED_SNAPSHOT, body: "not json" }]))).toMatchObject({ ok: false, reason: expect.stringMatching(/cannot read/) });
+  it("falls back to legacy plain-JSON _build/api-snapshot.json for zero-downtime transition", async () => {
+    const r = await readLastGood(release([{ name: "index.html", body: "<p>" }, { name: "_build/api-snapshot.json", body: JSON.stringify(older) }]));
+    expect(r).toMatchObject({ ok: true, sha: SHA, value: { generated_at: older.generated_at } });
+  });
+  it("refuses a mismatched digest, a site built before this change, corrupt gzip/JSON, and nothing downloaded", async () => {
+    expect(await readLastGood(release([{ name: EMBEDDED_SNAPSHOT, body: gzipSync("{}") }], "0".repeat(64)))).toMatchObject({ ok: false, reason: expect.stringMatching(/digest/) });
+    expect(await readLastGood(release([{ name: "index.html", body: "<p>" }]))).toMatchObject({ ok: false, reason: expect.stringMatching(/has no _build\/api-snapshot\.json\.gz/) });
+    expect(await readLastGood(release([{ name: EMBEDDED_SNAPSHOT, body: "not gzip" }]))).toMatchObject({ ok: false, reason: expect.stringMatching(/cannot read/) });
+    expect(await readLastGood(release([{ name: EMBEDDED_SNAPSHOT, body: gzipSync("not json") }]))).toMatchObject({ ok: false, reason: expect.stringMatching(/cannot read/) });
     expect(await readLastGood(mkdtempSync(join(tmpdir(), "none-")))).toMatchObject({ ok: false, reason: expect.stringMatching(/no site-current/) });
   });
   it("streams past the legacy 3 GiB gunzipSync cap before install", async () => {
@@ -380,7 +385,7 @@ describe("readLastGood (site-current assets)", () => {
         await writeChunk(tarHeader(`./pad-${i}.bin`, padBytes));
         for (let m = 0; m < 480; m++) await writeChunk(zero1M);
       }
-      const snapBytes = new TextEncoder().encode(JSON.stringify(older));
+      const snapBytes = gzipSync(JSON.stringify(older));
       await writeChunk(tarHeader(`./${EMBEDDED_SNAPSHOT}`, snapBytes.length));
       await writeChunk(snapBytes);
       const pad = (512 - (snapBytes.length % 512)) % 512;

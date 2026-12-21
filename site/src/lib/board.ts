@@ -8,6 +8,9 @@ import { num, plural } from "./format.ts";
 /** Cards shown in one board column before the rest moves behind "Show all N". */
 export const COLUMN_CAP = 20;
 
+/** Maximum rows rendered in one board facet table (/board/<facet>/<value>/) so large state/kind tables stay bounded. */
+export const FACET_ROW_CAP = 500;
+
 /**
  * The cap for this build. BOARD_COLUMN_CAP (a whole number above zero) overrides the default; the e2e suite builds
  * a second copy of the board with a cap of 1, because the fixture tree has too few tasks to reach 20.

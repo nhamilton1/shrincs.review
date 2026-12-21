@@ -38,6 +38,16 @@ export const KIND = {
 } as const;
 export const KIND_COUNT = 14;
 
+/** Finished/leaf dot kinds: omitted titles in graph-text.json.gz and placed analytically around their parent/neighbor centroid inside their band. */
+export const FINISHED_LEAF_KINDS: ReadonlySet<number> = new Set<number>([
+  KIND.CLOSED,
+  KIND.HELD,
+  KIND.ANSWERED,
+  KIND.REVIEW,
+  KIND.COVERAGE,
+  KIND.RECHECK,
+]);
+
 export interface GraphModel {
   ids: string[];
   kind: Uint8Array;
@@ -270,7 +280,45 @@ export function layoutGraph(m: GraphModel, opts: LayoutOptions = {}): Layout {
     target[i] = r;
   }
 
-  const threads = forceLayout(m, X, Y, hop, band, target, rin, rout, isAgent, ITER, opts.threads);
+  const isLeaf = (i: number) => FINISHED_LEAF_KINDS.has(kind[i]!);
+  const skipForce = (i: number) => isAgent(i) || isLeaf(i);
+  const threads = forceLayout(m, X, Y, hop, band, target, rin, rout, skipForce, ITER, opts.threads);
+
+  // Place finished leaf kinds analytically around their neighbor/parent centroid inside their band.
+  const placed = new Uint8Array(N);
+  for (let i = 0; i < N; i++) if (!skipForce(i)) placed[i] = 1;
+  const leafOrder: number[] = [];
+  for (let i = 0; i < N; i++) if (isLeaf(i)) leafOrder.push(i);
+  leafOrder.sort((a, b) => hop[a]! - hop[b]! || a - b);
+  for (const i of leafOrder) {
+    let sx = 0, sy = 0, sw = 0;
+    for (let k = off[i]!; k < off[i + 1]!; k++) {
+      const v = nb[k]!;
+      if (!placed[v]) continue;
+      const w = hop[v]! < hop[i]! ? 2.0 : 1.0;
+      sx += X[v]! * w;
+      sy += Y[v]! * w;
+      sw += w;
+    }
+    const R = rand[i]!;
+    const b = band[i]!;
+    const bw = rout[b]! - rin[b]!;
+    let ang: number;
+    let r = target[i]!;
+    if (sw > 0) {
+      const cx = sx / sw, cy = sy / sw;
+      const cr = len(cx, cy);
+      ang = cr > 1e-6 ? Math.atan2(cy, cx) : theta[i]!;
+      ang += (R() - 0.5) * 2 * (10 / Math.max(r, 60));
+      r = Math.max(rin[b]! + bw * 0.04, Math.min(rout[b]! - bw * 0.04, r + (R() - 0.5) * bw * 0.18));
+    } else {
+      ang = theta[i]! + (R() - 0.5) * 2 * (8 / Math.max(r, 60));
+    }
+    X[i] = r * Math.cos(ang);
+    Y[i] = r * Math.sin(ang);
+    placed[i] = 1;
+  }
+
   if (SOFT > 0) softPass(m, X, Y, hop, band, rin, rout, centre, isAgent, SOFT, R0);
 
   // Agents: the mean direction of what they link to, in their band.
@@ -390,12 +438,12 @@ for (;;) {
 }
 `;
 
-/** How many helper threads to start for N dots: as asked; else none for a small swarm, and at most four. None where
+/** How many helper threads to start for N dots: as asked; else none for a small swarm, and up to eight. None where
  *  shared memory is missing. */
 function helperCount(n: number, asked: number | undefined): number {
   if (typeof SharedArrayBuffer === "undefined" || typeof Atomics === "undefined") return 0;
   if (asked !== undefined) return Math.max(0, Math.floor(asked));
-  return n < 20000 ? 0 : Math.max(0, Math.min(4, availableParallelism() - 1));
+  return n < 4000 ? 0 : Math.min(8, Math.max(1, availableParallelism() - 1));
 }
 
 /** Links pull, every dot pushes every other (Barnes-Hut, within CHARGE_MAX), a radial spring holds each dot near its
@@ -673,8 +721,8 @@ function softPass(
 // ---------------------------------------------------------------- the files the page loads
 
 /** IDs of the form PREFIX-123456 are stored as a number; the rest go in the text file. */
-const ID_PREFIXES = ["TASK", "GRV", "REV", "FND", "ASK", "COV-LSE"] as const;
-const ID_RE = /^(TASK|GRV|REV|FND|ASK)-(\d{6})$/;
+const ID_PREFIXES = ["TASK", "GRV", "REV", "FND", "ASK", "COV-LSE", "QST", "DEC", "SPC"] as const;
+const ID_RE = /^(TASK|GRV|REV|FND|ASK|QST|DEC|SPC)-(\d{6})$/;
 const COV_RE = /^COV-LSE-(\d{6})$/;
 
 /** The page's own link for an ID when the text file does not name one (public/js/graph.js, hrefOf). */
@@ -682,12 +730,13 @@ export function defaultHref(id: string): string {
   const p = id.slice(0, id.indexOf("-"));
   if (p === "FND") return `/findings/${id}/`;
   if (p === "LEAD") return `/leads/${id}/`;
-  if (p === "ASK") return `/questions/#${id}`;
+  if (p === "ASK" || p === "QST") return `/questions/${id}/`;
+  if (id.startsWith("GRV-auto-")) return `/graveyard/#${id}`;
   return `/node/${id}/`;
 }
 
 export const GRAPH_MAGIC = 0x4d525753; // "SWRM"
-const GRAPH_VERSION = 4;
+export const GRAPH_VERSION = 5;
 
 export interface EncodedGraph {
   /** gzip of the binary layout (positions, codes, links). */
@@ -701,7 +750,7 @@ export interface EncodedGraph {
  * graph.bin (little-endian). After the header, each array of 2- or 4-byte numbers is stored in byte planes (every
  * number's low byte, then every next byte), and IDs and link ends are stored as differences: both compress far better
  * (the data files must stay under 3 MB in all).
- *   Uint32[8]  header: magic "SWRM", format 4, N dots, L links, scale, radius, data version, 0
+ *   Uint32[8]  header: magic "SWRM", format 5, N dots, L links, scale, radius, data version, 0
  *   Uint32[N]  ID code minus the previous dot's (mod 2^32). ID code: (prefix number << 24) | number for IDs
  *              PREFIX-123456; 0xFFFFFFFF when the ID is in the text file
  *   Uint32[L]  links, each stored once at its lower-numbered end, sorted by that end, then by the other end: the other
@@ -776,7 +825,8 @@ export function encodeGraph(m: GraphModel, lay: Layout, version: number): Encode
   for (const [i, c] of [...m.reviews.entries()].sort((a, b) => a[0] - b[0])) reviews[i] = c;
   const cov: Record<number, [string, string[]]> = {};
   for (const [i, c] of [...m.cov.entries()].sort((a, b) => a[0] - b[0])) cov[i] = c;
-  const json = JSON.stringify({ n: N, v: version >>> 0, prefixes: ID_PREFIXES, states: m.states, ids: textIds, hrefs, titles: m.titles, reviews, cov });
+  const titles = m.titles.map((title, i) => (FINISHED_LEAF_KINDS.has(m.kind[i]!) ? "" : title));
+  const json = JSON.stringify({ n: N, v: version >>> 0, prefixes: ID_PREFIXES, states: m.states, ids: textIds, hrefs, titles, reviews, cov });
   const textRaw = new TextEncoder().encode(json);
   // mtime 0 and no file name in the gzip header: the same model gives the same bytes.
   return {

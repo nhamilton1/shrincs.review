@@ -8,7 +8,7 @@ import Base from "../../../layouts/Base.astro";
 import BoardView from "../../../components/BoardView.astro";
 import BoardFreshness from "../../../components/board/BoardFreshness.astro";
 import { tasks } from "../../../lib/data.ts";
-import { boardTotals, facetRows, totalsText, type BoardFacet } from "../../../lib/board.ts";
+import { FACET_ROW_CAP, boardTotals, facetRows, totalsText, type BoardFacet } from "../../../lib/board.ts";
 import { isPrimaryShard } from "../../../lib/route-partition.ts";
 
 export const getStaticPaths = (() => !isPrimaryShard() ? [] : [
@@ -20,15 +20,18 @@ const facet = Astro.params.facet as BoardFacet;
 const value = String(Astro.params.value);
 const rows = facetRows(tasks, facet, value);
 const totals = boardTotals(rows);
+const capped = rows.length > FACET_ROW_CAP;
+const liveTaskIds = capped ? rows.filter((t) => t.live).map((t) => t.id).join(" ") : undefined;
+const localSlots = capped ? JSON.stringify(rows.filter((t) => !t.live).map((t) => [t.id, t.slots])) : undefined;
 const phrase = { kind: "Tasks of kind", track: "Tasks on track", state: "Tasks in state" }[facet];
 ---
 <Base title={`${phrase} ${value}`} scripts={["/js/board-freshness.js"]}>
   <div class="page-head">
     <h1>{phrase} {value}</h1>
-    <p class="list-count" data-board-count>{totalsText(totals)}</p>
+    <p class="list-count" data-board-count data-live-tasks={liveTaskIds} data-local-slots={localSlots}>{totalsText(totals)}</p>
     <BoardFreshness tasks />
   </div>
   {rows.length === 0
     ? <p class="empty" data-board-empty>No {phrase.toLowerCase()} {value}.</p>
-    : <BoardView rows={rows} facet={facet} label={`${phrase} ${value}`} />}
+    : <BoardView rows={rows} facet={facet} facetCap={FACET_ROW_CAP} label={`${phrase} ${value}`} />}
 </Base>

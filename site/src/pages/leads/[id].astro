@@ -11,7 +11,7 @@ import Ref from "../../components/Ref.astro";
 import StateLabel from "../../components/StateLabel.astro";
 import Time from "../../components/Time.astro";
 import UntrustedText from "../../components/UntrustedText.astro";
-import { followUps, nodeIndex, repo, type NodeEntry } from "../../lib/data.ts";
+import { followUps, hasLeadPage, nodeIndex, repo, type NodeEntry } from "../../lib/data.ts";
 import { isPrimaryShard, isSampledBuild, samplePages } from "../../lib/route-partition.ts";
 import { assertSafeSegment, isSafeSegment } from "../../lib/safe-path.ts";
 
@@ -24,7 +24,7 @@ export const getStaticPaths = (() => {
       .filter((n): n is NodeEntry => !!n)
       .map((node) => ({ params: { id: assertSafeSegment(node.id, "leads/[id]") }, props: { node } })),
     ...followUps
-      .filter((followUp) => isSafeSegment(followUp.id))
+      .filter((followUp) => isSafeSegment(followUp.id) && hasLeadPage(followUp))
       .map((followUp) => ({ params: { id: assertSafeSegment(followUp.id, "leads/[id]") }, props: { followUp } })),
   ];
   return isSampledBuild ? samplePages(all) : all;

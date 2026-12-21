@@ -8,6 +8,7 @@ import Ref from "./Ref.astro";
 import StateLabel from "./StateLabel.astro";
 import UntrustedText from "./UntrustedText.astro";
 import WrapId from "./WrapId.astro";
+import { hrefFor } from "../lib/data.ts";
 interface Props { items: DerivedLead[]; empty?: string; showState?: boolean; /** Names the scroll region for screen readers. */ label?: string }
 const { items, empty = "No open follow-up questions.", showState = false, label = "Follow-up questions" } = Astro.props;
 ---
@@ -18,7 +19,7 @@ const { items, empty = "No open follow-up questions.", showState = false, label 
       <tbody>
         {items.map((f) => (
           <tr data-follow-up={f.id}>
-            <td><WrapId id={f.id} href={`/leads/${f.id}/`} /></td>
+            <td><WrapId id={f.id} href={hrefFor(f.id) ?? hrefFor(f.source)} /></td>
             <td class="col-title"><UntrustedText inline text={f.title} objectId={f.id} authorId={f.credited[0] ?? null} />{f.severity_guess && <span class="cell-note">Severity guess: {f.severity_guess}</span>}</td>
             <td><Ref id={f.source} /></td>
             <td>{f.targets.map((t, i) => <>{i > 0 && ", "}<Ref id={t} /></>)}</td>

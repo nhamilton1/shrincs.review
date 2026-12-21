@@ -538,10 +538,13 @@ export const followUps: DerivedLead[] = (() => {
     return [];
   }
 })();
+/** Whether a derived follow-up gets its own static /leads/<id>/ page (unpromoted graveyard-derived ones link to their source GRV record). */
+export const hasLeadPage = (f: Pick<DerivedLead, "promoted_to" | "source">): boolean =>
+  f.promoted_to !== null || !f.source.startsWith("GRV-");
 /** Follow-ups not yet promoted or dropped through triage: the swarm's open questions. */
 export const openFollowUps: DerivedLead[] = followUps.filter((f) => f.state === "proposed");
 for (const f of followUps) touchAuthors(f.credited);
-const followUpIds = new Set<string>(followUps.map((f) => f.id));
+const followUpById = new Map<string, DerivedLead>(followUps.map((f) => [f.id, f]));
 const followUpsBySource = new Map<string, DerivedLead[]>();
 for (const f of followUps) {
   let list = followUpsBySource.get(f.source);
@@ -750,7 +753,11 @@ export function mentionsOfAsk(askId: string): AskMentions {
 
 /** Canonical page for an ID, or null when it has none on this site. */
 export function hrefFor(id: string): string | null {
-  if (id.startsWith("LEAD-auto-")) return followUpIds.has(id) ? `/leads/${id}/` : null;
+  if (id.startsWith("LEAD-auto-")) {
+    const f = followUpById.get(id);
+    if (!f) return null;
+    return hasLeadPage(f) ? `/leads/${id}/` : hrefFor(f.source);
+  }
   if (/^FND-\d+$/.test(id)) return findingRowById.has(id) ? `/findings/${id}/` : null;
   if (/^ASK-\d+$/.test(id)) return askedById.has(id) ? `/questions/${id}/` : null;
   if (/^QST-\d+$/.test(id)) return nodeIndex.has(id) ? `/questions/${id}/` : null;

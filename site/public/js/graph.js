@@ -96,7 +96,7 @@
     // The page, the layout and the words must come from the same build (a cache may still hold an older file).
     const want = Number(stage.getAttribute("data-version"));
     if (T.n !== N || head[6] !== want || T.v !== want) return STALE;
-    if (head[1] !== 4 || bin.byteLength !== 32 + N * 14 + L * 5) return NO_PICTURE;
+    if (head[1] !== 5 || bin.byteLength !== 32 + N * 14 + L * 5) return NO_PICTURE;
     const u8 = new Uint8Array(bin);
     let o = 32;
     // n numbers of w bytes, stored as w byte planes (every low byte, then every next byte), back in number order.
@@ -204,7 +204,8 @@
       const id = idOf(n), p = pre(id);
       if (p === "FND") return "/findings/" + id + "/";
       if (p === "LEAD") return "/leads/" + id + "/";
-      if (p === "ASK") return "/questions/#" + id;
+      if (p === "ASK" || p === "QST") return "/questions/" + id + "/";
+      if (id.indexOf("GRV-auto-") === 0) return "/graveyard/#" + id;
       return "/node/" + id + "/";
     }
     function kindWord(n) {
@@ -590,9 +591,9 @@
     function showCard(n, px, py, pin) {
       fillCard(n);
       card.hidden = false; card.classList.toggle("is-pinned", !!pin); stage.classList.add("is-card");
-      // A title longer than three lines is cut by the clamp; say where the rest is.
+      // Show "Full title on the record page." when the title is omitted from the compact payload or cut by the clamp.
       cEl.more.hidden = true;
-      cEl.more.hidden = cEl.title.hidden || cEl.title.scrollHeight <= cEl.title.clientHeight + 2;
+      cEl.more.hidden = !cEl.title.hidden && cEl.title.scrollHeight <= cEl.title.clientHeight + 2;
       if (pin) { pinned = n; card.setAttribute("role", "dialog"); card.setAttribute("aria-label", "Record " + idOf(n)); stage.setAttribute("data-pinned", idOf(n)); writeUrl(); }
       else { card.removeAttribute("role"); card.removeAttribute("aria-label"); }
       placeCard(px, py);

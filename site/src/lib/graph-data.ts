@@ -52,7 +52,7 @@ function buildModel(): GraphModel {
   const agents = new Map<number, AgentStats>();
 
   for (const r of knowledgeAtlas.records.values()) {
-    if (r.kind === "web-digest" || r.kind === "web-topic") continue;
+    if (r.kind === "web-digest" || r.kind === "web-topic" || r.kind === "follow-up") continue;
     if (r.kind === "pin" && r.state === "historical") continue;
     let kind: number;
     if (r.kind === "finding") kind = r.state === "accepted" ? KIND.ACCEPTED : CLOSED_FINDING_STATES.has(r.state) ? KIND.CLOSED : KIND.REVIEWING;
@@ -65,7 +65,7 @@ function buildModel(): GraphModel {
       });
       kind = ANSWERED_STATES.has(r.state) || answered ? KIND.ANSWERED : KIND.OPEN;
     } else if (r.kind === "review" || r.kind === "decision") kind = KIND.REVIEW;
-    else if (r.kind === "follow-up" || r.kind === "lead") kind = KIND.LEAD;
+    else if (r.kind === "lead") kind = KIND.LEAD;
     else kind = r.id.startsWith("SPC-") && r.stratum === "core-protocol" ? KIND.SPEC : KIND.SOURCE;
 
     const isFinding = kind === KIND.ACCEPTED || kind === KIND.REVIEWING || kind === KIND.CLOSED;

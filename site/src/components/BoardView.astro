@@ -8,57 +8,69 @@ import Ref from "./Ref.astro";
 import StateLabel from "./StateLabel.astro";
 import Time from "./Time.astro";
 import type { TaskRow } from "../lib/data.ts";
-import { boardColumns, columnCap, slotText, type BoardFacet } from "../lib/board.ts";
-import { num } from "../lib/format.ts";
+import { FACET_ROW_CAP, boardColumns, columnCap, slotText, type BoardFacet } from "../lib/board.ts";
+import { num, plural } from "../lib/format.ts";
 
 interface Props {
   rows: TaskRow[];
   /** Set on a facet page: the table leaves out the column that every row shares. */
   facet?: BoardFacet;
+  /** Maximum rows rendered in a facet table before capping. */
+  facetCap?: number;
   /** Accessible name of the table's scroll box. */
   label?: string;
 }
-const { rows, facet, label = "Tasks" } = Astro.props;
+const { rows, facet, facetCap = FACET_ROW_CAP, label = "Tasks" } = Astro.props;
 const cap = columnCap();
 const cols = facet ? [] : boardColumns(rows, cap);
 const filled = cols.filter((c) => c.total > 0);
 const empty = cols.filter((c) => c.total === 0);
+const shownFacetRows = facet ? rows.slice(0, facetCap) : rows;
+const facetCapped = !!facet && rows.length > shownFacetRows.length;
 /** "awaiting-outcome" -> "Awaiting outcome": the heading of a column. The state itself stays in data-column. */
 const heading = (state: string) => (state.charAt(0).toUpperCase() + state.slice(1)).replaceAll("-", " ");
 ---
 {facet ? (
-  <div class="table-scroll" tabindex="0" role="region" aria-label={label}>
-    <table class="bd-table" data-board-table>
-      <thead>
-        <tr>
-          <th scope="col">Task</th>
-          <th scope="col">Title</th>
-          {facet !== "state" && <th scope="col">State</th>}
-          {facet !== "kind" && <th scope="col">Kind</th>}
-          {facet !== "track" && <th scope="col">Track</th>}
-          <th scope="col">Min tier</th>
-          <th scope="col">Slots</th>
-          <th scope="col">Held by</th>
-          <th scope="col">Created</th>
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((t) => (
-          <tr data-task={t.id} data-group={t.state} data-local-slots={!t.live ? t.slots : undefined}>
-            <td><Ref id={t.id} /></td>
-            <td class="bd-wide">{t.title}</td>
-            {facet !== "state" && <td><StateLabel state={t.state} /></td>}
-            {facet !== "kind" && <td class="nowrap">{t.kind}</td>}
-            {facet !== "track" && <td class="nowrap">{t.track}</td>}
-            <td>{t.min_tier || <span class="muted">Unknown</span>}</td>
-            <td><span class="nowrap" data-slots>{slotText(t)}</span><strong data-state-change></strong></td>
-            <td data-holders>{t.holders.length > 0 ? t.holders.map((h, i) => <>{i > 0 && ", "}<Person id={h.id} /></>) : <span class="muted">Nobody</span>}</td>
-            <td>{t.data?.created ? <Time iso={String(t.data.created)} /> : <span class="muted">Not recorded</span>}</td>
+  <>
+    {facetCapped && (
+      <p class="note" data-board-cap-note>
+        Showing the first {num(shownFacetRows.length)} of {plural(rows.length, "task")} in board order.
+        Use the <a href="/board/">task board explorer</a> or <a href="/data/">bulk export</a> for the complete list.
+      </p>
+    )}
+    <div class="table-scroll" tabindex="0" role="region" aria-label={label}>
+      <table class="bd-table" data-board-table>
+        <thead>
+          <tr>
+            <th scope="col">Task</th>
+            <th scope="col">Title</th>
+            {facet !== "state" && <th scope="col">State</th>}
+            {facet !== "kind" && <th scope="col">Kind</th>}
+            {facet !== "track" && <th scope="col">Track</th>}
+            <th scope="col">Min tier</th>
+            <th scope="col">Slots</th>
+            <th scope="col">Held by</th>
+            <th scope="col">Created</th>
           </tr>
-        ))}
-      </tbody>
-    </table>
-  </div>
+        </thead>
+        <tbody>
+          {shownFacetRows.map((t) => (
+            <tr data-task={t.id} data-group={t.state} data-local-slots={!t.live ? t.slots : undefined}>
+              <td><Ref id={t.id} /></td>
+              <td class="bd-wide">{t.title}</td>
+              {facet !== "state" && <td><StateLabel state={t.state} /></td>}
+              {facet !== "kind" && <td class="nowrap">{t.kind}</td>}
+              {facet !== "track" && <td class="nowrap">{t.track}</td>}
+              <td>{t.min_tier || <span class="muted">Unknown</span>}</td>
+              <td><span class="nowrap" data-slots>{slotText(t)}</span><strong data-state-change></strong></td>
+              <td data-holders>{t.holders.length > 0 ? t.holders.map((h, i) => <>{i > 0 && ", "}<Person id={h.id} /></>) : <span class="muted">Nobody</span>}</td>
+              <td>{t.data?.created ? <Time iso={String(t.data.created)} /> : <span class="muted">Not recorded</span>}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  </>
 ) : (
   <>
     <div class="bd-board" data-board data-cap={cap}>

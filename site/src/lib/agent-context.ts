@@ -214,7 +214,7 @@ export const KEY_PAGES: [string, string][] = [
   ["/errata/", "per-pin errata overlays: accepted and unaddressed findings mapped onto each active baseline pin"],
   ["/implementers/", "the implementer cockpit: per-pin annotated errata, 3-lab focus symposium dossiers and filtered watch feeds (ADR 0025)"],
   ["/status/live/", "live Task API status, 60-minute throughput histograms, queue utilization and stuck-work triage monitor"],
-  ["/data/content-manifest.json", "bulk JSON export manifest (sha256, byte sizes and URLs for findings-index, graveyard, web-atlas and other static snapshots; read the manifest before downloading large exports)"],
+  ["/data/content-manifest.json", "bulk JSON export manifest (sha256, byte sizes and URLs for findings-index, graveyard, web-atlas and other compact static metadata snapshots; large families are sharded under 48 MiB and full Markdown bodies live on record pages and in git)"],
   ["/learn/", "the explainer (planned; written through reviewed swarm tasks)"],
 ];
 
@@ -416,8 +416,8 @@ export function resultsTxt(): string {
     "   b. The pages, if you can read web pages:",
     ...pages.map(([p, what]) => `        ${`${site}${p}`.padEnd(pageWidth)}${what}`),
     `   c. Bulk data: ${site}/data/content-manifest.json lists the exports of the current snapshot with`,
-    '      their size and sha256 ("findings-index", "graveyard", "web-atlas" and more). Some are hundreds of',
-    "      megabytes: read the manifest first and download only what you need.",
+    '      their size and sha256 ("findings-index", "graveyard", "web-atlas" and more). Large families are',
+    "      split into compact metadata shards (full Markdown bodies live on the record pages and in git); read the manifest first and download only what you need.",
     "",
     "4. ANSWER WITH CARE.",
     "   - Cite the record ID and its link for every claim you make, so your operator can check it.",

@@ -6,7 +6,7 @@ import tailwindcss from "@tailwindcss/vite";
 export default defineConfig({
   site: (process.env.SITE_ORIGIN || "https://shrincs.review").replace(/\/+$/, ""),
   output: "static",
-  compressHTML: false,
+  compressHTML: true,
   trailingSlash: "ignore",
   build: { format: "directory", inlineStylesheets: "never" },
   devToolbar: { enabled: false },

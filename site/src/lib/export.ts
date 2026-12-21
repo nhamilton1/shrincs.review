@@ -16,49 +16,87 @@ export interface ExportFile {
   body: string;
 }
 
+export const EXPORT_SHARD_MAX_RECORDS = 10_000;
+export const EXPORT_SHARD_MAX_BYTES = 48 * 1024 * 1024;
+
 function file(name: string, description: string, data: unknown[]): ExportFile {
   // Keep volatile snapshot metadata in content-manifest.json only so unchanged shards retain stable SHA-256 filenames.
   const payload = {
     name,
     records: data,
   };
-  const body = `${data.length > 2000 ? JSON.stringify(payload) : JSON.stringify(payload, null, 1)}\n`;
+  const body = `${JSON.stringify(payload)}\n`;
   const h = sha256(body);
   return { name, description, sha256: h, path: `/data/content/${h}.json`, bytes: Buffer.byteLength(body), records: data.length, body };
 }
 
-function shardedFiles(name: string, description: string, data: unknown[], chunkSize = 10_000): ExportFile[] {
-  if (data.length <= chunkSize) return [file(name, description, data)];
-  const total = Math.ceil(data.length / chunkSize);
-  const out: ExportFile[] = [];
-  for (let i = 0; i < total; i++) {
-    const slice = data.slice(i * chunkSize, (i + 1) * chunkSize);
-    const partName = i === 0 ? name : `${name}-part-${i + 1}`;
-    out.push(file(partName, `${description} (part ${i + 1} of ${total}).`, slice));
+export function shardedFiles(
+  name: string,
+  description: string,
+  data: unknown[],
+  maxRecords = EXPORT_SHARD_MAX_RECORDS,
+  maxBytes = EXPORT_SHARD_MAX_BYTES,
+): ExportFile[] {
+  const chunks: unknown[][] = [];
+  const envelopeBytes = Buffer.byteLength(JSON.stringify({ name: `${name}-part-999`, records: [] })) + 1;
+  let current: unknown[] = [];
+  let currentBytes = envelopeBytes;
+
+  for (const row of data) {
+    const rowBytes = Buffer.byteLength(JSON.stringify(row));
+    const added = rowBytes + (current.length > 0 ? 1 : 0);
+    if (current.length > 0 && (current.length >= maxRecords || currentBytes + added > maxBytes)) {
+      chunks.push(current);
+      current = [row];
+      currentBytes = envelopeBytes + rowBytes;
+    } else {
+      current.push(row);
+      currentBytes += added;
+    }
   }
-  return out;
+  if (current.length > 0 || chunks.length === 0) chunks.push(current);
+
+  if (chunks.length === 1) return [file(name, description, chunks[0]!)];
+  const total = chunks.length;
+  return chunks.map((slice, i) => {
+    const partName = i === 0 ? name : `${name}-part-${i + 1}`;
+    return file(partName, `${description} (part ${i + 1} of ${total}).`, slice);
+  });
 }
 
-const strip = <T extends { body?: string }>(x: T) => x;
+const strip = <T extends { body?: string }>(x: T): Omit<T, "body"> => {
+  const { body: _body, ...rest } = x;
+  return rest;
+};
 
 const nodeExportRows = !isPrimaryShard()
   ? []
   : (isSampledBuild ? sampleNodeEntries([...nodeIndex.values()]) : [...nodeIndex.values()]).map((n) => ({
-      id: n.id, type: n.type, path: n.path, data: n.data, body: n.body,
+      id: n.id, type: n.type, path: n.path, data: n.data, body_bytes: Buffer.byteLength(n.body),
     }));
 
 export const exportFiles: ExportFile[] = !isPrimaryShard() ? [] : [
-  file("findings", "Every finding record with its reviews, decisions, withdrawal and evidence list, plus the derived outcome.",
-    repo.findings.map((b) => ({ finding: strip(b.finding), reviews: b.reviews, decisions: b.decisions, withdrawal: b.withdrawal ?? null, evidence: b.evidence, outcome: outcomes.get(b.finding.data.id) ?? null }))),
+  ...shardedFiles(
+    "findings",
+    "Every finding record (front matter and metadata; full Markdown bodies live on the record pages and in git) with its reviews, decisions, withdrawal and evidence list, plus the derived outcome.",
+    repo.findings.map((b) => ({
+      finding: strip(b.finding),
+      reviews: b.reviews.map(strip),
+      decisions: b.decisions.map(strip),
+      withdrawal: b.withdrawal ? strip(b.withdrawal) : null,
+      evidence: b.evidence,
+      outcome: outcomes.get(b.finding.data.id) ?? null,
+    })),
+  ),
   file("findings-index", "Index rows shown on /findings, including intake records without a merged finding.",
     findings.map((f) => ({ id: f.id, title: f.title, finding_type: f.finding_type, state: f.state, claimed: f.claimed, verified: f.verified, targets: f.targets, authors: f.authors, source: f.source, ...(f.misalignment_origin ? { misalignment_origin: f.misalignment_origin } : {}) }))),
-  ...shardedFiles("nodes", "All indexed records, including graph nodes, tasks, pins, findings, reviews, coverage notes, decisions, leads and graveyard files (front matter and body)", nodeExportRows),
-  file("tasks", "Task board rows: definitions joined with live slot state.", tasks.map(({ data: _d, ...t }) => t)),
+  ...shardedFiles("nodes", "All indexed records, including graph nodes, tasks, pins, findings, reviews, coverage notes, decisions, leads and graveyard files (front matter and metadata; full Markdown bodies live on the record pages and in git).", nodeExportRows),
+  ...shardedFiles("tasks", "Task board rows: definitions joined with live slot state.", tasks.map(({ data: _d, ...t }) => t)),
   file("pins", "Baseline pin files.", repo.pins),
-  file("graveyard", "Derived and submitted graveyard entries.", graveyard),
+  ...shardedFiles("graveyard", "Derived and submitted graveyard entries.", graveyard),
   file("people", "People with their public facts.", allPeopleIds().map((id) => personInfo(id))),
   file("governance", "Maintainer roster, badges, tier overrides and conflicts register.", [repo.governance]),
-  file("activity", "Activity feed items.", activity),
+  ...shardedFiles("activity", "Activity feed items.", activity),
   file("policy-versions", "Versions of every policy file used for this build.", Object.entries(policy).map(([k, v]) => ({ policy: k, version: (v as { version?: string }).version ?? null }))),
   file("protocol", "Protocol versions mirrored on this site.", protocol.versions.map((v) => ({ version: v.version, sha256: v.sha256 }))),
   file("web-atlas", "4-stratum Distributed Knowledge Web overview with segregated counts and content-addressed topic pointers.",

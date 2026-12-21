@@ -10,11 +10,17 @@ import Time from "../../components/Time.astro";
 import FollowUpList from "../../components/FollowUpList.astro";
 import UntrustedText from "../../components/UntrustedText.astro";
 import { followUpPolicy } from "@shrincs/checker";
-import { followUps, implementerFocus, loginOf, policy, repo } from "../../lib/data.ts";
-import { plural } from "../../lib/format.ts";
+import { followUps, hasLeadPage, implementerFocus, loginOf, policy, repo } from "../../lib/data.ts";
+import { num, plural } from "../../lib/format.ts";
 import { dateOnly } from "../../lib/work.ts";
 const leads = [...repo.leads].sort((a, b) => b.data.id.localeCompare(a.data.id));
 const proposed = followUps.filter((f) => f.state === "proposed").length;
+const FOLLOW_UP_CAP = 200;
+const leadPageFollowUps = followUps.filter((f) => hasLeadPage(f));
+const shownFollowUps = [...(leadPageFollowUps.length > 0 ? leadPageFollowUps : followUps)]
+  .sort((a, b) => (a.state === "proposed" ? 0 : 1) - (b.state === "proposed" ? 0 : 1) || b.created.localeCompare(a.created) || b.id.localeCompare(a.id))
+  .slice(0, FOLLOW_UP_CAP);
+const followUpsCapped = followUps.length > shownFollowUps.length;
 const none = "none";
 // REQ-755, ADR 0032 amendment of 2026-12-12: while the launch switch is on, approvals from T2 or above count.
 const triageApprovals = policy.tiers.launch_open_tiers === true ? "two independent approvals from tier T2 or above" : "two independent T3 approvals";
@@ -57,7 +63,13 @@ const followUpCap = followUpPolicy(policy).per_pr;
       On merge each becomes a <em>proposed</em> lead <code>LEAD-auto-…</code>. Triage (a maintainer, or {triageApprovals}) promotes it to a
       <code>LEAD-</code> file and a <code>lead-research</code> task, or drops it. Each open follow-up also becomes a lead-research task for others on import; the asker earns a small credit only when someone else's finding from it is accepted (ADR 0033).
       Their text is untrusted contributor data.</p>
-    <FollowUpList items={followUps} showState empty="No follow-up questions yet." label="Follow-up questions from merged work" />
+    {followUpsCapped && (
+      <p class="note" data-follow-up-cap-note>
+        Showing the newest {num(shownFollowUps.length)} non-graveyard and open follow-ups of {plural(followUps.length, "follow-up")}.
+        Browse the full paginated open follow-up list on <a href="/questions/#fu-h">Questions</a> or fetch everything via the <a href="/data/">bulk export</a>.
+      </p>
+    )}
+    <FollowUpList items={shownFollowUps} showState empty="No follow-up questions yet." label="Follow-up questions from merged work" />
   </section>
 
   {implementerFocus.length > 0 && (
