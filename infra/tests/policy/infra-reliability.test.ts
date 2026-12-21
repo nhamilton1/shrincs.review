@@ -243,6 +243,14 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
     for (const path of ["/api/v1/snapshot", "/api/v1/board", "/api/v1/designations"]) {
       expect(web).toContain(`"${path}"`);
     }
+    const cachedList = /public_cached_api_paths\s*=\s*\[([\s\S]*?)\]/.exec(web)?.[1] ?? "";
+    for (const path of ["/api/v1/leaderboards", "/api/v1/leaderboards/*"]) {
+      expect(cachedList, path).toContain(`"${path}"`);
+    }
+    const largeList = /public_large_api_paths\s*=\s*\[([\s\S]*?)\]/.exec(web)?.[1] ?? "";
+    for (const path of ["/api/v1/leaderboards", "/api/v1/leaderboards/*"]) {
+      expect(largeList, path).not.toContain(`"${path}"`);
+    }
     expect(web).toContain("contains(local.public_large_api_paths, ordered_cache_behavior.value) ? aws_cloudfront_cache_policy.api_large.id : aws_cloudfront_cache_policy.api_public.id");
 
     const monitoring = block("modules/web-host/main.tf", "aws_cloudfront_monitoring_subscription", "site");

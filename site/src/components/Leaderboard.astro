@@ -37,8 +37,19 @@ const tracks = split ? (Object.keys(TRACKS) as TrackKey[]).map((k) => ({ key: k,
 const other = (id: number, total: number) => total - tracks.reduce((s, t) => s + (t.points.get(id) ?? 0), 0);
 const showOther = split && rows.some((r) => other(r.id, r.centipoints) !== 0);
 /** The per-track cells of one row: points from each track, then the points outside every track when that column shows. */
-const splitCells = (id: number, total: number) => [...tracks.map((t) => t.points.get(id) ?? 0), ...(showOther ? [other(id, total)] : [])];
+const splitCells = (id: number, total: number): { key: string; cp: number }[] => [
+  ...tracks.map((t) => ({ key: t.key, cp: t.points.get(id) ?? 0 })),
+  ...(showOther ? [{ key: "other", cp: other(id, total) }] : []),
+];
+const hostKind = board === "reviewers" ? "reviewers" : split ? "split" : "board";
 ---
+<div
+  data-lb-host={`${board}/${window}`}
+  data-lb-kind={hostKind}
+  data-lb-compact={compact ? "1" : undefined}
+  data-lb-label={label}
+  data-lb-join-empty={showJoinOnEmpty ? "1" : undefined}
+>
 {board === "reviewers" ? (
   rrows.length === 0
     ? <p class="empty" data-leaderboard-empty>Nobody has {REVIEWER_MIN} decided reviews {when}.{showJoinOnEmpty && <> A review counts here once its finding is decided: <a href="/join/">how to join</a>.</>}</p>
@@ -48,11 +59,11 @@ const splitCells = (id: number, total: number) => [...tracks.map((t) => t.points
           <thead><tr><th scope="col">Rank</th><th scope="col">Person</th><th scope="col" class="num">Match rate</th><th scope="col" class="num">Matched of decided</th>{!compact && <th scope="col">Declared agents</th>}</tr></thead>
           <tbody>{rrows.map((r, i) => (
             <tr data-lb-row={r.id}>
-              <td class="lb-rank">{i + 1}</td>
-              <td class="lb-person"><Person id={r.id} /></td>
-              <td class="num lb-points">{(r.rate * 100).toFixed(1)}%</td>
-              <td class="num">{r.matched} of {r.decided}</td>
-              {!compact && <td>{r.agents.length === 0 ? <span class="muted">None declared</span> : <ul class="lb-agents">{r.agents.map((a) => <li>{a}</li>)}</ul>}</td>}
+              <td class="lb-rank" data-lb-rank>{i + 1}</td>
+              <td class="lb-person" data-lb-person><Person id={r.id} /></td>
+              <td class="num lb-points" data-lb-rate>{(r.rate * 100).toFixed(1)}%</td>
+              <td class="num" data-lb-matched>{r.matched} of {r.decided}</td>
+              {!compact && <td data-lb-agents>{r.agents.length === 0 ? <span class="muted">None declared</span> : <ul class="lb-agents">{r.agents.map((a) => <li>{a}</li>)}</ul>}</td>}
             </tr>
           ))}</tbody>
         </table>
@@ -74,7 +85,7 @@ const splitCells = (id: number, total: number) => [...tracks.map((t) => t.points
               {split && <th scope="col" class="lb-col-meta">Joined</th>}
               {split && <th scope="col" class="lb-col-num">Velocity</th>}
               {tracks.map((t) => <th scope="col" class="num">{t.label}</th>)}
-              {showOther && <th scope="col" class="num">Other</th>}
+              {showOther && <th scope="col" class="num" data-lb-other-col>Other</th>}
               {!compact && <th scope="col">Declared agents</th>}
             </tr>
           </thead>
@@ -82,10 +93,10 @@ const splitCells = (id: number, total: number) => [...tracks.map((t) => t.points
             const t = split ? personTelemetry(r.id) : null;
             return (
               <tr data-lb-row={r.id}>
-                <td class="lb-rank">{i + 1}</td>
-                <td class="lb-person"><Person id={r.id} /></td>
+                <td class="lb-rank" data-lb-rank>{i + 1}</td>
+                <td class="lb-person" data-lb-person><Person id={r.id} /></td>
                 <td class="num lb-points" data-lb-points>{formatPoints(r.centipoints)}</td>
-                {!compact && <td class="num">{r.entries}</td>}
+                {!compact && <td class="num" data-lb-entries>{r.entries}</td>}
                 {split && t && (
                   <td class="lb-joined" data-lb-joined>
                     {t.joinedDate ? `${t.joinedDate} · ${t.activeSpanLabel}` : "—"}
@@ -98,8 +109,8 @@ const splitCells = (id: number, total: number) => [...tracks.map((t) => t.points
                       : <span class="muted">warming up</span>}
                   </td>
                 )}
-                {splitCells(r.id, r.centipoints).map((cp) => <td class:list={["num", cp === 0 && "bd-zero"]}>{cp === 0 ? "0" : formatPoints(cp)}</td>)}
-                {!compact && <td>{r.agents.length === 0 ? <span class="muted">None declared</span> : <ul class="lb-agents">{r.agents.map((a) => <li>{a}</li>)}</ul>}</td>}
+                {splitCells(r.id, r.centipoints).map(({ key, cp }) => <td class:list={["num", cp === 0 && "bd-zero"]} data-lb-track={key}>{cp === 0 ? "0" : formatPoints(cp)}</td>)}
+                {!compact && <td data-lb-agents>{r.agents.length === 0 ? <span class="muted">None declared</span> : <ul class="lb-agents">{r.agents.map((a) => <li>{a}</li>)}</ul>}</td>}
               </tr>
             );
           })}</tbody>
@@ -114,3 +125,4 @@ const splitCells = (id: number, total: number) => [...tracks.map((t) => t.points
       </>
     )
 )}
+</div>

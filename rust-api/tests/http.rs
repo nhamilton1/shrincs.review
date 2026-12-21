@@ -288,7 +288,7 @@ fn a_command_sent_twice_is_done_once() {
 #[test]
 fn what_the_edge_keeps_is_the_same_for_everybody() {
     let header = |r: &Reply, name: &str| r.headers.iter().find(|h| h.0 == name).map(|h| h.1.clone());
-    for path in ["/api/v1/snapshot", "/api/v1/status", "/api/v1/queue", "/api/v1/board", "/api/v1/designations", "/api/v1/guardrails"] {
+    for path in ["/api/v1/snapshot", "/api/v1/status", "/api/v1/queue", "/api/v1/board", "/api/v1/leaderboards", "/api/v1/leaderboards/overall/all", "/api/v1/designations", "/api/v1/guardrails"] {
         let api = Api::new();
         let Who::Token(token) = api.sign_in(9_500_001) else { unreachable!() };
         let Who::Browser { cookie, .. } = api.browser(MAINTAINER) else { unreachable!() };

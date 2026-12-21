@@ -23,6 +23,8 @@ locals {
     "/api/v1/status",
     "/api/v1/queue",
     "/api/v1/board",
+    "/api/v1/leaderboards",
+    "/api/v1/leaderboards/*",
     "/api/v1/designations",
     "/api/v1/guardrails",
   ]

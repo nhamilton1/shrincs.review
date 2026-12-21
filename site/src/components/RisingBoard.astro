@@ -69,6 +69,12 @@ const fmtConfirmed = (r: RisingRow) => {
   return "0 filed";
 };
 ---
+<div
+  data-lb-host={`${mode}/${window}`}
+  data-lb-kind={mode}
+  data-lb-label={label}
+  data-lb-join-empty={showJoinOnEmpty ? "1" : undefined}
+>
 {rows.length === 0 ? (
   <p class="empty" data-leaderboard-empty data-rising-empty={`${mode}/${window}`}>
     {mode === "velocity"
@@ -107,13 +113,13 @@ const fmtConfirmed = (r: RisingRow) => {
           const segs = splitSegments(r);
           return (
             <tr data-lb-row={r.id}>
-              <td class="lb-rank">{i + 1}</td>
+              <td class="lb-rank" data-lb-rank>{i + 1}</td>
               {mode === "rising" && (
                 <td class:list={["lb-climb mono", r.rankClimb === null ? "lb-climb--new" : r.rankClimb > 0 && "lb-climb--up"]} data-lb-climb>
                   {fmtClimb(r.rankClimb)}
                 </td>
               )}
-              <td class="lb-person"><Person id={r.id} /></td>
+              <td class="lb-person" data-lb-person><Person id={r.id} /></td>
               {mode === "rising" ? (
                 <>
                   <td class="num lb-points" data-lb-points>+{formatPoints(r.gainCp)}</td>
@@ -128,8 +134,8 @@ const fmtConfirmed = (r: RisingRow) => {
                 <>
                   <td class="num lb-points" data-lb-points data-lb-velocity>{formatPoints(r.velocityCpPerDay ?? 0)}/d</td>
                   <td class="lb-joined" data-lb-joined>{r.joinedDate ?? "—"} · {r.activeSpanLabel}</td>
-                  <td class="num">{formatPoints(window === "all" ? r.totalCp : r.gainCp)}</td>
-                  <td class="num">{r.creditedItems}</td>
+                  <td class="num" data-lb-score>{formatPoints(window === "all" ? r.totalCp : r.gainCp)}</td>
+                  <td class="num" data-lb-items>{r.creditedItems}</td>
                 </>
               )}
               <td class:list={["num", r.confirmedFindings.decided === 0 && "bd-zero"]} data-lb-confirmed>
@@ -156,3 +162,4 @@ const fmtConfirmed = (r: RisingRow) => {
     </table>
   </div>
 )}
+</div>

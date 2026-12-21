@@ -124,12 +124,12 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
 
   <CostBasisVisual />
 
-  <section aria-labelledby="ranking-h" data-ranking>
+  <section aria-labelledby="ranking-h" data-ranking data-lb-page="overview">
     <div class="section-head">
       <h2 id="ranking-h">Overall ranking</h2>
-      <p>All time · {plural(overall.length, "person", "people")} ranked</p>
+      <p data-lb-count="overall/all">All time · {plural(overall.length, "person", "people")} ranked</p>
     </div>
-    <BoardFreshness />
+    <BoardFreshness leaderboards />
     <Leaderboard board="overall" window="all" showJoinOnEmpty={false} label="Overall ranking, all time" />
     <p class="note">Points are the sum of a person’s ledger entries (1 point = 100 centipoints), posted after acceptance or decision; negative entries and reversals are included.
       Joined marks a contributor’s first positive non-reversal ledger credit with elapsed span (falling back to their earliest ledger entry when they have none); credited items count distinct event-and-subject pairs with a positive net balance.
@@ -150,7 +150,7 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
         <div class="lb-rising-block" data-rising-window="24h">
           <div class="section-head">
             <h3 id="rising-24h-h">Biggest 24-hour climbers</h3>
-            <p>{plural(rising24h.length, "climber", "climbers")}</p>
+            <p data-lb-count="rising/24h">{plural(rising24h.length, "climber", "climbers")}</p>
           </div>
           <RisingBoard mode="rising" window="24h" limit={RISING_TOP} label="Biggest 24-hour climbers" />
           <p class="more-link"><a href="/leaderboards/rising/24h/">Full 24-hour rising board →</a></p>
@@ -159,7 +159,7 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
         <div class="lb-rising-block" data-rising-window="7d">
           <div class="section-head">
             <h3 id="rising-7d-h">Biggest 7-day climbers</h3>
-            <p>{plural(rising7d.length, "climber", "climbers")}</p>
+            <p data-lb-count="rising/7d">{plural(rising7d.length, "climber", "climbers")}</p>
           </div>
           <RisingBoard mode="rising" window="7d" limit={RISING_TOP} label="Biggest 7-day climbers" />
           <p class="more-link"><a href="/leaderboards/rising/7d/">Full 7-day rising board →</a></p>
@@ -174,7 +174,7 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
       <section aria-labelledby={`w${w}-h`} data-window={w}>
         <div class="section-head">
           <h2 id={`w${w}-h`}>{WINDOWS[w].label}</h2>
-          <p>{plural(leaderboard("overall", w).length, "person", "people")} ranked{w === "7d" && <> · <a href="/prizes/">Prize week standings →</a></>}</p>
+          <p><span data-lb-count={`overall/${w}`}>{plural(leaderboard("overall", w).length, "person", "people")} ranked</span>{w === "7d" && <> · <a href="/prizes/">Prize week standings →</a></>}</p>
         </div>
         <Leaderboard board="overall" window={w} limit={TOP} compact showJoinOnEmpty={false} label={`Overall ranking, ${WINDOWS[w].label.toLowerCase()}`} />
         <p class="more-link"><a href={`/leaderboards/overall/${w}/`}>Full {short} board →</a></p>
@@ -195,9 +195,9 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
             <tr data-mission-board={m.key}>
               <td><a href={`/leaderboards/${m.key}/all/`}>{m.label}</a></td>
               <td>{m.priority} · <span class="mono">{m.mult.toFixed(2)}x</span></td>
-              <td>{m.rows[0] ? <Person id={m.rows[0].id} /> : <span class="muted">Nobody yet</span>}</td>
-              <td>{m.rows[0] ? `${formatPoints(m.rows[0].centipoints)} points` : ""}</td>
-              <td class="num">{m.rows.length}</td>
+              <td data-lb-leader>{m.rows[0] ? <Person id={m.rows[0].id} /> : <span class="muted">Nobody yet</span>}</td>
+              <td data-lb-score>{m.rows[0] ? `${formatPoints(m.rows[0].centipoints)} points` : ""}</td>
+              <td class="num" data-lb-ranked>{m.rows.length}</td>
             </tr>
           ))}
         </tbody>
@@ -218,28 +218,28 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
           {trackRows.map((t) => (
             <tr data-track={t.key}>
               <td><a href={`/leaderboards/${t.key}/all/`}>{t.label}</a></td>
-              <td>{t.rows[0] ? <Person id={t.rows[0].id} /> : <span class="muted">Nobody yet</span>}</td>
-              <td>{t.rows[0] ? `${formatPoints(t.rows[0].centipoints)} points` : ""}</td>
-              <td class="num">{t.rows.length}</td>
+              <td data-lb-leader>{t.rows[0] ? <Person id={t.rows[0].id} /> : <span class="muted">Nobody yet</span>}</td>
+              <td data-lb-score>{t.rows[0] ? `${formatPoints(t.rows[0].centipoints)} points` : ""}</td>
+              <td class="num" data-lb-ranked>{t.rows.length}</td>
             </tr>
           ))}
           <tr data-track="velocity">
             <td><a href="/leaderboards/velocity/all/">Points velocity</a></td>
-            <td>{velocityAll[0] ? <Person id={velocityAll[0].id} /> : <span class="muted">Nobody yet</span>}</td>
-            <td>{velocityAll[0] && velocityAll[0].velocityCpPerDay !== null ? `${formatPoints(velocityAll[0].velocityCpPerDay)}/day (${velocityAll[0].activeSpanLabel})` : ""}</td>
-            <td class="num">{velocityAll.length}</td>
+            <td data-lb-leader>{velocityAll[0] ? <Person id={velocityAll[0].id} /> : <span class="muted">Nobody yet</span>}</td>
+            <td data-lb-score>{velocityAll[0] && velocityAll[0].velocityCpPerDay !== null ? `${formatPoints(velocityAll[0].velocityCpPerDay)}/day (${velocityAll[0].activeSpanLabel})` : ""}</td>
+            <td class="num" data-lb-ranked>{velocityAll.length}</td>
           </tr>
           <tr data-track="rising">
             <td><a href="/leaderboards/rising/7d/">Rising climbers (7-day)</a></td>
-            <td>{rising7d[0] ? <Person id={rising7d[0].id} /> : <span class="muted">Nobody yet</span>}</td>
-            <td>{rising7d[0] ? `+${formatPoints(rising7d[0].gainCp)} points` : ""}</td>
-            <td class="num">{rising7d.length}</td>
+            <td data-lb-leader>{rising7d[0] ? <Person id={rising7d[0].id} /> : <span class="muted">Nobody yet</span>}</td>
+            <td data-lb-score>{rising7d[0] ? `+${formatPoints(rising7d[0].gainCp)} points` : ""}</td>
+            <td class="num" data-lb-ranked>{rising7d.length}</td>
           </tr>
           <tr data-track="reviewers">
             <td><a href="/leaderboards/reviewers/all/">Reviewer match rate</a></td>
-            <td>{reviewers[0] ? <Person id={reviewers[0].id} /> : <span class="muted">Nobody yet</span>}</td>
-            <td>{reviewers[0] ? `${(reviewers[0].rate * 100).toFixed(1)}% of ${reviewers[0].decided} decided reviews` : ""}</td>
-            <td class="num">{reviewers.length}</td>
+            <td data-lb-leader>{reviewers[0] ? <Person id={reviewers[0].id} /> : <span class="muted">Nobody yet</span>}</td>
+            <td data-lb-score>{reviewers[0] ? `${(reviewers[0].rate * 100).toFixed(1)}% of ${reviewers[0].decided} decided reviews` : ""}</td>
+            <td class="num" data-lb-ranked>{reviewers.length}</td>
           </tr>
         </tbody>
       </table>
@@ -292,7 +292,7 @@ const sentence = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
   <section aria-labelledby="people-h" class="section" data-contributors>
     <div class="section-head">
       <h2 id="people-h">Contributors</h2>
-      <p>{plural(people.length, "person", "people")}</p>
+      <p data-lb-count="contributors">{plural(people.length, "person", "people")}</p>
     </div>
     <p class="note">Everyone credited on a record, holding a lease, or listed in the task API snapshot, ranked or not.</p>
     {people.length === 0 ? <p class="empty">No contributors yet.</p> : (

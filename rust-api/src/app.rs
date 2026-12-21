@@ -59,8 +59,8 @@ pub const fn mutation(method: &'static str, path: &'static str, access: Access, 
 const TABLES: &[&[Route]] = &[
     crate::http_accounts::ROUTES, crate::http_admin_writes::ROUTES, crate::http_board::ROUTES, crate::http_catalog::ROUTES, crate::http_community::ROUTES,
     crate::http_community_writes::ROUTES, crate::http_graveyard_mission::ROUTES, crate::http_history::ROUTES, crate::http_internal::ROUTES,
-    crate::http_issue_map::ROUTES, crate::http_lease_writes::ROUTES, crate::http_leases::ROUTES, crate::http_mcp::ROUTES, crate::http_patrons::ROUTES,
-    crate::http_public::ROUTES, crate::http_session_writes::ROUTES,
+    crate::http_issue_map::ROUTES, crate::http_leaderboards::ROUTES, crate::http_lease_writes::ROUTES, crate::http_leases::ROUTES, crate::http_mcp::ROUTES,
+    crate::http_patrons::ROUTES, crate::http_public::ROUTES, crate::http_session_writes::ROUTES,
 ];
 
 pub fn routes() -> impl Iterator<Item = &'static Route> {

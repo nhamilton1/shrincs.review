@@ -36,7 +36,7 @@ const href = (w: string) => (board === "overall" && w === "all" ? "/leaderboards
 const others = (Object.keys(WINDOWS) as WindowKey[]).filter((w) => w !== window);
 ---
 <Base title={`Leaderboard: ${label}, ${span}`} scripts={["/js/board-freshness.js"]}>
-  <div class="page-head">
+  <div class="page-head" data-lb-page="board" data-lb-board={board} data-lb-window={window}>
     <h1>{label}, {span}</h1>
     {board === "reviewers" ? (
       <p class="lede">Ranks reviewers by how often their counted reviews matched the final outcome of a decided finding. Only people with at least
@@ -58,7 +58,7 @@ const others = (Object.keys(WINDOWS) as WindowKey[]).filter((w) => w !== window)
         <a href="/prizes/">Prize week standings →</a></p>
     )}
   </div>
-  <BoardFreshness />
+  <BoardFreshness leaderboards />
   {board === "rising" || board === "velocity"
     ? <RisingBoard mode={board} window={window} showJoinOnEmpty label={`${label}, ${span}`} />
     : <Leaderboard board={board} window={window} label={`${label}, ${span}`} />}
