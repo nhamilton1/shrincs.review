@@ -29,6 +29,11 @@ test "$(readlink /proc/$pid/exe)" = "$(pwd -P)/bin/${api ? "shrincs-api" : "bun"
 `;
   if (api) return probe + `
 for unit in litestream shrincs-snapshot.timer shrincs-export.timer; do systemctl is-active --quiet "$unit"; done
+if grep -q '  bin/litestream-writer$' SHA256SUMS; then
+  writer=$(systemctl show -p MainPID --value litestream)
+  cmp -s bin/litestream-writer "/proc/$writer/exe"
+  test "$(systemctl show -p MainPID --value litestream)" = "$writer"
+fi
 ${apiAuditProbe}
 sha256sum /etc/shrincs/api.env
 `;

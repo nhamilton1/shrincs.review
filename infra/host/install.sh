@@ -34,6 +34,8 @@ log "verifying release $VERSION"
 (cd "$REL_DIR" && sha256sum --quiet --strict -c SHA256SUMS) || die "SHA256SUMS check failed"
 
 [ -x "$REL_DIR/bin/shrincs-api" ] || die "release $VERSION has no bin/shrincs-api: it cannot run here (package it with scripts/package)"
+[ -x "$REL_DIR/bin/litestream-writer" ] || die "release $VERSION has no executable Litestream writer"
+[ -x "$REL_DIR/bin/litestream" ] || die "release $VERSION has no executable Litestream restore reader"
 
 # ---- api.env (parsed, never sourced) -------------------------------------------------------------------
 [ -f "$ENV_FILE" ] || die "$ENV_FILE is missing (cloud-init writes it)"

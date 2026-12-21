@@ -39,6 +39,8 @@ checkout on a trusted Docker builder. Prefer a separate builder. Transfer the AR
 to the packaging machine and verify its SHA-256 against the builder's output. Reuse a trusted
 binary across commits only when the packager accepts its source digest, architecture and
 migrations. Always rebuild the host archive for a new API release: it includes the pinned content.
+Stage the [pinned Litestream writer](host/README.md#build-admin-machine-bun-145) in `dist/cache/`
+before packaging. Keep the upstream reader for recovery checks.
 
 ```sh
 bun run release:prepare --sha "$SHA" --ci-run "$RUN" --launch "$LAUNCH" --infra-base "$LAST_INFRA_SHA" \
@@ -89,8 +91,9 @@ availability while content imports; a train batch may retry.
   and train IAM together **before** routine releases. Existing hosts ignore cloud-init changes:
   reconcile `HYGIENE_FUNCTION_NAME` in `train.env` and restart the train under the
   [train runbook](../docs/runbooks/merge-train.md). Verify the live process and a verdict.
-- Before an API restart, confirm replication is advancing without errors and the last restore
-  drill passed. The tool checks for a nonempty WAL upload from the active Litestream generation
+- Before an API restart, confirm replication is advancing without errors and the
+  [isolated restore drill](docs/runbooks/api-release.md#isolated-restore-drill) passed within the
+  last hour. This is an operator prerequisite. The tool checks for a nonempty WAL upload from the active Litestream generation
   within five minutes, the snapshot job, a retained snapshot started
   within 45 minutes and idle snapshot/export jobs. It waits up to 16 minutes per readiness
   check for running jobs, then rechecks backup freshness. Before each install it rechecks

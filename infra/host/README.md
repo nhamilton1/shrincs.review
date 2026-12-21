@@ -7,6 +7,15 @@ SDK on the host), 5013 (API host runtime contract), 5100 (the API is one Rust pr
 
 ## Build (admin machine, Bun 1.4.5)
 
+Before packaging the API, put the reviewed `litestream-writer-<sha256>` in `dist/cache/`.
+Reuse that file across worktrees; packaging checks its digest and architecture. To rebuild it on
+a trusted builder, run `bash scripts/package/build-litestream-writer.sh /path/to/litestream`
+with a clone of `benbjohnson/litestream` containing v0.3.13, Go 1.23.6 and Zig 0.15.2.
+The reference build used macOS arm64 and Homebrew Zig 0.15.2_1. Toolchain paths can affect
+the binary. A digest mismatch stops the build; changing a pin requires separate review.
+Transfer only the verified cache file to the packaging worktree. The upstream release
+asset is still required for restores.
+
     bun run package:rust-api                            # bin/shrincs-api for the host, in a container (needs Docker)
     bun run package                                     # Lambda zips + host tarball, version = short git SHA
     bun run package -- --lambdas-only                   # dist/lambda/<name>.zip + manifest.json only
@@ -30,7 +39,8 @@ the Litestream asset does not match `pins.json`. The Litestream 0.3.13 pin was s
 official release asset (see `verified` in `pins.json`). Upstream publishes no checksum for it, so it is a
 trust-on-first-use (TOFU) pin. Litestream 0.5.x publishes checksums; moving to it is PROPOSED in ADR 0013 (owner: stay on 0.3.13 for now).
 
-Release layout (`api-host-<version>/`): `bin/bun`, `bin/litestream`, `bin/shrincs-api` (`rust-api/`),
+Release layout (`api-host-<version>/`): `bin/bun`, `bin/litestream` (stock reader),
+`bin/litestream-writer` (replication only), `bin/shrincs-api` (`rust-api/`),
 `app/hostctl.js` (`infra/host/src/hostctl.ts`), `content/` (every git-tracked repo file: the
 API reads `config/`, `policy/`, `governance/`, `tasks/`, `protocol/` and record files at runtime), `host/` (this
 directory without `src/`), `release.json`, `SHA256SUMS`.
@@ -53,7 +63,7 @@ that fails goes back to the release before by itself. By hand: `sudo shrincs-rel
 | Unit | What |
 |---|---|
 | `shrincs-api.service` | `bin/shrincs-api` on `0.0.0.0:$API_PORT`. `ExecStartPre` = `hostctl fetch-secrets` writes `/run/shrincs/api-secrets.env` (tmpfs, 0600, removed once the service has started). Hardened: `NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, `ReadWritePaths=/var/lib/shrincs` only, empty capability set, `MemoryMax=24G`, `Restart=always` |
-| `litestream.service` | `litestream replicate`, 60 s sync to `s3://$BACKUP_BUCKET/backups/web-wal/` (`max-checkpoint-page-count: 0` so Litestream uses non-blocking `PASSIVE` checkpoints instead of write-blocking `RESTART` during snapshots) |
+| `litestream.service` | `litestream-writer replicate`, 60 s sync to `s3://$BACKUP_BUCKET/backups/web-wal/` (`max-checkpoint-page-count: 0` selects `PASSIVE`). Only the sequence write after a passive checkpoint retries SQLite busy, with 25 ms backoff and a 40 s context deadline. A persistent lock remains an error. |
 | `shrincs-snapshot.timer/.service` | every 15 min: `VACUUM INTO` + `integrity_check` + zstd → `s3://$BACKUP_BUCKET/backups/web-snapshots/YYYY/MM/DD/api-<ts>.sqlite.zst` with a 30-day Governance Object Lock, `If-None-Match: *`; hardened with `MemoryMax=6G`, `TimeoutStartSec=900` |
 | `shrincs-export.timer/.service` | every 15 min (offset 7 min): `shrincs-api ctl export` writes the files (streaming audit and ledger rows to disk), `hostctl export` sends them → `s3://$SITE_BUCKET/data/api/<kind>-<sha256>.json` (immutable), then `data/api-manifest.json` last; hardened with `MemoryMax=8G`, `TimeoutStartSec=600` |
 
@@ -101,7 +111,7 @@ Plain `KEY=VALUE` lines, no quotes, no secret values (install.sh refuses the fou
 
 ## Operations
 
-- Restore test (phase 1 exit): `litestream restore -config /etc/shrincs/litestream.yml -o /tmp/r.sqlite /var/lib/shrincs/api.sqlite`; snapshot: download one object, `zstd -d`, `sqlite3 r.sqlite 'PRAGMA integrity_check'`.
+- Restore test: use the [isolated restore drill](../docs/runbooks/api-release.md#isolated-restore-drill). A local replay on the serving machine can exhaust disk space and delay the writer.
 - Logs: `journalctl -u shrincs-api -u litestream -u shrincs-snapshot -u shrincs-export`.
 - Content refresh: see "Content sync from main" below (ADR 0031). A release is no longer needed for new merges.
 

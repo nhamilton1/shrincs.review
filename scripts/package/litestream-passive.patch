@@ -1,0 +1,109 @@
+diff --git a/checkpoint_writer_test.go b/checkpoint_writer_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f2afd6da8cdd5247fbab6d988bb099a6fcdc71d
+--- /dev/null
++++ b/checkpoint_writer_test.go
+@@ -0,0 +1,63 @@
++package litestream_test
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	"github.com/benbjohnson/litestream"
++)
++
++func TestPassiveCheckpointWriter(t *testing.T) {
++	db, writer := MustOpenDBs(t)
++	defer MustCloseDBs(t, db, writer)
++	ctx := context.Background()
++	if err := db.Sync(ctx); err != nil {
++		t.Fatal(err)
++	}
++	seq := func() int {
++		var n int
++		if err := writer.QueryRow("SELECT COALESCE(MAX(seq),0) FROM _litestream_seq WHERE id=1").Scan(&n); err != nil {
++			t.Fatal(err)
++		}
++		return n
++	}
++	before := seq()
++	tx, err := writer.Begin()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer tx.Rollback()
++	if _, err := tx.Exec("CREATE TABLE committed (id INTEGER PRIMARY KEY)"); err != nil {
++		t.Fatal(err)
++	}
++	committed := make(chan error, 1)
++	time.AfterFunc(1600*time.Millisecond, func() { committed <- tx.Commit() })
++	err = db.Checkpoint(ctx, litestream.CheckpointModePassive)
++	if commitErr := <-committed; commitErr != nil {
++		t.Fatal(commitErr)
++	}
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got := seq(); got != before+1 {
++		t.Fatalf("checkpoint wrote sequence %d, expected %d", got, before+1)
++	}
++	if err := db.Sync(ctx); err != nil {
++		t.Fatal(err)
++	}
++	tx, err = writer.Begin()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer tx.Rollback()
++	if _, err := tx.Exec("INSERT INTO committed VALUES (1)"); err != nil {
++		t.Fatal(err)
++	}
++	bounded, cancel := context.WithTimeout(ctx, 1250*time.Millisecond)
++	defer cancel()
++	if err := db.Checkpoint(bounded, litestream.CheckpointModePassive); !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("unresolved lock should fail at deadline: %v", err)
++	}
++}
+diff --git a/db.go b/db.go
+index ba914e17f4290092c1ebda272fc9ca03d48b779d..dd6964b6d7c95953d5bc75838183e5b8ebc388bd 100644
+--- a/db.go
++++ b/db.go
+@@ -23,0 +24 @@ import (
++	"github.com/mattn/go-sqlite3"
+@@ -1328 +1329 @@ func (db *DB) checkpoint(ctx context.Context, generation, mode string) error {
+-	} else if _, err = db.db.Exec(`INSERT INTO _litestream_seq (id, seq) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET seq = seq + 1`); err != nil {
++	} else if err := db.writeCheckpointSequence(ctx, mode); err != nil {
+@@ -1377,0 +1379,30 @@ func (db *DB) checkpoint(ctx context.Context, generation, mode string) error {
++// writeCheckpointSequence lets a concurrent writer finish without re-running the
++// checkpoint or extending SQLite's busy timeout for blocking checkpoint modes.
++func (db *DB) writeCheckpointSequence(ctx context.Context, mode string) error {
++	const write = `INSERT INTO _litestream_seq (id, seq) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET seq = seq + 1`
++	if mode != CheckpointModePassive {
++		_, err := db.db.Exec(write)
++		return err
++	}
++	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
++	defer cancel()
++	for {
++		_, err := db.db.ExecContext(ctx, write)
++		if err == nil {
++			return nil
++		}
++		if ctx.Err() != nil {
++			return fmt.Errorf("checkpoint sequence write (%v): %w", err, ctx.Err())
++		}
++		var sqliteErr sqlite3.Error
++		if !errors.As(err, &sqliteErr) || sqliteErr.Code != sqlite3.ErrBusy {
++			return fmt.Errorf("checkpoint sequence write: %w", err)
++		}
++		select {
++		case <-ctx.Done():
++			return fmt.Errorf("checkpoint sequence write (%v): %w", err, ctx.Err())
++		case <-time.After(25 * time.Millisecond):
++		}
++	}
++}
++

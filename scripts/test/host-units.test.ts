@@ -49,7 +49,7 @@ describe("systemd units", () => {
     for (const [k, v] of Object.entries(HARDENING)) expect(s[k], `${name} ${k}`).toEqual([v]);
     expect(s.MemoryMax?.[0]).toMatch(/^\d+[MG]$/);
     expect(s.EnvironmentFile).toContain("/etc/shrincs/api.env");
-    for (const e of s.ExecStart ?? []) expect(e).toMatch(/^(\/usr\/bin\/env LAMBDA_BASE=https:\/\/lambda\.\$\{AWS_REGION\}\.amazonaws\.com )?\/opt\/shrincs\/current\/bin\/(bun \/opt\/shrincs\/current\/app\/hostctl\.js|shrincs-api$|litestream replicate )/);
+    for (const e of s.ExecStart ?? []) expect(e).toMatch(/^(\/usr\/bin\/env LAMBDA_BASE=https:\/\/lambda\.\$\{AWS_REGION\}\.amazonaws\.com )?\/opt\/shrincs\/current\/bin\/(bun \/opt\/shrincs\/current\/app\/hostctl\.js|shrincs-api$|litestream-writer replicate )/);
   });
 
   it("long-running services restart; the API fetches secrets into tmpfs before start", () => {

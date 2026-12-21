@@ -10,6 +10,11 @@
     "binary_sha256": "04778f1f42399a69d086853e9c7af4acf574b2f21a43d0dc673853d8b84a2923",
     "verified": "2026-12-10: integrity read from the npm registry metadata, tarball downloaded with `npm pack` and both hashes recomputed locally"
   },
+  "litestream_writer": {
+    "version": "v0.3.13-shrincs-busy.2",
+    "source_commit": "977d4a5ee45ae546537324a3cfbf926de3bebc97",
+    "sha256": "2541a6416bcb49f07fa79e7b7e14136173f8ffba1ef1fe9f96554b5695346ee9"
+  },
   "litestream": {
     "version": "0.3.13",
     "asset": "litestream-v0.3.13-linux-arm64.tar.gz",

@@ -31,11 +31,13 @@ const fakeBun = elf(183, "fake bun");
 const fakeBunTgz = createTarGz([{ name: "package/bin/bun", data: fakeBun, mode: 0o755 }, { name: "package/package.json", data: Buffer.from("{}") }]);
 const fakeLs = Buffer.concat([Buffer.from([0x7f]), Buffer.from("ELF fake litestream")]);
 const fakeLsTgz = createTarGz([{ name: "litestream", data: fakeLs, mode: 0o755 }]);
+const writer = elf(183, "checkpoint writer");
 
 function pins(over: Partial<{ bun: Partial<HostPins["bun"]>; litestream: Partial<HostPins["litestream"]> }> = {}): HostPins {
   return {
     bun: { version: "1.4.5", tarball: "https://example.invalid/bun.tgz", integrity: `sha512-${sha512B64(fakeBunTgz)}`, binary_path: "package/bin/bun", binary_sha256: sha256Hex(fakeBun), ...over.bun },
     litestream: { version: "0.3.13", asset: "litestream.tar.gz", url: "https://example.invalid/ls.tgz", sha256: sha256Hex(fakeLsTgz), binary_name: "litestream", ...over.litestream },
+    litestream_writer: { version: "test-writer", source_commit: "a".repeat(40), sha256: sha256Hex(writer) },
   };
 }
 
@@ -122,6 +124,13 @@ describe("bin/shrincs-api (ADR 5100)", () => {
     writeFileSync(litestream, fakeLsTgz);
     const o = { repoRoot: repo, version: "t1", pins: pins({ bun: { integrity: `sha512-${sha512B64(tgz)}`, binary_sha256: sha256Hex(elf(183, "bun")) } }), bunTgz, litestream, rustApi, outDir: join(tmp, "rust"), log: () => {} };
     const sql = migrations(), here = rustSourceDigest(repo);
+    const cache = join(repo, "dist/cache");
+    const cached = join(cache, `litestream-writer-${sha256Hex(writer)}`);
+    await expect(packageHost(o)).rejects.toThrow(/Missing Litestream writer/);
+    mkdirSync(cache, { recursive: true });
+    writeFileSync(cached, fakeBun);
+    await expect(packageHost(o)).rejects.toThrow(/writer hash or architecture mismatch/);
+    writeFileSync(cached, writer);
     await expect(packageHost(o)).rejects.toThrow(/REFUSING: no Task API at/);
     for (const [binary, why] of [
       [program(here, sql.slice(0, -1)), /lacks database migration/],
@@ -196,6 +205,8 @@ describe("host release", () => {
     writeFileSync(rustApi, program(rustSourceDigest(fixtureRepo), migrations()));
     await expect(packageHost({ repoRoot: fixtureRepo, outDir: join(tmp, "refused"), version: "t1", pins: pins(), bunTgz, rustApi, log: () => {} })).rejects.toThrow(/REFUSING: no Litestream/);
     const out = join(tmp, "api-host");
+    mkdirSync(join(fixtureRepo, "dist/cache"), { recursive: true });
+    writeFileSync(join(fixtureRepo, "dist/cache", `litestream-writer-${sha256Hex(writer)}`), writer);
     const m = await packageHost({ repoRoot: fixtureRepo, outDir: out, version: "t1", pins: pins(), bunTgz, litestream: ls, rustApi, log: () => {} });
     expect(m.artifact).toBe("api-host-t1.tar.gz");
     const tgz = readFileSync(join(out, m.artifact));
@@ -208,6 +219,9 @@ describe("host release", () => {
     mkdirSync(ex);
     expect(spawnSync("tar", ["-xzf", join(out, m.artifact), "-C", ex]).status).toBe(0);
     const rel = join(ex, "api-host-t1");
+    expect(readFileSync(join(rel, "bin/litestream"))).toEqual(fakeLs);
+    expect(readFileSync(join(rel, "bin/litestream-writer"))).toEqual(writer);
+    expect(spawnSync("test", ["-x", join(rel, "bin/litestream-writer")]).status).toBe(0);
     for (const p of ["bin/bun", "bin/litestream", "bin/shrincs-api", "app/hostctl.js", "host/shrincs-admin.sh", "host/shrincs-release.sh", "content/config/project.json", "content/policy/rates.yaml",
       "content/protocol/protocol.txt", "host/install.sh", "host/pins.json", "host/litestream.yml.tmpl", "host/systemd/shrincs-api.service", "release.json", "SHA256SUMS"]) {
       expect(existsSync(join(rel, p)), p).toBe(true);

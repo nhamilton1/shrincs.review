@@ -1,6 +1,6 @@
 // API host release artifact: dist/api-host/api-host-<version>.tar.gz (+ .sha256, manifest.json).
 // Layout inside the tarball (top directory api-host-<version>/):
-//   bin/bun, bin/litestream            pinned binaries (infra/host/pins.json)
+//   bin/bun, bin/litestream, bin/litestream-writer   pinned binaries (infra/host/pins.json)
 //   bin/shrincs-api                    the Task API (rust-api/), built by scripts/package/rust-api.ts
 //   app/hostctl.js                     `bun build --target bun infra/host/src/hostctl.ts` (secrets, snapshot, upload of the export)
 //   content/                           the git-tracked files the API reads at run time, all mode 0644 (CONTENT_ROOT; ADR 5010)
@@ -15,6 +15,7 @@ import { bunBuild, run, sha256Hex, sha512B64 } from "./util.ts";
 export interface HostPins {
   bun: { version: string; tarball: string; integrity: string; tarball_sha256?: string; binary_path: string; binary_sha256: string };
   litestream: { version: string; asset: string; url: string; sha256: string; binary_name: string };
+  litestream_writer: { version: string; source_commit: string; sha256: string };
 }
 
 export const HEX64 = /^[0-9a-f]{64}$/;
@@ -184,6 +185,16 @@ export async function packageHost(o: HostBuildOptions): Promise<HostManifest> {
   else if (o.downloadLitestream) lsFile = await download(o.pins.litestream.url, cacheDir);
   else throw new Error("REFUSING: no Litestream binary. Pass --litestream <path to the release asset> or --download-litestream.");
   add("bin/litestream", litestreamFrom(lsFile, o.pins.litestream), 0o755);
+  // Keep the upstream reader independent of the patched replication writer.
+  const writerPin = o.pins.litestream_writer;
+  if (!HEX64.test(writerPin.sha256)) throw new Error("REFUSING: invalid Litestream writer pin");
+  const writerPath = join(cacheDir, `litestream-writer-${writerPin.sha256}`);
+  if (!existsSync(writerPath)) throw new Error(`Missing Litestream writer: ${writerPath}. See infra/host/README.md.`);
+  const writer = readFileSync(writerPath);
+  if (sha256Hex(writer) !== writerPin.sha256 || !elfTarget(writer) || elfTarget(writer) !== elfTarget(bun)) {
+    throw new Error("REFUSING: Litestream writer hash or architecture mismatch");
+  }
+  add("bin/litestream-writer", writer, 0o755);
   if (!existsSync(o.rustApi)) throw new Error(`REFUSING: no Task API at ${o.rustApi}. Build it with \`bun run package:rust-api\`, or name it with --rust-api.`);
   const rust = rustApiFrom(readFileSync(o.rustApi), bun);
   requireThisCheckout(o.repoRoot, rust);
@@ -224,7 +235,10 @@ export async function packageHost(o: HostBuildOptions): Promise<HostManifest> {
   const commit = run("git", ["rev-parse", "HEAD"], o.repoRoot).trim();
   // git_commit_date: the API boots from synced main content only when it is newer than this (ADR 0031).
   const commitDate = run("git", ["show", "-s", "--format=%cI", "HEAD"], o.repoRoot).trim();
-  const release = { schema: "shrincs-api-host-release/1", version: o.version, git_commit: commit, git_commit_date: commitDate, bun: o.pins.bun.version, litestream: o.pins.litestream.version, rust_api_sha256: rustSha };
+  const release = {
+    schema: "shrincs-api-host-release/1", version: o.version, git_commit: commit, git_commit_date: commitDate,
+    bun: o.pins.bun.version, litestream: o.pins.litestream.version, litestream_writer: writerPin.version, rust_api_sha256: rustSha,
+  };
   add("release.json", Buffer.from(`${JSON.stringify(release, null, 2)}\n`));
   const sums = [...entries]
     .sort((a, b) => (a.name < b.name ? -1 : 1))

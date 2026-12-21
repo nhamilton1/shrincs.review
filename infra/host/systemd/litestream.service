@@ -14,7 +14,7 @@ Group=shrincs
 # (us-east-1 otherwise defaults to the global s3.amazonaws.com) and api.env's NO_PROXY (it lists the S3 hosts).
 Environment=AWS_S3_US_EAST_1_REGIONAL_ENDPOINT=regional
 EnvironmentFile=/etc/shrincs/api.env
-ExecStart=/opt/shrincs/current/bin/litestream replicate -config /etc/shrincs/litestream.yml
+ExecStart=/opt/shrincs/current/bin/litestream-writer replicate -config /etc/shrincs/litestream.yml
 Restart=always
 RestartSec=5
 MemoryMax=512M
