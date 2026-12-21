@@ -2,7 +2,7 @@
 // verifies L1 stat hits, cross-worktree L2 hits, invalidation on file/policy/pin/symlink changes,
 // strict adapter errors, malformed finding child skipping, corrupt DB fail-open, and CI/env toggles.
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
@@ -170,6 +170,92 @@ describe("validate-cache", () => {
     expect(validate()).toEqual([511, 1, ["tasks/TASK-000001.md"]]);
     commit();
     expect(validate()).toEqual([511, 1, ["tasks/TASK-000001.md"]]);
+  });
+
+  it("caches all regular record dirs by Git blob, deserializes across workers identically to serial, and bypasses dirty trees", () => {
+    const { root, write } = makeCheckout();
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.org", "-c", "commit.gpgsign=false", ...args], { cwd: root, encoding: "utf8" }).trim();
+    git("init", "-q");
+    const batches = mkdtempSync(join(tmpdir(), "vcache-expanded-"));
+    dirs.push(batches);
+    // Populate >512 records spanning tasks + non-task/graveyard record kinds so worker mode activates across multiple batches.
+    for (let i = 1; i <= 515; i++) {
+      const id = "TASK-" + String(i).padStart(6, "0");
+      write(`tasks/${id}.md`, common(id, "task"));
+    }
+    write("graveyard/GRV-000001.md", common("GRV-000001", "graveyard"));
+    write("reviews/REV-000010.md", common("REV-000010", "review"));
+    write("decisions/DEC-000010.md", common("DEC-000010", "decision"));
+    write("leads/LEAD-000010.md", common("LEAD-000010", "lead"));
+    write("explainer/modules/EXP-intro.md", common("EXP-intro", "explainer"));
+    write("proofs/registry/PRF-000010.md", common("PRF-000010", "proof"));
+    write("crosstest/vectors/TVS-000010.md", common("TVS-000010", "vector-set"));
+    write("web/digests/DIG-core.md", common("DIG-core", "web-digest"));
+    git("add", ".");
+    git("commit", "-qm", "all record kinds");
+    const head = git("rev-parse", "HEAD");
+
+    const script = `
+      import assert from "node:assert/strict";
+      import { readdirSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      import { loadPolicy } from "./checker/src/policy.ts";
+      import { loadValidatedRepoAsync } from "./checker/src/validate-cache.ts";
+      import { recordsWithKinds, validateContent } from "./checker/src/validate.ts";
+      const [root, batches, head] = process.argv.slice(-3);
+      const policy = loadPolicy(root);
+      async function check(env) {
+        const issues = [], phases = [];
+        const result = await loadValidatedRepoAsync(root, policy, issues, { env, onProgress: p => phases.push(p) });
+        const { repo, prechecked, pinIssuesByPath } = result;
+        const checks = recordsWithKinds(repo).map(([, rec]) => prechecked.get(rec));
+        const validation = validateContent(repo, policy, { prechecked, pinIssuesByPath });
+        return { phases, output: { repo, checks, pins: [...pinIssuesByPath], issues, validation } };
+      }
+      const serial = await check({ CI: "true", SHRINCS_VALIDATE_CACHE: "off" });
+      const workerEnv = {
+        CI: "true",
+        SHRINCS_VALIDATE_CACHE: "off",
+        SHRINCS_VALIDATE_WORKERS: "4",
+        SHRINCS_VALIDATE_BATCH_DIR: batches,
+        SHRINCS_VALIDATE_COMMIT: head,
+      };
+      // Cold run populates git-<sha> batches for tasks AND non-task/graveyard record directories.
+      const cold = await check(workerEnv);
+      assert.deepEqual(cold.output, serial.output);
+      const contextDir = join(batches, readdirSync(batches)[0]);
+      const gitBatchFiles = readdirSync(contextDir).filter(f => f.startsWith("git-"));
+      // 515 tasks (5 batches) + graveyard + findings + reviews + decisions + leads + graph + explainer + proofs + crosstest + web = 15 git- batches.
+      assert.ok(gitBatchFiles.length >= 15, "expected git- batch caches for all 11 record dirs, got " + gitBatchFiles.length);
+
+      // Warm run deserializes git-<sha> batches in parallel across 4 workers and matches serial identically.
+      const warm = await check(workerEnv);
+      assert.deepEqual(warm.output, serial.output);
+      const hitLine = warm.phases.find(p => p.includes("validation batch cache:"));
+      assert.ok(hitLine, "expected batch cache summary phase");
+      const m = /validation batch cache: (\\d+)\\/(\\d+)/.exec(hitLine);
+      assert.ok(m && Number(m[1]) >= 520, "expected >= 520 cached records across all dirs, got " + hitLine);
+
+      // Dirty tracked edit in a non-task/graveyard directory (graph/) must bypass blob cache and report immediately.
+      writeFileSync(join(root, "graph/concepts/CON-a.md"), "not front matter");
+      const dirtyTracked = await check(workerEnv);
+      assert.deepEqual(dirtyTracked.output, (await check({ CI: "true", SHRINCS_VALIDATE_CACHE: "off" })).output);
+      assert.ok(dirtyTracked.output.issues.some(i => i.path === "graph/concepts/CON-a.md"));
+
+      // Restore tracked edit so ONLY an untracked broken record in reviews/ is dirty; dirty-tree guard must bypass blob cache.
+      const { execFileSync } = await import("node:child_process");
+      execFileSync("git", ["checkout", "--", "graph/concepts/CON-a.md"], { cwd: root });
+      writeFileSync(join(root, "reviews/REV-999999.md"), "broken untracked");
+      const dirtyUntracked = await check(workerEnv);
+      assert.deepEqual(dirtyUntracked.output, (await check({ CI: "true", SHRINCS_VALIDATE_CACHE: "off" })).output);
+      assert.ok(dirtyUntracked.output.issues.some(i => i.path === "reviews/REV-999999.md"));
+      assert.ok(!dirtyUntracked.output.issues.some(i => i.path === "graph/concepts/CON-a.md"));
+    `;
+    const result = spawnSync("bun", ["--smol", "-e", script, root, batches, head], { cwd: ROOT, encoding: "utf8", timeout: 30_000 });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    // Sanity check that batch files exist on disk from the subprocess.
+    expect(readdirSync(batches).length).toBe(1);
   });
 
   it("matches uncached validation identically across cold, warm L1, and cross-worktree L2 runs", async () => {

@@ -9,6 +9,9 @@ checkout() {
   if [[ "$PACK_HIT" != true ]]; then
     # A cold partial clone would otherwise request 200,000 blobs by ID.
     git fetch --refetch --no-filter --no-tags --depth=1 origin "$GITHUB_SHA"
+  elif [[ $(git config --get remote.origin.partialclonefilter 2>/dev/null || true) == tree:0 ]]; then
+    # Prefetch HEAD's trees in one round-trip so read-tree never triggers per-tree promisor fetches.
+    git fetch --refetch --no-tags --quiet --depth=1 --filter=blob:none origin "$(git rev-parse HEAD)"
   fi
   # Keep record writes off the volume being used for dependency installation.
   # A linked checkout also keeps the live tests' git grep on the complete tree.

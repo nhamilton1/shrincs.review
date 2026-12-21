@@ -76,8 +76,9 @@ jobs:
               base=HEAD^1 ;;
             merge_group)
               [[ $GROUP_BASE =~ ^[0-9a-f]{40}$ && $GROUP_HEAD =~ ^[0-9a-f]{40}$ ]] || exit 0
-              [[ $(git rev-parse HEAD) == "$GROUP_HEAD" ]] || exit 0
-              git merge-base --is-ancestor "$GROUP_BASE" HEAD || exit 0
+              [[ $(GIT_NO_LAZY_FETCH=1 git rev-parse HEAD) == "$GROUP_HEAD" ]] || exit 0
+              GIT_NO_LAZY_FETCH=1 git rev-list HEAD | grep -xF "$GROUP_BASE" >/dev/null || exit 0
+              GIT_NO_LAZY_FETCH=1 git merge-base --is-ancestor "$GROUP_BASE" HEAD || exit 0
               base=$GROUP_BASE ;;
             push)
               # A merge-train batch (ADR 5098): the whole push, before..after on main, judged as a merge group.
@@ -133,7 +134,11 @@ jobs:
           key: live-pack-v1-${{ hashFiles('bun.lock') }}
       - name: restore platform files
         if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
-        run: &restore-platform printf '%s\n' "$PLATFORM_PATHS" | git -c checkout.workers=0 sparse-checkout set --no-cone --stdin
+        run: &restore-platform |
+          if [[ $(git config --get remote.origin.partialclonefilter 2>/dev/null || true) == tree:0 ]]; then
+            git fetch --refetch --no-tags --quiet --depth=1 --filter=blob:none origin "$(git rev-parse HEAD)"
+          fi
+          printf '%s\n' "$PLATFORM_PATHS" | git -c checkout.workers=0 sparse-checkout set --no-cone --stdin
       - name: check out every live record
         if: steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'
         env: &record-pack-hit
@@ -418,6 +423,7 @@ jobs:
       # What nobody looks at in CI, and what would fill the cache.
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -555,9 +561,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # Bound history with blobless metadata; missing group base falls back to full checks.
+          # Bound history with treeless metadata; missing group base falls back to full checks.
           fetch-depth: 64
-          filter: blob:none
+          filter: tree:0
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /.github/

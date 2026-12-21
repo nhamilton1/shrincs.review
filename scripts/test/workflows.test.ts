@@ -197,7 +197,7 @@ describe("workflow files", () => {
       expect(jobs[lane]!.if).toBe("github.event_name == 'merge_group'");
       expect(jobs[lane]!.needs).toBeUndefined();
       const steps = jobs[lane]!.steps!;
-      expect(steps[0]!.with).toMatchObject({ "fetch-depth": 64, filter: "blob:none", "sparse-checkout-cone-mode": false });
+      expect(steps[0]!.with).toMatchObject({ "fetch-depth": 64, filter: "tree:0", "sparse-checkout-cone-mode": false });
       expect(steps[1]).toEqual(jobs["record-pr"]!.steps!.find(s => s.id === "scope"));
       expect(steps.some(step => step["continue-on-error"])).toBe(false);
       for (const step of steps) {
@@ -218,7 +218,7 @@ describe("workflow files", () => {
     const rust = jobs["queue-rust"]!;
     expect(rust.if).toBe("github.event_name == 'merge_group'");
     expect(rust.needs).toBeUndefined();
-    expect(rust.steps![0]!.with).toMatchObject({ "fetch-depth": 64, filter: "blob:none", "sparse-checkout-cone-mode": false });
+    expect(rust.steps![0]!.with).toMatchObject({ "fetch-depth": 64, filter: "tree:0", "sparse-checkout-cone-mode": false });
     expect(rust.steps![1]).toEqual(jobs["record-pr"]!.steps!.find(s => s.id === "scope"));
     for (const step of rust.steps!.slice(2)) expect(step.if, String(step.name ?? step.run ?? step.uses)).toBe("steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'");
     for (const lane of ["check-rust", "queue-rust"]) {
@@ -695,6 +695,24 @@ describe("ci.yml: record PR routing", () => {
       expect(commits).not.toContain("blob ");
       git("-C", checkout, "remote", "remove", "origin");
       expect(route(undefined, { before: first, after: last }, checkout), "local parent without origin").toBe("graph=false\nrecords=true\n");
+      // Treeless queue checkout (`--filter=tree:0`): out-of-depth group base fails closed with zero lazy fetches;
+      // in-depth group base fetches only the changed trees (zero blobs) and classifies accurately.
+      const treeless = join(cwd, "treeless");
+      git("clone", "-q", "--no-checkout", "--branch=batch", "--depth=2", "--filter=tree:0", `file://${cwd}`, treeless);
+      expect(route({ base: start, head: last }, undefined, treeless), "treeless out-of-depth merge_group fails closed").toBe("");
+      const afterOutOfDepth = git("-C", treeless, "cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)");
+      expect(afterOutOfDepth).not.toContain(`commit ${start}`);
+      expect(afterOutOfDepth).not.toContain(`commit ${prior}`);
+      expect(afterOutOfDepth).not.toContain("tree ");
+      expect(afterOutOfDepth).not.toContain("blob ");
+      expect(route({ base: first, head: last }, undefined, treeless), "treeless in-depth record merge_group fast-tracks").toBe("graph=false\nrecords=true\n");
+      const afterInDepth = git("-C", treeless, "cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)");
+      expect(afterInDepth).not.toContain(`commit ${start}`);
+      expect(afterInDepth).not.toContain("blob ");
+      const treelessMixed = join(cwd, "treeless-mixed");
+      git("clone", "-q", "--no-checkout", "--branch=batch", "--depth=3", "--filter=tree:0", `file://${cwd}`, treelessMixed);
+      expect(route({ base: start, head: last }, undefined, treelessMixed), "treeless in-depth mixed merge_group fails closed").toBe("");
+      expect(git("-C", treelessMixed, "cat-file", "--batch-all-objects", "--batch-check=%(objecttype) %(objectname)")).not.toContain("blob ");
       expect(route({ base: head, head: mixed }), "unrelated base").toBe("");
       // Regular non-executable evidence beside a finding is a record addition on PRs, merge groups and pushes.
       const evidence = ["findings/FND-000123/finding.md", "findings/FND-000123/evidence/check.py", "findings/FND-000123/evidence/out/run-1.txt"];

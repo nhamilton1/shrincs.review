@@ -22,7 +22,6 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { deserialize } from "node:v8";
 import { Worker } from "node:worker_threads";
 import { loadCampaignsSync } from "./campaigns.ts";
 import { parseFrontMatter } from "./frontmatter.ts";
@@ -79,19 +78,34 @@ interface WalkItem {
   parentFindingIdx?: number;
 }
 
+const CACHED_BLOB_DIRS = [
+  "tasks",
+  "graveyard",
+  "findings",
+  "reviews",
+  "decisions",
+  "leads",
+  "graph",
+  "explainer",
+  "proofs",
+  "crosstest",
+  "web",
+] as const;
+const CACHED_BLOB_PATH = new RegExp(`^(?:${CACHED_BLOB_DIRS.join("|")})/.*\\.md$`);
+
 // Only reuse Git identities on an unmodified CI checkout. A link may point at
 // different bytes even if its blob didn't change; filters can alter checked-out bytes.
 function validationBlobs(root: string, commit: string) {
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 128 << 20 });
   if (git("rev-parse", "HEAD").trim() !== commit) throw new Error("Validation checkout does not match SHRINCS_VALIDATE_COMMIT");
-  if (git("diff", "--name-only", "HEAD", "--", "tasks", "graveyard")) return undefined;
+  if (git("status", "--porcelain", "--", ...CACHED_BLOB_DIRS, ":(glob)**/.gitattributes")) return undefined;
   const blobs = new Map<string, string>();
   for (const entry of git("ls-tree", "-rz", "HEAD").split("\0")) {
     if (!entry) continue;
     const tab = entry.indexOf("\t");
     const rel = entry.slice(tab + 1);
     if (/(^|\/)\.gitattributes$/.test(rel)) return undefined;
-    if (/^(tasks\/TASK-|graveyard\/GRV-)\d+\.md$/.test(rel) && entry.startsWith("100644 blob ")) {
+    if (CACHED_BLOB_PATH.test(rel) && entry.startsWith("100644 blob ")) {
       blobs.set(rel, entry.slice("100644 blob ".length, tab));
     }
   }
@@ -808,7 +822,6 @@ async function loadWithValidationWorkers(
   blobs?: Map<string, string>,
 ): Promise<void> {
   const batchSize = 128;
-  const cached = new Map<number, CheckedRecord[]>();
   const batches: { offset: number; end: number; path?: string }[] = [];
   for (let offset = 0; offset < items.length;) {
     const first = items[offset]!;
@@ -816,20 +829,17 @@ async function loadWithValidationWorkers(
     let end = offset + 1;
     while (end < items.length && end - offset < batchSize && items[end]!.rel.startsWith(prefix)) end++;
     let path: string | undefined;
-    const batch = items.slice(offset, end);
-    if (cache && blobs && batch.every(it => !it.isSymlink && blobs.has(it.rel))) {
-      const key = JSON.stringify(batch.map(it => [it.rel, it.kind, blobs.get(it.rel)]));
-      path = join(cache, `git-${sha256Bytes(key).toString("hex")}`);
-      try {
-        const rows = deserialize(readFileSync(path)) as CheckedRecord[];
-        if (rows.length === batch.length && rows.every((row, i) => "rec" in row && row.pre && row.rec.path === batch[i]!.rel)) {
-          cached.set(offset, rows);
-        }
-      } catch { /* Missing or unreadable: workers check the original files. */ }
+    if (cache && blobs) {
+      const batch = items.slice(offset, end);
+      if (batch.every(it => !it.isSymlink && blobs.has(it.rel))) {
+        const key = JSON.stringify(batch.map(it => [it.rel, it.kind, blobs.get(it.rel)]));
+        path = join(cache, `git-${sha256Bytes(key).toString("hex")}`);
+      }
     }
-    if (!cached.has(offset)) batches.push({ offset, end, path });
+    batches.push({ offset, end, path });
     offset = end;
   }
+  if (batches.length === 0) return;
   const workers: Worker[] = [];
   const pending = new Map<number, { worker: Worker; rows: CheckedRecord[] }>();
   let next = 0;
@@ -858,25 +868,17 @@ async function loadWithValidationWorkers(
     worker.postMessage({ offset, items: items.slice(offset, end), path });
   };
   const drain = () => {
-    while (cached.has(merged) || pending.has(merged)) {
-      const rows = cached.get(merged);
-      if (rows) {
-        cached.delete(merged);
-        reused += rows.length;
-        merge(rows);
-      } else {
-        const batch = pending.get(merged)!;
-        pending.delete(merged);
-        dispatch(batch.worker);
-        merge(batch.rows);
-      }
+    while (pending.has(merged)) {
+      const batch = pending.get(merged)!;
+      pending.delete(merged);
+      dispatch(batch.worker);
+      merge(batch.rows);
     }
   };
-  drain();
-  if (merged === items.length) return;
   try {
+    const workerCount = Math.min(count, batches.length);
     await new Promise<void>((resolve, reject) => {
-      for (let i = 0; i < count; i++) {
+      for (let i = 0; i < workerCount; i++) {
         const worker = new Worker(new URL("./validate-worker.ts", import.meta.url), { workerData: { pins, policy, cache } });
         workers.push(worker);
         worker.once("error", reject);

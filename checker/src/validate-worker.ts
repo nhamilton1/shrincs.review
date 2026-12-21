@@ -20,7 +20,23 @@ interface RecordBatch {
 
 const { pins, policy, cache } = workerData as { pins: PinFrontMatter[]; policy: Policy; cache?: string };
 const streamed = streamChecksWhileLoading(pins, policy);
+function validCachedRows(rows: CheckedRecord[], items: RecordBatch["items"]): boolean {
+  return (
+    rows.length === items.length &&
+    rows.every((row, i) => "rec" in row && row.rec.path === items[i]!.rel && (items[i]!.kind === undefined || row.pre !== undefined))
+  );
+}
 parentPort!.on("message", ({ offset, items, path }: RecordBatch) => {
+  if (path) {
+    try {
+      // Preserve undefined, non-finite YAML numbers and lone surrogates exactly.
+      const rows = deserialize(readFileSync(path)) as CheckedRecord[];
+      if (validCachedRows(rows, items)) {
+        parentPort!.postMessage({ offset, rows, hit: true });
+        return;
+      }
+    } catch { /* Missing or unreadable cache: check the original files below. */ }
+  }
   const files = items.map(({ abs }) => {
     try { return readFileSync(abs); } catch (e) { return e as Error; }
   });
@@ -34,7 +50,7 @@ parentPort!.on("message", ({ offset, items, path }: RecordBatch) => {
     try {
       // Preserve undefined, non-finite YAML numbers and lone surrogates exactly.
       const rows = deserialize(readFileSync(path)) as CheckedRecord[];
-      if (rows.length === items.length && rows.every((row, i) => "rec" in row && row.rec.path === items[i]!.rel)) {
+      if (validCachedRows(rows, items)) {
         parentPort!.postMessage({ offset, rows, hit: true });
         return;
       }

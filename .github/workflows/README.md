@@ -44,18 +44,20 @@ while each shard builds its fixture site (`scripts/e2e-build.sh`); `queue-build`
 verification build (`SITE_SAMPLE_ROUTES=1`) and `site.yml` renders and publishes the full sharded static tree on `main`.
 
 Merge groups run `queue-build`, `queue-test` and `queue-rust`, then `ci-merge-group`, which succeeds only if all three
-succeeded. All three queue jobs start from a blobless sparse checkout (`fetch-depth: 64`, `filter: blob:none`, `.github/`
-and `bun.lock`) so `queue-rust` finishes in seconds on record/task groups without checking out live records, and
-`queue-build`/`queue-test` materialize the live tree via `live-pack-v1` + `scripts/ci-live-tree.sh`. They do not run
-`record-pr`, `check-unit`, `check-e2e`, `check-rust`, `check` or `infra`.
+succeeded. All three queue jobs start from a treeless sparse checkout (`fetch-depth: 64`, `filter: tree:0`, `.github/`
+and `bun.lock`) so `queue-rust` finishes in seconds on record/task groups without downloading historical trees or live
+records, and `queue-build`/`queue-test` prefetch `HEAD`'s trees in one round-trip and materialize the live tree via
+`live-pack-v1` + `scripts/ci-live-tree.sh`. They do not run `record-pr`, `check-unit`, `check-e2e`, `check-rust`,
+`check` or `infra`.
 
 Platform checks run across 8 jobs on `ubuntu-24.04`. `check` requires all three matrices, each with fail-fast
 disabled. Fixture jobs omit only the root tasks, findings, graveyard and reviews trees; nested fixtures stay present.
 
 - `check-unit` (2 shards: `meta`, `tests`): `meta` runs lint, typecheck, full validation with four Bun workers, and live
   Vitest suites (`LIVE_SUITES` in `vitest.config.ts`) on one shared live-tree checkout; `tests` runs `process`,
-  `integration`, `fast` and `isolated` Vitest projects. Clean task and graveyard batches use paths, kinds and blob IDs
-  from the exact commit as cache keys; other batches use file bytes. Cache misses run the original per-record checks.
+  `integration`, `fast` and `isolated` Vitest projects. Clean regular record batches use paths, kinds and blob IDs
+  from the exact commit as cache keys (deserialized in parallel across workers); other batches use file bytes. Cache
+  misses run the original per-record checks.
   The cache also depends on the checker, lockfile, runtime, policy and baseline pins. Cross-record checks and
   the implementer context lookup run every time.
 - `check-e2e` (4 Playwright shards): `tests/e2e/shard-reporter.ts` balances parallel tests by estimated cost and keeps
