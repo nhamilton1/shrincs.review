@@ -149,9 +149,21 @@ describe("workflow files", () => {
       const p = perms(job.permissions) as Record<string, string>;
       if (p["id-token"] === "write") expect(`${f}#${id}`).toBe("site.yml#site-publish");
     }
-    // issue-hygiene-guard.yml and every ci.yml job run on free ubuntu-24.04 (never vars.CI_PLATFORM_RUNNER).
+    // issue-hygiene-guard.yml (hourly, sparse checkout) and every ci.yml job run on free ubuntu-24.04 (never vars.CI_PLATFORM_RUNNER).
     const guard = parsed.get("issue-hygiene-guard.yml");
+    expect(guard?.on).toMatchObject({ schedule: [{ cron: "0 * * * *" }] });
     expect(guard?.jobs?.enforce?.["runs-on"]).toBe("ubuntu-24.04");
+    const guardCheckout = guard?.jobs?.enforce?.steps?.[0]?.with;
+    expect(guardCheckout).toMatchObject({
+      "persist-credentials": false,
+      "fetch-depth": 1,
+      filter: "blob:none",
+      "sparse-checkout-cone-mode": false,
+    });
+    const guardSparse = String(guardCheckout?.["sparse-checkout"] ?? "");
+    for (const p of ["/scripts/ops/enforce-issue-hygiene.ts", "/infra/lambdas/hygiene/spam-guard.ts", "/people/", "/package.json", "/bun.lock"]) {
+      expect(guardSparse).toContain(p);
+    }
     for (const [id, job] of Object.entries(parsed.get("ci.yml")!.jobs ?? {})) {
       expect(job["runs-on"], `ci.yml#${id}`).toBe("ubuntu-24.04");
       for (const s of job.steps ?? []) {
@@ -333,19 +345,23 @@ describe("workflow files", () => {
 
   it("site.yml: read-only build, separate publish job that runs no repo code (T-25)", () => {
     const wf = parsed.get("site.yml")!;
-    const on = wf.on as Record<string, { branches?: string[] }>;
+    const on = wf.on as Record<string, { branches?: string[]; paths?: string[]; "paths-ignore"?: string[] }>;
     expect(Object.keys(on).sort()).toEqual(["push", "schedule", "workflow_dispatch"]);
     expect(on.push!.branches).toEqual(["main"]);
-    // Record pushes do not rebuild the site; the schedule and every other push do.
-    expect((on.push as { "paths-ignore"?: string[] })["paths-ignore"]).toEqual([
-      "graveyard/**",
-      "reviews/**",
-      "findings/**",
-      "graph/**",
-      "tasks/**",
-      "leads/**",
-      "decisions/**",
-      "coverage/**",
+    // Only pushes touching site templates, builder, policy/config, or dependencies rebuild the site;
+    // records, docs, infra, and rust-api pushes wait for the schedule or manual dispatch.
+    expect(on.push!["paths-ignore"]).toBeUndefined();
+    expect(on.push!.paths).toEqual([
+      "site/**",
+      "policy/**",
+      "config/**",
+      "checker/**",
+      "package.json",
+      "bun.lock",
+      "scripts/site/**",
+      "scripts/ops/site-snapshot-source.ts",
+      "scripts/ops/check-site-archive-limits.ts",
+      ".github/workflows/site.yml",
     ]);
     expect(wf.on).toMatchObject({ schedule: [{ cron: "3,33 * * * *" }] });
     // Manual dispatch can target any branch, so both jobs refuse non-main refs.
@@ -354,6 +370,16 @@ describe("workflow files", () => {
     }
     const build = wf.jobs!.build!;
     expect(build.permissions).toEqual({ contents: "read" });
+    expect(build["runs-on"]).toBe("${{ vars.CI_SITE_RUNNER || vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}");
+    expect(build.concurrency).toEqual({ group: "site-build", "cancel-in-progress": "${{ github.event_name == 'push' }}" });
+    const packStep = (build.steps ?? []).find((s) => s.name === "pack site.tgz")!;
+    expect(packStep.run).toContain("set -euo pipefail");
+    expect(packStep.run).toContain("COMPRESS=(pigz -n -6)");
+    expect(packStep.run).toContain("COMPRESS=(gzip -n -6)");
+    expect(packStep.run).toContain('tar -C site/dist --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - . | "${COMPRESS[@]}" > site.tgz');
+    expect(packStep.run).not.toMatch(/pigz[^|]*\|\|\s*gzip/);
+    const uploadStep = (build.steps ?? []).find((s) => s.uses?.startsWith("actions/upload-artifact@"))!;
+    expect(uploadStep.with).toMatchObject({ name: "site", path: "site.tgz", "retention-days": 1, "compression-level": 0 });
     const pub = wf.jobs!["site-publish"]!;
     expect(pub.needs).toBe("build");
     expect(pub.concurrency).toEqual({ group: "site-publish", "cancel-in-progress": false });
@@ -385,8 +411,10 @@ describe("workflow files", () => {
     const idx = (name: string) => steps.findIndex((s) => s.name === name);
     const download = steps[idx("download the published site (last good API snapshot)")]!;
     const resolveStep = steps[idx("resolve API snapshot (fresh, else last good, else fail)")]!;
-    // The token step runs gh only, never repo code; the repo-code step gets no token.
+    // The token step runs gh unconditionally and never repo code; the repo-code step gets no token.
+    expect(download.if).toBeUndefined();
     expect(download.run).toMatch(/gh release download site-current .*--pattern site-current\.json --pattern site\.tgz/);
+    expect(download.run).toContain('"github-actions[bot],github-actions[bot]"');
     expect(download.run ?? "").not.toMatch(/\b(bun|npm|npx|bunx|node|yarn|pnpm|make|bash \S+\.sh)\b/);
     expect(download.env).toMatchObject({ GH_TOKEN: "${{ github.token }}" });
     expect(resolveStep.run).toContain("bun scripts/ops/site-snapshot-source.ts");
@@ -405,8 +433,14 @@ describe("workflow files", () => {
   it("gates scheduled freshness checks with the site build while allowing manual checks on upstream main", () => {
     const monitor = parsed.get("site-freshness.yml")!;
     expect(Object.keys(monitor.on as Record<string, unknown>).sort()).toEqual(["schedule", "workflow_dispatch"]);
+    expect(monitor.on).toMatchObject({ schedule: [{ cron: "15,45 * * * *" }] });
     const buildGate = parsed.get("site.yml")!.jobs!.build!.if;
-    expect(monitor.jobs!["check-pages"]!.if).toBe(`github.repository == 'shrincsnet/shrincs.review' && ${buildGate}`);
+    const job = monitor.jobs!["check-pages"]!;
+    expect(job.if).toBe(`github.repository == 'shrincsnet/shrincs.review' && ${buildGate}`);
+    expect(job.strategy).toBeUndefined();
+    const run = (job.steps ?? []).map((s) => s.run ?? "").join("\n");
+    expect(run).toContain("for PAGE in board leaderboards");
+    expect(run).toContain("age > 2700");
   });
 
   it("site-deployer expectations match what site.yml produces", async () => {

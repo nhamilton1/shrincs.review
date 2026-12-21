@@ -18,6 +18,7 @@
 #                  be https and end in /api/v1/snapshot, or the build fails at once
 #   SITE_ALLOW_EMPTY_SNAPSHOT  "true" only for the very first build of an empty project (see below)
 #   SITE_SCHEDULE_ENABLED  enable after deploying schedule support in webhook-ingest and site-deployer
+#   CI_SITE_RUNNER         optional dedicated Larger Runner label for site.yml#build (falls back to CI_PLATFORM_RUNNER, then ubuntu-24.04)
 #
 # API snapshot (owner decision 2026-12-12, ADR 5097; scripts/ops/site-snapshot-source.ts):
 #   valid API snapshot at most five minutes old        -> build with it
@@ -36,18 +37,20 @@ on:
   push:
     branches:
       - main
-    # A push that only adds or changes review records does not rebuild the site: on 2026-12-13 that was a build and a
-    # publish about once a minute, four minutes each. Records reach the site with the scheduled build below (set the
-    # repository variable SITE_SCHEDULE_ENABLED to true) or with the next push that touches anything else.
-    paths-ignore:
-      - "graveyard/**"
-      - "reviews/**"
-      - "findings/**"
-      - "graph/**"
-      - "tasks/**"
-      - "leads/**"
-      - "decisions/**"
-      - "coverage/**"
+    # Only rebuild on pushes that change site templates, builder, policy/config, or dependencies.
+    # Review records, docs, infra, and rust-api pushes do not rebuild the site; records reach the
+    # site with the scheduled build below (SITE_SCHEDULE_ENABLED=true) or manual dispatch.
+    paths:
+      - "site/**"
+      - "policy/**"
+      - "config/**"
+      - "checker/**"
+      - "package.json"
+      - "bun.lock"
+      - "scripts/site/**"
+      - "scripts/ops/site-snapshot-source.ts"
+      - "scripts/ops/check-site-archive-limits.ts"
+      - ".github/workflows/site.yml"
   # Manual rebuild (e.g. after the SITE_ORIGIN variable changes at launch). Both jobs refuse any ref but main.
   workflow_dispatch:
   schedule:
@@ -59,15 +62,15 @@ permissions:
 jobs:
   build:
     if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.SITE_SCHEDULE_ENABLED == 'true')
-    runs-on: ${{ vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ vars.CI_SITE_RUNNER || vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     concurrency:
-      group: site-build-${{ github.event_name }}
+      group: site-build
       cancel-in-progress: ${{ github.event_name == 'push' }}
     permissions:
       contents: read
     env:
-      # Room to grow: the runner has 16 GB and Node's default heap is about 4 GB; the site passed 500 MiB on 2026-12-13.
+      # Fallback heap ceiling for non-sharded Node invocations; scripts/site/build.ts sizes per-shard heaps from runner RAM.
       NODE_OPTIONS: --max-old-space-size=12288
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -120,7 +123,14 @@ jobs:
       - name: embed the API snapshot this build used
         run: if [ -n "${API_SNAPSHOT:-}" ]; then mkdir -p site/dist/_build && gzip -n -9 -c "$API_SNAPSHOT" > site/dist/_build/api-snapshot.json.gz; fi
       - name: pack site.tgz
-        run: tar -C site/dist --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - . | gzip -n -9 > site.tgz
+        run: |
+          set -euo pipefail
+          if command -v pigz >/dev/null 2>&1; then
+            COMPRESS=(pigz -n -6)
+          else
+            COMPRESS=(gzip -n -6)
+          fi
+          tar -C site/dist --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - . | "${COMPRESS[@]}" > site.tgz
       - name: verify site.tgz fits site-deployer limits
         run: bun scripts/ops/check-site-archive-limits.ts --dist site/dist --archive site.tgz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -128,7 +138,8 @@ jobs:
           name: site
           path: site.tgz
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
+          compression-level: 0
 
   site-publish:
     needs: build

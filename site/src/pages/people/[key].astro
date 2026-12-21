@@ -16,11 +16,10 @@ import {
 } from "../../lib/data.ts";
 import { githubUser, repoUrl } from "../../lib/config.ts";
 import { explainLedgerEntry } from "@shrincs/checker";
-import { isPrimaryShard, isSampledBuild, samplePages } from "../../lib/route-partition.ts";
+import { partitionShardedRoute, samplePages } from "../../lib/route-partition.ts";
 const issueUrl = (n: number) => `${repoUrl()}/issues/${n}`;
 
 export const getStaticPaths = (() => {
-  if (!isPrimaryShard()) return [];
   const out: { params: { key: string }; props: { id: number; redirect: string | null } }[] = [];
   for (const [id, key] of profileKeys(allPeopleIds().map(personInfo))) {
     out.push({ params: { key }, props: { id, redirect: null } });
@@ -28,7 +27,7 @@ export const getStaticPaths = (() => {
       out.push({ params: { key: `u${id}` }, props: { id, redirect: `/people/${key}/` } });
     }
   }
-  return isSampledBuild ? samplePages(out) : out;
+  return partitionShardedRoute(out, samplePages);
 }) satisfies GetStaticPaths;
 
 const { id, redirect } = Astro.props as { id: number; redirect: string | null };

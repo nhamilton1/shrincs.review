@@ -1,7 +1,7 @@
 // Fast static site builder:
 // 1. Pre-parses CONTENT_ROOT once under Bun (using native Bun.YAML.parse) into a temporary JSON file so Node
 //    Astro workers load 60k+ records via JSON.parse in <1s instead of 50s+ of single-threaded JS YAML parsing.
-// 2. For full production builds, shards heavy O(N) static routes (/node/[id]/, /findings/[id]/, /questions/[id]/, /activity/page/[page]/)
+// 2. For full production builds, shards heavy O(N) static routes (/node/[id]/, /findings/[id]/, /questions/[id]/, /leads/[id]/, /people/[key]/, /activity/page/[page]/)
 //    across isolated parallel Astro workspace roots (each with its own private .astro/ and .vite-cache/ directories
 //    so concurrent ContentLayer and Vite dependency optimizers never race on atomic renames), then merges outputs.
 // 3. Honors SITE_SAMPLE_ROUTES=1 (single-worker stratified live-corpus verification build for merge-group CI).
@@ -29,7 +29,7 @@ const SITE_DIR = join(REPO_ROOT, "site");
 const ASTRO_BIN = join(SITE_DIR, "node_modules", ".bin", "astro");
 
 /** Output subdirectories merged back from shards 1..N-1 into shard 0 (must cover every `partitionShardedRoute` page). */
-export const SHARD_MERGE_DIRS = ["node", "findings", "questions", join("activity", "page")] as const;
+export const SHARD_MERGE_DIRS = ["node", "findings", "questions", "leads", "people", join("activity", "page")] as const;
 
 const SHARD_COPY_ENTRIES = [
   "astro.config.mjs",

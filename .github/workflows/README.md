@@ -6,8 +6,9 @@ All hosted workflows use only the read-only `GITHUB_TOKEN`. There are no Actions
 | File | Trigger | Jobs |
 |---|---|---|
 | `ci.yml` | `pull_request`, `merge_group`, `push` to `main` and `build/**` | `record-pr` (PR routing and record checks), `push-scope` (pushes to `main`: is the whole push record additions?), `check-unit` (lint, typecheck, validate, Vitest), `check-e2e` (site build and Playwright), `check-rust` (the Task API: clippy, tests, recorded requests, the rules of `checker/` against its own), `check` (verdict requiring `check-unit`, `check-e2e` and `check-rust`), `queue-build`, `queue-test` and `queue-rust` (merge-group checks), `ci-merge-group` (the required merge-group verdict: every queue job succeeded), `infra` (OpenTofu formatting and offline validation; not on merge groups) |
-| `site.yml` | `push` to `main` that touches anything but record paths (`graveyard/`, `reviews/`, `findings/`, `graph/`); `workflow_dispatch`; every ten minutes when enabled (both jobs require `main`). Records reach the site with the scheduled build | `build` (read-only, uploads `site.tgz`), `site-publish` (runs no repo code; attests `site.tgz` and updates the rolling `site-current` release) |
-| `site-freshness.yml` | Every ten minutes when enabled; `workflow_dispatch` on `main` | Checks the published board and leaderboard HTML for snapshots over 15 minutes old; no checkout or token permissions. |
+| `site.yml` | `push` to `main` touching site templates, builder, policy/config, or dependencies (`site/**`, `policy/**`, `config/**`, `checker/**`, `package.json`, `bun.lock`, `scripts/site/**`, snapshot/archive limit scripts, `site.yml`); `workflow_dispatch`; every 30 minutes (`3,33 * * * *`) when enabled (both jobs require `main`). Records reach the site with the scheduled build | `build` (read-only, uploads `site.tgz` with 1-day retention), `site-publish` (runs no repo code; attests `site.tgz` and updates the rolling `site-current` release) |
+| `site-freshness.yml` | Every 30 minutes (`15,45 * * * *`) when enabled; `workflow_dispatch` on `main` | Single job checking the published board and leaderboard HTML for snapshots over 45 minutes old; no checkout or token permissions. |
+| `issue-hygiene-guard.yml` | Hourly (`0 * * * *`); `workflow_dispatch` on `main` | `enforce` (sparse checkout on free `ubuntu-24.04`, `issues: write` only) backstops issue and comment hygiene. |
 
 ## Record-only PRs
 
@@ -84,7 +85,7 @@ the parent. For a longer batch, the classifier fetches only the `before` commit 
 It never substitutes the last commit's parent for the start of the batch. When the whole push only adds
 records, as a merge-train batch does, `check` and `infra` are skipped: the train ran the record-group checks on that
 exact tree before it pushed. Any other push, a new branch, or a `before` that cannot be read runs the full suite as
-before. The site build is unaffected (`site.yml` already ignores record paths).
+before. The site build is unaffected (`site.yml` only rebuilds on its push path allowlist).
 
 In a merge group the same test decides whether the group skips lint, typecheck, the full suite, Rust checks and the
 site build. A record-only or task-only group still runs `validate` and the `seed` and `baseline-r1`/`r3`/`r4` tests.
@@ -122,9 +123,10 @@ the verifier's `workflowBlob` with `git hash-object .github/workflows/ci.yml`.
 ## Repository variables used by `site.yml`
 
 `SITE_ORIGIN` (default `https://staging.shrincs.review`), `CONTENT_REPO` and `PLATFORM_REPO` (default: this
-repository), `API_SNAPSHOT_URL`, `SITE_ALLOW_EMPTY_SNAPSHOT`, `SITE_SCHEDULE_ENABLED` and `CI_PLATFORM_RUNNER`
-(optional GitHub-hosted Larger Runner label, e.g. `shrincs-platform`, isolating platform `ci.yml` lanes and
-`site.yml#build` from the standard 4-core runner pool). They are variables, not secrets.
+repository), `API_SNAPSHOT_URL`, `SITE_ALLOW_EMPTY_SNAPSHOT`, `SITE_SCHEDULE_ENABLED`, `CI_SITE_RUNNER` (optional
+dedicated GitHub-hosted Larger Runner label for `site.yml#build`, falling back to `CI_PLATFORM_RUNNER` and then
+`ubuntu-24.04`), and `CI_PLATFORM_RUNNER` (legacy fallback Larger Runner label for `site.yml#build`; `ci.yml` runs
+solely on standard `ubuntu-24.04`). They are variables, not secrets.
 
 `API_SNAPSHOT_URL` is required. In production it is `https://shrincs.review/api/v1/snapshot`. It must be `https` and
 end in `/api/v1/snapshot`, or the build fails at once (on 2026-12-12 a mistyped value published an empty site four

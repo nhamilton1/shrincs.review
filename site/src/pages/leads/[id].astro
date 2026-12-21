@@ -12,12 +12,11 @@ import StateLabel from "../../components/StateLabel.astro";
 import Time from "../../components/Time.astro";
 import UntrustedText from "../../components/UntrustedText.astro";
 import { followUps, hasLeadPage, nodeIndex, repo, type NodeEntry } from "../../lib/data.ts";
-import { isPrimaryShard, isSampledBuild, samplePages } from "../../lib/route-partition.ts";
+import { partitionShardedRoute, samplePages } from "../../lib/route-partition.ts";
 import { assertSafeSegment, isSafeSegment } from "../../lib/safe-path.ts";
 
 type Props = { node: NodeEntry; followUp?: undefined } | { node?: undefined; followUp: DerivedLead };
 export const getStaticPaths = (() => {
-  if (!isPrimaryShard()) return [];
   const all = [
     ...repo.leads
       .map((l) => nodeIndex.get(l.data.id))
@@ -27,7 +26,7 @@ export const getStaticPaths = (() => {
       .filter((followUp) => isSafeSegment(followUp.id) && hasLeadPage(followUp))
       .map((followUp) => ({ params: { id: assertSafeSegment(followUp.id, "leads/[id]") }, props: { followUp } })),
   ];
-  return isSampledBuild ? samplePages(all) : all;
+  return partitionShardedRoute(all, samplePages);
 }) satisfies GetStaticPaths;
 const { node, followUp } = Astro.props as Props;
 const lead = node ? repo.leads.find((l) => l.data.id === node.id)!.data : undefined;

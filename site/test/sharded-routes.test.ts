@@ -31,7 +31,7 @@ describe("sharded site route merge contract", () => {
     const shardedPages = collectFiles(PAGES_ROOT).filter((file) =>
       /\bpartitionShardedRoute\s*\(/.test(readFileSync(file, "utf8")),
     );
-    expect(shardedPages.length).toBeGreaterThanOrEqual(4);
+    expect(shardedPages.length).toBeGreaterThanOrEqual(6);
 
     const shardedDirs = [...new Set(shardedPages.map(routeOutputDir))].sort();
     const mergedDirs = SHARD_MERGE_DIRS.map((d) => d.split(sep).join("/")).sort();
