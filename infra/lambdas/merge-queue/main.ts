@@ -531,7 +531,11 @@ export function makeMergeQueueHandlerEffect(env: Record<string, string | undefin
     if (text !== undefined) cachedPolicy = { at: now, globs };
     return { baseMissing: false as const, globs };
   });
-  const run = Effect.fnUntraced(function* (event: MergeQueueEvent, gh: GitHubClient): Effect.fn.Return<MergeQueueResult, unknown> {
+  const run = Effect.fnUntraced(function* (
+    event: MergeQueueEvent,
+    gh: GitHubClient,
+    onRateLimited: (err: { waitMs: number; exhaustedResource?: string }) => void,
+  ): Effect.fn.Return<MergeQueueResult, unknown> {
     const loaded = yield* loadPlatformGlobs(gh);
     if (loaded.baseMissing) {
       return { enqueued: [], skipped: {}, calls: gh.used, truncated: false, base_missing: true } satisfies MergeQueueResult;
@@ -546,6 +550,7 @@ export function makeMergeQueueHandlerEffect(env: Record<string, string | undefin
       requestGroupGate,
       requestPrGate,
       scanCursor,
+      onRateLimited,
     });
     return yield* queue.runEffect(event ?? {});
   });
@@ -565,20 +570,27 @@ export function makeMergeQueueHandlerEffect(env: Record<string, string | undefin
     }
     // The policy read and slack for retries; the handler enforces maxApiCalls itself.
     const gh = new GitHubClient({ tokens, repo: e.CONTENT_REPO, baseUrl: e.GITHUB_API_BASE, fetch: ports.fetch, sleep: ports.sleep, budget: config.maxApiCalls + 10 });
-    const r = yield* run(event, gh).pipe(
+    let caughtCoreWaitMs: number | undefined;
+    const noteCoreExhaustion = (failedAt: number, waitMs: number) => {
+      coreResetAt = failedAt + Math.min(waitMs, MAX_CORE_DEFER_MS);
+      log.warn("merge-queue.core-exhausted", { reset_at_ms: coreResetAt, github_calls: gh.used });
+    };
+    const r = yield* run(event, gh, (err) => {
+      if (err.exhaustedResource === "core" && Number.isFinite(err.waitMs)) caughtCoreWaitMs = err.waitMs;
+    }).pipe(
       Effect.tapError((error) => {
         if (error instanceof RateLimitedError && error.exhaustedResource === "core" && Number.isFinite(error.waitMs)) {
           return Clock.currentTimeMillis.pipe(
-            Effect.tap((failedAt) => Effect.sync(() => {
-              coreResetAt = failedAt + Math.min(error.waitMs, MAX_CORE_DEFER_MS);
-              log.warn("merge-queue.core-exhausted", { reset_at_ms: coreResetAt, github_calls: gh.used });
-            })),
+            Effect.tap((failedAt) => Effect.sync(() => noteCoreExhaustion(failedAt, error.waitMs))),
             Effect.asVoid,
           );
         }
         return Effect.void;
       }),
     );
+    if (caughtCoreWaitMs !== undefined) {
+      noteCoreExhaustion(yield* Clock.currentTimeMillis, caughtCoreWaitMs);
+    }
     log.info("merge-queue.done", { enqueued: r.enqueued, ...(r.merged?.length ? { merged: r.merged } : {}), skipped: r.skipped, calls: r.calls, truncated: r.truncated, github_calls: gh.used });
     return r;
   });

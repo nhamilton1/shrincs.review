@@ -269,7 +269,7 @@ variable "lambda_dist_dir" {
 
 variable "deployer_schedule" {
   type    = string
-  default = "rate(5 minutes)"
+  default = "rate(15 minutes)"
 }
 
 variable "site_release_tag" {
@@ -320,5 +320,5 @@ variable "enable_artifacts_waf" {
 variable "site_noncurrent_retention_days" {
   description = "Days to retain noncurrent object versions in the versioned site bucket before expiration."
   type        = number
-  default     = 14
+  default     = 2
 }

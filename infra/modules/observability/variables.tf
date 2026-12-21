@@ -122,6 +122,12 @@ variable "api_log_group_name" {
   type        = string
 }
 
+variable "hygiene_function_name" {
+  description = "Optional hygiene Lambda function name; when set, alarms on sustained average invocation duration over 120 s."
+  type        = string
+  default     = null
+}
+
 variable "backups_bucket_name" {
   description = "Optional S3 backups bucket name; when set, alerts on CloudTrail S3 data events (DeleteObject, DeleteObjects, PutObjectRetention, PutObjectLegalHold) targeting the bucket."
   type        = string

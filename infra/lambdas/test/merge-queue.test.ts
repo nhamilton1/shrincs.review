@@ -2,10 +2,10 @@ import { readFileSync } from "node:fs";
 import * as Effect from "effect/Effect";
 import { TestClock } from "effect/testing";
 import { describe, expect, it, vi } from "vitest";
-import { BudgetExhaustedError, RateLimitedError } from "../lib/github.ts";
+import { BudgetExhaustedError, GitHubError, RateLimitedError } from "../lib/github.ts";
 import { isPlatformPath } from "../../../checker/src/pr.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
-import { CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, GITHUB_QUEUE_CAPACITY, MAX_SCAN_CONSECUTIVE_UNPROCESSABLE, MAX_SCAN_PAGES, MERGEABLE_WAITS_MS, MergeQueue, type MergeQueueEvent, PR_GATE_BACKSTOP_MAX, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, isDirectMergeRecordFiles, latestGreenAt, makeHandler, pendingChecks, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
+import { CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, GITHUB_QUEUE_CAPACITY, MAX_SCAN_CONSECUTIVE_UNPROCESSABLE, MAX_SCAN_PAGES, MERGEABLE_WAITS_MS, MergeQueue, type MergeQueueEvent, PR_GATE_BACKSTOP_MAX, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, isDirectMergeRecordFiles, isTransientMergeQueueError, latestGreenAt, makeHandler, pendingChecks, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
 import { REQUIRED_ENV, configFromEnv, groupGateEvent, openPullsQuery, queueRemovalHistoryLimit } from "../merge-queue/main.ts";
 import { CheckRunsTruncatedError, type CheckRun, type MergeQueueDeps, type PullDetail, type QueueGroup, type QueueRemoval } from "../merge-queue/ports.ts";
 
@@ -1315,5 +1315,88 @@ describe("merge-queue", () => {
     expect(r.truncated).toBe(false);
     expect(r.skipped[1]).toBe("enqueue-unprocessable");
     expect(r.skipped[5]).toBe("enqueue-unprocessable");
+  });
+
+  it("returns cleanly with truncated=true on a single-PR webhook RateLimitedError instead of throwing", async () => {
+    const { mq, deps } = setup([pr(1)]);
+    const log = vi.spyOn(deps, "log");
+    deps.github.getPull = async () => {
+      throw new RateLimitedError(60_000, "secondary");
+    };
+    const r = await mq.run({ kind: "pull_request.labeled", pr: { number: 1 } });
+    expect(r).toMatchObject({ enqueued: [], skipped: {}, truncated: true, calls: 1 });
+    expect(log).toHaveBeenCalledWith("merge-queue.rate-limited", { wait_ms: 60_000, merged: 0, enqueued: 0 });
+  });
+
+  it("saves the scan cursor and returns partial results on a transient GitHub 503", async () => {
+    const prs = [pr(1), pr(2)];
+    let cursor: string | undefined;
+    const saved: { cursor?: string; cycle: number }[] = [];
+    const { mq, deps } = setup(prs);
+    deps.scanCursor = {
+      cycle: 0,
+      get: () => cursor,
+      set: (c) => { cursor = c; },
+      save: async (s) => { saved.push(s); },
+    };
+    const log = vi.spyOn(deps, "log");
+    deps.github.listCheckRunsForRef = async (ref) => {
+      if (ref === sha(1)) throw new GitHubError(503, "GET", "/repos/o/r/commits/1/check-runs", "service unavailable");
+      return prs[1]!.checks;
+    };
+
+    const r = await mq.run({ source: "aws.events", time: new Date(0).toISOString() });
+    expect(r).toMatchObject({ enqueued: [2], skipped: { 1: "error" }, truncated: true });
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toEqual({ cycle: 1 });
+    expect(log).toHaveBeenCalledWith(
+      "merge-queue.transient-pr-errors",
+      expect.objectContaining({ error: expect.stringContaining("503") }),
+    );
+  });
+
+  it.each([401, 403])("still propagates non-transient GitHub %i errors", async (status) => {
+    const { mq, deps } = setup([pr(1)]);
+    const failure = new GitHubError(status, "GET", "/repos/o/r/pulls/1", "denied");
+    deps.github.listCheckRunsForRef = async () => {
+      throw failure;
+    };
+    await expect(mq.run({ source: "aws.events", time: new Date(0).toISOString() })).rejects.toBe(failure);
+  });
+
+  it("fails with the non-transient error when a transient 503 precedes a later 422", async () => {
+    const prs = [pr(1), pr(2)];
+    const { mq, deps } = setup(prs);
+    const nonTransient = new GitHubError(422, "GET", "/repos/o/r/commits/2/check-runs", "unprocessable");
+    deps.github.listCheckRunsForRef = async (ref) => {
+      if (ref === sha(1)) throw new GitHubError(503, "GET", "/repos/o/r/commits/1/check-runs", "unavailable");
+      throw nonTransient;
+    };
+    await expect(mq.run({ source: "aws.events", time: new Date(0).toISOString() })).rejects.toBe(nonTransient);
+  });
+
+  it("notifies onRateLimited when catching RateLimitedError so main.ts can arm core deferral", async () => {
+    const { mq, deps } = setup([pr(1)]);
+    const seen: { waitMs: number; exhaustedResource?: string }[] = [];
+    deps.onRateLimited = (err) => { seen.push(err); };
+    deps.github.getPull = async () => {
+      throw new RateLimitedError(120_000, "core");
+    };
+    const r = await mq.run({ kind: "pull_request.labeled", pr: { number: 1 } });
+    expect(r.truncated).toBe(true);
+    expect(seen).toEqual([expect.objectContaining({ waitMs: 120_000, exhaustedResource: "core" })]);
+  });
+
+  it("classifies transient GitHub statuses, timeouts, and connection TypeErrors only (not programming TypeErrors)", () => {
+    for (const status of [408, 500, 502, 503, 504]) {
+      expect(isTransientMergeQueueError(new GitHubError(status, "GET", "/x", ""))).toBe(true);
+    }
+    expect(isTransientMergeQueueError(new TypeError("fetch failed"))).toBe(true);
+    expect(isTransientMergeQueueError(new DOMException("The operation was aborted due to timeout", "TimeoutError"))).toBe(true);
+    expect(isTransientMergeQueueError(new TypeError("Cannot read properties of undefined (reading 'sha')"))).toBe(false);
+    for (const status of [400, 401, 403, 404, 422]) {
+      expect(isTransientMergeQueueError(new GitHubError(status, "GET", "/x", ""))).toBe(false);
+    }
+    expect(isTransientMergeQueueError(new Error("boom"))).toBe(false);
   });
 });

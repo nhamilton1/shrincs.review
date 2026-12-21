@@ -7,7 +7,7 @@ import {
 } from "./ports.ts";
 
 export class MemoryObjectStore implements VersionedObjectStore, StreamingObjectStore, HeadableObjectStore, ReadableObjectStore {
-  readonly objects = new Map<string, { body: Buffer; contentType?: string; cacheControl?: string; etag?: string }>();
+  readonly objects = new Map<string, { body: Buffer; contentType?: string; cacheControl?: string; contentEncoding?: string; etag?: string }>();
   private n = 0;
   private k = (b: string, k: string) => `${b}/${k}`;
   /** Number of `get` calls (tests assert large objects are never buffered). */
@@ -33,10 +33,10 @@ export class MemoryObjectStore implements VersionedObjectStore, StreamingObjectS
     this.gets++;
     return this.objects.get(this.k(bucket, key))?.body;
   }
-  async put(bucket: string, key: string, body: string | Buffer, opts: { contentType?: string; cacheControl?: string } = {}) {
-    this.objects.set(this.k(bucket, key), { body: Buffer.from(body), contentType: opts.contentType, cacheControl: opts.cacheControl, etag: `"e${++this.n}"` });
+  async put(bucket: string, key: string, body: string | Buffer, opts: { contentType?: string; cacheControl?: string; contentEncoding?: string } = {}) {
+    this.objects.set(this.k(bucket, key), { body: Buffer.from(body), contentType: opts.contentType, cacheControl: opts.cacheControl, contentEncoding: opts.contentEncoding, etag: `"e${++this.n}"` });
   }
-  async putIfAbsent(bucket: string, key: string, body: string | Buffer, opts: { contentType?: string } = {}) {
+  async putIfAbsent(bucket: string, key: string, body: string | Buffer, opts: { contentType?: string; contentEncoding?: string } = {}) {
     if (this.objects.has(this.k(bucket, key))) return false;
     await this.put(bucket, key, body, opts);
     return true;
@@ -47,7 +47,7 @@ export class MemoryObjectStore implements VersionedObjectStore, StreamingObjectS
     o.etag ??= `"e${++this.n}"`;
     return { body: o.body, etag: o.etag };
   }
-  async putIfMatch(bucket: string, key: string, body: string | Buffer, etag: string, opts: { contentType?: string; cacheControl?: string } = {}) {
+  async putIfMatch(bucket: string, key: string, body: string | Buffer, etag: string, opts: { contentType?: string; cacheControl?: string; contentEncoding?: string } = {}) {
     const o = this.objects.get(this.k(bucket, key));
     if (!o || o.etag !== etag) return false;
     await this.put(bucket, key, body, opts);

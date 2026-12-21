@@ -42,7 +42,7 @@ describe("Lambda concurrency isolation and account limit math", () => {
     expect(Number(variableDefault(mbVars, "webhook_reserved_concurrency"))).toBeGreaterThanOrEqual(1);
     expect(Number(variableDefault(mbVars, "broker_reserved_concurrency"))).toBeGreaterThanOrEqual(1);
     expect(Number(variableDefault(mbVars, "translator_reserved_concurrency"))).toBeGreaterThanOrEqual(1);
-    expect(Number(variableDefault(mbVars, "sync_reserved_concurrency"))).toBeGreaterThanOrEqual(1);
+    expect(Number(variableDefault(mbVars, "sync_reserved_concurrency"))).toBeGreaterThanOrEqual(2);
     for (const fn of ["broker_mirror_translator", "broker_mirror_sync", "mirror_webhook", "mirror_translator", "mirror_sync"]) {
       expect(block("modules/mirror-bridge/main.tf", "aws_lambda_function", fn), fn).toMatch(/reserved_concurrent_executions\s*=\s*var\./);
     }
@@ -248,5 +248,67 @@ describe("egress-proxy logrotate + auto-recover and api-host alert shipper + 24G
     const monitoring = block("modules/web-host/main.tf", "aws_cloudfront_monitoring_subscription", "site");
     expect(monitoring).toMatch(/distribution_id\s*=\s*aws_cloudfront_distribution\.site\.id/);
     expect(monitoring).toMatch(/monitoring_subscription\s*\{[\s\S]*realtime_metrics_subscription_config\s*\{[\s\S]*realtime_metrics_subscription_status\s*=\s*"Enabled"/);
+  });
+});
+
+describe("billing cost guardrails (right-sizing, S3 lifecycle, async retries, cost alerts)", () => {
+  const gabMain = "modules/github-app-broker/main.tf";
+  const gabVars = "modules/github-app-broker/variables.tf";
+  const webMain = "modules/web-host/main.tf";
+  const webVars = "modules/web-host/variables.tf";
+  const mbVars = "modules/mirror-bridge/variables.tf";
+  const obsMain = "modules/observability/main.tf";
+
+  it("right-sizes train-verdict and sweeper and bounds their retries", () => {
+    expect(variableDefault(gabVars, "train_verdict_memory_mb")).toBe("1536");
+    const tv = block(gabMain, "aws_lambda_function", "train_verdict");
+    expect(tv).toMatch(/memory_size\s*=\s*var\.train_verdict_memory_mb\b/);
+    expect(tv).toMatch(/ephemeral_storage\s*\{\s*size\s*=\s*2048\s*\}/);
+    expect(block(gabMain, "aws_lambda_function", "fn")).toMatch(/ephemeral_storage\s*\{\s*size\s*=\s*lookup\(\{ hygiene = 10240, sweeper = 6144 \}/);
+    expect(code(gabMain)).toMatch(/sweeper\s*=\s*\{\s*memory\s*=\s*5120,\s*timeout\s*=\s*600,\s*reserved\s*=\s*1\s*\}/);
+    expect(code(gabMain)).toMatch(/RESWEEP_INTERVAL_MINUTES = "180"/);
+
+    const retryConfig = block(gabMain, "aws_lambda_function_event_invoke_config", "no_async_retry");
+    expect(retryConfig).toMatch(/maximum_retry_attempts\s*=\s*0\b/);
+    expect(retryConfig).toMatch(/for_each\s*=\s*toset\(\["hygiene", "merge-queue", "sweeper"\]\)/);
+  });
+
+  it("tightens S3 noncurrent/deletion-marker lifecycles and deployer cadence", () => {
+    expect(variableDefault(webVars, "site_noncurrent_retention_days")).toBe("2");
+    expect(variableDefault(webVars, "deployer_schedule")).toBe('"rate(15 minutes)"');
+    expect(block(webMain, "aws_s3_bucket_lifecycle_configuration", "site")).toMatch(/id\s*=\s*"site-expired-delete-markers"[\s\S]*?expiration\s*\{\s*expired_object_delete_marker\s*=\s*true\s*\}/);
+    const artifacts = block(webMain, "aws_s3_bucket_lifecycle_configuration", "artifacts");
+    expect(artifacts).toMatch(/id\s*=\s*"artifacts-noncurrent-cleanup"[\s\S]*?noncurrent_version_expiration\s*\{\s*noncurrent_days\s*=\s*7\s*\}/);
+    expect(artifacts).toMatch(/id\s*=\s*"artifacts-expired-delete-markers"[\s\S]*?expiration\s*\{\s*expired_object_delete_marker\s*=\s*true\s*\}/);
+    const audit = block(gabMain, "aws_s3_bucket_lifecycle_configuration", "audit");
+    expect(audit).toMatch(/id\s*=\s*"cleanup-expired-delete-markers"[\s\S]*?expiration\s*\{\s*expired_object_delete_marker\s*=\s*true\s*\}/);
+    expect(audit).toMatch(/id\s*=\s*"dedup-retention"[\s\S]*?prefix\s*=\s*"dedup\/"[\s\S]*?days\s*=\s*var\.audit_retention_days/);
+    expect(block(webMain, "aws_lambda_function", "deployer")).toMatch(/memory_size\s*=\s*4096\b/);
+  });
+
+  it("reduces mirror-bridge reconcile frequency while keeping sync concurrency aligned with SQS ESM minimum", () => {
+    expect(variableDefault(mbVars, "reconcile_schedule")).toBe('"rate(1 hour)"');
+    expect(variableDefault(mbVars, "sync_reserved_concurrency")).toBe("2");
+  });
+
+  it("alerts on Bedrock 50%/100% actual spend, cost anomalies, and sustained hygiene duration", () => {
+    const budget = block(obsMain, "aws_budgets_budget", "bedrock");
+    expect(budget).toMatch(/threshold\s*=\s*50\s+threshold_type\s*=\s*"PERCENTAGE"\s+notification_type\s*=\s*"ACTUAL"/);
+    expect(budget).toMatch(/threshold\s*=\s*100\s+threshold_type\s*=\s*"PERCENTAGE"\s+notification_type\s*=\s*"ACTUAL"/);
+    expect(budget).toMatch(/threshold\s*=\s*80\s+threshold_type\s*=\s*"PERCENTAGE"\s+notification_type\s*=\s*"ACTUAL"/);
+    expect(budget).toMatch(/threshold\s*=\s*100\s+threshold_type\s*=\s*"PERCENTAGE"\s+notification_type\s*=\s*"FORECASTED"/);
+    expect(block(obsMain, "aws_ce_anomaly_monitor", "services")).toMatch(/monitor_type\s*=\s*"DIMENSIONAL"[\s\S]*monitor_dimension\s*=\s*"SERVICE"/);
+    const sub = block(obsMain, "aws_ce_anomaly_subscription", "daily");
+    expect(sub).toMatch(/frequency\s*=\s*"DAILY"/);
+    expect(sub).toMatch(/type\s*=\s*"EMAIL"[\s\S]*address\s*=\s*var\.alert_email/);
+    expect(sub).toMatch(/key\s*=\s*"ANOMALY_TOTAL_IMPACT_ABSOLUTE"[\s\S]*match_options\s*=\s*\["GREATER_THAN_OR_EQUAL"\][\s\S]*values\s*=\s*\["50"\]/);
+    const alarm = block(obsMain, "aws_cloudwatch_metric_alarm", "hygiene_duration");
+    expect(alarm).toMatch(/metric_name\s*=\s*"Duration"/);
+    expect(alarm).toMatch(/statistic\s*=\s*"Average"/);
+    expect(alarm).toMatch(/threshold\s*=\s*120000\b/);
+    expect(alarm).toMatch(/evaluation_periods\s*=\s*local\.sustained_periods\b/);
+    expect(alarm).toMatch(/datapoints_to_alarm\s*=\s*local\.sustained_datapoints\b/);
+    expect(alarm).not.toMatch(/ok_actions|insufficient_data_actions/);
+    expect(code("envs/prod/main.tf")).toMatch(/hygiene_function_name\s*=\s*module\.github_app_broker\.function_names\["hygiene"\]/);
   });
 });

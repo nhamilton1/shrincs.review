@@ -106,6 +106,7 @@ locals {
       HYGIENE_FUNCTION_NAME       = "${var.name_prefix}-hygiene"
       MERGE_QUEUE_FUNCTION_NAME   = "${var.name_prefix}-merge-queue"
       SITE_DEPLOYER_FUNCTION_NAME = var.site_deployer_function_name
+      VERIFY_MERGE_GROUP_CI       = tostring(var.verify_merge_group_ci)
       MAX_BODY_BYTES              = tostring(var.webhook_max_body_bytes)
       BOT_SENDER_LOGINS           = join(",", var.bot_sender_logins)
       PR_BROKER_BOT_USER_IDS      = join(",", var.pr_broker_bot_user_ids)
@@ -146,7 +147,7 @@ locals {
       BROKER_FUNCTION_NAME     = "${var.name_prefix}-broker-sweeper"
       CHECKPOINT_BUCKET        = aws_s3_bucket.audit.bucket
       MAX_API_CALLS_PER_RUN    = "2500"
-      RESWEEP_INTERVAL_MINUTES = "45"
+      RESWEEP_INTERVAL_MINUTES = "180"
       CONFLICT_CLOSE_DAYS      = "0.25"
       STALE_WARN_DAYS          = "0.25"
       STALE_CLOSE_DAYS         = "0.5"
@@ -171,9 +172,9 @@ locals {
     "merge-queue" = { memory = 512, timeout = 300, reserved = var.merge_queue_reserved_concurrency }
     reconciler    = { memory = 512, timeout = 300, reserved = 1 }
     # sweeper derives every finding outcome (`deriveAll`) from main's records after unpacking the tarball: at 1024 MB it
-    # hit 1024/1024 MB on every run on 2026-12-16/17 (9 OOM errors after 207-503 s, 30 Lambda 600 s timeouts). Raised
-    # to 8192 MB (like hygiene) so download, extraction and deriveAll finish well inside the timeout.
-    sweeper = { memory = 8192, timeout = 600, reserved = 1 }
+    # hit 1024/1024 MB on every run on 2026-12-16/17 (9 OOM errors after 207-503 s, 30 Lambda 600 s timeouts). 5120 MB
+    # covers the observed 4315 MB peak so download, extraction and deriveAll finish well inside the timeout.
+    sweeper = { memory = 5120, timeout = 600, reserved = 1 }
   }
 }
 
@@ -355,6 +356,15 @@ resource "aws_s3_bucket_lifecycle_configuration" "audit" {
     }
     noncurrent_version_expiration {
       noncurrent_days = 1
+    }
+  }
+  rule {
+    # Reclaim expired object delete markers left by versioned deletes with no noncurrent versions.
+    id     = "cleanup-expired-delete-markers"
+    status = "Enabled"
+    filter {}
+    expiration {
+      expired_object_delete_marker = true
     }
   }
   rule {
@@ -677,12 +687,12 @@ resource "aws_lambda_function" "train_verdict" {
   handler                        = "index.handler"
   runtime                        = "nodejs22.x"
   architectures                  = ["arm64"]
-  memory_size                    = local.fn_settings["hygiene"].memory
+  memory_size                    = var.train_verdict_memory_mb
   timeout                        = local.fn_settings["hygiene"].timeout
   reserved_concurrent_executions = var.hygiene_reserved_concurrency
 
   ephemeral_storage {
-    size = 10240
+    size = 2048
   }
 
   environment {
@@ -752,6 +762,14 @@ resource "aws_cloudwatch_event_target" "scheduled" {
 # scheduled run is the retry, so the two default async retries would only multiply broker calls and alarm noise.
 resource "aws_lambda_function_event_invoke_config" "reconciler" {
   function_name          = aws_lambda_function.fn["reconciler"].function_name
+  maximum_retry_attempts = 0
+}
+
+# These functions acknowledge transient/superseded work cleanly or recover on the next scheduled run
+# (reconciler, sweeper); their large async retries would only amplify error storms.
+resource "aws_lambda_function_event_invoke_config" "no_async_retry" {
+  for_each               = toset(["hygiene", "merge-queue", "sweeper"])
+  function_name          = aws_lambda_function.fn[each.key].function_name
   maximum_retry_attempts = 0
 }
 

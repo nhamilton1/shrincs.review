@@ -796,7 +796,23 @@ resource "aws_budgets_budget" "bedrock" {
 
   notification {
     comparison_operator       = "GREATER_THAN"
+    threshold                 = 50
+    threshold_type            = "PERCENTAGE"
+    notification_type         = "ACTUAL"
+    subscriber_sns_topic_arns = [aws_sns_topic.alerts.arn]
+  }
+
+  notification {
+    comparison_operator       = "GREATER_THAN"
     threshold                 = 80
+    threshold_type            = "PERCENTAGE"
+    notification_type         = "ACTUAL"
+    subscriber_sns_topic_arns = [aws_sns_topic.alerts.arn]
+  }
+
+  notification {
+    comparison_operator       = "GREATER_THAN"
+    threshold                 = 100
     threshold_type            = "PERCENTAGE"
     notification_type         = "ACTUAL"
     subscriber_sns_topic_arns = [aws_sns_topic.alerts.arn]
@@ -808,6 +824,33 @@ resource "aws_budgets_budget" "bedrock" {
     threshold_type            = "PERCENTAGE"
     notification_type         = "FORECASTED"
     subscriber_sns_topic_arns = [aws_sns_topic.alerts.arn]
+  }
+}
+
+# AWS Cost Anomaly Detection: daily alerts when any service jumps by $50 or more against its own baseline.
+# Uses an EMAIL subscriber directly so the SNS topic policy needs no Cost Anomaly Detection principal.
+resource "aws_ce_anomaly_monitor" "services" {
+  name              = "${var.name_prefix}-services"
+  monitor_type      = "DIMENSIONAL"
+  monitor_dimension = "SERVICE"
+}
+
+resource "aws_ce_anomaly_subscription" "daily" {
+  name             = "${var.name_prefix}-daily-anomalies"
+  frequency        = "DAILY"
+  monitor_arn_list = [aws_ce_anomaly_monitor.services.arn]
+
+  subscriber {
+    type    = "EMAIL"
+    address = var.alert_email
+  }
+
+  threshold_expression {
+    dimension {
+      key           = "ANOMALY_TOTAL_IMPACT_ABSOLUTE"
+      match_options = ["GREATER_THAN_OR_EQUAL"]
+      values        = ["50"]
+    }
   }
 }
 
@@ -862,6 +905,25 @@ resource "aws_cloudwatch_metric_alarm" "api_alert" {
   datapoints_to_alarm = each.value.datapoints_to_alarm
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
+# Hygiene is the most expensive Lambda (10 GB x long runtimes): alert when its average invocation duration
+# stays above 120 s for 6 of the last 12 five-minute periods, catching performance regressions early.
+resource "aws_cloudwatch_metric_alarm" "hygiene_duration" {
+  count               = var.hygiene_function_name == null || var.hygiene_function_name == "" ? 0 : 1
+  alarm_name          = "${var.name_prefix}-hygiene-duration"
+  alarm_description   = "hygiene average Duration > 120 s over 6 of 12 five-minute periods."
+  namespace           = "AWS/Lambda"
+  metric_name         = "Duration"
+  dimensions          = { FunctionName = var.hygiene_function_name }
+  statistic           = "Average"
+  period              = 300
+  evaluation_periods  = local.sustained_periods
+  datapoints_to_alarm = local.sustained_datapoints
+  threshold           = 120000
+  comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
 }

@@ -337,6 +337,7 @@ module "observability" {
   mirror_webhook_function_name  = one(module.mirror_bridge[*].webhook_function_name)
   mirror_webhook_log_group_name = one(module.mirror_bridge[*].webhook_log_group_name)
   site_deployer_function_name   = module.web_host.deployer_function_name
+  hygiene_function_name         = module.github_app_broker.function_names["hygiene"]
   api_log_group_name            = module.web_host.log_group_name
   orchestrator_function_name    = one(module.orchestrator[*].function_name)
   runner_alarms_enabled         = var.enable_runner_fleet

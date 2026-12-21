@@ -96,10 +96,10 @@ export interface S3ObjectStoreEffect {
   headEffect(bucket: string, key: string): Effect.Effect<{ size: number } | undefined, S3OperationError>;
   putStreamEffect(bucket: string, key: string, body: ReadableStream<Uint8Array>, opts?: { contentType?: string; partBytes?: number }): Effect.Effect<number, S3OperationError>;
   getEffect(bucket: string, key: string): Effect.Effect<Buffer | undefined, S3OperationError>;
-  putEffect(bucket: string, key: string, body: string | Buffer, opts?: { contentType?: string; cacheControl?: string }): Effect.Effect<void, S3OperationError>;
-  putIfAbsentEffect(bucket: string, key: string, body: string | Buffer, opts?: { contentType?: string }): Effect.Effect<boolean, S3OperationError>;
+  putEffect(bucket: string, key: string, body: string | Buffer, opts?: { contentType?: string; cacheControl?: string; contentEncoding?: string }): Effect.Effect<void, S3OperationError>;
+  putIfAbsentEffect(bucket: string, key: string, body: string | Buffer, opts?: { contentType?: string; contentEncoding?: string }): Effect.Effect<boolean, S3OperationError>;
   getVersionedEffect(bucket: string, key: string): Effect.Effect<{ body: Buffer; etag: string } | undefined, S3OperationError>;
-  putIfMatchEffect(bucket: string, key: string, body: string | Buffer, etag: string, opts?: { contentType?: string; cacheControl?: string }): Effect.Effect<boolean, S3OperationError>;
+  putIfMatchEffect(bucket: string, key: string, body: string | Buffer, etag: string, opts?: { contentType?: string; cacheControl?: string; contentEncoding?: string }): Effect.Effect<boolean, S3OperationError>;
   deleteEffect(bucket: string, key: string): Effect.Effect<void, S3OperationError>;
   deleteIfMatchEffect(bucket: string, key: string, etag: string): Effect.Effect<boolean, S3OperationError>;
   deleteBatchEffect(bucket: string, keys: string[]): Effect.Effect<void, S3OperationError>;
@@ -273,22 +273,22 @@ export function makeS3ObjectStoreEffect(client: SdkClient = new S3Client({})): S
   );
 
   const putEffect = Effect.fn("S3ObjectStore.put")(
-    function* (bucket: string, key: string, body: string | Buffer, opts: { contentType?: string; cacheControl?: string } = {}) {
+    function* (bucket: string, key: string, body: string | Buffer, opts: { contentType?: string; cacheControl?: string; contentEncoding?: string } = {}) {
       yield* sendS3Command(
         "S3ObjectStore.put",
         bucket,
-        () => client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: opts.contentType, CacheControl: opts.cacheControl })),
+        () => client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: opts.contentType, CacheControl: opts.cacheControl, ContentEncoding: opts.contentEncoding })),
         key,
       );
     },
   );
 
   const putIfAbsentEffect = Effect.fn("S3ObjectStore.putIfAbsent")(
-    function* (bucket: string, key: string, body: string | Buffer, opts: { contentType?: string } = {}) {
+    function* (bucket: string, key: string, body: string | Buffer, opts: { contentType?: string; contentEncoding?: string } = {}) {
       yield* sendS3Command(
         "S3ObjectStore.putIfAbsent",
         bucket,
-        () => client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: opts.contentType, IfNoneMatch: "*" })),
+        () => client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: opts.contentType, ContentEncoding: opts.contentEncoding, IfNoneMatch: "*" })),
         key,
       );
       return true;
@@ -318,11 +318,11 @@ export function makeS3ObjectStoreEffect(client: SdkClient = new S3Client({})): S
   );
 
   const putIfMatchEffect = Effect.fn("S3ObjectStore.putIfMatch")(
-    function* (bucket: string, key: string, body: string | Buffer, etag: string, opts: { contentType?: string; cacheControl?: string } = {}) {
+    function* (bucket: string, key: string, body: string | Buffer, etag: string, opts: { contentType?: string; cacheControl?: string; contentEncoding?: string } = {}) {
       yield* sendS3Command(
         "S3ObjectStore.putIfMatch",
         bucket,
-        () => client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: opts.contentType, CacheControl: opts.cacheControl, IfMatch: etag })),
+        () => client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: opts.contentType, CacheControl: opts.cacheControl, ContentEncoding: opts.contentEncoding, IfMatch: etag })),
         key,
       );
       return true;
@@ -480,11 +480,11 @@ export class S3ObjectStore implements VersionedObjectStore, StreamingObjectStore
     return runS3Promise(this.getEffect(bucket, key));
   }
 
-  put(bucket: string, key: string, body: string | Buffer, opts: { contentType?: string; cacheControl?: string } = {}): Promise<void> {
+  put(bucket: string, key: string, body: string | Buffer, opts: { contentType?: string; cacheControl?: string; contentEncoding?: string } = {}): Promise<void> {
     return runS3Promise(this.putEffect(bucket, key, body, opts));
   }
 
-  putIfAbsent(bucket: string, key: string, body: string | Buffer, opts: { contentType?: string } = {}): Promise<boolean> {
+  putIfAbsent(bucket: string, key: string, body: string | Buffer, opts: { contentType?: string; contentEncoding?: string } = {}): Promise<boolean> {
     return runS3Promise(this.putIfAbsentEffect(bucket, key, body, opts));
   }
 
@@ -492,7 +492,7 @@ export class S3ObjectStore implements VersionedObjectStore, StreamingObjectStore
     return runS3Promise(this.getVersionedEffect(bucket, key));
   }
 
-  putIfMatch(bucket: string, key: string, body: string | Buffer, etag: string, opts: { contentType?: string; cacheControl?: string } = {}): Promise<boolean> {
+  putIfMatch(bucket: string, key: string, body: string | Buffer, etag: string, opts: { contentType?: string; cacheControl?: string; contentEncoding?: string } = {}): Promise<boolean> {
     return runS3Promise(this.putIfMatchEffect(bucket, key, body, etag, opts));
   }
 

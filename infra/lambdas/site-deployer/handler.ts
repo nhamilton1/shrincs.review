@@ -3,7 +3,7 @@
 //   read the `site-current` release → download site-current.json, spill site.tgz to /tmp and download its Sigstore
 //   bundle → check the digest → verify the attestation (attestation.ts) → require the new commit to be AHEAD of the
 //   last deployed one (GitHub compare API) → unpack safely (untar.ts) → upload changed objects (assets first, HTML
-//   last) → delete stale objects → invalidate changed HTML paths → write `<prefix>_deploy/state.ndjson.gz`.
+//   last) → delete stale objects → invalidate changed HTML paths → write `<prefix>_deploy/state.ndjson.gz` (CAS).
 // All I/O goes through the ports below; main.ts wires them. Nothing here touches keys outside the site prefix,
 // so the `data/` exports are never written or deleted.
 import { createHash } from "node:crypto";
@@ -21,7 +21,15 @@ export const MAIN_REF = "refs/heads/main";
 export const MAX_POINTER_BYTES = 4096;
 export const MAX_BUNDLE_BYTES = 1024 * 1024;
 /** Preserve the asset cache for small edits. CloudFront's 1,000 free invalidation paths are per month, not per publish. */
-export const MAX_INVALIDATION_PATHS = 10;
+export const MAX_INVALIDATION_PATHS = 50;
+/** CloudFront allows at most 15 wildcard invalidation paths per distribution in progress at once. */
+export const MAX_WILDCARD_INVALIDATION_PATHS = 15;
+/** Paths whose caches a site deploy must never invalidate (API snapshots and immutable hashed assets). */
+const PROTECTED_INVALIDATION_PREFIXES = ["/api/", "/data/api/", "/_astro/"] as const;
+/** Root files and protocol mirrors that stay exact even when a large deploy collapses directories to wildcards. */
+const EXACT_COLLAPSED_PATHS = new Set(["/", "/index.html", "/protocol.txt", "/swarm/protocol.txt", "/data/content-manifest.json"]);
+/** First path segments never collapsed to a wildcard (`data/` holds API exports). */
+const NEVER_COLLAPSE_SEGMENTS = new Set(["api", "_astro", "data"]);
 /** Bounded concurrency for parallel S3 PutObject uploads so large static builds stay well within Lambda's 300 s timeout. */
 export const PUT_CONCURRENCY = 48;
 
@@ -180,11 +188,17 @@ export function cacheControl(path: string): string {
   return "public, max-age=300";
 }
 
+function encodePathSegment(segment: string): string {
+  // CloudFront treats `*` as a wildcard character; encode it so a filename can never inject `/*`.
+  return encodeURIComponent(segment).replaceAll("*", "%2A");
+}
+
 /** CloudFront paths that serve this HTML file. */
 export function htmlPaths(path: string): string[] {
-  const p = `/${path.split("/").map(encodeURIComponent).join("/")}`;
-  if (path === "index.html") return ["/", "/index.html"];
-  if (path.endsWith("/index.html")) {
+  const norm = path.replace(/^\/+/, "");
+  const p = `/${norm.split("/").map(encodePathSegment).join("/")}`;
+  if (norm === "index.html") return ["/", "/index.html"];
+  if (norm.endsWith("/index.html")) {
     const dir = p.slice(0, -"index.html".length);
     return [dir, dir.slice(0, -1), p];
   }
@@ -193,9 +207,62 @@ export function htmlPaths(path: string): string[] {
 
 /** CloudFront paths to purge for a changed or deleted object; unrelated assets keep their cache. */
 export function invalidationPaths(path: string): string[] {
-  if (isHtml(path)) return htmlPaths(path);
-  if (isProtocolMirror(path)) return [`/${path}`];
+  const norm = path.replace(/^\/+/, "");
+  if (isHtml(norm)) return htmlPaths(norm);
+  if (isProtocolMirror(norm) || norm === "data/content-manifest.json") return [`/${norm}`];
   return [];
+}
+
+function isProtectedInvalidationPath(path: string): boolean {
+  if (path === "/api" || path === "/data/api" || path === "/_astro") return true;
+  return PROTECTED_INVALIDATION_PREFIXES.some((prefix) => path.startsWith(prefix));
+}
+
+function collapseInvalidationPath(path: string): string | undefined {
+  if (isProtectedInvalidationPath(path)) return undefined;
+  if (EXACT_COLLAPSED_PATHS.has(path)) return path;
+  const segments = path.split("/").filter(Boolean);
+  if (segments.length === 0) return "/";
+  // Keep single-segment paths exact (e.g. `/about`, `/tasks`, `/404`, `/404.html`): `/about/*` does not match `/about`.
+  if (segments.length === 1 && !path.endsWith("/")) return path;
+  const first = segments[0]!;
+  if (NEVER_COLLAPSE_SEGMENTS.has(first)) return path;
+  return `/${first}/*`;
+}
+
+/**
+ * Expand changed relative paths into CloudFront invalidation paths. Small deploys stay exact; larger ones
+ * collapse only the affected site sections into targeted `/<section>/*` prefixes so a bulk change never
+ * emits the whole-site `/*` wildcard (which would purge `/api/v1/snapshot` and immutable `/_astro/*`) and
+ * never silently drops changed paths.
+ */
+export function planInvalidationPaths(touchedRelPaths: readonly string[], maxPaths: number = MAX_INVALIDATION_PATHS): string[] {
+  const paths = [...new Set(touchedRelPaths.flatMap(invalidationPaths))]
+    .filter((p) => !isProtectedInvalidationPath(p) && p !== "/*")
+    .sort();
+  if (paths.length <= maxPaths) return paths;
+  const collapsed = new Set<string>();
+  for (const path of paths) {
+    const mapped = collapseInvalidationPath(path);
+    if (mapped !== undefined && mapped !== "/*") collapsed.add(mapped);
+  }
+  return [...collapsed].sort();
+}
+
+/** Split invalidation paths into CloudFront-compliant batches of at most `maxWildcards` wildcard paths per request. */
+export function chunkInvalidationBatches(paths: readonly string[], maxWildcards: number = MAX_WILDCARD_INVALIDATION_PATHS): string[][] {
+  if (paths.length === 0) return [];
+  const exact: string[] = [];
+  const wildcards: string[] = [];
+  for (const p of paths) (p.includes("*") ? wildcards : exact).push(p);
+  if (wildcards.length <= maxWildcards) return [[...paths]];
+  const step = Math.max(1, maxWildcards);
+  const batches: string[][] = [];
+  for (let i = 0; i < wildcards.length; i += step) {
+    const slice = wildcards.slice(i, i + step);
+    batches.push(i === 0 ? [...exact, ...slice].sort() : slice);
+  }
+  return batches;
 }
 
 export function validatePrefix(prefix: string): string {
@@ -449,17 +516,17 @@ function* run(
   }
   if (stale.length) yield* port(() => deps.store.delete(stale));
 
-  // Snapshot-only refreshes can wait for the 60 s HTML and protocol-mirror TTL. Avoid purging the whole CDN every ten minutes.
+  // Snapshot-only refreshes can wait for the 60 s HTML and protocol-mirror TTL. Avoid purging the whole CDN every thirty minutes.
   const scheduledRefresh = verified.trigger === "schedule" && state?.sha === pointer.sha;
   const touched = scheduledRefresh ? [] : [...changedPaths, ...stale.map((k) => k.slice(prefix.length))];
-  let paths = [...new Set(touched.flatMap(invalidationPaths))].sort();
-  if (paths.length > MAX_INVALIDATION_PATHS) paths = ["/*"];
-  if (paths.length) {
-    // Hash invalidated paths into CallerReference so a retry after partial deletion never hits BatchAlreadyExists.
-    const pathsHash = sha256(new TextEncoder().encode(paths.join("\0"))).slice(0, 12);
-    yield* port(() => deps.cdn.invalidate(paths, `site-${pointer.sha}-${pointer.run_id}-${pathsHash}`));
-  }
+  const paths = planInvalidationPaths(touched);
 
+  // Invalidate BEFORE persisting state so a transient CloudFront failure leaves state unchanged and retries cleanly
+  // (deployer runs at reserved_concurrency = 1). CallerReference hashes each batch's paths for safe retries.
+  for (const batch of chunkInvalidationBatches(paths)) {
+    const pathsHash = sha256(new TextEncoder().encode(batch.join("\0"))).slice(0, 12);
+    yield* port(() => deps.cdn.invalidate(batch, `site-${pointer.sha}-${pointer.run_id}-${pathsHash}`));
+  }
   const newState: DeployState = { sha: pointer.sha, run_id: pointer.run_id, digest, deployed_at: now().toISOString(), signed_at: verified.signedAt.toISOString(), files: next };
   const encodedState = yield* port(() => stateCodec.encodeDeployStateNdjsonGz(newState));
   yield* port(() => deps.store.putState(stateKey, encodedState, stateIfMatch, {

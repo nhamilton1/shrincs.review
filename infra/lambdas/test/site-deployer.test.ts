@@ -6,7 +6,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import * as d from "../site-deployer/der.ts";
 import { AttestationError, FULCIO, GITHUB_ACTIONS_ISSUER, IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_V1, SLSA_PROVENANCE_V1, certExtensions, loadTrustedRoots, pae, verifyAttestation, verifyInclusionProof, type InclusionProof, type TrustedRoot } from "../site-deployer/attestation.ts";
-import { BUNDLE_ASSET, POINTER_ASSET, PUT_CONCURRENCY, SITE_ASSET, cacheControl, contentType, deploy, htmlPaths, isHashedAsset, parsePointer, validatePrefix, type DeployConfig, type GithubPort, type ReleaseAsset, type StorePort } from "../site-deployer/handler.ts";
+import { BUNDLE_ASSET, MAX_INVALIDATION_PATHS, MAX_WILDCARD_INVALIDATION_PATHS, POINTER_ASSET, PUT_CONCURRENCY, SITE_ASSET, cacheControl, chunkInvalidationBatches, contentType, deploy, htmlPaths, isHashedAsset, parsePointer, planInvalidationPaths, validatePrefix, type DeployConfig, type GithubPort, type ReleaseAsset, type StorePort } from "../site-deployer/handler.ts";
 import { STATE_CONTENT_ENCODING, STATE_CONTENT_TYPE, STATE_KEY_NAME, decodeDeployStateNdjsonGz } from "../site-deployer/state.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,6 +16,7 @@ import { DEFAULTS, MAX_INFLIGHT_UPLOAD_BYTES, OPTIONAL_ENV, REQUIRED_ENV, SITE_D
 import { measureSiteOutput } from "../../../scripts/ops/check-site-archive-limits.ts";
 import { makeLogger } from "../lib/env.ts";
 import { FakeCdn, FakeInvoker, MemoryObjectStore, fakeFetch, jsonResponse } from "../lib/fakes.ts";
+import type { VersionedObjectStore } from "../lib/ports.ts";
 
 // ---------------------------------------------------------------- test PKI
 
@@ -534,30 +535,32 @@ const SITE_V2 = { "index.html": "<h1>v2</h1>", "about/index.html": "<p>about</p>
 const now = () => T0;
 
 describe("deploy", () => {
-  it("keeps ten distinct paths targeted and switches to a wildcard at eleven", async () => {
+  it("keeps distinct paths targeted below the cap instead of switching to a wildcard", async () => {
     const pages = { "a/index.html": "a", "b/index.html": "b", "c.html": "c" };
     const small = setup();
     small.github.publish({ sha: SHA1, runId: 4242, files: { ...pages, "index.html": "home" } });
     await deploy(CFG, small.deps, now);
     expect(small.invalidations[0]!.paths).toEqual(["/", "/a", "/a/", "/a/index.html", "/b", "/b/", "/b/index.html", "/c", "/c.html", "/index.html"]);
 
-    const large = setup();
-    large.github.publish({ sha: SHA1, runId: 4242, files: { ...pages, "d/index.html": "d" } });
-    await deploy(CFG, large.deps, now);
-    expect(large.invalidations[0]!.paths).toEqual(["/*"]);
+    const larger = setup();
+    larger.github.publish({ sha: SHA1, runId: 4242, files: { ...pages, "d/index.html": "d", "index.html": "home" } });
+    await deploy(CFG, larger.deps, now);
+    expect(larger.invalidations[0]!.paths).toEqual(["/", "/a", "/a/", "/a/index.html", "/b", "/b/", "/b/index.html", "/c", "/c.html", "/d", "/d/", "/d/index.html", "/index.html"]);
   });
 
-  it("uses one CloudFront wildcard for a typical publish and for bulk HTML removal", async () => {
+  it("collapses large task publishes and bulk HTML removals into targeted section prefixes", async () => {
     const s = setup();
     const pages = Object.fromEntries(Array.from({ length: 134 }, (_, i) => [`tasks/${i}/index.html`, "task"]));
     const home = { "index.html": "home" };
     s.github.publish({ sha: SHA1, runId: 4242, files: { ...home, ...pages } });
-    // 404 paths including the home page and three aliases per task.
-    expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", invalidated: 1 });
+    // 405 expanded paths: home stays exact and the tasks section collapses to one targeted prefix.
+    expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", invalidated: 3 });
+    expect(s.invalidations[0]!.paths).toEqual(["/", "/index.html", "/tasks/*"]);
     s.github.status[`${SHA1}...${SHA2}`] = "ahead";
     s.github.publish({ sha: SHA2, runId: 4243, files: home });
     expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", uploaded: 0, deleted: 134, invalidated: 1 });
-    expect(s.invalidations.map((call) => call.paths)).toEqual([["/*"], ["/*"]]);
+    expect(s.invalidations[1]!.paths).toEqual(["/tasks/*"]);
+    expect(s.invalidations.flatMap((call) => call.paths)).not.toContain("/*");
   });
 
   it("skips CloudFront for an asset-only change", async () => {
@@ -849,43 +852,38 @@ describe("deploy", () => {
     expect(settled).toBe(started);
   });
 
-  it("leaves the previous state intact when invalidation fails and propagates the original error", async () => {
+  it("invalidates before persisting state so a failed invalidation retries cleanly without sticking up-to-date", async () => {
     const s = setup();
     s.github.publish({ sha: SHA1, runId: 4242, files: SITE_V1 });
     await deploy(CFG, s.deps, now);
     const previous = await s.store.get(`site/_deploy/${STATE_KEY_NAME}`);
     expect(previous).toBeDefined();
+    expect(s.invalidations).toHaveLength(1);
     s.github.status[`${SHA1}...${SHA2}`] = "ahead";
     s.github.publish({ sha: SHA2, runId: 4243, files: SITE_V2 });
-    const failure = new Error("invalidation failed");
-    s.cdn.invalidate = async () => { throw failure; };
-    await expect(deploy(CFG, s.deps, now)).rejects.toBe(failure);
+    const origInvalidate = s.cdn.invalidate;
+    const invalidationFailure = new Error("invalidation failed");
+    s.cdn.invalidate = async () => { throw invalidationFailure; };
+    await expect(deploy(CFG, s.deps, now)).rejects.toBe(invalidationFailure);
+    // State was NOT updated on invalidation failure, so the next run retries instead of returning up-to-date.
     expect(await s.store.get(`site/_deploy/${STATE_KEY_NAME}`)).toEqual(previous);
+
+    s.cdn.invalidate = origInvalidate;
+    const retried = await deploy(CFG, s.deps, now);
+    expect(retried).toMatchObject({ outcome: "deployed", sha: SHA2 });
+    expect(s.invalidations).toHaveLength(2);
+    const saved = await decodeDeployStateNdjsonGz((await s.store.get(`site/_deploy/${STATE_KEY_NAME}`))!.body);
+    expect(saved.sha).toBe(SHA2);
   });
 
-  it("hashes invalidated paths into CloudFront CallerReference so a retry after partial delete never collides", async () => {
+  it("hashes invalidated paths into CloudFront CallerReference", async () => {
     const s = setup();
-    s.store.objects.set("site/stale.html", { body: Buffer.from("old"), etag: "old1" });
-    s.github.publish({ sha: SHA1, runId: 4242, files: { "index.html": "<h1>v1</h1>" } });
-    // First attempt fails when persisting state.ndjson.gz, AFTER deleting stale.html and invalidating.
-    const origPutState = s.store.putState.bind(s.store);
-    const failure = new Error("transient S3 503");
-    let failOnce = true;
-    s.store.putState = async (k, b, m, opts) => {
-      if (failOnce) {
-        failOnce = false;
-        throw failure;
-      }
-      return origPutState(k, b, m, opts);
-    };
-    await expect(deploy(CFG, s.deps, now)).rejects.toBe(failure);
-    // Retry with the same sha + runId: stale.html is already gone, so the invalidated paths differ.
-    expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", sha: SHA1 });
-    expect(s.invalidations).toHaveLength(2);
-    expect(s.invalidations[0]!.paths).not.toEqual(s.invalidations[1]!.paths);
-    expect(s.invalidations[0]!.ref).not.toBe(s.invalidations[1]!.ref);
-    expect(s.invalidations[0]!.ref).toMatch(new RegExp(`^site-${SHA1}-4242-[0-9a-f]{12}$`));
-    expect(s.invalidations[1]!.ref).toMatch(new RegExp(`^site-${SHA1}-4242-[0-9a-f]{12}$`));
+    s.github.publish({ sha: SHA1, runId: 4242, files: { "index.html": "<h1>v1</h1>", "about/index.html": "<p>about</p>" } });
+    await deploy(CFG, s.deps, now);
+    expect(s.invalidations).toHaveLength(1);
+    const { paths, ref } = s.invalidations[0]!;
+    const pathsHash = createHash("sha256").update(paths.join("\0")).digest("hex").slice(0, 12);
+    expect(ref).toBe(`site-${SHA1}-4242-${pathsHash}`);
   });
 
   it("storePort uses deleteBatch when available on the underlying store", async () => {
@@ -936,6 +934,26 @@ describe("deploy", () => {
     expect(s.store.objects.has("site/_astro/app.Ab12Cd34.css")).toBe(false);
   });
 
+  it("storePort.putState forwards contentEncoding to putIfAbsent and putIfMatch", async () => {
+    const calls: { key: string; opts?: Record<string, unknown> }[] = [];
+    const store: VersionedObjectStore = {
+      async get() { return undefined; },
+      async getVersioned() { return { body: Buffer.from("{}"), etag: '"e1"' }; },
+      async put(_b, key, _body, opts) { calls.push({ key: `put:${key}`, opts }); },
+      async putIfAbsent(_b, key, _body, opts) { calls.push({ key: `absent:${key}`, opts }); return true; },
+      async putIfMatch(_b, key, _body, _etag, opts) { calls.push({ key: `match:${key}`, opts }); return true; },
+      async delete() {},
+      async list() { return []; },
+    };
+    const sp = storePort(store, "b");
+    await sp.putState("site/_deploy/state.ndjson.gz", new Uint8Array([1, 2]), undefined, { contentType: "application/x-ndjson", contentEncoding: "gzip" });
+    await sp.putState("site/_deploy/state.ndjson.gz", new Uint8Array([3, 4]), '"e1"', { contentType: "application/x-ndjson", contentEncoding: "gzip" });
+    expect(calls).toEqual([
+      { key: "absent:site/_deploy/state.ndjson.gz", opts: { contentType: "application/x-ndjson", contentEncoding: "gzip" } },
+      { key: "match:site/_deploy/state.ndjson.gz", opts: { contentType: "application/x-ndjson", cacheControl: "no-cache", contentEncoding: "gzip" } },
+    ]);
+  });
+
   it("storePort.list passes an unbounded limit (not 100k) for cold bootstrap pagination", async () => {
     const mem = new MemoryObjectStore();
     let observedLimit: number | undefined;
@@ -967,6 +985,43 @@ describe("helpers and configuration", () => {
     expect(cacheControl("data/content/not-a-hash.json")).toBe("public, max-age=300");
     expect(htmlPaths("404.html")).toEqual(["/404.html", "/404"]);
     expect(htmlPaths("nodes/n 1/index.html")).toEqual(["/nodes/n%201/", "/nodes/n%201", "/nodes/n%201/index.html"]);
+  });
+
+  it("plans targeted invalidation paths: exact below the cap, section prefixes above it, never /*, never drops sections, and chunks >15 wildcards", () => {
+    expect(planInvalidationPaths(["index.html", "about/index.html"])).toEqual(["/", "/about", "/about/", "/about/index.html", "/index.html"]);
+    // Wildcard filenames never inject `/*`.
+    expect(planInvalidationPaths(["*.html"])).toEqual(["/%2A", "/%2A.html"]);
+    expect(planInvalidationPaths(["*/index.html"])).toEqual(["/%2A", "/%2A/", "/%2A/index.html"]);
+    expect(planInvalidationPaths(["data/content-manifest.json"])).toEqual(["/data/content-manifest.json"]);
+
+    const touched = [
+      "index.html",
+      "about/index.html",
+      "404.html",
+      "data/content-manifest.json",
+      ...Array.from({ length: 30 }, (_, i) => `node/n-${i}/index.html`),
+      ...Array.from({ length: 30 }, (_, i) => `leads/l-${i}/index.html`),
+      "api/index.html",
+      "data/api/index.html",
+      "_astro/app.html",
+    ];
+    const collapsed = planInvalidationPaths(touched);
+    // Extensionless `/about` and `/404` stay exact alongside `/about/*` so CloudFront purges both.
+    expect(collapsed).toEqual(["/", "/404", "/404.html", "/about", "/about/*", "/data/content-manifest.json", "/index.html", "/leads/*", "/node/*"]);
+    expect(collapsed).not.toContain("/*");
+    expect(collapsed.some((p) => p.startsWith("/api") || p.startsWith("/data/api") || p.startsWith("/_astro"))).toBe(false);
+
+    // Every changed section is preserved (zero silent truncation) and chunked at CloudFront's 15-wildcard limit.
+    const huge = planInvalidationPaths(Array.from({ length: 30 }, (_, i) => `section${i}/page/index.html`));
+    expect(huge).toHaveLength(30);
+    expect(huge).not.toContain("/*");
+    const batches = chunkInvalidationBatches(huge);
+    expect(batches).toHaveLength(2);
+    for (const batch of batches) {
+      expect(batch.filter((p) => p.includes("*")).length).toBeLessThanOrEqual(MAX_WILDCARD_INVALIDATION_PATHS);
+    }
+    expect(batches.flat().sort()).toEqual(huge);
+    expect(MAX_INVALIDATION_PATHS).toBe(50);
   });
 
   it("parses the release pointer strictly", () => {
@@ -1142,7 +1197,9 @@ describe("main handler with lib fakes", () => {
     expect(w.store.objects.get("public-site/site/_astro/app.Ab12Cd34.css")!.cacheControl).toBe("public, max-age=31536000, immutable");
     expect(w.cdn.invalidations[0]).toMatchObject({ distributionId: "E123" });
     expect(w.cdn.invalidations[0]!.paths).toEqual(expect.arrayContaining(["/", "/index.html", "/about/"]));
-    const state = await decodeDeployStateNdjsonGz((await w.store.get("public-site", `site/_deploy/${STATE_KEY_NAME}`))!);
+    const stateObj = w.store.objects.get(`public-site/site/_deploy/${STATE_KEY_NAME}`)!;
+    expect(stateObj.contentEncoding).toBe("gzip");
+    const state = await decodeDeployStateNdjsonGz(stateObj.body);
     expect(state).toMatchObject({ sha: SHA1, run_id: 4242 });
 
     expect(await w.run()).toEqual({ outcome: "up-to-date", sha: SHA1 });
@@ -1221,12 +1278,14 @@ describe("unpack caps and Lambda memory", () => {
     expect(SITE_DOWNLOAD_TIMEOUT_MS).toBeGreaterThanOrEqual(120_000);
   });
 
-  it("fit in the deployer's memory under streaming unpack: compressed archive + bounded upload buffers with headroom", () => {
+  it("fit in the deployer's memory and /tmp ephemeral storage when streaming site.tgz to /tmp", () => {
     const tf = readFileSync(new URL("../../modules/web-host/main.tf", import.meta.url), "utf8");
     const block = tf.slice(tf.indexOf('resource "aws_lambda_function" "deployer"'));
     const mem = Number(/memory_size\s*=\s*(\d+)/.exec(block)?.[1]);
-    expect(mem).toBeGreaterThan(0);
-    expect(mem * MiB).toBeGreaterThanOrEqual(2 * (DEFAULT_LIMITS.maxCompressedBytes + DEFAULT_LIMITS.maxFileBytes + MAX_INFLIGHT_UPLOAD_BYTES));
+    const ephemeral = Number(/ephemeral_storage\s*\{\s*size\s*=\s*(\d+)/.exec(block)?.[1]);
+    expect(mem).toBeGreaterThanOrEqual(4096);
+    expect(mem * MiB).toBeGreaterThanOrEqual(2 * (DEFAULT_LIMITS.maxFileBytes + MAX_INFLIGHT_UPLOAD_BYTES));
+    expect(ephemeral * MiB).toBeGreaterThanOrEqual(DEFAULT_LIMITS.maxCompressedBytes + 1024 * MiB);
   });
 });
 

@@ -102,6 +102,23 @@ export function touchesPlatform(paths: string[], isPlatformPath: (p: string) => 
 export const RECORD_ONLY_PATH_RE =
   /^(?:(?:graveyard\/GRV-[0-9]{6,}|reviews\/REV-[0-9]{6,}|findings\/coverage\/COV-(?:LSE-)?[0-9]{6,}|findings\/FND-[0-9]{6,}\/finding|findings\/FND-[0-9]{6,}\/reviews\/REV-[0-9]{6,}|graph\/code\/COD-[a-z0-9-]+)\.md|findings\/FND-[0-9]{6,}\/evidence\/[A-Za-z0-9._/-]+)$/;
 
+/** GitHub statuses and network failures that are worth retrying on the next scan rather than failing the invocation. */
+const TRANSIENT_GITHUB_STATUSES = new Set([408, 500, 502, 503, 504]);
+const CONNECTION_TYPE_ERROR_RE = /fetch|network|socket|connect|econn|etimedout|epipe|dns|terminated|other side closed/i;
+
+/** True for transient GitHub HTTP errors (408/5xx), request timeouts (`TimeoutError`/`AbortError`), and connection-level fetch `TypeError`s. */
+export function isTransientMergeQueueError(err: unknown): boolean {
+  if (err instanceof GitHubError) return TRANSIENT_GITHUB_STATUSES.has(err.status);
+  if (err instanceof TypeError) {
+    return CONNECTION_TYPE_ERROR_RE.test(err.message) || err.cause !== undefined;
+  }
+  if (err && typeof err === "object") {
+    const name = (err as { name?: unknown }).name;
+    if (name === "TimeoutError" || name === "AbortError") return true;
+  }
+  return false;
+}
+
 /** Only brand-new record additions on non-platform branches qualify for direct AWS squash-merging. */
 export function isDirectMergeRecordFiles(
   files: readonly { filename: string; previous_filename?: string; status?: string }[],
@@ -428,6 +445,8 @@ export class MergeQueue {
       (err instanceof Error && err.message.startsWith("merge-queue: check-runs truncated"));
     let firstPrError: unknown;
     let hasPrError = false;
+    let firstNonTransientError: unknown;
+    let hasNonTransientError = false;
     let consecutivePrErrors = 0;
     const handleScanPrError = (prNumber: number, err: unknown): "propagate" | "break" | "continue" => {
       if (err instanceof BudgetExhaustedError || err instanceof RateLimitedError) return "propagate";
@@ -441,6 +460,10 @@ export class MergeQueue {
       if (!hasPrError) {
         hasPrError = true;
         firstPrError = err;
+      }
+      if (!isTransientMergeQueueError(err) && !hasNonTransientError) {
+        hasNonTransientError = true;
+        firstNonTransientError = err;
       }
       consecutivePrErrors++;
       if (consecutivePrErrors >= MAX_SCAN_CONSECUTIVE_PR_ERRORS) {
@@ -530,7 +553,9 @@ export class MergeQueue {
         stopFullQueue();
         return;
       }
-      if ((yield* Clock.currentTimeMillis) - startedAt < MAX_RUN_DURATION_MS) yield* this.secondLook(res);
+      if ((yield* Clock.currentTimeMillis) - startedAt < MAX_RUN_DURATION_MS) {
+        yield* this.secondLook(res, this.isScan ? handleScanPrError : undefined);
+      }
       else if (this.unknown.length) res.truncated = true;
     });
     yield* admission.pipe(
@@ -539,8 +564,9 @@ export class MergeQueue {
         () => Effect.sync(() => { res.truncated = true; }),
       ),
       Effect.catchIf(
-        (e): e is RateLimitedError => e instanceof RateLimitedError && (this.isScan || this.attempts > 0),
+        (e): e is RateLimitedError => e instanceof RateLimitedError,
         (e) => Effect.sync(() => {
+          this.d.onRateLimited?.(e);
           this.d.log("merge-queue.rate-limited", { wait_ms: e.waitMs, merged: res.merged?.length ?? 0, enqueued: res.enqueued.length });
           res.truncated = true;
           if (this.isScan && this.hasPendingCursor && this.attempts === 0) this.pendingNextCursor = this.startCursor;
@@ -565,7 +591,18 @@ export class MergeQueue {
         }));
       }
     }
-    if (hasPrError) return yield* Effect.fail(firstPrError);
+    if (hasNonTransientError) {
+      return yield* Effect.fail(firstNonTransientError);
+    }
+    if (hasPrError) {
+      this.d.log("merge-queue.transient-pr-errors", {
+        error: firstPrError instanceof Error ? firstPrError.message.slice(0, 200) : String(firstPrError).slice(0, 200),
+        consecutive_pr_errors: consecutivePrErrors,
+      });
+      res.truncated = true;
+      res.calls = this.calls;
+      return res;
+    }
     res.calls = this.calls;
     return res;
   });
@@ -603,7 +640,10 @@ export class MergeQueue {
    * The first read of an uncomputed `mergeable` starts GitHub's computation. Without a second look the PR would
    * wait for the next scan, and again whenever the base moved in between. Same checks, same budget and cap.
    */
-  private secondLook(res: MergeQueueResult) {
+  private secondLook(
+    res: MergeQueueResult,
+    onScanError?: (prNumber: number, err: unknown) => "propagate" | "break" | "continue",
+  ) {
     if (!this.unknown.length) return Effect.void;
     const { sleep } = this.d;
     const recheck = Effect.gen({ self: this }, function* () {
@@ -623,9 +663,20 @@ export class MergeQueue {
           return false;
         }
         delete res.skipped[p.number];
-        yield* this.consider(p, res, last).pipe(
-          Effect.tapError(() => Effect.sync(() => { res.skipped[p.number] = "mergeable-unknown"; })),
-        );
+        if (onScanError) {
+          const step = yield* Effect.result(this.consider(p, res, last));
+          if (Result.isFailure(step)) {
+            const action = onScanError(p.number, step.failure);
+            res.skipped[p.number] = "mergeable-unknown";
+            if (action === "propagate") return yield* Effect.fail(step.failure);
+            if (action === "break") return false;
+            continue;
+          }
+        } else {
+          yield* this.consider(p, res, last).pipe(
+            Effect.tapError(() => Effect.sync(() => { res.skipped[p.number] = "mergeable-unknown"; })),
+          );
+        }
         if (this.attempts >= this.d.config.maxEnqueuePerRun) {
           res.truncated = true;
           return false;

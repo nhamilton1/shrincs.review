@@ -345,9 +345,11 @@ export function storePort(store: VersionedObjectStore, bucket: string): StorePor
     async putState(key, body, ifMatch, opts) {
       const payload = typeof body === "string" ? body : Buffer.from(body.buffer, body.byteOffset, body.byteLength);
       const contentType = opts?.contentType ?? "application/json";
+      const contentEncoding = opts?.contentEncoding;
+      const encoding = contentEncoding === undefined ? {} : { contentEncoding };
       const ok = ifMatch === undefined
-        ? await store.putIfAbsent(bucket, key, payload, { contentType })
-        : await store.putIfMatch(bucket, key, payload, ifMatch, { contentType, cacheControl: "no-cache" });
+        ? await store.putIfAbsent(bucket, key, payload, { contentType, ...encoding })
+        : await store.putIfMatch(bucket, key, payload, ifMatch, { contentType, cacheControl: "no-cache", ...encoding });
       // Another deploy wrote the state in between: fail loudly; the next run starts from the new state.
       if (!ok) throw new Error(`site-deployer: ${key} changed during the deploy (concurrent run?)`);
     },

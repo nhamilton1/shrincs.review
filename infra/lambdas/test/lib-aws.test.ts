@@ -45,6 +45,25 @@ describe("S3ObjectStore", () => {
     expect(c.seen[0]!.input).toMatchObject({ Bucket: "b", Key: "audit/d1", IfNoneMatch: "*" });
   });
 
+  it("forwards ContentEncoding on put, putIfAbsent and putIfMatch when provided", async () => {
+    const c = sdk((name) => {
+      if (name !== "PutObjectCommand") throw new Error(name);
+      return {};
+    });
+    const s3 = new S3ObjectStore(c);
+    await s3.put("b", "p", "{}", { contentType: "application/json", contentEncoding: "gzip" });
+    expect(await s3.putIfAbsent("b", "a", "{}", { contentType: "application/json", contentEncoding: "gzip" })).toBe(true);
+    expect(await s3.putIfMatch("b", "m", "{}", '"e1"', { contentType: "application/json", contentEncoding: "gzip" })).toBe(true);
+    expect(c.seen[0]!.input).toMatchObject({ Key: "p", ContentEncoding: "gzip" });
+    expect(c.seen[1]!.input).toMatchObject({ Key: "a", ContentEncoding: "gzip", IfNoneMatch: "*" });
+    expect(c.seen[2]!.input).toMatchObject({ Key: "m", ContentEncoding: "gzip", IfMatch: '"e1"' });
+
+    await s3.putIfAbsent("b", "a2", "{}");
+    await s3.putIfMatch("b", "m2", "{}", '"e2"');
+    expect(c.seen[3]!.input.ContentEncoding).toBeUndefined();
+    expect(c.seen[4]!.input.ContentEncoding).toBeUndefined();
+  });
+
   it("get maps NoSuchKey to undefined; list follows continuation tokens; other errors propagate", async () => {
     const c = sdk((name, i) => {
       if (name === "GetObjectCommand") {

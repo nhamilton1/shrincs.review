@@ -123,7 +123,7 @@ mirrors:
       - ext-s2n-bignum-p521
     source_repo: aws/aws-lc
     mirror_repo: shrincsnet/review-aws-lc
-    enabled: true
+    enabled: false # Disabled: shrincsnet/review-aws-lc returns 404 (mirror repo not provisioned); re-enable once created.
     sync_mode: pin
     license_opt_in: "AWS-LC is dual-licensed Apache-2.0 OR ISC; companion P-521 pins carry MIT/Apache-2.0/BSD-1-Clause/BSD-2-Clause/ISC/MIT-0 licenses."
     upstream_maintainers: []
@@ -139,7 +139,7 @@ mirrors:
       - ext-golditree-bips
     source_repo: BP-WG/schnorr448
     mirror_repo: shrincsnet/review-schnorr448
-    enabled: true
+    enabled: false # Disabled: shrincsnet/review-schnorr448 is not installed on GitHub App 193715370; re-enable once granted.
     sync_mode: pin
     license_opt_in: "BP-WG/schnorr448 is Apache-2.0; companion Decaf448 pins carry MIT (libdecaf), CC-BY-4.0 (golditree BIPs), and IETF-BCP-78 (RFC 9496 draft)."
     upstream_maintainers: []

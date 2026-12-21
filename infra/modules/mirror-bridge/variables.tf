@@ -87,7 +87,7 @@ variable "sync_max_new_per_mirror" {
 
 variable "reconcile_schedule" {
   type        = string
-  default     = "rate(15 minutes)"
+  default     = "rate(1 hour)"
   description = "EventBridge schedule expression for missed webhook delivery replay and label reconciliation."
 }
 
@@ -128,12 +128,12 @@ variable "translator_reserved_concurrency" {
 }
 
 variable "sync_reserved_concurrency" {
-  description = "Reserved concurrency for the 4 GiB mirror-sync Lambda (must be >= 2 to satisfy SQS event source mapping maximum_concurrency = 2)."
+  description = "Reserved concurrency cap for the 4 GiB mirror-sync Lambda (must be >= 2 to match SQS event source mapping maximum_concurrency = 2 and avoid throttling)."
   type        = number
   default     = 2
   validation {
     condition     = var.sync_reserved_concurrency >= 2
-    error_message = "sync_reserved_concurrency must be at least 2 (AWS SQS ESM minimum maximum_concurrency)."
+    error_message = "sync_reserved_concurrency must be at least 2 (matches SQS event source mapping maximum_concurrency minimum)."
   }
 }
 

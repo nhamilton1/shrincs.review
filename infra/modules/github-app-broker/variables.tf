@@ -319,6 +319,16 @@ variable "sweeper_schedule" {
   default     = "rate(1 hour)"
 }
 
+variable "train_verdict_memory_mb" {
+  description = "Memory (MB) of the isolated read-only train-verdict Lambda. 1536 MB covers the observed 406 MB p50 / 880 MB max I/O-bound runtime (down from hygiene's 10240 MB)."
+  type        = number
+  default     = 1536
+  validation {
+    condition     = var.train_verdict_memory_mb >= 1024 && var.train_verdict_memory_mb <= 10240
+    error_message = "train_verdict_memory_mb must be between 1024 and 10240 MB."
+  }
+}
+
 variable "site_deployer_function_name" {
   description = "The site-deployer Lambda (modules/web-host) that webhook-ingest invokes on site-relevant pushes."
   type        = string

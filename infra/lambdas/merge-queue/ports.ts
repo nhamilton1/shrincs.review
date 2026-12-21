@@ -156,6 +156,8 @@ export interface MergeQueueDeps {
     load?(): Promise<ScanCursorState | undefined>;
     save?(state: ScanCursorState): Promise<void>;
   };
+  /** Optional hook invoked when `runEffect` catches a `RateLimitedError` so callers can arm core deferral windows. */
+  onRateLimited?(error: { waitMs: number; exhaustedResource?: string }): void;
 }
 
 /** Raised when a commit has more check runs than MAX_CHECK_RUN_PAGES can fetch, so its checks cannot be verified. */

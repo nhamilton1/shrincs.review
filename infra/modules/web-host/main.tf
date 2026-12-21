@@ -243,6 +243,14 @@ resource "aws_s3_bucket_lifecycle_configuration" "site" {
       days_after_initiation = 7
     }
   }
+  rule {
+    id     = "site-expired-delete-markers"
+    status = "Enabled"
+    filter {}
+    expiration {
+      expired_object_delete_marker = true
+    }
+  }
 }
 
 resource "aws_s3_bucket_lifecycle_configuration" "backups" {
@@ -298,6 +306,22 @@ resource "aws_s3_bucket_lifecycle_configuration" "artifacts" {
     }
     noncurrent_version_expiration {
       noncurrent_days = 7
+    }
+  }
+  rule {
+    id     = "artifacts-noncurrent-cleanup"
+    status = "Enabled"
+    filter {}
+    noncurrent_version_expiration {
+      noncurrent_days = 7
+    }
+  }
+  rule {
+    id     = "artifacts-expired-delete-markers"
+    status = "Enabled"
+    filter {}
+    expiration {
+      expired_object_delete_marker = true
     }
   }
   rule {
@@ -436,9 +460,9 @@ resource "aws_cloudfront_origin_request_policy" "api" {
 
 # Public read-only API endpoints (e.g. /api/v1/status, /api/v1/queue) emit
 # `Cache-Control: public, max-age=...` and are identical for every caller. Caching them at CloudFront
-# collapses concurrent swarm/site-build fetches to one origin read per edge POP per TTL and preserves
-# `Accept-Encoding: gzip` so the API serves pre-compressed bytes directly. The origin only encodes gzip
-# (not brotli), so brotli is disabled to avoid caching an uncompressed response under a separate br key.
+# collapses concurrent swarm/site-build fetches to one origin read per edge POP per TTL. Keep Brotli
+# disabled because the Rust API origin serves pre-gzipped responses (CloudFront does not re-compress
+# origin-encoded payloads and enabling br would only split cache keys).
 resource "aws_cloudfront_cache_policy" "api_public" {
   name        = "${var.name_prefix}-api-public-60s"
   comment     = "Honor origin Cache-Control (up to 60s) with gzip for public read-only API endpoints"
@@ -464,6 +488,7 @@ resource "aws_cloudfront_cache_policy" "api_public" {
 # (snapshot drops to 30s while its worker rebuilds; board/designations emit 15s). Pin min_ttl = max_ttl
 # = 60s so every POP coalesces to at most one origin fetch per minute (4xx/5xx responses use CloudFront's
 # separate error-caching TTL, default 10s). ETag and Vary: Accept-Encoding pass through unchanged.
+# Keep Brotli disabled: CloudFront only compresses objects up to 10 MB and never re-compresses origin gzip.
 resource "aws_cloudfront_cache_policy" "api_large" {
   name        = "${var.name_prefix}-api-large-60s"
   comment     = "Pin large public reads (snapshot, board, designations) to 60s edge TTL with gzip"
@@ -1753,9 +1778,8 @@ resource "aws_iam_role_policy" "deployer" {
   policy = data.aws_iam_policy_document.deployer.json
 }
 
-# memory_size and timeout are Lambda's maximums. Memory holds the compressed archive plus the whole unpacked tar
-# (untar.ts DEFAULT_LIMITS: 1 GiB + 3 GiB) with room to spare, and buys CPU; 1024 MB / 300 s ran at both ceilings
-# once the site passed 500 MiB (2026-12-13). site-deployer.test.ts keeps the two in step.
+# Memory holds streaming buffers and state headroom (the archive is streamed to /tmp, not held in RAM;
+# observed max 3.3 GB) and buys CPU; site-deployer.test.ts keeps the streaming memory math in step.
 resource "aws_lambda_function" "deployer" {
   function_name                  = local.deployer_fn
   role                           = aws_iam_role.deployer.arn
@@ -1764,7 +1788,7 @@ resource "aws_lambda_function" "deployer" {
   handler                        = "index.handler"
   runtime                        = "nodejs22.x"
   architectures                  = ["arm64"]
-  memory_size                    = 10240
+  memory_size                    = 4096
   timeout                        = 900
   reserved_concurrent_executions = 1
 

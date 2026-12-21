@@ -331,7 +331,7 @@ describe("workflow files", () => {
       "decisions/**",
       "coverage/**",
     ]);
-    expect(wf.on).toMatchObject({ schedule: [{ cron: "3,13,23,33,43,53 * * * *" }] });
+    expect(wf.on).toMatchObject({ schedule: [{ cron: "3,33 * * * *" }] });
     // Manual dispatch can target any branch, so both jobs refuse non-main refs.
     for (const id of ["build", "site-publish"]) {
       expect(wf.jobs![id]!.if, id).toBe("github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.SITE_SCHEDULE_ENABLED == 'true')");

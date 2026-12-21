@@ -14,7 +14,7 @@
  *  5. Persist full per-mirror, per-finding, and per-run tracking state to DynamoDB `STATE_TABLE`.
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
@@ -147,6 +147,109 @@ export interface MirrorSyncLambdaDeps {
   repoRootOverride?: string;
 }
 
+interface CachedRepoSlice {
+  tarUrl: string;
+  etag: string;
+  dir: string;
+}
+
+/** Warm-container cache of the last extracted content tarball slice, keyed by tarball URL and HTTP ETag. */
+let cachedRepoSlice: CachedRepoSlice | undefined;
+
+function isValidCachedSlice(slice: CachedRepoSlice | undefined, tarUrl: string): slice is CachedRepoSlice {
+  return Boolean(
+    slice &&
+    slice.tarUrl === tarUrl &&
+    existsSync(slice.dir) &&
+    existsSync(join(slice.dir, "config/mirrors.yaml")),
+  );
+}
+
+/** Clear the warm-container slice cache (and its temp dir) between unit tests. */
+export function resetMirrorSyncRepoCacheForTests(): void {
+  if (cachedRepoSlice) rmSync(cachedRepoSlice.dir, { recursive: true, force: true });
+  cachedRepoSlice = undefined;
+}
+
+export interface MirrorRepoSlice {
+  dir: string;
+  /** True when `dir` is retained in the warm-container cache and must not be removed by the caller. */
+  cached: boolean;
+  /** True when the request was answered 304 Not Modified and reused the cached slice. */
+  reused: boolean;
+}
+
+/**
+ * Fetch the content tarball into `/tmp` and extract only the mirror-relevant slice. A warm container sends
+ * `If-None-Match`; on `304 Not Modified` it reuses the previously extracted directory without downloading or
+ * gunzipping (validating required sentinels first). Fresh extractions with an `ETag` replace and clean up the
+ * previous cached directory.
+ */
+export async function fetchMirrorRepoSlice(
+  cfg: Pick<MirrorSyncLambdaConfig, "codeloadBase" | "contentRepo">,
+  fetchFn: typeof fetch,
+  log: Logger,
+  runId: string,
+): Promise<MirrorRepoSlice> {
+  const tarUrl = `${cfg.codeloadBase}/${cfg.contentRepo}/tar.gz/refs/heads/main`;
+  const cached = isValidCachedSlice(cachedRepoSlice, tarUrl) ? cachedRepoSlice : undefined;
+  const headers: Record<string, string> = { "User-Agent": "shrincs-mirror-sync" };
+  if (cached) headers["If-None-Match"] = cached.etag;
+  log.info("fetching content tarball", { runId, tarUrl, conditional: Boolean(cached) });
+  let tarRes = await fetchFn(tarUrl, { headers });
+  if (tarRes.status === 304) {
+    if (isValidCachedSlice(cached, tarUrl)) {
+      log.info("reused content slice", { runId, etag: cached.etag });
+      return { dir: cached.dir, cached: true, reused: true };
+    }
+    // Cached dir vanished/corrupted mid-request or server sent unexpected 304: refetch unconditionally.
+    cachedRepoSlice = undefined;
+    tarRes = await fetchFn(tarUrl, { headers: { "User-Agent": "shrincs-mirror-sync" } });
+  }
+  if (!tarRes.ok || !tarRes.body) {
+    throw new Error(`mirror-sync: tarball fetch ${tarUrl} failed (${tarRes.status})`);
+  }
+  const rootDir = mkdtempSync(join(tmpdir(), "shrincs-mirror-sync-"));
+  let promoted = false;
+  try {
+    const tarStats = await extractTarGz(tarRes.body, rootDir, DEFAULT_TAR_LIMITS, undefined, (abs, data) => {
+      const rel = relative(rootDir, abs).replace(/\\/g, "/");
+      if (!shouldExtractMirrorPath(rel)) return;
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, data);
+    });
+    log.info("extracted content slice", { runId, files: tarStats.files, bytes: tarStats.bytes });
+    const etag = tarRes.headers.get("etag");
+    const previous = cachedRepoSlice;
+    const hasSentinel = existsSync(join(rootDir, "config/mirrors.yaml"));
+    if (etag && hasSentinel) {
+      cachedRepoSlice = { tarUrl, etag, dir: rootDir };
+      promoted = true;
+      if (previous && previous.dir !== rootDir && existsSync(previous.dir)) {
+        try {
+          rmSync(previous.dir, { recursive: true, force: true });
+        } catch {
+          // best-effort cleanup of replaced temp dir; never fail or delete the newly promoted slice
+        }
+      }
+      return { dir: rootDir, cached: true, reused: false };
+    }
+    // Without an ETag (or missing sentinel) the slice cannot be cached: drop any stale cached dir and let caller clean this one.
+    cachedRepoSlice = undefined;
+    if (previous && previous.dir !== rootDir && existsSync(previous.dir)) {
+      try {
+        rmSync(previous.dir, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
+    return { dir: rootDir, cached: false, reused: false };
+  } catch (err) {
+    if (!promoted) rmSync(rootDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
 /** The broker failure carries the real GitHub error only in its payload; keep it in the per-mirror message. */
 export function describeBrokerTokenError(mirrorRepo: string, err: unknown): Error {
   const base = err instanceof Error ? err.message : String(err);
@@ -195,22 +298,9 @@ export async function runMirrorSyncLambda(
   try {
     let repoRoot = deps.repoRootOverride;
     if (!repoRoot) {
-      tmpDir = mkdtempSync(join(tmpdir(), "shrincs-mirror-sync-"));
-      const tarUrl = `${cfg.codeloadBase}/${cfg.contentRepo}/tar.gz/refs/heads/main`;
-      log.info("fetching content tarball", { runId, tarUrl });
-      const tarRes = await fetchFn(tarUrl, { headers: { "User-Agent": "shrincs-mirror-sync" } });
-      if (!tarRes.ok || !tarRes.body) {
-        throw new Error(`mirror-sync: tarball fetch ${tarUrl} failed (${tarRes.status})`);
-      }
-      const rootDir = tmpDir;
-      const tarStats = await extractTarGz(tarRes.body, rootDir, DEFAULT_TAR_LIMITS, undefined, (abs, data) => {
-        const rel = relative(rootDir, abs).replace(/\\/g, "/");
-        if (!shouldExtractMirrorPath(rel)) return;
-        mkdirSync(dirname(abs), { recursive: true });
-        writeFileSync(abs, data);
-      });
-      log.info("extracted content slice", { runId, files: tarStats.files, bytes: tarStats.bytes });
-      repoRoot = rootDir;
+      const slice = await fetchMirrorRepoSlice(cfg, fetchFn, log, runId);
+      if (!slice.cached) tmpDir = slice.dir;
+      repoRoot = slice.dir;
     }
 
     const mirrorsCfg = loadMirrorsConfig(repoRoot);
