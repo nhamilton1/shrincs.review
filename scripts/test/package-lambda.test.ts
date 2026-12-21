@@ -91,4 +91,44 @@ describe("package lambdas", () => {
     expect(run.status, run.stderr).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ sum: 5, h: "2d711642" });
   });
+
+  it("produces identical zips across different checkout paths when CJS dependencies read __filename or __dirname", () => {
+    const buildIn = (label: string) => {
+      const root = join(tmp, label);
+      const lambdasDir = join(root, "infra", "lambdas");
+      const outDir = join(root, "dist");
+      mkdirSync(join(lambdasDir, "cjs-fn", "sub"), { recursive: true });
+      writeFileSync(join(lambdasDir, "cjs-fn", "mod.cjs"), "module.exports = { file: __filename, dir: __dirname };\n");
+      writeFileSync(join(lambdasDir, "cjs-fn", "sub", "nested.cjs"), "module.exports = { file: __filename, dir: __dirname };\n");
+      writeFileSync(join(lambdasDir, "cjs-fn", "main.ts"), [
+        'import mod from "./mod.cjs";',
+        'import nested from "./sub/nested.cjs";',
+        'export const REQUIRED_ENV = ["AWS_REGION"];',
+        "export async function handler() { return { mod, nested }; }",
+        "",
+      ].join("\n"));
+      const manifest = packageLambdas({ repoRoot: root, lambdasDir, outDir, version: "same", log: () => {} });
+      return { root, zip: readFileSync(join(outDir, "cjs-fn.zip")), manifest };
+    };
+
+    const a = buildIn("checkout-alpha");
+    const b = buildIn("checkout-beta");
+    expect(a.manifest.functions[0]!.sha256).toBe(b.manifest.functions[0]!.sha256);
+    expect(a.zip.equals(b.zip)).toBe(true);
+
+    const unz = join(tmp, "unzipped-cjs");
+    const u = spawnSync("unzip", ["-o", join(a.root, "dist", "cjs-fn.zip"), "-d", unz], { encoding: "utf8" });
+    expect(u.status, u.stderr).toBe(0);
+    const bundle = readFileSync(join(unz, "index.mjs"), "utf8");
+    expect(bundle).not.toContain("checkout-alpha");
+    expect(bundle).not.toContain("checkout-beta");
+    const runner = join(tmp, "run-cjs-handler.mjs");
+    writeFileSync(runner, `import(${JSON.stringify(join(unz, "index.mjs"))}).then(async (m) => console.log(JSON.stringify(await m.handler())))\n`);
+    const res = spawnSync(process.execPath, [runner], { encoding: "utf8" });
+    expect(res.status, res.stderr).toBe(0);
+    expect(JSON.parse(res.stdout)).toEqual({
+      mod: { file: "infra/lambdas/cjs-fn/mod.cjs", dir: "infra/lambdas/cjs-fn" },
+      nested: { file: "infra/lambdas/cjs-fn/sub/nested.cjs", dir: "infra/lambdas/cjs-fn/sub" },
+    });
+  });
 });
