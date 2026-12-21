@@ -1,4 +1,4 @@
-# Check the actual published HTML independently of the build and release pointer.
+# Check live API freshness and published static fallback HTML independently of the build and release pointer.
 name: site freshness
 on:
   schedule:
@@ -9,27 +9,130 @@ jobs:
   check-pages:
     if: github.repository == 'shrincsnet/shrincs.review' && github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.SITE_SCHEDULE_ENABLED == 'true')
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 5
     permissions: {}
     steps:
-      - name: Require published snapshots no more than 45 minutes old
+      - name: Check live API freshness (<=15m) and static fallback pages (<=4.5h)
         run: |
           failed=0
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          # (a) Live API freshness (<=900s = 15 minutes)
+          for ENDPOINT in /api/v1/board /api/v1/leaderboards /api/v1/leaderboards/overall/all; do
+            if ! curl -fsS --compressed --proto '=https' --retry 2 --max-time 30 "https://shrincs.review$ENDPOINT" -o "$tmp/api.json"; then
+              echo "::error::Failed to fetch https://shrincs.review$ENDPOINT"
+              failed=1
+              continue
+            fi
+            if ! ENDPOINT="$ENDPOINT" TMP="$tmp" node <<'JS'
+          const fs = require('node:fs');
+          const endpoint = process.env.ENDPOINT;
+          const tmp = process.env.TMP;
+          const isNonNegInt = (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+          let data;
+          try {
+            data = JSON.parse(fs.readFileSync(`${tmp}/api.json`, 'utf8'));
+          } catch (err) {
+            throw Error(`${endpoint}: invalid JSON (${err.message})`);
+          }
+          if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            throw Error(`${endpoint}: expected JSON object`);
+          }
+          const expectedSchema = endpoint === '/api/v1/board' ? 'shrincs-board/1' : 'shrincs-leaderboards/1';
+          if (data.schema !== expectedSchema) {
+            throw Error(`${endpoint}: schema is ${JSON.stringify(data.schema)}, expected ${expectedSchema}`);
+          }
+          const stamp = data.generated_at;
+          const at = typeof stamp === 'string' ? Date.parse(stamp) : NaN;
+          const iso = Number.isFinite(at) ? new Date(at).toISOString() : '';
+          if (!iso || (stamp !== iso && stamp !== iso.replace('.000Z', 'Z'))) {
+            throw Error(`${endpoint}: generated_at missing or malformed`);
+          }
+          const age = Math.round((Date.now() - at) / 1000);
+          if (!isNonNegInt(data.ledger_entry_count)) {
+            throw Error(`${endpoint}: ledger_entry_count missing or not a non-negative integer`);
+          }
+          if (!isNonNegInt(data.ledger_max_seq)) {
+            throw Error(`${endpoint}: ledger_max_seq missing or not a non-negative integer`);
+          }
+          if (endpoint === '/api/v1/board') {
+            if (!Array.isArray(data.tasks)) throw Error(`${endpoint}: tasks must be an array`);
+          } else if (endpoint === '/api/v1/leaderboards') {
+            if (!data.overall || typeof data.overall !== 'object' || !Array.isArray(data.overall.rows)) {
+              throw Error(`${endpoint}: overall.rows must be an array`);
+            }
+          } else if (endpoint === '/api/v1/leaderboards/overall/all') {
+            if (!Array.isArray(data.rows)) throw Error(`${endpoint}: rows must be an array`);
+          }
+          fs.appendFileSync(`${tmp}/api-seq.tsv`, `${endpoint}\t${data.ledger_max_seq}\n`);
+          console.log(`${endpoint}: ${stamp} (${age}s old, ledger_entry_count=${data.ledger_entry_count}, ledger_max_seq=${data.ledger_max_seq})`);
+          if (age > 900 || age < -60) {
+            throw Error(`${endpoint}: live API snapshot outside 15-minute freshness target (${age}s old)`);
+          }
+          JS
+            then
+              failed=1
+            fi
+          done
+
+          # (b) Static HTML fallback freshness (<=16200s = 4.5 hours) and hydration contract
           for PAGE in board leaderboards; do
-            if ! curl -fsS --proto '=https' --retry 2 --max-time 20 "https://shrincs.review/$PAGE/" -o page.html; then
+            if ! curl -fsS --compressed --proto '=https' --retry 2 --max-time 30 "https://shrincs.review/$PAGE/" -o "$tmp/page.html"; then
               echo "::error::Failed to fetch https://shrincs.review/$PAGE/"
               failed=1
               continue
             fi
-            if ! PAGE="$PAGE" node <<'JS'
-          const html = require('node:fs').readFileSync('page.html', 'utf8');
+            if ! PAGE="$PAGE" TMP="$tmp" node <<'JS'
+          const fs = require('node:fs');
+          const page = process.env.PAGE;
+          const tmp = process.env.TMP;
+          const html = fs.readFileSync(`${tmp}/page.html`, 'utf8');
           const stamp = html.match(/data-snapshot-time="([^"]+)"/)?.[1];
           const at = Date.parse(stamp);
-          const iso = Number.isFinite(at) ? new Date(at).toISOString() : "";
-          if (!iso || (stamp !== iso && stamp !== iso.replace(".000Z", "Z"))) throw Error(`${process.env.PAGE}: published snapshot timestamp missing or malformed`);
+          const iso = Number.isFinite(at) ? new Date(at).toISOString() : '';
+          if (!iso || (stamp !== iso && stamp !== iso.replace('.000Z', 'Z'))) {
+            throw Error(`${page}: published snapshot timestamp missing or malformed`);
+          }
           const age = Math.round((Date.now() - at) / 1000);
-          console.log(`${process.env.PAGE}: ${stamp} (${age}s old)`);
-          if (age > 2700 || age < -60) throw Error(`${process.env.PAGE}: published snapshot outside 45-minute freshness target`);
+          const seqRaw = html.match(/data-ledger-max-seq="([^"]*)"/)?.[1];
+          if (!/^\d+$/.test(seqRaw ?? '')) {
+            throw Error(`${page}: data-ledger-max-seq missing or not a non-negative integer`);
+          }
+          const staticSeq = Number(seqRaw);
+          if (!Number.isSafeInteger(staticSeq)) {
+            throw Error(`${page}: data-ledger-max-seq is not a safe integer`);
+          }
+          if (!html.includes('/js/board-freshness.js')) {
+            throw Error(`${page}: missing /js/board-freshness.js script`);
+          }
+          if (!html.includes('data-new-snapshot')) {
+            throw Error(`${page}: missing data-new-snapshot marker`);
+          }
+          if (page === 'leaderboards' && !html.includes('data-lb-page')) {
+            throw Error(`${page}: missing data-lb-page hydration marker`);
+          }
+          const apiSeqs = new Map();
+          if (fs.existsSync(`${tmp}/api-seq.tsv`)) {
+            for (const line of fs.readFileSync(`${tmp}/api-seq.tsv`, 'utf8').trim().split('\n')) {
+              if (!line) continue;
+              const [ep, seq] = line.split('\t');
+              apiSeqs.set(ep, Number(seq));
+            }
+          }
+          const endpoints = page === 'board'
+            ? ['/api/v1/board']
+            : ['/api/v1/leaderboards', '/api/v1/leaderboards/overall/all'];
+          for (const ep of endpoints) {
+            const apiSeq = apiSeqs.get(ep);
+            if (apiSeq !== undefined && apiSeq < staticSeq) {
+              throw Error(`${page}: live API ${ep} ledger_max_seq (${apiSeq}) is behind static page data-ledger-max-seq (${staticSeq})`);
+            }
+          }
+          console.log(`${page}: ${stamp} (${age}s old, data-ledger-max-seq=${staticSeq}, hydration ok)`);
+          if (age > 16200 || age < -60) {
+            throw Error(`${page}: published static fallback outside 4.5-hour freshness target (${age}s old)`);
+          }
           JS
             then
               failed=1

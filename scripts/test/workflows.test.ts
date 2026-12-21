@@ -363,7 +363,7 @@ describe("workflow files", () => {
       "scripts/ops/check-site-archive-limits.ts",
       ".github/workflows/site.yml",
     ]);
-    expect(wf.on).toMatchObject({ schedule: [{ cron: "3,33 * * * *" }] });
+    expect(wf.on).toMatchObject({ schedule: [{ cron: "23 */4 * * *" }] });
     // Manual dispatch can target any branch, so both jobs refuse non-main refs.
     for (const id of ["build", "site-publish"]) {
       expect(wf.jobs![id]!.if, id).toBe("github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.SITE_SCHEDULE_ENABLED == 'true')");
@@ -434,13 +434,32 @@ describe("workflow files", () => {
     const monitor = parsed.get("site-freshness.yml")!;
     expect(Object.keys(monitor.on as Record<string, unknown>).sort()).toEqual(["schedule", "workflow_dispatch"]);
     expect(monitor.on).toMatchObject({ schedule: [{ cron: "15,45 * * * *" }] });
+    expect(monitor.permissions).toEqual({});
     const buildGate = parsed.get("site.yml")!.jobs!.build!.if;
     const job = monitor.jobs!["check-pages"]!;
     expect(job.if).toBe(`github.repository == 'shrincsnet/shrincs.review' && ${buildGate}`);
+    expect(job.permissions).toEqual({});
     expect(job.strategy).toBeUndefined();
+    for (const s of job.steps ?? []) {
+      expect(s.uses?.startsWith("actions/checkout@") ?? false, "freshness check must not check out repo code").toBe(false);
+    }
     const run = (job.steps ?? []).map((s) => s.run ?? "").join("\n");
-    expect(run).toContain("for PAGE in board leaderboards");
-    expect(run).toContain("age > 2700");
+    for (const expected of [
+      "/api/v1/board",
+      "/api/v1/leaderboards",
+      "/api/v1/leaderboards/overall/all",
+      "shrincs-board/1",
+      "shrincs-leaderboards/1",
+      "age > 900",
+      "for PAGE in board leaderboards",
+      "/js/board-freshness.js",
+      "data-new-snapshot",
+      "data-lb-page",
+      "data-ledger-max-seq",
+      "age > 16200",
+    ]) {
+      expect(run, expected).toContain(expected);
+    }
   });
 
   it("site-deployer expectations match what site.yml produces", async () => {

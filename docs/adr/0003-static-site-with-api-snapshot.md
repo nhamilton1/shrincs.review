@@ -25,3 +25,12 @@ to their data (REQ-1202).
 ## Consequences
 Live pages can lag by up to one rebuild interval. The API host's intake renderer (REQ-1211) shows the
 unreviewed text as written, in escaped paragraphs; the static page renders its Markdown after the merge.
+
+## Amendment (2026-12-21): Live JS hydration for `/leaderboards/` and 4-hour static rebuild cadence
+Static HTML remains built from git content plus the API snapshot so every reading page still works with zero
+JavaScript (REQ-1314) and prints its embedded snapshot timestamp as a no-JS fallback. With progressive client-side
+hydration (`/js/board-freshness.js` refreshing `/board/` from `GET /api/v1/board` and `/leaderboards/` from
+`GET /api/v1/leaderboards` and `GET /api/v1/leaderboards/<board>/<window>`), live board and leaderboard views stay
+fresh between rebuilds. The scheduled `site.yml` rebuild cadence moves to every 4 hours (`23 */4 * * *`), while
+`site-freshness.yml` verifies both live API freshness (<=15 minutes) and static fallback HTML freshness and hydration
+contracts (<=4.5 hours) every 30 minutes.

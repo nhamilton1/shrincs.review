@@ -6,8 +6,8 @@ All hosted workflows use only the read-only `GITHUB_TOKEN`. There are no Actions
 | File | Trigger | Jobs |
 |---|---|---|
 | `ci.yml` | `pull_request`, `merge_group`, `push` to `main` and `build/**` | `record-pr` (PR routing and record checks), `push-scope` (pushes to `main`: is the whole push record additions?), `check-unit` (lint, typecheck, validate, Vitest), `check-e2e` (site build and Playwright), `check-rust` (the Task API: clippy, tests, recorded requests, the rules of `checker/` against its own), `check` (verdict requiring `check-unit`, `check-e2e` and `check-rust`), `queue-build`, `queue-test` and `queue-rust` (merge-group checks), `ci-merge-group` (the required merge-group verdict: every queue job succeeded), `infra` (OpenTofu formatting and offline validation; not on merge groups) |
-| `site.yml` | `push` to `main` touching site templates, builder, policy/config, or dependencies (`site/**`, `policy/**`, `config/**`, `checker/**`, `package.json`, `bun.lock`, `scripts/site/**`, snapshot/archive limit scripts, `site.yml`); `workflow_dispatch`; every 30 minutes (`3,33 * * * *`) when enabled (both jobs require `main`). Records reach the site with the scheduled build | `build` (read-only, uploads `site.tgz` with 1-day retention), `site-publish` (runs no repo code; attests `site.tgz` and updates the rolling `site-current` release) |
-| `site-freshness.yml` | Every 30 minutes (`15,45 * * * *`) when enabled; `workflow_dispatch` on `main` | Single job checking the published board and leaderboard HTML for snapshots over 45 minutes old; no checkout or token permissions. |
+| `site.yml` | `push` to `main` touching site templates, builder, policy/config, or dependencies (`site/**`, `policy/**`, `config/**`, `checker/**`, `package.json`, `bun.lock`, `scripts/site/**`, snapshot/archive limit scripts, `site.yml`); `workflow_dispatch`; every 4 hours (`23 */4 * * *`) when enabled (both jobs require `main`). Records reach the static site with the scheduled build while `/board/` and `/leaderboards/` hydrate live from the API | `build` (read-only, uploads `site.tgz` with 1-day retention), `site-publish` (runs no repo code; attests `site.tgz` and updates the rolling `site-current` release) |
+| `site-freshness.yml` | Every 30 minutes (`15,45 * * * *`) when enabled; `workflow_dispatch` on `main` | Single job checking live `/api/v1/board`, `/api/v1/leaderboards`, and `/api/v1/leaderboards/overall/all` freshness (<=15 minutes) and published `/board/` and `/leaderboards/` static fallback HTML (<=4.5 hours, hydration markers, and live API `ledger_max_seq` not behind static HTML); no checkout or token permissions. |
 | `issue-hygiene-guard.yml` | Hourly (`0 * * * *`); `workflow_dispatch` on `main` | `enforce` (sparse checkout on free `ubuntu-24.04`, `issues: write` only) backstops issue and comment hygiene. |
 
 ## Record-only PRs
@@ -130,14 +130,16 @@ dedicated GitHub-hosted Larger Runner label for `site.yml#build`, falling back t
 `ubuntu-24.04`), and `CI_PLATFORM_RUNNER` (legacy fallback Larger Runner label for `site.yml#build`; `ci.yml` runs
 solely on standard `ubuntu-24.04`). They are variables, not secrets.
 
-`API_SNAPSHOT_URL` is required. In production it is `https://shrincs.review/api/v1/snapshot`. It must be `https` and
-end in `/api/v1/snapshot`, or the build fails at once (on 2026-12-12 a mistyped value published an empty site four
+`API_SNAPSHOT_URL` is required. In production it is `https://shrincs.review/api/v1/snapshot` (or
+`https://shrincs.review/api/v1/snapshot/site`). It must be `https` and end in `/api/v1/snapshot` or
+`/api/v1/snapshot/site`, or the build fails at once (on 2026-12-12 a mistyped value published an empty site four
 times).
 
 Deploy `webhook-ingest` and `site-deployer` with schedule support before setting `SITE_SCHEDULE_ENABLED=true`.
 This enables both scheduled builds and scheduled freshness checks. Manual dispatch remains available on `main`.
-Subscribe to Actions failure notifications for `site freshness`. The monitor checks the public timestamps,
-not workflow success. Like the rebuild, it can run late if the Actions scheduler is delayed.
+Subscribe to Actions failure notifications for `site freshness`. The monitor checks both the live API freshness
+endpoints and the published static fallback timestamps and hydration markers, not workflow success. Like the rebuild,
+it can run late if the Actions scheduler is delayed.
 
 ## API snapshot
 
@@ -150,7 +152,7 @@ never stops publishing while a good snapshot exists. `scripts/ops/site-snapshot-
 | The API only returns older valid data | Publishes with a `Stale API snapshot` warning using the newest valid snapshot available from the API or the published site. |
 | Fetch fails or the snapshot is invalid, and the published site has one | Uses the snapshot the published site was built from, adds a `Stale API snapshot` warning, and publishes. Pages show that snapshot's older time. |
 | Neither | Fails. Nothing is published; the live site stays as it is. |
-| `API_SNAPSHOT_URL` unset, or not `https://…/api/v1/snapshot` | Fails at once. |
+| `API_SNAPSHOT_URL` unset, or not `https://…/api/v1/snapshot` or `https://…/api/v1/snapshot/site` | Fails at once. |
 
 "Valid" is a shape check: the schema string, `generated_at`, `status`, and the `tasks`, `leases`, `audit`, `ledger`,
 `people`, `intake` and `orchestrator_runs` arrays. `tasks` may not be empty once `tasks/` has records or the last

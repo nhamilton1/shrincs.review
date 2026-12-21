@@ -14,8 +14,9 @@
 #   SITE_ORIGIN    https origin the site is built for (default https://staging.shrincs.review until launch)
 #   CONTENT_REPO   owner/repo of the content repo (default: this repository)
 #   PLATFORM_REPO  owner/repo of the platform repo (default: this repository)
-#   API_SNAPSHOT_URL  public URL of GET /api/v1/snapshot (production: https://shrincs.review/api/v1/snapshot); must
-#                  be https and end in /api/v1/snapshot, or the build fails at once
+#   API_SNAPSHOT_URL  public URL of GET /api/v1/snapshot or /api/v1/snapshot/site (production:
+#                  https://shrincs.review/api/v1/snapshot); must be https and end in /api/v1/snapshot or
+#                  /api/v1/snapshot/site, or the build fails at once
 #   SITE_ALLOW_EMPTY_SNAPSHOT  "true" only for the very first build of an empty project (see below)
 #   SITE_SCHEDULE_ENABLED  enable after deploying schedule support in webhook-ingest and site-deployer
 #   CI_SITE_RUNNER         optional dedicated Larger Runner label for site.yml#build (falls back to CI_PLATFORM_RUNNER, then ubuntu-24.04)
@@ -28,7 +29,7 @@
 #                                                         "Stale API snapshot" and publish; pages show its older time
 #   neither                                            -> fail; nothing is published, the live site stays as it is
 #   API_SNAPSHOT_URL unset                             -> fail
-#   API_SNAPSHOT_URL not https://…/api/v1/snapshot     -> fail at once (no fallback: fix the variable)
+#   API_SNAPSHOT_URL not https://…/api/v1/snapshot[/site] -> fail at once (no fallback: fix the variable)
 # The empty snapshot replaces "fail" only when explicitly allowed: no SITE_ORIGIN variable (an unconfigured
 # project) or SITE_ALLOW_EMPTY_SNAPSHOT=true. Never set either in production.
 name: site
@@ -39,7 +40,8 @@ on:
       - main
     # Only rebuild on pushes that change site templates, builder, policy/config, or dependencies.
     # Review records, docs, infra, and rust-api pushes do not rebuild the site; records reach the
-    # site with the scheduled build below (SITE_SCHEDULE_ENABLED=true) or manual dispatch.
+    # static site with the 4-hour scheduled build below (SITE_SCHEDULE_ENABLED=true) or manual
+    # dispatch, while /board/ and /leaderboards/ hydrate live from the API between rebuilds.
     paths:
       - "site/**"
       - "policy/**"
@@ -54,7 +56,7 @@ on:
   # Manual rebuild (e.g. after the SITE_ORIGIN variable changes at launch). Both jobs refuse any ref but main.
   workflow_dispatch:
   schedule:
-    - cron: "3,33 * * * *"
+    - cron: "23 */4 * * *"
 
 permissions:
   contents: read
