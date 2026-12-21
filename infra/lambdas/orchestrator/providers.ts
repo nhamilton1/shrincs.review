@@ -39,7 +39,7 @@ export interface ModelProvider {
   readonly name: ProviderName;
   readonly model: string;
   readonly sessionLimits?: { overhead: number; output: number };
-  complete(req: ModelRequest): Promise<ModelResponse>;
+  complete(req: ModelRequest, signal?: AbortSignal): Promise<ModelResponse>;
 }
 
 export class ProviderNotConfiguredError extends Error {
@@ -105,6 +105,27 @@ export function rejectedBeforeInference(e: unknown): boolean {
   const status = o.$metadata?.httpStatusCode;
   if (typeof status === "number") return status >= 400 && status < 500;
   return o.$fault === "client";
+}
+
+const RETRYABLE_BEDROCK_THROTTLE_NAMES = new Set([
+  "ThrottlingException",
+  "TooManyRequestsException",
+  "ServiceUnavailableException",
+]);
+
+/**
+ * True for transient Bedrock capacity/throttle refusals that are cheap to retry before escalating to a pricier panel
+ * member: ThrottlingException, TooManyRequestsException, HTTP 429, ServiceUnavailableException and HTTP 503.
+ * HTTP 500 is intentionally excluded (uncertain inference billing must never be retried).
+ */
+export function isRetryableBedrockThrottle(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const o = err as { name?: unknown; code?: unknown; $metadata?: { httpStatusCode?: unknown } };
+  const status = o.$metadata?.httpStatusCode;
+  if (status === 429 || status === 503) return true;
+  if (typeof o.name === "string" && RETRYABLE_BEDROCK_THROTTLE_NAMES.has(o.name)) return true;
+  if (typeof o.code === "string" && RETRYABLE_BEDROCK_THROTTLE_NAMES.has(o.code)) return true;
+  return false;
 }
 
 export interface ProviderDeps {

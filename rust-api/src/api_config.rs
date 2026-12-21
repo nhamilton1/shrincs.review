@@ -7,7 +7,7 @@
 //!   A feature that is asked for without its address stops the start.
 //! - **An address that is not on 127.0.0.1 needs `ALLOW_REAL_CLIENTS=1` too** (http_client.rs).
 use crate::{
-    autoreview::auto_review_enabled, aws::{KeySource, Keys}, checker::{loader::read_content, minisign::{MinisignKey, parse_keyring}}, contentsync::{Boot, Validate, boot_content_root, release_info},
+    autoreview::{AutoReviewLimits, auto_review_enabled}, aws::{KeySource, Keys}, checker::{loader::read_content, minisign::{MinisignKey, parse_keyring}}, contentsync::{Boot, Validate, boot_content_root, release_info},
     context::{ApiConfig, ApiSecrets}, http_client::{Base, check_proxy}, issuefiler::{BrokerReporterMode, issue_filer_enabled}, js::{self, Ms},
 };
 use serde_json::{Value, json};
@@ -89,6 +89,7 @@ pub struct AutoReview {
     pub function: String,
     pub model: String,
     pub max_in_flight: f64,
+    pub limits: AutoReviewLimits,
 }
 
 /// Sign-in App 0.
@@ -231,7 +232,7 @@ pub fn load_api_config(env: &Env, log: &dyn Fn(&str)) -> Result<Settings, String
                 return Err("AUTO_REVIEW_FUNCTION_NAME needs LAMBDA_BASE".into());
             }
             let max = number(env, "AUTO_REVIEW_MAX_IN_FLIGHT", |n| (1.0..=9_007_199_254_740_991.0).contains(&n))?;
-            Some(AutoReview { function: r.function_name, model: r.model, max_in_flight: max.map_or(r.max_in_flight, f64::floor) })
+            Some(AutoReview { function: r.function_name, model: r.model, max_in_flight: max.map_or(r.max_in_flight, f64::floor), limits: r.limits })
         }
     };
     let issue_filer = env.get("ISSUE_FILER").map(String::as_str);

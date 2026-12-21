@@ -187,7 +187,8 @@ let cachedClients: { region: string; base: string; bedrock: BedrockRuntimeClient
 
 function getClients(region: string, base: string, secretArn: string) {
   if (!cachedClients || cachedClients.region !== region || cachedClients.base !== base) {
-    const bedrock = new BedrockRuntimeClient({ region, maxAttempts: 4 });
+    // One retry layer: the handler retries throttles/503s explicitly with a bounded backoff.
+    const bedrock = new BedrockRuntimeClient({ region, maxAttempts: 1 });
     const secrets = new CachedSecretStore(new SecretsManagerClient({ region }));
     const api = new TaskApiClient({
       base, secret: () => secrets.getString(secretArn),
@@ -208,8 +209,11 @@ export async function handler(job: AutoReviewJob): Promise<Record<string, unknow
   const models = panelModels(process.env, job.model);
   const { bedrock, api, secrets } = getClients(region, process.env.TASK_API_BASE as string, process.env.INTERNAL_HMAC_SECRET_ARN as string);
   const sessionArn = sessionSecretArn(process.env.SESSION_SECRET_ARN, process.env.INTERNAL_HMAC_SECRET_ARN as string);
+  const enableExplicitCache = process.env.AUTO_REVIEW_EXPLICIT_CACHE === "true";
   const panel = models.map((model) => ({
-    provider: sessionArn ? new SessionProvider(model, () => secrets.getString(sessionArn), fetch, "review") : new PromptCachingBedrockProvider(bedrock, model),
+    provider: sessionArn
+      ? new SessionProvider(model, () => secrets.getString(sessionArn), fetch, "review")
+      : new PromptCachingBedrockProvider(bedrock, model, { enableExplicitCache }),
     price: PRICES[`bedrock:${model}`],
     ...(MAX_OUTPUT_TOKENS[model] ? { maxOutputTokens: MAX_OUTPUT_TOKENS[model] } : {}),
   }));

@@ -17,7 +17,7 @@ import type { ConverseOutput, ModelProvider, ModelRequest, ModelResponse, ModelU
 
 /** Subset of the SDK client this provider needs; tests inject a fake. */
 export interface ConverseSender {
-  send(command: ConverseCommand): Promise<unknown>;
+  send(command: ConverseCommand, options?: { abortSignal?: AbortSignal }): Promise<unknown>;
 }
 
 export interface ConverseSystemBlock {
@@ -41,8 +41,30 @@ export function supportsExplicitCachePoint(modelId: string): boolean {
   return bare === "amazon.ergo-1.0" || bare.startsWith("anthropic.claude-") || bare.startsWith("amazon.nova");
 }
 
+export interface ConverseCacheOptions {
+  /** Explicit opt-in for models whose single-turn cachePoint is a net surcharge (Ergo). */
+  enableExplicitCache?: boolean;
+  /** How many times the prompt is expected to be reused; single-turn reviews are <= 1. */
+  expectedReuse?: number;
+}
+
+/**
+ * Whether to send an explicit `cachePoint` for a Converse request. Bedrock Mantle bills the entire unique 15k-38k-token
+ * single-turn user prompt on Amazon Ergo 1.0 as a 1.25x 30m cache write (+22.6% observed surcharge for ~2% reads), so
+ * Ergo explicit caching is off by default for single-turn review calls unless the operator opts back in. Claude/Nova
+ * single-turn prompts keep the capability default; unsupported models never get a cachePoint.
+ */
+export function decideConverseCache(modelId: string, opts: ConverseCacheOptions = {}): boolean {
+  if (!supportsExplicitCachePoint(modelId)) return false;
+  if (opts.enableExplicitCache === true) return true;
+  const bare = modelId.replace(/^(?:global|us|eu|apac)\./, "");
+  const singleTurn = (opts.expectedReuse ?? 1) <= 1;
+  if (singleTurn && bare === "amazon.ergo-1.0") return false;
+  return true;
+}
+
 /** Build the Converse request. The cache checkpoint goes after the static system prefix, never after the unique user prompt. */
-export function buildConverseInput(modelId: string, req: ModelRequest, explicitCachePoint = supportsExplicitCachePoint(modelId)): CachingConverseInput {
+export function buildConverseInput(modelId: string, req: ModelRequest, explicitCachePoint = decideConverseCache(modelId)): CachingConverseInput {
   const system: ConverseSystemBlock[] = explicitCachePoint
     ? [{ text: req.system }, { cachePoint: { type: "default" } }]
     : [{ text: req.system }];
@@ -73,12 +95,16 @@ export function responseFromConverse(out: ConverseOutput): ModelResponse {
 
 export class PromptCachingBedrockProvider implements ModelProvider {
   readonly name = "bedrock" as const;
+  private readonly cacheOptions: ConverseCacheOptions;
 
-  constructor(private readonly client: ConverseSender, readonly model: string) {}
+  constructor(private readonly client: ConverseSender, readonly model: string, cacheOptions: ConverseCacheOptions = {}) {
+    this.cacheOptions = { enableExplicitCache: cacheOptions.enableExplicitCache === true, ...(cacheOptions.expectedReuse !== undefined ? { expectedReuse: cacheOptions.expectedReuse } : {}) };
+  }
 
-  async complete(req: ModelRequest): Promise<ModelResponse> {
-    const input = buildConverseInput(this.model, req);
-    const out = await this.client.send(new ConverseCommand(input as never)) as ConverseOutput;
+  async complete(req: ModelRequest, signal?: AbortSignal): Promise<ModelResponse> {
+    const input = buildConverseInput(this.model, req, decideConverseCache(this.model, this.cacheOptions));
+    const cmd = new ConverseCommand(input as never);
+    const out = await (signal ? this.client.send(cmd, { abortSignal: signal }) : this.client.send(cmd)) as ConverseOutput;
     return responseFromConverse(out);
   }
 }

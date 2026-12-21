@@ -13,8 +13,8 @@ import {
   AUTO_REVIEW_SYSTEM, RETRY_NOTE, buildAutoReviewPrompt, mergePanelVotes, panelUnanimous, parseAutoReviewOutput, shortModelName,
   type AutoReviewJob, type AutoReviewOutput, type AutoReviewVote, type CitationExcerpt, type CitationRef,
 } from "@shrincs/checker";
-import { Cache, Duration, Effect, Result } from "effect";
-import { actualMicros, rejectedBeforeInference, uncertainMicros, worstCaseMicros, type ModelProvider, type ModelRequest } from "../orchestrator/providers.ts";
+import { Cache, Duration, Effect, Ref, Result, Schedule } from "effect";
+import { actualMicros, isRetryableBedrockThrottle, rejectedBeforeInference, uncertainMicros, worstCaseMicros, type ModelProvider, type ModelRequest } from "../orchestrator/providers.ts";
 import type { Price } from "../orchestrator/policy.ts";
 import { extractPdfTextFromString, extractPdfTextFromStringAsync, isPdfPath, looksLikeRawPdfText } from "./pdf.ts";
 
@@ -40,6 +40,8 @@ export interface AutoReviewerDeps {
   log?: (line: string) => void;
   overheadTokens?: number;
   maxOutputTokens?: number;
+  /** Per-call deadline for one provider completion (including bounded transient retries). Default: 120 s. */
+  callTimeoutMs?: number;
 }
 
 /** Error prefix for a call the provider refused before inference; the API's retry resets such jobs' spend to zero. */
@@ -48,8 +50,25 @@ export const MODEL_CALL_REJECTED = "model call rejected before inference (nothin
 const MAX_EXCERPT_LINES = 400;
 const MAX_EXCERPT_BYTES = 40_000;
 export const MAX_TOTAL_EXCERPT_BYTES = 120_000;
+const DEFAULT_CALL_TIMEOUT_MS = 120_000;
+/** Bounded jittered backoff for transient Bedrock throttles/5xx/network errors: up to two retries after the first attempt. */
+const THROTTLE_RETRY_SCHEDULE = Schedule.exponential(Duration.millis(500)).pipe(
+  Schedule.jittered,
+  Schedule.upTo({ times: 2 }),
+);
 const SAFE_ERR_NAME = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 const SAFE_ERR_CODE = /^[A-Z0-9_]{2,32}$/;
+
+interface BudgetState {
+  spent: number;
+  inFlight: number;
+  calls: number;
+}
+
+interface ProviderCallFailure {
+  providerError: unknown;
+  retryable: boolean;
+}
 
 function truncateUtf8(text: string, maxBytes: number): string {
   if (maxBytes <= 0) return "";
@@ -465,10 +484,6 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
   const panel: PanelMember[] = deps.panel ?? (deps.provider ? [{ provider: deps.provider, price: deps.price }] : []);
   if (panel.length === 0) throw new Error("auto-reviewer: no model configured");
   const quorum = Math.max(1, Math.min(deps.quorum ?? 2, panel.length));
-  let spent = 0;
-  /** Worst cases of calls in flight (parallel panel members), so they never jointly exceed the item's budget. */
-  let inFlight = 0;
-  let calls = 0;
   const voted: string[] = [];
   const systemPrompt = buildStaticSystemPrompt(job.severity_policy);
   const usageByModel = new Map<string, {
@@ -496,52 +511,100 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
   /** One model: up to two attempts. Fails with the error string the single-model path has always reported. */
   const defaultMaxTokens = Math.min(16_000, Math.max(4_000, 3_000 + job.citations.length * 250));
   const outputCap = (m: PanelMember) => m.maxOutputTokens ?? deps.maxOutputTokens ?? defaultMaxTokens;
-  const reviewOne = (m: PanelMember, user: string) => Effect.gen(function* () {
+  const callTimeoutMs = deps.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
+
+  /** Atomically reserve the worst case, failing when it would exceed the item's remaining budget. */
+  const reserve = (budget: Ref.Ref<BudgetState>, worst: number) => Effect.gen(function* () {
+    type ReserveCheck = { ok: true } | { ok: false; remaining: number };
+    const checked = yield* Ref.modify(budget, (state): readonly [ReserveCheck, BudgetState] => {
+      if (state.spent + state.inFlight + worst > job.budget_micros) {
+        return [{ ok: false, remaining: job.budget_micros - state.spent - state.inFlight }, state];
+      }
+      return [{ ok: true }, { ...state, inFlight: state.inFlight + worst, calls: state.calls + 1 }];
+    });
+    if (!checked.ok) {
+      return yield* Effect.fail(`budget: call worst case ${worst} µUSD exceeds the item's remaining ${checked.remaining} µUSD`);
+    }
+    return worst;
+  });
+
+  /** Settle or release a reservation exactly once, even under interruption. */
+  const settle = (budget: Ref.Ref<BudgetState>, settled: Ref.Ref<boolean>, reserved: number, cost: number) =>
+    Effect.uninterruptible(Effect.gen(function* () {
+      yield* Ref.set(settled, true);
+      yield* Ref.update(budget, (state) => ({
+        ...state,
+        inFlight: Math.max(0, state.inFlight - reserved),
+        spent: state.spent + cost,
+      }));
+    }));
+
+  const reviewOne = (budget: Ref.Ref<BudgetState>, m: PanelMember, user: string) => Effect.gen(function* () {
     const { price, provider } = m;
     if (!price) return yield* Effect.fail(`no price for ${provider.name}:${provider.model}`);
     const maxTokens = outputCap(m);
     const infer = Effect.fnUntraced(function* (attempt: 1 | 2) {
       const req: ModelRequest = { system: systemPrompt, user: attempt === 1 ? user : user + RETRY_NOTE, maxTokens };
       const worst = worstCaseMicros(req, price, deps.overheadTokens ?? 2000, provider);
-      if (spent + inFlight + worst > job.budget_micros) {
-        return yield* Effect.fail(`budget: call worst case ${worst} µUSD exceeds the item's remaining ${job.budget_micros - spent - inFlight} µUSD`);
-      }
-      inFlight += worst;
-      calls++;
-      const res = yield* Effect.tryPromise({
-        try: () => provider.complete(req),
-        catch: (e) => {
-          inFlight -= worst;
-          const detail = classifyProviderError(e);
-          if (rejectedBeforeInference(e)) return `${MODEL_CALL_REJECTED}: ${detail}`;
-          spent += uncertainMicros(e, price, worst);
-          return `model call failed: ${detail}`;
-        },
-      });
-      inFlight -= worst;
-      const actual = Math.max(res.costMicros ?? 0, res.usage ? actualMicros(res.usage, price) : worst);
-      spent += actual;
-      recordUsage(provider.model, res.usage, actual);
-      if (provider.name === "session" && actual > worst) return yield* Effect.fail("session cost exceeded reservation");
-      const parsedRaw = parseModelReviewOutput(res.text, job.kind, job.citations);
-      const duplicateError = parsedRaw.ok ? duplicateReferenceError(job, parsedRaw.value) : null;
-      const parsed: ModelParseResult = duplicateError
-        ? { ok: false, error: duplicateError, recovery: parsedRaw.recovery }
-        : parsedRaw;
-      log(JSON.stringify({
-        msg: "auto-review.model-call", job: job.job_id, object: job.object, model: provider.model, attempt,
-        stop: res.stopReason,
-        input_tokens: res.usage?.inputTokens ?? null,
-        output_tokens: res.usage?.outputTokens ?? null,
-        cache_read_input_tokens: res.usage?.cacheReadTokens ?? null,
-        cache_write_input_tokens: res.usage?.cacheWriteTokens ?? null,
-        max_tokens: maxTokens,
-        cost_micros: actual,
-        output_valid: parsed.ok,
-        ...(parsed.ok ? { output_recovery: parsed.recovery } : { error: parsed.error }),
-      }));
-      if (!parsed.ok) log(JSON.stringify({ msg: "auto-review.invalid-output", job: job.job_id, model: provider.model, attempt, error: parsed.error, stop: res.stopReason }));
-      return { ...parsed, stopReason: res.stopReason };
+      const settled = yield* Ref.make(false);
+      return yield* Effect.acquireUseRelease(
+        reserve(budget, worst),
+        (reserved) => Effect.gen(function* () {
+          const call = Effect.tryPromise({
+            try: (signal) => provider.complete(req, signal),
+            catch: (error): ProviderCallFailure => ({ providerError: error, retryable: isRetryableBedrockThrottle(error) }),
+          }).pipe(
+            Effect.retry({ schedule: THROTTLE_RETRY_SCHEDULE, while: (failure) => failure.retryable }),
+            Effect.timeout(Duration.millis(callTimeoutMs)),
+          );
+          const result = yield* Effect.result(call);
+          if (Result.isFailure(result)) {
+            const failure = result.failure as unknown;
+            const error = failure && typeof failure === "object" && "providerError" in failure
+              ? (failure as ProviderCallFailure).providerError
+              : failure;
+            const detail = classifyProviderError(error);
+            const rejected = rejectedBeforeInference(error);
+            yield* settle(budget, settled, reserved, rejected ? 0 : uncertainMicros(error, price, reserved));
+            return yield* Effect.fail(rejected ? `${MODEL_CALL_REJECTED}: ${detail}` : `model call failed: ${detail}`);
+          }
+          const res = result.success;
+          const actual = Math.max(res.costMicros ?? 0, res.usage ? actualMicros(res.usage, price) : reserved);
+          yield* settle(budget, settled, reserved, actual);
+          recordUsage(provider.model, res.usage, actual);
+          if (provider.name === "session" && actual > reserved) return yield* Effect.fail("session cost exceeded reservation");
+          const parsedRaw = parseModelReviewOutput(res.text, job.kind, job.citations);
+          const duplicateError = parsedRaw.ok ? duplicateReferenceError(job, parsedRaw.value) : null;
+          const parsed: ModelParseResult = duplicateError
+            ? { ok: false, error: duplicateError, recovery: parsedRaw.recovery }
+            : parsedRaw;
+          log(JSON.stringify({
+            msg: "auto-review.model-call", job: job.job_id, object: job.object, model: provider.model, attempt,
+            stop: res.stopReason,
+            input_tokens: res.usage?.inputTokens ?? null,
+            output_tokens: res.usage?.outputTokens ?? null,
+            cache_read_input_tokens: res.usage?.cacheReadTokens ?? null,
+            cache_write_input_tokens: res.usage?.cacheWriteTokens ?? null,
+            max_tokens: maxTokens,
+            cost_micros: actual,
+            output_valid: parsed.ok,
+            ...(parsed.ok ? { output_recovery: parsed.recovery } : { error: parsed.error }),
+          }));
+          if (!parsed.ok) log(JSON.stringify({ msg: "auto-review.invalid-output", job: job.job_id, model: provider.model, attempt, error: parsed.error, stop: res.stopReason }));
+          return { ...parsed, stopReason: res.stopReason };
+        }),
+        (reserved) => Effect.gen(function* () {
+          const done = yield* Ref.getAndSet(settled, true);
+          if (!done) {
+            // Interrupted or timed out before settlement: release in-flight state and book the worst case.
+            yield* Ref.update(budget, (state) => ({
+              ...state,
+              inFlight: Math.max(0, state.inFlight - reserved),
+              spent: state.spent + reserved,
+            }));
+          }
+        }),
+      );
     });
     const first = yield* infer(1);
     // A truncated answer (reasoning models spend output tokens thinking) will not become valid on an identical retry:
@@ -555,7 +618,7 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
     return parsed.value;
   });
 
-  const review = Effect.gen(function* () {
+  const review = (budget: Ref.Ref<BudgetState>) => Effect.gen(function* () {
     const opening = panel.slice(0, quorum).map((m) => ({
       price: m.price,
       worst: (user: string) => (m.price ? worstCaseMicros({ system: systemPrompt, user, maxTokens: outputCap(m) }, m.price, deps.overheadTokens ?? 2000, m.provider) : 0),
@@ -564,7 +627,7 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
     const user = buildUserPrompt(job, excerpts);
     let output: AutoReviewOutput;
     if (panel.length === 1) {
-      output = yield* reviewOne(panel[0]!, user);
+      output = yield* reviewOne(budget, panel[0]!, user);
       voted.push(panel[0]!.provider.model);
     } else {
       const votes: AutoReviewVote[] = [];
@@ -576,21 +639,22 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
         } else failures.push(`${shortModelName(m.provider.model)}: ${r.failure}`);
       };
       const opening = panel.slice(0, quorum);
-      const firstRound = yield* Effect.all(opening.map((m) => Effect.result(reviewOne(m, user))), { concurrency: "unbounded" });
+      const firstRound = yield* Effect.all(opening.map((m) => Effect.result(reviewOne(budget, m, user))), { concurrency: "unbounded" });
       opening.forEach((m, i) => record(m, firstRound[i]!));
       let merged = votes.length === quorum && panelUnanimous(votes) ? mergePanelVotes(votes, quorum, job.citations) : null;
       for (const m of panel.slice(quorum)) {
         if (merged?.ok) break;
-        record(m, yield* Effect.result(reviewOne(m, user)));
+        record(m, yield* Effect.result(reviewOne(budget, m, user)));
         const attempt = mergePanelVotes(votes, quorum, job.citations);
         if (attempt.ok) merged = attempt;
       }
       merged ??= mergePanelVotes(votes, quorum, job.citations);
+      const state = yield* Ref.get(budget);
       log(JSON.stringify({
         msg: "auto-review.panel", job: job.job_id, object: job.object,
         votes: votes.map((v) => ({ model: v.model, verdict: v.output.verdict, severity: v.output.severity, duplicate_of: v.output.duplicate_of, confidence: v.output.confidence })),
         failures, result: merged.ok ? { verdict: merged.value.verdict, severity: merged.value.severity, majority: merged.majority, total: merged.total } : merged.error,
-        cost_micros: spent, attempts: calls, model_usage: usageSummary(),
+        cost_micros: state.spent, attempts: state.calls, model_usage: usageSummary(),
       }));
       if (!merged.ok) {
         const why = [merged.error, ...failures].join("; ");
@@ -616,14 +680,20 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
     const result: AutoReviewOutput = output.verdict === "valid" && (allNotFound || anyContradicts)
       ? { ...output, verdict: "needs-info", severity: null, citations }
       : { ...output, citations };
-    return { ok: true, result, input_citations: job.citations, attempts: calls };
+    const state = yield* Ref.get(budget);
+    return { ok: true, result, input_citations: job.citations, attempts: state.calls };
   });
-  const outcome = await Effect.runPromise(Effect.match(review, {
-    onSuccess: (value) => value,
-    onFailure: (error) => {
-      log(`ALERT auto-review-failed ${JSON.stringify({ job: job.job_id, object: job.object, error })}`);
-      return { ok: false, error };
-    },
+  const { outcome, spent, calls } = await Effect.runPromise(Effect.gen(function* () {
+    const budget = yield* Ref.make<BudgetState>({ spent: 0, inFlight: 0, calls: 0 });
+    const outcome = yield* Effect.match(review(budget), {
+      onSuccess: (value) => value,
+      onFailure: (error) => {
+        log(`ALERT auto-review-failed ${JSON.stringify({ job: job.job_id, object: job.object, error })}`);
+        return { ok: false, error };
+      },
+    });
+    const state = yield* Ref.get(budget);
+    return { outcome, spent: state.spent, calls: state.calls };
   }));
   // The designation records which models voted (all of them when it failed); 200 characters at most on the API side.
   const model = (voted.length > 0 ? voted : panel.map((m) => m.provider.model)).join("+");

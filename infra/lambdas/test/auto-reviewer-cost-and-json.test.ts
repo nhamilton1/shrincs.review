@@ -3,10 +3,12 @@ import { describe, expect, it, vi } from "vitest";
 import { AUTO_REVIEW_SYSTEM } from "@shrincs/checker";
 import {
   buildConverseInput,
+  decideConverseCache,
   PromptCachingBedrockProvider,
   responseFromConverse,
   supportsExplicitCachePoint,
 } from "../auto-reviewer/bedrock.ts";
+import { isRetryableBedrockThrottle } from "../orchestrator/providers.ts";
 import {
   buildStaticSystemPrompt,
   buildUserPrompt,
@@ -66,24 +68,39 @@ function setup(complete: ModelProvider["complete"]) {
 }
 
 describe("prompt caching on the static system prefix", () => {
-  it("places a cachePoint after system for Ergo/Claude but never for Grok/Kimi or after the unique user prompt", () => {
+  it("disables Ergo single-turn cachePoint by default while preserving model capability and explicit opt-in", () => {
     expect(supportsExplicitCachePoint("global.amazon.ergo-1.0")).toBe(true);
     expect(supportsExplicitCachePoint("us.anthropic.claude-opus-5-5")).toBe(true);
     expect(supportsExplicitCachePoint("global.xai.grok-4.7")).toBe(false);
     expect(supportsExplicitCachePoint("global.moonshotai.kimi-k3.1")).toBe(false);
 
+    expect(decideConverseCache("global.amazon.ergo-1.0")).toBe(false);
+    expect(decideConverseCache("global.amazon.ergo-1.0", { expectedReuse: 1 })).toBe(false);
+    expect(decideConverseCache("global.amazon.ergo-1.0", { expectedReuse: 1, enableExplicitCache: true })).toBe(true);
+    expect(decideConverseCache("global.amazon.ergo-1.0", { expectedReuse: 4 })).toBe(true);
+    expect(decideConverseCache("us.anthropic.claude-opus-5-5")).toBe(true);
+    expect(decideConverseCache("global.xai.grok-4.7", { enableExplicitCache: true })).toBe(false);
+    expect(decideConverseCache("global.moonshotai.kimi-k3.1", { enableExplicitCache: true })).toBe(false);
+  });
+
+  it("places a cachePoint after system when enabled, but never for Grok/Kimi or after the unique user prompt", () => {
     const req = { system: "STATIC", user: "UNIQUE", maxTokens: 100 };
-    expect(buildConverseInput("global.amazon.ergo-1.0", req).system).toEqual([
+    expect(buildConverseInput("global.amazon.ergo-1.0", req).system).toEqual([{ text: "STATIC" }]);
+    expect(buildConverseInput("global.amazon.ergo-1.0", req, true).system).toEqual([
+      { text: "STATIC" },
+      { cachePoint: { type: "default" } },
+    ]);
+    expect(buildConverseInput("us.anthropic.claude-opus-5-5", req).system).toEqual([
       { text: "STATIC" },
       { cachePoint: { type: "default" } },
     ]);
     expect(buildConverseInput("global.xai.grok-4.7", req).system).toEqual([{ text: "STATIC" }]);
-    expect(buildConverseInput("global.amazon.ergo-1.0", req).messages).toEqual([
+    expect(buildConverseInput("global.amazon.ergo-1.0", req, true).messages).toEqual([
       { role: "user", content: [{ text: "UNIQUE" }] },
     ]);
   });
 
-  it("sends the cachePoint through ConverseCommand and reports cache read/write tokens", async () => {
+  it("sends the cachePoint through ConverseCommand only when opted in and reports cache read/write tokens", async () => {
     const send = vi.fn(async (_command: unknown) => ({
       output: { message: { content: [{ text: JSON.stringify(valid) }] } },
       stopReason: "end_turn",
@@ -92,9 +109,14 @@ describe("prompt caching on the static system prefix", () => {
     const provider = new PromptCachingBedrockProvider({ send } as never, "global.amazon.ergo-1.0");
     const out = await provider.complete({ system: "STATIC", user: "UNIQUE", maxTokens: 100 });
     expect(out.usage).toEqual({ inputTokens: 500, outputTokens: 20, cacheReadTokens: 1500, cacheWriteTokens: 0 });
-    const sent = send.mock.calls[0]![0] as unknown as { input: { system: unknown[]; messages: unknown[] } };
+    const defaultSent = send.mock.calls[0]![0] as unknown as { input: { system: unknown[]; messages: unknown[] } };
+    expect(defaultSent.input.system).toEqual([{ text: "STATIC" }]);
+    expect(defaultSent.input.messages).toEqual([{ role: "user", content: [{ text: "UNIQUE" }] }]);
+
+    const optedIn = new PromptCachingBedrockProvider({ send } as never, "global.amazon.ergo-1.0", { enableExplicitCache: true });
+    await optedIn.complete({ system: "STATIC", user: "UNIQUE", maxTokens: 100 });
+    const sent = send.mock.calls[1]![0] as unknown as { input: { system: unknown[]; messages: unknown[] } };
     expect(sent.input.system).toEqual([{ text: "STATIC" }, { cachePoint: { type: "default" } }]);
-    expect(sent.input.messages).toEqual([{ role: "user", content: [{ text: "UNIQUE" }] }]);
     expect(responseFromConverse({ usage: { inputTokens: 1, outputTokens: 2 } }).usage).toEqual({
       inputTokens: 1, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0,
     });
@@ -190,6 +212,92 @@ line two	tabbed",
       .filter((l) => l.msg === "auto-review.model-call");
     expect(callLogs[0]).toMatchObject({ attempt: 1, output_valid: false, error: "duplicate_of FND-000011 is not earlier than FND-000010" });
     expect(callLogs[1]).toMatchObject({ attempt: 2, output_valid: true });
+  });
+
+  it("recognizes retryable Bedrock throttle/503 errors only (never retrying uncertain 500s)", () => {
+    expect(isRetryableBedrockThrottle({ name: "ThrottlingException" })).toBe(true);
+    expect(isRetryableBedrockThrottle({ name: "TooManyRequestsException" })).toBe(true);
+    expect(isRetryableBedrockThrottle({ name: "ServiceUnavailableException" })).toBe(true);
+    expect(isRetryableBedrockThrottle({ $metadata: { httpStatusCode: 429 } })).toBe(true);
+    expect(isRetryableBedrockThrottle({ $metadata: { httpStatusCode: 503 } })).toBe(true);
+    expect(isRetryableBedrockThrottle({ name: "ValidationException", $metadata: { httpStatusCode: 400 } })).toBe(false);
+    expect(isRetryableBedrockThrottle({ $metadata: { httpStatusCode: 500 } })).toBe(false);
+    expect(isRetryableBedrockThrottle(new Error("boom"))).toBe(false);
+  });
+
+  it("caps persistent 429 retries at 3 total attempts and settles zero cost when rejected before inference", async () => {
+    const throttled = vi.fn<ModelProvider["complete"]>().mockRejectedValue(
+      Object.assign(new Error("rate limited"), { name: "ThrottlingException", $metadata: { httpStatusCode: 429 } }),
+    );
+    const { deps } = setup(throttled);
+    const ev = await handle(job, deps);
+    expect(throttled).toHaveBeenCalledTimes(3);
+    expect(ev).toMatchObject({ ok: false, cost_micros: 0 });
+  });
+
+  it("retries a 429 throttle cheaply and succeeds without escalating to a pricier panel member", async () => {
+    const validOut = {
+      verdict: "invalid", severity: null, confidence: 0.9, citations: [],
+      duplicate_of: null, reasoning: "The claim does not follow from the record.", proof_related: false,
+    };
+    const ergo = vi.fn<ModelProvider["complete"]>()
+      .mockRejectedValueOnce(Object.assign(new Error("rate limited"), { name: "ThrottlingException", $metadata: { httpStatusCode: 429 } }))
+      .mockResolvedValue(response({ text: JSON.stringify(validOut) }));
+    const grok = vi.fn<ModelProvider["complete"]>().mockResolvedValue(response({ text: JSON.stringify(validOut) }));
+    const kimi = vi.fn<ModelProvider["complete"]>().mockResolvedValue(response({ text: JSON.stringify(validOut) }));
+    const logs: string[] = [];
+    const price = { input: 1, output: 3, cache_read: 0.03, cache_write: 1.25 };
+    const ev = await handle(job, {
+      panel: [
+        { provider: { name: "bedrock", model: "global.amazon.ergo-1.0", complete: ergo }, price, maxOutputTokens: 16_000 },
+        { provider: { name: "bedrock", model: "global.xai.grok-4.7", complete: grok }, price, maxOutputTokens: 16_000 },
+        { provider: { name: "bedrock", model: "global.moonshotai.kimi-k3.1", complete: kimi }, price, maxOutputTokens: 16_000 },
+      ],
+      fetchText: async () => "code",
+      report: async () => {},
+      log: (line) => { logs.push(line); },
+    });
+    expect(ergo).toHaveBeenCalledTimes(2);
+    expect(grok).toHaveBeenCalledTimes(1);
+    expect(kimi).not.toHaveBeenCalled();
+    expect(ev).toMatchObject({ ok: true, model: "global.amazon.ergo-1.0+global.xai.grok-4.7", result: { verdict: "invalid" } });
+  });
+
+  it("aborts the request and releases in-flight budget on provider timeout so subsequent members run within budget", async () => {
+    const validOut = {
+      verdict: "invalid", severity: null, confidence: 0.9, citations: [],
+      duplicate_of: null, reasoning: "The claim does not follow from the record.", proof_related: false,
+    };
+    let seenSignal: AbortSignal | undefined;
+    const hanging = vi.fn<ModelProvider["complete"]>().mockImplementation((_req, signal) => {
+      seenSignal = signal;
+      return new Promise(() => {});
+    });
+    const cheap = vi.fn<ModelProvider["complete"]>().mockResolvedValue(response({
+      text: JSON.stringify(validOut),
+      usage: { inputTokens: 0, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    }));
+    const price = { input: 0, output: 10, cache_read: 0, cache_write: 0 };
+    const logs: string[] = [];
+    // With quorum: 1, `hanging` runs first (worst = 100 µUSD) and times out -> books 100 and releases inFlight.
+    // Remaining budget is 250 - 100 = 150 >= 100, so `cheap` MUST be admitted (fails if inFlight leaked!) and settles at 10 µUSD.
+    const ev = await handle({ ...job, budget_micros: 250 }, {
+      quorum: 1,
+      panel: [
+        { provider: { name: "bedrock", model: "global.amazon.ergo-1.0", complete: hanging }, price, maxOutputTokens: 10 },
+        { provider: { name: "bedrock", model: "global.xai.grok-4.7", complete: cheap }, price, maxOutputTokens: 10 },
+      ],
+      callTimeoutMs: 25,
+      fetchText: async () => "code",
+      report: async () => {},
+      log: (line) => { logs.push(line); },
+    });
+    expect(hanging).toHaveBeenCalledTimes(1);
+    expect(seenSignal?.aborted).toBe(true);
+    expect(cheap).toHaveBeenCalledTimes(1);
+    expect(ev).toMatchObject({ ok: true, cost_micros: 110, result: { verdict: "invalid" } });
+    const panelLog = logs.filter((l) => l.startsWith("{")).map((l) => JSON.parse(l) as Record<string, unknown>).find((l) => l.msg === "auto-review.panel");
+    expect(panelLog).toMatchObject({ cost_micros: 110, attempts: 2 });
   });
 
   it("avoids retry when prose/fences or minor syntax hid a valid answer, and logs detailed usage", async () => {

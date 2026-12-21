@@ -35,11 +35,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::{collections::{BTreeSet, HashMap, HashSet}, sync::{Arc, LazyLock}};
 
-/// Owner decision 2026-12-13: $2,000 a day (raised from $500; $50 initially) and $30,000 a month so auto-review can
-/// triage high PR volume without throttling on budget. `AUTO_REVIEW_LIMITS`: per item, per day, per month, in USD.
+/// Hard billing caps aligned under the $1,000/month Bedrock budget (leaving a $200/month buffer): $2 per item,
+/// $30 a day and $800 a month. `AUTO_REVIEW_ITEM_CAP_USD`, `AUTO_REVIEW_DAILY_CAP_USD` and
+/// `AUTO_REVIEW_MONTHLY_CAP_USD` override positive finite values; invalid values keep these defaults.
 pub const PER_ITEM_USD: f64 = 2.0;
-pub const PER_DAY_USD: f64 = 2000.0;
-pub const PER_MONTH_USD: f64 = 30000.0;
+pub const PER_DAY_USD: f64 = 30.0;
+pub const PER_MONTH_USD: f64 = 800.0;
 /// Default in-flight cap matching Lambda reserved_concurrency so async invocations never pile up into 20-min timeouts.
 pub const DEFAULT_MAX_IN_FLIGHT: i64 = 20;
 /// The auto-reviewer's panel, cheapest first (owner decision 2026-12-14). The Lambda's AUTO_REVIEW_MODELS wins.
@@ -377,16 +378,55 @@ fn upsert_designation(ctx: &Ctx, d: DesignationUpsert) -> Res {
 
 // ---------------------------------------------------------------- runtime
 
+/// Per item, per day and per month caps in USD.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoReviewLimits {
+    pub per_item_usd: f64,
+    pub per_day_usd: f64,
+    pub per_month_usd: f64,
+}
+
+impl Default for AutoReviewLimits {
+    fn default() -> Self {
+        Self { per_item_usd: PER_ITEM_USD, per_day_usd: PER_DAY_USD, per_month_usd: PER_MONTH_USD }
+    }
+}
+
+impl AutoReviewLimits {
+    pub fn to_json(&self) -> Value {
+        json!({ "perItemUsd": js::num(self.per_item_usd), "perDayUsd": js::num(self.per_day_usd), "perMonthUsd": js::num(self.per_month_usd) })
+    }
+}
+
 /// `autoReviewEnabled(env)`: the configuration a process with these environment variables would start with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AutoReviewSettings {
     pub function_name: String,
     pub model: String,
     pub max_in_flight: f64,
+    pub limits: AutoReviewLimits,
 }
 
 /// The process environment, by name.
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// A positive finite USD cap from `env(name)`, else `fallback` (also for empty, NaN, infinite, sub-micro, <= 0 or overflow values).
+pub fn cap_from_env(env: Env, name: &str, fallback: f64) -> f64 {
+    let Some(raw) = env(name) else { return fallback };
+    match raw.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 && v <= 1_000_000.0 && (v * M).is_finite() && js::round(v * M) >= 1.0 => v,
+        _ => fallback,
+    }
+}
+
+/// The configured hard caps (`AUTO_REVIEW_*_CAP_USD`), falling back to the safe defaults.
+pub fn limits_from_env(env: Env) -> AutoReviewLimits {
+    AutoReviewLimits {
+        per_item_usd: cap_from_env(env, "AUTO_REVIEW_ITEM_CAP_USD", PER_ITEM_USD),
+        per_day_usd: cap_from_env(env, "AUTO_REVIEW_DAILY_CAP_USD", PER_DAY_USD),
+        per_month_usd: cap_from_env(env, "AUTO_REVIEW_MONTHLY_CAP_USD", PER_MONTH_USD),
+    }
+}
 
 pub fn auto_review_enabled(env: Env) -> Option<AutoReviewSettings> {
     let set = |key: &str| env(key).map(|v| js::trim(&v).to_owned()).filter(|v| !v.is_empty());
@@ -397,7 +437,7 @@ pub fn auto_review_enabled(env: Env) -> Option<AutoReviewSettings> {
     let parsed = env("AUTO_REVIEW_MAX_IN_FLIGHT").map_or(f64::NAN, |v| js::to_number(&v));
     let max_in_flight = if parsed.is_finite() && parsed >= 1.0 { parsed.floor() } else { DEFAULT_MAX_IN_FLIGHT as f64 };
     let model = set("AUTO_REVIEW_MODELS").or_else(|| set("AUTO_REVIEW_MODEL")).unwrap_or_else(|| DEFAULT_AUTO_REVIEW_MODEL.into());
-    Some(AutoReviewSettings { function_name, model, max_in_flight })
+    Some(AutoReviewSettings { function_name, model, max_in_flight, limits: limits_from_env(env) })
 }
 
 /// `ctx.autoReview`.
@@ -532,33 +572,50 @@ pub fn enqueue_from_import(ctx: &Ctx, repo: &RepoContent, request_id: &str) -> R
     if runtime(ctx).is_none() {
         return Ok(out);
     }
-    // One read of the existing (object, content_hash) pairs instead of one point query per finding and node.
-    let mut existing: FxHashMap<Box<str>, FxHashSet<Box<str>>> = FxHashMap::default();
-    for (object, hash) in ctx.db.all::<(String, String)>("SELECT object, content_hash FROM auto_review_jobs", [])? {
-        existing.entry(object.into_boxed_str()).or_default().insert(hash.into_boxed_str());
-    }
-    let first = existing.is_empty();
+    let list = candidates(ctx, repo)?;
     let now = ctx.now_iso();
-    for c in candidates(ctx, repo)? {
-        if existing.get(c.object.as_str()).is_some_and(|hashes| hashes.contains(c.hash.as_str())) {
-            continue;
+    ctx.db.tx(|| {
+        // One read of the existing (object, content_hash) pairs instead of one point query per finding and node.
+        let mut existing: FxHashMap<Box<str>, FxHashSet<Box<str>>> = FxHashMap::default();
+        for (object, hash) in ctx.db.all::<(String, String)>("SELECT object, content_hash FROM auto_review_jobs", [])? {
+            existing.entry(object.into_boxed_str()).or_default().insert(hash.into_boxed_str());
         }
-        let state = if !c.open { "skipped" } else if first { "backlog" } else { "queued" };
-        let id = format!("ARJ-{}", ctx.random_uuid());
-        ctx.db.run(INSERT_JOB, params![id, c.kind, c.object, c.hash, state, now, now])?;
-        existing.entry(c.object.clone().into_boxed_str()).or_default().insert(c.hash.clone().into_boxed_str());
-        match state {
-            "queued" => {
-                out.queued += 1;
-                append_audit(ctx, AuditInput {
-                    at: now.clone(), actor: "system:auto-review".into(), op: "auto-review.enqueue", object: c.object, new_state: Some("queued".into()), request_id: request_id.into(),
-                    data: json!({ "job": id, "kind": c.kind, "content_hash": c.hash }), ..Default::default()
-                })?;
+        let first = existing.is_empty();
+        for c in list {
+            if existing.get(c.object.as_str()).is_some_and(|hashes| hashes.contains(c.hash.as_str())) {
+                continue;
             }
-            "backlog" => out.backlog += 1,
-            _ => {}
+            let state = if !c.open { "skipped" } else if first { "backlog" } else { "queued" };
+            if !first {
+                // Any newer content hash (open or closed) supersedes older still-queued reviews of the same object.
+                // Remove unstarted zero-spend rows so reverting to an earlier hash can still be queued cleanly;
+                // retain rows with recorded attempts/spend as `skipped` so spend accounting stays exact.
+                ctx.db.run(
+                    "DELETE FROM auto_review_jobs WHERE kind = ? AND object = ? AND state = 'queued' AND attempts = 0 AND actual_micros = 0",
+                    params![c.kind, c.object],
+                )?;
+                ctx.db.run(
+                    "UPDATE auto_review_jobs SET state = 'skipped', updated_at = ? WHERE kind = ? AND object = ? AND state = 'queued'",
+                    params![now, c.kind, c.object],
+                )?;
+            }
+            let id = format!("ARJ-{}", ctx.random_uuid());
+            ctx.db.run(INSERT_JOB, params![id, c.kind, c.object, c.hash, state, now, now])?;
+            existing.entry(c.object.clone().into_boxed_str()).or_default().insert(c.hash.clone().into_boxed_str());
+            match state {
+                "queued" => {
+                    out.queued += 1;
+                    append_audit(ctx, AuditInput {
+                        at: now.clone(), actor: "system:auto-review".into(), op: "auto-review.enqueue", object: c.object, new_state: Some("queued".into()), request_id: request_id.into(),
+                        data: json!({ "job": id, "kind": c.kind, "content_hash": c.hash }), ..Default::default()
+                    })?;
+                }
+                "backlog" => out.backlog += 1,
+                _ => {}
+            }
         }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -624,10 +681,31 @@ pub fn spend(ctx: &Ctx, now: Ms) -> Res<Spend> {
 }
 
 /// Why `per_item` µUSD do not fit: "month-cap" or "day-cap".
+/// Refuses cleanly when the remaining day or month budget cannot cover `per_item` so jobs stay `queued`
+/// instead of being dispatched with a tiny clamped budget that causes terminal `auto-review-failed`.
 pub fn budget_check(ctx: &Ctx, per_item: f64, now: Ms) -> Res<Option<&'static str>> {
     let (l, s) = (limits(ctx), spend(ctx, now)?);
-    let over = |spent: f64, key: &str| spent + per_item > js::number_of(l.get(key)) * M;
-    Ok(if over(s.month_micros, "perMonthUsd") { Some("month-cap") } else if over(s.day_micros, "perDayUsd") { Some("day-cap") } else { None })
+    let cap = |key: &str, default: f64| {
+        let v = js::number_of(l.get(key));
+        if v.is_finite() { v * M } else { default * M }
+    };
+    let month_cap = cap("perMonthUsd", PER_MONTH_USD);
+    let day_cap = cap("perDayUsd", PER_DAY_USD);
+    Ok(if s.month_micros + per_item > month_cap {
+        Some("month-cap")
+    } else if s.day_micros + per_item > day_cap {
+        Some("day-cap")
+    } else {
+        None
+    })
+}
+
+/// The per-item budget when it fits inside the remaining day and month caps, or the cap that cannot fit it.
+fn item_budget(ctx: &Ctx, per_item: f64, now: Ms) -> Res<Result<f64, &'static str>> {
+    match budget_check(ctx, per_item, now)? {
+        Some(refused) => Ok(Err(refused)),
+        None => Ok(Ok(per_item)),
+    }
 }
 
 // ---------------------------------------------------------------- job payload
@@ -1601,30 +1679,33 @@ fn claim_review(ctx: &Ctx, j: &JobRow, per_item: f64, max_in_flight: f64, reader
     }
     let now = ctx.now();
     let at = iso(now);
-    if budget_check(ctx, per_item, now)?.is_some() {
-        return ctx.db.tx(|| {
-            if in_flight_count(ctx)? as f64 >= max_in_flight {
-                return Ok(Claim::Full);
-            }
-            if !ctx.db.exists("SELECT 1 AS x FROM auto_review_jobs WHERE id = ? AND state = 'queued' AND updated_at = ?", [&j.id, &j.updated_at])? {
-                return Ok(Claim::Skip);
-            }
-            match budget_check(ctx, per_item, now)? {
-                Some(refused) => report_budget_refusal(ctx, refused, now, at.clone()),
-                None => Ok(Claim::Skip),
-            }
-        });
-    }
+    let budget = match item_budget(ctx, per_item, now)? {
+        Ok(budget) => budget,
+        Err(_) => {
+            return ctx.db.tx(|| {
+                if in_flight_count(ctx)? as f64 >= max_in_flight {
+                    return Ok(Claim::Full);
+                }
+                if !ctx.db.exists("SELECT 1 AS x FROM auto_review_jobs WHERE id = ? AND state = 'queued' AND updated_at = ?", [&j.id, &j.updated_at])? {
+                    return Ok(Claim::Skip);
+                }
+                match item_budget(ctx, per_item, now)? {
+                    Err(refused) => report_budget_refusal(ctx, refused, now, at.clone()),
+                    Ok(_) => Ok(Claim::Skip),
+                }
+            });
+        }
+    };
     // Issue #118161: build the read-only review payload (neighbour index, file reads, 240 KiB JSON) off the
     // writer lock on a reader connection when one is available so live writes never wait behind payload assembly.
     let built = match reader {
         Some(make_reader) => ctx.db.released(|| {
             let rctx = ctx.app.ctx(make_reader());
-            build_job(&rctx, j, per_item, now)
+            build_job(&rctx, j, budget, now)
         }),
-        None => build_job(ctx, j, per_item, now),
+        None => build_job(ctx, j, budget, now),
     };
-    let payload = match built {
+    let mut payload = match built {
         Ok(p) => p,
         Err(e) => {
             fail_job(ctx, j, &message_of(e)?, "auto-review-failed", None)?;
@@ -1641,12 +1722,16 @@ fn claim_review(ctx: &Ctx, j: &JobRow, per_item: f64, max_in_flight: f64, reader
         if !ctx.db.exists("SELECT 1 AS x FROM auto_review_jobs WHERE id = ? AND state = 'queued' AND updated_at = ?", [&j.id, &j.updated_at])? {
             return Ok(Claim::Skip);
         }
-        if let Some(refused) = budget_check(ctx, per_item, now)? {
-            return report_budget_refusal(ctx, refused, now, at.clone());
+        let budget = match item_budget(ctx, per_item, now)? {
+            Ok(budget) => budget,
+            Err(refused) => return report_budget_refusal(ctx, refused, now, at.clone()),
+        };
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("budget_micros".into(), js::num(budget));
         }
         let claimed = ctx.db.run(
             "UPDATE auto_review_jobs SET state = 'dispatched', attempts = attempts + 1, reserved_micros = ?, day = ?, month = ?, finding_hash = ?, updated_at = ? WHERE id = ? AND state = 'queued'",
-            params![number(per_item), &at[..10], &at[..7], hash, at, j.id],
+            params![number(budget), &at[..10], &at[..7], hash, at, j.id],
         )?;
         Ok(if claimed == 1 { Claim::Claimed { payload, at } } else { Claim::Skip })
     })
@@ -1743,7 +1828,8 @@ pub fn dispatch(ctx: &Ctx, stopped: &dyn Fn() -> bool) -> Res<Dispatched> {
 pub fn dispatch_with_reader(ctx: &Ctx, stopped: &dyn Fn() -> bool, reader: Option<&dyn Fn() -> crate::db::Db>) -> Res<Dispatched> {
     let mut out = Dispatched::default();
     let Some(rt) = runtime(ctx) else { return Ok(out) };
-    let per_item = js::round(js::number_of(limits(ctx).get("perItemUsd")) * M);
+    let per_item_usd = js::number_of(limits(ctx).get("perItemUsd"));
+    let per_item = js::round((if per_item_usd.is_finite() && per_item_usd > 0.0 { per_item_usd } else { PER_ITEM_USD }) * M);
     let max_in_flight = rt.get("maxInFlight").and_then(Value::as_f64).unwrap_or(DEFAULT_MAX_IN_FLIGHT as f64).max(1.0);
     let function = runtime_text(ctx, "functionName").unwrap_or("");
     let jobs = effect_try(due_jobs(ctx, max_in_flight, &mut out.timed_out))?;
@@ -1768,12 +1854,13 @@ pub fn dispatch_with_reader(ctx: &Ctx, stopped: &dyn Fn() -> bool, reader: Optio
             Claim::Claimed { payload, at } => (payload, at),
         };
         let model = payload["model"].clone();
+        let reserved = payload["budget_micros"].as_f64().unwrap_or(per_item);
         let (kind, message) = match ctx.try_call("autoReview", "invoke", &[function.into(), payload])? {
             Ok(_) => {
                 // Audit failure is not a transport rejection. The reviewer may already be running.
                 effect_try(append_audit(ctx, AuditInput {
                     at, actor: "system:auto-review".into(), op: "auto-review.dispatch", object: j.object.clone(), prior_state: Some("queued".into()), new_state: Some("dispatched".into()),
-                    request_id: "auto-review".into(), data: json!({ "job": j.id, "reserved_micros": js::num(per_item), "model": model }), ..Default::default()
+                    request_id: "auto-review".into(), data: json!({ "job": j.id, "reserved_micros": js::num(reserved), "model": model }), ..Default::default()
                 }))?;
                 out.dispatched.push(j.id);
                 continue;
@@ -1788,10 +1875,15 @@ pub fn dispatch_with_reader(ctx: &Ctx, stopped: &dyn Fn() -> bool, reader: Optio
         // result or the normal 20-minute expiry. Never overwrite a result received during invoke.
         if kind != FailureKind::Uncertain {
             effect_try(ctx.db.tx(|| {
+                let superseded = kind == FailureKind::Transient && ctx.db.exists(
+                    "SELECT 1 AS x FROM auto_review_jobs WHERE kind = ? AND object = ? AND state = 'queued' AND id != ?",
+                    [&j.kind, &j.object, &j.id],
+                )?;
+                let next_state = if superseded { "skipped" } else { "queued" };
                 let released = ctx.db.run(
-                    "UPDATE auto_review_jobs SET state = 'queued', attempts = CASE WHEN ? = 'transient' AND attempts > 0 THEN attempts - 1 ELSE attempts END, reserved_micros = 0, day = ?, month = ?, error = ?, updated_at = ?
+                    "UPDATE auto_review_jobs SET state = ?, attempts = CASE WHEN ? = 'transient' AND attempts > 0 THEN attempts - 1 ELSE attempts END, reserved_micros = 0, day = ?, month = ?, error = ?, updated_at = ?
               WHERE id = ? AND state = 'dispatched' AND updated_at = ?",
-                    params![kind.text(), j.day, j.month, message, at, j.id, at],
+                    params![next_state, kind.text(), j.day, j.month, message, at, j.id, at],
                 )?;
                 if released > 0 && kind == FailureKind::Rejected {
                     fail_job(ctx, &JobRow { updated_at: at.clone(), ..j.clone() }, &format!("invoke rejected: {message}"), "auto-review-failed", Some(0.0))?;
@@ -1835,19 +1927,24 @@ fn retry_timed_out_job(ctx: &Ctx, j: &JobRow) -> Res<bool> {
     let booked = if j.state == "dispatched" { j.reserved_micros } else { 0.0 };
     let attempts = j.attempts.max(1);
     let retried = ctx.db.tx(|| {
+        let superseded = ctx.db.exists(
+            "SELECT 1 AS x FROM auto_review_jobs WHERE kind = ? AND object = ? AND state = 'queued' AND id != ?",
+            [&j.kind, &j.object, &j.id],
+        )?;
+        let next_state = if superseded { "skipped" } else { "queued" };
         let updated = ctx.db.run(
-            "UPDATE auto_review_jobs SET state = 'queued', attempts = ?, reserved_micros = 0, actual_micros = actual_micros + ?, error = ?, updated_at = ?
+            "UPDATE auto_review_jobs SET state = ?, attempts = ?, reserved_micros = 0, actual_micros = actual_micros + ?, error = ?, updated_at = ?
           WHERE id = ? AND state = 'dispatched' AND updated_at = ?",
-            params![attempts, number(booked), "no result before the dispatch timeout", now, j.id, j.updated_at],
+            params![next_state, attempts, number(booked), "no result before the dispatch timeout", now, j.id, j.updated_at],
         )?;
         if updated == 0 {
             return Ok(false);
         }
         append_audit(ctx, AuditInput {
-            at: now, actor: "system:auto-review".into(), op: "auto-review.retry", object: j.object.clone(), prior_state: Some("dispatched".into()), new_state: Some("queued".into()),
+            at: now, actor: "system:auto-review".into(), op: "auto-review.retry", object: j.object.clone(), prior_state: Some("dispatched".into()), new_state: Some(next_state.into()),
             reason: Some("dispatch-timeout".into()), request_id: "auto-review".into(), data: json!({ "job": j.id, "attempt": attempts, "booked_micros": js::num(booked) }),
         })?;
-        Ok(true)
+        Ok(!superseded)
     })?;
     if retried {
         log(ctx, "auto-review-timeout-retry", &json!({ "job": j.id, "object": j.object, "attempt": attempts }));
@@ -2103,9 +2200,13 @@ pub fn retry_failed(ctx: &Ctx, object: Option<&str>, dry_run: bool, actor: &str,
 /// `env` is the process environment of the caller: the shrincs-admin CLI builds a context without the
 /// dispatcher runtime, so it reports the configuration the API service would start with (same api.env).
 pub fn auto_review_status(ctx: &Ctx, env: Option<Env>) -> Res<Value> {
-    let cfg = match runtime(ctx) {
-        Some(_) => Some((model(ctx).to_owned(), runtime_text(ctx, "functionName").map(str::to_owned))),
-        None => env.and_then(auto_review_enabled).map(|s| (s.model, Some(s.function_name))),
+    let (cfg, limits_usd) = match runtime(ctx) {
+        Some(_) => (Some((model(ctx).to_owned(), runtime_text(ctx, "functionName").map(str::to_owned))), limits(ctx)),
+        None => {
+            let s = env.and_then(auto_review_enabled);
+            let lim = s.as_ref().map_or_else(|| env.map_or_else(|| limits(ctx), |e| limits_from_env(e).to_json()), |s| s.limits.to_json());
+            (s.map(|s| (s.model, Some(s.function_name))), lim)
+        }
     };
     let states = ctx.db.all::<(String, i64)>("SELECT state, COUNT(*) AS n FROM auto_review_jobs GROUP BY state ORDER BY state", [])?;
     let unconfirmed = ctx.db.all::<DesignationRow>("SELECT * FROM designations WHERE confirmed_by IS NULL ORDER BY object", [])?;
@@ -2120,7 +2221,7 @@ pub fn auto_review_status(ctx: &Ctx, env: Option<Env>) -> Res<Value> {
     let s = spend(ctx, ctx.now())?;
     Ok(json!({
         "enabled": cfg.is_some(), "model": cfg.as_ref().map(|c| &c.0), "function_name": cfg.as_ref().map(|c| &c.1), "jobs": states.into_iter().map(|(s, n)| (s, n.into())).collect::<Object>(),
-        "spend_usd": { "day": js::num(s.day_micros / M), "month": js::num(s.month_micros / M) }, "limits_usd": limits(ctx), "provisional": provisional, "advisory": advisory,
+        "spend_usd": { "day": js::num(s.day_micros / M), "month": js::num(s.month_micros / M) }, "limits_usd": limits_usd, "provisional": provisional, "advisory": advisory,
     }))
 }
 
@@ -2187,7 +2288,11 @@ mod tests {
     impl Host for FixedClock {
         fn now(&self) -> Ms { 1_797_400_000_000 }
         fn random(&self) -> f64 { 0.0 }
-        fn random_bytes(&self, n: usize) -> Vec<u8> { vec![0x42; n] }
+        fn random_bytes(&self, n: usize) -> Vec<u8> {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let i = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            i.to_be_bytes().into_iter().cycle().take(n).collect()
+        }
     }
     struct NoOutbound;
     impl Outbound for NoOutbound {
@@ -2199,6 +2304,10 @@ mod tests {
     }
 
     fn test_ctx_with_repo(repo: RepoContent) -> (Arc<App>, crate::db::Shared, Ctx) {
+        test_ctx_with_flags(repo, Flags::default(), Box::new(NoOutbound))
+    }
+
+    fn test_ctx_with_flags(repo: RepoContent, flags: Flags, outbound: Box<dyn Outbound>) -> (Arc<App>, crate::db::Shared, Ctx) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let content = Content {
             policy: loader::load_policy(root).unwrap().into(),
@@ -2207,12 +2316,160 @@ mod tests {
             repo_root: root.to_string_lossy().into_owned().into(),
         };
         let app = Arc::new(App::new(
-            Box::new(FixedClock), Box::new(NoOutbound), Box::new(DiskLoader),
-            ApiConfig::default(), ApiSecrets::default(), Flags::default(), content,
+            Box::new(FixedClock), outbound, Box::new(DiskLoader),
+            ApiConfig::default(), ApiSecrets::default(), flags, content,
         ));
         let db = open_db(None).unwrap();
         let ctx = app.ctx(Db::hold(&db));
         (app, db, ctx)
+    }
+
+    struct RecordingOutbound(Arc<Mutex<Vec<Value>>>);
+    impl Outbound for RecordingOutbound {
+        fn call(&self, dep: &str, function: &str, args: &[Value]) -> Result<Value, CallError> {
+            if dep == "autoReview" && function == "invoke" {
+                self.0.lock().push(args[1].clone());
+            }
+            Ok(Value::Null)
+        }
+    }
+
+    fn simple_repo(body: &str) -> RepoContent {
+        let finding = FindingBundle {
+            dir: "findings/FND-000010".into(),
+            finding: make_record("FND-000010", json!({
+                "id": "FND-000010", "authors": [10], "title": "Nonce reuse in WOTS+TW signing path",
+                "claim": "Repeated tweak index causes WOTS+TW forgery in signing path.",
+                "claimed_severity": "high", "created": "2026-12-15T00:00:00Z",
+                "targets": ["COD-libshrincs-sign"],
+            }), body),
+            reviews: vec![],
+            decisions: vec![],
+            withdrawal: None,
+            evidence: vec![],
+        };
+        RepoContent { findings: vec![finding], ..Default::default() }
+    }
+
+    #[test]
+    fn caps_default_and_env_overrides_are_positive_finite() {
+        assert_eq!((PER_ITEM_USD, PER_DAY_USD, PER_MONTH_USD), (2.0, 30.0, 800.0));
+        let vars: HashMap<&str, &str> = [
+            ("AUTO_REVIEW_FUNCTION_NAME", "reviewer"),
+            ("AUTO_REVIEW_ITEM_CAP_USD", "1.5"),
+            ("AUTO_REVIEW_DAILY_CAP_USD", " 12.5 "),
+            ("AUTO_REVIEW_MONTHLY_CAP_USD", "500"),
+        ].into_iter().collect();
+        let env = |k: &str| vars.get(k).map(|v| (*v).to_owned());
+        let s = auto_review_enabled(&env).unwrap();
+        assert_eq!((s.function_name.as_str(), s.model.as_str()), ("reviewer", DEFAULT_AUTO_REVIEW_MODEL));
+        assert_eq!(s.limits, AutoReviewLimits { per_item_usd: 1.5, per_day_usd: 12.5, per_month_usd: 500.0 });
+        for bad in ["", "  ", "private-value", "NaN", "inf", "Infinity", "-Infinity", "0", "-1", "1e-10", "1e305", "1e309"] {
+            let vars: HashMap<&str, &str> = [
+                ("AUTO_REVIEW_FUNCTION_NAME", "reviewer"),
+                ("AUTO_REVIEW_ITEM_CAP_USD", bad),
+                ("AUTO_REVIEW_DAILY_CAP_USD", bad),
+                ("AUTO_REVIEW_MONTHLY_CAP_USD", bad),
+            ].into_iter().collect();
+            let env = |k: &str| vars.get(k).map(|v| (*v).to_owned());
+            let s = auto_review_enabled(&env).unwrap();
+            assert_eq!(s.limits, AutoReviewLimits::default(), "{bad:?}");
+        }
+    }
+
+    fn node_repo(body: &str) -> RepoContent {
+        RepoContent {
+            nodes: vec![Arc::new(RecordFile {
+                path: "graph/spec/SPEC-000001.md".into(),
+                data: json!({ "id": "SPEC-000001", "authors": [10], "title": "Spec node", "kind": "spec" }),
+                body: body.to_owned(),
+            })],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn enqueue_from_import_supersedes_older_queued_jobs_for_same_object() {
+        let base_flags = Flags { auto_review: Some(json!({ "functionName": "reviewer", "model": "m" })), ..Default::default() };
+        let (_app, _db, ctx) = test_ctx_with_flags(node_repo("body one"), base_flags, Box::new(NoOutbound));
+        let first_hash = hash_record(&ctx.repo.as_ref().unwrap().nodes[0]);
+        // An existing row makes the next import queue instead of recording backlog.
+        ctx.db.run(
+            "INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, created_at, updated_at) VALUES ('ARJ-seed', 'object', 'SPEC-999999', 'seed', 'done', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        ).unwrap();
+        let repo = ctx.repo.clone().unwrap();
+        let e1 = enqueue_from_import(&ctx, &repo, "req-1").unwrap();
+        assert_eq!((e1.queued, e1.backlog), (1, 0));
+        let second = node_repo("body two");
+        let e2 = enqueue_from_import(&ctx, &second, "req-2").unwrap();
+        assert_eq!((e2.queued, e2.backlog), (1, 0));
+        // Unstarted zero-spend row was removed cleanly so reverting to `first_hash` can be queued again.
+        let rows = ctx.db.all::<(String, String)>("SELECT content_hash, state FROM auto_review_jobs WHERE object = 'SPEC-000001' ORDER BY rowid", []).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "queued");
+        assert_ne!(rows[0].0, first_hash);
+
+        // Reverting back to `first_hash` queues cleanly without UNIQUE collision.
+        let e3 = enqueue_from_import(&ctx, &repo, "req-3").unwrap();
+        assert_eq!((e3.queued, e3.backlog), (1, 0));
+        let rows = ctx.db.all::<(String, String)>("SELECT content_hash, state FROM auto_review_jobs WHERE object = 'SPEC-000001' ORDER BY rowid", []).unwrap();
+        assert_eq!(rows, vec![(first_hash.clone(), "queued".into())]);
+
+        // A retried queued row with recorded spend is kept as `skipped` (not deleted) so spend accounting stays exact.
+        ctx.db.run("UPDATE auto_review_jobs SET attempts = 1, actual_micros = 50000 WHERE object = 'SPEC-000001'", []).unwrap();
+        let e4 = enqueue_from_import(&ctx, &second, "req-4").unwrap();
+        assert_eq!((e4.queued, e4.backlog), (1, 0));
+        let rows = ctx.db.all::<(String, String)>("SELECT content_hash, state FROM auto_review_jobs WHERE object = 'SPEC-000001' ORDER BY rowid", []).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], (first_hash, "skipped".into()));
+        assert_eq!(rows[1].1, "queued");
+    }
+
+    #[test]
+    fn dispatch_refuses_when_remaining_day_or_month_cap_cannot_fit_per_item() {
+        let limits = json!({ "perItemUsd": 2.0, "perDayUsd": 30.0, "perMonthUsd": 800.0 });
+        let flags = Flags { auto_review: Some(json!({ "functionName": "reviewer", "model": "m", "limits": limits })), ..Default::default() };
+        for (spent_micros, spent_day_offset, expected_refusal) in [
+            (29_500_000.0, 0, Some("day-cap")),    // $29.50 spent today of $30/day -> $0.50 left < $2/item -> refuse & keep queued
+            (799_000_000.0, 1, Some("month-cap")), // $799 spent this month of $800/month -> $1 left < $2/item -> refuse & keep queued
+            (28_000_000.0, 0, None),               // $28.00 spent today -> $2.00 left fits per_item -> dispatch
+        ] {
+            let invocations = Arc::new(Mutex::new(Vec::new()));
+            let (_app, _db, ctx) = test_ctx_with_flags(
+                simple_repo("body"),
+                flags.clone(),
+                Box::new(RecordingOutbound(invocations.clone())),
+            );
+            let now = ctx.now();
+            let day = js::utc_day(now);
+            let month = day[..7].to_owned();
+            let spent_day = if spent_day_offset == 0 { day.clone() } else { "1999-01-01".into() };
+            ctx.db.run(
+                "INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, actual_micros, day, month, created_at, updated_at) VALUES ('ARJ-spent', 'finding', 'FND-000001', 's', 'done', ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![number(spent_micros), spent_day, month],
+            ).unwrap();
+            let hash = finding_content_hash(&ctx.repo.as_ref().unwrap().findings[0]);
+            ctx.db.run(
+                "INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, created_at, updated_at) VALUES ('ARJ-target', 'finding', 'FND-000010', ?, 'queued', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [&hash],
+            ).unwrap();
+            let out = dispatch(&ctx, &|| false).unwrap();
+            assert_eq!(out.refused, expected_refusal);
+            let invoked = invocations.lock();
+            if expected_refusal.is_some() {
+                assert!(out.dispatched.is_empty());
+                assert!(invoked.is_empty());
+                let state: String = ctx.db.get("SELECT state FROM auto_review_jobs WHERE id = 'ARJ-target'", []).unwrap().unwrap();
+                assert_eq!(state, "queued");
+            } else {
+                assert_eq!(out.dispatched, vec!["ARJ-target".to_owned()]);
+                assert_eq!(invoked.len(), 1);
+                assert_eq!(invoked[0]["budget_micros"].as_f64(), Some(2_000_000.0));
+                let reserved: f64 = ctx.db.get("SELECT reserved_micros FROM auto_review_jobs WHERE id = 'ARJ-target'", []).unwrap().unwrap();
+                assert_eq!(reserved, 2_000_000.0);
+            }
+        }
     }
 
     #[test]

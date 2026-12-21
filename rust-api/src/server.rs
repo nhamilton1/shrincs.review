@@ -760,7 +760,7 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
         let content = Content { policy: policy.into(), governance: governance.into(), repo: None, repo_root: root.to_string_lossy().into() };
         let host = System { fixed_now: s.fixed_now };
         let flags = Flags {
-            auto_review: s.auto_review.as_ref().map(|r| json!({ "functionName": r.function, "model": r.model, "maxInFlight": js::num(r.max_in_flight), "onResult": true, "scheduleResettle": true })),
+            auto_review: s.auto_review.as_ref().map(|r| json!({ "functionName": r.function, "model": r.model, "limits": r.limits.to_json(), "maxInFlight": js::num(r.max_in_flight), "onResult": true, "scheduleResettle": true })),
             auto_review_gate: false, issue_filer: outbound.issue_filer.is_some(), issue_filer_searches_labels: true, issue_filer_absence: s.issue_filer_absence.map(str::to_owned),
             content_sync: syncs, pull_reader: outbound.pull_reader.is_some(), started_at: js::iso(host.now()),
         };
