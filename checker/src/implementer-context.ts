@@ -28,14 +28,19 @@ function reviewsOf(repo: RepoContent): RecordFile<ReviewFrontMatter>[] {
 }
 
 /** Rule `review.implementer-context`. */
-export function checkImplementerContext(repo: RepoContent, index?: ImplementerContextIndex): Issue[] {
+export function checkImplementerContext(
+  repo: RepoContent,
+  index?: ImplementerContextIndex,
+  onlyPaths?: ReadonlySet<string>,
+): Issue[] {
+  if (!index) return [];
   const out: Issue[] = [];
   for (const r of reviewsOf(repo)) {
+    if (onlyPaths && !onlyPaths.has(r.path)) continue;
     const d = r.data;
     // A malformed field (e.g. a string) is the schema rule's to report; it must not crash validate (issue 1181).
     const entries: unknown[] = Array.isArray(d.implementer_context) ? d.implementer_context : [];
     const listed = new Set(entries.flatMap((a) => (a !== null && typeof a === "object" && typeof (a as { id?: unknown }).id === "string" ? [(a as { id: string }).id] : [])));
-    if (!index) continue;
     const subject = String(d.subject ?? "").split("#")[0] as string;
     const known = new Set((index[subject] ?? []).map((x) => x.id));
     for (const id of listed) {

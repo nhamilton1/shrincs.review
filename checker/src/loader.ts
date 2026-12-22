@@ -305,28 +305,105 @@ export function loadGovernance(root: string, issues?: Issue[], files = diskCheck
   return parseGovernance(governancePaths(root), (path) => effectiveFiles.exists(path) ? effectiveFiles.read(path) : undefined, issues);
 }
 
+/** Optional base-bundle reuse for ephemeral overlays: unchanged files come from the base snapshot, only changed files are parsed. */
+export interface FindingBundleReuse {
+  base?: FindingBundle;
+  /** Repo-relative paths added, modified, or deleted in this delta. */
+  changed: ReadonlySet<string>;
+}
+
+/** Load one finding bundle (`findings/<findingDirName>`); used by `loadFindings` and incremental `RepoSnapshot` patches. */
+export function loadSingleFindingBundle(
+  root: string,
+  findingDirName: string,
+  files: RecordCheckout,
+  issues?: Issue[],
+  cache?: RecordCache,
+  onRecord?: OnRecordHook,
+  reuse?: FindingBundleReuse,
+): FindingBundle | undefined {
+  const dir = join(root, "findings", findingDirName);
+  const dirRel = repoPath(root, dir);
+  const findingPath = join(dir, "finding.md");
+  if (!files.exists(findingPath)) return undefined;
+  const findingRel = `${dirRel}/finding.md`;
+  let findingRec: RecordFile<FindingFrontMatter> | undefined;
+  if (reuse?.base && !reuse.changed.has(findingRel)) findingRec = reuse.base.finding;
+  else findingRec = tryRead<FindingFrontMatter>(root, findingPath, issues, cache, onRecord, "finding", files)[0];
+  if (!findingRec) return undefined;
+  const indexByPath = <F>(list: readonly RecordFile<F>[]) => {
+    const m = new Map<string, RecordFile<F>>();
+    for (const r of list) m.set(r.path, r);
+    return m;
+  };
+  const baseReviews = reuse?.base ? indexByPath(reuse.base.reviews) : undefined;
+  const baseDecisions = reuse?.base ? indexByPath(reuse.base.decisions) : undefined;
+  const readSub = <F>(sub: string, re: RegExp, kind: RecordKind, baseMap?: Map<string, RecordFile<F>>): RecordFile<F>[] => {
+    const out: RecordFile<F>[] = [];
+    for (const abs of files.walk(join(dir, sub), nameMatches(re))) {
+      const rel = repoPath(root, abs);
+      if (baseMap && reuse && !reuse.changed.has(rel)) {
+        const kept = baseMap.get(rel);
+        if (kept) {
+          out.push(kept);
+          continue;
+        }
+      }
+      out.push(...tryRead<F>(root, abs, issues, cache, onRecord, kind, files));
+    }
+    return out;
+  };
+  const reviews = readSub<ReviewFrontMatter>("reviews", /^REV-\d+\.md$/, "review", baseReviews);
+  const decisions = readSub<DecisionFrontMatter>("decisions", /^DEC-\d+\.md$/, "decision", baseDecisions);
+  const withdrawalPath = join(dir, "withdrawal.md");
+  let withdrawal: RecordFile<WithdrawalFrontMatter> | undefined;
+  if (files.exists(withdrawalPath)) {
+    const withdrawalRel = `${dirRel}/withdrawal.md`;
+    if (reuse?.base && !reuse.changed.has(withdrawalRel) && reuse.base.withdrawal) withdrawal = reuse.base.withdrawal;
+    else withdrawal = tryRead<WithdrawalFrontMatter>(root, withdrawalPath, issues, cache, onRecord, "withdrawal", files)[0];
+  }
+  const evidence = files.walk(join(dir, "evidence"), () => true).map((p) => repoPath(root, p));
+  let witnessRaw: string | undefined;
+  let witnessReadError: string | undefined;
+  const witnessRel = `${dirRel}/evidence/witness.json`;
+  if (evidence.includes(witnessRel)) {
+    const absWitness = join(root, witnessRel);
+    if (files.exists(absWitness)) {
+      try {
+        witnessRaw = files.read(absWitness);
+      } catch (e) {
+        witnessReadError = (e as Error).message;
+      }
+    }
+  }
+  const bundle: FindingBundle = {
+    dir: dirRel,
+    finding: findingRec,
+    reviews,
+    decisions,
+    withdrawal,
+    evidence,
+  };
+  // Keep witness payload non-enumerable so JSON.stringify(bundle) stays byte-identical
+  // to rust-api/src/checker's FindingBundle serialization (rust-api/tests/rules/content.ts).
+  if (witnessRaw !== undefined) {
+    Object.defineProperty(bundle, "witnessRaw", { value: witnessRaw, enumerable: false, configurable: true });
+  }
+  if (witnessReadError !== undefined) {
+    Object.defineProperty(bundle, "witnessReadError", { value: witnessReadError, enumerable: false, configurable: true });
+  }
+  return bundle;
+}
+
 export function loadFindings(root: string, issues?: Issue[], cache?: RecordCache, onRecord?: OnRecordHook, files = diskCheckout): FindingBundle[] {
   const effectiveFiles = files === diskCheckout ? diskCheckoutFor(root) : files;
-  const records = recordReader(root, effectiveFiles, issues, cache, onRecord);
   const base = join(root, "findings");
   if (!effectiveFiles.exists(base)) return [];
   const out: FindingBundle[] = [];
   for (const name of effectiveFiles.list(base).sort()) {
     if (!/^FND-\d{6,}$/.test(name)) continue;
-    const dir = join(base, name);
-    const findingPath = join(dir, "finding.md");
-    if (!effectiveFiles.exists(findingPath)) continue;
-    const withdrawalPath = join(dir, "withdrawal.md");
-    const findingRec = tryRead<FindingFrontMatter>(root, findingPath, issues, cache, onRecord, "finding", effectiveFiles)[0];
-    if (!findingRec) continue;
-    out.push({
-      dir: repoPath(root, dir),
-      finding: findingRec,
-      reviews: records<ReviewFrontMatter>(relative(root, join(dir, "reviews")), /^REV-\d+\.md$/, "review"),
-      decisions: records<DecisionFrontMatter>(relative(root, join(dir, "decisions")), /^DEC-\d+\.md$/, "decision"),
-      withdrawal: effectiveFiles.exists(withdrawalPath) ? tryRead<WithdrawalFrontMatter>(root, withdrawalPath, issues, cache, onRecord, "withdrawal", effectiveFiles)[0] : undefined,
-      evidence: effectiveFiles.walk(join(dir, "evidence"), () => true).map((p) => repoPath(root, p)),
-    });
+    const bundle = loadSingleFindingBundle(root, name, effectiveFiles, issues, cache, onRecord);
+    if (bundle) out.push(bundle);
   }
   return out;
 }

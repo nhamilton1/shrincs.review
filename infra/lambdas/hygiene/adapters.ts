@@ -14,12 +14,19 @@ import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import type { Designation } from "../../../checker/src/auto-review.ts";
-import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
+import { loadGovernance, loadRepo, type RecordCheckout } from "../../../checker/src/loader.ts";
 import { loadPolicy, type Policy } from "../../../checker/src/policy.ts";
 import { validateContent } from "../../../checker/src/validate.ts";
-import { FOLLOW_UP_TREE_RULES } from "../../../checker/src/follow-ups.ts";
+import { FOLLOW_UP_TREE_RULES, followUpPolicyKeyFor } from "../../../checker/src/follow-ups.ts";
 import { LeanRecordCache } from "../../../checker/src/lean-records.ts";
 import type { RecordCache } from "../../../checker/src/record-cache.ts";
+import { buildRepoSnapshot, patchRepoSnapshot, type RepoSnapshot } from "../../../checker/src/repo-snapshot.ts";
+import {
+  advanceBaseValidationIndex,
+  buildBaseValidationIndex,
+  linkTypesKey,
+  type BaseValidationIndex,
+} from "../../../checker/src/base-validation-index.ts";
 import { err, type Issue } from "../../../checker/src/issues.ts";
 import type { GovernanceRoster, Tier } from "../../../checker/src/model.ts";
 import type { CommitInput, PrFile } from "../../../checker/src/pr.ts";
@@ -31,6 +38,7 @@ import { extractTarGz, safeRelative, type TarLimits, type TarPathFilter } from "
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { GithubPort, PrDetails, TaskApiPort } from "./handler.ts";
 import { ArchiveCheckout, OverlayArchiveCheckout } from "./archive-checkout.ts";
+import { advanceBaseCheckoutEffect } from "./base-archive-advance.ts";
 import { queuedHead } from "./queue-head.ts";
 
 /** Label namespaces the App may add or remove (01 §7.4). `triage:` is the orchestrator's, `gate:` maintainers'. */
@@ -794,9 +802,35 @@ export function designationsKey(designations?: ReadonlyMap<string, Designation>)
  * next invocation retries. Replacing the entry or closing removes any scratch root and prevents late in-flight
  * loads from repopulating the closed cache.
  */
+export interface BaseArchiveView {
+  readonly checkout: ArchiveCheckout;
+  readonly snapshot?: RepoSnapshot;
+  readonly baseIndex?: BaseValidationIndex;
+  /**
+   * Paths that differ between `baseIndex`'s tree and `checkout`/`snapshot` (set on ephemeral `behind` views so the
+   * warm `baseIndex` is reused read-only without mutating its append-only follow-up arrays).
+   */
+  readonly baseIndexDeltaPaths?: ReadonlySet<string>;
+}
+
+export interface BaseArchiveLoadOptions {
+  /** Trusted policy used to lazily build and incrementally advance `BaseValidationIndex` on the base tree. */
+  readonly policy?: Policy;
+  /** Parsed-record cache used only for base-tree loads/advances (serialized under the write mutex). */
+  readonly records?: RecordCache;
+}
+
+interface BaseArchiveEntry {
+  sha: string;
+  checkout: ArchiveCheckout;
+  snapshot?: RepoSnapshot;
+  baseIndex?: BaseValidationIndex;
+}
+
 export class BaseArchiveCache {
-  private entry: { sha: string; checkout: ArchiveCheckout } | undefined;
-  private readonly inFlight = new Map<string, Promise<ArchiveCheckout>>();
+  private entry: BaseArchiveEntry | undefined;
+  private readonly inFlight = new Map<string, Promise<BaseArchiveView>>();
+  private writeQueue: Promise<void> = Promise.resolve();
   private closed = false;
 
   /** The cached base checkout SHA, when one is loaded. */
@@ -809,13 +843,62 @@ export class BaseArchiveCache {
     return this.entry?.checkout.root;
   }
 
-  loadEffect(trees: HeadTrees, sha: string): Effect.Effect<ArchiveCheckout, unknown> {
-    if (this.entry?.sha === sha) return Effect.succeed(this.entry.checkout);
+  /** Read-only view of the warm base entry for ephemeral advance paths (e.g. merge groups). Never mutates the cache. */
+  current(): { sha: string; checkout: ArchiveCheckout; snapshot?: RepoSnapshot; baseIndex?: BaseValidationIndex } | undefined {
+    const e = this.entry;
+    return e ? { sha: e.sha, checkout: e.checkout, snapshot: e.snapshot, baseIndex: e.baseIndex } : undefined;
+  }
+
+  /** Serialize all cache mutations (`advance` / full load) while exact hits stay lock-free. */
+  private serialize<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.writeQueue.then(task, task);
+    this.writeQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private view(entry: BaseArchiveEntry): BaseArchiveView {
+    return { checkout: entry.checkout, snapshot: entry.snapshot, baseIndex: entry.baseIndex };
+  }
+
+  private matchesPolicy(index: BaseValidationIndex, policy: Policy): boolean {
+    return index.linkTypesKey === linkTypesKey(policy) && index.followUpPolicyKey === followUpPolicyKeyFor(policy);
+  }
+
+  private ensurePrepared(entry: BaseArchiveEntry, opts: BaseArchiveLoadOptions): void {
+    if (!opts.policy) return;
+    if (!entry.snapshot) entry.snapshot = buildRepoSnapshot(entry.checkout.root, entry.checkout, opts.records);
+    const snapshot = entry.snapshot;
+    if (!entry.baseIndex || !this.matchesPolicy(entry.baseIndex, opts.policy)) {
+      entry.baseIndex = buildBaseValidationIndex(snapshot.repo, opts.policy);
+    }
+  }
+
+  loadEffect(
+    trees: HeadTrees,
+    sha: string,
+    gh?: GitHubClient,
+    opts: BaseArchiveLoadOptions = {},
+  ): Effect.Effect<BaseArchiveView, unknown> {
+    const hit = this.entry;
+    if (
+      hit?.sha === sha
+      && (!opts.policy || (hit.snapshot !== undefined && hit.baseIndex !== undefined && this.matchesPolicy(hit.baseIndex, opts.policy)))
+    ) {
+      return Effect.succeed(this.view(hit));
+    }
     const existing = this.inFlight.get(sha);
     if (existing) {
-      return Effect.tryPromise({ try: () => existing, catch: (e) => e });
+      return Effect.tryPromise({
+        try: async () => {
+          const view = await existing;
+          if (!opts.policy) return view;
+          if (view.snapshot && view.baseIndex && this.matchesPolicy(view.baseIndex, opts.policy)) return view;
+          return this.load(trees, sha, gh, opts);
+        },
+        catch: (e) => e,
+      });
     }
-    const promise = this.load(trees, sha);
+    const promise = this.load(trees, sha, gh, opts);
     this.inFlight.set(sha, promise);
     const clear = () => {
       if (this.inFlight.get(sha) === promise) this.inFlight.delete(sha);
@@ -824,16 +907,110 @@ export class BaseArchiveCache {
     return Effect.tryPromise({ try: () => promise, catch: (e) => e });
   }
 
-  private async load(trees: HeadTrees, sha: string): Promise<ArchiveCheckout> {
-    const checkout = await Effect.runPromise(trees.loadBaseCheckoutEffect(sha));
-    if (!checkout.source || this.closed) {
-      rmSync(checkout.root, { recursive: true, force: true });
-      return checkout;
-    }
-    const previous = this.entry;
-    this.entry = { sha, checkout };
-    if (previous && previous.checkout !== checkout) rmSync(previous.checkout.root, { recursive: true, force: true });
-    return checkout;
+  private async load(
+    trees: HeadTrees,
+    sha: string,
+    gh: GitHubClient | undefined,
+    opts: BaseArchiveLoadOptions,
+  ): Promise<BaseArchiveView> {
+    return this.serialize(async () => {
+      const exact = this.entry;
+      if (exact?.sha === sha) {
+        if (opts.policy) this.ensurePrepared(exact, opts);
+        return this.view(exact);
+      }
+      const previous = this.entry;
+      if (gh && previous && previous.checkout.source) {
+        if (opts.policy) this.ensurePrepared(previous, opts);
+        const advanced = await Effect.runPromise(advanceBaseCheckoutEffect(gh, previous.sha, previous.checkout, sha, {
+          shouldKeepPath: shouldKeepValidationPath,
+          isRateLimitError: isGitHubRateLimitError,
+          times: trees.times,
+        }));
+        if (advanced) {
+          const times = trees.times;
+          const advanceAdded = new Set(advanced.delta.addedOrModified.keys());
+          const advanceDeleted = advanced.delta.deleted;
+          const emptyDelta = advanceAdded.size === 0 && advanceDeleted.size === 0;
+          if (!advanced.commitAsBase) times?.count("base_archive_behind");
+          else if (advanced.checkout === previous.checkout && emptyDelta) times?.count("base_archive_identical");
+          else times?.count("base_archive_advance");
+          if (!advanced.commitAsBase) {
+            // Ephemeral behind-base view: never pass `opts.records` (prevents spool/cache pollution) and never call
+            // `advanceBaseValidationIndex` (prevents mutating warm follow-up arrays). Reuse `previous.baseIndex`
+            // read-only by carrying `baseIndexDeltaPaths` into scoped validation.
+            const nextSnapshot = previous.snapshot
+              ? (emptyDelta
+                ? previous.snapshot
+                : patchRepoSnapshot(previous.snapshot, advanced.checkout, {
+                    addedOrModified: advanceAdded,
+                    deleted: advanceDeleted,
+                  }))
+              : undefined;
+            const reusableIndex = previous.baseIndex && (!opts.policy || this.matchesPolicy(previous.baseIndex, opts.policy))
+              ? previous.baseIndex
+              : undefined;
+            return {
+              checkout: advanced.checkout,
+              snapshot: nextSnapshot,
+              baseIndex: reusableIndex,
+              ...(reusableIndex && !emptyDelta ? { baseIndexDeltaPaths: new Set<string>([...advanceAdded, ...advanceDeleted]) } : {}),
+            };
+          }
+          const nextSnapshot = previous.snapshot
+            ? (emptyDelta
+              ? previous.snapshot
+              : patchRepoSnapshot(previous.snapshot, advanced.checkout, {
+                  addedOrModified: advanceAdded,
+                  deleted: advanceDeleted,
+                }, {
+                  cache: opts.records,
+                  evictDeletedFromCache: true,
+                }))
+            : undefined;
+          let nextIndex: BaseValidationIndex | undefined;
+          if (emptyDelta && previous.baseIndex && (!opts.policy || this.matchesPolicy(previous.baseIndex, opts.policy))) {
+            nextIndex = previous.baseIndex;
+          } else if (previous.baseIndex && previous.snapshot && nextSnapshot && opts.policy) {
+            nextIndex = advanceBaseValidationIndex(
+              previous.baseIndex,
+              previous.snapshot.repo,
+              nextSnapshot.repo,
+              { addedOrModified: advanceAdded, deleted: advanceDeleted },
+              opts.policy,
+            );
+          }
+          if (!this.closed) {
+            const nextEntry: BaseArchiveEntry = { sha, checkout: advanced.checkout, snapshot: nextSnapshot, baseIndex: nextIndex };
+            if (opts.policy) this.ensurePrepared(nextEntry, opts);
+            this.entry = nextEntry;
+            return this.view(nextEntry);
+          }
+          return { checkout: advanced.checkout, snapshot: nextSnapshot, baseIndex: nextIndex };
+        }
+        if (this.closed) return this.view(previous);
+      }
+      const checkout = await Effect.runPromise(trees.loadBaseCheckoutEffect(sha));
+      if (!checkout.source || this.closed) {
+        rmSync(checkout.root, { recursive: true, force: true });
+        return { checkout };
+      }
+      checkout.seal();
+      const entry: BaseArchiveEntry = { sha, checkout };
+      try {
+        if (opts.policy) this.ensurePrepared(entry, opts);
+      } catch (e) {
+        rmSync(checkout.root, { recursive: true, force: true });
+        throw e;
+      }
+      if (this.closed) {
+        rmSync(checkout.root, { recursive: true, force: true });
+        return { checkout: entry.checkout, snapshot: entry.snapshot, baseIndex: entry.baseIndex };
+      }
+      this.entry = entry;
+      if (previous && previous.checkout !== checkout) rmSync(previous.checkout.root, { recursive: true, force: true });
+      return this.view(entry);
+    });
   }
 
   close(): void {
@@ -842,6 +1019,12 @@ export class BaseArchiveCache {
     if (this.entry) rmSync(this.entry.checkout.root, { recursive: true, force: true });
     this.entry = undefined;
   }
+}
+
+/** Cache scope key for a PR's changed paths: SHA-1 of the JSON-encoded sorted unique paths. */
+export function scopeKeyFor(paths: readonly string[]): string {
+  const unique = [...new Set(paths)].sort();
+  return createHash("sha1").update(JSON.stringify(unique)).digest("base64");
 }
 
 export class TreeValidation {
@@ -872,11 +1055,21 @@ export class TreeValidation {
     trusted: TrustedConfig,
     tiers?: ReadonlyMap<number, Tier>,
     designations?: ReadonlyMap<string, Designation>,
+    scopeKey = "",
   ): readonly Issue[] | undefined {
-    const k = `${sha}:${this.today()}:${tiersKey(tiers)}:${designationsKey(designations)}`;
+    const base = `${sha}:${this.today()}:${tiersKey(tiers)}:${designationsKey(designations)}`;
+    const full = this.results.get(base);
+    if (full) {
+      if (full.policy !== trusted.policy || full.governance !== trusted.governance) return undefined;
+      this.results.delete(base); // most recently used last
+      this.results.set(base, full);
+      return full.issues;
+    }
+    if (scopeKey === "") return undefined;
+    const k = `${base}:scope=${scopeKey}`;
     const r = this.results.get(k);
     if (!r || r.policy !== trusted.policy || r.governance !== trusted.governance) return undefined;
-    this.results.delete(k); // most recently used last
+    this.results.delete(k);
     this.results.set(k, r);
     return r.issues;
   }
@@ -887,8 +1080,10 @@ export class TreeValidation {
     issues: Issue[],
     tiers?: ReadonlyMap<number, Tier>,
     designations?: ReadonlyMap<string, Designation>,
+    scopeKey = "",
   ): void {
-    const k = `${sha}:${this.today()}:${tiersKey(tiers)}:${designationsKey(designations)}`;
+    const base = `${sha}:${this.today()}:${tiersKey(tiers)}:${designationsKey(designations)}`;
+    const k = scopeKey === "" ? base : `${base}:scope=${scopeKey}`;
     this.results.delete(k);
     this.results.set(k, { policy: trusted.policy, governance: trusted.governance, issues: Object.freeze([...issues]) });
     while (this.results.size > this.maxResults) this.results.delete(this.results.keys().next().value!);
@@ -919,6 +1114,7 @@ export const validateHeadTreeEffect = Effect.fn("hygiene.validateHeadTree")(func
   );
   repo.governance = trusted.governance;
   const submissionDate = memo ? memo.currentDay() : new Date().toISOString().slice(0, 10);
+  const now = new Date(`${submissionDate}T00:00:00Z`);
   const check = () =>
     validateContent(repo, trusted.policy, {
       tiers: o.tiers,
@@ -928,6 +1124,7 @@ export const validateHeadTreeEffect = Effect.fn("hygiene.validateHeadTree")(func
       // whole tree (keepTreeIssues filters strictly to `paths`); without `memo`, restrict submission mode to `paths`.
       ...(memo ? {} : { citationSubmissionPaths: new Set(paths) }),
       submissionDate,
+      now,
     });
   const validated = yield* Effect.try({
     try: () => (t ? t.timeSync("validate", check) : check()),
@@ -1025,10 +1222,93 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
   const v = { tiers: o.tiers, designations: o.designations, memo: o.memo };
   const t = trees.times;
   const memo = o.memo;
-  if (o.groupSha) return yield* validateHeadTreeEffect(trees, trusted, o.groupSha, paths, v);
+  const onlyPaths = new Set(paths);
+  const scopeKey = scopeKeyFor(paths);
+  const validatePatched = (
+    targetSha: string,
+    base: BaseArchiveView,
+    overlay: RecordCheckout,
+    deltaAdded: ReadonlySet<string>,
+    deltaDeleted: ReadonlySet<string>,
+  ): Effect.Effect<Issue[] | undefined, unknown> =>
+    Effect.gen(function* () {
+      // A spilled base checkout has no in-memory source view; fall back to the full tree tarball.
+      if (!base.checkout.source) return undefined;
+      const issues: Issue[] = [];
+      const deltaPaths = base.baseIndexDeltaPaths
+        ? new Set<string>([...base.baseIndexDeltaPaths, ...deltaAdded, ...deltaDeleted])
+        : new Set<string>([...deltaAdded, ...deltaDeleted]);
+      let repo: ReturnType<typeof loadRepo>;
+      if (base.snapshot) {
+        const snapshot = base.snapshot;
+        const patch = () => patchRepoSnapshot(snapshot, overlay, { addedOrModified: deltaAdded, deleted: deltaDeleted });
+        const patched = yield* Effect.try({ try: () => (t ? t.timeSync("load", patch) : patch()), catch: (e) => e });
+        issues.push(...patched.issues);
+        repo = { ...patched.repo, governance: trusted.governance };
+      } else {
+        const cache = memo?.records;
+        const load = () => loadRepo(base.checkout.root, issues, cache, undefined, overlay);
+        const loaded = yield* Effect.try({ try: () => (t ? t.timeSync("load", load) : load()), catch: (e) => e });
+        loaded.governance = trusted.governance;
+        repo = loaded;
+      }
+      const submissionDate = memo ? memo.currentDay() : new Date().toISOString().slice(0, 10);
+      const now = new Date(`${submissionDate}T00:00:00Z`);
+      const check = () =>
+        validateContent(repo, trusted.policy, {
+          tiers: o.tiers,
+          designations: o.designations,
+          cache: undefined,
+          ...(memo ? {} : { citationSubmissionPaths: new Set(paths) }),
+          submissionDate,
+          now,
+          onlyPaths,
+          ...(base.baseIndex ? { baseIndex: base.baseIndex, deltaPaths } : {}),
+        });
+      const validated = yield* Effect.try({ try: () => (t ? t.timeSync("validate", check) : check()), catch: (e) => e });
+      issues.push(...validated);
+      memo?.set(targetSha, trusted, issues, o.tiers, o.designations, scopeKey);
+      return keepTreeIssues(issues, paths);
+    });
+  if (o.groupSha) {
+    const groupSha = o.groupSha;
+    if (memo) {
+      const known = memo.get(groupSha, trusted, o.tiers, o.designations, scopeKey);
+      if (known) {
+        t?.count("tree_cached");
+        return keepTreeIssues([...known], paths);
+      }
+      const entry = memo.baseArchives.current();
+      if (entry && entry.checkout.source && typeof gh.compareCommits === "function" && typeof gh.graphqlEffect === "function") {
+        const advanced = yield* advanceBaseCheckoutEffect(gh, entry.sha, entry.checkout, groupSha, {
+          shouldKeepPath: shouldKeepValidationPath,
+          isRateLimitError: isGitHubRateLimitError,
+          times: trees.times,
+        });
+        if (advanced) {
+          if (!advanced.commitAsBase) t?.count("base_archive_behind");
+          else if (advanced.checkout === entry.checkout && advanced.delta.addedOrModified.size === 0 && advanced.delta.deleted.size === 0) t?.count("base_archive_identical");
+          else t?.count("base_archive_advance");
+          const baseView: BaseArchiveView = { checkout: entry.checkout, snapshot: entry.snapshot, baseIndex: entry.baseIndex };
+          const result = yield* validatePatched(
+            groupSha,
+            baseView,
+            advanced.checkout,
+            new Set(advanced.delta.addedOrModified.keys()),
+            advanced.delta.deleted,
+          );
+          if (result) {
+            t?.count("base_tree_overlay");
+            return result;
+          }
+        }
+      }
+    }
+    return yield* validateHeadTreeEffect(trees, trusted, groupSha, paths, v);
+  }
   const merge = yield* resolveMergeResultEffect(gh, pr.number, pr.head_sha, o);
   if (merge.state === "merged") {
-    const known = memo?.get(merge.sha, trusted, o.tiers, o.designations);
+    const known = memo?.get(merge.sha, trusted, o.tiers, o.designations, scopeKey);
     if (known) {
       t?.count("tree_cached");
       return keepTreeIssues([...known], paths);
@@ -1044,46 +1324,35 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
       const lookup = graphqlMergeFiles(gh, merge.sha, deltaPaths);
       const got = yield* (t ? t.timeEffect("merge_files_graphql", lookup) : lookup);
       if (got) {
-        const validateOverlay = (baseCheckout: ArchiveCheckout): Effect.Effect<Issue[] | undefined, unknown> =>
+        const validateOverlay = (base: BaseArchiveView): Effect.Effect<Issue[] | undefined, unknown> =>
           Effect.gen(function* () {
-            // A spilled base checkout has no in-memory source view; fall back to the merge tarball.
-            if (!baseCheckout.source) return undefined;
-            const root = baseCheckout.root;
+            if (!base.checkout.source) return undefined;
+            const root = base.checkout.root;
             const addedOrModified = new Map<string, Buffer>();
             for (const [path, bytes] of got.addedOrModified) addedOrModified.set(normalize(join(root, path)), bytes);
             const deleted = new Set<string>();
             for (const path of got.deleted) deleted.add(normalize(join(root, path)));
-            const overlay = new OverlayArchiveCheckout(baseCheckout, addedOrModified, deleted);
-            const issues: Issue[] = [];
-            const cache = memo?.records;
-            const load = () => loadRepo(root, issues, cache, undefined, overlay);
-            const repo = yield* Effect.try({ try: () => (t ? t.timeSync("load", load) : load()), catch: (e) => e });
-            repo.governance = trusted.governance;
-            const submissionDate = memo ? memo.currentDay() : new Date().toISOString().slice(0, 10);
-            const check = () =>
-              validateContent(repo, trusted.policy, {
-                tiers: o.tiers,
-                designations: o.designations,
-                cache,
-                ...(memo ? {} : { citationSubmissionPaths: new Set(paths) }),
-                submissionDate,
-              });
-            const validated = yield* Effect.try({ try: () => (t ? t.timeSync("validate", check) : check()), catch: (e) => e });
-            issues.push(...validated);
-            memo?.set(merge.sha, trusted, issues, o.tiers, o.designations);
-            t?.count("base_tree_overlay");
-            return keepTreeIssues(issues, paths);
+            const overlay = new OverlayArchiveCheckout(base.checkout, addedOrModified, deleted);
+            const result = yield* validatePatched(
+              merge.sha,
+              base,
+              overlay,
+              new Set(got.addedOrModified.keys()),
+              got.deleted,
+            );
+            if (result) t?.count("base_tree_overlay");
+            return result;
           });
         const result = memo
           ? yield* Effect.gen(function* () {
-              const baseCheckout = yield* memo.baseArchives.loadEffect(trees, baseSha);
-              return yield* validateOverlay(baseCheckout);
+              const base = yield* memo.baseArchives.loadEffect(trees, baseSha, gh, { policy: trusted.policy, records: memo.records });
+              return yield* validateOverlay(base);
             })
           : yield* Effect.gen(function* () {
               const cache = new BaseArchiveCache();
               return yield* Effect.gen(function* () {
-                const baseCheckout = yield* cache.loadEffect(trees, baseSha);
-                return yield* validateOverlay(baseCheckout);
+                const base = yield* cache.loadEffect(trees, baseSha, gh, { policy: trusted.policy });
+                return yield* validateOverlay(base);
               }).pipe(Effect.ensuring(Effect.sync(() => cache.close())));
             });
         if (result) return result;

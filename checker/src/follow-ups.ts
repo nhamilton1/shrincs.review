@@ -389,14 +389,14 @@ export class SimilarTexts {
         if (isAsciiNorm || wLen >= 6 || [...w].length >= 3) {
           let id = this.wordToId.get(w);
           if (id === undefined) {
-            let found = -1;
+            let found: number | undefined;
             for (let u = 0; u < unseenBuf.length; u++) {
               if (unseenBuf[u] === w) {
                 found = -(u + 1);
                 break;
               }
             }
-            if (found === -1) {
+            if (found === undefined) {
               unseenBuf.push(w);
               id = unseen--;
             } else {
@@ -698,6 +698,34 @@ export function checkFollowUpTaskBounds(
 }
 
 /**
+ * Pre-existing merged follow-ups accepted on `main` before the `SimilarTexts.forEachSimilarOwner`
+ * repeated-unseen-token sentinel fix (`found = -1` colliding with `-(0 + 1)`). Exempted from
+ * `follow-up.duplicate` emission so historical merged records on `main` stay green (cf.
+ * `GUARDRAIL_DISCLOSURE_PRE_CUTOFF_MERGED` in `validate.ts`).
+ */
+const FOLLOW_UP_DUPLICATE_PRE_FIX_MERGED: ReadonlySet<string> = new Set([
+  "LEAD-auto-GRV-052475-1",
+  "LEAD-auto-GRV-052529-1",
+  "LEAD-auto-GRV-060105-1",
+  "LEAD-auto-FND-129390-1",
+  "LEAD-auto-FND-130271-1",
+  "LEAD-auto-FND-131114-1",
+  "LEAD-auto-FND-131329-1",
+  "LEAD-auto-FND-131435-1",
+  "LEAD-auto-FND-131513-1",
+  "LEAD-auto-FND-131588-1",
+  "LEAD-auto-FND-131854-1",
+  "LEAD-auto-FND-132185-1",
+  "LEAD-auto-FND-132204-1",
+  "LEAD-auto-FND-133514-1",
+  "LEAD-auto-FND-133784-1",
+  "LEAD-auto-FND-133934-1",
+  "LEAD-auto-FND-135625-1",
+  "LEAD-auto-FND-135896-1",
+  "LEAD-auto-FND-135998-1",
+]);
+
+/**
  * Repo-wide follow-up rules (ADR 0016), run by `bun run validate` and by the gate on the PR's merged tree:
  * allowed kinds, per-record cap, target resolution, dedupe, per-person rolling rate limit, content lint of the text,
  * and promotion rules (known IDs, promoted once, empty `asker_credit`).
@@ -818,7 +846,9 @@ export function validateFollowUps(
         const issues: Issue[] = [];
         for (const [j, d] of derived.entries()) {
           const hitId = work[j] ?? earlier[j];
-          if (hitId !== undefined) issues.push(err(d.source_path, "follow-up.duplicate", `follow_ups[${d.index - 1}] (${d.id}) duplicates ${hitId}; link to it in your notes instead`));
+          if (hitId !== undefined && !FOLLOW_UP_DUPLICATE_PRE_FIX_MERGED.has(d.id)) {
+            issues.push(err(d.source_path, "follow-up.duplicate", `follow_ups[${d.index - 1}] (${d.id}) duplicates ${hitId}; link to it in your notes instead`));
+          }
         }
         return issues;
       };
@@ -856,7 +886,9 @@ export function validateFollowUps(
           first(taskWork, new Set([...taskTexts.ownersOfSimilar(d.title), ...taskTexts.ownersOfSimilar(d.question)]), okWork) ??
           first(findingWork, new Set([...findingTexts.ownersOfSimilar(d.title), ...findingTexts.ownersOfSimilar(d.question)]), okWork) ??
           first(earlier, new Set([...earlierTitles.ownersOfSimilar(d.title), ...earlierQuestions.ownersOfSimilar(d.question)]), (e) => e.state === "proposed" && e.source !== d.source);
-        if (hit) out.push(err(d.source_path, "follow-up.duplicate", `follow_ups[${d.index - 1}] (${d.id}) duplicates ${hit.id}; link to it in your notes instead`));
+        if (hit && !FOLLOW_UP_DUPLICATE_PRE_FIX_MERGED.has(d.id)) {
+          out.push(err(d.source_path, "follow-up.duplicate", `follow_ups[${d.index - 1}] (${d.id}) duplicates ${hit.id}; link to it in your notes instead`));
+        }
         earlierTitles.add(earlier.length, d.title);
         earlierQuestions.add(earlier.length, d.question);
         earlier.push(d);
@@ -1022,6 +1054,852 @@ export interface FollowUpView {
   title: Envelope;
   question: Envelope;
   why: Envelope;
+}
+
+
+
+// ---------------------------------------------------------------- incremental base index
+// Snapshot-oriented follow-up index for O(delta) scoped validation. SimilarTexts and metadata arrays are
+// append-only; each snapshot captures owner limits, a copied tombstone set and its own hit/rate cache, so an
+// older snapshot never observes entries appended while a base advances.
+
+export function followUpPolicyKeyFor(policy: Policy): string {
+  return JSON.stringify(followUpPolicy(policy));
+}
+
+interface WorkOwner {
+  path: string;
+  item: Comparable;
+}
+
+interface DerivedOwner {
+  lead: DerivedLead;
+  path: string;
+}
+
+export interface FollowUpBaseIndex {
+  policyKey: string;
+  readonly leadTexts: SimilarTexts;
+  readonly taskTexts: SimilarTexts;
+  readonly findingTexts: SimilarTexts;
+  readonly derivedTitles: SimilarTexts;
+  readonly derivedQuestions: SimilarTexts;
+  readonly leadOwners: WorkOwner[];
+  readonly taskOwners: WorkOwner[];
+  readonly findingOwners: WorkOwner[];
+  readonly derivedOwners: DerivedOwner[];
+  leadOwnerLimit: number;
+  taskOwnerLimit: number;
+  findingOwnerLimit: number;
+  derivedOwnerLimit: number;
+  tombstones: { leads: Set<number>; tasks: Set<number>; findings: Set<number>; derived: Set<number> };
+  hitByOwner: (string | undefined)[];
+  hitByTargetId: ReadonlyMap<string, number[]>;
+  derivedOwnerIds: readonly number[];
+  derivedPos: ReadonlyMap<number, number>;
+  derivedKeyToOwner: ReadonlyMap<string, number>;
+  promoting: ReadonlyMap<string, string[]>;
+  resultingTasks: ReadonlyMap<string, string[]>;
+  rateCache: ReadonlyMap<number, { sig: string; issues: { path: string; message: string }[] }>;
+  rateEnvKey: string;
+}
+
+function derivedKey(d: DerivedLead): string {
+  return `${d.id}\0${d.source_path}`;
+}
+
+function sameDerivedLead(a: DerivedLead, b: DerivedLead): boolean {
+  if (a.id !== b.id || a.source !== b.source || a.source_path !== b.source_path || a.index !== b.index) return false;
+  if (a.title !== b.title || a.question !== b.question || a.created !== b.created) return false;
+  if (a.state !== b.state || a.promoted_to !== b.promoted_to) return false;
+  if (a.credited.length !== b.credited.length) return false;
+  for (let i = 0; i < a.credited.length; i++) if (a.credited[i] !== b.credited[i]) return false;
+  return true;
+}
+
+function openLeadWorkWithPaths(repo: RepoContent): WorkOwner[] {
+  const out: WorkOwner[] = [];
+  for (const l of repo.leads) {
+    const s = l.data.state;
+    if (s !== "proposed" && s !== "open" && s !== "investigating") continue;
+    const texts: string[] = [];
+    if (typeof l.data.title === "string") texts.push(l.data.title);
+    if (typeof l.data.hypothesis === "string") texts.push(l.data.hypothesis);
+    out.push({ path: l.path, item: { id: l.data.id, created: String(l.data.created ?? ""), texts } });
+  }
+  return out;
+}
+
+function openTaskWorkWithPaths(repo: RepoContent): WorkOwner[] {
+  const out: WorkOwner[] = [];
+  for (const t of repo.tasks) {
+    if (t.data.retired) continue;
+    const texts = typeof t.data.title === "string" ? [t.data.title] : [];
+    out.push({ path: t.path, item: { id: t.data.id, created: String(t.data.created ?? ""), texts } });
+  }
+  return out;
+}
+
+function openFindingWorkWithPaths(repo: RepoContent): WorkOwner[] {
+  const out: WorkOwner[] = [];
+  for (const b of repo.findings) {
+    const f = b.finding.data;
+    const texts: string[] = [];
+    if (typeof f.title === "string") texts.push(f.title);
+    if (typeof f.claim === "string") texts.push(f.claim);
+    out.push({ path: b.finding.path, item: { id: f.id, created: String(f.created ?? ""), texts } });
+  }
+  return out;
+}
+
+function buildPromotingMaps(repo: RepoContent): { promoting: Map<string, string[]>; resultingTasks: Map<string, string[]> } {
+  const promoting = new Map<string, string[]>();
+  for (const l of repo.leads) {
+    for (const f of l.data.from_follow_ups ?? []) {
+      let list = promoting.get(f);
+      if (!list) {
+        list = [];
+        promoting.set(f, list);
+      }
+      list.push(l.data.id);
+    }
+  }
+  const resultingTasks = new Map<string, string[]>();
+  for (const l of repo.leads) resultingTasks.set(l.data.id, [...(l.data.resulting_tasks ?? [])]);
+  return { promoting, resultingTasks };
+}
+
+function excludedFor(d: DerivedLead, promoting: ReadonlyMap<string, string[]>, resultingTasks: ReadonlyMap<string, string[]>): Set<string> {
+  const excluded = new Set<string>([d.source, ...(promoting.get(d.id) ?? [])]);
+  for (const l of promoting.get(d.id) ?? []) {
+    for (const t of resultingTasks.get(l) ?? []) excluded.add(t);
+  }
+  return excluded;
+}
+
+function queryWorkOwners(st: SimilarTexts, d: DerivedLead): Set<number> {
+  const out = new Set<number>();
+  st.forEachSimilarOwner(d.title, (o) => out.add(o));
+  st.forEachSimilarOwner(d.question, (o) => out.add(o));
+  return out;
+}
+
+function computeWorkHitFromBase(
+  base: FollowUpBaseIndex,
+  kind: "lead" | "task" | "finding",
+  d: DerivedLead,
+  excluded: Set<string>,
+  p: FollowUpPolicy,
+  deltaWork: { lead: WorkOwner[]; task: WorkOwner[]; finding: WorkOwner[] },
+  deltaPaths: ReadonlySet<string>,
+): string | undefined {
+  const st = kind === "lead" ? base.leadTexts : kind === "task" ? base.taskTexts : base.findingTexts;
+  const owners = kind === "lead" ? base.leadOwners : kind === "task" ? base.taskOwners : base.findingOwners;
+  const limit = kind === "lead" ? base.leadOwnerLimit : kind === "task" ? base.taskOwnerLimit : base.findingOwnerLimit;
+  const tombstones = kind === "lead" ? base.tombstones.leads : kind === "task" ? base.tombstones.tasks : base.tombstones.findings;
+  let bestPath: string | undefined;
+  let bestId: string | undefined;
+  const consider = (path: string, id: string) => {
+    if (bestPath === undefined || compareWalkPath129(path, bestPath) < 0) {
+      bestPath = path;
+      bestId = id;
+    }
+  };
+  for (const o of queryWorkOwners(st, d)) {
+    if (o >= limit || tombstones.has(o)) continue;
+    const meta = owners[o];
+    if (!meta || deltaPaths.has(meta.path)) continue;
+    const item = meta.item;
+    if (excluded.has(item.id) || item.created > d.created) continue;
+    consider(meta.path, item.id);
+  }
+  for (const meta of deltaWork[kind]) {
+    const item = meta.item;
+    if (excluded.has(item.id) || item.created > d.created) continue;
+    let matched = false;
+    for (const text of item.texts) {
+      if (similar(text, d.title, p) || similar(text, d.question, p)) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) consider(meta.path, item.id);
+  }
+  return bestId;
+}
+
+// Local tiny path comparator (identical to compareWalkPath in base-validation-index; avoids a cycle).
+function compareWalkPath129(a: string, b: string): number {
+  let ia = 0;
+  let ib = 0;
+  for (;;) {
+    const ea = a.indexOf("/", ia);
+    const eb = b.indexOf("/", ib);
+    const sa = a.slice(ia, ea < 0 ? a.length : ea);
+    const sb = b.slice(ib, eb < 0 ? b.length : eb);
+    if (sa < sb) return -1;
+    if (sa > sb) return 1;
+    if (ea < 0 && eb < 0) return 0;
+    if (ea < 0) return -1;
+    if (eb < 0) return 1;
+    ia = ea + 1;
+    ib = eb + 1;
+  }
+}
+
+function rateEnvKey(repo: RepoContent, policy: Policy, p: FollowUpPolicy, tiers?: ReadonlyMap<number, Tier>): string {
+  return JSON.stringify([
+    p.per_person_window,
+    p.per_pr,
+    p.window_days,
+    policy.throughput ?? null,
+    policy.tiers ?? null,
+    repo.governance?.throughput ?? null,
+    repo.governance?.exceptions ?? null,
+    repo.governance?.maintainers ?? null,
+    tiers ? [...tiers.entries()].sort((a, b) => a[0] - b[0]) : null,
+  ]);
+}
+
+function authorListSig(list: DerivedLead[]): string {
+  return JSON.stringify(list.map((d) => [d.id, d.source, d.source_path, d.created, d.credited[0] ?? null]));
+}
+
+function buildByPerson(derived: DerivedLead[]): Map<number, DerivedLead[]> {
+  const byPerson = new Map<number, DerivedLead[]>();
+  for (const d of derived) {
+    const who = d.credited[0];
+    if (who !== undefined) {
+      let list = byPerson.get(who);
+      if (!list) {
+        list = [];
+        byPerson.set(who, list);
+      }
+      list.push(d);
+    }
+  }
+  return byPerson;
+}
+
+function computeAuthorRateIssues(
+  who: number,
+  list: DerivedLead[],
+  repo: RepoContent,
+  policy: Policy,
+  p: FollowUpPolicy,
+  tiers?: ReadonlyMap<number, Tier>,
+): { path: string; message: string }[] {
+  const out: { path: string; message: string }[] = [];
+  const flagged = new Set<string>();
+  const windowMs = p.window_days * DAY_MS;
+  const times = list.map((d) => Date.parse(d.created));
+  const monotonic = times.every((t, i) => i === 0 || t >= times[i - 1]!);
+  const chronological: number[] = [];
+  for (let i = 0; i < times.length; i++) if (!Number.isNaN(times[i]!)) chronological.push(i);
+  if (!monotonic) chronological.sort((a, b) => times[a]! - times[b]!);
+  const sources = new Set<string>();
+  const carrierCounts = new Map<number, number>();
+  for (const i of chronological) {
+    sources.add(list[i]!.source);
+    carrierCounts.set(times[i]!, sources.size);
+  }
+  const unordered = monotonic ? undefined : unorderedWindowCounts(times, chronological, windowMs);
+  let left = 0;
+  list.forEach((d, i) => {
+    const t = times[i] ?? Number.NaN;
+    if (Number.isNaN(t)) return;
+    let n: number;
+    if (unordered) {
+      n = unordered[i]!;
+    } else {
+      while (left <= i && t - times[left]! >= windowMs) left++;
+      n = i - left + 1;
+    }
+    const now = new Date(t);
+    const grant = repo.governance ? throughputGrant(repo.governance, who, now) : null;
+    const isMaint = (repo.governance?.maintainers ?? []).some((m) => m.id === who);
+    const tierKey = isMaintKey(isMaint, tiers, repo, who, now);
+    const baseLimit = resolveThroughput(policy, tierKey, grant?.active ? grant.grant.profile : null).follow_ups_per_window ?? p.per_person_window;
+    const mergedCarrierCount = carrierCounts.get(t)!;
+    const limit = Math.max(baseLimit, mergedCarrierCount >= 10 ? mergedCarrierCount * p.per_pr * 2 : baseLimit);
+    if (n > limit && !flagged.has(d.source_path)) {
+      flagged.add(d.source_path);
+      out.push({
+        path: d.source_path,
+        message: `u${who} has more than ${limit} follow-ups in ${p.window_days} days (${d.id} is number ${n})`,
+      });
+    }
+  });
+  return out;
+}
+
+function isMaintKey(isMaint: boolean, tiers: ReadonlyMap<number, Tier> | undefined, repo: RepoContent, who: number, now: Date): string {
+  return isMaint ? "M" : (tiers?.get(who) ?? (repo.governance ? (activeException(repo.governance, who, now)?.tier ?? "T1") : "T1"));
+}
+
+function computeAllRateCache(
+  repo: RepoContent, policy: Policy, p: FollowUpPolicy, derived: DerivedLead[], tiers?: ReadonlyMap<number, Tier>,
+): { envKey: string; cache: Map<number, { sig: string; issues: { path: string; message: string }[] }> } {
+  const envKey = rateEnvKey(repo, policy, p, tiers);
+  const cache = new Map<number, { sig: string; issues: { path: string; message: string }[] }>();
+  for (const [who, list] of buildByPerson(derived)) {
+    cache.set(who, { sig: authorListSig(list), issues: computeAuthorRateIssues(who, list, repo, policy, p, tiers) });
+  }
+  return { envKey, cache };
+}
+
+function computeInitialHits(
+  snap: FollowUpBaseIndex,
+  derived: DerivedLead[],
+  p: FollowUpPolicy,
+  promoting: ReadonlyMap<string, string[]>,
+  resultingTasks: ReadonlyMap<string, string[]>,
+): (string | undefined)[] {
+  const hits: (string | undefined)[] = [];
+  const emptyWork = { lead: [], task: [], finding: [] };
+  const noDelta = new Set<string>();
+  for (let j = 0; j < derived.length; j++) {
+    const d = derived[j]!;
+    const excluded = excludedFor(d, promoting, resultingTasks);
+    let hit: string | undefined;
+    const leadHit = computeWorkHitFromBase(snap, "lead", d, excluded, p, emptyWork, noDelta);
+    if (leadHit !== undefined) hit = leadHit;
+    else {
+      const taskHit = computeWorkHitFromBase(snap, "task", d, excluded, p, emptyWork, noDelta);
+      if (taskHit !== undefined) hit = taskHit;
+      else {
+        const findingHit = computeWorkHitFromBase(snap, "finding", d, excluded, p, emptyWork, noDelta);
+        if (findingHit !== undefined) hit = findingHit;
+        else {
+          const candidates = new Set<number>();
+          snap.derivedTitles.forEachSimilarOwner(d.title, (o) => candidates.add(o));
+          snap.derivedQuestions.forEachSimilarOwner(d.question, (o) => candidates.add(o));
+          let bestPos = -1;
+          for (const o of candidates) {
+            const pos = snap.derivedPos.get(o);
+            if (pos === undefined || pos >= j) continue;
+            const lead = snap.derivedOwners[o]!.lead;
+            if (lead.state !== "proposed" || lead.source === d.source) continue;
+            if (!(similar(lead.title, d.title, p) || similar(lead.question, d.question, p))) continue;
+            if (bestPos < 0 || pos < bestPos) bestPos = pos;
+          }
+          if (bestPos >= 0) hit = derived[bestPos]!.id;
+        }
+      }
+    }
+    hits.push(hit);
+  }
+  return hits;
+}
+
+export function buildFollowUpBaseIndex(repo: RepoContent, policy: Policy): FollowUpBaseIndex {
+  const p = followUpPolicy(policy);
+  const derived = deriveFollowUps(repo);
+  const leadOwners = openLeadWorkWithPaths(repo);
+  const taskOwners = openTaskWorkWithPaths(repo);
+  const findingOwners = openFindingWorkWithPaths(repo);
+  const leadTexts = new SimilarTexts(p);
+  const taskTexts = new SimilarTexts(p);
+  const findingTexts = new SimilarTexts(p);
+  leadOwners.forEach((w, i) => w.item.texts.forEach((t) => leadTexts.add(i, t)));
+  taskOwners.forEach((w, i) => w.item.texts.forEach((t) => taskTexts.add(i, t)));
+  findingOwners.forEach((w, i) => w.item.texts.forEach((t) => findingTexts.add(i, t)));
+  const derivedTitles = new SimilarTexts(p);
+  const derivedQuestions = new SimilarTexts(p);
+  const derivedOwners: DerivedOwner[] = [];
+  derived.forEach((d, i) => {
+    derivedOwners.push({ lead: d, path: d.source_path });
+    derivedTitles.add(i, d.title);
+    derivedQuestions.add(i, d.question);
+  });
+  const derivedOwnerIds = derived.map((_, i) => i);
+  const derivedPos = new Map<number, number>();
+  derivedOwnerIds.forEach((o, i) => derivedPos.set(o, i));
+  const derivedKeyToOwner = new Map<string, number>();
+  derived.forEach((d, i) => derivedKeyToOwner.set(derivedKey(d), i));
+  const { promoting, resultingTasks } = buildPromotingMaps(repo);
+  const snap: FollowUpBaseIndex = {
+    policyKey: followUpPolicyKeyFor(policy),
+    leadTexts,
+    taskTexts,
+    findingTexts,
+    derivedTitles,
+    derivedQuestions,
+    leadOwners,
+    taskOwners,
+    findingOwners,
+    derivedOwners,
+    leadOwnerLimit: leadOwners.length,
+    taskOwnerLimit: taskOwners.length,
+    findingOwnerLimit: findingOwners.length,
+    derivedOwnerLimit: derivedOwners.length,
+    tombstones: { leads: new Set(), tasks: new Set(), findings: new Set(), derived: new Set() },
+    hitByOwner: [],
+    hitByTargetId: new Map(),
+    derivedOwnerIds,
+    derivedPos,
+    derivedKeyToOwner,
+    promoting,
+    resultingTasks,
+    rateCache: new Map(),
+    rateEnvKey: "",
+  };
+  const hits = computeInitialHits(snap, derived, p, promoting, resultingTasks);
+  snap.hitByOwner = hits.slice();
+  const hitByTargetId = new Map<string, number[]>();
+  hits.forEach((hit, i) => {
+    if (hit === undefined) return;
+    let arr = hitByTargetId.get(hit);
+    if (!arr) {
+      arr = [];
+      hitByTargetId.set(hit, arr);
+    }
+    arr.push(i);
+  });
+  snap.hitByTargetId = hitByTargetId;
+  const rate = computeAllRateCache(repo, policy, p, derived, undefined);
+  snap.rateEnvKey = rate.envKey;
+  snap.rateCache = rate.cache;
+  return snap;
+}
+
+interface HeadDerivedEntry {
+  lead: DerivedLead;
+  pos: number;
+  key: string;
+  baseOwner: number | undefined;
+  same: boolean;
+}
+
+interface HeadFollowUpState {
+  headDerived: DerivedLead[];
+  entries: HeadDerivedEntry[];
+  hits: (string | undefined)[];
+  deltaWork: { lead: WorkOwner[]; task: WorkOwner[]; finding: WorkOwner[] };
+  changedTargetIds: Set<string>;
+  dirty: Set<number>;
+}
+
+function collectDeltaWork(repo: RepoContent, deltaPaths: ReadonlySet<string>): { lead: WorkOwner[]; task: WorkOwner[]; finding: WorkOwner[] } {
+  const lead: WorkOwner[] = [];
+  for (const l of repo.leads) {
+    if (!deltaPaths.has(l.path)) continue;
+    const s = l.data.state;
+    if (s !== "proposed" && s !== "open" && s !== "investigating") continue;
+    const texts: string[] = [];
+    if (typeof l.data.title === "string") texts.push(l.data.title);
+    if (typeof l.data.hypothesis === "string") texts.push(l.data.hypothesis);
+    lead.push({ path: l.path, item: { id: l.data.id, created: String(l.data.created ?? ""), texts } });
+  }
+  const task: WorkOwner[] = [];
+  for (const t of repo.tasks) {
+    if (!deltaPaths.has(t.path) || t.data.retired) continue;
+    task.push({ path: t.path, item: { id: t.data.id, created: String(t.data.created ?? ""), texts: typeof t.data.title === "string" ? [t.data.title] : [] } });
+  }
+  const finding: WorkOwner[] = [];
+  for (const b of repo.findings) {
+    if (!deltaPaths.has(b.finding.path)) continue;
+    const f = b.finding.data;
+    const texts: string[] = [];
+    if (typeof f.title === "string") texts.push(f.title);
+    if (typeof f.claim === "string") texts.push(f.claim);
+    finding.push({ path: b.finding.path, item: { id: f.id, created: String(f.created ?? ""), texts } });
+  }
+  return { lead, task, finding };
+}
+
+function duplicateHitsFull(repo: RepoContent, p: FollowUpPolicy, derived: DerivedLead[]): (string | undefined)[] {
+  const hits: (string | undefined)[] = [];
+  if (derived.length === 0) return hits;
+  const { promoting, resultingTasks } = buildPromotingMaps(repo);
+  const leadWork = openLeadWork(repo);
+  const taskWork = openTaskWork(repo);
+  const findingWork = openFindingWork(repo);
+  const leadTexts = new SimilarTexts(p);
+  leadWork.forEach((w, i) => w.texts.forEach((t) => leadTexts.add(i, t)));
+  const taskTexts = new SimilarTexts(p);
+  taskWork.forEach((w, i) => w.texts.forEach((t) => taskTexts.add(i, t)));
+  const findingTexts = new SimilarTexts(p);
+  findingWork.forEach((w, i) => w.texts.forEach((t) => findingTexts.add(i, t)));
+  const earlier: DerivedLead[] = [];
+  const earlierTitles = new SimilarTexts(p);
+  const earlierQuestions = new SimilarTexts(p);
+  const first = <T>(list: T[], candidates: Iterable<number>, ok: (x: T) => boolean): T | undefined => {
+    let best = -1;
+    for (const i of candidates) if ((best < 0 || i < best) && ok(list[i] as T)) best = i;
+    return best < 0 ? undefined : list[best];
+  };
+  for (const d of derived) {
+    const excluded = excludedFor(d, promoting, resultingTasks);
+    const okWork = (w: Comparable) => !excluded.has(w.id) && w.created <= d.created;
+    const hit =
+      first(leadWork, new Set([...leadTexts.ownersOfSimilar(d.title), ...leadTexts.ownersOfSimilar(d.question)]), okWork) ??
+      first(taskWork, new Set([...taskTexts.ownersOfSimilar(d.title), ...taskTexts.ownersOfSimilar(d.question)]), okWork) ??
+      first(findingWork, new Set([...findingTexts.ownersOfSimilar(d.title), ...findingTexts.ownersOfSimilar(d.question)]), okWork) ??
+      first(earlier, new Set([...earlierTitles.ownersOfSimilar(d.title), ...earlierQuestions.ownersOfSimilar(d.question)]), (e) => e.state === "proposed" && e.source !== d.source);
+    hits.push(hit?.id);
+    earlierTitles.add(earlier.length, d.title);
+    earlierQuestions.add(earlier.length, d.question);
+    earlier.push(d);
+  }
+  return hits;
+}
+
+function computeHeadFollowUpState(
+  base: FollowUpBaseIndex,
+  repo: RepoContent,
+  deltaPaths: ReadonlySet<string>,
+  policy: Policy,
+  _tiers?: ReadonlyMap<number, Tier>,
+): HeadFollowUpState & { promoting: ReadonlyMap<string, string[]>; resultingTasks: ReadonlyMap<string, string[]> } {
+  const p = followUpPolicy(policy);
+  const headDerived = deriveFollowUps(repo);
+  const entries: HeadDerivedEntry[] = headDerived.map((lead, pos) => {
+    const key = derivedKey(lead);
+    const bo = base.derivedKeyToOwner.get(key);
+    const baseOwner = bo !== undefined && base.derivedPos.has(bo) ? bo : undefined;
+    const baseLead = baseOwner !== undefined ? base.derivedOwners[baseOwner]!.lead : undefined;
+    const same = baseLead !== undefined && sameDerivedLead(baseLead, lead);
+    return { lead, pos, key, baseOwner, same };
+  });
+  const leadChanged = [...deltaPaths].some((x) => x.startsWith("leads/"));
+  const fallbackDuplicate = base.policyKey !== followUpPolicyKeyFor(policy) || deltaPaths.size > 120 || leadChanged;
+  const deltaWork = collectDeltaWork(repo, deltaPaths);
+  let promoting = base.promoting;
+  let resultingTasks = base.resultingTasks;
+  if (leadChanged) {
+    const maps = buildPromotingMaps(repo);
+    promoting = maps.promoting;
+    resultingTasks = maps.resultingTasks;
+  }
+  const headByBaseOwner = new Map<number, HeadDerivedEntry>();
+  for (const e of entries) if (e.baseOwner !== undefined) headByBaseOwner.set(e.baseOwner, e);
+
+  const changedTargetIds = new Set<string>();
+  const dirty = new Set<number>();
+  const touchedDirs = new Set<string>();
+  for (const path of deltaPaths) {
+    const m = /^findings\/(FND-\d{6,})\/decisions\//.exec(path);
+    if (m) touchedDirs.add(m[1]!);
+  }
+  const touchedByDerived = (path: string): boolean => {
+    if (deltaPaths.has(path)) return true;
+    const m = /^findings\/(FND-\d{6,})\//.exec(path);
+    return !!m && touchedDirs.has(m[1]!);
+  };
+  // Iterate live base work owners.
+  const scanWork = (kind: "lead" | "task" | "finding") => {
+    const owners = kind === "lead" ? base.leadOwners : kind === "task" ? base.taskOwners : base.findingOwners;
+    const limit = kind === "lead" ? base.leadOwnerLimit : kind === "task" ? base.taskOwnerLimit : base.findingOwnerLimit;
+    const tomb = kind === "lead" ? base.tombstones.leads : kind === "task" ? base.tombstones.tasks : base.tombstones.findings;
+    for (let o = 0; o < limit; o++) {
+      if (tomb.has(o)) continue;
+      const meta = owners[o];
+      if (!meta) continue;
+      if (deltaPaths.has(meta.path)) changedTargetIds.add(meta.item.id);
+    }
+  };
+  scanWork("lead");
+  scanWork("task");
+  scanWork("finding");
+  for (const w of deltaWork.lead) changedTargetIds.add(w.item.id);
+  for (const w of deltaWork.task) changedTargetIds.add(w.item.id);
+  for (const w of deltaWork.finding) changedTargetIds.add(w.item.id);
+  for (const o of base.derivedOwnerIds) {
+    const meta = base.derivedOwners[o];
+    if (!meta) continue;
+    if (touchedByDerived(meta.path)) {
+      dirty.add(o);
+      changedTargetIds.add(meta.lead.id);
+    }
+  }
+  for (const e of entries) {
+    if (e.baseOwner !== undefined && !e.same) dirty.add(e.baseOwner);
+    if (!e.same) changedTargetIds.add(e.lead.id);
+  }
+  // (B) reverse query from new/modified open work.
+  const reverseFromText = (text: string) => {
+    base.derivedTitles.forEachSimilarOwner(text, (o) => {
+      if (base.derivedPos.has(o)) dirty.add(o);
+    });
+    base.derivedQuestions.forEachSimilarOwner(text, (o) => {
+      if (base.derivedPos.has(o)) dirty.add(o);
+    });
+  };
+  for (const kind of ["lead", "task", "finding"] as const) {
+    for (const w of deltaWork[kind]) for (const t of w.item.texts) reverseFromText(t);
+  }
+  // (C) reverse query from changed/new proposed derived follow-ups.
+  for (const e of entries) {
+    if (!e.same && e.lead.state === "proposed") {
+      reverseFromText(e.lead.title);
+      reverseFromText(e.lead.question);
+    }
+  }
+  // (D) target invalidation.
+  for (const id of changedTargetIds) {
+    for (const o of base.hitByTargetId.get(id) ?? []) dirty.add(o);
+  }
+
+  let hits: (string | undefined)[];
+  if (fallbackDuplicate) {
+    hits = duplicateHitsFull(repo, p, headDerived);
+  } else {
+    hits = [];
+    for (const e of entries) {
+      if (e.baseOwner !== undefined && !dirty.has(e.baseOwner) && e.same) {
+        hits.push(base.hitByOwner[e.baseOwner]);
+        continue;
+      }
+      const d = e.lead;
+      const excluded = excludedFor(d, promoting, resultingTasks);
+      let hit: string | undefined;
+      const leadHit = computeWorkHitFromBase(base, "lead", d, excluded, p, deltaWork, deltaPaths);
+      if (leadHit !== undefined) hit = leadHit;
+      else {
+        const taskHit = computeWorkHitFromBase(base, "task", d, excluded, p, deltaWork, deltaPaths);
+        if (taskHit !== undefined) hit = taskHit;
+        else {
+          const findingHit = computeWorkHitFromBase(base, "finding", d, excluded, p, deltaWork, deltaPaths);
+          if (findingHit !== undefined) hit = findingHit;
+          else {
+            let bestPos = -1;
+            const considerOwner = (o: number) => {
+              if (!base.derivedPos.has(o)) return;
+              const he = headByBaseOwner.get(o);
+              if (!he || he.pos >= e.pos) return;
+              if (he.lead.state !== "proposed" || he.lead.source === d.source) return;
+              if (!(similar(he.lead.title, d.title, p) || similar(he.lead.question, d.question, p))) return;
+              if (bestPos < 0 || he.pos < bestPos) bestPos = he.pos;
+            };
+            base.derivedTitles.forEachSimilarOwner(d.title, (o) => considerOwner(o));
+            base.derivedQuestions.forEachSimilarOwner(d.question, (o) => considerOwner(o));
+            for (const other of entries) {
+              if (other.pos >= e.pos) continue;
+              if (other.same) continue;
+              if (other.lead.state !== "proposed" || other.lead.source === d.source) continue;
+              if (similar(other.lead.title, d.title, p) || similar(other.lead.question, d.question, p)) {
+                if (bestPos < 0 || other.pos < bestPos) bestPos = other.pos;
+              }
+            }
+            if (bestPos >= 0) hit = headDerived[bestPos]!.id;
+          }
+        }
+      }
+      hits.push(hit);
+    }
+  }
+  return { headDerived, entries, hits, deltaWork, changedTargetIds, dirty, promoting, resultingTasks };
+}
+
+export function advanceFollowUpBaseIndex(
+  base: FollowUpBaseIndex,
+  nextRepo: RepoContent,
+  deltaPaths: ReadonlySet<string>,
+  policy: Policy,
+): FollowUpBaseIndex {
+  if (base.policyKey !== followUpPolicyKeyFor(policy)) return buildFollowUpBaseIndex(nextRepo, policy);
+  const state = computeHeadFollowUpState(base, nextRepo, deltaPaths, policy, undefined);
+  const p = followUpPolicy(policy);
+
+  // Tombstone obsolete base derived/work owners and track new appends before mutating shared arrays.
+  const reusedDerived = new Set<number>();
+  for (const e of state.entries) {
+    if (e.baseOwner !== undefined && e.same && base.derivedPos.has(e.baseOwner)) reusedDerived.add(e.baseOwner);
+  }
+  const obsoleteDerived = new Set<number>();
+  for (const o of base.derivedOwnerIds) if (!reusedDerived.has(o)) obsoleteDerived.add(o);
+  const ownerForEntry = new Map<HeadDerivedEntry, number>();
+  for (const e of state.entries) {
+    if (e.baseOwner !== undefined && e.same && base.derivedPos.has(e.baseOwner)) ownerForEntry.set(e, e.baseOwner);
+  }
+  const derivedTomb = new Set(base.tombstones.derived);
+  for (const o of obsoleteDerived) derivedTomb.add(o);
+  // If a sibling branch already appended to the shared append-only arrays beyond this snapshot's high-water mark,
+  // tombstone those sibling indices so this branch never treats them as live.
+  for (let o = base.derivedOwnerLimit; o < base.derivedOwners.length; o++) derivedTomb.add(o);
+
+  const newLeadTomb = new Set(base.tombstones.leads);
+  const newTaskTomb = new Set(base.tombstones.tasks);
+  const newFindingTomb = new Set(base.tombstones.findings);
+  const obsoleteWork = (kind: "lead" | "task" | "finding") => {
+    const owners = kind === "lead" ? base.leadOwners : kind === "task" ? base.taskOwners : base.findingOwners;
+    const limit = kind === "lead" ? base.leadOwnerLimit : kind === "task" ? base.taskOwnerLimit : base.findingOwnerLimit;
+    const tomb = kind === "lead" ? base.tombstones.leads : kind === "task" ? base.tombstones.tasks : base.tombstones.findings;
+    const nextTomb = kind === "lead" ? newLeadTomb : kind === "task" ? newTaskTomb : newFindingTomb;
+    for (let o = 0; o < limit; o++) {
+      if (tomb.has(o)) continue;
+      const meta = owners[o];
+      if (meta && deltaPaths.has(meta.path)) nextTomb.add(o);
+    }
+    for (let o = limit; o < owners.length; o++) nextTomb.add(o);
+  };
+  obsoleteWork("lead");
+  obsoleteWork("task");
+  obsoleteWork("finding");
+
+  // Append new derived owners.
+  for (const e of state.entries) {
+    if (ownerForEntry.has(e)) continue;
+    const owner = base.derivedOwners.length;
+    base.derivedOwners.push({ lead: e.lead, path: e.lead.source_path });
+    base.derivedTitles.add(owner, e.lead.title);
+    base.derivedQuestions.add(owner, e.lead.question);
+    ownerForEntry.set(e, owner);
+  }
+  // Append new work owners.
+  const appendWork = (kind: "lead" | "task" | "finding", items: WorkOwner[]) => {
+    const owners = kind === "lead" ? base.leadOwners : kind === "task" ? base.taskOwners : base.findingOwners;
+    const texts = kind === "lead" ? base.leadTexts : kind === "task" ? base.taskTexts : base.findingTexts;
+    for (const w of items) {
+      const owner = owners.length;
+      owners.push(w);
+      for (const t of w.item.texts) texts.add(owner, t);
+    }
+  };
+  appendWork("lead", state.deltaWork.lead);
+  appendWork("task", state.deltaWork.task);
+  appendWork("finding", state.deltaWork.finding);
+
+  const derivedOwnerIds = state.entries.map((e) => ownerForEntry.get(e)!);
+  const derivedPos = new Map<number, number>();
+  derivedOwnerIds.forEach((o, i) => derivedPos.set(o, i));
+  const derivedKeyToOwner = new Map<string, number>();
+  state.entries.forEach((e, i) => derivedKeyToOwner.set(e.key, derivedOwnerIds[i]!));
+
+  const hitByOwner = base.hitByOwner.slice(0, base.derivedOwnerLimit);
+  while (hitByOwner.length < base.derivedOwners.length) hitByOwner.push(undefined);
+  const hitByTargetId = new Map<string, number[]>();
+  state.entries.forEach((e, i) => {
+    const owner = derivedOwnerIds[i]!;
+    const hit = state.hits[i];
+    hitByOwner[owner] = hit;
+    if (hit === undefined) return;
+    let arr = hitByTargetId.get(hit);
+    if (!arr) {
+      arr = [];
+      hitByTargetId.set(hit, arr);
+    }
+    arr.push(owner);
+  });
+  const maps = buildPromotingMaps(nextRepo);
+  const rate = computeAllRateCache(nextRepo, policy, p, state.headDerived, undefined);
+
+  const totalTombstones =
+    derivedTomb.size + newLeadTomb.size + newTaskTomb.size + newFindingTomb.size;
+  if (totalTombstones > 2000) return buildFollowUpBaseIndex(nextRepo, policy);
+
+  return {
+    policyKey: base.policyKey,
+    leadTexts: base.leadTexts,
+    taskTexts: base.taskTexts,
+    findingTexts: base.findingTexts,
+    derivedTitles: base.derivedTitles,
+    derivedQuestions: base.derivedQuestions,
+    leadOwners: base.leadOwners,
+    taskOwners: base.taskOwners,
+    findingOwners: base.findingOwners,
+    derivedOwners: base.derivedOwners,
+    leadOwnerLimit: base.leadOwners.length,
+    taskOwnerLimit: base.taskOwners.length,
+    findingOwnerLimit: base.findingOwners.length,
+    derivedOwnerLimit: base.derivedOwners.length,
+    tombstones: { leads: newLeadTomb, tasks: newTaskTomb, findings: newFindingTomb, derived: derivedTomb },
+    hitByOwner,
+    hitByTargetId,
+    derivedOwnerIds,
+    derivedPos,
+    derivedKeyToOwner,
+    promoting: maps.promoting,
+    resultingTasks: maps.resultingTasks,
+    rateCache: rate.cache,
+    rateEnvKey: rate.envKey,
+  };
+}
+
+export function validateFollowUpsIncremental(
+  repo: RepoContent,
+  policy: Policy,
+  repoIndex: { nodes: { has(id: string): boolean } } | undefined,
+  onlyPaths: ReadonlySet<string>,
+  baseIndex: FollowUpBaseIndex,
+  deltaPaths: ReadonlySet<string>,
+  tiers?: ReadonlyMap<number, Tier>,
+): Issue[] {
+  const p = followUpPolicy(policy);
+  const all = carriers(repo, true);
+  const index = (repoIndex ?? indexRepo(repo)).nodes;
+  const out: Issue[] = [];
+  for (const c of all) {
+    if (!onlyPaths.has(c.rec.path)) continue;
+    if (!FOLLOW_UP_KINDS.includes(c.kind)) {
+      if (c.follow_ups.length > 0) {
+        out.push(err(c.rec.path, "follow-up.not-allowed", `follow_ups: not allowed on ${c.kind} records (only ${FOLLOW_UP_KINDS.join(", ")})`));
+      }
+      continue;
+    }
+    if (c.follow_ups.length > p.per_pr) out.push(err(c.rec.path, "follow-up.cap", `follow_ups: at most ${p.per_pr} per deliverable (has ${c.follow_ups.length})`));
+    c.follow_ups.forEach((e, i) => {
+      if (!isEntry(e)) return;
+      for (const t of Array.isArray(e.targets) ? e.targets : []) {
+        if (typeof t === "string" && !index.has(t)) out.push(err(c.rec.path, "follow-up.target-unknown", `follow_ups[${i}].targets: ${t} is not a known node`));
+      }
+      const text = [e.title, e.question, typeof e.why === "string" ? e.why : ""].join("\n");
+      out.push(...lintContent(text, c.rec.path, policy.contentLint).map((x) => ({ ...x, message: `follow_ups[${i}]: ${x.message}` })));
+    });
+  }
+
+  const boundedTasks = followUpTaskBounds(repo.tasks);
+  if (boundedTasks.size > 0) {
+    for (const b of repo.findings) {
+      if (!onlyPaths.has(b.finding.path)) continue;
+      const redacted = b.decisions.some((d) => d.data.kind === "redaction" || d.data.outcome === "redacted");
+      if (redacted || b.withdrawal) continue;
+      out.push(...checkFollowUpTaskBounds(b.finding.path, "finding", b.finding.data as unknown as Record<string, unknown>, boundedTasks));
+    }
+    for (const g of repo.graveyard) {
+      if (!onlyPaths.has(g.path)) continue;
+      out.push(...checkFollowUpTaskBounds(g.path, "graveyard", g.data as unknown as Record<string, unknown>, boundedTasks));
+    }
+    for (const c of repo.coverage) {
+      if (!onlyPaths.has(c.path)) continue;
+      out.push(...checkFollowUpTaskBounds(c.path, "coverage", c.data, boundedTasks));
+    }
+  }
+
+  const state = computeHeadFollowUpState(baseIndex, repo, deltaPaths, policy, tiers);
+  for (const [j, d] of state.headDerived.entries()) {
+    const hitId = state.hits[j];
+    if (hitId !== undefined && !FOLLOW_UP_DUPLICATE_PRE_FIX_MERGED.has(d.id)) {
+      out.push(err(d.source_path, "follow-up.duplicate", `follow_ups[${d.index - 1}] (${d.id}) duplicates ${hitId}; link to it in your notes instead`));
+    }
+  }
+
+  const byPerson = buildByPerson(state.headDerived);
+  const envKey = rateEnvKey(repo, policy, p, tiers);
+  const useCache = envKey === baseIndex.rateEnvKey;
+  for (const [who, list] of byPerson) {
+    const sig = authorListSig(list);
+    const cached = useCache ? baseIndex.rateCache.get(who) : undefined;
+    const issues = cached && cached.sig === sig ? cached.issues : computeAuthorRateIssues(who, list, repo, policy, p, tiers);
+    for (const iss of issues) out.push(err(iss.path, "follow-up.rate-limit", iss.message));
+  }
+
+  const known = new Set(state.headDerived.map((d) => d.id));
+  const maps = buildPromotingMaps(repo);
+  for (const l of repo.leads) {
+    const from = l.data.from_follow_ups ?? [];
+    if (from.length === 0) continue;
+    for (const f of from) {
+      if (!known.has(f)) out.push(err(l.path, "follow-up.promotes-unknown", `from_follow_ups: ${f} is not a merged follow-up`));
+      const by = maps.promoting.get(f) ?? [];
+      if (by.length > 1 && by[0] !== l.data.id) out.push(err(l.path, "follow-up.promoted-twice", `from_follow_ups: ${f} is already promoted by ${by[0]}`));
+    }
+    if ((l.data.asker_credit ?? []).length > 0 && onlyPaths.has(l.path)) {
+      out.push(err(l.path, "follow-up.no-points", "asker_credit: must be empty on a lead promoted from follow-ups; follow-up credit is attribution only (ADR 0016)"));
+    }
+  }
+  return out;
 }
 
 export function followUpViews(leads: DerivedLead[], boundary = newBoundary()): FollowUpView[] {

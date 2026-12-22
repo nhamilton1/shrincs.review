@@ -4,19 +4,20 @@ import type { RecordCheckout } from "../../../checker/src/loader.ts";
 
 const EMPTY = Buffer.alloc(0);
 
-/** Paths `loadRepo` actually reads; evidence and platform files only need their paths for `walk`/`exists`. */
-function needsBytes(path: string): boolean {
+/** Paths `loadRepo` actually reads; evidence and platform files only need their paths for `walk`/`exists` (witness.json is read too). */
+export function needsBytes(path: string): boolean {
   const norm = path.replaceAll("\\", "/");
-  if (norm.includes("/evidence/")) return false;
+  if (norm.includes("/evidence/")) return norm.endsWith("/evidence/witness.json");
   return norm.endsWith(".md") || norm.endsWith(".yaml") || norm.endsWith("/baseline/CURRENT");
 }
 
 /** One complete validation archive. Spill to the ordinary disk loader before large trees crowd out the checker. */
 export class ArchiveCheckout implements RecordCheckout {
-  private readonly files = new Map<string, Buffer>();
-  private readonly dirs = new Map<string, Set<string>>();
+  private files = new Map<string, Buffer>();
+  private dirs = new Map<string, Set<string>>();
   private bytes = 0;
   private spilled = false;
+  private sealed = false;
 
   constructor(
     public readonly root: string,
@@ -28,6 +29,11 @@ export class ArchiveCheckout implements RecordCheckout {
     return this.spilled ? undefined : this;
   }
 
+  /** Freeze this snapshot so its directory sets and buffers can be shared by `forkWithDelta`. */
+  seal(): void {
+    this.sealed = true;
+  }
+
   private writeDisk(path: string, data: Buffer) {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, data);
@@ -35,6 +41,7 @@ export class ArchiveCheckout implements RecordCheckout {
 
   /** Called by the tar reader with normalized, contained absolute paths only. */
   add(path: string, data: Buffer): void {
+    if (this.sealed) throw new Error("archive checkout: sealed");
     const keep = needsBytes(path);
     const stored = keep ? data : EMPTY;
     this.bytes += stored.length;
@@ -60,6 +67,94 @@ export class ArchiveCheckout implements RecordCheckout {
     }
   }
 
+  /**
+   * Seal this checkout and return a new sealed snapshot with `addedOrModified` files and `deleted` paths applied.
+   * Unchanged buffers and untouched directory sets are shared with this checkout; a mutated directory set is cloned
+   * once (copy-on-write). Keys are normalized absolute paths under `this.root`. Returns undefined (never spills) when
+   * this checkout already spilled, a path is invalid, a file/directory replacement conflicts, or a limit would be
+   * exceeded, so the caller can fall back to a full tarball load.
+   */
+  forkWithDelta(
+    addedOrModified: ReadonlyMap<string, Buffer>,
+    deleted: ReadonlySet<string>,
+  ): ArchiveCheckout | undefined {
+    if (this.spilled) return undefined;
+    this.seal();
+    const validPath = (raw: string): raw is string =>
+      typeof raw === "string"
+      && raw.length > this.root.length + 1
+      && raw.length <= 512
+      && !raw.endsWith("/")
+      && !raw.endsWith(sep)
+      && raw === normalize(raw)
+      && raw.startsWith(this.root + sep);
+    for (const raw of deleted) if (!validPath(raw)) return undefined;
+    for (const raw of addedOrModified.keys()) if (!validPath(raw)) return undefined;
+
+    const candidate = new ArchiveCheckout(this.root, this.byteLimit, this.entryLimit);
+    candidate.files = new Map(this.files);
+    candidate.dirs = new Map(this.dirs);
+    candidate.bytes = this.bytes;
+    const clonedDirs = new Set<string>();
+    const ownedDir = (parent: string): Set<string> => {
+      const existing = candidate.dirs.get(parent);
+      if (!existing) {
+        const created = new Set<string>();
+        candidate.dirs.set(parent, created);
+        clonedDirs.add(parent);
+        return created;
+      }
+      if (clonedDirs.has(parent)) return existing;
+      const copy = new Set(existing);
+      candidate.dirs.set(parent, copy);
+      clonedDirs.add(parent);
+      return copy;
+    };
+
+    for (const delPath of deleted) {
+      if (candidate.dirs.has(delPath)) return undefined;
+      const old = candidate.files.get(delPath);
+      if (!old) continue;
+      candidate.bytes -= old.length;
+      candidate.files.delete(delPath);
+      for (let child = delPath; child !== this.root; ) {
+        const parent = dirname(child);
+        if (parent === child) return undefined;
+        const siblings = ownedDir(parent);
+        siblings.delete(basename(child));
+        if (siblings.size === 0) {
+          candidate.dirs.delete(parent);
+          child = parent;
+        } else break;
+      }
+    }
+
+    for (const [addPath, rawBytes] of addedOrModified) {
+      if (candidate.dirs.has(addPath)) return undefined;
+      for (let ancestor = dirname(addPath); ancestor !== this.root; ) {
+        if (candidate.files.has(ancestor)) return undefined;
+        const parent = dirname(ancestor);
+        if (parent === ancestor) return undefined;
+        ancestor = parent;
+      }
+      const stored = needsBytes(addPath) ? rawBytes : EMPTY;
+      const previous = candidate.files.get(addPath);
+      if (previous) candidate.bytes -= previous.length;
+      candidate.bytes += stored.length;
+      candidate.files.set(addPath, stored);
+      for (let child = addPath; child !== this.root; ) {
+        const parent = dirname(child);
+        if (parent === child) return undefined;
+        ownedDir(parent).add(basename(child));
+        child = parent;
+      }
+    }
+
+    if (candidate.bytes > this.byteLimit || candidate.files.size + candidate.dirs.size > this.entryLimit) return undefined;
+    candidate.seal();
+    return candidate;
+  }
+
   exists(path: string): boolean {
     return this.files.has(path) || this.dirs.has(path);
   }
@@ -75,6 +170,7 @@ export class ArchiveCheckout implements RecordCheckout {
     return data.toString("utf8");
   }
 
+  /** Shared read-only view of the stored bytes (zero-copy across COW forks; callers must not mutate). */
   readBytes(path: string): Buffer {
     const data = this.files.get(path);
     if (!data) throw new Error(`archive checkout: expected file at ${path}`);

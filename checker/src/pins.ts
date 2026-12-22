@@ -163,11 +163,12 @@ export function checkNodePinCitations(path: string, baseline: string | undefined
  * Every `pins[]` entry must name a pin in the node's own baseline, a path the pin file lists,
  * and (when given) the blob the pin file records for that path. Permalinks must use the pin's commit.
  */
-export function checkPinCitations(repo: RepoContent, index: RepoIndex): Issue[] {
+export function checkPinCitations(repo: RepoContent, index: RepoIndex, onlyPaths?: ReadonlySet<string>): Issue[] {
   const issues: Issue[] = [];
   const pins = buildPinMap(repo.pins.map((p) => p.data));
   for (const n of index.nodes.values()) {
     if (n.type === "baseline-pin") continue;
+    if (onlyPaths && !onlyPaths.has(n.path)) continue;
     const baseline = typeof n.data.baseline === "string" ? n.data.baseline : undefined;
     issues.push(...checkNodePinCitations(n.path, baseline, n.pins, pins));
   }

@@ -162,7 +162,11 @@ export function checkLinks(index: RepoIndex, policy: Policy): LinkCheckResult {
 }
 
 /** Cycle detection for acyclic link types (REQ-1102). One issue per distinct cycle found. */
-export function checkCycles(links: SemanticLink[], policy: Policy, index: RepoIndex): Issue[] {
+export function checkCycles(
+  links: SemanticLink[],
+  policy: Policy,
+  index: { nodes: { get(id: string): { path: string } | undefined } },
+): Issue[] {
   const issues: Issue[] = [];
   const adjByType = new Map<string, Map<string, string[]>>();
   for (const [type, rule] of Object.entries(policy.linkTypes.types)) {

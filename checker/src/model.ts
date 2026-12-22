@@ -748,4 +748,8 @@ export interface FindingBundle {
   decisions: RecordFile<DecisionFrontMatter>[];
   withdrawal?: RecordFile<WithdrawalFrontMatter>;
   evidence: string[]; // repo-relative paths
+  /** UTF-8 contents of `<dir>/evidence/witness.json` when present in checkout (avoids fs probe in validateContent). */
+  witnessRaw?: string;
+  /** Read error message if `<dir>/evidence/witness.json` existed in checkout but failed to read. */
+  witnessReadError?: string;
 }

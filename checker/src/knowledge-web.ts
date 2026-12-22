@@ -1141,19 +1141,24 @@ export function validateKnowledgeWeb(
     webBodyByPath?: ReadonlyMap<string, string>;
     prechecked?: WeakMap<RecordFile<unknown>, { sha256?: string; webBody?: string }>;
     designation?: DeriveContext["designation"];
+    onlyPaths?: ReadonlySet<string>;
+    baseIds?: { fndIds: { has(value: string): boolean }; grvIds: { has(value: string): boolean } };
   },
 ): Issue[] {
   const issues: Issue[] = [];
-  const fndIds = new Set(repo.findings.map((b) => b.finding.data.id));
-  const grvIds = new Set(repo.graveyard.map((g) => g.data.id));
+  const onlyPaths = streamOpts?.onlyPaths;
+  const fndIds = streamOpts?.baseIds?.fndIds ?? new Set(repo.findings.map((b) => b.finding.data.id));
+  const grvIds = streamOpts?.baseIds?.grvIds ?? new Set(repo.graveyard.map((g) => g.data.id));
 
   for (const g of repo.graveyard) {
+    if (onlyPaths && !onlyPaths.has(g.path)) continue;
     const promoted = (g.data as unknown as { promoted_to_finding?: unknown }).promoted_to_finding;
     if (typeof promoted === "string" && promoted && !fndIds.has(promoted)) {
       issues.push(err(g.path, "graveyard.promoted-target", `promoted_to_finding ${promoted} does not exist in findings/`));
     }
   }
   for (const b of repo.findings) {
+    if (onlyPaths && !onlyPaths.has(b.finding.path)) continue;
     const mo = (b.finding.data as unknown as { misalignment_origin?: unknown }).misalignment_origin;
     if (isUnknownRecord(mo)) {
       const graveyardId = optionalString(mo.graveyard_id);
@@ -1163,7 +1168,7 @@ export function validateKnowledgeWeb(
     }
   }
 
-  const webNodes = repo.nodes.filter((n) => n.data.type === "web-digest" || n.data.type === "web-topic");
+  const webNodes = repo.nodes.filter((n) => (n.data.type === "web-digest" || n.data.type === "web-topic") && (!onlyPaths || onlyPaths.has(n.path)));
   if (webNodes.length === 0) return issues;
 
   const ctx = streamOpts?.designation
@@ -1714,7 +1719,7 @@ function indexKnowledgeWeb(repo: RepoContent, opts: BuildAtlasOptions, validatio
   }
 
   // Helper to resolve parent TASK-* across explicit fields, declared links, or "Answer to TASK-xxxxxx" text
-  const resolveParentTask = (explicit: unknown, links: unknown, title: unknown, summary: unknown, bodyHead: unknown): string | null => {
+  const resolveParentTask = (explicit: unknown, links: unknown, title: unknown, summary: unknown, bodyHead: string | (() => string)): string | null => {
     const explicitText = optionalString(explicit);
     if (explicitText && explicitText.startsWith("TASK-")) return explicitText;
     for (const l of linksOf(links)) {
@@ -1724,8 +1729,11 @@ function indexKnowledgeWeb(repo: RepoContent, opts: BuildAtlasOptions, validatio
     }
     const summaryText = optionalString(summary) ?? "";
     const titleText = optionalString(title) ?? "";
-    const bodyText = optionalString(bodyHead) ?? "";
-    const m = TASK_REF_RE.exec(summaryText) ?? TASK_REF_RE.exec(titleText) ?? (bodyText ? TASK_REF_RE.exec(bodyText) : null);
+    let m = TASK_REF_RE.exec(summaryText) ?? TASK_REF_RE.exec(titleText);
+    if (!m) {
+      const bodyText = optionalString(typeof bodyHead === "function" ? bodyHead() : bodyHead) ?? "";
+      if (bodyText) m = TASK_REF_RE.exec(bodyText);
+    }
     if (m && taskIdSet.has(m[1]!)) return m[1]!;
     return null;
   };
@@ -1836,7 +1844,7 @@ function indexKnowledgeWeb(repo: RepoContent, opts: BuildAtlasOptions, validatio
       links,
       d.title,
       d.summary,
-      typeof g.body === "string" ? g.body.slice(0, 260) : "",
+      () => (typeof g.body === "string" ? g.body.slice(0, 260) : ""),
     );
     const linkCuratedTargets = links
       .filter((l) => l.type === "about" && curatedNodeIds.has(l.target))

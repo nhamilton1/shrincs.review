@@ -116,6 +116,12 @@ export class LeanRecordCache extends RecordCache {
     this.spool.flush();
   }
 
+  /** Forget one path after an incremental base advance deleted it (without beginning/ending a full load). */
+  delete(path: string): void {
+    this.entries.delete(path);
+    this.stats.files = this.entries.size;
+  }
+
   override record<F>(path: string, text: string, parse: () => RecordFile<F>): RecordFile<F> {
     const digest = createHash("sha256").update(text).digest("base64");
     const known = this.entries.get(path);
@@ -133,12 +139,14 @@ export class LeanRecordCache extends RecordCache {
     } catch (error) {
       entry.error = error as Error;
       this.entries.set(path, entry);
+      this.stats.files = this.entries.size;
       throw error;
     }
     const body = this.spool.append(parsed.body);
     const rec: RecordFile<F> = Object.freeze({ path: parsed.path, data: deepFreeze(parsed.data), get body() { return body(); } });
     entry.rec = rec as RecordFile<unknown>;
     this.entries.set(path, entry);
+    this.stats.files = this.entries.size;
     return rec;
   }
 
@@ -164,12 +172,14 @@ export class LeanRecordCache extends RecordCache {
     } catch (error) {
       entry.error = error as Error;
       this.entries.set(path, entry);
+      this.stats.files = this.entries.size;
       throw error;
     }
     const body = this.spool.appendBytes(parsed.body);
     const rec: RecordFile<F> = Object.freeze({ path, data: deepFreeze(parsed.data), get body() { return body(); } });
     entry.rec = rec as RecordFile<unknown>;
     this.entries.set(path, entry);
+    this.stats.files = this.entries.size;
     return rec;
   }
 

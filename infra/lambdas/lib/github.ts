@@ -768,8 +768,44 @@ export class GitHubClient {
   branchExists(branch: string): Promise<boolean> {
     return runHttpClient(this.branchExistsEffect(branch));
   }
-  async compareCommits(base: string, head: string): Promise<{ status: string; ahead_by: number; behind_by: number; commits: GhCommit[]; files?: GhPullFile[] }> {
-    return (await this.request<{ status: string; ahead_by: number; behind_by: number; commits: GhCommit[]; files?: GhPullFile[] }>("GET", this.r(`/compare/${base}...${head}`))).data;
+  async compareCommits(base: string, head: string): Promise<{
+    status: string;
+    ahead_by: number;
+    behind_by: number;
+    total_commits?: number;
+    truncated?: boolean;
+    commits: GhCommit[];
+    files?: GhPullFile[];
+  }> {
+    return (await this.request<{
+      status: string;
+      ahead_by: number;
+      behind_by: number;
+      total_commits?: number;
+      truncated?: boolean;
+      commits: GhCommit[];
+      files?: GhPullFile[];
+    }>("GET", this.r(`/compare/${base}...${head}`))).data;
+  }
+
+  compareCommitsEffect(base: string, head: string): Effect.Effect<{
+    status: string;
+    ahead_by: number;
+    behind_by: number;
+    total_commits?: number;
+    truncated?: boolean;
+    commits: GhCommit[];
+    files?: GhPullFile[];
+  }, GitHubRequestError> {
+    return this.requestEffect<{
+      status: string;
+      ahead_by: number;
+      behind_by: number;
+      total_commits?: number;
+      truncated?: boolean;
+      commits: GhCommit[];
+      files?: GhPullFile[];
+    }>("GET", this.r(`/compare/${base}...${head}`)).pipe(Effect.map((r) => r.data));
   }
 
   downloadArchiveEffect(sha: string, format: "tarball" | "zipball" = "tarball"): Effect.Effect<Download, GitHubRequestError> {

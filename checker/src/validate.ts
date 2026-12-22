@@ -7,14 +7,19 @@ import { campaignById, validateCampaigns } from "./campaigns.ts";
 import { recordContentSha256, validateKnowledgeWeb } from "./knowledge-web.ts";
 import { checkPlainWriting, checkPlainWritingAll } from "./plain-writing.ts";
 import { checkImplementerContext, type ImplementerContextIndex } from "./implementer-context.ts";
-import { type DeferDuplicates, type DuplicateHits, type DuplicateSearch, validateFollowUps } from "./follow-ups.ts";
+import { FOLLOW_UP_TREE_RULES, type DeferDuplicates, type DuplicateHits, type DuplicateSearch, validateFollowUps, validateFollowUpsIncremental } from "./follow-ups.ts";
 import { activeException, validateGovernance } from "./governance.ts";
 import { validateThroughput } from "./throughput.ts";
 import { indexRepo } from "./graph.ts";
 import { err, flag, type Issue } from "./issues.ts";
 import { lintContent } from "./lint-content.ts";
 import { lintQuotes, type QuotesPolicy } from "./lint-quotes.ts";
-import { checkCycles, checkLinks, checkRequiredLinks } from "./links.ts";
+import { checkCycles, checkLinks, checkRequiredLinks, type SemanticLink } from "./links.ts";
+import {
+  type BaseValidationIndex, type PriorAnchorBaseIndex, type PriorAnchorEntry, type ValidationOverlay,
+  effectiveNodesAtPaths, evaluateNodeLinksForScoped, linkTypesKey, nodeRecordsAtPaths,
+  preparePriorOverlay, prepareValidationOverlay, scopedRequiredIssues,
+} from "./base-validation-index.ts";
 import { loadRepo } from "./loader.ts";
 import type { RecordCache } from "./record-cache.ts";
 import type { PinFrontMatter, PinRef, RecordFile, RepoContent, Tier } from "./model.ts";
@@ -419,6 +424,19 @@ export interface ValidateOptions {
   pinIssuesByPath?: ReadonlyMap<string, Issue[]>;
   /** Optional phase callback for long local CLI runs (written to stderr by the caller, never stdout). */
   onProgress?: (phase: string) => void;
+  /**
+   * Optional path filter for callers that retain only issues on `onlyPaths` plus `FOLLOW_UP_TREE_RULES`.
+   * Guaranteed exact equivalence:
+   *   validateContent(repo, policy, { ...opts, onlyPaths })
+   *     === validateContent(repo, policy, opts).filter((i) => onlyPaths.has(i.path) || FOLLOW_UP_TREE_RULES.has(i.rule))
+   */
+  onlyPaths?: ReadonlySet<string>;
+  /** Explicit clock for date-dependent eligibility exception checks (`activeException`). Defaults to `new Date()`. */
+  now?: Date;
+  /** Reusable base-tree derived index + delta paths for O(delta) scoped validation. Read-only during validateContent. */
+  baseIndex?: BaseValidationIndex;
+  /** All repo-relative paths that differ between `baseIndex.repo` and `repo` (added, modified, AND deleted). Required when `baseIndex` is used. */
+  deltaPaths?: ReadonlySet<string>;
 }
 
 /** All checks over loaded content. Pure apart from `checkBaselineCurrent`'s directory probe. */
@@ -441,17 +459,73 @@ export async function validateContentInParallel(
   return issues.slice(0, position).concat(await pending, issues.slice(position));
 }
 
+function scopedRecordsWithKinds(repo: RepoContent, onlyPaths: ReadonlySet<string>): [RecordKind, RecordFile<unknown>][] {
+  const out: [RecordKind, RecordFile<unknown>][] = [];
+  for (const p of repo.pins) if (onlyPaths.has(p.path)) out.push(["baseline-pin", p]);
+  for (const t of repo.tasks) if (onlyPaths.has(t.path)) out.push(["task", t]);
+  for (const b of repo.findings) {
+    if (onlyPaths.has(b.finding.path)) out.push(["finding", b.finding]);
+    for (const r of b.reviews) if (onlyPaths.has(r.path)) out.push(["review", r]);
+    for (const d of b.decisions) if (onlyPaths.has(d.path)) out.push(["decision", d]);
+    if (b.withdrawal && onlyPaths.has(b.withdrawal.path)) out.push(["withdrawal", b.withdrawal]);
+  }
+  for (const r of repo.reviews) if (onlyPaths.has(r.path)) out.push(["review", r]);
+  for (const d of repo.decisions) if (onlyPaths.has(d.path)) out.push(["decision", d]);
+  for (const l of repo.leads) if (onlyPaths.has(l.path)) out.push(["lead", l]);
+  for (const g of repo.graveyard) if (onlyPaths.has(g.path)) out.push(["graveyard", g]);
+  for (const n of repo.nodes) {
+    if (!onlyPaths.has(n.path)) continue;
+    const k = nodeKindOf(n.path);
+    if (k) out.push([k, n]);
+  }
+  for (const c of repo.coverage) if (onlyPaths.has(c.path)) out.push(["coverage", c]);
+  for (const p of repo.people) if (onlyPaths.has(p.path)) out.push(["person", p]);
+  return out;
+}
+
+function witnessIssuesForBundle(
+  repo: RepoContent,
+  b: RepoContent["findings"][number],
+  witnessPath: string,
+  validPinIds: ReadonlySet<string>,
+): Issue[] {
+  const ext = b as typeof b & { witnessRaw?: string; witnessReadError?: string };
+  if (ext.witnessReadError !== undefined) {
+    return [err(witnessPath, "witness.read", `cannot read witness manifest: ${ext.witnessReadError}`)];
+  }
+  if (ext.witnessRaw !== undefined) {
+    return validateWitnessManifest(ext.witnessRaw, witnessPath, { evidenceFiles: b.evidence, validPins: validPinIds }).issues;
+  }
+  if (!repo.root) return [];
+  const absWitness = join(repo.root, witnessPath);
+  if (!existsSync(absWitness)) return [];
+  try {
+    const raw = readFileSync(absWitness, "utf8");
+    return validateWitnessManifest(raw, witnessPath, { evidenceFiles: b.evidence, validPins: validPinIds }).issues;
+  } catch (e) {
+    return [err(witnessPath, "witness.read", `cannot read witness manifest: ${(e as Error).message}`)];
+  }
+}
+
 function runChecks(repo: RepoContent, policy: Policy, opts: ValidateOptions, defer?: DeferDuplicates): Issue[] {
   const issues: Issue[] = [];
   const report = (phase: string) => opts.onProgress?.(phase);
   const cache = opts.cache;
   const quotes = policy.quotes as unknown as QuotesPolicy;
+  const onlyPaths = opts.onlyPaths;
+  const scoped = onlyPaths !== undefined;
+  const keepScoped = (i: Issue) => !scoped || onlyPaths.has(i.path) || FOLLOW_UP_TREE_RULES.has(i.rule);
+  const baseIndex = opts.baseIndex;
+  const deltaPaths = opts.deltaPaths;
+  const overlay: ValidationOverlay | undefined = scoped && baseIndex && deltaPaths && baseIndex.linkTypesKey === linkTypesKey(policy)
+    ? prepareValidationOverlay(baseIndex, repo, deltaPaths, policy)
+    : undefined;
   // With a cache, the pin list keeps its identity while every pin record does, so it can key the quote lint.
   const pins = cache ? cache.stableList("pins", repo.pins.map((p) => p.data)) : repo.pins.map((p) => p.data);
   // Policy sections key the cached checks by content, so a reloaded but unchanged policy still hits.
   const contentKey = cache ? JSON.stringify(policy.contentLint ?? null) : "";
   const quotesKey = cache ? JSON.stringify(quotes ?? null) : "";
-  const allRecords = recordsWithKinds(repo);
+  const allRecords = scoped ? scopedRecordsWithKinds(repo, onlyPaths) : recordsWithKinds(repo);
   report(`checking ${allRecords.length} record(s) for schema, content and quotes`);
   for (const [kind, rec] of allRecords) {
     const done = opts.prechecked?.get(rec);
@@ -486,6 +560,7 @@ function runChecks(repo: RepoContent, policy: Policy, opts: ValidateOptions, def
   report("checking tasks, decisions and findings");
   const campaignsById = campaignById(repo.campaigns);
   for (const t of repo.tasks) {
+    if (scoped && !onlyPaths.has(t.path)) continue;
     const n = /^TASK-(\d+)$/.exec(String(t.data.id ?? ""));
     if (n && Number(n[1]) > GENERATED_TASK_ID_FLOOR) {
       issues.push(err(t.path, "task.id-range", `task IDs above TASK-${GENERATED_TASK_ID_FLOOR} are reserved for tasks the Task API generates`));
@@ -510,6 +585,7 @@ function runChecks(repo: RepoContent, policy: Policy, opts: ValidateOptions, def
     }
   };
   for (const d of repo.decisions) {
+    if (scoped && !onlyPaths.has(d.path)) continue;
     if (typeof d.data.subject === "string" && d.data.subject.startsWith("FND-")) {
       issues.push(err(d.path, "decision.subject-dir", "finding decisions live in findings/<FND-id>/decisions/"));
     }
@@ -517,8 +593,22 @@ function runChecks(repo: RepoContent, policy: Policy, opts: ValidateOptions, def
   }
   const validPinIds = new Set(repo.pins.map((p) => String(p.data.id)));
   for (const b of repo.findings) {
-    for (const d of b.decisions) checkDecisionAuthor(d);
+    const witnessPath = `${b.dir}/evidence/witness.json`;
+    if (
+      scoped &&
+      !onlyPaths.has(b.finding.path) &&
+      !b.reviews.some((r) => onlyPaths.has(r.path)) &&
+      !b.decisions.some((d) => onlyPaths.has(d.path)) &&
+      !onlyPaths.has(witnessPath)
+    ) {
+      continue;
+    }
+    for (const d of b.decisions) {
+      if (scoped && !onlyPaths.has(d.path)) continue;
+      checkDecisionAuthor(d);
+    }
     for (const rec of [b.finding, ...b.reviews]) {
+      if (scoped && !onlyPaths.has(rec.path)) continue;
       if (!Array.isArray(rec.data.evidence_receipts)) continue;
       for (const [i, receipt] of rec.data.evidence_receipts.entries()) {
         if (typeof receipt?.evidence_path === "string" && !b.evidence.includes(receipt.evidence_path)) {
@@ -526,26 +616,18 @@ function runChecks(repo: RepoContent, policy: Policy, opts: ValidateOptions, def
         }
       }
     }
-    const witnessPath = `${b.dir}/evidence/witness.json`;
-    if (b.evidence.includes(witnessPath) && repo.root) {
-      const absWitness = join(repo.root, witnessPath);
-      if (existsSync(absWitness)) {
-        try {
-          const raw = readFileSync(absWitness, "utf8");
-          issues.push(...validateWitnessManifest(raw, witnessPath, { evidenceFiles: b.evidence, validPins: validPinIds }).issues);
-        } catch (e) {
-          issues.push(err(witnessPath, "witness.read", `cannot read witness manifest: ${(e as Error).message}`));
-        }
-      }
+    if ((!scoped || onlyPaths.has(witnessPath)) && b.evidence.includes(witnessPath)) {
+      issues.push(...witnessIssuesForBundle(repo, b, witnessPath, validPinIds));
     }
   }
   // OQ-15 (§3.4.2): high/critical claims by a T1 finder need operator_reviewed: yes. Live API effective tiers
   // (`opts.tiers`) take precedence so computed T2/T3 finders are not blocked (issue 2890); otherwise maintainers are
   // T3 and active governance eligibility exceptions apply (default T1; expired exceptions fall back, ADR 0019).
   // A live T0 is treated like T1 here: only T2 and above lift the requirement.
-  const today = new Date();
+  const today = opts.now ?? new Date();
   const tierOf = new Map(repo.governance.exceptions.filter((t) => activeException(repo.governance, t.id, today) === t).map((t) => [t.id, t.tier]));
   for (const b of repo.findings) {
+    if (scoped && !onlyPaths.has(b.finding.path)) continue;
     const f = b.finding.data;
     const finder = f.authors?.[0];
     const finderTier = finder === undefined ? undefined : (opts.tiers?.get(finder) ?? (maintainerIds.has(finder) ? "T3" : tierOf.get(finder)) ?? "T1");
@@ -556,6 +638,7 @@ function runChecks(repo: RepoContent, policy: Policy, opts: ValidateOptions, def
   for (const [, rec] of allRecords) issues.push(...(opts.prechecked?.get(rec)?.subagents ?? subagentFlags(rec)));
   if (opts.prechecked) {
     for (const b of repo.findings) {
+      if (scoped && !onlyPaths.has(b.finding.path)) continue;
       const done = opts.prechecked.get(b.finding)?.plainWriting;
       if (done) issues.push(...done);
       else {
@@ -563,55 +646,164 @@ function runChecks(repo: RepoContent, policy: Policy, opts: ValidateOptions, def
         issues.push(...checkPlainWriting(b.finding.path, String(f.created ?? ""), typeof f.title === "string" ? f.title : "", b.finding.body));
       }
     }
+  } else if (scoped) {
+    for (const b of repo.findings) {
+      if (!onlyPaths.has(b.finding.path)) continue;
+      const f = b.finding.data as { created?: unknown; title?: unknown };
+      issues.push(...checkPlainWriting(b.finding.path, String(f.created ?? ""), typeof f.title === "string" ? f.title : "", b.finding.body));
+    }
   } else {
     issues.push(...checkPlainWritingAll(repo));
   }
   report("checking governance, campaigns, points and throughput policy");
-  issues.push(...validateGovernance(repo.governance));
-  issues.push(...validateCampaigns(repo.campaigns, repo.pins));
-  issues.push(...validatePointsPolicy(policy));
-  issues.push(...validateThroughput(policy, repo.governance));
-  issues.push(...checkBaselineCurrent(repo));
+  {
+    const policyIssues = [
+      ...validateGovernance(repo.governance),
+      ...validateCampaigns(repo.campaigns, repo.pins),
+      ...validatePointsPolicy(policy),
+      ...validateThroughput(policy, repo.governance),
+      ...checkBaselineCurrent(repo),
+    ];
+    if (scoped) issues.push(...policyIssues.filter((i) => onlyPaths.has(i.path)));
+    else issues.push(...policyIssues);
+  }
   report(`indexing repository graph (${allRecords.length} records, ${repo.nodes.length} nodes)`);
-  const index = indexRepo(repo);
-  issues.push(...index.issues);
-  if (opts.pinIssuesByPath) {
-    for (const n of index.nodes.values()) {
-      if (n.type === "baseline-pin") continue;
-      const pinIss = opts.pinIssuesByPath.get(n.path);
-      if (pinIss) issues.push(...pinIss);
+  let fullIndex: ReturnType<typeof indexRepo> | undefined;
+  let followUpIndex: { nodes: { has(id: string): boolean } };
+  if (scoped && overlay) {
+    for (const { path: recPath, id } of nodeRecordsAtPaths(repo, onlyPaths)) {
+      const occ = overlay.occurrencesForId(id);
+      const pos = occ.findIndex((o) => o.path === recPath);
+      if (pos > 0) issues.push(err(recPath, "id.duplicate", `ID ${id} is already used by ${occ[0]!.path}`));
     }
+    const scopedNodes = effectiveNodesAtPaths(repo, overlay, onlyPaths);
+    if (opts.pinIssuesByPath) {
+      for (const n of scopedNodes) {
+        if (n.type === "baseline-pin") continue;
+        const pinIss = opts.pinIssuesByPath.get(n.path);
+        if (pinIss) issues.push(...pinIss);
+      }
+    } else {
+      const pinMap = buildPinMap(repo.pins.map((p) => p.data));
+      for (const n of scopedNodes) {
+        if (n.type === "baseline-pin") continue;
+        const baseline = typeof n.data.baseline === "string" ? n.data.baseline : undefined;
+        issues.push(...checkNodePinCitations(n.path, baseline, n.pins, pinMap));
+      }
+    }
+    const evals: { node: (typeof scopedNodes)[number]; semantic: SemanticLink[] }[] = [];
+    for (const n of scopedNodes) {
+      const ev = evaluateNodeLinksForScoped(n, overlay, policy);
+      issues.push(...ev.issues);
+      evals.push({ node: n, semantic: ev.semantic });
+    }
+    let anyOutgoingAcyclic = false;
+    for (const { node, semantic } of evals) {
+      if (semantic.some((l) => policy.linkTypes.types[l.type]?.acyclic && l.from === node.id)) {
+        anyOutgoingAcyclic = true;
+        break;
+      }
+    }
+    if (anyOutgoingAcyclic) {
+      const acyclicLinks: SemanticLink[] = overlay.getAcyclicEdges().map((e) => ({
+        type: e.type, from: e.from, to: e.to, declaredOn: e.from, path: e.path,
+      }));
+      const cycleIndex = {
+        nodes: {
+          get: (id: string) => {
+            const node = overlay.getNode(id);
+            return node ? { path: node.path } : undefined;
+          },
+        },
+      };
+      issues.push(...checkCycles(acyclicLinks, policy, cycleIndex).filter((i) => onlyPaths.has(i.path)));
+    }
+    for (const { node, semantic } of evals) issues.push(...scopedRequiredIssues(node, semantic, overlay));
+    followUpIndex = {
+      nodes: { has: (id: string) => overlay.hasNode(id) },
+    };
   } else {
-    issues.push(...checkPinCitations(repo, index));
+    const index = indexRepo(repo);
+    fullIndex = index;
+    if (scoped) issues.push(...index.issues.filter((i) => onlyPaths.has(i.path)));
+    else issues.push(...index.issues);
+    if (opts.pinIssuesByPath) {
+      for (const n of index.nodes.values()) {
+        if (n.type === "baseline-pin") continue;
+        if (scoped && !onlyPaths.has(n.path)) continue;
+        const pinIss = opts.pinIssuesByPath.get(n.path);
+        if (pinIss) issues.push(...pinIss);
+      }
+    } else {
+      issues.push(...(scoped ? checkPinCitations(repo, index, onlyPaths) : checkPinCitations(repo, index)));
+    }
+    const { issues: linkIssues, links } = checkLinks(index, policy);
+    if (scoped) {
+      issues.push(...linkIssues.filter((i) => onlyPaths.has(i.path)));
+      issues.push(...checkCycles(links, policy, index).filter((i) => onlyPaths.has(i.path)));
+      issues.push(...checkRequiredLinks(index, links).filter((i) => onlyPaths.has(i.path)));
+    } else {
+      issues.push(...linkIssues);
+      issues.push(...checkCycles(links, policy, index));
+      issues.push(...checkRequiredLinks(index, links));
+    }
+    followUpIndex = index;
   }
   report("checking links, cycles, required links, follow-ups and implementer context");
-  {
-    const { issues: linkIssues, links } = checkLinks(index, policy);
-    issues.push(...linkIssues);
-    issues.push(...checkCycles(links, policy, index));
-    issues.push(...checkRequiredLinks(index, links));
-  }
   const followUpStart = issues.length;
-  issues.push(...validateFollowUps(repo, policy, index, opts.cache, opts.tiers,
-    defer && ((input, offset, combine) => defer(input, followUpStart + offset, combine))));
-  issues.push(...checkImplementerContext(repo, opts.implementerContext));
+  if (scoped && overlay && !defer) {
+    issues.push(...validateFollowUpsIncremental(
+      repo, policy, followUpIndex, onlyPaths, baseIndex!.followUps, overlay.deltaPaths, opts.tiers,
+    ));
+  } else if (scoped) {
+    const idxForFu = fullIndex ?? indexRepo(repo);
+    let deferredOffset: number | undefined;
+    let deferredCall: { input: DuplicateSearch; combine: (w: DuplicateHits, e: DuplicateHits) => Issue[] } | undefined;
+    const full = validateFollowUps(
+      repo, policy, idxForFu, opts.cache, opts.tiers,
+      defer && ((input, offset, combine) => {
+        deferredOffset = offset;
+        deferredCall = { input, combine };
+      }),
+    );
+    let filteredOffset = 0;
+    for (let i = 0; i < full.length; i++) {
+      const iss = full[i]!;
+      if (onlyPaths.has(iss.path) || FOLLOW_UP_TREE_RULES.has(iss.rule)) {
+        issues.push(iss);
+        if (deferredOffset !== undefined && i < deferredOffset) filteredOffset++;
+      }
+    }
+    if (defer && deferredCall) {
+      const { input, combine } = deferredCall;
+      defer(input, followUpStart + filteredOffset, (w, e) => combine(w, e).filter(keepScoped));
+    }
+  } else {
+    issues.push(...validateFollowUps(
+      repo, policy, fullIndex!, opts.cache, opts.tiers,
+      defer && ((input, offset, combine) => defer(input, followUpStart + offset, combine)),
+    ));
+  }
+  issues.push(...checkImplementerContext(repo, opts.implementerContext, scoped ? onlyPaths : undefined));
   const designation = opts.designations ? (id: string) => opts.designations!.get(id) : undefined;
   report(`checking knowledge web (${repo.nodes.length} nodes)`);
-  issues.push(...validateKnowledgeWeb(repo, policy, { prechecked: opts.prechecked, designation }));
+  issues.push(...validateKnowledgeWeb(repo, policy, {
+    prechecked: opts.prechecked,
+    designation,
+    ...(scoped ? { onlyPaths } : {}),
+    ...(overlay ? { baseIds: { fndIds: overlay.getFndIdsSet(), grvIds: overlay.getGrvIdsSet() } } : {}),
+  }));
   report("checking prior-work citations");
-  issues.push(...checkPriorWorkCitations(repo, opts.prechecked, opts.citationSubmissionPaths, opts.submissionDate));
+  issues.push(...checkPriorWorkCitations(
+    repo, opts.prechecked, opts.citationSubmissionPaths, opts.submissionDate,
+    scoped ? onlyPaths : undefined,
+    scoped && baseIndex && deltaPaths ? baseIndex : undefined,
+    scoped ? (overlay?.deltaPaths ?? deltaPaths) : undefined,
+  ));
   return issues;
 }
 
-interface PriorAnchorEntry {
-  id: string;
-  prefix: string;
-  kind: "finding" | "graveyard" | "coverage";
-  date: string;
-  seq: number;
-  lease: string | null;
-  leaseSeq: number | undefined;
-}
+// PriorAnchorEntry is shared with the base validation index.
 
 function citationLeaseSequence(lease: string | null): number | undefined {
   if (!lease || !/^LSE-\d{6,}$/.test(lease)) return undefined;
@@ -654,6 +846,9 @@ export function checkPriorWorkCitations(
   prechecked?: WeakMap<RecordFile<unknown>, PrecheckedRecord>,
   submissionPaths?: ReadonlySet<string>,
   submissionDate?: string,
+  onlyPaths?: ReadonlySet<string>,
+  basePriorByAnchor?: PriorAnchorBaseIndex,
+  deltaPaths?: ReadonlySet<string>,
 ): Issue[] {
   const effectiveSubmissionDay = submissionDate && /^\d{4}-\d{2}-\d{2}/.test(submissionDate) ? submissionDate.slice(0, 10) : undefined;
   const effectiveCreatedFor = (path: string, created: unknown): unknown => {
@@ -665,11 +860,13 @@ export function checkPriorWorkCitations(
   const candidates: { kind: "finding" | "graveyard"; rec: RecordFile<unknown> }[] = [];
   for (const b of repo.findings) {
     if (b.withdrawal) continue;
+    if (onlyPaths && !onlyPaths.has(b.finding.path)) continue;
     const d = b.finding.data as unknown as Record<string, unknown>;
     const ag = d.agent && typeof d.agent === "object" && !Array.isArray(d.agent) ? (d.agent as { protocol_version?: unknown }) : undefined;
     if (requiresPriorWorkCitation(ag, effectiveCreatedFor(b.finding.path, d.created))) candidates.push({ kind: "finding", rec: b.finding });
   }
   for (const g of repo.graveyard) {
+    if (onlyPaths && !onlyPaths.has(g.path)) continue;
     const d = g.data as unknown as Record<string, unknown>;
     const ag = d.agent && typeof d.agent === "object" && !Array.isArray(d.agent) ? (d.agent as { protocol_version?: unknown }) : undefined;
     if (requiresPriorWorkCitation(ag, effectiveCreatedFor(g.path, d.created))) candidates.push({ kind: "graveyard", rec: g });
@@ -677,14 +874,17 @@ export function checkPriorWorkCitations(
   if (candidates.length === 0) return [];
 
   const byAnchor = new Map<string, PriorAnchorEntry[]>();
+  const priorOverlay = basePriorByAnchor && deltaPaths ? preparePriorOverlay(basePriorByAnchor, repo, deltaPaths) : undefined;
+  const entriesForAnchor = (anchor: string): readonly PriorAnchorEntry[] =>
+    priorOverlay ? priorOverlay.entriesForAnchor(anchor) : (byAnchor.get(anchor) ?? []);
   // Sentinel meaning an ID appeared under more than one lease on this anchor (cannot be excluded by a single lease).
   const MULTI_LEASE = Symbol("multi-lease");
   const acceptableByAnchor = new Map<string, Map<string, string | null | typeof MULTI_LEASE>>();
   const getAcceptable = (anchor: string): Map<string, string | null | typeof MULTI_LEASE> | undefined => {
     let acc = acceptableByAnchor.get(anchor);
     if (acc) return acc;
-    const entries = byAnchor.get(anchor);
-    if (!entries) return undefined;
+    const entries = entriesForAnchor(anchor);
+    if (entries.length === 0) return undefined;
     acc = new Map();
     for (const e of entries) {
       const prev = acc.get(e.id);
@@ -694,7 +894,7 @@ export function checkPriorWorkCitations(
     acceptableByAnchor.set(anchor, acc);
     return acc;
   };
-  const addEntry = (data: Record<string, unknown>, kind: PriorAnchorEntry["kind"]) => {
+  const addEntry = (data: Record<string, unknown>, kind: PriorAnchorEntry["kind"], path: string) => {
     const id = typeof data.id === "string" ? data.id : "";
     if (!id) return;
     const date = typeof data.created === "string" ? data.created.slice(0, 10) : "";
@@ -707,6 +907,7 @@ export function checkPriorWorkCitations(
       seq: seqOfRecordId(id),
       lease,
       leaseSeq: citationLeaseSequence(lease),
+      path,
     };
     for (const a of allAnchorsForIndex(data)) {
       let arr = byAnchor.get(a);
@@ -717,11 +918,13 @@ export function checkPriorWorkCitations(
       arr.push(entry);
     }
   };
-  for (const b of repo.findings) {
-    if (!b.withdrawal) addEntry(b.finding.data as unknown as Record<string, unknown>, "finding");
+  if (!priorOverlay) {
+    for (const b of repo.findings) {
+      if (!b.withdrawal) addEntry(b.finding.data as unknown as Record<string, unknown>, "finding", b.finding.path);
+    }
+    for (const g of repo.graveyard) addEntry(g.data as unknown as Record<string, unknown>, "graveyard", g.path);
+    for (const c of repo.coverage) addEntry(c.data as unknown as Record<string, unknown>, "coverage", c.path);
   }
-  for (const g of repo.graveyard) addEntry(g.data as unknown as Record<string, unknown>, "graveyard");
-  for (const c of repo.coverage) addEntry(c.data as unknown as Record<string, unknown>, "coverage");
 
   const issues: Issue[] = [];
   for (const { kind, rec } of candidates) {
@@ -764,7 +967,7 @@ export function checkPriorWorkCitations(
     let firstOlderAnchor: string | null = null;
     let firstAmbiguousAnchor: string | null = null;
     outerScan: for (const a of anchors) {
-      for (const e of byAnchor.get(a) ?? []) {
+      for (const e of entriesForAnchor(a)) {
         if (e.id === id) continue;
         if (recLease && e.lease === recLease) continue;
         if (e.kind !== "finding" && e.kind !== "graveyard") continue;
