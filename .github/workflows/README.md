@@ -63,8 +63,9 @@ disabled. Fixture jobs omit only the root tasks, findings, graveyard and reviews
 - `check-e2e` (4 Playwright shards): `tests/e2e/shard-reporter.ts` balances parallel tests by estimated cost and keeps
   describe blocks together. The browser install reuses a lockfile-keyed download cache saved on `main`. On `build/**`
   shard 1 also builds the sampled live site.
-- `check-rust` (2 shards: `rules`, `core`): `rules` generates `content` and `cases` TypeScript inputs against the full
-  live tree during Cargo compilation, checks both, then checks out the deterministic sample and runs `generated`,
+- `check-rust` (2 shards: `rules`, `core`): `rules` compiles its Cargo targets, then generates the `content` and
+  `cases` TypeScript inputs one after the other against the full live tree (each loads every record; run together
+  with Cargo they exhausted the 16 GB runner), checks both, then checks out the deterministic sample and runs `generated`,
   `kat_pin` and `import_prepared`; `core` runs Clippy, library/binaries/examples/doctests, and all remaining Cargo
   integration targets discovered from Cargo metadata (running `server`'s disconnect test in isolation last). Without
   `SHRINCS_RULES_SHARD`, `cargo test --locked` still runs the complete suite.

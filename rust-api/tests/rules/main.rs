@@ -154,7 +154,7 @@ fn run(part: &Part, bun: &str, dir: &Path, sample: &Path) -> (usize, Vec<String>
     let (seed, scale) = (std::env::var("RULES_SEED").unwrap_or("1".into()), std::env::var("RULES_SCALE").map_or(1, |s| s.parse().expect("RULES_SCALE")));
     let count = part.count * scale;
     let out = if let Some(input) = std::env::var_os("SHRINCS_RULES_INPUT_DIR") {
-        // ci-rust-tests.ts ran the same generator alongside cargo test --no-run.
+        // ci-rust-tests.ts ran the same generator after cargo test --no-run.
         PathBuf::from(input).join(format!("{}-{count}-{seed}.jsonl", part.name))
     } else {
         let out = dir.join(format!("{}.jsonl", part.name));

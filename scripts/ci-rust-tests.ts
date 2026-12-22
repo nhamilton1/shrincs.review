@@ -1,7 +1,7 @@
 // Run from rust-api/ (or anywhere for `sample`). Cargo, not a checked-in list of filenames, discovers the integration tests.
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -51,13 +51,28 @@ function generateRules(part: "content" | "cases", dir: string, root: string) {
   return once(spawn(process.execPath, [`tests/rules/${part}.ts`, out, String(count), seed, root], { stdio: "inherit" }), "close");
 }
 
+// One generator at a time: each loads every live record (content.ts peaked at 3.4 GB and cases.ts above 5.4 GB at
+// 269,000 files), and the live tree itself sits in /dev/shm. Run side by side, plus Cargo, they exhausted the 16 GB
+// runner and it shut down mid-compile (exit 143).
 async function generateLiveRuleInputs(dir: string, root: string): Promise<number> {
-  const [[contentCode], [casesCode]] = await Promise.all([
-    generateRules("content", dir, root),
-    generateRules("cases", dir, root),
-  ]);
-  if ((contentCode ?? 1) !== 0) return Number(contentCode ?? 1);
-  return Number(casesCode ?? 1);
+  for (const part of ["content", "cases"] as const) {
+    const [code] = await generateRules(part, dir, root);
+    if ((code ?? 1) !== 0) return Number(code ?? 1);
+  }
+  return 0;
+}
+
+// In CI the generator starts in an earlier workflow step and waits on this FIFO until Cargo has compiled the
+// rules-shard binaries, so the generators never compete with rustc for memory. Either side may create it first.
+const COMPILED_FIFO = "compiled";
+function compiledFifo(dir: string): string {
+  const path = join(dir, COMPILED_FIFO);
+  try {
+    execFileSync("mkfifo", [path], { stdio: "ignore" });
+  } catch {
+    if (!statSync(path, { throwIfNoEntry: false })?.isFIFO()) throw new Error(`Rust CI: cannot create ${path}`);
+  }
+  return path;
 }
 
 if (import.meta.main) {
@@ -70,6 +85,8 @@ if (import.meta.main) {
     const root = readFileSync(join(process.env.RUNNER_TEMP!, "live-root"), "utf8").trim();
     const dir = process.argv[4]!;
     if (shard === "rules") {
+      // Blocks until the integration-tests step reports that `cargo test --no-run` finished.
+      readFileSync(compiledFifo(dir));
       process.exit(await generateLiveRuleInputs(dir, root));
     }
     if (shard !== "content" && shard !== "cases") throw new Error(`Rust CI: no live generator for ${shard}`);
@@ -88,15 +105,25 @@ if (import.meta.main) {
   if (!tests?.length) throw new Error(`Rust CI: unknown or empty shard ${shard}`);
 
   if (shard === "rules") {
-    // Generate live content + cases inputs while Cargo compiles all rules-shard binaries.
+    // Compile all rules-shard binaries, then generate the live content + cases inputs (CI: in the background step).
     const dir = sparse ? process.env.RULES_DIR! : mkdtempSync(join(tmpdir(), "rules-input-"));
     const allArgs = ["test", "--locked", ...tests.flatMap(name => ["--test", name])];
     const rulesOnly = ["test", "--locked", "--test", "rules"];
     try {
-      const local = sparse ? undefined : generateLiveRuleInputs(dir, REPO_ROOT);
       execFileSync("cargo", [...allArgs, "--no-run"], { stdio: "inherit" });
-      const generated = local ? await local :
-        execFileSync("timeout", ["180", "cat", join(dir, "status")], { encoding: "utf8" }).trim();
+      let generated: string | number;
+      if (sparse) {
+        // The generator may still be finishing the live checkout (up to 180 s) before it reads the FIFO. If it
+        // already failed, nobody reads it: carry on and report its status and log below.
+        try {
+          execFileSync("timeout", ["240", "sh", "-c", 'echo 1 > "$1"', "sh", compiledFifo(dir)]);
+        } catch {
+          console.error("Rust CI: the rules generator did not pick up the compile signal");
+        }
+        generated = execFileSync("timeout", ["900", "cat", join(dir, "status")], { encoding: "utf8" }).trim();
+      } else {
+        generated = await generateLiveRuleInputs(dir, REPO_ROOT);
+      }
       if (sparse) process.stdout.write(readFileSync(join(dir, "generator.log")));
       if (String(generated) !== "0") throw new Error(`Rust CI: rules generator exited ${generated}`);
       for (const part of ["content", "cases"] as const) {
