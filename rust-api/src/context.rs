@@ -339,7 +339,8 @@ pub struct App {
     pub cache: Mutex<SnapshotCache>,
     write_overload: Mutex<WriteOverloadState>,
     turns: OnceLock<Weak<crate::turns::Turns>>,
-    last_writer_hold: Mutex<Option<(&'static str, u64)>>,
+    /// How long each kind of work held the writer, and how long HTTP writes waited for it, over the last five minutes.
+    writer_holds: Mutex<WriterHolds>,
     /// Set when snapshots are built beside the requests (`readWorkers`), as in production.
     pub snapshots: OnceLock<SnapshotService>,
     /// State of one module, by type: `ctx.app.state.get(|| Mutex::new(Replays::default()))`.
@@ -427,12 +428,94 @@ impl WriteOverloadState {
     }
 }
 
+const HOLD_RING_SECS: usize = 300;
+/// Labels shown per window in `writer_hold_stats`, largest total first.
+const WRITER_TOP: usize = 12;
+
+/// Holds of one label: how many, how long in all, and the longest.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct HoldAgg {
+    pub count: u64,
+    pub total_ms: u64,
+    pub max_ms: u64,
+}
+
+impl HoldAgg {
+    fn add(&mut self, ms: u64) {
+        self.count += 1;
+        self.total_ms = self.total_ms.saturating_add(ms);
+        self.max_ms = self.max_ms.max(ms);
+    }
+
+    fn merge(&mut self, o: &HoldAgg) {
+        self.count += o.count;
+        self.total_ms = self.total_ms.saturating_add(o.total_ms);
+        self.max_ms = self.max_ms.max(o.max_ms);
+    }
+
+    /// The `n` labels with the most time, as a JSON list (an object would lose the order).
+    fn top(all: &[(String, HoldAgg)], n: usize) -> Value {
+        all.iter().take(n).map(|(label, a)| serde_json::json!({ "label": label, "count": a.count, "total_ms": a.total_ms, "max_ms": a.max_ms })).collect()
+    }
+}
+
+/// Per-second buckets of holds by label, oldest first, for the last `HOLD_RING_SECS` seconds.
+#[derive(Default)]
+pub(crate) struct HoldRing {
+    buckets: std::collections::VecDeque<(i64, HashMap<String, HoldAgg>)>,
+}
+
+impl HoldRing {
+    pub(crate) fn add(&mut self, sec: i64, label: String, ms: u64) {
+        // A clock that moved back (tests) starts over.
+        if self.buckets.back().is_some_and(|(s, _)| *s > sec) {
+            self.buckets.clear();
+        }
+        if self.buckets.back().is_none_or(|(s, _)| *s != sec) {
+            self.buckets.push_back((sec, HashMap::new()));
+        }
+        if let Some((_, b)) = self.buckets.back_mut() {
+            b.entry(label).or_default().add(ms);
+        }
+        self.prune(sec);
+    }
+
+    pub(crate) fn prune(&mut self, sec: i64) {
+        while self.buckets.front().is_some_and(|(s, _)| *s <= sec - HOLD_RING_SECS as i64) {
+            self.buckets.pop_front();
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buckets.is_empty()
+    }
+
+    /// Totals by label over the last `secs` seconds up to `sec`, most total time first, then by label.
+    pub(crate) fn window(&self, sec: i64, secs: usize) -> Vec<(String, HoldAgg)> {
+        let mut by: HashMap<&str, HoldAgg> = HashMap::new();
+        for (_, b) in self.buckets.iter().filter(|(s, _)| *s > sec - secs as i64 && *s <= sec) {
+            for (label, a) in b {
+                by.entry(label.as_str()).or_default().merge(a);
+            }
+        }
+        let mut out: Vec<(String, HoldAgg)> = by.into_iter().map(|(l, a)| (l.to_owned(), a)).collect();
+        out.sort_by(|a, b| b.1.total_ms.cmp(&a.1.total_ms).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+}
+
+#[derive(Default)]
+struct WriterHolds {
+    holds: HoldRing,
+    waits: HoldRing,
+}
+
 impl App {
     pub fn new(host: Box<dyn Host>, outbound: Box<dyn Outbound>, loader: Box<dyn Loader>, config: ApiConfig, secrets: ApiSecrets, flags: Flags, content: Content) -> App {
         App {
             host, outbound, loader, config: RwLock::new(config.into()), secrets: RwLock::new(secrets.into()), flags: RwLock::new(flags.into()), content: RwLock::new(content), publication: Mutex::default(),
             limiter: Default::default(), ip_limiter: Default::default(), mcp_work: Default::default(), cache: Default::default(), snapshots: OnceLock::new(), state: Memo::default(),
-            write_overload: Mutex::default(), turns: OnceLock::new(), last_writer_hold: Mutex::default(),
+            write_overload: Mutex::default(), turns: OnceLock::new(), writer_holds: Mutex::default(),
         }
     }
 
@@ -440,8 +523,44 @@ impl App {
         let _ = self.turns.set(Arc::downgrade(turns));
     }
 
-    pub(crate) fn note_writer_hold(&self, job: &'static str, ms: u64) {
-        *self.last_writer_hold.lock() = Some((job, ms));
+    /// One hold of the writer by `job` (a background job, a content-sync step, or `http:<METHOD> <route>`), in milliseconds.
+    pub(crate) fn note_writer_hold(&self, job: impl Into<String>, ms: u64) {
+        let sec = self.host.now().div_euclid(1_000);
+        self.writer_holds.lock().holds.add(sec, job.into(), ms);
+    }
+
+    /// How long an HTTP write of `class` waited for the writer before it held it (or gave up), in milliseconds.
+    pub(crate) fn note_writer_wait(&self, class: &'static str, ms: u64) {
+        let sec = self.host.now().div_euclid(1_000);
+        self.writer_holds.lock().waits.add(sec, class.to_owned(), ms);
+    }
+
+    /// The writer's holds and waits over the last minute and five minutes. None when nothing was recorded in five minutes (always so
+    /// outside the server: replay and the in-process tests answer requests without it).
+    pub(crate) fn writer_hold_stats(&self) -> Option<Value> {
+        let sec = self.host.now().div_euclid(1_000);
+        let mut w = self.writer_holds.lock();
+        w.holds.prune(sec);
+        w.waits.prune(sec);
+        if w.holds.is_empty() && w.waits.is_empty() {
+            return None;
+        }
+        let (h1, h5, w1, w5) = (w.holds.window(sec, 60), w.holds.window(sec, HOLD_RING_SECS), w.waits.window(sec, 60), w.waits.window(sec, HOLD_RING_SECS));
+        drop(w);
+        let busy = |t: &[(String, HoldAgg)], secs: u64| {
+            let ms: u64 = t.iter().map(|(_, a)| a.total_ms).sum();
+            js::num(js::round(ms as f64 / (secs as f64 * 10.0) * 10.0) / 10.0)
+        };
+        let busy_1m = busy(&h1, 60);
+        let busy_5m = busy(&h5, HOLD_RING_SECS as u64);
+        Some(serde_json::json!({
+            "busy_pct_1m": busy_1m,
+            "busy_pct_5m": busy_5m,
+            "holds_1m": HoldAgg::top(&h1, WRITER_TOP),
+            "holds_5m": HoldAgg::top(&h5, WRITER_TOP),
+            "waits_1m": HoldAgg::top(&w1, WRITER_TOP),
+            "waits_5m": HoldAgg::top(&w5, WRITER_TOP),
+        }))
     }
 
     pub(crate) fn record_write_refusal(&self, saturated: bool, waiting: usize) -> (u64, f64) {
@@ -785,6 +904,39 @@ impl Ctx {
     /// A decoded outbound answer. One that does not fit its type is an internal error.
     pub fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Res<T> {
         serde_json::from_value(v).map_err(|e| Error::Internal(format!("outbound answer: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod hold_ring_tests {
+    use super::{HOLD_RING_SECS, HoldAgg, HoldRing};
+
+    #[test]
+    fn windows_sum_by_label_and_old_seconds_fall_out() {
+        let mut r = HoldRing::default();
+        r.add(1_000, "content-sync:rows".into(), 9_000);
+        r.add(1_000, "http:POST /api/v1/leases/next".into(), 40);
+        r.add(1_100, "http:POST /api/v1/leases/next".into(), 60);
+        r.add(1_250, "content-sync:rows".into(), 1_000);
+        let five = r.window(1_250, HOLD_RING_SECS);
+        assert_eq!(five[0], ("content-sync:rows".into(), HoldAgg { count: 2, total_ms: 10_000, max_ms: 9_000 }));
+        assert_eq!(five[1], ("http:POST /api/v1/leases/next".into(), HoldAgg { count: 2, total_ms: 100, max_ms: 60 }));
+        let one = r.window(1_250, 60);
+        assert_eq!(one, vec![("content-sync:rows".into(), HoldAgg { count: 1, total_ms: 1_000, max_ms: 1_000 })]);
+        // Five minutes after second 1000, it is gone; 1100 and 1250 stay.
+        r.prune(1_300);
+        let later = r.window(1_300, HOLD_RING_SECS);
+        assert_eq!(later.iter().map(|(_, a)| a.total_ms).sum::<u64>(), 1_060);
+        r.prune(1_600);
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn a_clock_that_moves_back_starts_over() {
+        let mut r = HoldRing::default();
+        r.add(2_000, "a".into(), 5);
+        r.add(1_000, "b".into(), 7);
+        assert_eq!(r.window(1_000, HOLD_RING_SECS), vec![("b".into(), HoldAgg { count: 1, total_ms: 7, max_ms: 7 })]);
     }
 }
 

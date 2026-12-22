@@ -575,6 +575,10 @@ fn build_live_status(ctx: &Ctx, overload: WriteOverloadStats) -> Res<Value> {
             "saturated": overload.saturated,
         });
     }
+    // Only the server records holds, so replay and the in-process tests never see this field.
+    if let Some(writer) = ctx.app.writer_hold_stats() {
+        service["writer"] = writer;
+    }
     let mut auto_review_budget = json!({
         "enabled": auto_review.is_some(),
         "day_usd": day_usd,

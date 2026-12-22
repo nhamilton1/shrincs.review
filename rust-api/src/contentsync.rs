@@ -951,7 +951,7 @@ impl ContentSync {
             };
             let ms = longest;
             done.held_ms.push((step.name(), ms));
-            self.app.note_writer_hold("content-sync", ms);
+            self.app.note_writer_hold(format!("content-sync:{}", step.name()), ms);
             if ms >= 5_000 {
                 self.log(&js::stringify(&json!({ "msg": "writer.slow_hold", "job": format!("content-sync:{}", step.name()), "held_ms": ms })));
             }
@@ -1047,7 +1047,7 @@ impl ContentSync {
         // The writer is free from here on.
         drop(ctx);
         let writer_ms = held.elapsed().as_millis() as u64;
-        self.app.note_writer_hold("content-sync", writer_ms);
+        self.app.note_writer_hold("content-sync:rows", writer_ms);
         if result.is_ok() {
             crate::mcp::corpus::drop_stale_corpus(&self.app);
             crate::atlas_cache::drop_stale_atlas(&self.app);

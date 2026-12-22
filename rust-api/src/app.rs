@@ -150,6 +150,22 @@ impl App {
         finish(&c, answer(&ctx, &c, route))
     }
 
+    /// `answer` on the writer, recording how long it held it (less the time it gave the writer back for outbound calls) under
+    /// `http:<METHOD> <route>`. Only the server calls it, so replay records nothing.
+    pub fn answer_timed(self: &Arc<App>, Call { c, route, .. }: Call, db: Db) -> Reply {
+        let started = std::time::Instant::now();
+        let ctx = self.ctx(db);
+        let reply = {
+            let _current = http::Current::new(&c, route.method, route.path);
+            finish(&c, answer(&ctx, &c, route))
+        };
+        let released = ctx.db.released_duration();
+        drop(ctx);
+        let held = started.elapsed().saturating_sub(released).as_millis() as u64;
+        self.note_writer_hold(format!("http:{} {}", route.method, route.path), held);
+        reply
+    }
+
     /// The same for `Lane::Try`, with a reader as `db`. When the request turns out to write, nothing has been written and the reader is
     /// free again: then `answer` it on the writer.
     pub fn try_read(self: &Arc<App>, call: Call, db: Db) -> Result<Reply, Call> {

@@ -791,6 +791,29 @@ async fn write_refusal_reaches_both_status_pages_even_when_cached() {
     api.stop().await;
 }
 
+/// The live status says what held the writer and how long writes waited for it, by route and by job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_status_shows_who_held_the_writer() {
+    let mut api = Start::new(1).go().await;
+    let token = api.sign_in().await;
+    let lease = claim(&api, &token, 0).await;
+    let (status, body) = api.post(&format!("/api/v1/leases/{lease}/heartbeat"), Some(&token), json!({ "seq": 1 })).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, live) = answer(api.get("/api/v1/status/live").await).await;
+    let writer = live.pointer("/service/writer").unwrap_or_else(|| panic!("no service.writer: {live}"));
+    let labels = |k: &str| writer[k].as_array().unwrap().iter().map(|h| h["label"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let holds = labels("holds_5m");
+    for want in ["http:POST /api/v1/leases/claim", "http:POST /api/v1/leases/:id/heartbeat", "outage-grace"] {
+        assert!(holds.iter().any(|l| l == want), "{want} missing from {holds:?}");
+    }
+    assert!(labels("waits_5m").iter().any(|l| l == "assign"), "{writer}");
+    for h in writer["holds_5m"].as_array().unwrap() {
+        assert!(h["count"].as_u64().unwrap() >= 1 && h["max_ms"].as_u64().unwrap() <= h["total_ms"].as_u64().unwrap(), "{h}");
+    }
+    assert!(writer["busy_pct_5m"].as_f64().unwrap() >= 0.0);
+    api.stop().await;
+}
+
 /// Above the bound a write is refused at once and has done nothing. Reads and the others go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_queue_for_the_writer() {

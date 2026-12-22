@@ -319,6 +319,8 @@ impl Server {
         // Held until the answer, or until the client is gone: it counts whatever the request waits for.
         let Some(admitted) = self.turns.admit(class) else { return self.busy(&call) };
         let admitted = Arc::new(admitted);
+        let entered = std::time::Instant::now();
+        let wait_label = match class { Class::Quick => "quick", Class::Assign => "assign", Class::Other => "other" };
         // Content that comes in while it waits has to be prepared again. After the last round the request does that itself.
         for round in 0.. {
             let waited = timeout_at(until, async {
@@ -342,7 +344,9 @@ impl Server {
                 let _held = (permit, admitted);
                 // Issue #118161: bound writer acquisition by the request deadline so a background writer stall
                 // never lets a write mutate the DB after the caller/CDN already timed out.
-                let Some(mut db) = Db::try_hold_in_turn(&this.writer, &this.turns, turn, lock_deadline) else {
+                let held = Db::try_hold_in_turn(&this.writer, &this.turns, turn, lock_deadline);
+                this.app.note_writer_wait(wait_label, entered.elapsed().as_millis() as u64);
+                let Some(mut db) = held else {
                     return Ok(this.busy(&call));
                 };
                 if class == Class::Assign && round < 3 {
@@ -354,7 +358,7 @@ impl Server {
                     drop(db);
                     return Ok(this.busy(&call));
                 }
-                let reply = this.app.answer(call, db);
+                let reply = this.app.answer_timed(call, db);
                 drop(active);
                 Ok(reply)
             });
