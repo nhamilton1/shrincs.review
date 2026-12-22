@@ -629,6 +629,141 @@ describe("status-live.js makeSpan fallback", () => {
     const intakePrSpan = intakeEls.find((el) => el.tagName === "span" && el.textContent === "PR #101");
     expect(intakePrSpan).toBeDefined();
   });
+
+  it("renders degraded component badges, write_overload counters, auto_review capped state, and tolerates null budgets", async () => {
+    const kpiService = makeTestEl("div");
+    const serviceTagHost = makeTestEl("span");
+    kpiService.querySelector = (sel: string) => (sel === "[data-kpi-tag]" ? serviceTagHost : null);
+    const serviceSub = makeTestEl("div");
+    const syncSub = makeTestEl("div");
+    const queuesHost = makeTestEl("div");
+    const inlineTarget = makeTestEl("span");
+    const inlineStrip = makeTestEl("div");
+    inlineStrip.querySelector = (sel: string) => (sel === "[data-inline-live-text]" ? inlineTarget : null);
+
+    const root = makeTestEl("div", { "data-default-interval": "60000" });
+    root.querySelector = (sel: string) => {
+      if (sel === "[data-kpi='service']") return kpiService;
+      if (sel === "[data-live-service-sub]") return serviceSub;
+      if (sel === "[data-live-sync-sub]") return syncSub;
+      if (sel === "[data-live-queues]") return queuesHost;
+      return null;
+    };
+    root.querySelectorAll = (sel: string) => {
+      const hit = root.querySelector(sel);
+      return hit ? [hit] : [];
+    };
+
+    const document = {
+      hidden: false,
+      querySelector: (sel: string) => {
+        if (sel === "[data-live-root]") return root;
+        if (sel === "[data-status-live-strip]") return inlineStrip;
+        return null;
+      },
+      querySelectorAll: () => [],
+      addEventListener: () => undefined,
+      createElement: (tag: string) => makeTestEl(tag),
+      createElementNS: (_ns: string, tag: string) => makeTestEl(tag),
+      createDocumentFragment: () => makeTestEl("fragment"),
+    };
+
+    const livePayload = {
+      schema: "shrincs-live-status/1",
+      generated_at: "2026-12-17T12:00:00Z",
+      service: {
+        mode: "normal",
+        components: [
+          { name: "task-api", state: "degraded" },
+          { name: "leasing", state: "degraded" },
+        ],
+        write_overload: {
+          since: "2026-12-17T11:59:50Z",
+          until: "2026-12-17T12:00:30Z",
+          refusals_1m: 4,
+          refusals_5m: 7,
+          retry_after: 15,
+          waiting: 3,
+          saturated: true,
+        },
+        uptime_seconds: 120,
+        release: "r2",
+        protocol_version: "0.3.10",
+        memory: { rss_mb: 50, heap_used_mb: 20 },
+        content_sync: { latest_sha: "b".repeat(40), age_seconds: 5, last_outcome: "ok" },
+        audit: { total_entries: 10 },
+      },
+      throughput: {
+        windows: {
+          "5m": { prs_merged: 0, submissions: 0, leases_claimed: 0, leases_fulfilled: 0, leases_released: 0, leases_expired: 0, ledger_entries: 0, points_awarded: 0, webhook_deliveries: 0, auto_reviews_done: 0 },
+          "15m": { prs_merged: 0, submissions: 0, leases_claimed: 0, leases_fulfilled: 0, leases_released: 0, leases_expired: 0, ledger_entries: 0, points_awarded: 0, webhook_deliveries: 0, auto_reviews_done: 0 },
+          "1h": { prs_merged: 0, submissions: 0, leases_claimed: 0, leases_fulfilled: 0, leases_released: 0, leases_expired: 0, ledger_entries: 0, points_awarded: 0, webhook_deliveries: 0, auto_reviews_done: 0 },
+          "24h": { prs_merged: 0, submissions: 0, leases_claimed: 0, leases_fulfilled: 0, leases_released: 0, leases_expired: 0, ledger_entries: 0, points_awarded: 0, webhook_deliveries: 0, auto_reviews_done: 0 },
+        },
+        buckets_5m: [],
+        budgets: {
+          auto_review: { day_usd: null, day_cap_usd: null, capped: "day-cap" },
+          bug_reports_today: {},
+        },
+      },
+      queues: {
+        tasks: { active_leases: 0, open_slots: 0, open_tasks: 0, kinds: [] },
+        prs: { open_total: 0, open_failing: 0 },
+        intake: { pending: 0 },
+        auto_review: { queued: 5, dispatched: 0, done: 10, failed: 0, max_in_flight: 20 },
+      },
+      recent_events: [],
+      stuck: {
+        summary: { total_attention: 0, blocking_count: 0, categories_flagged: 0 },
+        failing_prs: { count: 0, blocking_count: 0, items: [] },
+        stale_leases: { count: 0, overdue_count: 0, items: [] },
+        auto_review: { failed_count: 0, stalled_dispatched_count: 0, provisional_unconfirmed_count: 0, prover_unverified_count: 0, failed_jobs: [], awaiting_confirmation: [], awaiting_prover: [] },
+        pending_questions: { count: 0, items: [] },
+        aging_intake: { total_in_intake: 0, aging_count: 0, items: [] },
+        open_reports: { count: 0, items: [] },
+      },
+    };
+
+    const fetch = async (url: string) => ({
+      ok: true,
+      status: 200,
+      json: async () => (url.includes("api-manifest") ? { generated_at: "2026-12-17T12:00:00Z", chain_ok: true } : livePayload),
+    });
+
+    runInNewContext(statusLiveSrc, {
+      document,
+      window: { addEventListener: () => undefined },
+      fetch,
+      AbortSignal,
+      performance: { now: () => 10 },
+      setTimeout: () => 0,
+      clearTimeout: () => undefined,
+      setInterval: () => 0,
+      clearInterval: () => undefined,
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Service KPI reflects degraded component even when mode === "normal".
+    expect(kpiService.getAttribute("data-alert")).toBe("blocking");
+    const serviceTag = walkTestTree(serviceTagHost).find((el) => el.className.includes("tag-bad"));
+    expect(serviceTag).toBeDefined();
+    expect(serviceTag?.children).toContain("degraded");
+    expect(serviceSub.textContent).toContain("writes overloaded: 7 refusals/5m, retry 15s");
+
+    // Inline strip reflects degraded component and write_overload.
+    const inlineBadge = walkTestTree(inlineTarget).find((el) => el.className.includes("tag-bad"));
+    expect(inlineBadge?.children).toContain("degraded");
+    expect(inlineTarget.children.some((c) => typeof c === "string" && c.includes("writes overloaded"))).toBe(true);
+
+    // Budget line tolerates null day_usd/day_cap_usd and displays capped reason.
+    expect(syncSub.textContent).toContain("AI $?/$? (day-cap)");
+    expect(syncSub.textContent).toContain("bugs 0/?");
+
+    // Auto-review queue row appends capped reason.
+    const queueCounts = walkTestTree(queuesHost).find((el) => el.className === "lv-kind-counts");
+    expect(queueCounts?.textContent).toContain("capped (day-cap)");
+  });
 });
 
 describe("snapshot-derive.ts: humanConfirmed, notCounted, echoReview wiring", () => {

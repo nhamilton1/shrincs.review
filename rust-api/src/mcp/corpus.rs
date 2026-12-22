@@ -560,6 +560,18 @@ pub(crate) fn cached_finding_web_index(ctx: &Ctx, atlas: &KnowledgeAtlas) -> Opt
     Some(c.finding_web_index())
 }
 
+/// Drop any cached `Corpus` whose `RepoContent` no longer matches `app.content`, strictly outside both locks.
+pub(crate) fn drop_stale_corpus(app: &crate::context::App) {
+    let Some(cache) = app.state.peek::<Cache>() else { return };
+    let current_ptr = app.content.read().repo.as_ref().map(Arc::as_ptr);
+    let stale = {
+        let mut guard = cache.last.lock();
+        let is_stale = guard.as_ref().is_some_and(|(r, _, _)| current_ptr != Some(Arc::as_ptr(r)));
+        if is_stale { guard.take() } else { None }
+    };
+    drop(stale);
+}
+
 pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
     let Some(repo) = &ctx.repo else { return build(ctx, None).map(Arc::new) };
     let version = designation_version(ctx)?;
@@ -583,7 +595,7 @@ pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
             c.warm();
             c
         };
-        *cache.last.lock() = Some((repo.clone(), version.clone(), c.clone()));
+        let _old = cache.last.lock().replace((repo.clone(), version.clone(), c.clone()));
         Ok(c)
     })
 }

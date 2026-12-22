@@ -601,6 +601,11 @@ pub fn verify_hmac(ctx: &Ctx, h: &HmacHeaders, body: &str, dedupe: bool, req: Op
 /// One webhook or Lambda event: POST /internal/events. Deliveries can arrive twice (the route claims the delivery ID) and out of
 /// order, so each event says what it may change.
 pub fn handle_event(ctx: &Ctx, ev: &Object, request_id: &str) -> Res<Value> {
+    if let Some(repo) = ev.get("repo").and_then(Value::as_str).filter(|r| !r.is_empty())
+        && repo != ctx.config.content_repo
+    {
+        return Ok(json!({ "ignored": true, "reason": "foreign-repo" }));
+    }
     let int = |key: &str| match js::integer(ev.get(key)) { Some(n) => Ok(n), None => invalid(key) };
     let text = |key: &str| js::string_of(ev.get(key));
     let kind = ev.get("type").and_then(Value::as_str);
@@ -723,6 +728,10 @@ fn pr_opened(ctx: &Ctx, ev: &Object, pr: i64, author: i64, request_id: &str) -> 
         let existing = ctx.db.get::<(String, Option<String>)>("SELECT state, head_sha FROM prs WHERE pr = ?", [pr])?;
         if existing.as_ref().is_some_and(|(s, _)| s == "merged") {
             return Ok(json!({ "pr": pr, "recorded": false, "state": "merged" }));
+        }
+        // A late `pr.synchronized` event must not reopen a closed PR (genuine reopens arrive as `pr.opened`).
+        if !is_opened && existing.as_ref().is_some_and(|(s, _)| s == "closed") {
+            return Ok(json!({ "pr": pr, "recorded": false, "state": "closed" }));
         }
         // Issue #88279: a delayed `pr.opened` failure for an older commit must not clobber a newer open head SHA.
         let stale_opened_failure = is_opened

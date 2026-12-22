@@ -353,7 +353,7 @@ struct Ledger {
     at: String,
     /// Whether the blocks hold a legacy reversal whose explanation is derived from the content, and the content used.
     legacy: bool,
-    repo: Option<Arc<RepoContent>>,
+    repo: Option<Weak<RepoContent>>,
 }
 
 impl Ledger {
@@ -361,7 +361,7 @@ impl Ledger {
     fn fits(&self, ctx: &Ctx) -> Res<bool> {
         if self.legacy {
             let same_repo = match (&self.repo, &ctx.repo) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (Some(a), Some(b)) => a.upgrade().is_some_and(|a| Arc::ptr_eq(&a, b)),
                 (None, None) => true,
                 _ => false,
             };
@@ -937,7 +937,7 @@ pub fn build(app: &Arc<App>, open: &dyn Fn() -> Db, beside: &Beside, kept: &mut 
     let made = s.made.into_iter().map(|m| m.ok_or_else(|| Error::Internal("snapshot: a job is missing".into()))).collect::<Res<Vec<_>>>()?;
     let (body, site) = assemble(&jobs, made, kept, now, final_review);
     if kept.ledger.legacy {
-        kept.ledger.repo = content_repo;
+        kept.ledger.repo = content_repo.as_ref().map(Arc::downgrade);
     }
     Ok(Built { body, site, people: s.people, times: s.times })
 }

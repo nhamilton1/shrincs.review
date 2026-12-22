@@ -244,8 +244,8 @@ pub fn mutate(ctx: &Ctx, c: &TaskRequest, access: Access, command: Command, call
     // arrives. Only the first transaction, before reserving the key, is safe to retry.
     let begin_error = |e: rusqlite::Error| {
         if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) {
-            let refusals = ctx.app.record_write_refusal();
-            crate::turns::busy_with(crate::turns::adaptive_retry_after(false, 0, refusals)).into()
+            let (_, retry) = ctx.app.record_write_refusal(false, 0);
+            crate::turns::busy_with(retry).into()
         } else {
             Error::from(e)
         }

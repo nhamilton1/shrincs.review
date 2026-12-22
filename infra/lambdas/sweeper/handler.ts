@@ -13,7 +13,10 @@ import { waitsOnOthers } from "../hygiene/gate.ts";
 import type { SweepCheckRun, SweepDiscussion, SweepPull, SweeperDeps, SweeperState } from "./ports.ts";
 
 const DAY_MS = 86_400_000;
-const SAFETY_MS = 20_000;
+/** Wall-clock reserve (ms) kept before Lambda's 600 s timeout for in-flight GitHub calls, checkpoint save, and Task API events. */
+export const MIN_REMAINING_MS = 90_000;
+/** Extra wall-clock reserve (ms) required before starting a fresh `loadMain()` tarball download + unpack. */
+export const LOAD_MAIN_RESERVE_MS = 30_000;
 /** Gate runs per page, and the most pages read for one head (each page is one budgeted GitHub call). */
 export const CHECK_RUN_PAGE_SIZE = 100;
 export const MAX_CHECK_RUN_PAGES = 5;
@@ -131,8 +134,14 @@ export class Sweeper {
   private calls = 0;
   constructor(private readonly d: SweeperDeps) {}
 
+  private *assertBudget(reserveMs: number = MIN_REMAINING_MS) {
+    if (this.calls >= this.d.config.maxApiCalls || this.d.timeLeftMs() < reserveMs) {
+      return yield* Effect.fail(outOfBudget);
+    }
+  }
+
   private *gh<T>(f: () => Promise<T>) {
-    if (this.calls >= this.d.config.maxApiCalls || this.d.timeLeftMs() < SAFETY_MS) return yield* Effect.fail(outOfBudget);
+    yield* this.assertBudget();
     this.calls++;
     return yield* Effect.tryPromise(f);
   }
@@ -177,6 +186,7 @@ export class Sweeper {
     // Keep pages and writes serial: each dispatch consumes budget and a close shifts pagination.
     const scan = Effect.gen({ self: this }, function* () {
       if (st.phase === "discussions") {
+        yield* this.assertBudget(MIN_REMAINING_MS + LOAD_MAIN_RESERVE_MS);
         const main = yield* Effect.tryPromise(() => this.d.loadMain());
         st.main_sha = main.sha;
         const roster = main.repo.governance?.maintainers ?? [];
@@ -233,6 +243,7 @@ export class Sweeper {
           // Chunk by the remaining call budget: each PR needs at least a check-runs and getPull read plus room for a
           // label/close write, so a nearly spent budget never starts a parallel read wave that finishes no PR.
           for (let start = 0; start < pulls.length;) {
+            yield* this.assertBudget(MIN_REMAINING_MS);
             const remaining = Math.max(1, this.d.config.maxApiCalls - this.calls);
             const size = Math.min(pulls.length - start, PR_READ_CONCURRENCY, Math.max(1, Math.floor(remaining / 8)));
             const chunk = pulls.slice(start, start + size);

@@ -73,6 +73,16 @@ pub enum Place {
     Wait(oneshot::Receiver<Turn>),
 }
 
+/// Snapshot of live write-queue pressure across all write classes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pressure {
+    pub waiting: usize,
+    pub waiting_by_class: [usize; CLASSES],
+    pub inside: [usize; CLASSES],
+    pub bounds: [usize; CLASSES],
+    pub saturated: bool,
+}
+
 impl Turns {
     pub fn new(connections: usize) -> Arc<Turns> {
         Arc::new(Turns { state: Mutex::default(), bounds: SHARE.map(|n| (connections * n / 8).max(1)), inside: Default::default() })
@@ -132,6 +142,23 @@ impl Turns {
     /// True when at least one write class has reached its admission cap.
     pub fn any_full(&self) -> bool {
         (0..CLASSES).any(|i| self.inside[i].load(Ordering::Acquire) >= self.bounds[i])
+    }
+
+    /// Snapshot live write-queue waiting counts, admitted counts, bounds, and saturation.
+    pub fn pressure(&self) -> Pressure {
+        let waiting_by_class = {
+            let s = self.state.lock();
+            [s.waiting[0].len(), s.waiting[1].len(), s.waiting[2].len()]
+        };
+        let waiting: usize = waiting_by_class.iter().sum();
+        let inside = [
+            self.inside[0].load(Ordering::Acquire),
+            self.inside[1].load(Ordering::Acquire),
+            self.inside[2].load(Ordering::Acquire),
+        ];
+        let bounds = self.bounds;
+        let saturated = waiting > 0 || (0..CLASSES).any(|i| inside[i] >= bounds[i]);
+        Pressure { waiting, waiting_by_class, inside, bounds, saturated }
     }
 }
 
@@ -230,5 +257,37 @@ mod tests {
             let all: Vec<_> = [Class::Quick, Class::Assign, Class::Other].into_iter().flat_map(|c| { let t = turns.clone(); std::iter::from_fn(move || t.admit(c)) }).collect();
             assert!(n - all.len() >= n / 4, "{n}: {}", all.len());
         }
+    }
+
+    #[tokio::test]
+    async fn pressure_reports_waiting_and_bounds() {
+        let turns = Turns::new(16);
+        let p0 = turns.pressure();
+        assert_eq!(p0.waiting, 0);
+        assert_eq!(p0.waiting_by_class, [0, 0, 0]);
+        assert_eq!(p0.inside, [0, 0, 0]);
+        assert_eq!(p0.bounds, [6, 2, 4]);
+        assert!(!p0.saturated);
+
+        let a1 = turns.admit(Class::Assign).unwrap();
+        let a2 = turns.admit(Class::Assign).unwrap();
+        assert!(turns.admit(Class::Assign).is_none());
+        let p_full = turns.pressure();
+        assert_eq!(p_full.inside[Class::Assign as usize], 2);
+        assert!(p_full.saturated);
+        drop((a1, a2));
+
+        let Place::Now(held) = turns.enter(Class::Other) else { panic!("free") };
+        let w1 = turns.enter(Class::Quick);
+        let w2 = turns.enter(Class::Assign);
+        let p_wait = turns.pressure();
+        assert_eq!(p_wait.waiting, 2);
+        assert_eq!(p_wait.waiting_by_class[Class::Quick as usize], 1);
+        assert_eq!(p_wait.waiting_by_class[Class::Assign as usize], 1);
+        assert!(p_wait.saturated);
+        drop((w1, w2, held));
+        let p_clear = turns.pressure();
+        assert_eq!(p_clear.waiting, 0);
+        assert!(!p_clear.saturated);
     }
 }

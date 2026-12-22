@@ -9,6 +9,10 @@ Monitoring, all of it alerting to one SNS topic with an owner-confirmed email su
   - Orchestrator passes per day above 48.
 - **Runner alarms** on the reaper-published metrics `Shrincs/Runners`: running job VMs above the cap, and any job VM older than its maximum age.
 - **Cost-flood alarms**: CloudWatch Logs ingested bytes per day, and artifacts CloudFront bytes downloaded per day.
+- **Edge origin 5xx and API host saturation alarms** (all ALARM-only, `treat_missing_data = "notBreaching"`, count-guarded on their target IDs):
+  - CloudFront `503ErrorRate` and `504ErrorRate` on the site distribution (> 1% for 3 of 5 one-minute periods, backed by `aws_cloudfront_monitoring_subscription.site`).
+  - API host EC2 `CPUUtilization` (> 85% for 3 consecutive five-minute periods) and `StatusCheckFailed_Instance` (>= 1 for 2 consecutive minutes).
+  - API host root EBS `VolumeQueueLength` (> 5 for 3 consecutive five-minute periods).
 - **Health checks.** An alarm on each Route 53 `/healthz` check after 5 failed minutes in a row. It emails on ALARM only.
 - **Email volume.** Every notification reaches the maintainer as email through SES, whose sandbox quota (200 a day) real outages also need. So no alarm has `ok_actions`, and per-item failures need a sustained window. Alarms for security, data loss and cost (signature failures, queue age, DLQ, ALERT markers, bytes per day) still fire on their first breaching period. `tests/policy/alert-noise.test.ts` pins this.
 - **API host worker and shutdown alerts.** CloudWatch log metric filters and SNS alarms on the API host log group for `ALERT api-worker-failed` and `ALERT api-shutdown-failed` (namespace `Shrincs/Api`).

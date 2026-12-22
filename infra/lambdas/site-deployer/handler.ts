@@ -22,8 +22,10 @@ export const MAX_POINTER_BYTES = 4096;
 export const MAX_BUNDLE_BYTES = 1024 * 1024;
 /** Preserve the asset cache for small edits. CloudFront's 1,000 free invalidation paths are per month, not per publish. */
 export const MAX_INVALIDATION_PATHS = 50;
-/** CloudFront allows at most 15 wildcard invalidation paths per distribution in progress at once. */
+/** CloudFront allows at most 15 active wildcard invalidation paths per distribution (shared across requests and retained invalidation objects). */
 export const MAX_WILDCARD_INVALIDATION_PATHS = 15;
+/** CloudFront allows at most 3,000 exact invalidation paths per CreateInvalidation request. */
+export const MAX_INVALIDATION_PATHS_PER_REQUEST = 3000;
 /** Paths whose caches a site deploy must never invalidate (API snapshots and immutable hashed assets). */
 const PROTECTED_INVALIDATION_PREFIXES = ["/api/", "/data/api/", "/_astro/"] as const;
 /** Root files and protocol mirrors that stay exact even when a large deploy collapses directories to wildcards. */
@@ -128,7 +130,7 @@ export interface DeployDeps {
 }
 
 export type DeployResult =
-  | { outcome: "deployed"; sha: string; uploaded: number; deleted: number; invalidated: number }
+  | { outcome: "deployed"; sha: string; uploaded: number; deleted: number; invalidated: number; deferred_invalidations?: number }
   | { outcome: "up-to-date"; sha: string }
   | { outcome: "no-release" }
   | { outcome: "rate-limited"; wait_ms: number }
@@ -238,37 +240,105 @@ function collapseInvalidationPath(path: string): string | undefined {
 
 /**
  * Expand changed relative paths into CloudFront invalidation paths. Small deploys stay exact; larger ones
- * collapse only the affected site sections into targeted `/<section>/*` prefixes so a bulk change never
- * emits the whole-site `/*` wildcard (which would purge `/api/v1/snapshot` and immutable `/_astro/*`) and
- * never silently drops changed paths.
+ * collapse only the heaviest affected site sections into targeted `/<section>/*` prefixes (at most `maxWildcards`)
+ * and keep overflow sections as exact paths so a bulk change never emits the whole-site `/*` wildcard (which
+ * would purge `/api/v1/snapshot` and immutable `/_astro/*`), never exceeds CloudFront's 15-wildcard distribution
+ * quota, and never silently drops changed paths.
  */
-export function planInvalidationPaths(touchedRelPaths: readonly string[], maxPaths: number = MAX_INVALIDATION_PATHS): string[] {
-  const paths = [...new Set(touchedRelPaths.flatMap(invalidationPaths))]
+export function planInvalidationPaths(
+  touchedRelPaths: readonly string[],
+  maxPaths: number = MAX_INVALIDATION_PATHS,
+  maxWildcards: number = MAX_WILDCARD_INVALIDATION_PATHS,
+): string[] {
+  const exact = [...new Set(touchedRelPaths.flatMap(invalidationPaths))]
     .filter((p) => !isProtectedInvalidationPath(p) && p !== "/*")
     .sort();
-  if (paths.length <= maxPaths) return paths;
-  const collapsed = new Set<string>();
-  for (const path of paths) {
+  if (exact.length <= maxPaths) return exact;
+  const wildcardCap = Number.isNaN(maxWildcards) ? 0 : Math.max(0, Math.floor(maxWildcards));
+  if (wildcardCap === 0) return exact;
+
+  const forced = new Set<string>();
+  const wildcardHits = new Map<string, number>();
+  const collapsedByExact = new Map<string, string>();
+  for (const path of exact) {
     const mapped = collapseInvalidationPath(path);
-    if (mapped !== undefined && mapped !== "/*") collapsed.add(mapped);
+    if (mapped === undefined || mapped === "/*") continue;
+    if (mapped.includes("*")) {
+      wildcardHits.set(mapped, (wildcardHits.get(mapped) ?? 0) + 1);
+      collapsedByExact.set(path, mapped);
+    } else {
+      forced.add(mapped);
+    }
   }
-  return [...collapsed].sort();
+  if (wildcardHits.size <= wildcardCap) {
+    return [...new Set([...forced, ...wildcardHits.keys()])].sort();
+  }
+
+  const selectedWildcards = new Set(
+    [...wildcardHits.entries()]
+      .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .slice(0, wildcardCap)
+      .map(([prefix]) => prefix),
+  );
+  const out = new Set<string>(forced);
+  for (const prefix of selectedWildcards) out.add(prefix);
+  for (const path of exact) {
+    const collapsed = collapsedByExact.get(path);
+    if (collapsed !== undefined && !selectedWildcards.has(collapsed)) {
+      out.add(path);
+    }
+  }
+  return [...out].sort();
 }
 
-/** Split invalidation paths into CloudFront-compliant batches of at most `maxWildcards` wildcard paths per request. */
-export function chunkInvalidationBatches(paths: readonly string[], maxWildcards: number = MAX_WILDCARD_INVALIDATION_PATHS): string[][] {
+/**
+ * Split invalidation paths into CloudFront-compliant batches of at most `maxPaths` paths per request.
+ * Fails closed when the plan exceeds CloudFront's `maxWildcards` distribution-wide active wildcard limit
+ * instead of splitting wildcards across concurrent requests.
+ */
+export function chunkInvalidationBatches(
+  paths: readonly string[],
+  maxWildcards: number = MAX_WILDCARD_INVALIDATION_PATHS,
+  maxPaths: number = MAX_INVALIDATION_PATHS_PER_REQUEST,
+): string[][] {
   if (paths.length === 0) return [];
-  const exact: string[] = [];
-  const wildcards: string[] = [];
-  for (const p of paths) (p.includes("*") ? wildcards : exact).push(p);
-  if (wildcards.length <= maxWildcards) return [[...paths]];
-  const step = Math.max(1, maxWildcards);
+  let wildcardCount = 0;
+  for (const p of paths) {
+    if (p.includes("*")) wildcardCount++;
+  }
+  const wildcardCap = Number.isNaN(maxWildcards) ? 0 : Math.max(0, Math.floor(maxWildcards));
+  if (wildcardCount > wildcardCap) {
+    throw new RangeError(`cloudfront: planned ${wildcardCount} wildcard paths exceeds the ${wildcardCap} active wildcard limit`);
+  }
+  const sorted = [...paths].sort();
+  const step = Math.max(1, Number.isFinite(maxPaths) ? Math.floor(maxPaths) : MAX_INVALIDATION_PATHS_PER_REQUEST);
   const batches: string[][] = [];
-  for (let i = 0; i < wildcards.length; i += step) {
-    const slice = wildcards.slice(i, i + step);
-    batches.push(i === 0 ? [...exact, ...slice].sort() : slice);
+  for (let i = 0; i < sorted.length; i += step) {
+    batches.push(sorted.slice(i, i + step));
   }
   return batches;
+}
+
+/** Deterministic CloudFront CallerReference hashing the batch paths for idempotent retries (<= 128 chars). */
+export function invalidationCallerReference(pointer: Pick<Pointer, "sha" | "run_id">, batch: readonly string[]): string {
+  const pathsHash = sha256(new TextEncoder().encode([...batch].join("\0"))).slice(0, 12);
+  return `site-${pointer.sha}-${pointer.run_id}-${pathsHash}`;
+}
+
+/** True when a CloudFront error reports the per-distribution TooManyInvalidationsInProgress quota. */
+export function isTooManyInvalidationsInProgress(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const record = error as Record<string, unknown>;
+  for (const field of ["name", "Code", "code"] as const) {
+    const value = record[field];
+    if (typeof value === "string" && (value === "TooManyInvalidationsInProgress" || value.endsWith("#TooManyInvalidationsInProgress"))) {
+      return true;
+    }
+  }
+  if (typeof record.message === "string" && record.message.includes("TooManyInvalidationsInProgress")) {
+    return true;
+  }
+  return false;
 }
 
 export function validatePrefix(prefix: string): string {
@@ -555,10 +625,28 @@ function* run(
   const paths = planInvalidationPaths(touched);
 
   // Invalidate BEFORE persisting state so a transient CloudFront failure leaves state unchanged and retries cleanly
-  // (deployer runs at reserved_concurrency = 1). CallerReference hashes each batch's paths for safe retries.
+  // (deployer runs at reserved_concurrency = 1). If CloudFront reports TooManyInvalidationsInProgress, defer those
+  // invalidation paths and still persist state: all changed HTML/mirror/manifest files use
+  // `public, max-age=60, must-revalidate` and `_astro/*` is immutable, so letting the short TTL expire avoids an
+  // infinite re-upload + error-alarm loop.
+  let invalidated = 0;
+  let deferred = 0;
   for (const batch of chunkInvalidationBatches(paths)) {
-    const pathsHash = sha256(new TextEncoder().encode(batch.join("\0"))).slice(0, 12);
-    yield* port(() => deps.cdn.invalidate(batch, `site-${pointer.sha}-${pointer.run_id}-${pathsHash}`));
+    const ref = invalidationCallerReference(pointer, batch);
+    const outcome = yield* Effect.result(port(() => deps.cdn.invalidate(batch, ref)));
+    if (outcome._tag === "Success") {
+      invalidated += batch.length;
+      continue;
+    }
+    const cause = isDeployRejection(outcome.failure) ? outcome.failure : outcome.failure.cause;
+    if (isTooManyInvalidationsInProgress(cause)) {
+      deferred += batch.length;
+      continue;
+    }
+    return yield* Effect.fail(outcome.failure);
+  }
+  if (deferred > 0) {
+    log("invalidations-deferred", { sha: pointer.sha, run_id: pointer.run_id, paths: deferred });
   }
   const newState: DeployState = {
     sha: pointer.sha,
@@ -574,6 +662,7 @@ function* run(
     contentType: stateCodec.STATE_CONTENT_TYPE,
     contentEncoding: stateCodec.STATE_CONTENT_ENCODING,
   }));
-  log("deployed", { sha: pointer.sha, uploaded, deleted: stale.length, invalidated: paths.length });
-  return { outcome: "deployed", sha: pointer.sha, uploaded, deleted: stale.length, invalidated: paths.length };
+  const deferredFields = deferred > 0 ? { deferred_invalidations: deferred } : {};
+  log("deployed", { sha: pointer.sha, uploaded, deleted: stale.length, invalidated, ...deferredFields });
+  return { outcome: "deployed", sha: pointer.sha, uploaded, deleted: stale.length, invalidated, ...deferredFields };
 }

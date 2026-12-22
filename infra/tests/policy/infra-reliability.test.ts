@@ -381,3 +381,125 @@ describe("billing cost guardrails (right-sizing, S3 lifecycle, async retries, co
     expect(code("envs/prod/main.tf")).toMatch(/hygiene_function_name\s*=\s*module\.github_app_broker\.function_names\["hygiene"\]/);
   });
 });
+
+describe("API host gp3 IOPS/throughput and edge/host saturation alarms", () => {
+  const webMain = "modules/web-host/main.tf";
+  const webVars = "modules/web-host/variables.tf";
+  const webOut = "modules/web-host/outputs.tf";
+  const obsMain = "modules/observability/main.tf";
+  const obsVars = "modules/observability/variables.tf";
+
+  it("provisions API host gp3 root volume with 6000 IOPS, 250 MiB/s throughput, ratio preconditions, and root_volume_id output", () => {
+    expect(variableDefault(webVars, "root_volume_iops")).toBe("6000");
+    expect(variableDefault(webVars, "root_volume_throughput")).toBe("250");
+    expect(code(webVars)).toMatch(/var\.root_volume_iops\s*>=\s*3000\s*&&\s*var\.root_volume_iops\s*<=\s*16000/);
+    expect(code(webVars)).toMatch(/var\.root_volume_throughput\s*>=\s*125\s*&&\s*var\.root_volume_throughput\s*<=\s*1000/);
+
+    const api = block(webMain, "aws_instance", "api");
+    expect(api).toMatch(/root_block_device\s*\{[\s\S]*?volume_type\s*=\s*"gp3"[\s\S]*?iops\s*=\s*var\.root_volume_iops\b[\s\S]*?throughput\s*=\s*var\.root_volume_throughput\b[\s\S]*?encrypted\s*=\s*true[\s\S]*?delete_on_termination\s*=\s*true/);
+    expect(api).toMatch(/condition\s*=\s*var\.root_volume_iops\s*<=\s*var\.root_volume_gib\s*\*\s*500/);
+    expect(api).toMatch(/condition\s*=\s*var\.root_volume_throughput\s*<=\s*var\.root_volume_iops\s*\*\s*0\.25/);
+
+    expect(code(webOut)).toMatch(/output\s+"root_volume_id"\s*\{[\s\S]*?value\s*=\s*aws_instance\.api\.root_block_device\[0\]\.volume_id/);
+  });
+
+  it("defines count-guarded CloudFront 503/504, EC2 CPU/status-check, and EBS queue-length alarms wired in prod", () => {
+    expect(variableDefault(obsVars, "api_instance_id")).toBe('""');
+    expect(variableDefault(obsVars, "api_volume_id")).toBe('""');
+    expect(variableDefault(obsVars, "site_503_error_rate_threshold")).toBe("1");
+    expect(variableDefault(obsVars, "site_504_error_rate_threshold")).toBe("1");
+    expect(variableDefault(obsVars, "api_cpu_threshold_percent")).toBe("85");
+    expect(variableDefault(obsVars, "ebs_queue_length_threshold")).toBe("5");
+
+    const specs = [
+      {
+        name: "site_503_error_rate",
+        count: /count\s*=\s*var\.site_distribution_id == "" \? 0 : 1/,
+        ns: "AWS/CloudFront",
+        metric: "503ErrorRate",
+        dims: /DistributionId\s*=\s*var\.site_distribution_id,\s*Region\s*=\s*"Global"/,
+        stat: "Average",
+        period: "60",
+        evals: "5",
+        datapoints: "3",
+        threshold: /threshold\s*=\s*var\.site_503_error_rate_threshold\b/,
+        op: "GreaterThanThreshold",
+      },
+      {
+        name: "site_504_error_rate",
+        count: /count\s*=\s*var\.site_distribution_id == "" \? 0 : 1/,
+        ns: "AWS/CloudFront",
+        metric: "504ErrorRate",
+        dims: /DistributionId\s*=\s*var\.site_distribution_id,\s*Region\s*=\s*"Global"/,
+        stat: "Average",
+        period: "60",
+        evals: "5",
+        datapoints: "3",
+        threshold: /threshold\s*=\s*var\.site_504_error_rate_threshold\b/,
+        op: "GreaterThanThreshold",
+      },
+      {
+        name: "api_cpu_high",
+        count: /count\s*=\s*var\.api_instance_id == "" \? 0 : 1/,
+        ns: "AWS/EC2",
+        metric: "CPUUtilization",
+        dims: /InstanceId\s*=\s*var\.api_instance_id/,
+        stat: "Average",
+        period: "300",
+        evals: "3",
+        datapoints: "3",
+        threshold: /threshold\s*=\s*var\.api_cpu_threshold_percent\b/,
+        op: "GreaterThanThreshold",
+      },
+      {
+        name: "api_status_check_instance",
+        count: /count\s*=\s*var\.api_instance_id == "" \? 0 : 1/,
+        ns: "AWS/EC2",
+        metric: "StatusCheckFailed_Instance",
+        dims: /InstanceId\s*=\s*var\.api_instance_id/,
+        stat: "Maximum",
+        period: "60",
+        evals: "2",
+        datapoints: null,
+        threshold: /threshold\s*=\s*1\b/,
+        op: "GreaterThanOrEqualToThreshold",
+      },
+      {
+        name: "api_ebs_queue_length",
+        count: /count\s*=\s*var\.api_volume_id == "" \? 0 : 1/,
+        ns: "AWS/EBS",
+        metric: "VolumeQueueLength",
+        dims: /VolumeId\s*=\s*var\.api_volume_id/,
+        stat: "Average",
+        period: "300",
+        evals: "3",
+        datapoints: "3",
+        threshold: /threshold\s*=\s*var\.ebs_queue_length_threshold\b/,
+        op: "GreaterThanThreshold",
+      },
+    ] as const;
+
+    for (const s of specs) {
+      const a = block(obsMain, "aws_cloudwatch_metric_alarm", s.name);
+      expect(a, s.name).toMatch(s.count);
+      expect(a, s.name).toMatch(new RegExp(`namespace\\s*=\\s*"${s.ns}"`));
+      expect(a, s.name).toMatch(new RegExp(`metric_name\\s*=\\s*"${s.metric}"`));
+      expect(a, s.name).toMatch(s.dims);
+      expect(a, s.name).toMatch(new RegExp(`statistic\\s*=\\s*"${s.stat}"`));
+      expect(a, s.name).toMatch(new RegExp(`period\\s*=\\s*${s.period}\\b`));
+      expect(a, s.name).toMatch(new RegExp(`evaluation_periods\\s*=\\s*${s.evals}\\b`));
+      if (s.datapoints !== null) {
+        expect(a, s.name).toMatch(new RegExp(`datapoints_to_alarm\\s*=\\s*${s.datapoints}\\b`));
+      }
+      expect(a, s.name).toMatch(s.threshold);
+      expect(a, s.name).toMatch(new RegExp(`comparison_operator\\s*=\\s*"${s.op}"`));
+      expect(a, s.name).toMatch(/treat_missing_data\s*=\s*"notBreaching"/);
+      expect(a, s.name).toMatch(/alarm_actions\s*=\s*\[aws_sns_topic\.alerts\.arn\]/);
+      expect(a, s.name).not.toMatch(/ok_actions|insufficient_data_actions/);
+    }
+
+    const prodObs = /module\s+"observability"\s*\{([\s\S]*?)\n\}/.exec(code("envs/prod/main.tf"))?.[1] ?? "";
+    expect(prodObs).toMatch(/api_instance_id\s*=\s*module\.web_host\.instance_id\b/);
+    expect(prodObs).toMatch(/api_volume_id\s*=\s*module\.web_host\.root_volume_id\b/);
+  });
+});

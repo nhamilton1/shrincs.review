@@ -1701,6 +1701,8 @@ resource "aws_instance" "api" {
   root_block_device {
     volume_type           = "gp3"
     volume_size           = var.root_volume_gib
+    iops                  = var.root_volume_iops
+    throughput            = var.root_volume_throughput
     encrypted             = true
     delete_on_termination = true
   }
@@ -1733,6 +1735,14 @@ resource "aws_instance" "api" {
     precondition {
       condition     = trimspace(var.github_login_client_id) != ""
       error_message = "github_login_client_id is empty: register shrincs-review-login first (api.env needs GITHUB_CLIENT_ID)."
+    }
+    precondition {
+      condition     = var.root_volume_iops <= var.root_volume_gib * 500
+      error_message = "root_volume_iops must not exceed 500 IOPS per GiB of root_volume_gib for gp3."
+    }
+    precondition {
+      condition     = var.root_volume_throughput <= var.root_volume_iops * 0.25
+      error_message = "root_volume_throughput must not exceed 0.25 MiB/s per provisioned IOPS for gp3."
     }
   }
 }

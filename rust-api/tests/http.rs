@@ -93,14 +93,45 @@ fn a_refresh_token_works_once() {
 #[test]
 fn no_token_is_stored() {
     let api = Api::new();
-    let s = api.device(9_500_001);
+    *api.next.0.lock().unwrap() = 9_500_001;
+    let (st, start) = api.ask(&Who::Nobody, "POST", "/api/v1/auth/device/start", json!({}));
+    assert_eq!(st, 200, "{start}");
+    let poll_token = start["poll_token"].as_str().unwrap().to_owned();
+    let (st, s) = api.ask(&Who::Nobody, "POST", "/api/v1/auth/device/poll", json!({ "poll_token": poll_token }));
+    assert_eq!(st, 200, "{s}");
     let mut all = String::new();
     for t in ["sessions", "audit", "meta", "device_flows", "idempotency"] {
         all += &js::stringify(&api.env.rows(&format!("SELECT * FROM {t}")).into());
     }
+    assert!(!all.contains(&poll_token), "poll_token is in the database");
     for k in ["access_token", "refresh_token"] {
         assert!(!all.contains(s[k].as_str().unwrap()), "{k} is in the database");
     }
+    // Also verify a pending sealed exchange stores no plaintext GitHub token or poll token.
+    struct TransientGitHub;
+    impl shrincs_api::context::Outbound for TransientGitHub {
+        fn call(&self, dep: &str, function: &str, _args: &[Value]) -> Result<Value, shrincs_api::context::CallError> {
+            assert_eq!(dep, "github");
+            match function {
+                "startDeviceFlow" => Ok(json!({ "device_code": "dc-secret-1", "user_code": "ABCD-1234", "verification_uri": "https://github.com/login/device", "interval": 5, "expires_in": 900 })),
+                "pollDeviceFlow" => Ok(json!({ "status": "ok", "token": "gho_plaintext_must_not_appear_in_sqlite" })),
+                "fetchViewer" => Err(shrincs_api::context::CallError::Api(shrincs_api::util::ApiError::new(shrincs_api::util::Category::Unavailable, "github-graphql-503"))),
+                _ => Err(shrincs_api::context::CallError::NotPorted("test")),
+            }
+        }
+    }
+    let env2 = Env::with(&common::fixture(), Box::new(TransientGitHub));
+    let ctx2 = env2.app.ctx(Db::hold(&env2.db));
+    let started2 = shrincs_api::auth::device_start(&ctx2, "req-start").unwrap();
+    let poll2 = started2["poll_token"].as_str().unwrap().to_owned();
+    assert!(shrincs_api::auth::device_poll(&ctx2, &poll2, "req-poll").is_err());
+    drop(ctx2);
+    let mut all2 = String::new();
+    for t in ["sessions", "audit", "meta", "device_flows", "idempotency"] {
+        all2 += &js::stringify(&env2.rows(&format!("SELECT * FROM {t}")).into());
+    }
+    assert!(!all2.contains(&poll2), "pending poll_token leaked into database");
+    assert!(!all2.contains("gho_plaintext_must_not_appear_in_sqlite"), "pending GitHub token leaked into database");
 }
 
 /// A page of somebody else can make a browser send the cookie. It cannot read the CSRF token, nor say that it is another page.
@@ -577,4 +608,128 @@ fn snapshot_site_omits_bloat_and_preserves_site_contract() {
 
     // Site payload is strictly smaller than full payload.
     assert!(site_reply.body.len() < full_reply.body.len());
+}
+
+#[test]
+fn write_overload_counters_and_incidents_are_additive() {
+    let dir = Temp::new();
+    let file = dir.join("api.sqlite");
+    let mut api = Api::new();
+    api.env.db = open_db(Some(&file)).unwrap();
+    let who = api.sign_in(42);
+    api.env.db.lock().busy_timeout(std::time::Duration::ZERO).unwrap();
+    let other = rusqlite::Connection::open(file).unwrap();
+
+    // Normal state: write_overload omitted, incidents empty.
+    let (code, st0) = api.get(&Who::Nobody, "/api/v1/status");
+    assert_eq!(code, 200);
+    assert!(st0.get("write_overload").is_none());
+    assert_eq!(st0["incidents"], json!([]));
+    let (code, live0) = api.get(&Who::Nobody, "/api/v1/status/live");
+    assert_eq!(code, 200);
+    assert!(live0["service"].get("write_overload").is_none());
+
+    let refuse = || {
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (code, body) = api.ask(&who, "POST", "/api/v1/leases/claim", claim("TASK-000001"));
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!((code, body["reason"].as_str()), (503, Some("writes-overloaded")), "{body}");
+    };
+
+    // 1st refusal: components degraded, write_overload present with refusals_1m == 1, no sustained incident yet.
+    refuse();
+    let (_, st1) = api.get(&Who::Nobody, "/api/v1/status");
+    assert_eq!(st1["components"][0]["state"], "degraded");
+    assert_eq!(st1["components"][1]["state"], "degraded");
+    assert_eq!(st1["write_overload"]["refusals_1m"], json!(1));
+    assert_eq!(st1["write_overload"]["refusals_5m"], json!(1));
+    assert_eq!(st1["incidents"], json!([]));
+    let (_, live1) = api.get(&Who::Nobody, "/api/v1/status/live");
+    assert_eq!(live1["service"]["write_overload"]["refusals_1m"], json!(1));
+
+    // Advance past 15 s public status cache (still inside 30 s burst window), trigger 2nd refusal -> sustained incident.
+    api.pass(15_001);
+    refuse();
+    let (_, st2) = api.get(&Who::Nobody, "/api/v1/status");
+    assert_eq!(st2["write_overload"]["refusals_5m"], json!(2));
+    let incidents = st2["incidents"].as_array().unwrap();
+    assert_eq!(incidents.len(), 1, "{st2}");
+    assert!(incidents[0]["summary"].as_str().unwrap().contains("Task API writes overloaded"));
+    let (_, live2) = api.get(&Who::Nobody, "/api/v1/status/live");
+    assert_eq!(live2["service"]["write_overload"]["refusals_5m"], json!(2));
+
+    // After 30 s recovery window, write_overload is omitted and incidents are cleared again.
+    api.pass(30_000);
+    let (_, st3) = api.get(&Who::Nobody, "/api/v1/status");
+    assert!(st3.get("write_overload").is_none(), "{st3}");
+    assert_eq!(st3["incidents"], json!([]));
+    assert_eq!(st3["components"][0]["state"], "ok");
+    let (_, live3) = api.get(&Who::Nobody, "/api/v1/status/live");
+    assert!(live3["service"].get("write_overload").is_none(), "{live3}");
+}
+
+#[test]
+fn auto_review_budget_cap_and_null_fallback() {
+    let api = Api::new();
+    // 1. null cap overrides fall back to safe defaults (not $0).
+    {
+        let mut flags = (*api.env.app.flags.read().as_ref()).clone();
+        flags.auto_review = Some(json!({
+            "functionName": "reviewer",
+            "model": "test",
+            "limits": { "perItemUsd": null, "perDayUsd": null, "perMonthUsd": null }
+        }));
+        *api.env.app.flags.write() = std::sync::Arc::new(flags);
+    }
+    {
+        let ctx = api.env.app.ctx(Db::hold(&api.env.db));
+        let resolved = shrincs_api::autoreview::limits_resolved(&ctx);
+        assert_eq!(resolved.per_item_usd, shrincs_api::autoreview::PER_ITEM_USD);
+        assert_eq!(resolved.per_day_usd, shrincs_api::autoreview::PER_DAY_USD);
+        assert_eq!(resolved.per_month_usd, shrincs_api::autoreview::PER_MONTH_USD);
+        assert_eq!(shrincs_api::autoreview::active_budget_cap(&ctx, ctx.now()).unwrap(), None);
+    }
+    let (_, live_ok) = api.get(&Who::Nobody, "/api/v1/status/live");
+    assert_eq!(live_ok["throughput"]["budgets"]["auto_review"]["day_cap_usd"], js::num(shrincs_api::autoreview::PER_DAY_USD));
+    assert_eq!(live_ok["throughput"]["budgets"]["auto_review"]["month_cap_usd"], js::num(shrincs_api::autoreview::PER_MONTH_USD));
+    assert!(live_ok["throughput"]["budgets"]["auto_review"].get("capped").is_none());
+
+    // 2. Exhausted day cap exposes `capped: "day-cap"` on /status/live and incident on /status when audited.
+    {
+        let mut flags = (*api.env.app.flags.read().as_ref()).clone();
+        flags.auto_review = Some(json!({
+            "functionName": "reviewer",
+            "model": "test",
+            "limits": { "perItemUsd": 2.0, "perDayUsd": 2.0, "perMonthUsd": 100.0 }
+        }));
+        *api.env.app.flags.write() = std::sync::Arc::new(flags);
+    }
+    let now_iso = js::iso(api.env.clock.load(std::sync::atomic::Ordering::SeqCst));
+    let day = &now_iso[..10];
+    let month = &now_iso[..7];
+    {
+        let ctx = api.env.app.ctx(Db::hold(&api.env.db));
+        ctx.db.run(
+            "INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, reserved_micros, actual_micros, day, month, created_at, updated_at)
+             VALUES ('ARJ-CAP-1', 'finding', 'FND-000001', 'h', 'done', 0, 1500000, ?, ?, ?, ?)",
+            rusqlite::params![day, month, &now_iso, &now_iso],
+        ).unwrap();
+        shrincs_api::audit::append_audit(&ctx, shrincs_api::audit::AuditInput {
+            at: now_iso.clone(),
+            actor: "system:auto-review".into(),
+            op: "auto-review.budget",
+            object: "day-cap".into(),
+            new_state: Some("refused".into()),
+            request_id: "auto-review".into(),
+            ..Default::default()
+        }).unwrap();
+    }
+    // Advance clock slightly past caches so both /status and /status/live rebuild cleanly.
+    api.pass(20_000);
+    let (_, live_cap) = api.get(&Who::Nobody, "/api/v1/status/live");
+    assert_eq!(live_cap["throughput"]["budgets"]["auto_review"]["capped"], json!("day-cap"));
+    let (_, status_cap) = api.get(&Who::Nobody, "/api/v1/status");
+    let incidents = status_cap["incidents"].as_array().unwrap();
+    assert_eq!(incidents.len(), 1, "{status_cap}");
+    assert!(incidents[0]["summary"].as_str().unwrap().contains("Auto-review paused by budget cap (day-cap)"));
 }

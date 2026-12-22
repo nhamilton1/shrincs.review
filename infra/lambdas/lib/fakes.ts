@@ -220,9 +220,9 @@ export class MemoryTable implements ScannableTable {
 }
 
 export class FakeCdn implements Cdn {
-  readonly invalidations: { distributionId: string; paths: string[] }[] = [];
-  async invalidate(distributionId: string, paths: string[]) {
-    this.invalidations.push({ distributionId, paths });
+  readonly invalidations: { distributionId: string; paths: string[]; callerReference?: string }[] = [];
+  async invalidate(distributionId: string, paths: string[], callerReference?: string) {
+    this.invalidations.push({ distributionId, paths, ...(callerReference !== undefined ? { callerReference } : {}) });
     return `I${this.invalidations.length}`;
   }
 }

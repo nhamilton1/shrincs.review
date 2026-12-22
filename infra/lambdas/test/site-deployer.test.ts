@@ -6,7 +6,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import * as d from "../site-deployer/der.ts";
 import { AttestationError, FULCIO, GITHUB_ACTIONS_ISSUER, IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_V1, SLSA_PROVENANCE_V1, certExtensions, loadTrustedRoots, pae, verifyAttestation, verifyInclusionProof, type InclusionProof, type TrustedRoot } from "../site-deployer/attestation.ts";
-import { BUNDLE_ASSET, MAX_INVALIDATION_PATHS, MAX_WILDCARD_INVALIDATION_PATHS, POINTER_ASSET, PUT_CONCURRENCY, SITE_ASSET, cacheControl, chunkInvalidationBatches, contentType, deploy, htmlPaths, isHashedAsset, parsePointer, planInvalidationPaths, validatePrefix, type DeployConfig, type GithubPort, type ReleaseAsset, type StorePort } from "../site-deployer/handler.ts";
+import { BUNDLE_ASSET, MAX_INVALIDATION_PATHS, MAX_INVALIDATION_PATHS_PER_REQUEST, MAX_WILDCARD_INVALIDATION_PATHS, POINTER_ASSET, PUT_CONCURRENCY, SITE_ASSET, cacheControl, chunkInvalidationBatches, contentType, deploy, htmlPaths, invalidationCallerReference, isHashedAsset, parsePointer, planInvalidationPaths, validatePrefix, type DeployConfig, type GithubPort, type ReleaseAsset, type StorePort } from "../site-deployer/handler.ts";
 import { STATE_CONTENT_ENCODING, STATE_CONTENT_TYPE, STATE_KEY_NAME, decodeDeployStateNdjsonGz } from "../site-deployer/state.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -952,6 +952,50 @@ describe("deploy", () => {
     const { paths, ref } = s.invalidations[0]!;
     const pathsHash = createHash("sha256").update(paths.join("\0")).digest("hex").slice(0, 12);
     expect(ref).toBe(`site-${SHA1}-4242-${pathsHash}`);
+    expect(ref).toBe(invalidationCallerReference({ sha: SHA1, run_id: 4242 }, paths));
+    expect(ref.length).toBeLessThanOrEqual(128);
+  });
+
+  it("caps wildcards at MAX_WILDCARD_INVALIDATION_PATHS in a single invalidation call when 30 sections change", async () => {
+    const s = setup();
+    const files = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`section${String(i).padStart(2, "0")}/page/index.html`, `<p>${i}</p>`]));
+    s.github.publish({ sha: SHA1, runId: 4242, files });
+    const res = await deploy(CFG, s.deps, now);
+    expect(res).toMatchObject({ outcome: "deployed", sha: SHA1, uploaded: 30 });
+    expect(s.invalidations).toHaveLength(1);
+    const paths = s.invalidations[0]!.paths;
+    expect(paths.filter((p) => p.includes("*")).length).toBeLessThanOrEqual(MAX_WILDCARD_INVALIDATION_PATHS);
+    expect(paths).not.toContain("/*");
+    expect(s.store.objects.has(`site/_deploy/${STATE_KEY_NAME}`)).toBe(true);
+  });
+
+  it("defers TooManyInvalidationsInProgress, persists state, and avoids re-uploading on the next run", async () => {
+    const s = setup();
+    const files = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`section${String(i).padStart(2, "0")}/page/index.html`, `<p>${i}</p>`]));
+    s.github.publish({ sha: SHA1, runId: 4242, files });
+    let invalidateCalls = 0;
+    s.cdn.invalidate = async () => {
+      invalidateCalls++;
+      throw Object.assign(new Error("Your request contains more invalidations in progress than allowed."), {
+        name: "TooManyInvalidationsInProgress",
+        $metadata: { httpStatusCode: 400 },
+      });
+    };
+    const logs: [string, Record<string, unknown> | undefined][] = [];
+    const r1 = await deploy(CFG, { ...s.deps, log: (msg, fields) => void logs.push([msg, fields]) }, now);
+    expect(r1).toMatchObject({ outcome: "deployed", sha: SHA1, uploaded: 20, invalidated: 0 });
+    expect(r1.outcome === "deployed" && r1.deferred_invalidations).toBeGreaterThan(0);
+    expect(invalidateCalls).toBe(1);
+    expect(logs.some(([msg, fields]) => msg === "invalidations-deferred" && fields?.sha === SHA1 && fields?.run_id === 4242 && Number(fields?.paths) > 0)).toBe(true);
+    const saved = await decodeDeployStateNdjsonGz((await s.store.get(`site/_deploy/${STATE_KEY_NAME}`))!.body);
+    expect(saved.sha).toBe(SHA1);
+
+    // Subsequent run must be up-to-date with 0 puts and 0 invalidations (no infinite loop).
+    s.store.puts = [];
+    invalidateCalls = 0;
+    expect(await deploy(CFG, s.deps, now)).toEqual({ outcome: "up-to-date", sha: SHA1 });
+    expect(s.store.puts).toEqual([]);
+    expect(invalidateCalls).toBe(0);
   });
 
   it("storePort uses deleteBatch when available on the underlying store", async () => {
@@ -1055,7 +1099,7 @@ describe("helpers and configuration", () => {
     expect(htmlPaths("nodes/n 1/index.html")).toEqual(["/nodes/n%201/", "/nodes/n%201", "/nodes/n%201/index.html"]);
   });
 
-  it("plans targeted invalidation paths: exact below the cap, section prefixes above it, never /*, never drops sections, and chunks >15 wildcards", () => {
+  it("plans targeted invalidation paths: exact below cap, bounded wildcards with exact overflow above cap, never /*, and fail-closed batching", () => {
     expect(planInvalidationPaths(["index.html", "about/index.html"])).toEqual(["/", "/about", "/about/", "/about/index.html", "/index.html"]);
     // Wildcard filenames never inject `/*`.
     expect(planInvalidationPaths(["*.html"])).toEqual(["/%2A", "/%2A.html"]);
@@ -1079,17 +1123,73 @@ describe("helpers and configuration", () => {
     expect(collapsed).not.toContain("/*");
     expect(collapsed.some((p) => p.startsWith("/api") || p.startsWith("/data/api") || p.startsWith("/_astro"))).toBe(false);
 
-    // Every changed section is preserved (zero silent truncation) and chunked at CloudFront's 15-wildcard limit.
-    const huge = planInvalidationPaths(Array.from({ length: 30 }, (_, i) => `section${i}/page/index.html`));
-    expect(huge).toHaveLength(30);
+    // 30 changed sections stay within CloudFront's 15-wildcard distribution limit using deterministic selection
+    // and exact-path fallback for the remaining sections (zero silent drops, zero `/*`, zero protected prefixes).
+    const thirtySections = Array.from({ length: 30 }, (_, i) => `section${String(i).padStart(2, "0")}/page/index.html`);
+    const huge = planInvalidationPaths(thirtySections);
+    expect(huge).toEqual(planInvalidationPaths([...thirtySections].reverse()));
+    const hugeWildcards = huge.filter((p) => p.includes("*"));
+    const hugeExact = huge.filter((p) => !p.includes("*"));
+    expect(hugeWildcards).toHaveLength(MAX_WILDCARD_INVALIDATION_PATHS);
+    expect(hugeExact).toHaveLength((30 - MAX_WILDCARD_INVALIDATION_PATHS) * 3);
     expect(huge).not.toContain("/*");
-    const batches = chunkInvalidationBatches(huge);
-    expect(batches).toHaveLength(2);
-    for (const batch of batches) {
-      expect(batch.filter((p) => p.includes("*")).length).toBeLessThanOrEqual(MAX_WILDCARD_INVALIDATION_PATHS);
+    expect(huge.some((p) => p.startsWith("/api") || p.startsWith("/data/api") || p.startsWith("/_astro"))).toBe(false);
+    // Every changed section is covered either by its wildcard or by all 3 exact paths.
+    for (let i = 0; i < 30; i++) {
+      const name = `section${String(i).padStart(2, "0")}`;
+      const covered = huge.includes(`/${name}/*`) || (huge.includes(`/${name}/page/`) && huge.includes(`/${name}/page`) && huge.includes(`/${name}/page/index.html`));
+      expect(covered, name).toBe(true);
     }
-    expect(batches.flat().sort()).toEqual(huge);
+    const batches = chunkInvalidationBatches(huge);
+    expect(batches).toHaveLength(1);
+    expect(batches[0]).toEqual(huge);
+
+    // maxWildcards = 0 keeps every path exact (zero wildcards, zero dropped sections).
+    const zeroWildcards = planInvalidationPaths(thirtySections, 10, 0);
+    expect(zeroWildcards.filter((p) => p.includes("*"))).toEqual([]);
+    expect(zeroWildcards).toHaveLength(90);
+
+    // maxWildcards = 2 selects the 2 heaviest sections as wildcards and keeps the rest exact.
+    const weighted = [
+      ...Array.from({ length: 5 }, (_, i) => `alpha/p-${i}/index.html`),
+      ...Array.from({ length: 4 }, (_, i) => `beta/p-${i}/index.html`),
+      "gamma/p-0/index.html",
+      "delta/p-0/index.html",
+    ];
+    const top2 = planInvalidationPaths(weighted, 5, 2);
+    expect(top2.filter((p) => p.includes("*"))).toEqual(["/alpha/*", "/beta/*"]);
+    expect(top2).toEqual([
+      "/alpha/*",
+      "/beta/*",
+      "/delta/p-0",
+      "/delta/p-0/",
+      "/delta/p-0/index.html",
+      "/gamma/p-0",
+      "/gamma/p-0/",
+      "/gamma/p-0/index.html",
+    ]);
+
+    // chunkInvalidationBatches: empty -> [], >3,000 exact paths -> 2 batches, >15 wildcards -> RangeError.
+    expect(chunkInvalidationBatches([])).toEqual([]);
+    const manyExact = Array.from({ length: MAX_INVALIDATION_PATHS_PER_REQUEST + 5 }, (_, i) => `/p/${String(i).padStart(4, "0")}.html`);
+    const exactBatches = chunkInvalidationBatches(manyExact);
+    expect(exactBatches).toHaveLength(2);
+    expect(exactBatches[0]).toHaveLength(MAX_INVALIDATION_PATHS_PER_REQUEST);
+    expect(exactBatches[1]).toHaveLength(5);
+    expect(exactBatches.flat()).toEqual(manyExact);
+
+    const tooManyWildcards = Array.from({ length: MAX_WILDCARD_INVALIDATION_PATHS + 1 }, (_, i) => `/s${i}/*`);
+    expect(() => chunkInvalidationBatches(tooManyWildcards)).toThrow(RangeError);
+    expect(() => chunkInvalidationBatches(tooManyWildcards)).toThrow(/exceeds the 15 active wildcard limit/);
     expect(MAX_INVALIDATION_PATHS).toBe(50);
+
+    // invalidationCallerReference: deterministic, sensitive to paths, and <= 128 chars.
+    const refA = invalidationCallerReference({ sha: SHA1, run_id: 9999999999 }, ["/a", "/b"]);
+    const refB = invalidationCallerReference({ sha: SHA1, run_id: 9999999999 }, ["/a", "/b"]);
+    const refC = invalidationCallerReference({ sha: SHA1, run_id: 9999999999 }, ["/a", "/c"]);
+    expect(refA).toBe(refB);
+    expect(refA).not.toBe(refC);
+    expect(refA.length).toBeLessThanOrEqual(128);
   });
 
   it("parses the release pointer strictly", () => {
@@ -1331,6 +1431,21 @@ describe("main handler with lib fakes", () => {
     const lines = w.lines.map((l) => JSON.parse(l)).filter((l) => l.msg === "site-deployer.rate-limited");
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatchObject({ level: "warn", delivery: "d-9" });
+  });
+
+  it("logs site-deployer.invalidations-deferred at warn level when CloudFront reports TooManyInvalidationsInProgress", async () => {
+    const w = world();
+    w.publish(SHA1, 4242, SITE_V1);
+    w.cdn.invalidate = async () => {
+      throw Object.assign(new Error("quota reached"), { name: "TooManyInvalidationsInProgress" });
+    };
+    w.lines.length = 0;
+    const r = await w.run({ kind: "workflow_run", delivery: "d-cf" });
+    expect(r).toMatchObject({ outcome: "deployed", sha: SHA1, invalidated: 0 });
+    expect(r.outcome === "deployed" && r.deferred_invalidations).toBeGreaterThan(0);
+    const deferredLines = w.lines.map((l) => JSON.parse(l)).filter((l) => l.msg === "site-deployer.invalidations-deferred");
+    expect(deferredLines).toHaveLength(1);
+    expect(deferredLines[0]).toMatchObject({ level: "warn", delivery: "d-cf", sha: SHA1, run_id: 4242 });
   });
 });
 

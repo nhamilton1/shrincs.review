@@ -5,11 +5,11 @@ use crate::{
     checker::{
         campaigns::{bypass_window_campaign_ids, campaign_by_id},
         derive::{ById, CountedReview, DeriveContext, FindingOutcome, ReviewerInfo, classify_reviews, derive_finding, derive_node_status, is_amnesty_promoted_graveyard},
-        knowledge_web::record_content_sha256, follow_ups::{FOLLOW_UP_SUBJECT_PREFIX, DerivedLead, FollowUpPolicy, follow_up_leads, follow_up_policy, normalise_text}, ids::{CONTRIBUTOR_TASK_ID_FLOOR, GENERATED_TASK_ID_FLOOR}, model::{RecordFile, RepoContent},
+        knowledge_web::record_content_sha256, follow_ups::{FOLLOW_UP_SUBJECT_PREFIX, DerivedLead, FollowUpPolicy, follow_up_leads, follow_up_policy, normalise_text}, ids::{CONTRIBUTOR_TASK_ID_FLOOR, GENERATED_TASK_ID_FLOOR}, model::{GovernanceRoster, RecordFile, RepoContent},
         policy::Policy,
         schema::is_lead_auto_id, text::tokens,
     },
-    context::Ctx, db::{Args, number}, question_match::{QuestionMatchIndex, QuestionScope, question_text_key},
+    context::{App, Ctx}, db::{Args, number}, question_match::{QuestionMatchIndex, QuestionScope, question_text_key},
     graveyard_mission::{enroll_graveyard_mission, is_misalignment_task, settle_misalignment_repo_deliverables},
     implementers::{FOCUS_SUFFIX, SECOND_LOOK_SUFFIX, is_focus_lab_task, is_focus_symposium_subject, maybe_spawn_focus_synthesis}, js, latch::OneMaker, linked_accounts::{linked_account_not_counted, linked_accounts}, links,
     people::{is_badge, is_conflicted, is_implementer_id, person_row, refresh_all_tiers}, settle::settle_ledger,
@@ -22,7 +22,7 @@ use regex::Regex;
 use rusqlite::params;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
-use std::{cell::{OnceCell, RefCell}, collections::{HashMap, HashSet}, rc::Rc, sync::{Arc, LazyLock}};
+use std::{cell::{OnceCell, RefCell}, collections::{HashMap, HashSet}, rc::Rc, sync::{Arc, LazyLock, Weak}};
 
 crate::row! {
     pub struct TaskRow {
@@ -621,8 +621,8 @@ struct AnsweredDupCache {
     /// Task IDs already reflected in `by_kind` (including non-matching / non-task IDs so they are never re-queried).
     indexed: HashSet<String>,
     by_kind: HashMap<String, QuestionMatchIndex>,
-    /// For reads only: the content it was made with.
-    repo: Option<Arc<RepoContent>>,
+    /// For reads only: the content it was made with (weak so stale `RepoContent` drops on swap).
+    repo: Option<Weak<RepoContent>>,
 }
 
 /// A sourcing or misalignment task: many answers are expected, so it duplicates nothing.
@@ -661,18 +661,22 @@ pub fn answered_duplicate_index<'a>(
     let key = answered_policy_key(ctx, strict_kinds);
     // An import makes the writer's cache anew (`warm_answered_duplicates`). That of the reads starts over with new content, whose tasks
     // can have another baseline, other targets or another title under the same ID.
-    let repo = if ctx.db.is_reader() { ctx.repo.clone() } else { None };
+    let repo = if ctx.db.is_reader() { ctx.repo.as_ref() } else { None };
     let fits = |c: &AnsweredDupCache| {
-        let same = match (&c.repo, &repo) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false };
+        let same = match (&c.repo, repo) {
+            (Some(a), Some(b)) => a.upgrade().is_some_and(|a| Arc::ptr_eq(&a, b)),
+            (None, None) => true,
+            _ => false,
+        };
         same && c.policy_key == key && c.indexed.iter().all(|id| answered.contains(id))
     };
-    let fresh = || AnsweredDupCache { policy_key: key.clone(), repo: repo.clone(), ..Default::default() };
+    let fresh = || AnsweredDupCache { policy_key: key.clone(), repo: repo.map(Arc::downgrade), ..Default::default() };
     // Starting over takes long: one read does it, and the others wait for it outside.
     if ctx.db.is_reader() {
         cache.1.get(ctx, "answered questions", || fits(&cache.0.lock()).then_some(()), || {
             let mut new = fresh();
             new.add_answered(ctx, strict_kinds, answered, active)?;
-            *cache.0.lock() = new;
+            let _old = std::mem::replace(&mut *cache.0.lock(), new);
             Ok(())
         })?;
     }
@@ -776,7 +780,14 @@ pub fn answered_duplicates(ctx: &Ctx) -> Arc<AnsweredDuplicates> {
 
 /// After an import that was rolled back: what it indexed is not there.
 pub fn forget_answered_duplicates(ctx: &Ctx) {
-    *answered_duplicates(ctx).0.lock() = AnsweredDupCache::default();
+    let _old = std::mem::take(&mut *answered_duplicates(ctx).0.lock());
+}
+
+/// Drop the writer's answered-duplicate index after a rolled-back import without holding a live `Ctx`.
+pub fn forget_writer_answered_duplicates(app: &App) {
+    if let Some(cache) = app.state.peek::<AnsweredDuplicates>() {
+        let _old = std::mem::take(&mut *cache.0.lock());
+    }
 }
 
 /// Kinds one merged answer settles (policy dispatch.single_answer_kinds).
@@ -1883,18 +1894,33 @@ fn repo_task_row_matches(row: &crate::db::Row, f: &RepoTaskFields, base: &str) -
 /// `ctx.repo_root` and puts both in force with `ctx.replace_content`. Your `ctx` keeps the old content: go on with
 /// `let ctx = &ctx.current();`.
 pub fn import_repo(ctx: &Ctx, request_id: &str, actor: &str, repo: Option<Arc<RepoContent>>, settle: bool) -> Res<ImportResult> {
+    import_repo_prepared(ctx, request_id, actor, repo, None, settle)
+}
+
+/// Same as `import_repo`, accepting a `GovernanceRoster` already loaded off the writer lock.
+pub fn import_repo_prepared(
+    ctx: &Ctx,
+    request_id: &str,
+    actor: &str,
+    repo: Option<Arc<RepoContent>>,
+    governance: Option<Arc<GovernanceRoster>>,
+    settle: bool,
+) -> Res<ImportResult> {
     let repo = match repo { Some(r) => r, None => ctx.app.loader.repo(&ctx.repo_root)? };
-    let governance = ctx.app.loader.governance(&ctx.repo_root)?;
+    let governance = match governance { Some(g) => g, None => ctx.app.loader.governance(&ctx.repo_root)? };
     let ctx = &ctx.replace_content(|c| (c.governance, c.repo) = (governance, Some(repo.clone())));
     let repo = &repo;
     let by = Change { actor, request_id };
     // One count of the room in the active task window for the whole import (ADR 0041).
     let mut res = with_placement(ctx, || ctx.db.tx(|| import_tasks(ctx, repo, &by, settle)))?;
+    ctx.db.yield_lock();
     if ctx.flags.auto_review.is_some() {
         ctx.db.tx(|| enqueue_from_import(ctx, repo, request_id))?;
+        ctx.db.yield_lock();
     }
     if settle {
         res.ledger_posted = settle_ledger(ctx, repo, request_id)?;
+        ctx.db.yield_lock();
     }
     ctx.db.tx(|| refresh_all_tiers(ctx, request_id))?;
     Ok(res)
@@ -1903,9 +1929,9 @@ pub fn import_repo(ctx: &Ctx, request_id: &str, actor: &str, repo: Option<Arc<Re
 fn import_tasks(ctx: &Ctx, repo: &RepoContent, by: &Change, settle: bool) -> Res<ImportResult> {
     let mut res = ImportResult::default();
     let now = ctx.now_iso();
-    let pins = Pins::new(repo);
     seed_counters(ctx, repo)?;
     let prepared = prepared_repo_task_files_matching(repo, &ctx.policy);
+    let pins = prepared.is_none().then(|| Pins::new(repo));
     // The prepared map already indexes every repo task ID; only an unprepared import builds its own.
     let repo_index: Option<FxHashMap<&str, usize>> = prepared.is_none().then(|| repo.tasks.iter().enumerate().map(|(i, f)| (f.id(), i)).collect());
     // Stream the repo-task rows and compare them with borrowed row text: loading 65k rows into owned strings and a
@@ -1941,7 +1967,7 @@ fn import_tasks(ctx: &Ctx, repo: &RepoContent, by: &Change, settle: bool) -> Res
                     (&p.fields, p.stale)
                 } else {
                     let cited = cited_pins(f);
-                    let stale = task_file_stale(repo, &pins, f, &cited);
+                    let stale = task_file_stale(repo, pins.as_ref().expect("pins computed when unprepared"), f, &cited);
                     fallback = RepoTaskFields::of_file(ctx, repo, f, &cited);
                     (&fallback, stale)
                 };
@@ -1972,7 +1998,7 @@ fn import_tasks(ctx: &Ctx, repo: &RepoContent, by: &Change, settle: bool) -> Res
             (&p.fields, p.stale)
         } else {
             let cited = cited_pins(f);
-            let stale = task_file_stale(repo, &pins, f, &cited);
+            let stale = task_file_stale(repo, pins.as_ref().expect("pins computed when unprepared"), f, &cited);
             fallback = RepoTaskFields::of_file(ctx, repo, f, &cited);
             (&fallback, stale)
         };

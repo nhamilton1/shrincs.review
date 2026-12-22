@@ -255,7 +255,7 @@ fn v28_migration_is_idempotent_and_legacy_rows_keep_a_null_reason() {
     )
     .unwrap();
     // Put the database back to schema v27 without the new columns, as an existing deployment has it.
-    db.batch("ALTER TABLE prs DROP COLUMN head_sha; ALTER TABLE ledger DROP COLUMN reversal_reason; UPDATE schema_version SET version = 27;").unwrap();
+    db.batch("ALTER TABLE device_flows DROP COLUMN exchange_enc; ALTER TABLE device_flows DROP COLUMN replay_enc; ALTER TABLE device_flows DROP COLUMN replay_at; ALTER TABLE device_flows DROP COLUMN enc_seq; ALTER TABLE prs DROP COLUMN head_sha; ALTER TABLE ledger DROP COLUMN reversal_reason; UPDATE schema_version SET version = 27;").unwrap();
     assert!(!db.all::<String>("SELECT name FROM pragma_table_info('ledger')", []).unwrap().iter().any(|c| c == "reversal_reason"));
 
     migrate(&db).unwrap();
@@ -302,7 +302,7 @@ fn legacy_reported_reversal_derives_the_outcome_change_after_migration() {
             [],
         )
         .unwrap();
-        db.batch("ALTER TABLE prs DROP COLUMN head_sha; ALTER TABLE ledger DROP COLUMN reversal_reason; UPDATE schema_version SET version = 27;").unwrap();
+        db.batch("ALTER TABLE device_flows DROP COLUMN exchange_enc; ALTER TABLE device_flows DROP COLUMN replay_enc; ALTER TABLE device_flows DROP COLUMN replay_at; ALTER TABLE device_flows DROP COLUMN enc_seq; ALTER TABLE prs DROP COLUMN head_sha; ALTER TABLE ledger DROP COLUMN reversal_reason; UPDATE schema_version SET version = 27;").unwrap();
         migrate(&db).unwrap();
     }
     let mut ctx = env.app.ctx(Db::hold(&shared));

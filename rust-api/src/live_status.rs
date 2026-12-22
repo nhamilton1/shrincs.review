@@ -2,7 +2,7 @@
 //! Memoized for 2 seconds so rapid browser polling (every 3-5 s across tabs) stays cheap, while remaining strictly public
 //! (never reads sessions, operator_audit, implementer_reservations, report notes, or raw errors).
 use crate::{
-    autoreview::{DEFAULT_MAX_IN_FLIGHT, limits, runtime}, bugreport::BUGS_PER_DAY, checker::{derive::derive_all, follow_ups::follow_up_leads, model::{RecordFile, RepoContent}}, context::Ctx,
+    autoreview::{DEFAULT_MAX_IN_FLIGHT, active_budget_cap, limits_resolved, runtime}, bugreport::BUGS_PER_DAY, checker::{derive::derive_all, follow_ups::follow_up_leads, model::{RecordFile, RepoContent}}, context::{Ctx, WriteOverloadStats},
     controls::{mode, pauses}, db::{Args, FromRow}, internal::queue_snapshot, js, latch::OneMaker, leases::{LeaseRow, effective_last_heartbeat_at, stuck_state}, questions::queue_policy, release::release_version, snapshot::protocol_info,
     task_catalog::Loose, tasks::{all_merged_slots, all_slot_counts, derive_ctx, live_state}, util::{DAY, HOUR, MIN, Ms, Res, iso}, window::{task_window, window_status},
 };
@@ -399,10 +399,11 @@ fn stale_leases(ctx: &Ctx, now: Ms) -> Res<(Vec<Value>, i64)> {
 // ---- the whole status --------------------------------------------------------------------------------------------------------
 
 pub fn live_status_object(ctx: &Ctx) -> Res<Value> {
-    build_live_status(ctx, ctx.app.write_overload_since().is_some())
+    build_live_status(ctx, ctx.app.write_overload_stats())
 }
 
-fn build_live_status(ctx: &Ctx, overloaded: bool) -> Res<Value> {
+fn build_live_status(ctx: &Ctx, overload: WriteOverloadStats) -> Res<Value> {
+    let overloaded = overload.since.is_some();
     let now = ctx.now();
     let now_iso = iso(now);
     let (day, month) = (&now_iso[..10], &now_iso[..7]);
@@ -417,7 +418,8 @@ fn build_live_status(ctx: &Ctx, overloaded: bool) -> Res<Value> {
     let last_sync = ctx.db.get::<(String, String, Option<String>)>("SELECT object, at, new_state FROM audit INDEXED BY audit_op_seq WHERE op = 'content.sync' ORDER BY seq DESC LIMIT 1", [])?;
     let sync_failed = last_sync.as_ref().is_some_and(|s| s.2.as_deref() == Some("failed"));
     let auto_review = runtime(ctx);
-    let caps = limits(ctx);
+    let caps = limits_resolved(ctx);
+    let auto_review_capped = active_budget_cap(ctx, now)?;
     let max_in_flight = auto_review.and_then(|r| r.get("maxInFlight")).filter(|n| !n.is_null()).cloned().unwrap_or_else(|| DEFAULT_MAX_IN_FLIGHT.into());
 
     // ---- Throughput, budgets
@@ -444,7 +446,7 @@ fn build_live_status(ctx: &Ctx, overloaded: bool) -> Res<Value> {
             "active_leases": active_by_kind.get(kind).copied().unwrap_or(0), "backlog_tasks": backlog_by_kind.get(kind).copied().unwrap_or(0),
         })
     }).collect();
-    let open_prs = ctx.db.count("SELECT COUNT(*) AS n FROM prs WHERE state = 'open'", [])?;
+    let open_prs = crate::pr_reconcile::open_prs_count(ctx)?;
     let intake = counts(ctx, "SELECT state, COUNT(*) AS n FROM intake GROUP BY state", [])?;
     let jobs = counts(ctx, "SELECT state, COUNT(*) AS n FROM auto_review_jobs INDEXED BY auto_review_jobs_state GROUP BY state", [])?;
     let oldest_queued = ctx.db.get::<Option<String>>("SELECT MIN(updated_at) AS oldest FROM auto_review_jobs INDEXED BY auto_review_jobs_state WHERE state = 'queued'", [])?
@@ -549,26 +551,48 @@ fn build_live_status(ctx: &Ctx, overloaded: bool) -> Res<Value> {
     let started = js::parse_date(&ctx.flags.started_at).unwrap_or(now);
     let sync_at = last_sync.as_ref().map(|s| s.1.as_str());
     let windows = &throughput.windows;
+    let mut service = json!({
+        "mode": m, "components": components, "pauses": pause_list, "started_at": iso(started), "uptime_seconds": (now - started).div_euclid(1_000).max(0), "release": release_version(),
+        "protocol_version": proto.map_or_else(|| ctx.config.protocol_version.clone(), |p| p.version),
+        "memory": { "rss_mb": mb(memory.rss), "heap_used_mb": mb(memory.heap_used), "heap_total_mb": mb(memory.heap_total) },
+        "content_sync": {
+            "enabled": ctx.flags.content_sync, "latest_sha": last_sync.as_ref().map(|s| &s.0).filter(|s| s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
+            "latest_at": sync_at, "age_seconds": age_seconds(now, sync_at), "last_outcome": last_sync.as_ref().and_then(|s| s.2.as_ref()),
+        },
+        "audit": {
+            "total_entries": last_audit.as_ref().map_or(0, |a| a.0), "latest_at": last_audit.as_ref().map(|a| &a.1), "age_seconds": age_seconds(now, last_audit.as_ref().map(|a| a.1.as_str())),
+        },
+    });
+    if let (Some(since), Some(until)) = (overload.since, overload.until) {
+        service["write_overload"] = json!({
+            "since": js::iso(since),
+            "until": js::iso(until),
+            "refusals_1m": overload.refusals_1m,
+            "refusals_5m": overload.refusals_5m,
+            "retry_after": js::num(overload.retry_after),
+            "waiting": overload.waiting,
+            "saturated": overload.saturated,
+        });
+    }
+    let mut auto_review_budget = json!({
+        "enabled": auto_review.is_some(),
+        "day_usd": day_usd,
+        "day_cap_usd": js::num(caps.per_day_usd),
+        "month_usd": month_usd,
+        "month_cap_usd": js::num(caps.per_month_usd),
+    });
+    if let Some(reason) = auto_review_capped {
+        auto_review_budget["capped"] = reason.into();
+    }
     Ok(json!({
         "schema": "shrincs-live-status/1",
         "generated_at": now_iso,
-        "service": {
-            "mode": m, "components": components, "pauses": pause_list, "started_at": iso(started), "uptime_seconds": (now - started).div_euclid(1_000).max(0), "release": release_version(),
-            "protocol_version": proto.map_or_else(|| ctx.config.protocol_version.clone(), |p| p.version),
-            "memory": { "rss_mb": mb(memory.rss), "heap_used_mb": mb(memory.heap_used), "heap_total_mb": mb(memory.heap_total) },
-            "content_sync": {
-                "enabled": ctx.flags.content_sync, "latest_sha": last_sync.as_ref().map(|s| &s.0).filter(|s| s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
-                "latest_at": sync_at, "age_seconds": age_seconds(now, sync_at), "last_outcome": last_sync.as_ref().and_then(|s| s.2.as_ref()),
-            },
-            "audit": {
-                "total_entries": last_audit.as_ref().map_or(0, |a| a.0), "latest_at": last_audit.as_ref().map(|a| &a.1), "age_seconds": age_seconds(now, last_audit.as_ref().map(|a| a.1.as_str())),
-            },
-        },
+        "service": service,
         "throughput": {
             "windows": { "5m": windows[0].to_json(), "15m": windows[1].to_json(), "1h": windows[2].to_json(), "24h": windows[3].to_json() },
             "buckets_5m": throughput.buckets_json(),
             "budgets": {
-                "auto_review": { "enabled": auto_review.is_some(), "day_usd": day_usd, "day_cap_usd": caps["perDayUsd"], "month_usd": month_usd, "month_cap_usd": caps["perMonthUsd"] },
+                "auto_review": auto_review_budget,
                 "bug_reports_today": { "day": day, "new_issues": of(&bugs, "filed"), "new_issue_cap": BUGS_PER_DAY, "plus_ones": of(&bugs, "plus-one"), "manual_fallbacks": of(&bugs, "manual") + of(&bugs, "manual-local") },
             },
         },
@@ -627,6 +651,7 @@ fn recent_events(ctx: &Ctx) -> Res<Vec<Value>> {
 struct CachedStatus {
     at: Ms,
     overload_since: Option<Ms>,
+    overload_refusals: u64,
     body: Arc<[u8]>,
 }
 
@@ -642,14 +667,16 @@ pub fn live_status_bytes(ctx: &Ctx) -> Res<Arc<[u8]>> {
     let memo = ctx.app.state.get(Memoized::default);
     let kept = || {
         let now = ctx.now();
-        let overload_since = ctx.app.write_overload_since();
-        memo.cached.lock().as_ref().filter(|s| s.overload_since == overload_since && (0..TTL).contains(&(now - s.at))).map(|s| s.body.clone())
+        let stats = ctx.app.write_overload_stats();
+        memo.cached.lock().as_ref().filter(|s| s.overload_since == stats.since && s.overload_refusals == stats.refusals && (0..TTL).contains(&(now - s.at))).map(|s| s.body.clone())
     };
     memo.maker.get(ctx, "live status", kept, || {
         let now = ctx.now();
-        let overload_since = ctx.app.write_overload_since();
-        let body: Arc<[u8]> = js::Utf8::into_utf8(js::stringify(&build_live_status(ctx, overload_since.is_some())?)).into();
-        *memo.cached.lock() = Some(CachedStatus { at: now, overload_since, body: body.clone() });
+        let stats = ctx.app.write_overload_stats();
+        let overload_since = stats.since;
+        let overload_refusals = stats.refusals;
+        let body: Arc<[u8]> = js::Utf8::into_utf8(js::stringify(&build_live_status(ctx, stats)?)).into();
+        let _old = memo.cached.lock().replace(CachedStatus { at: now, overload_since, overload_refusals, body: body.clone() });
         Ok(body)
     })
 }

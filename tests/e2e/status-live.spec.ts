@@ -306,4 +306,42 @@ test.describe("live status and stuck-work triage monitor", () => {
     await expect(page.locator("[data-status-live-strip] a[data-live-monitor-link]")).toHaveAttribute("href", "/status/live/");
     await expect(page.locator("section[aria-labelledby='live-ops-h'] [data-triage-card='failing-prs']")).toContainText("PR #23450");
   });
+
+  test("/status/live/ surfaces degraded components, write overload, and auto-review budget caps", async ({ page, javaScriptEnabled }) => {
+    test.skip(!javaScriptEnabled, "live polling requires JS");
+    const degraded = mockLivePayload(1);
+    degraded.service.components = [
+      { name: "task-api", state: "degraded" },
+      { name: "leasing", state: "degraded" },
+      { name: "content-sync", state: "ok" },
+      { name: "auto-review", state: "ok" },
+    ];
+    Object.assign(degraded.service, {
+      write_overload: {
+        since: "2026-12-14T15:29:50.000Z",
+        until: "2026-12-14T15:30:35.000Z",
+        refusals_1m: 3,
+        refusals_5m: 5,
+        retry_after: 15,
+        waiting: 2,
+        saturated: true,
+      },
+    });
+    Object.assign(degraded.throughput.budgets.auto_review, { capped: "day-cap" });
+
+    await page.route("**/api/v1/status/live", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(degraded),
+      });
+    });
+
+    await page.goto("/status/live/");
+    await expect(page.locator("[data-kpi='service']")).toHaveAttribute("data-alert", "blocking");
+    await expect(page.locator("[data-kpi='service'] [data-kpi-tag]")).toContainText("degraded");
+    await expect(page.locator("[data-live-service-sub]")).toContainText("writes overloaded: 5 refusals/5m, retry 15s");
+    await expect(page.locator("[data-live-sync-sub]")).toContainText("(day-cap)");
+    await expect(page.locator("[data-live-queues]")).toContainText("capped (day-cap)");
+  });
 });

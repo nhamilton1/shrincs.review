@@ -386,4 +386,10 @@ pub const MIGRATIONS: &[&str] = &[
   // v29: track the latest observed head commit SHA on `prs` so stale out-of-order `pr.checks` failures
   // for an older commit cannot re-flag an open PR whose newer head already passed (#88279).
   r#"ALTER TABLE prs ADD COLUMN head_sha TEXT;"#,
+  // v30: durable AEAD-sealed pending device exchange and sign-in replay payloads (key derived from client poll_token,
+  // never stored raw). Survives 503s, lost responses, and API restarts without persisting plaintext tokens.
+  r#"ALTER TABLE device_flows ADD COLUMN exchange_enc TEXT;
+   ALTER TABLE device_flows ADD COLUMN replay_enc TEXT;
+   ALTER TABLE device_flows ADD COLUMN replay_at TEXT;
+   ALTER TABLE device_flows ADD COLUMN enc_seq INTEGER NOT NULL DEFAULT 0;"#,
 ];

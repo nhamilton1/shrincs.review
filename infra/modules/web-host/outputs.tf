@@ -2,6 +2,11 @@ output "instance_id" {
   value = aws_instance.api.id
 }
 
+output "root_volume_id" {
+  description = "EBS volume ID of the API host root volume (used by observability EBS alarms)."
+  value       = aws_instance.api.root_block_device[0].volume_id
+}
+
 output "private_ip" {
   value = aws_instance.api.private_ip
 }

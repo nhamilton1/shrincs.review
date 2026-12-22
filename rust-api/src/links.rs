@@ -6,7 +6,7 @@
 use crate::{checker::model::RepoContent, context::{App, Ctx}, db::Shared, tasks::{AnsweredOrPending, read_answered_or_pending, repo_answers}, util::Res};
 use parking_lot::Mutex;
 use rusqlite::hooks::Action;
-use std::{collections::{HashMap, HashSet}, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering}}};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Row {
@@ -17,7 +17,7 @@ enum Row {
 }
 
 struct Kept {
-    repo: Option<Arc<RepoContent>>,
+    repo: Option<Weak<RepoContent>>,
     /// `PRAGMA data_version`: another process has written when it changes.
     version: i64,
     sets: AnsweredOrPending,
@@ -60,7 +60,7 @@ pub fn watch(app: &App, writer: &Shared, also: impl Fn(&str) + Send + 'static) {
 
 /// After a change that the rows do not tell.
 pub fn forget(app: &App) {
-    *app.state.get(Links::default).kept.lock() = None;
+    let _old = app.state.get(Links::default).kept.lock().take();
 }
 
 /// The sets for the caller's view of the database. None when they have to be read.
@@ -75,13 +75,19 @@ pub fn kept(ctx: &Ctx) -> Res<Option<AnsweredOrPending>> {
     }
     let mut slot = links.kept.lock();
     let version = ctx.db.count("PRAGMA data_version", [])?;
-    let same = |k: &Kept| k.version == version && match (&k.repo, &ctx.repo) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false };
+    let same = |k: &Kept| {
+        k.version == version && match (&k.repo, &ctx.repo) {
+            (Some(a), Some(b)) => a.upgrade().is_some_and(|a| Arc::ptr_eq(&a, b)),
+            (None, None) => true,
+            _ => false,
+        }
+    };
     let changed: Vec<Row> = links.changed.lock().keys().copied().collect();
     // Taken out while it changes: after an error it is gone.
     let next = match slot.take().filter(same) {
         Some(mut k) => { k.update(ctx, &changed)?; k }
         None => Kept {
-            repo: ctx.repo.clone(), version, sets: read_answered_or_pending(ctx)?,
+            repo: ctx.repo.as_ref().map(Arc::downgrade), version, sets: read_answered_or_pending(ctx)?,
             pr_task: ctx.db.all::<(i64, String)>("SELECT p.pr, l.task FROM prs p JOIN leases l ON l.id = p.lease", [])?.into_iter().collect(),
             submission_task: ctx.db.all::<(i64, String)>("SELECT s.rowid, l.task FROM submissions s JOIN leases l ON l.id = s.lease", [])?.into_iter().collect(),
         },

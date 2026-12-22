@@ -10,7 +10,7 @@ use crate::{
     ledger_reads::read_ledger_entries, people::{PersonRow, public_person}, questions::{QUEUE_OP, REVIEW_OP, question_views},
     replenish::{DIGEST_SUFFIX, SOURCING_CLOSE_REASONS, SOURCING_SUFFIX, restore_digest_task, restore_sourcing_task}, research::read_research_board, task_catalog::read_task_summaries,
     tasks::{ANSWER_REVERTED, ANSWERED_RETIRED, ESCALATION_SUFFIX, FOLLOW_UP_RESTORED, ROUND_SUPERSEDED, bump_counter, closed_escalations, import_repo, repair_task_counters, require_final_auto_review},
-    throughput::preload_earned_activity, util::{DAY, Error, Object, Res, iso, parse_id_number, parse_json, sha256}, window::{replay_placement, replay_window, window_status},
+    throughput::preload_earned_activity, util::{DAY, Error, Ms, Object, Res, iso, parse_id_number, parse_json, sha256}, window::{replay_placement, replay_window, window_status},
 };
 use parking_lot::Mutex;
 use regex::Regex;
@@ -157,11 +157,49 @@ pub(crate) fn service_states(mode: &str, overloaded: bool) -> (&'static str, &'s
     }
 }
 
+fn status_incidents(ctx: &Ctx, now: Ms, now_iso: &str, stats: &crate::context::WriteOverloadStats) -> Res<Vec<Value>> {
+    let mut incidents = Vec::new();
+    if let Some(since) = stats.since
+        && (stats.refusals >= 2 || stats.refusals_5m >= 3 || stats.saturated)
+    {
+        incidents.push(json!({
+            "at": js::iso(since),
+            "summary": format!(
+                "Task API writes overloaded: {} write(s) refused in the last 5 minutes; retry after {} s",
+                stats.refusals_5m.max(stats.refusals),
+                js::number_text(stats.retry_after),
+            ),
+        }));
+    }
+    if let Some(reason) = crate::autoreview::active_budget_cap(ctx, now)? {
+        if let Some((at, object)) = ctx.db.get::<(String, String)>(
+            "SELECT at, object FROM audit INDEXED BY audit_op_seq WHERE op = 'auto-review.budget' AND new_state = 'refused' ORDER BY seq DESC LIMIT 1",
+            [],
+        )? {
+            let current_window = match reason {
+                "day-cap" => at.get(..10) == now_iso.get(..10),
+                "month-cap" => at.get(..7) == now_iso.get(..7),
+                _ => false,
+            };
+            if object == reason && current_window {
+                incidents.push(json!({
+                    "at": at,
+                    "summary": format!("Auto-review paused by budget cap ({reason})"),
+                }));
+            }
+        }
+    }
+    Ok(incidents)
+}
+
 pub fn status_object(ctx: &Ctx) -> Res<Value> {
-    let now = ctx.now_iso();
+    let now_ms = ctx.now();
+    let now = iso(now_ms);
     let m = mode(ctx)?;
-    let (api, leasing) = service_states(&m, ctx.app.write_overload_since().is_some());
+    let stats = ctx.app.write_overload_stats();
+    let (api, leasing) = service_states(&m, stats.since.is_some());
     let proto = protocol_info(ctx, "latest")?;
+    let incidents = status_incidents(ctx, now_ms, &now, &stats)?;
     let mut out = Object::new();
     // Active task window (ADR 0041): how many windowed tasks are on offer, active and waiting. No key while it is off.
     if let Some(window) = window_status(ctx)? {
@@ -189,11 +227,25 @@ pub fn status_object(ctx: &Ctx) -> Res<Value> {
         },
         "limits": limits,
         "budget": { "github_api": {}, "llm_month_usd": 0, "llm_cap_usd": 1000, "job_hours_today": 0, "job_hours_cap": 40 },
-        "repo": { "size_mb": null, "commits_per_day": null, "open_prs": ctx.db.count("SELECT COUNT(*) AS n FROM prs WHERE state = 'open'", [])? },
-        "incidents": [],
+        "repo": { "size_mb": null, "commits_per_day": null, "open_prs": crate::pr_reconcile::open_prs_count(ctx)? },
+        "incidents": incidents,
     });
     if let Value::Object(rest) = rest {
         out.extend(rest);
+    }
+    if let (Some(since), Some(until)) = (stats.since, stats.until) {
+        out.insert(
+            "write_overload".into(),
+            json!({
+                "since": js::iso(since),
+                "until": js::iso(until),
+                "refusals_1m": stats.refusals_1m,
+                "refusals_5m": stats.refusals_5m,
+                "retry_after": js::num(stats.retry_after),
+                "waiting": stats.waiting,
+                "saturated": stats.saturated,
+            }),
+        );
     }
     Ok(out.into())
 }

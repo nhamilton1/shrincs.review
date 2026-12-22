@@ -118,6 +118,17 @@ describe("systemd units", () => {
       '-/usr/bin/find /var/lib/shrincs/tmp -maxdepth 1 -type f -name "snapshot-*.sqlite*" -delete',
     ]);
   });
+
+  it("snapshot and export services yield CPU and disk I/O to the API and Litestream", () => {
+    for (const n of ["shrincs-snapshot.service", "shrincs-export.service"]) {
+      const s = units[n]!.unit.Service!;
+      expect(s.Nice, n).toEqual(["19"]);
+      expect(s.IOSchedulingClass, n).toEqual(["idle"]);
+      expect(s.IOSchedulingPriority, n).toEqual(["7"]);
+      expect(s.CPUWeight, n).toEqual(["10"]);
+      expect(s.IOWeight, n).toEqual(["10"]);
+    }
+  });
 });
 
 describe("litestream template and api.env contract", () => {

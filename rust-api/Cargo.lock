@@ -1648,6 +1648,7 @@ dependencies = [
  "regex",
  "regress",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustc-hash",
  "ryu-js",

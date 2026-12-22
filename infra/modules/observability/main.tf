@@ -338,6 +338,92 @@ resource "aws_cloudwatch_metric_alarm" "site_bytes_out" {
   alarm_actions       = [aws_sns_topic.alerts.arn]
 }
 
+# ---------------------------------------------------------------- edge origin 5xx and API host saturation
+
+resource "aws_cloudwatch_metric_alarm" "site_503_error_rate" {
+  count               = var.site_distribution_id == "" ? 0 : 1
+  alarm_name          = "${var.name_prefix}-site-503-error-rate"
+  alarm_description   = "CloudFront site distribution 503ErrorRate > ${var.site_503_error_rate_threshold}% for 3 of 5 minutes."
+  namespace           = "AWS/CloudFront"
+  metric_name         = "503ErrorRate"
+  dimensions          = { DistributionId = var.site_distribution_id, Region = "Global" }
+  statistic           = "Average"
+  period              = 60
+  evaluation_periods  = 5
+  datapoints_to_alarm = 3
+  threshold           = var.site_503_error_rate_threshold
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "site_504_error_rate" {
+  count               = var.site_distribution_id == "" ? 0 : 1
+  alarm_name          = "${var.name_prefix}-site-504-error-rate"
+  alarm_description   = "CloudFront site distribution 504ErrorRate > ${var.site_504_error_rate_threshold}% for 3 of 5 minutes."
+  namespace           = "AWS/CloudFront"
+  metric_name         = "504ErrorRate"
+  dimensions          = { DistributionId = var.site_distribution_id, Region = "Global" }
+  statistic           = "Average"
+  period              = 60
+  evaluation_periods  = 5
+  datapoints_to_alarm = 3
+  threshold           = var.site_504_error_rate_threshold
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "api_cpu_high" {
+  count               = var.api_instance_id == "" ? 0 : 1
+  alarm_name          = "${var.name_prefix}-api-host-cpu-high"
+  alarm_description   = "API host EC2 CPUUtilization > ${var.api_cpu_threshold_percent}% for 15 minutes."
+  namespace           = "AWS/EC2"
+  metric_name         = "CPUUtilization"
+  dimensions          = { InstanceId = var.api_instance_id }
+  statistic           = "Average"
+  period              = 300
+  evaluation_periods  = 3
+  datapoints_to_alarm = 3
+  threshold           = var.api_cpu_threshold_percent
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "api_status_check_instance" {
+  count               = var.api_instance_id == "" ? 0 : 1
+  alarm_name          = "${var.name_prefix}-api-host-status-check-instance"
+  alarm_description   = "API host EC2 StatusCheckFailed_Instance >= 1 for 2 consecutive minutes."
+  namespace           = "AWS/EC2"
+  metric_name         = "StatusCheckFailed_Instance"
+  dimensions          = { InstanceId = var.api_instance_id }
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 2
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "api_ebs_queue_length" {
+  count               = var.api_volume_id == "" ? 0 : 1
+  alarm_name          = "${var.name_prefix}-api-host-ebs-queue-length"
+  alarm_description   = "API host root EBS VolumeQueueLength > ${var.ebs_queue_length_threshold} for 15 minutes."
+  namespace           = "AWS/EBS"
+  metric_name         = "VolumeQueueLength"
+  dimensions          = { VolumeId = var.api_volume_id }
+  statistic           = "Average"
+  period              = 300
+  evaluation_periods  = 3
+  datapoints_to_alarm = 3
+  threshold           = var.ebs_queue_length_threshold
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
 # ---------------------------------------------------------------- health checks
 
 resource "aws_cloudwatch_metric_alarm" "health" {

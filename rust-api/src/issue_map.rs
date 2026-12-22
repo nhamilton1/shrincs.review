@@ -27,7 +27,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::{collections::{HashMap, HashSet}, sync::{Arc, LazyLock}};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, LazyLock, Weak}};
 
 struct AreaDefinition {
     id: Stratum,
@@ -134,7 +134,7 @@ struct RepoTaskMeta {
 #[derive(Default)]
 struct StaticOpenTaskIndex {
     stamp: String,
-    repo: Option<Arc<RepoContent>>,
+    repo: Option<Weak<RepoContent>>,
     tasks: Vec<IndexedOpenTask>,
     by_id: HashMap<String, usize>,
     /// Word → positions in `tasks`.
@@ -147,8 +147,12 @@ impl StaticOpenTaskIndex {
     }
 }
 
-fn same_repo(a: &Option<Arc<RepoContent>>, b: &Option<Arc<RepoContent>>) -> bool {
-    match (a, b) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (a, b) => a.is_none() && b.is_none() }
+fn same_repo(a: &Option<Weak<RepoContent>>, b: &Option<Arc<RepoContent>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.upgrade().is_some_and(|a| Arc::ptr_eq(&a, b)),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn repo_task_meta(ctx: &Ctx) -> Res<Arc<RepoTaskMeta>> {
@@ -379,7 +383,7 @@ fn static_open_task_index(ctx: &Ctx) -> Res<Arc<StaticOpenTaskIndex>> {
     // One request makes it: after an import, all want the new one at once, and each would take its time and memory.
     cache.1.get(ctx, "open tasks", kept, || {
         let index = Arc::new(make_open_task_index(ctx, stamp.clone())?);
-        *cache.0.lock() = Some(index.clone());
+        let _old = cache.0.lock().replace(index.clone());
         Ok(index)
     })
 }
@@ -388,7 +392,7 @@ fn make_open_task_index(ctx: &Ctx, stamp: String) -> Res<StaticOpenTaskIndex> {
     let meta = repo_task_meta(ctx)?;
     let entries = ctx.db.all::<(String, String, i64, String, Option<String>)>("SELECT id, subject, author, body, why FROM implementer_entries WHERE kind IN ('question', 'focus')", [])?;
     let entries = entries.into_iter().map(|(id, subject, author, body, why)| (id, (subject, author, body, why))).collect();
-    let mut out = StaticOpenTaskIndex { stamp, repo: ctx.repo.clone(), ..Default::default() };
+    let mut out = StaticOpenTaskIndex { stamp, repo: ctx.repo.as_ref().map(Arc::downgrade), ..Default::default() };
     for row in ctx.db.all::<TaskRow>("SELECT * FROM tasks WHERE base_state = 'open' ORDER BY id", [])? {
         if row.kind == UNSOLICITED || listed(ctx, "review_kinds", &row.kind) || is_sourcing(&row) || is_misalignment_task(&row) {
             continue;
@@ -466,7 +470,7 @@ impl LiveOverlay {
 }
 
 struct AnsweredMemo {
-    repo: Option<Arc<RepoContent>>,
+    repo: Option<Weak<RepoContent>>,
     stamp: String,
     answered: Arc<IndexSet<String>>,
     in_review: Arc<IndexSet<String>>,
@@ -491,8 +495,8 @@ fn answered_memo(ctx: &Ctx) -> Res<Arc<AnsweredMemo>> {
     let kept = || cache.0.lock().as_ref().filter(|hit| hit.stamp == stamp && same_repo(&hit.repo, &ctx.repo)).cloned();
     cache.1.get(ctx, "answered tasks", kept, || {
         let ids = answered_or_pending_task_ids(ctx)?;
-        let memo = Arc::new(AnsweredMemo { repo: ctx.repo.clone(), stamp: stamp.clone(), answered: ids.answered, in_review: ids.pending });
-        *cache.0.lock() = Some(memo.clone());
+        let memo = Arc::new(AnsweredMemo { repo: ctx.repo.as_ref().map(Arc::downgrade), stamp: stamp.clone(), answered: ids.answered, in_review: ids.pending });
+        let _old = cache.0.lock().replace(memo.clone());
         Ok(memo)
     })
 }

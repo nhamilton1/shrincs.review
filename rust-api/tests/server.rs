@@ -22,10 +22,13 @@ const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
 #[derive(Default)]
 struct World {
     starts: AtomicUsize,
+    exchanges: AtomicUsize,
     /// The head of main and what its content has besides the fixture.
     main: Mutex<Option<(String, Vec<u8>)>>,
     /// Polls and issue requests hang.
     silent: AtomicBool,
+    /// GraphQL viewer endpoint returns 503.
+    fail_graphql: AtomicBool,
 }
 impl World {
     fn publish(&self, sha: &str, task: &str) {
@@ -39,7 +42,11 @@ async fn outside(w: Arc<World>) -> Fake {
         match (r.path.as_str(), repo) {
             ("/login/device/code", _) => ok(json!({ "device_code": format!("dc-{}", w.starts.fetch_add(1, Ordering::SeqCst) + 1), "user_code": "ABCD-1234", "verification_uri": "https://github.com/login/device", "interval": 5, "expires_in": 900 })),
             ("/login/oauth/access_token", _) if w.silent.load(Ordering::SeqCst) => Answer::Hang,
-            ("/login/oauth/access_token", _) => ok(json!({ "access_token": format!("gh-{}", r.json()["device_code"].as_str().unwrap()) })),
+            ("/login/oauth/access_token", _) => {
+                w.exchanges.fetch_add(1, Ordering::SeqCst);
+                ok(json!({ "access_token": format!("gh-{}", r.json()["device_code"].as_str().unwrap()) }))
+            }
+            ("/graphql", _) if w.fail_graphql.load(Ordering::SeqCst) => status(503),
             ("/graphql", _) => {
                 let n: i64 = r.header("authorization").unwrap().rsplit('-').next().unwrap().parse().unwrap();
                 let day = |d: &str| json!({ "contributionDays": [{ "date": d, "contributionCount": 4 }] });
@@ -1661,4 +1668,41 @@ async fn default_idle_leaves_headroom_for_assign_responses_without_truncation() 
     assert_eq!(status, 200, "{body}");
     assert!(body["lease"]["id"].is_string() && body["task"]["id"].is_string(), "{body}");
     api.stop().await;
+}
+
+/// Durable sealed device-poll recovery across HTTP server restarts:
+/// 1) transient viewer 503 persists sealed `exchange_enc` and completes after restart without re-exchanging `device_code`;
+/// 2) completed sign-in persists sealed `replay_enc` and returns identical 200 payload after restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_poll_recovers_across_restart_after_viewer_503_and_after_completion() {
+    let s1 = Start::new(0);
+    s1.world.fail_graphql.store(true, Ordering::SeqCst);
+    let mut api1 = s1.go().await;
+    let poll_token = api1.device().await;
+    let (code1, body1) = api1.post("/api/v1/auth/device/poll", None, json!({ "poll_token": poll_token })).await;
+    assert_eq!(code1, 503, "{body1}");
+    assert_eq!(api1.world.exchanges.load(Ordering::SeqCst), 1);
+    let after_503 = as_if_killed(&api1.tmp);
+    api1.stop().await;
+
+    // Restart server #2 against the same SQLite DB with GraphQL healthy: completes without calling /login/oauth/access_token.
+    let mut s2 = Start::new(0);
+    (s2.env, s2.tmp) = (environment(&after_503), after_503);
+    let mut api2 = s2.go().await;
+    let (code2, body2) = api2.post("/api/v1/auth/device/poll", None, json!({ "poll_token": poll_token })).await;
+    assert_eq!(code2, 200, "{body2}");
+    assert_eq!(body2["status"], json!("ok"));
+    assert_eq!(api2.world.exchanges.load(Ordering::SeqCst), 0, "must reuse sealed exchange_enc across restart");
+    let after_ok = as_if_killed(&api2.tmp);
+    api2.stop().await;
+
+    // Restart server #3 against the same SQLite DB: replaying the completed poll returns the identical 200 payload.
+    let mut s3 = Start::new(0);
+    (s3.env, s3.tmp) = (environment(&after_ok), after_ok);
+    let mut api3 = s3.go().await;
+    let (code3, body3) = api3.post("/api/v1/auth/device/poll", None, json!({ "poll_token": poll_token })).await;
+    assert_eq!(code3, 200, "{body3}");
+    assert_eq!(body3, body2);
+    assert_eq!(api3.world.exchanges.load(Ordering::SeqCst), 0);
+    api3.stop().await;
 }

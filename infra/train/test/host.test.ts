@@ -11,6 +11,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as References from "effect/References";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
@@ -28,6 +29,8 @@ import {
   hygieneVerdictLayer,
   LOCK_RENEW_EVERY,
   LockLost,
+  makeDaemonPass,
+  makeStatusContext,
   MAX_CHECKER_RESPONSE_BYTES,
   MAX_RECEIVES,
   MAX_STALE_RECEIVES,
@@ -37,12 +40,26 @@ import {
   STALE_MARGIN_MS,
   syncStatusBookVerdicts,
   VERDICT_CONCURRENCY,
+  withEventCoalescer,
   withLockHeartbeat,
   writeContextFileAtomic,
 } from "../src/host.ts";
 import { StatusBook } from "../src/publish.ts";
-import { CAUSE_SUMMARY_MAX, causeSummary, flatJsonLogger } from "../src/log.ts";
-import { GitHubGraphQLError } from "../src/github.ts";
+import {
+  batchLogEvents,
+  CAUSE_SUMMARY_MAX,
+  causeSummary,
+  flatJsonLogger,
+  LOG_ERROR_THROTTLE_MS,
+  LOG_FLUSH_EVERY,
+  makeCloudWatchLogBuffer,
+  MAX_LOG_BATCH_BYTES,
+  MAX_LOG_BUFFER,
+  MAX_LOG_ENTRY_BYTES,
+  truncateUtf8,
+  withCloudWatchLogs,
+} from "../src/log.ts";
+import { GitHubGraphQLError, type TrainGitHub } from "../src/github.ts";
 import { Train, TrainStateError, VerdictProvider } from "../src/train.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "train-host-"));
@@ -67,6 +84,7 @@ describe("host helpers (ADR 5098)", () => {
     const cfg = await Effect.runPromise(readHostConfig(env));
     expect(cfg.mode).toBe("dry-run");
     expect(cfg.maxBatch).toBe(100);
+    expect(Option.isNone(cfg.logGroup)).toBe(true);
 
     const badMode = await Effect.runPromiseExit(readHostConfig({ ...env, TRAIN_MODE: "yolo" }));
     expect(Exit.isFailure(badMode)).toBe(true);
@@ -80,8 +98,12 @@ describe("host helpers (ADR 5098)", () => {
     const badInt = await Effect.runPromiseExit(readHostConfig({ ...env, MAX_BATCH: "0" }));
     expect(Exit.isFailure(badInt)).toBe(true);
 
-    const upperBool = await Effect.runPromise(readHostConfig({ ...env, IGNORE_HOLD_IN_DRY_RUN: "TRUE", HTTPS_PROXY: "" }));
+    const upperBool = await Effect.runPromise(readHostConfig({ ...env, IGNORE_HOLD_IN_DRY_RUN: "TRUE", HTTPS_PROXY: "", LOG_GROUP: "" }));
     expect(upperBool.ignoreHoldInDryRun).toBe(true);
+    expect(Option.isNone(upperBool.logGroup)).toBe(true);
+
+    const withLogGroup = await Effect.runPromise(readHostConfig({ ...env, LOG_GROUP: "/shrincs-review/merge-train" }));
+    expect(Option.getOrUndefined(withLogGroup.logGroup)).toBe("/shrincs-review/merge-train");
   });
 
   it("backs off GitHub rechecks while held, ignoring dry-run-only holds", () => {
@@ -455,6 +477,7 @@ describe("host helpers (ADR 5098)", () => {
       readonly refreshFails?: boolean;
       readonly scannedFromMs?: number;
       readonly ackOnly?: boolean;
+      readonly firstWaitSeconds?: number;
     }) => {
       const waits: number[] = [];
       const deletes: string[][] = [];
@@ -481,7 +504,7 @@ describe("host helpers (ADR 5098)", () => {
         numberForHead: () => Effect.succeed(Option.none()),
       } as unknown as Train.Interface);
       const exit = Effect.runPromiseExit(
-        drainEvents("q", 20, opts.scannedFromMs ?? 0, opts.ackOnly ? { ackOnly: true } : {}).pipe(
+        drainEvents("q", opts.firstWaitSeconds ?? 20, opts.scannedFromMs ?? 0, opts.ackOnly ? { ackOnly: true } : {}).pipe(
           Effect.provide(Layer.mergeAll(aws, train, TestClock.layer(), Logger.layer([capture]))),
         ),
       );
@@ -526,22 +549,54 @@ describe("host helpers (ADR 5098)", () => {
       expect(r.deletes.flat().length).toBe(340);
     });
 
-    it("stops at a short batch of fresh messages", async () => {
+    it("keeps receiving past a short poll (<10) until an empty poll, draining trailing stale batches too", async () => {
       const batches = [batch("a", range(1, 10), OLD), batch("b", [7, 8], NEW), batch("c", range(1, 10), OLD)];
       const r = await run({ receive: (i) => Effect.succeed(batches[i] ?? []), scannedFromMs: SCAN });
-      expect(r.waits).toEqual([20, 0]);
+      expect(r.waits).toEqual([20, 0, 0, 0]);
       expect(r.refreshes).toEqual([[7, 8]]);
+      expect(r.deletes.flat().length).toBe(22);
     });
 
-    it("receives until a short batch, refreshes each PR once, then deletes every receipt", async () => {
+    it("receives until an empty poll, refreshes each PR once, then deletes every receipt", async () => {
       const batches = [batch("a", range(1, 10)), batch("b", range(5, 14)), batch("c", [1, 2, 3])];
       const r = await run({ receive: (i) => Effect.succeed(batches[i] ?? []) });
       expect(Exit.isSuccess(r.exit)).toBe(true);
-      expect(r.waits).toEqual([20, 0, 0]);
+      expect(r.waits).toEqual([20, 0, 0, 0]);
       expect(r.refreshes.length).toBe(1);
       expect([...r.refreshes[0]!].sort((a, b) => a - b)).toEqual(range(1, 14));
       // One sqsDelete with all 23 receipts; it splits them into DeleteMessageBatch calls of 10 (aws.test.ts).
       expect(r.deletes).toEqual([batches.flat().map((m) => m.ReceiptHandle)]);
+    });
+
+    it("continues past initial short poll (<10) when firstWaitSeconds is 0 until empty", async () => {
+      const batches = [batch("a", [1, 2, 3], NEW), batch("b", [4, 5], NEW)];
+      const r = await run({ receive: (i) => Effect.succeed(batches[i] ?? []), scannedFromMs: SCAN, firstWaitSeconds: 0 });
+      expect(Exit.isSuccess(r.exit)).toBe(true);
+      expect(r.waits).toEqual([0, 0, 0]);
+      expect(r.refreshes.map((p) => [...p].sort((a, b) => a - b))).toEqual([[1, 2, 3, 4, 5]]);
+      expect(r.deletes.flat().length).toBe(5);
+    });
+
+    it("ackOnly drains more than MAX_RECEIVES * 10 fresh messages (up to MAX_STALE_RECEIVES * 10) without refreshing", async () => {
+      const r = await run({
+        receive: (i) => Effect.succeed(batch(`f${i}-`, range(1, 10), NEW)),
+        scannedFromMs: SCAN,
+        ackOnly: true,
+      });
+      expect(Exit.isSuccess(r.exit)).toBe(true);
+      expect(r.waits.length).toBe(MAX_STALE_RECEIVES);
+      expect(r.refreshes).toEqual([]);
+      expect(r.deletes.flat().length).toBe(MAX_STALE_RECEIVES * 10);
+      expect(r.logs).toEqual([
+        {
+          received: MAX_STALE_RECEIVES * 10,
+          stale: 0,
+          fresh: MAX_STALE_RECEIVES * 10,
+          prs: 0,
+          deleted: MAX_STALE_RECEIVES * 10,
+          coalesced: true,
+        },
+      ]);
     });
 
     it("stops after MAX_RECEIVES full batches", async () => {
@@ -564,6 +619,429 @@ describe("host helpers (ADR 5098)", () => {
       const r = await run({ receive: (i) => Effect.succeed(i === 0 ? batch("a", [1, 2]) : []), refreshFails: true });
       expect(Exit.isFailure(r.exit)).toBe(true);
       expect(r.deletes).toEqual([]);
+    });
+  });
+
+  describe("withEventCoalescer and lock-gated passes", () => {
+    const mkMsg = (id: string, pr: number) => ({
+      MessageId: id,
+      ReceiptHandle: `rh-${id}`,
+      Body: JSON.stringify({ pr: { number: pr } }),
+    });
+
+    it("acks events during delayed work, recovers from SQS errors with 5 s backoff, and interrupts cleanly on exit", async () => {
+      let receiveCalls = 0;
+      const deleted: string[] = [];
+      const warnings: string[] = [];
+      const capture = Logger.make(({ message }) => {
+        const text = Array.isArray(message) ? message.join(" ") : String(message);
+        if (text === "train.events-coalesce-failed") warnings.push(text);
+      });
+      const aws = TrainAws.testLayer({
+        sqsReceive: (_url, wait = 20) =>
+          Effect.gen(function* () {
+            const call = ++receiveCalls;
+            if (call === 1) {
+              return yield* new AwsRequestError({
+                service: "sqs",
+                target: "AmazonSQS.ReceiveMessage",
+                status: 500,
+                body: "transient",
+              });
+            }
+            if (call === 2) {
+              return { Messages: [mkMsg("m1", 101), mkMsg("m2", 102)] };
+            }
+            yield* Effect.sleep(Duration.seconds(wait));
+            return { Messages: [] };
+          }),
+        sqsDelete: (_url, receipts) => Effect.sync(() => void deleted.push(...receipts)),
+      });
+      const trainStub = {
+        lastScanAt: () => Effect.succeed(1_000),
+        refresh: () => Effect.die(new Error("ackOnly must never call refresh")),
+        numberForHead: () => Effect.succeed(Option.none()),
+      } as unknown as Train.Interface;
+
+      const result = await Effect.runPromise(
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(
+            withEventCoalescer("q", trainStub, Effect.sleep(Duration.seconds(12)).pipe(Effect.as("done"))),
+          );
+          // First attempt fails immediately; 5 s backoff before second receive succeeds.
+          yield* TestClock.adjust(Duration.seconds(4));
+          expect(receiveCalls).toBe(1);
+          expect(deleted).toEqual([]);
+          yield* TestClock.adjust(Duration.seconds(2));
+          expect(deleted).toEqual(["rh-m1", "rh-m2"]);
+          // Finish work and verify coalescer stops receiving after work exits.
+          yield* TestClock.adjust(Duration.seconds(6));
+          const out = yield* Fiber.join(fiber);
+          const callsAtExit = receiveCalls;
+          yield* TestClock.adjust(Duration.seconds(60));
+          expect(receiveCalls).toBe(callsAtExit);
+          return out;
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(aws, Layer.succeed(Train.Service, trainStub), TestClock.layer(), Logger.layer([capture])),
+          ),
+        ),
+      );
+      expect(result).toBe("done");
+      expect(warnings).toEqual(["train.events-coalesce-failed"]);
+    });
+
+    it("does not touch SQS when !locked in makeDaemonPass", async () => {
+      let sqsCalls = 0;
+      const statusCalls: unknown[] = [];
+      const aws = TrainAws.testLayer({
+        sqsReceive: () => Effect.sync(() => {
+          sqsCalls++;
+          return { Messages: [] };
+        }),
+        sqsDelete: () => Effect.sync(() => void sqsCalls++),
+      });
+      const trainStub = {
+        lastScanAt: () => Effect.succeed(0),
+        cycle: () => Effect.die(new Error("cycle must not run without lock")),
+      } as unknown as Train.Interface;
+      const stateStub = {
+        lock: () => Effect.succeed(false),
+        status: (doc: Record<string, unknown>) => Effect.sync(() => void statusCalls.push(doc)),
+      } as unknown as TrainDynamoState.Interface;
+      const ghStub = { stats: () => Effect.succeed({ lastRate: undefined }) } as unknown as TrainGitHub.Interface;
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const lockHeld = yield* Ref.make(true);
+          const book = new StatusBook();
+          const statusCtx = yield* makeStatusContext({
+            book,
+            mode: "dry-run",
+            publishDocs: () => Effect.void,
+            lockHeld,
+          });
+          const pass = makeDaemonPass({
+            mode: "dry-run",
+            eventsQueueUrl: "q",
+            gh: ghStub,
+            state: stateStub,
+            train: trainStub,
+            book,
+            statusCtx,
+            lockHeld,
+            me: "host-1",
+          });
+          const fiber = yield* Effect.forkChild(pass);
+          yield* TestClock.adjust(Duration.seconds(30));
+          yield* Fiber.join(fiber);
+          expect(yield* Ref.get(lockHeld)).toBe(false);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              aws,
+              Layer.succeed(Train.Service, trainStub),
+              TestClock.layer(),
+              Logger.layer([Logger.make(() => {})]),
+            ),
+          ),
+        ),
+      );
+      expect(sqsCalls).toBe(0);
+      expect(statusCalls).toEqual([{ mode: "dry-run", waiting: "lock held by another writer" }]);
+    });
+
+    it("coalesces SQS during a locked cycle and interrupts coalescing before post-cycle drain", async () => {
+      const timeline: string[] = [];
+      let cycleDone = false;
+      let receiveNum = 0;
+      const aws = TrainAws.testLayer({
+        sqsReceive: (_url, wait = 20) =>
+          Effect.gen(function* () {
+            const n = ++receiveNum;
+            if (!cycleDone && n === 1) {
+              timeline.push("coalesce-receive");
+              return { Messages: [mkMsg("during", 55)] };
+            }
+            if (!cycleDone) {
+              yield* Effect.sleep(Duration.seconds(wait));
+              return { Messages: [] };
+            }
+            timeline.push(`post-cycle-receive(wait=${wait})`);
+            return { Messages: [] };
+          }),
+        sqsDelete: (_url, receipts) => Effect.sync(() => void timeline.push(`delete:${receipts.join(",")}`)),
+      });
+      const trainStub = {
+        config: { maxBatch: 100 },
+        lastScanAt: () => Effect.succeed(1_000),
+        cycle: () =>
+          Effect.gen(function* () {
+            timeline.push("cycle-start");
+            yield* Effect.sleep(Duration.seconds(5));
+            cycleDone = true;
+            timeline.push("cycle-end");
+            return { at: "2026-12-21T00:00:00Z", candidates: 1, ms: 5000, graphqlPoints: 10 };
+          }),
+        eligibleCount: () => Effect.succeed(0),
+        skipCounts: () => Effect.succeed({}),
+        verdicts: () => Effect.succeed([]),
+        refresh: () => Effect.succeed(new Map()),
+        numberForHead: () => Effect.succeed(Option.none()),
+      } as unknown as Train.Interface;
+      const stateStub = {
+        lock: () => Effect.succeed(true),
+        status: () => Effect.void,
+      } as unknown as TrainDynamoState.Interface;
+      const ghStub = { stats: () => Effect.succeed({ lastRate: { remaining: 4000 } }) } as unknown as TrainGitHub.Interface;
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const lockHeld = yield* Ref.make(false);
+          const book = new StatusBook();
+          const statusCtx = yield* makeStatusContext({
+            book,
+            mode: "dry-run",
+            publishDocs: () => Effect.void,
+            lockHeld,
+          });
+          const pass = makeDaemonPass({
+            mode: "dry-run",
+            eventsQueueUrl: "q",
+            gh: ghStub,
+            state: stateStub,
+            train: trainStub,
+            book,
+            statusCtx,
+            lockHeld,
+            me: "host-1",
+          });
+          const fiber = yield* Effect.forkChild(pass);
+          yield* TestClock.adjust(Duration.seconds(5));
+          yield* Fiber.join(fiber);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              aws,
+              Layer.succeed(Train.Service, trainStub),
+              TestClock.layer(),
+              Logger.layer([Logger.make(() => {})]),
+            ),
+          ),
+        ),
+      );
+
+      expect(timeline).toContain("coalesce-receive");
+      expect(timeline).toContain("delete:rh-during");
+      expect(timeline.indexOf("delete:rh-during")).toBeLessThan(timeline.indexOf("cycle-end"));
+      expect(timeline[timeline.length - 1]).toBe("post-cycle-receive(wait=20)");
+    });
+  });
+
+  describe("CloudWatch Logs sink", () => {
+    it("bounds the ring buffer at MAX_LOG_BUFFER, truncates oversized UTF-8 entries to 64 KiB, and batches to 200 KiB", () => {
+      const buf = makeCloudWatchLogBuffer();
+      for (let i = 0; i < MAX_LOG_BUFFER + 25; i++) {
+        buf.push({ timestamp: 1_000 + i, message: `msg-${i}` });
+      }
+      expect(buf.size()).toBe(MAX_LOG_BUFFER);
+      const drained = buf.drain();
+      expect(drained).toHaveLength(MAX_LOG_BUFFER);
+      expect(drained[0]!.message).toBe("msg-25");
+      expect(drained[drained.length - 1]!.message).toBe(`msg-${MAX_LOG_BUFFER + 24}`);
+      expect(buf.size()).toBe(0);
+
+      // Multi-byte UTF-8 truncation respects exact byte budget with no invalid replacement characters.
+      const wide = "é".repeat(MAX_LOG_ENTRY_BYTES);
+      const truncated = truncateUtf8(wide, MAX_LOG_ENTRY_BYTES);
+      expect(Buffer.byteLength(truncated, "utf8")).toBeLessThanOrEqual(MAX_LOG_ENTRY_BYTES);
+      expect(truncated.endsWith("...")).toBe(true);
+      expect(truncated.includes("\uFFFD")).toBe(false);
+
+      // batchLogEvents sorts chronologically and splits at MAX_LOG_BATCH_BYTES.
+      const chunk = "a".repeat(60 * 1024);
+      const batches = batchLogEvents([
+        { timestamp: 300, message: chunk },
+        { timestamp: 100, message: chunk },
+        { timestamp: 400, message: chunk },
+        { timestamp: 200, message: chunk },
+      ]);
+      expect(batches).toHaveLength(2);
+      expect(batches[0]!.map((e) => e.timestamp)).toEqual([100, 200, 300]);
+      expect(batches[1]!.map((e) => e.timestamp)).toEqual([400]);
+      for (const b of batches) {
+        const total = b.reduce((acc, e) => acc + Buffer.byteLength(e.message, "utf8") + 26, 0);
+        expect(total).toBeLessThanOrEqual(MAX_LOG_BATCH_BYTES);
+      }
+    });
+
+    it("creates the stream once, batches & flushes on cadence + shutdown, and mirrors flat JSON to stdout", async () => {
+      const calls: { service: string; host: string; target: string; version: string; payload: unknown }[] = [];
+      const stdout: string[] = [];
+      const aws = TrainAws.testLayer({
+        region: "us-east-1",
+        json: (service, host, target, version, payload) =>
+          Effect.sync(() => {
+            calls.push({ service, host, target, version, payload });
+            return {} as never;
+          }),
+      });
+
+      const out = await Effect.runPromise(
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(
+            withCloudWatchLogs(
+              {
+                logGroup: "/shrincs-review/merge-train",
+                logStream: "host:1*a",
+                writeStdout: (line) => void stdout.push(line),
+              },
+              Effect.gen(function* () {
+                yield* Effect.logInfo("train.start").pipe(Effect.annotateLogs({ mode: "live" }));
+                yield* Effect.sleep(Duration.seconds(6));
+                yield* Effect.logInfo("train.cycle").pipe(Effect.annotateLogs({ pushed: 2 }));
+                return "ok";
+              }),
+            ),
+          );
+          yield* TestClock.adjust(LOG_FLUSH_EVERY);
+          yield* TestClock.adjust(Duration.seconds(1));
+          return yield* Fiber.join(fiber);
+        }).pipe(Effect.provide(Layer.mergeAll(aws, TestClock.layer()))),
+      );
+
+      expect(out).toBe("ok");
+      expect(stdout.map((l) => JSON.parse(l))).toEqual([
+        { level: "info", msg: "train.start", mode: "live" },
+        { level: "info", msg: "train.cycle", pushed: 2 },
+      ]);
+      expect(calls.map((c) => c.target)).toEqual([
+        "Logs_20140328.CreateLogStream",
+        "Logs_20140328.PutLogEvents",
+        "Logs_20140328.PutLogEvents",
+      ]);
+      expect(calls[0]).toMatchObject({
+        service: "logs",
+        host: "logs.us-east-1.amazonaws.com",
+        version: "1.1",
+        payload: { logGroupName: "/shrincs-review/merge-train", logStreamName: "host-1-a" },
+      });
+      const sentMsgs = calls
+        .filter((c) => c.target === "Logs_20140328.PutLogEvents")
+        .flatMap((c) => (c.payload as { logEvents: { message: string }[] }).logEvents.map((e) => JSON.parse(e.message).msg));
+      expect(sentMsgs).toEqual(["train.start", "train.cycle"]);
+    });
+
+    it("ignores ResourceAlreadyExistsException and tolerates PutLogEvents errors with throttled stderr without recursing", async () => {
+      const targets: string[] = [];
+      const stderr: string[] = [];
+      const stdout: string[] = [];
+      let putCount = 0;
+      const aws = TrainAws.testLayer({
+        json: (_service, _host, target) => {
+          targets.push(target);
+          if (target === "Logs_20140328.CreateLogStream") {
+            return Effect.fail(
+              new AwsRequestError({
+                service: "logs",
+                target,
+                status: 400,
+                body: JSON.stringify({ __type: "ResourceAlreadyExistsException", message: "exists" }),
+              }),
+            );
+          }
+          putCount++;
+          return Effect.fail(
+            new AwsRequestError({
+              service: "logs",
+              target,
+              status: 500,
+              body: "ServiceUnavailableException",
+            }),
+          );
+        },
+      });
+
+      const out = await Effect.runPromise(
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(
+            withCloudWatchLogs(
+              {
+                logGroup: "/shrincs-review/merge-train",
+                logStream: "existing-stream",
+                writeStdout: (line) => void stdout.push(line),
+                onError: (line) => void stderr.push(line),
+              },
+              Effect.gen(function* () {
+                yield* Effect.logInfo("train.one");
+                yield* Effect.sleep(Duration.seconds(6));
+                yield* Effect.logInfo("train.two");
+                yield* Effect.sleep(Duration.seconds(5));
+                yield* Effect.sleep(Duration.millis(LOG_ERROR_THROTTLE_MS));
+                yield* Effect.logInfo("train.three");
+                return "survived";
+              }),
+            ),
+          );
+          yield* TestClock.adjust(LOG_FLUSH_EVERY);
+          yield* TestClock.adjust(Duration.seconds(1));
+          yield* TestClock.adjust(LOG_FLUSH_EVERY);
+          yield* TestClock.adjust(Duration.millis(LOG_ERROR_THROTTLE_MS));
+          return yield* Fiber.join(fiber);
+        }).pipe(Effect.provide(Layer.mergeAll(aws, TestClock.layer()))),
+      );
+
+      expect(out).toBe("survived");
+      // Stream creation attempted once despite ResourceAlreadyExistsException; PutLogEvents still attempted.
+      expect(targets.filter((t) => t === "Logs_20140328.CreateLogStream")).toHaveLength(1);
+      expect(putCount).toBe(3);
+      // Errors never recurse into Effect logging (only the 3 daemon logs on stdout).
+      expect(stdout).toHaveLength(3);
+      // First failure reported, second within 60 s throttled, third after 60 s reported.
+      expect(stderr).toHaveLength(2);
+      expect(JSON.parse(stderr[0]!)).toMatchObject({
+        level: "warn",
+        msg: "train.cloudwatch-logs-failed",
+        op: "PutLogEvents",
+        log_group: "/shrincs-review/merge-train",
+      });
+    });
+
+    it("flushes buffered events cleanly when the daemon fiber is interrupted", async () => {
+      const sent: string[] = [];
+      const aws = TrainAws.testLayer({
+        json: (_service, _host, target, _version, payload) =>
+          Effect.sync(() => {
+            if (target === "Logs_20140328.PutLogEvents") {
+              for (const ev of (payload as { logEvents: { message: string }[] }).logEvents) {
+                sent.push(JSON.parse(ev.message).msg);
+              }
+            }
+            return {} as never;
+          }),
+      });
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(
+            withCloudWatchLogs(
+              {
+                logGroup: "/shrincs-review/merge-train",
+                logStream: "interrupt-stream",
+                writeStdout: () => {},
+              },
+              Effect.gen(function* () {
+                yield* Effect.logInfo("train.before-stop");
+                yield* Effect.never;
+              }),
+            ),
+          );
+          yield* TestClock.adjust(Duration.seconds(1));
+          expect(sent).toEqual([]);
+          yield* Fiber.interrupt(fiber);
+          expect(sent).toEqual(["train.before-stop"]);
+        }).pipe(Effect.provide(Layer.mergeAll(aws, TestClock.layer()))),
+      );
     });
   });
 

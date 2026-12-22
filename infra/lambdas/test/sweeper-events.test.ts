@@ -16,7 +16,7 @@ function conflictSweep() {
       staleWarnDays: 3, staleCloseDays: 7, conflictCloseDays: 3, pageSize: 2, maxApiCalls: 4,
     },
     now: () => new Date(checkpoint.day),
-    timeLeftMs: () => 20_000,
+    timeLeftMs: () => 600_000,
     state: { getObject: async () => JSON.stringify(checkpoint), putObject: save },
     loadMain: unexpected,
     github: {

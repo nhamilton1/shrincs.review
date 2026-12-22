@@ -24,7 +24,7 @@ import { CheckOutcome } from "./checks.ts";
 import { TrainDynamoState } from "./dynamo-state.ts";
 import { TrainGit } from "./git.ts";
 import { TrainGitHub } from "./github.ts";
-import { causeSummary, flatJsonLogger } from "./log.ts";
+import { causeSummary, flatJsonLogger, withCloudWatchLogs } from "./log.ts";
 import { publish, StatusBook } from "./publish.ts";
 import { TrainTokenSource } from "./token-source.ts";
 import {
@@ -85,6 +85,7 @@ export const hostConfig = Config.all({
     Config.withDefault(false),
   ),
   httpsProxy: Config.option(Config.NonEmptyString("HTTPS_PROXY")),
+  logGroup: Config.option(Config.NonEmptyString("LOG_GROUP")),
   hostname: Config.NonEmptyString("HOSTNAME").pipe(Config.withDefault("host")),
   gitIdentityName: Config.NonEmptyString("GIT_IDENTITY_NAME").pipe(Config.withDefault("shrincs-review-train[bot]")),
   gitIdentityEmail: Config.NonEmptyString("GIT_IDENTITY_EMAIL").pipe(
@@ -302,8 +303,9 @@ export const STALE_MARGIN_MS = 60_000;
  * Drain the events queue. A message sent before `scannedFromMs` (the start of the last complete scan, less
  * STALE_MARGIN_MS) is stale: that scan already read its PR, so it is deleted unread. The rest are fresh: each named PR
  * is refreshed once, then those messages are deleted, so a failed refresh leaves them on the queue (at least once).
- * Receiving stops at a short batch, the time budget, MAX_RECEIVES * 10 fresh messages or MAX_STALE_RECEIVES receives.
- * Only fresh messages cost GraphQL, so a stale backlog drains up to 1,000 a pass for no more than before.
+ * Receiving stops at an empty batch, a short initial long poll, the time budget, `MAX_RECEIVES * 10` fresh messages
+ * (unless `ackOnly` is set, which drains up to `MAX_STALE_RECEIVES` receives), or `MAX_STALE_RECEIVES` receives.
+ * Only fresh non-`ackOnly` messages cost GraphQL, so stale and coalesced backlogs drain up to 1,000 a pass.
  */
 export const drainEvents = Effect.fn("TrainHost.drainEvents")(function* (
   url: string,
@@ -324,14 +326,20 @@ export const drainEvents = Effect.fn("TrainHost.drainEvents")(function* (
     const fresh = got.filter((m) => !isStale(m));
     stale.push(...got.filter(isStale));
     msgs.push(...fresh);
-    if (got.length < 10 || (yield* Clock.currentTimeMillis) - startMs >= DRAIN_BUDGET_MS) break;
-    if (msgs.length >= MAX_RECEIVES * 10) break;
+    if (
+      got.length === 0 ||
+      (i === 0 && firstWaitSeconds > 0 && got.length < 10) ||
+      (yield* Clock.currentTimeMillis) - startMs >= DRAIN_BUDGET_MS
+    ) {
+      break;
+    }
+    if (!opts.ackOnly && msgs.length >= MAX_RECEIVES * 10) break;
   }
   if (!stale.length && !msgs.length) return;
   if (stale.length) yield* aws.sqsDelete(url, stale.map((m) => m.ReceiptHandle));
   let prs: number[] = [];
-  // During a hold cooldown the messages are coalesced: acknowledge them without calling GitHub, since the next
-  // (throttled) cycle scans the open PRs anyway.
+  // During a hold cooldown or in-flight cycle the messages are coalesced: acknowledge them without calling GitHub,
+  // since the current or next cycle scans the open PRs anyway.
   if (!opts.ackOnly) {
     const headCache = new Map<string, number | undefined>();
     const bodies = msgs.map((m) => m.Body);
@@ -360,6 +368,33 @@ export const drainEvents = Effect.fn("TrainHost.drainEvents")(function* (
     }),
   );
 });
+
+/**
+ * Coalesce and acknowledge SQS wake-up events while a locked cycle is running, so standard-queue backlogs do not
+ * accumulate during long scans or check batches. Interrupted as soon as `work` finishes, fails, or loses the lease.
+ */
+export const withEventCoalescer = <A, E, R>(
+  url: string,
+  train: Train.Interface,
+  work: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R | TrainAws.Service | Train.Service> =>
+  Effect.gen(function* () {
+    const loop = Effect.gen(function* () {
+      for (;;) {
+        const scannedAt = yield* train.lastScanAt();
+        yield* drainEvents(url, 20, scannedAt, { ackOnly: true }).pipe(
+          Effect.catch((err) =>
+            Effect.logWarning("train.events-coalesce-failed").pipe(
+              Effect.annotateLogs({ error: String(err) }),
+              Effect.andThen(Effect.sleep(Duration.seconds(5))),
+            ),
+          ),
+        );
+      }
+    });
+    const fiber = yield* Effect.forkChild(loop);
+    return yield* work.pipe(Effect.ensuring(Fiber.interrupt(fiber)));
+  });
 
 /**
  * While held (e.g. waiting on a GitHub merge-queue entry), SQS wake-ups arrive every few seconds. Re-running the cycle
@@ -946,6 +981,125 @@ export function pruneStatusBook(
   return removed;
 }
 
+export interface DaemonPassDeps {
+  readonly mode: Mode;
+  readonly eventsQueueUrl: string;
+  readonly gh: TrainGitHub.Interface;
+  readonly state: TrainDynamoState.Interface;
+  readonly train: Train.Interface;
+  readonly book: StatusBook;
+  readonly statusCtx: StatusContext;
+  readonly lockHeld: Ref.Ref<boolean>;
+  readonly me: string;
+}
+
+/**
+ * One pass of the daemon loop: acquire the writer lease (if held by another writer, sleep 30 s without touching SQS),
+ * then run the monitored cycle and status publish under `withEventCoalescer` and `withHeldLease`, followed by either
+ * hold-backoff coalescing or a post-cycle event drain.
+ */
+export const makeDaemonPass = ({
+  mode,
+  eventsQueueUrl,
+  gh,
+  state,
+  train,
+  book,
+  statusCtx,
+  lockHeld,
+  me,
+}: DaemonPassDeps) =>
+  Effect.gen(function* () {
+    const grantRequestedAtMs = yield* Clock.currentTimeMillis;
+    const locked = yield* state.lock(me);
+    if (!locked) {
+      yield* Ref.set(lockHeld, false);
+      yield* Effect.logInfo("train.lock-wait");
+      yield* state.status({ mode, waiting: "lock held by another writer" });
+      yield* Effect.sleep(Duration.seconds(30));
+      return;
+    }
+    const cycleStartedMs = yield* Clock.currentTimeMillis;
+    const lockedWork = Effect.gen(function* () {
+      const r = yield* withEventCoalescer(
+        eventsQueueUrl,
+        train,
+        Effect.gen(function* () {
+          const exit = yield* runMonitoredCycle(
+            statusCtx,
+            cycleStartedMs,
+            Effect.gen(function* () {
+              const r = yield* train.cycle();
+              const eligible = yield* train.eligibleCount();
+              const skips = yield* train.skipCounts();
+              const ghStats = yield* gh.stats();
+
+              yield* state.status({
+                mode,
+                eligible,
+                skips,
+                last: { at: r.at, held: r.held, pushed: r.pushed?.prs.length ?? 0, dry_run: r.pushed?.dryRun, ms: r.ms },
+                graphql_remaining: ghStats.lastRate?.remaining,
+              });
+
+              const finishedMs = yield* Clock.currentTimeMillis;
+              const liveVerdicts = yield* train.verdicts();
+              const activePrs = syncStatusBookVerdicts(book, liveVerdicts, finishedMs);
+              pruneStatusBook(book, activePrs, finishedMs);
+              return { r, eligible, skips, finishedMs, graphqlRemaining: ghStats.lastRate?.remaining };
+            }),
+          );
+          if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause);
+          const { r, eligible, skips, finishedMs, graphqlRemaining } = exit.value;
+          const published = yield* publishFreshCycle(statusCtx, cycleStartedMs, finishedMs, {
+            mode,
+            eligible,
+            skips,
+            graphqlRemaining,
+          });
+
+          yield* Effect.logInfo("train.cycle").pipe(
+            Effect.annotateLogs({
+              held: r.held,
+              candidates: r.candidates,
+              pushed: r.pushed?.prs.length ?? 0,
+              dropped: r.batch?.dropped.length ?? 0,
+              rebuilds: r.batch?.rebuilds ?? 0,
+              failures: r.batch?.failures?.slice(0, 12),
+              ms: r.ms,
+              points: r.graphqlPoints,
+              published,
+            }),
+          );
+          return r;
+        }),
+      );
+
+      // Held (GitHub queue wait, low GraphQL budget): don't re-poll GitHub on every SQS wake-up. Keep the writer
+      // lease renewed while coalescing/acking SQS events until the next recheck.
+      const holdBackoff = holdBackoffMs(r.held);
+      if (holdBackoff > 0) {
+        const heldUntil = (yield* Clock.currentTimeMillis) + holdBackoff;
+        yield* Effect.logInfo("train.hold-backoff").pipe(
+          Effect.annotateLogs({ held: r.held, recheck_s: Math.round(holdBackoff / 1000) }),
+        );
+        for (;;) {
+          const remainingMs = heldUntil - (yield* Clock.currentTimeMillis);
+          if (remainingMs <= 0) break;
+          const waitSeconds = Math.max(1, Math.min(20, Math.ceil(remainingMs / 1000)));
+          yield* drainEvents(eventsQueueUrl, waitSeconds, yield* train.lastScanAt(), { ackOnly: true });
+        }
+      } else {
+        // Pushed or a full batch waiting: go again at once. Otherwise wait for a wake-up (long poll, 20 s).
+        const busy = (r.pushed && !r.pushed.dryRun) || r.candidates >= train.config.maxBatch;
+        yield* drainEvents(eventsQueueUrl, busy ? 0 : 20, yield* train.lastScanAt());
+      }
+    });
+    // Renew throughout the locked pass: initial status heartbeat, cycle, reads, publication and the event drain.
+    // Ownership is cleared when the pass ends, a renewal is refused, or renewals stay unconfirmed past the lease.
+    yield* withHeldLease(lockHeld, state.lock(me), me, lockedWork, { grantRequestedAtMs });
+  }).pipe(backoffPassFailures);
+
 export const runDaemon = (env: Record<string, string | undefined> = process.env) =>
   Effect.gen(function* () {
     const cfg = yield* readHostConfig(env);
@@ -1071,101 +1225,37 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
       const startMs = yield* Clock.currentTimeMillis;
       const me = `${cfg.hostname}-${process.pid}-${startMs}`;
 
-      yield* train.ensureMirror();
-      // A crash or OOM kill can leave old batch-<sha12> trees and staging temp trees behind; sweep them at startup.
-      const swept = yield* Effect.sync(() => sweepOrphanedTrees(cfg.workDir, stagingDir));
-      if (swept.length > 0) {
-        yield* Effect.logInfo("train.swept-orphans").pipe(
-          Effect.annotateLogs({ count: swept.length, names: swept.slice(0, 10).map((p) => basename(p)) }),
-        );
-      }
-      yield* Effect.logInfo("train.start").pipe(Effect.annotateLogs({ mode: cfg.mode, owner: me }));
-
-      const onePass = Effect.gen(function* () {
-        const grantRequestedAtMs = yield* Clock.currentTimeMillis;
-        const locked = yield* state.lock(me);
-        if (!locked) {
-          yield* Ref.set(lockHeld, false);
-          yield* Effect.logInfo("train.lock-wait");
-          yield* state.status({ mode: cfg.mode, waiting: "lock held by another writer" });
-          yield* Effect.sleep(Duration.seconds(30));
-          return;
+      const daemonBody = Effect.gen(function* () {
+        yield* train.ensureMirror();
+        // A crash or OOM kill can leave old batch-<sha12> trees and staging temp trees behind; sweep them at startup.
+        const swept = yield* Effect.sync(() => sweepOrphanedTrees(cfg.workDir, stagingDir));
+        if (swept.length > 0) {
+          yield* Effect.logInfo("train.swept-orphans").pipe(
+            Effect.annotateLogs({ count: swept.length, names: swept.slice(0, 10).map((p) => basename(p)) }),
+          );
         }
-        const cycleStartedMs = yield* Clock.currentTimeMillis;
-        const lockedWork = Effect.gen(function* () {
-          const exit = yield* runMonitoredCycle(
-            statusCtx,
-            cycleStartedMs,
-            Effect.gen(function* () {
-              const r = yield* train.cycle();
-              const eligible = yield* train.eligibleCount();
-              const skips = yield* train.skipCounts();
-              const ghStats = yield* gh.stats();
+        yield* Effect.logInfo("train.start").pipe(Effect.annotateLogs({ mode: cfg.mode, owner: me }));
 
-              yield* state.status({
-                mode: cfg.mode,
-                eligible,
-                skips,
-                last: { at: r.at, held: r.held, pushed: r.pushed?.prs.length ?? 0, dry_run: r.pushed?.dryRun, ms: r.ms },
-                graphql_remaining: ghStats.lastRate?.remaining,
-              });
-
-              const finishedMs = yield* Clock.currentTimeMillis;
-              const liveVerdicts = yield* train.verdicts();
-              const activePrs = syncStatusBookVerdicts(book, liveVerdicts, finishedMs);
-              pruneStatusBook(book, activePrs, finishedMs);
-              return { r, eligible, skips, finishedMs, graphqlRemaining: ghStats.lastRate?.remaining };
-            }),
-          );
-          if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause);
-          const { r, eligible, skips, finishedMs, graphqlRemaining } = exit.value;
-          const published = yield* publishFreshCycle(statusCtx, cycleStartedMs, finishedMs, {
-            mode: cfg.mode,
-            eligible,
-            skips,
-            graphqlRemaining,
-          });
-
-          yield* Effect.logInfo("train.cycle").pipe(
-            Effect.annotateLogs({
-              held: r.held,
-              candidates: r.candidates,
-              pushed: r.pushed?.prs.length ?? 0,
-              dropped: r.batch?.dropped.length ?? 0,
-              rebuilds: r.batch?.rebuilds ?? 0,
-              failures: r.batch?.failures?.slice(0, 12),
-              ms: r.ms,
-              points: r.graphqlPoints,
-              published,
-            }),
-          );
-
-          // Held (GitHub queue wait, low GraphQL budget): don't re-poll GitHub on every SQS wake-up. Keep the writer
-          // lease renewed while coalescing/acking SQS events until the next recheck.
-          const holdBackoff = holdBackoffMs(r.held);
-          if (holdBackoff > 0) {
-            const heldUntil = (yield* Clock.currentTimeMillis) + holdBackoff;
-            yield* Effect.logInfo("train.hold-backoff").pipe(
-              Effect.annotateLogs({ held: r.held, recheck_s: Math.round(holdBackoff / 1000) }),
-            );
-            for (;;) {
-              const remainingMs = heldUntil - (yield* Clock.currentTimeMillis);
-              if (remainingMs <= 0) break;
-              const waitSeconds = Math.max(1, Math.min(20, Math.ceil(remainingMs / 1000)));
-              yield* drainEvents(cfg.eventsQueueUrl, waitSeconds, yield* train.lastScanAt(), { ackOnly: true });
-            }
-          } else {
-            // Pushed or a full batch waiting: go again at once. Otherwise wait for a wake-up (long poll, 20 s).
-            const busy = (r.pushed && !r.pushed.dryRun) || r.candidates >= train.config.maxBatch;
-            yield* drainEvents(cfg.eventsQueueUrl, busy ? 0 : 20, yield* train.lastScanAt());
-          }
+        const onePass = makeDaemonPass({
+          mode: cfg.mode,
+          eventsQueueUrl: cfg.eventsQueueUrl,
+          gh,
+          state,
+          train,
+          book,
+          statusCtx,
+          lockHeld,
+          me,
         });
-        // Renew throughout the locked pass: initial status heartbeat, cycle, reads, publication and the event drain.
-        // Ownership is cleared when the pass ends, a renewal is refused, or renewals stay unconfirmed past the lease.
-        yield* withHeldLease(lockHeld, state.lock(me), me, lockedWork, { grantRequestedAtMs });
-      }).pipe(backoffPassFailures);
 
-      yield* onePass.pipe(Effect.repeat(Schedule.forever));
+        yield* onePass.pipe(Effect.repeat(Schedule.forever));
+      });
+
+      if (Option.isSome(cfg.logGroup)) {
+        yield* withCloudWatchLogs({ logGroup: cfg.logGroup.value, logStream: me }, daemonBody);
+      } else {
+        yield* daemonBody;
+      }
     }).pipe(Effect.provide(appLayer));
   }).pipe(Effect.provide(Logger.layer([flatJsonLogger])));
 

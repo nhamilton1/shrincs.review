@@ -227,7 +227,9 @@ fn body_limit(path: &str) -> usize {
 impl Server {
     pub fn new(app: Arc<App>, writer: Shared, readers: Vec<Shared>, doors: Vec<Shared>, health: Shared, stop: Stop, connections: usize) -> Server {
         let (reads, at_doors) = (Semaphore::new(readers.len()), Semaphore::new(doors.len()));
-        Server { app, writer, readers, doors, health, next: AtomicUsize::new(0), reads, at_doors, writes: Semaphore::new(WRITES), turns: Turns::new(connections), preparing: Default::default(), active: Arc::new(watch::channel(0).0), stop }
+        let turns = Turns::new(connections);
+        app.attach_turns(&turns);
+        Server { app, writer, readers, doors, health, next: AtomicUsize::new(0), reads, at_doors, writes: Semaphore::new(WRITES), turns, preparing: Default::default(), active: Arc::new(watch::channel(0).0), stop }
     }
 
     /// A free reader. There is one for whoever holds a permit of `reads`.
@@ -260,10 +262,8 @@ impl Server {
 
     /// The answer to a write that cannot wait any longer.
     fn busy(&self, call: &Call) -> Reply {
-        let refusals = self.app.record_write_refusal();
-        let waiting = self.turns.waiting();
-        let saturated = waiting > 0 || self.turns.any_full();
-        let retry = turns::adaptive_retry_after(saturated, waiting, refusals);
+        let p = self.turns.pressure();
+        let (_, retry) = self.app.record_write_refusal(p.saturated, p.waiting);
         refusal(&call.c, turns::busy_with(retry).into())
     }
 
@@ -698,6 +698,7 @@ fn job(server: &Arc<Server>, name: &'static str, log: &Log, run: impl Fn(&Ctx) -
                 let started = Instant::now();
                 let res = run(&server.app.ctx(db));
                 let elapsed_ms = started.elapsed().as_millis() as u64;
+                server.app.note_writer_hold(name, elapsed_ms);
                 if elapsed_ms >= SLOW_WRITER_HOLD_MS {
                     log(&js::stringify(&json!({ "msg": "writer.slow_hold", "job": name, "held_ms": elapsed_ms })));
                 }

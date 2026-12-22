@@ -524,3 +524,79 @@ fn profile_unchanged_import_at_scale() {
     eprintln!("PROFILE unchanged_ms={ms:.1} {:?}", result_tuple(second));
     drop(ctx);
 }
+
+#[test]
+fn prepared_governance_import_matches_and_swapped_repo_drops_with_zero_cache_pins() {
+    let dir = Temp::new();
+    let root = dir.join("content");
+    let repo_a = Arc::new(content_v2(&root));
+    let policy_a = Arc::new(loader::load_policy(&root).unwrap());
+    let gov_a = Arc::new(loader::load_governance(&root).unwrap());
+
+    // 1. `import_repo_prepared` with preloaded governance matches `import_repo` table-for-table.
+    let env_plain = Env::new();
+    let env_prep = Env::new();
+    for env in [&env_plain, &env_prep] {
+        add_person(env, FINDER, "finder");
+        add_person(env, REVIEWER_A, "rev-a");
+        add_person(env, REVIEWER_B, "rev-b");
+    }
+    let res_plain = {
+        let ctx = env_plain.app.ctx(Db::hold(&env_plain.db)).staged().replace_content(|c| (c.policy, c.repo_root) = (policy_a.clone(), root.to_string_lossy().into()));
+        ctx.db.tx(|| import_repo(&ctx, "content-sync", "system:content-sync", Some(repo_a.clone()), true)).unwrap()
+    };
+    let res_prep = {
+        let repo_p = Arc::new(loader::load_repo(&root).unwrap());
+        prepare_content_for_import(&repo_p, &policy_a);
+        let ctx = env_prep.app.ctx(Db::hold(&env_prep.db)).staged().replace_content(|c| (c.policy, c.repo_root) = (policy_a.clone(), root.to_string_lossy().into()));
+        ctx.db.tx(|| shrincs_api::tasks::import_repo_prepared(&ctx, "content-sync", "system:content-sync", Some(repo_p), Some(gov_a.clone()), true)).unwrap()
+    };
+    assert_eq!(result_tuple(res_plain), result_tuple(res_prep));
+    assert_eq!(hash_of_all_tables(&Db::hold(&env_plain.db)), hash_of_all_tables(&Db::hold(&env_prep.db)));
+
+    // 2. Populate process caches referencing repo_v1, swap to repo_v2 via App::publish, and verify old Arc drops to 0.
+    let env = Env::new();
+    shrincs_api::links::watch(&env.app, &env.db, |_| {});
+    let weak_v1 = {
+        let v1 = Arc::new(loader::load_repo(&root).unwrap());
+        let weak = Arc::downgrade(&v1);
+        {
+            let ctx = env.app.ctx(Db::hold(&env.db)).staged();
+            env.app.publish(&ctx.db, || {
+                let ctx = &ctx.replace_content(|c| (c.policy, c.governance, c.repo, c.repo_root) = (policy_a.clone(), gov_a.clone(), Some(v1.clone()), root.to_string_lossy().into()));
+                let entry = shrincs_api::audit::append_audit(ctx, shrincs_api::audit::AuditInput {
+                    at: ctx.now_iso(), actor: "system:test".into(), op: "content.sync", object: "v1".into(),
+                    new_state: Some("imported".into()), request_id: "r1".into(), ..Default::default()
+                })?;
+                Ok(((), ctx.content(), entry.seq))
+            }).unwrap();
+        }
+        // Warm process caches against v1.
+        {
+            let ctx = env.app.ctx(Db::hold(&env.db));
+            let _ = shrincs_api::leases::prepare_lease_atlas(&ctx).unwrap();
+            shrincs_api::replenish::prepare_digest_atlas(&ctx, None).unwrap();
+            let _ = shrincs_api::links::kept(&ctx).unwrap();
+            let _ = shrincs_api::issue_map::check_task_claimability(&ctx, "TASK-000001", &shrincs_api::issue_map::CallerFilterInput::default(), None).unwrap();
+            let _ = shrincs_api::snapshot::last_signed_protocol_version(&ctx).unwrap();
+        }
+        drop(v1);
+        weak
+    };
+    assert!(weak_v1.strong_count() >= 1, "v1 is active in App::content");
+
+    // Publish v2 into App::content: weak_v1 must drop to 0 with no process cache retaining it!
+    let v2 = Arc::new(loader::load_repo(&root).unwrap());
+    {
+        let ctx = env.app.ctx(Db::hold(&env.db)).staged();
+        env.app.publish(&ctx.db, || {
+            let ctx = &ctx.replace_content(|c| (c.policy, c.governance, c.repo, c.repo_root) = (policy_a.clone(), gov_a.clone(), Some(v2.clone()), root.to_string_lossy().into()));
+            let entry = shrincs_api::audit::append_audit(ctx, shrincs_api::audit::AuditInput {
+                at: ctx.now_iso(), actor: "system:test".into(), op: "content.sync", object: "v2".into(),
+                new_state: Some("imported".into()), request_id: "r2".into(), ..Default::default()
+            })?;
+            Ok(((), ctx.content(), entry.seq))
+        }).unwrap();
+    }
+    assert_eq!(weak_v1.strong_count(), 0, "old RepoContent must not be pinned by any process cache after publish");
+}

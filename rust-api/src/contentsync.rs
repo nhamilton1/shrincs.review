@@ -8,8 +8,8 @@
 //! writes wait for it, and reads go on with the old content and the old rows: the import works on staged content
 //! (`Ctx::staged`), and the new rows and the new content come into force together (`App::publish`).
 use crate::{
-    audit::{AuditInput, append_audit}, checker::{loader, model::RepoContent, policy::Policy}, context::App, db::{Db, Shared}, http_client::{Base, Fault, Http, Stop, read_json, send, within},
-    issuefiler::ReadCredential, js, tasks::{ImportResult, forget_answered_duplicates, import_repo, prepare_content_for_import}, util::{Error, Object},
+    audit::{AuditInput, append_audit}, checker::{loader, model::{GovernanceRoster, RepoContent}, policy::Policy}, context::App, db::{Db, Shared}, http_client::{Base, Fault, Http, Stop, read_json, send, within},
+    issuefiler::ReadCredential, js, tasks::{ImportResult, forget_writer_answered_duplicates, import_repo_prepared, prepare_content_for_import}, util::{Error, Object},
 };
 use flate2::read::GzDecoder;
 use futures_util::{FutureExt, StreamExt, future::{BoxFuture, Shared as SharedFuture}};
@@ -468,6 +468,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, SyncError> + 
 struct Verified {
     dir: PathBuf,
     policy: Policy,
+    governance: GovernanceRoster,
     repo: RepoContent,
 }
 
@@ -762,21 +763,22 @@ impl ContentSync {
                 validate(&root)?;
             }
             let policy = loader::load_policy(&root)?;
+            let governance = loader::load_governance(&root)?;
             let now = this.app.content.read().repo.clone();
             let repo = (this.opts.load)(&root, now.as_deref())?;
             // Off the writer: what the import would otherwise work out while it holds every other write up.
             prepare_content_for_import(&repo, &policy);
-            Ok((root, policy, repo))
+            Ok((root, policy, governance, repo))
         }).await;
         self.check()?;
         Ok(match loaded {
             Err(e) => Err(e),
-            Ok((root, policy, mut repo)) => blocking(move || {
+            Ok((root, policy, governance, mut repo)) => blocking(move || {
                 if fresh {
                     fs::rename(&root, &final_dir).map_err(|e| SyncError::io(&e))?;
                     repo.root = final_dir.to_string_lossy().into_owned();
                 }
-                Ok(Verified { dir: final_dir, policy, repo })
+                Ok(Verified { dir: final_dir, policy, governance, repo })
             }).await,
         })
     }
@@ -894,7 +896,7 @@ impl ContentSync {
         // All nested imports use savepoints; a failed publication also rolls back the ledger and queue.
         let result = self.app.publish(&ctx.db, || {
             let ctx = &ctx.replace_content(|c| (c.policy, c.repo_root) = (Arc::new(v.policy), v.dir.to_string_lossy().into()));
-            let imported = import_repo(ctx, "content-sync", "system:content-sync", Some(Arc::new(v.repo)), true)?;
+            let imported = import_repo_prepared(ctx, "content-sync", "system:content-sync", Some(Arc::new(v.repo)), Some(Arc::new(v.governance)), true)?;
             let mut data = json!(imported);
             data["date"] = target.date.as_str().into();
             let entry = append_audit(ctx, AuditInput {
@@ -915,7 +917,6 @@ impl ContentSync {
                 s.date = Some(target.date.clone());
             }
         } else {
-            forget_answered_duplicates(&ctx);
             for (published, backup, destination, label) in [(link_published, &prior_link, &link, "current"), (state_published, &prior_state, &state_file, "state.json")] {
                 if published && (if fs::symlink_metadata(backup).is_ok() { fs::rename(backup, destination) } else { fs::remove_file(destination) }).is_err() {
                     rollback_failed = true;
@@ -926,6 +927,12 @@ impl ContentSync {
         // The writer is free from here on.
         drop(ctx);
         let writer_ms = held.elapsed().as_millis() as u64;
+        self.app.note_writer_hold("content-sync", writer_ms);
+        if result.is_ok() {
+            crate::mcp::corpus::drop_stale_corpus(&self.app);
+        } else {
+            forget_writer_answered_duplicates(&self.app);
+        }
         if writer_ms >= 5_000 {
             self.log(&js::stringify(&json!({ "msg": "writer.slow_hold", "job": "content-sync", "held_ms": writer_ms, "sha": target.sha })));
         }

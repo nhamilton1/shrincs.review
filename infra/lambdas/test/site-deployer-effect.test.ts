@@ -1,4 +1,5 @@
-// Effect-level tests for site-deployer stream capping, public pointer timeouts, and fiber interruption.
+// Effect-level tests for site-deployer stream capping, public pointer timeouts, invalidation deferral, and fiber interruption.
+import { it as effectIt } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -10,7 +11,13 @@ import { makeLogger } from "../lib/env.ts";
 import { FakeCdn, FakeInvoker, MemoryObjectStore } from "../lib/fakes.ts";
 import { RateLimitedError } from "../lib/github.ts";
 import type { FetchLike } from "../lib/ports.ts";
-import { MAX_POINTER_BYTES, POINTER_ASSET, PUT_CONCURRENCY } from "../site-deployer/handler.ts";
+import {
+  MAX_POINTER_BYTES,
+  POINTER_ASSET,
+  PUT_CONCURRENCY,
+  invalidationCallerReference,
+  isTooManyInvalidationsInProgress,
+} from "../site-deployer/handler.ts";
 import {
   DEFAULT_PEEK_TIMEOUT_MS,
   loadConfig,
@@ -306,4 +313,68 @@ describe("uploadPhaseEffect & makeSiteDeployer orchestration", () => {
     await expect(run({ delivery: "d-err" })).rejects.toBe(boom);
     expect(lines).toEqual([]);
   });
+});
+
+describe("CloudFront invalidation deferral helpers (Effect)", () => {
+  effectIt.effect("recognizes TooManyInvalidationsInProgress error variants and rejects non-matching errors", () =>
+    Effect.gen(function* () {
+      const variants = yield* Effect.sync(() => ({
+        byName: isTooManyInvalidationsInProgress(Object.assign(new Error("quota"), { name: "TooManyInvalidationsInProgress" })),
+        byHashSuffix: isTooManyInvalidationsInProgress(Object.assign(new Error("quota"), { name: "com.amazonaws.cloudfront#TooManyInvalidationsInProgress" })),
+        byUpperCode: isTooManyInvalidationsInProgress(Object.assign(new Error("quota"), { Code: "TooManyInvalidationsInProgress" })),
+        byLowerCode: isTooManyInvalidationsInProgress(Object.assign(new Error("quota"), { code: "TooManyInvalidationsInProgress" })),
+        byMessageOnly: isTooManyInvalidationsInProgress(new Error("AWS CloudFront TooManyInvalidationsInProgress: retry later")),
+        unrelatedError: isTooManyInvalidationsInProgress(new Error("network reset")),
+        unrelatedCode: isTooManyInvalidationsInProgress(Object.assign(new Error("denied"), { name: "AccessDenied" })),
+        nullVal: isTooManyInvalidationsInProgress(null),
+        primitiveVal: isTooManyInvalidationsInProgress("TooManyInvalidationsInProgress"),
+      }));
+
+      expect(variants).toEqual({
+        byName: true,
+        byHashSuffix: true,
+        byUpperCode: true,
+        byLowerCode: true,
+        byMessageOnly: true,
+        unrelatedError: false,
+        unrelatedCode: false,
+        nullVal: false,
+        primitiveVal: false,
+      });
+    }),
+  );
+
+  effectIt.effect("defers quota errors in Effect.result flow while propagating generic failures unchanged", () =>
+    Effect.gen(function* () {
+      const quotaErr = Object.assign(new Error("too many"), { name: "TooManyInvalidationsInProgress" });
+      const genericErr = new Error("dns failure");
+
+      const quotaOutcome = yield* Effect.result(Effect.fail(quotaErr));
+      expect(quotaOutcome._tag).toBe("Failure");
+      if (quotaOutcome._tag === "Failure") {
+        expect(isTooManyInvalidationsInProgress(quotaOutcome.failure)).toBe(true);
+      }
+
+      const genericOutcome = yield* Effect.result(Effect.fail(genericErr));
+      expect(genericOutcome._tag).toBe("Failure");
+      if (genericOutcome._tag === "Failure") {
+        expect(isTooManyInvalidationsInProgress(genericOutcome.failure)).toBe(false);
+        expect(genericOutcome.failure).toBe(genericErr);
+      }
+    }),
+  );
+
+  effectIt.effect("builds deterministic CloudFront CallerReferences within the 128-character limit", () =>
+    Effect.gen(function* () {
+      const pointer = { sha: "a".repeat(40), run_id: 123456789 };
+      const ref1 = yield* Effect.sync(() => invalidationCallerReference(pointer, ["/", "/index.html"]));
+      const ref2 = yield* Effect.sync(() => invalidationCallerReference(pointer, ["/", "/index.html"]));
+      const ref3 = yield* Effect.sync(() => invalidationCallerReference(pointer, ["/", "/about"]));
+
+      expect(ref1).toBe(ref2);
+      expect(ref1).not.toBe(ref3);
+      expect(ref1).toMatch(/^site-[0-9a-f]{40}-123456789-[0-9a-f]{12}$/);
+      expect(ref1.length).toBeLessThanOrEqual(128);
+    }),
+  );
 });

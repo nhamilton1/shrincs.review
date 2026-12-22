@@ -11,7 +11,7 @@ use crate::{
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{any::{Any, TypeId}, cell::RefCell, collections::HashMap, rc::Rc, sync::{Arc, OnceLock}, time::Instant};
+use std::{any::{Any, TypeId}, cell::RefCell, collections::HashMap, rc::Rc, sync::{Arc, OnceLock, Weak}, time::Instant};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -229,17 +229,94 @@ pub struct App {
     /// Anonymous MCP working-time allowances, bounded and keyed by caller address.
     pub mcp_work: Mutex<WorkBudgets>,
     pub cache: Mutex<SnapshotCache>,
-    write_overload: Mutex<Option<WriteOverload>>,
+    write_overload: Mutex<WriteOverloadState>,
+    turns: OnceLock<Weak<crate::turns::Turns>>,
+    last_writer_hold: Mutex<Option<(&'static str, u64)>>,
     /// Set when snapshots are built beside the requests (`readWorkers`), as in production.
     pub snapshots: OnceLock<SnapshotService>,
     /// State of one module, by type: `ctx.app.state.get(|| Mutex::new(Replays::default()))`.
     pub state: Memo,
 }
 
-struct WriteOverload {
+const OVERLOAD_RING_SECS: usize = 300;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WriteOverloadStats {
+    pub since: Option<Ms>,
+    pub until: Option<Ms>,
+    pub refusals: u64,
+    pub refusals_1m: u64,
+    pub refusals_5m: u64,
+    pub retry_after: f64,
+    pub waiting: usize,
+    pub saturated: bool,
+}
+
+struct WriteBurst {
     since: Ms,
     until: Ms,
     refusals: u64,
+    retry_after: f64,
+}
+
+struct WriteOverloadState {
+    active: Option<WriteBurst>,
+    buckets: [u32; OVERLOAD_RING_SECS],
+    last_sec: i64,
+    initialized: bool,
+}
+
+impl Default for WriteOverloadState {
+    fn default() -> Self {
+        Self {
+            active: None,
+            buckets: [0; OVERLOAD_RING_SECS],
+            last_sec: 0,
+            initialized: false,
+        }
+    }
+}
+
+impl WriteOverloadState {
+    fn advance(&mut self, sec: i64) {
+        if !self.initialized {
+            self.last_sec = sec;
+            self.initialized = true;
+            return;
+        }
+        if sec < self.last_sec {
+            self.buckets = [0; OVERLOAD_RING_SECS];
+            self.last_sec = sec;
+            return;
+        }
+        let delta = sec - self.last_sec;
+        if delta >= OVERLOAD_RING_SECS as i64 {
+            self.buckets = [0; OVERLOAD_RING_SECS];
+        } else if delta > 0 {
+            for step in 1..=delta {
+                let idx = (self.last_sec + step).rem_euclid(OVERLOAD_RING_SECS as i64) as usize;
+                self.buckets[idx] = 0;
+            }
+        }
+        self.last_sec = sec;
+    }
+
+    fn sum_window(&self, sec: i64, window_secs: usize) -> u64 {
+        if !self.initialized || sec < self.last_sec {
+            return 0;
+        }
+        let delta = sec - self.last_sec;
+        if delta >= window_secs as i64 {
+            return 0;
+        }
+        let valid = window_secs - delta as usize;
+        let mut total = 0u64;
+        for offset in 0..valid {
+            let idx = (self.last_sec - offset as i64).rem_euclid(OVERLOAD_RING_SECS as i64) as usize;
+            total += u64::from(self.buckets[idx]);
+        }
+        total
+    }
 }
 
 impl App {
@@ -247,33 +324,83 @@ impl App {
         App {
             host, outbound, loader, config: RwLock::new(config.into()), secrets: RwLock::new(secrets.into()), flags: RwLock::new(flags.into()), content: RwLock::new(content), publication: Mutex::default(),
             limiter: Default::default(), ip_limiter: Default::default(), mcp_work: Default::default(), cache: Default::default(), snapshots: OnceLock::new(), state: Memo::default(),
-            write_overload: Mutex::default(),
+            write_overload: Mutex::default(), turns: OnceLock::new(), last_writer_hold: Mutex::default(),
         }
     }
 
-    pub(crate) fn record_write_refusal(&self) -> u64 {
-        let mut overload = self.write_overload.lock();
+    pub(crate) fn attach_turns(&self, turns: &Arc<crate::turns::Turns>) {
+        let _ = self.turns.set(Arc::downgrade(turns));
+    }
+
+    pub(crate) fn note_writer_hold(&self, job: &'static str, ms: u64) {
+        *self.last_writer_hold.lock() = Some((job, ms));
+    }
+
+    pub(crate) fn record_write_refusal(&self, saturated: bool, waiting: usize) -> (u64, f64) {
         let now = self.host.now();
+        let sec = now.div_euclid(1_000);
+        let mut overload = self.write_overload.lock();
+        overload.advance(sec);
+        let idx = sec.rem_euclid(OVERLOAD_RING_SECS as i64) as usize;
+        overload.buckets[idx] = overload.buckets[idx].saturating_add(1);
         let until = now + 2 * crate::app::CACHE_MS;
-        match overload.as_mut() {
+        let refusals = match overload.active.as_mut() {
             Some(active) if (active.since..active.until).contains(&now) => {
                 active.until = until;
                 active.refusals = active.refusals.saturating_add(1);
                 active.refusals
             }
             _ => {
-                *overload = Some(WriteOverload { since: now, until, refusals: 1 });
+                overload.active = Some(WriteBurst { since: now, until, refusals: 1, retry_after: 5.0 });
                 1
             }
+        };
+        let retry_after = crate::turns::adaptive_retry_after(saturated || waiting > 0, waiting, refusals);
+        if let Some(active) = overload.active.as_mut() {
+            active.retry_after = retry_after;
         }
+        (refusals, retry_after)
     }
 
     /// Keep one cache key per burst until two public cache periods after its last refusal.
     /// A new burst must not revive an old status generated just before recovery.
     pub(crate) fn write_overload_since(&self) -> Option<Ms> {
         let overload = self.write_overload.lock();
-        let active = overload.as_ref()?;
+        let active = overload.active.as_ref()?;
         (active.since..active.until).contains(&self.host.now()).then_some(active.since)
+    }
+
+    /// Snapshot active write-overload burst, rolling 1m/5m refusal counts, and live write-queue pressure.
+    pub(crate) fn write_overload_stats(&self) -> WriteOverloadStats {
+        // Strict lock-ordering invariant: read live Turns::pressure() BEFORE locking self.write_overload.
+        let pressure = self.turns.get().and_then(Weak::upgrade).map(|t| t.pressure()).unwrap_or_default();
+        let now = self.host.now();
+        let sec = now.div_euclid(1_000);
+        let overload = self.write_overload.lock();
+        let refusals_1m = overload.sum_window(sec, 60);
+        let refusals_5m = overload.sum_window(sec, OVERLOAD_RING_SECS);
+        match overload.active.as_ref().filter(|active| (active.since..active.until).contains(&now)) {
+            Some(active) => WriteOverloadStats {
+                since: Some(active.since),
+                until: Some(active.until),
+                refusals: active.refusals,
+                refusals_1m,
+                refusals_5m,
+                retry_after: active.retry_after,
+                waiting: pressure.waiting,
+                saturated: pressure.saturated,
+            },
+            None => WriteOverloadStats {
+                since: None,
+                until: None,
+                refusals: 0,
+                refusals_1m,
+                refusals_5m,
+                retry_after: 0.0,
+                waiting: pressure.waiting,
+                saturated: pressure.saturated,
+            },
+        }
     }
 
     pub fn ctx(self: &Arc<App>, db: Db) -> Ctx {
@@ -330,24 +457,27 @@ impl App {
         struct Announced<'a>(&'a Mutex<Publication>);
         impl Drop for Announced<'_> {
             fn drop(&mut self) {
-                self.0.lock().next = None;
+                let _old = self.0.lock().next.take();
             }
         }
         let announced = Announced(&self.publication);
         let mut new = None;
         let out = db.tx(|| {
             let (out, content, seq) = work()?;
-            self.publication.lock().next = Some((content.clone(), seq));
+            let _old = self.publication.lock().next.replace((content.clone(), seq));
             new = Some(content);
             Ok(out)
         });
+        let (mut old_content, mut old_next) = (None, None);
         if let (Ok(_), Some(new)) = (&out, new) {
             let mut p = self.publication.lock();
-            p.next = None;
+            old_next = p.next.take();
             p.generation += 1;
-            *self.content.write() = new;
+            old_content = Some(std::mem::replace(&mut *self.content.write(), new));
         }
         drop(announced);
+        drop(old_next);
+        drop(old_content);
         out
     }
 
@@ -359,10 +489,15 @@ impl App {
             held = Some((self.publication.lock(), content));
             Ok(())
         })?;
-        if let Some((mut p, content)) = held {
+        let old_content = if let Some((mut p, content)) = held {
             p.generation += 1;
-            *self.content.write() = content;
-        }
+            let old = std::mem::replace(&mut *self.content.write(), content);
+            drop(p);
+            Some(old)
+        } else {
+            None
+        };
+        drop(old_content);
         Ok(())
     }
 }

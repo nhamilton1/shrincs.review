@@ -650,3 +650,95 @@ async fn issue_118161_and_84376_adaptive_retry_bounded_writer_and_off_writer_aut
     assert!(writer_was_free.load(Ordering::SeqCst), "writer lock must be released during autoreview build_job payload assembly");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pr_synchronized_does_not_reopen_closed_pr_and_foreign_repo_ignored() {
+    let env = Env::new();
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    let author = 9123_i64;
+    seed_person(&ctx, author, "alice-pr-guard");
+
+    // Foreign-repo event is ignored cleanly before mutating `prs`.
+    let foreign = handle_event(&ctx, &obj(json!({
+        "type": "pr.opened",
+        "repo": "shrincsnet/other-repo",
+        "pr": 55501,
+        "author": author,
+    })), "req-foreign").unwrap();
+    assert_eq!(foreign["ignored"], json!(true));
+    assert_eq!(foreign["reason"], json!("foreign-repo"));
+    assert_eq!(ctx.db.count("SELECT COUNT(*) FROM prs WHERE pr = 55501", []).unwrap(), 0);
+
+    // Open -> close -> late `pr.synchronized` must NOT reopen the closed PR.
+    let opened = handle_event(&ctx, &obj(json!({
+        "type": "pr.opened",
+        "repo": ctx.config.content_repo,
+        "pr": 55502,
+        "author": author,
+        "head_sha": "1".repeat(40),
+    })), "req-open").unwrap();
+    assert_eq!(opened["recorded"], json!(true));
+    handle_event(&ctx, &obj(json!({
+        "type": "pr.closed",
+        "pr": 55502,
+    })), "req-close").unwrap();
+    let sync = handle_event(&ctx, &obj(json!({
+        "type": "pr.synchronized",
+        "pr": 55502,
+        "author": author,
+        "head_sha": "2".repeat(40),
+    })), "req-late-sync").unwrap();
+    assert_eq!(sync["recorded"], json!(false));
+    assert_eq!(sync["state"], json!("closed"));
+    let state: String = ctx.db.get("SELECT state FROM prs WHERE pr = 55502", []).unwrap().unwrap();
+    assert_eq!(state, "closed");
+
+    // A genuine `pr.opened` (reopen) still transitions closed -> open.
+    let reopened = handle_event(&ctx, &obj(json!({
+        "type": "pr.opened",
+        "pr": 55502,
+        "author": author,
+        "head_sha": "3".repeat(40),
+    })), "req-reopen").unwrap();
+    assert_eq!(reopened["recorded"], json!(true));
+    let state: String = ctx.db.get("SELECT state FROM prs WHERE pr = 55502", []).unwrap().unwrap();
+    assert_eq!(state, "open");
+}
+
+#[test]
+fn open_prs_uses_fresh_reconcile_observation() {
+    struct ListReader(Vec<i64>);
+    impl Outbound for ListReader {
+        fn call(&self, dep: &str, func: &str, _args: &[Value]) -> Result<Value, CallError> {
+            assert_eq!(dep, "pullReader");
+            match func {
+                "openPullNumbers" => Ok(json!(self.0)),
+                "pull" => Ok(json!({ "state": "open", "merged": false, "author_id": 9200 })),
+                _ => Err(CallError::NotPorted("test")),
+            }
+        }
+    }
+    // GitHub reports only 3 open PRs, while local `prs` table has 30 drifted `open` rows (> LIST_ABOVE=25).
+    let env = Env::with(&fixture(), Box::new(ListReader(vec![1000, 1001, 1002])));
+    {
+        let ctx = env.app.ctx(Db::hold(&env.db));
+        let old_at = iso(NOW - 10 * MIN);
+        for pr in 1000..1030_i64 {
+            ctx.db.run(
+                "INSERT INTO prs (pr, author, state, updated_at) VALUES (?, 9200, 'open', ?)",
+                params![pr, &old_at],
+            ).unwrap();
+        }
+        let mut checked = CheckedAt::default();
+        reconcile_prs(&ctx, &mut checked, &|| false, &|_| {}).unwrap();
+        let st = shrincs_api::snapshot::status_object(&ctx).unwrap();
+        let live = shrincs_api::live_status::live_status_object(&ctx).unwrap();
+        assert_eq!(st["repo"]["open_prs"], json!(3), "fresh observation must override drifted table count");
+        assert_eq!(live["queues"]["prs"]["open_total"], json!(3));
+    }
+    // After > 15 min without a fresh observation, falls back to SQL table count.
+    env.clock.fetch_add(16 * MIN, Ordering::SeqCst);
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    let st_stale = shrincs_api::snapshot::status_object(&ctx).unwrap();
+    assert_eq!(st_stale["repo"]["open_prs"], json!(30));
+}

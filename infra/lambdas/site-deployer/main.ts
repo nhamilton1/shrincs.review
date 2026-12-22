@@ -501,7 +501,11 @@ export function makeSiteDeployer(cfg: SiteDeployerConfig, ports: SiteDeployerPor
         uploadStreamPhase,
         cdn,
         roots,
-        log: (msg: string, fields?: Record<string, unknown>) => (msg === "rejected" ? log.warn("site-deployer.rejected", { delivery, ...fields }) : log.info(`site-deployer.${msg.replace(/\s+/g, "-")}`, { delivery, ...fields })),
+        log: (msg: string, fields?: Record<string, unknown>) => (
+          msg === "rejected" || msg === "invalidations-deferred"
+            ? log.warn(`site-deployer.${msg}`, { delivery, ...fields })
+            : log.info(`site-deployer.${msg.replace(/\s+/g, "-")}`, { delivery, ...fields })
+        ),
       };
       return yield* Effect.tryPromise({
         try: () => deploy(cfg, deps, ports.now),

@@ -7,9 +7,11 @@ use crate::{
     audit::{AuditInput, append_audit}, context::Ctx, github::{self, DeviceFlowPoll}, js,
     onboarding::{max_rechecks_per_day, parse_recheck_count, standing},
     people::{entry_bar, is_maintainer, person_row, refresh_tier, require_person, upsert_from_viewer},
-    util::{ApiError, Category, DAY, Error, HOUR, MIN, Ms, Object, Res, fail, invalid, iso, safe_equal, sha256, utc_day},
+    util::{ApiError, Category, DAY, Error, HOUR, MIN, Ms, Object, Res, base64url, fail, hmac_sha256_bytes, invalid, iso, safe_equal, sha256, utc_day},
 };
+use base64::Engine as _;
 use parking_lot::Mutex;
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -185,9 +187,61 @@ struct Replay {
     write: u64,
 }
 pub const REPLAY_MS: Ms = 60_000;
+/// Bounded recovery window for durable AEAD-sealed `device/poll` sign-in replays (survives 503s, lost responses, and restarts).
+pub const DEVICE_REPLAY_MS: Ms = 15 * MIN;
 const MAX_REPLAY: usize = 5_000;
 /// Rotated-out refresh hashes are remembered this long (≥ REFRESH_TTL) for reuse detection.
 pub const RETIRED_KEEP_MS: Ms = REFRESH_TTL + DAY;
+
+const EXCHANGE_KIND: &[u8] = b"shrincs-device-exchange-v1";
+const REPLAY_KIND: &[u8] = b"shrincs-device-replay-v1";
+
+fn derive_device_key(poll_token: &str, kind: &[u8], poll_hash: &str, seq: i64) -> LessSafeKey {
+    let mut material = Vec::with_capacity(kind.len() + poll_hash.len() + 10);
+    material.extend_from_slice(kind);
+    material.push(b'|');
+    material.extend_from_slice(poll_hash.as_bytes());
+    material.push(b'|');
+    material.extend_from_slice(&seq.to_le_bytes());
+    let key_bytes = hmac_sha256_bytes(poll_token.as_bytes(), &material);
+    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key_bytes).unwrap())
+}
+
+fn device_aad(kind: &[u8], poll_hash: &str, seq: i64, bound_at: &str) -> Vec<u8> {
+    let seq_s = seq.to_string();
+    let mut out = Vec::with_capacity(kind.len() + poll_hash.len() + seq_s.len() + bound_at.len() + 3);
+    out.extend_from_slice(kind);
+    out.push(b'|');
+    out.extend_from_slice(poll_hash.as_bytes());
+    out.push(b'|');
+    out.extend_from_slice(seq_s.as_bytes());
+    out.push(b'|');
+    out.extend_from_slice(bound_at.as_bytes());
+    out
+}
+
+fn seal_device_payload(poll_token: &str, kind: &[u8], poll_hash: &str, seq: i64, bound_at: &str, plaintext: &[u8]) -> Res<String> {
+    let key = derive_device_key(poll_token, kind, poll_hash, seq);
+    let aad = device_aad(kind, poll_hash, seq, bound_at);
+    let mut buf = Vec::with_capacity(plaintext.len() + AES_256_GCM.tag_len());
+    buf.extend_from_slice(plaintext);
+    // Nonce is strictly unique per derived key because `enc_seq` increments monotonically inside the same
+    // SQLite transaction as each write and `kind` domain-separates exchange vs replay payloads.
+    key.seal_in_place_append_tag(Nonce::assume_unique_for_key([0u8; 12]), Aad::from(&aad), &mut buf)
+        .map_err(|_| Error::Internal("device replay cipher failed".into()))?;
+    Ok(format!("v1.{}", base64url(&buf)))
+}
+
+fn open_device_payload(poll_token: &str, kind: &[u8], poll_hash: &str, seq: i64, bound_at: &str, encoded: &str) -> Option<Vec<u8>> {
+    let b64 = encoded.strip_prefix("v1.")?;
+    let mut buf = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64).ok()?;
+    let key = derive_device_key(poll_token, kind, poll_hash, seq);
+    let aad = device_aad(kind, poll_hash, seq, bound_at);
+    let plain = key.open_in_place(Nonce::assume_unique_for_key([0u8; 12]), Aad::from(&aad), &mut buf).ok()?;
+    let len = plain.len();
+    buf.truncate(len);
+    Some(buf)
+}
 
 impl Replays {
     fn get(&mut self, key: &str, now: Ms) -> Option<Replay> {
@@ -226,10 +280,15 @@ fn replays(ctx: &Ctx) -> std::sync::Arc<Mutex<Replays>> {
     ctx.app.state.get(Mutex::<Replays>::default)
 }
 
+/// True while the tokens in `body` are still the session's current, non-revoked ones.
+fn still_current_body(body: &Object, s: Option<&SessionRow>) -> bool {
+    let hash = |k: &str| body.get(k).and_then(Value::as_str).filter(|t| !t.is_empty()).map(sha256);
+    s.is_some_and(|s| s.revoked_at.is_none() && hash("refresh_token").is_some_and(|h| s.refresh_hash == Some(h)) && hash("access_token").is_some_and(|h| s.access_hash == h))
+}
+
 /// Replay at most once, and only while the tokens it hands back are still the session's current ones.
 fn still_current(r: &Replay, s: Option<&SessionRow>) -> bool {
-    let hash = |k: &str| r.body.get(k).and_then(Value::as_str).filter(|t| !t.is_empty()).map(sha256);
-    !r.replayed && s.is_some_and(|s| s.revoked_at.is_none() && hash("refresh_token").is_some_and(|h| s.refresh_hash == Some(h)) && hash("access_token").is_some_and(|h| s.access_hash == h))
+    !r.replayed && still_current_body(&r.body, s)
 }
 
 fn session_by_id(ctx: &Ctx, id: &str) -> Res<Option<SessionRow>> {
@@ -255,54 +314,6 @@ pub fn device_start(ctx: &Ctx, request_id: &str) -> Res<Value> {
     Ok(json!({ "user_code": d.user_code, "verification_uri": d.verification_uri, "poll_token": poll, "interval": d.interval, "expires_in": d.expires_in }))
 }
 
-/// Ephemeral in-memory cache of exchanged single-use GitHub device OAuth tokens (`poll_hash -> token`) kept only while
-/// `sign_in` completes (#102007). Never persisted to SQLite/Litestream; cleared immediately on `sign_in` completion or
-/// permanent auth rejection so a transient viewer/DB timeout never strands a consumed `device_code`.
-#[derive(Default)]
-struct PendingExchanges {
-    entries: HashMap<String, PendingExchange>,
-    order: BTreeMap<u64, String>,
-    writes: u64,
-}
-struct PendingExchange {
-    token: String,
-    expires_at: Ms,
-    write: u64,
-}
-const MAX_PENDING_EXCHANGES: usize = 1_000;
-
-impl PendingExchanges {
-    fn get(&mut self, poll_hash: &str, now: Ms) -> Option<String> {
-        let expired = self.entries.get(poll_hash).is_some_and(|e| e.expires_at <= now);
-        if expired {
-            self.delete(poll_hash);
-            return None;
-        }
-        self.entries.get(poll_hash).map(|e| e.token.clone())
-    }
-    fn set(&mut self, poll_hash: String, token: String, expires_at: Ms, now: Ms) {
-        self.delete(&poll_hash);
-        self.writes += 1;
-        self.order.insert(self.writes, poll_hash.clone());
-        self.entries.insert(poll_hash, PendingExchange { token, expires_at, write: self.writes });
-        while let Some(oldest) = self.order.values().next().cloned() {
-            if self.entries[&oldest].expires_at > now && self.entries.len() <= MAX_PENDING_EXCHANGES {
-                break;
-            }
-            self.delete(&oldest);
-        }
-    }
-    fn delete(&mut self, poll_hash: &str) {
-        if let Some(e) = self.entries.remove(poll_hash) {
-            self.order.remove(&e.write);
-        }
-    }
-}
-
-fn pending_exchanges(ctx: &Ctx) -> std::sync::Arc<Mutex<PendingExchanges>> {
-    ctx.app.state.get(Mutex::<PendingExchanges>::default)
-}
-
 /// Polls that wait for GitHub now, by poll hash.
 #[derive(Default)]
 struct ActivePolls(Mutex<HashSet<String>>);
@@ -312,7 +323,7 @@ pub fn device_poll(ctx: &Ctx, poll_token: &str, request_id: &str) -> Res<Object>
     let poll_hash = sha256(poll_token);
     let active = ctx.app.state.get(ActivePolls::default);
     if !active.0.lock().insert(poll_hash.clone()) {
-        // The owner may already have consumed the code. Leave its one replay for a later retry.
+        // The owner may already have consumed the code. Leave its durable replay for a later retry.
         return match ctx.db.get::<i64>("SELECT interval FROM device_flows WHERE poll_hash = ?", [&poll_hash])? {
             Some(interval) => Ok(object(json!({ "status": "pending", "interval": interval }))),
             None => invalid("unknown-poll-token"),
@@ -325,7 +336,7 @@ pub fn device_poll(ctx: &Ctx, poll_token: &str, request_id: &str) -> Res<Object>
         }
     }
     let _release = Release(&active, &poll_hash);
-    poll(ctx, &poll_hash, request_id)
+    poll(ctx, poll_token, &poll_hash, request_id)
 }
 
 fn object(v: Value) -> Object {
@@ -333,38 +344,86 @@ fn object(v: Value) -> Object {
 }
 
 crate::row! {
-    struct DeviceFlow { device_code: String, interval: i64, expires_at: String, done: i64 }
+    struct DeviceFlow {
+        device_code: String,
+        interval: i64,
+        expires_at: String,
+        done: i64,
+        exchange_enc: Option<String>,
+        replay_enc: Option<String>,
+        replay_at: Option<String>,
+        enc_seq: i64,
+    }
 }
 
-fn poll(ctx: &Ctx, poll_hash: &str, request_id: &str) -> Res<Object> {
-    let replays = replays(ctx);
-    let key = format!("poll:{poll_hash}");
-    let replay = replays.lock().get(&key, ctx.now());
-    if let Some(r) = replay {
-        let s = match r.body.get("session_id").and_then(Value::as_str) { Some(id) => session_by_id(ctx, id)?, None => None };
-        if still_current(&r, s.as_ref()) {
-            replays.lock().mark(&key);
-            return Ok(r.body);
-        }
-        replays.lock().delete(&key);
-        return invalid("poll-token-already-exchanged");
-    }
-    let Some(flow) = ctx.db.get::<DeviceFlow>("SELECT * FROM device_flows WHERE poll_hash = ?", [poll_hash])? else { return invalid("unknown-poll-token") };
-    if flow.done != 0 {
-        return invalid("poll-token-already-exchanged");
-    }
-    let finish = || ctx.db.run("UPDATE device_flows SET done = 1, device_code = '' WHERE poll_hash = ?", [poll_hash]);
-    let pending = pending_exchanges(ctx);
+struct DeviceSignIn<'a> {
+    poll_token: &'a str,
+    poll_hash: &'a str,
+}
+
+fn try_device_replay(ctx: &Ctx, poll_token: &str, poll_hash: &str, flow: &DeviceFlow) -> Res<Option<Object>> {
+    let (Some(enc), Some(replay_at)) = (flow.replay_enc.as_deref(), flow.replay_at.as_deref()) else {
+        return Ok(None);
+    };
+    let Some(at) = js::parse_date(replay_at) else { return Ok(None) };
     let now = ctx.now();
+    if now < at || now - at > DEVICE_REPLAY_MS {
+        return Ok(None);
+    }
+    let Some(plain) = open_device_payload(poll_token, REPLAY_KIND, poll_hash, flow.enc_seq, replay_at, enc) else {
+        return Ok(None);
+    };
+    let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&plain) else {
+        return Ok(None);
+    };
+    if body.get("status").and_then(Value::as_str) != Some("ok") {
+        return Ok(None);
+    }
+    let Some(session_id) = body.get("session_id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let session = session_by_id(ctx, session_id)?;
+    if !still_current_body(&body, session.as_ref()) {
+        return Ok(None);
+    }
+    let Some(s) = session.as_ref() else { return Ok(None) };
+    let now_iso = iso(now);
+    if s.access_expires <= now_iso {
+        return Ok(None);
+    }
+    if !s.refresh_expires.as_ref().is_some_and(|e| !e.is_empty() && *e > now_iso) {
+        return Ok(None);
+    }
+    if !person_row(ctx, s.person)?.is_some_and(|p| p.suspended_reason.as_deref().unwrap_or("").is_empty()) {
+        return Ok(None);
+    }
+    Ok(Some(body))
+}
+
+fn poll(ctx: &Ctx, poll_token: &str, poll_hash: &str, request_id: &str) -> Res<Object> {
+    let Some(flow) = ctx.db.get::<DeviceFlow>("SELECT * FROM device_flows WHERE poll_hash = ?", [poll_hash])? else {
+        return invalid("unknown-poll-token");
+    };
+    if flow.done != 0 {
+        if let Some(body) = try_device_replay(ctx, poll_token, poll_hash, &flow)? {
+            return Ok(body);
+        }
+        if flow.replay_enc.is_some() {
+            ctx.db.run("UPDATE device_flows SET replay_enc = NULL WHERE poll_hash = ? AND replay_enc IS NOT NULL", [poll_hash])?;
+        }
+        return invalid("poll-token-already-exchanged");
+    }
+    let finish = || ctx.db.run("UPDATE device_flows SET done = 1, device_code = '', exchange_enc = NULL WHERE poll_hash = ?", [poll_hash]);
     if flow.expires_at <= ctx.now_iso() {
-        pending.lock().delete(poll_hash);
         finish()?;
         return Ok(object(json!({ "status": "expired" })));
     }
-    let cached_token = pending.lock().get(poll_hash, now);
-    let token = match cached_token {
-        Some(cached) => cached,
-        None => match github::poll_device_flow(ctx, &flow.device_code)? {
+    let token = if let Some(enc) = flow.exchange_enc.as_deref() {
+        let plain = open_device_payload(poll_token, EXCHANGE_KIND, poll_hash, flow.enc_seq, &flow.expires_at, enc)
+            .ok_or_else(|| Error::Internal("device exchange payload invalid".into()))?;
+        String::from_utf8(plain).map_err(|_| Error::Internal("device exchange payload invalid".into()))?
+    } else {
+        match github::poll_device_flow(ctx, &flow.device_code)? {
             DeviceFlowPoll::Pending => return Ok(object(json!({ "status": "pending", "interval": flow.interval }))),
             DeviceFlowPoll::SlowDown { interval } => {
                 ctx.db.run("UPDATE device_flows SET interval = ? WHERE poll_hash = ?", params![interval, poll_hash])?;
@@ -379,23 +438,32 @@ fn poll(ctx: &Ctx, poll_hash: &str, request_id: &str) -> Res<Object> {
                 return Ok(object(json!({ "status": "expired" })));
             }
             DeviceFlowPoll::Ok { token } => {
-                let exp = crate::js::parse_date(&flow.expires_at).unwrap_or(now + 15 * 60_000);
-                pending.lock().set(poll_hash.to_owned(), token.clone(), exp, now);
+                ctx.db.tx(|| {
+                    let Some(seq) = ctx.db.get::<i64>("SELECT enc_seq FROM device_flows WHERE poll_hash = ? AND done = 0", [poll_hash])? else {
+                        return invalid("poll-token-already-exchanged");
+                    };
+                    let next_seq = seq + 1;
+                    let enc = seal_device_payload(poll_token, EXCHANGE_KIND, poll_hash, next_seq, &flow.expires_at, token.as_bytes())?;
+                    let changed = ctx.db.run(
+                        "UPDATE device_flows SET exchange_enc = ?, enc_seq = ? WHERE poll_hash = ? AND done = 0 AND exchange_enc IS NULL",
+                        params![enc, next_seq, poll_hash],
+                    )?;
+                    if changed != 1 {
+                        return invalid("poll-token-already-exchanged");
+                    }
+                    Ok(())
+                })?;
                 token
             }
-        },
-    };
-    match sign_in(ctx, &token, "device", request_id, Some(poll_hash)) {
-        Ok(body) => {
-            pending.lock().delete(poll_hash);
-            replays.lock().set(key, ctx.now(), body.clone());
-            Ok(body)
         }
+    };
+    match sign_in_inner(ctx, &token, "device", request_id, Some(poll_hash), Some(DeviceSignIn { poll_token, poll_hash })) {
+        Ok(body) => Ok(body),
         Err(err) => {
             let permanent_auth = matches!(&err, Error::Api(e) if e.category == Category::Unauthenticated
                 || matches!(e.reason.as_deref(), Some("github-graphql-401" | "github-graphql-403" | "github-rest-user-401" | "github-rest-user-403")));
             if permanent_auth {
-                pending.lock().delete(poll_hash);
+                let _ = ctx.db.tx(|| ctx.db.run("UPDATE device_flows SET exchange_enc = NULL WHERE poll_hash = ? AND done = 0", [poll_hash]).map(drop));
             }
             Err(err)
         }
@@ -404,6 +472,10 @@ fn poll(ctx: &Ctx, poll_hash: &str, request_id: &str) -> Res<Object> {
 
 /// Exchange a GitHub user token for a project session. The GitHub token goes out of scope here (discarded).
 pub fn sign_in(ctx: &Ctx, github_token: &str, channel: &str, request_id: &str, poll_hash: Option<&str>) -> Res<Object> {
+    sign_in_inner(ctx, github_token, channel, request_id, poll_hash, None)
+}
+
+fn sign_in_inner(ctx: &Ctx, github_token: &str, channel: &str, request_id: &str, poll_hash: Option<&str>, device: Option<DeviceSignIn<'_>>) -> Res<Object> {
     let now = ctx.now();
     // Only an approved device exchange has already consumed a GitHub code: one retry of the idempotent viewer read,
     // never the exchange itself, and each attempt keeps its transport deadline.
@@ -416,7 +488,14 @@ pub fn sign_in(ctx: &Ctx, github_token: &str, channel: &str, request_id: &str, p
     let entry = entry_bar(ctx, &viewer, now);
     ctx.db.tx(|| {
         if let Some(h) = poll_hash {
-            ctx.db.run("UPDATE device_flows SET done = 1, device_code = '' WHERE poll_hash = ?", [h])?;
+            if device.is_some() {
+                let changed = ctx.db.run("UPDATE device_flows SET done = 1, device_code = '' WHERE poll_hash = ? AND done = 0", [h])?;
+                if changed != 1 {
+                    return invalid("poll-token-already-exchanged");
+                }
+            } else {
+                ctx.db.run("UPDATE device_flows SET done = 1, device_code = '' WHERE poll_hash = ?", [h])?;
+            }
         }
         let created = upsert_from_viewer(ctx, &viewer)?;
         if require_person(ctx, viewer.database_id)?.suspended_reason.is_some_and(|r| !r.is_empty()) {
@@ -443,6 +522,17 @@ pub fn sign_in(ctx: &Ctx, github_token: &str, channel: &str, request_id: &str, p
         out.extend(standing);
         out.insert("role".into(), role.into());
         out.insert("person".into(), json!({ "id": viewer.database_id, "login": viewer.login }));
+        if let Some(d) = device {
+            let seq = ctx.db.get::<i64>("SELECT enc_seq FROM device_flows WHERE poll_hash = ?", [d.poll_hash])?.unwrap_or(0);
+            let next_seq = seq + 1;
+            let replay_at = iso(now);
+            let plain = js::stringify(&Value::Object(out.clone()));
+            let enc = seal_device_payload(d.poll_token, REPLAY_KIND, d.poll_hash, next_seq, &replay_at, plain.as_bytes())?;
+            ctx.db.run(
+                "UPDATE device_flows SET exchange_enc = NULL, replay_enc = ?, replay_at = ?, enc_seq = ? WHERE poll_hash = ? AND done = 1",
+                params![enc, replay_at, next_seq, d.poll_hash],
+            )?;
+        }
         Ok(out)
     })
 }
@@ -707,4 +797,38 @@ pub fn mint_patron_bot_session(ctx: &Ctx, id: i64, login: &str, reason: &str, re
             "refresh_expires_at": tokens.refresh_expires_at,
         }))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_payload_seal_and_open_roundtrip_and_tamper_rejection() {
+        let poll_token = "shr_pt_test_token_0123456789abcdef";
+        let poll_hash = sha256(poll_token);
+        let bound_at = "2026-12-20T00:00:00.000Z";
+        let plaintext = br#"{"status":"ok","access_token":"shr_at_secret"}"#;
+
+        let sealed_1 = seal_device_payload(poll_token, REPLAY_KIND, &poll_hash, 1, bound_at, plaintext).unwrap();
+        assert!(sealed_1.starts_with("v1."));
+        assert!(!sealed_1.contains("shr_at_secret"));
+        assert_eq!(
+            open_device_payload(poll_token, REPLAY_KIND, &poll_hash, 1, bound_at, &sealed_1).as_deref(),
+            Some(plaintext.as_slice()),
+        );
+
+        // Distinct enc_seq produces distinct ciphertext.
+        let sealed_2 = seal_device_payload(poll_token, REPLAY_KIND, &poll_hash, 2, bound_at, plaintext).unwrap();
+        assert_ne!(sealed_1, sealed_2);
+
+        // Wrong poll_token, wrong kind, wrong enc_seq, wrong bound_at/AAD, and corrupt base64 all fail closed.
+        assert!(open_device_payload("shr_pt_wrong", REPLAY_KIND, &poll_hash, 1, bound_at, &sealed_1).is_none());
+        assert!(open_device_payload(poll_token, EXCHANGE_KIND, &poll_hash, 1, bound_at, &sealed_1).is_none());
+        assert!(open_device_payload(poll_token, REPLAY_KIND, &poll_hash, 2, bound_at, &sealed_1).is_none());
+        assert!(open_device_payload(poll_token, REPLAY_KIND, &poll_hash, 1, "2026-12-20T00:00:01.000Z", &sealed_1).is_none());
+        assert!(open_device_payload(poll_token, REPLAY_KIND, &poll_hash, 1, bound_at, &sealed_1[..sealed_1.len() - 4]).is_none());
+        assert!(open_device_payload(poll_token, REPLAY_KIND, &poll_hash, 1, bound_at, "v2.invalid").is_none());
+        assert!(open_device_payload(poll_token, REPLAY_KIND, &poll_hash, 1, bound_at, "v1.!!!not-base64!!!").is_none());
+    }
 }

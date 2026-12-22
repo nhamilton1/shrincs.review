@@ -28,6 +28,19 @@
 
   const plural = (n, word, many) => `${n} ${n === 1 ? word : (many || `${word}s`)}`;
 
+  function fmtUsd(v) {
+    return typeof v === "number" && Number.isFinite(v) ? `$${v.toFixed(2)}` : "$?";
+  }
+
+  function fmtCap(v) {
+    return typeof v === "number" && Number.isFinite(v) ? `$${v}` : "$?";
+  }
+
+  function serviceTrouble(svc) {
+    const cs = svc && Array.isArray(svc.components) ? svc.components : [];
+    return cs.some((c) => c && (c.state === "degraded" || c.state === "down"));
+  }
+
   function fmtDurationSeconds(sec) {
     if (!Number.isFinite(sec) || sec < 0) return "0s";
     const s = Math.floor(sec);
@@ -573,7 +586,7 @@
 
   // ---- Queue & Recent Events Renderers ---------------------------------------------------------------------
 
-  function renderQueues(container, queues) {
+  function renderQueues(container, queues, arCapped) {
     if (!container || !queues) return;
     const frag = document.createDocumentFragment();
     if (queues.task_window && queues.task_window.enabled) {
@@ -602,7 +615,8 @@
       title.textContent = `Auto-review workers (${ar.dispatched} of ${ar.max_in_flight} in flight)`;
       const sub = document.createElement("span");
       sub.className = "lv-kind-counts";
-      sub.textContent = `${ar.queued} queued · ${ar.done} done · ${ar.failed} failed`;
+      const capSuffix = arCapped ? ` · capped (${arCapped})` : "";
+      sub.textContent = `${ar.queued} queued · ${ar.done} done · ${ar.failed} failed${capSuffix}`;
       top.append(title, sub);
       box.append(top, makeProgressBarSvg(ar.dispatched, ar.max_in_flight, `Auto-review in flight ${ar.dispatched} of ${ar.max_in_flight}`));
       frag.append(box);
@@ -678,10 +692,14 @@
     if (!target) return;
     const att = data.stuck.summary.total_attention;
     const blk = data.stuck.summary.blocking_count;
+    const trouble = serviceTrouble(data.service);
+    const healthy = data.service.mode === "normal" && !trouble;
+    const badgeLabel = data.service.mode === "normal" ? (trouble ? "degraded" : "live") : data.service.mode;
+    const overloadPart = data.service.write_overload ? " · writes overloaded" : "";
     const triageWord = att === 0 ? "0 stuck" : blk > 0 ? `${plural(att, "item")} need triage (${blk} blocking)` : `${plural(att, "item")} need triage`;
     target.replaceChildren(
-      makeTag(data.service.mode === "normal" ? "live" : data.service.mode, data.service.mode === "normal" ? "good" : "bad", "Live API"),
-      ` uptime ${fmtDurationSeconds(data.service.uptime_seconds)} · ${Math.round(rttMs)} ms · `,
+      makeTag(badgeLabel, healthy ? "good" : "bad", "Live API"),
+      ` uptime ${fmtDurationSeconds(data.service.uptime_seconds)} · ${Math.round(rttMs)} ms${overloadPart} · `,
       `${plural(data.queues.tasks.active_leases, "active lease")} · ${data.throughput.windows["1h"].prs_merged} merged in 1h · `,
       att > 0 ? makeTag(triageWord, blk > 0 ? "bad" : "pending", "Triage") : triageWord,
       " · updated ",
@@ -735,16 +753,21 @@
     const st = data.stuck;
 
     // 1) Service & Uptime KPI
+    const trouble = serviceTrouble(svc);
+    const healthy = svc.mode === "normal" && !trouble;
     const kpiService = root.querySelector("[data-kpi='service']");
     if (kpiService) {
-      kpiService.setAttribute("data-alert", svc.mode === "normal" ? "clear" : "blocking");
+      kpiService.setAttribute("data-alert", healthy ? "clear" : "blocking");
       const modeHost = kpiService.querySelector("[data-kpi-tag]");
-      if (modeHost) modeHost.replaceChildren(makeTag(svc.mode, svc.mode === "normal" ? "good" : "bad", "Mode"));
+      const modeLabel = svc.mode === "normal" && trouble ? "degraded" : svc.mode;
+      if (modeHost) modeHost.replaceChildren(makeTag(modeLabel, healthy ? "good" : "bad", "Mode"));
     }
     setText("[data-live-uptime]", fmtDurationSeconds(svc.uptime_seconds), root);
+    const wo = svc.write_overload;
+    const woSuffix = wo ? ` · writes overloaded: ${wo.refusals_5m} refusals/5m, retry ${wo.retry_after}s` : "";
     setText(
       "[data-live-service-sub]",
-      `release ${svc.release} · protocol ${svc.protocol_version} · RSS ${svc.memory.rss_mb} MB (heap ${svc.memory.heap_used_mb} MB)`,
+      `release ${svc.release} · protocol ${svc.protocol_version} · RSS ${svc.memory.rss_mb} MB (heap ${svc.memory.heap_used_mb} MB)${woSuffix}`,
       root,
     );
 
@@ -805,11 +828,12 @@
     const exportPart = manifestInfo
       ? `export ${manifestInfo.chainOk ? "chain ok" : "chain mismatch"} (${fmtDurationSeconds(manifestInfo.ageSec)} old)`
       : `sync ${syncSha} (${syncAge})`;
-    const arBudget = data.throughput.budgets.auto_review;
-    const bugBudget = data.throughput.budgets.bug_reports_today;
+    const arBudget = data.throughput?.budgets?.auto_review || {};
+    const bugBudget = data.throughput?.budgets?.bug_reports_today || {};
+    const arCapSuffix = arBudget.capped ? ` (${arBudget.capped})` : "";
     setText(
       "[data-live-sync-sub]",
-      `sync ${syncSha} (${syncAge}) · ${exportPart} · AI $${arBudget.day_usd.toFixed(2)}/$${arBudget.day_cap_usd} · bugs ${bugBudget.new_issues}/${bugBudget.new_issue_cap}`,
+      `sync ${syncSha} (${syncAge}) · ${exportPart} · AI ${fmtUsd(arBudget.day_usd)}/${fmtCap(arBudget.day_cap_usd)}${arCapSuffix} · bugs ${bugBudget.new_issues ?? 0}/${bugBudget.new_issue_cap ?? "?"}`,
       root,
     );
     const syncTag = root.querySelector("[data-kpi='sync'] [data-kpi-tag]");
@@ -870,7 +894,7 @@
     renderBucketsChart(root.querySelector("[data-chart='deliveries']"), data.throughput.buckets_5m, "deliveries", "auto_reviews", "Webhook deliveries and auto-reviews");
 
     // Render Queues & Live Events
-    renderQueues(root.querySelector("[data-live-queues]"), q);
+    renderQueues(root.querySelector("[data-live-queues]"), q, arBudget.capped);
     renderRecentEvents(root.querySelector("[data-live-events]"), data.recent_events);
   }
 

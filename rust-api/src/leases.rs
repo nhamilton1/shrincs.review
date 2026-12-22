@@ -41,7 +41,7 @@ use regex::Regex;
 use rusqlite::params;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
-use std::{cell::OnceCell, collections::{HashMap, HashSet}, path::{Component, Path, PathBuf}, sync::{Arc, LazyLock}};
+use std::{cell::OnceCell, collections::{HashMap, HashSet}, path::{Component, Path, PathBuf}, sync::{Arc, LazyLock, Weak}};
 
 crate::row! {
     /// Stored lease, before projecting the agent JSON and related records for the public API.
@@ -2747,20 +2747,20 @@ fn packet_subject(ctx: &Ctx, t: &TaskRow, id: Option<&str>, independent: bool, b
 }
 
 /// The atlas of the last work packet, kept while the content and the designations stay the same.
-type LeaseAtlas = Mutex<Option<(Arc<RepoContent>, String, (Arc<KnowledgeAtlas>, String))>>;
+type LeaseAtlas = Mutex<Option<(Weak<RepoContent>, String, (Arc<KnowledgeAtlas>, String))>>;
 
 /// The atlas, and when it was built.
 fn lease_atlas(ctx: &Ctx) -> Res<Option<(Arc<KnowledgeAtlas>, String)>> {
     let Some(repo) = &ctx.repo else { return Ok(None) };
     let fingerprint = designations_fingerprint(ctx)?;
     let cache = ctx.app.state.get(LeaseAtlas::default);
-    if let Some((r, f, atlas)) = &*cache.lock() && Arc::ptr_eq(r, repo) && *f == fingerprint {
+    if let Some((r, f, atlas)) = &*cache.lock() && r.upgrade().is_some_and(|r| Arc::ptr_eq(&r, repo)) && *f == fingerprint {
         return Ok(Some(atlas.clone()));
     }
     let dctx = memoized_reads(derive_ctx(ctx, ctx.repo.as_ref())?);
     let built = build_knowledge_atlas(repo, BuildAtlasOptions { policy: Some(ctx.policy.clone()), dctx: Some(&dctx), ..Default::default() })?;
     let atlas = (Arc::new(built), ctx.now_iso());
-    *cache.lock() = Some((repo.clone(), fingerprint, atlas.clone()));
+    let _old = cache.lock().replace((Arc::downgrade(repo), fingerprint, atlas.clone()));
     Ok(Some(atlas))
 }
 
@@ -2769,7 +2769,7 @@ pub fn lease_atlas_ready(ctx: &Ctx) -> Res<bool> {
     let Some(repo) = &ctx.repo else { return Ok(true) };
     let (fingerprint, cache) = (designations_fingerprint(ctx)?, ctx.app.state.get(LeaseAtlas::default));
     let kept = cache.lock();
-    Ok(kept.as_ref().is_some_and(|(r, f, _)| Arc::ptr_eq(r, repo) && *f == fingerprint))
+    Ok(kept.as_ref().is_some_and(|(r, f, _)| r.upgrade().is_some_and(|r| Arc::ptr_eq(&r, repo)) && *f == fingerprint))
 }
 pub fn prepare_lease_atlas(ctx: &Ctx) -> Res<Option<Arc<KnowledgeAtlas>>> {
     Ok(lease_atlas(ctx)?.map(|a| a.0))
@@ -3366,6 +3366,8 @@ fn sweep_rows(ctx: &Ctx, now: Ms, request_id: &str) -> Res<Swept> {
     ctx.db.run("DELETE FROM deliveries WHERE at < ?", [iso(now - DAY)])?;
     ctx.db.run("DELETE FROM signin_addresses WHERE at < ?", [iso(now - 30 * DAY)])?;
     ctx.db.run("DELETE FROM device_flows WHERE expires_at < ?", [iso(now - HOUR)])?;
+    ctx.db.run("UPDATE device_flows SET replay_enc = NULL WHERE replay_enc IS NOT NULL AND replay_at IS NOT NULL AND replay_at < ?", [iso(now - crate::auth::DEVICE_REPLAY_MS)])?;
+    ctx.db.run("UPDATE device_flows SET exchange_enc = NULL WHERE exchange_enc IS NOT NULL AND expires_at < ?", [&now_iso])?;
     ctx.db.run("DELETE FROM meta WHERE key LIKE 'outage_grace:%' AND value < ?", [&idempotency])?;
     evict_expired_reservations(ctx, &now_iso)?;
     ctx.db.run("DELETE FROM lease_reservations WHERE state != 'pending' AND COALESCE(ended_at, expires_at) < ?", [&idempotency])?;

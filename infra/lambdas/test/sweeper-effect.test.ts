@@ -18,7 +18,7 @@ import { BaseBranchMissingError, BudgetExhaustedError, GitHubClient, GitHubError
 import type { FetchLike } from "../lib/ports.ts";
 import { extractTarGz } from "../lib/tar.ts";
 import { writeTar } from "../result-collector/result.ts";
-import { isTrustedMaintainerPull } from "../sweeper/handler.ts";
+import { MIN_REMAINING_MS, isTrustedMaintainerPull } from "../sweeper/handler.ts";
 import {
   DEFAULT_LAMBDA_DEADLINE_MS,
   cleanupLeakedScratchDirs,
@@ -830,11 +830,12 @@ describe("makeSweeperHandlerEffect (TestClock & orchestration)", () => {
     });
 
     await runWithTestClock(Effect.gen(function* () {
+      expect(DEFAULT_LAMBDA_DEADLINE_MS).toBe(600_000);
       yield* TestClock.setTime(Date.parse("2026-12-14T10:00:00Z"));
       const fiber = yield* Effect.forkChild(handle());
       yield* readingState.await;
-      // Advance virtual clock past 820s (remaining < 20_000 ms safety margin) with no LambdaContext.
-      yield* TestClock.adjust(DEFAULT_LAMBDA_DEADLINE_MS - 19_999);
+      // Advance virtual clock past fallback deadline minus MIN_REMAINING_MS with no LambdaContext.
+      yield* TestClock.adjust(DEFAULT_LAMBDA_DEADLINE_MS - (MIN_REMAINING_MS - 1));
       releaseState();
 
       const r1 = yield* Fiber.join(fiber);
@@ -842,7 +843,7 @@ describe("makeSweeperHandlerEffect (TestClock & orchestration)", () => {
       expect(pullCalls).toHaveLength(0);
 
       // Context.getRemainingTimeInMillis takes precedence when provided.
-      const r2 = yield* handle(undefined, { getRemainingTimeInMillis: () => 19_999 });
+      const r2 = yield* handle(undefined, { getRemainingTimeInMillis: () => MIN_REMAINING_MS - 1 });
       expect(r2).toMatchObject({ done: false, calls: 0, phase: "prs" });
       expect(pullCalls).toHaveLength(0);
 

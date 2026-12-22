@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { bundle, emptyRepo, findingData, policy } from "../../../checker/test/fixtures.ts";
-import { MAX_CHECK_RUN_PAGES, PR_READ_CONCURRENCY, Sweeper, diffLabels, isTrustedMaintainerPull, makeHandler, protectedLabel, type SweepPullMetadata } from "../sweeper/handler.ts";
+import { LOAD_MAIN_RESERVE_MS, MAX_CHECK_RUN_PAGES, MIN_REMAINING_MS, PR_READ_CONCURRENCY, Sweeper, diffLabels, isTrustedMaintainerPull, makeHandler, protectedLabel, type SweepPullMetadata } from "../sweeper/handler.ts";
 import { REQUIRED_ENV, configFromEnv } from "../sweeper/main.ts";
 import type { SweepCheckRun, SweepDiscussion, SweepPull, SweeperDeps } from "../sweeper/ports.ts";
 import { Clock } from "./dispatcher-fakes.ts";
@@ -247,7 +247,7 @@ describe("sweeper", () => {
     const { deps, w, state, calls } = setup({ discussions: [], pulls: [
       pull(1, "p/first", [], { checks: [gate(1, "failure", 8, now)] }),
     ] });
-    deps.timeLeftMs = () => w.pulls[0]!.labels.length ? 19_999 : 20_000;
+    deps.timeLeftMs = () => w.pulls[0]!.labels.length ? MIN_REMAINING_MS - 1 : MIN_REMAINING_MS + LOAD_MAIN_RESERVE_MS;
     expect(await new Sweeper(deps).run()).toMatchObject({ done: false, calls: 5, relabelled: 1, closed: [] });
     expect(state()).toMatchObject({ phase: "prs", cursor: "1" });
     expect(w.pulls[0]!.closed).toBeUndefined();
@@ -262,6 +262,49 @@ describe("sweeper", () => {
     deps.timeLeftMs = () => 5_000;
     const r = await makeHandler(deps)();
     expect(r).toMatchObject({ done: false, calls: 0 });
+  });
+
+  it("skips loadMain when remaining time is below MIN_REMAINING_MS + LOAD_MAIN_RESERVE_MS", async () => {
+    const { deps, calls, state } = setup({ discussions: [], pulls: [pull(1, "r/REV-000001")] });
+    deps.timeLeftMs = () => MIN_REMAINING_MS + LOAD_MAIN_RESERVE_MS - 1;
+    const r = await new Sweeper(deps).run();
+    expect(r).toMatchObject({ phase: "discussions", done: false, calls: 0 });
+    expect(calls.loads).toBe(0);
+    expect(state()).toMatchObject({ phase: "discussions" });
+  });
+
+  it("skips starting a readOne chunk wave once remaining time drops below MIN_REMAINING_MS and preserves cursor", async () => {
+    const pulls = Array.from({ length: 6 }, (_, i) => pull(i + 1, `r/REV-${String(i + 1).padStart(6, "0")}`));
+    const { deps, state } = setup({ discussions: [], pulls }, { pageSize: 6 });
+    let savedCheckpoint = JSON.stringify({ version: 1, day: "2026-12-10", phase: "prs", cursor: "3", conflict_since: {} });
+    deps.state = {
+      getObject: async () => savedCheckpoint,
+      putObject: async (body) => void (savedCheckpoint = body),
+    };
+    let listedPulls = false;
+    let checkRunCalls = 0;
+    let getPullCalls = 0;
+    deps.github.listPulls = async () => {
+      listedPulls = true;
+      return pulls;
+    };
+    deps.github.listCheckRunsForRef = async () => {
+      checkRunCalls++;
+      return [];
+    };
+    deps.github.getPull = async () => {
+      getPullCalls++;
+      return { mergeable: true, mergeable_state: "clean" };
+    };
+    // Enough time for listPulls, then inside MIN_REMAINING_MS before the chunk wave starts.
+    deps.timeLeftMs = () => (listedPulls ? MIN_REMAINING_MS - 1 : MIN_REMAINING_MS);
+
+    const r = await new Sweeper(deps).run();
+    expect(r).toMatchObject({ phase: "prs", done: false, calls: 1 });
+    expect(checkRunCalls).toBe(0);
+    expect(getPullCalls).toBe(0);
+    expect(JSON.parse(savedCheckpoint)).toMatchObject({ phase: "prs", cursor: "3" });
+    expect(state()).toBeUndefined();
   });
 
   it("main parses configuration", async () => {

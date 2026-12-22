@@ -1,10 +1,16 @@
-// Effect-level tests for lib/aws/dynamodb.ts, lib/aws/sqs.ts, and lib/aws/ec2.ts:
+// Effect-level tests for lib/aws/{cloudfront,dynamodb,sqs,ec2}.ts:
 // pure AWS error classification, Schema.TaggedError classes, Effect.fn operations,
 // and Promise adapter error identity preservation (===).
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { describe, expect, it } from "vitest";
+import {
+  classifyCloudFrontError,
+  CloudFrontCdn,
+  CloudFrontOperationError,
+  makeCloudFrontCdnEffect,
+} from "../lib/aws/cloudfront.ts";
 import {
   classifyDynamoDbError,
   DynamoDbOperationError,
@@ -381,5 +387,106 @@ describe("Ec2Compute Effect-first API", () => {
     await expect(ec2.runInstance({ launchTemplate: { id: "lt-cap" }, tags: {} })).rejects.toBe(capErr);
     await expect(ec2.terminate(["i-missing"])).rejects.toBe(notFoundErr);
     await expect(ec2.describe({ ids: ["i-unauth"] })).rejects.toBe(unauthErr);
+  });
+});
+
+describe("classifyCloudFrontError", () => {
+  it("classifies CloudFront SDK errors by Code, name, and HTTP status", () => {
+    expect(classifyCloudFrontError(svcErr("TooManyInvalidationsInProgress", 400))).toBe("too_many_invalidations_in_progress");
+    expect(classifyCloudFrontError(svcErr("CloudFrontServiceException", 400, { Code: "TooManyInvalidationsInProgress" }))).toBe("too_many_invalidations_in_progress");
+    expect(classifyCloudFrontError(svcErr("com.amazonaws.cloudfront#TooManyInvalidationsInProgress", 400))).toBe("too_many_invalidations_in_progress");
+    expect(classifyCloudFrontError(svcErr("BatchTooLarge", 400))).toBe("batch_too_large");
+    expect(classifyCloudFrontError(svcErr("AccessDenied", 403))).toBe("access_denied");
+    expect(classifyCloudFrontError(svcErr("AccessDeniedException", 403))).toBe("access_denied");
+    expect(classifyCloudFrontError(svcErr("Other", 403))).toBe("access_denied");
+    expect(classifyCloudFrontError(svcErr("InvalidArgument", 400))).toBe("invalid_request");
+    expect(classifyCloudFrontError(svcErr("InconsistentQuantities", 400))).toBe("invalid_request");
+    expect(classifyCloudFrontError(svcErr("InternalError", 500))).toBe("unknown");
+    expect(classifyCloudFrontError(null)).toBe("unknown");
+    expect(classifyCloudFrontError("plain-string")).toBe("unknown");
+  });
+});
+
+describe("CloudFrontCdn Effect-first API", () => {
+  it("validates paths locally, sends CreateInvalidationCommand, classifies SDK errors, and preserves Promise error identity", async () => {
+    const quotaErr = svcErr("TooManyInvalidationsInProgress", 400);
+    const batchErr = svcErr("BatchTooLarge", 400);
+    const deniedErr = svcErr("AccessDenied", 403);
+
+    const c = sdk((name, input) => {
+      if (name === "CreateInvalidationCommand") {
+        if (input.DistributionId === "E-QUOTA") throw quotaErr;
+        if (input.DistributionId === "E-BATCH") throw batchErr;
+        if (input.DistributionId === "E-DENIED") throw deniedErr;
+        return { Invalidation: { Id: "I-42" } };
+      }
+      return {};
+    });
+
+    const cdn = new CloudFrontCdn(c);
+    const ops = makeCloudFrontCdnEffect(c);
+
+    // Happy path with explicit CallerReference and default UUID CallerReference.
+    expect(await Effect.runPromise(ops.invalidateEffect("E-OK", ["/index.html", "/about/*"], "ref-1"))).toBe("I-42");
+    expect(c.seen[0]).toEqual({
+      name: "CreateInvalidationCommand",
+      input: {
+        DistributionId: "E-OK",
+        InvalidationBatch: {
+          CallerReference: "ref-1",
+          Paths: { Quantity: 2, Items: ["/index.html", "/about/*"] },
+        },
+      },
+    });
+    expect(await Effect.runPromise(ops.invalidateEffect("E-OK", ["/"]))).toBe("I-42");
+    expect(typeof c.seen[1]!.input.InvalidationBatch.CallerReference).toBe("string");
+    expect(c.seen[1]!.input.InvalidationBatch.CallerReference.length).toBeGreaterThan(0);
+
+    // Local validation failures -> kind: "invalid_request" with exact Promise error messages.
+    const emptyExit = await Effect.runPromiseExit(ops.invalidateEffect("E-OK", []));
+    const emptyErr = extractFailure(emptyExit);
+    expect(emptyErr).toBeInstanceOf(CloudFrontOperationError);
+    expect(emptyErr._tag).toBe("Lambda.CloudFrontOperationError");
+    expect(emptyErr.operation).toBe("CloudFrontCdn.invalidate");
+    expect(emptyErr.distributionId).toBe("E-OK");
+    expect(emptyErr.kind).toBe("invalid_request");
+    expect((emptyErr.cause as Error).message).toBe("cloudfront: no paths");
+    await expect(cdn.invalidate("E-OK", [])).rejects.toThrow("cloudfront: no paths");
+
+    const badPathExit = await Effect.runPromiseExit(ops.invalidateEffect("E-OK", ["index.html"]));
+    const badPathErr = extractFailure(badPathExit);
+    expect(badPathErr).toBeInstanceOf(CloudFrontOperationError);
+    expect(badPathErr.kind).toBe("invalid_request");
+    expect((badPathErr.cause as Error).message).toBe('cloudfront: path must start with / ("index.html")');
+    await expect(cdn.invalidate("E-OK", ["index.html"])).rejects.toThrow('cloudfront: path must start with / ("index.html")');
+
+    // SDK error classification and exact cause preservation.
+    const quotaExit = await Effect.runPromiseExit(cdn.invalidateEffect("E-QUOTA", ["/index.html"], "ref-q"));
+    const quotaTyped = extractFailure(quotaExit);
+    expect(quotaTyped).toBeInstanceOf(CloudFrontOperationError);
+    expect(quotaTyped._tag).toBe("Lambda.CloudFrontOperationError");
+    expect(quotaTyped.operation).toBe("CloudFrontCdn.invalidate");
+    expect(quotaTyped.distributionId).toBe("E-QUOTA");
+    expect(quotaTyped.kind).toBe("too_many_invalidations_in_progress");
+    expect(quotaTyped.status).toBe(400);
+    expect(quotaTyped.cause).toBe(quotaErr);
+
+    const batchExit = await Effect.runPromiseExit(cdn.invalidateEffect("E-BATCH", ["/index.html"], "ref-b"));
+    const batchTyped = extractFailure(batchExit);
+    expect(batchTyped.kind).toBe("batch_too_large");
+    expect(batchTyped.cause).toBe(batchErr);
+
+    // Effect.catchTag recovery.
+    const recovered = await Effect.runPromise(
+      cdn.invalidateEffect("E-DENIED", ["/index.html"], "ref-d").pipe(
+        Effect.catchTag("Lambda.CloudFrontOperationError", (err) => Effect.succeed(`caught:${err.kind}`)),
+      ),
+    );
+    expect(recovered).toBe("caught:access_denied");
+
+    // Promise adapter unwraps error.cause preserving exact identity (===).
+    await expect(cdn.invalidate("E-QUOTA", ["/index.html"], "ref-q")).rejects.toBe(quotaErr);
+    await expect(cdn.invalidate("E-BATCH", ["/index.html"], "ref-b")).rejects.toBe(batchErr);
+    await expect(cdn.invalidate("E-DENIED", ["/index.html"], "ref-d")).rejects.toBe(deniedErr);
   });
 });

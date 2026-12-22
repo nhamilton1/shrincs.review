@@ -133,3 +133,39 @@ variable "backups_bucket_name" {
   type        = string
   default     = null
 }
+
+variable "api_instance_id" {
+  description = "EC2 instance ID of the API host (CPU and instance status-check alarms)."
+  type        = string
+  default     = ""
+}
+
+variable "api_volume_id" {
+  description = "Root EBS volume ID of the API host (queue-length saturation alarm)."
+  type        = string
+  default     = ""
+}
+
+variable "site_503_error_rate_threshold" {
+  description = "CloudFront site distribution 503ErrorRate alarm threshold (percent)."
+  type        = number
+  default     = 1
+}
+
+variable "site_504_error_rate_threshold" {
+  description = "CloudFront site distribution 504ErrorRate alarm threshold (percent)."
+  type        = number
+  default     = 1
+}
+
+variable "api_cpu_threshold_percent" {
+  description = "Sustained API host CPUUtilization alarm threshold (percent)."
+  type        = number
+  default     = 85
+}
+
+variable "ebs_queue_length_threshold" {
+  description = "Sustained API root EBS VolumeQueueLength alarm threshold."
+  type        = number
+  default     = 5
+}

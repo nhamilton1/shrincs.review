@@ -1,20 +1,21 @@
 //! Device sign-in retries one transient viewer read after approval and never repeats the exchange (#51181, #52313).
 //! The fake GitHub runs in process: no HTTP requests and no real credentials.
 mod common;
-use common::{Clock, NOW, checkout, fixture};
+use common::{Clock, NOW, Temp, checkout, fixture};
 use serde_json::{Value, json};
 use shrincs_api::{
     audit::all_audit,
-    auth,
+    auth::{self, DEVICE_REPLAY_MS},
     checker::loader,
     context::{ApiConfig, ApiSecrets, App, CallError, Content, Ctx, DiskLoader, Flags, Outbound},
     db::{Db, Shared, open_db},
     github::transient_viewer_failure,
-    util::{ApiError, Category, DAY, Error, iso},
+    util::{ApiError, Category, DAY, Error, MIN, iso},
 };
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, atomic::AtomicI64},
+    path::Path,
+    sync::{Arc, Mutex, atomic::{AtomicI64, Ordering}},
 };
 
 const GITHUB_TOKEN: &str = "gho_test_token_not_real";
@@ -124,10 +125,18 @@ fn approved() -> Result<Value, ApiError> {
 struct Env {
     app: Arc<App>,
     db: Shared,
+    clock: Arc<AtomicI64>,
 }
 
 impl Env {
     fn new(gh: Arc<FakeGitHub>) -> Env {
+        let clock = Arc::new(AtomicI64::new(NOW));
+        Self::with_db(gh, open_db(None).unwrap(), clock)
+    }
+    fn open(gh: Arc<FakeGitHub>, path: &Path, clock: Arc<AtomicI64>) -> Env {
+        Self::with_db(gh, open_db(Some(path)).unwrap(), clock)
+    }
+    fn with_db(gh: Arc<FakeGitHub>, db: Shared, clock: Arc<AtomicI64>) -> Env {
         let root = fixture();
         let repo = Arc::new(loader::load_repo(&root).unwrap());
         let content = Content {
@@ -137,7 +146,7 @@ impl Env {
             repo_root: root.to_str().unwrap().into(),
         };
         let app = Arc::new(App::new(
-            Box::new(Clock(Arc::new(AtomicI64::new(NOW)))),
+            Box::new(Clock(clock.clone())),
             Box::new(GitHubOutbound(gh)),
             Box::new(DiskLoader),
             ApiConfig::default(),
@@ -145,13 +154,13 @@ impl Env {
             Flags::default(),
             content,
         ));
-        Env {
-            app,
-            db: open_db(None).unwrap(),
-        }
+        Env { app, db, clock }
     }
     fn ctx(&self) -> Ctx {
         self.app.ctx(Db::hold(&self.db))
+    }
+    fn pass(&self, ms: i64) {
+        self.clock.fetch_add(ms, Ordering::SeqCst);
     }
 }
 
@@ -229,8 +238,10 @@ fn approved_device_sign_in_retries_a_transient_viewer_read_without_repeating_the
 
         assert_eq!(flow_state(&ctx), (1, String::new()), "{reason}");
         assert_eq!(session_count(&ctx), 1, "{reason}");
-        let replay = auth::device_poll(&ctx, &poll, "poll-replay").unwrap();
-        assert_eq!(replay, result, "{reason}");
+        for attempt in 1..=3 {
+            let replay = auth::device_poll(&ctx, &poll, &format!("poll-replay-{attempt}")).unwrap();
+            assert_eq!(replay, result, "{reason} replay #{attempt}");
+        }
         assert_eq!(
             gh.calls_to("pollDeviceFlow").len(),
             1,
@@ -402,4 +413,120 @@ fn only_retryable_graphql_failures_are_transient() {
             "{category:?} {reason}"
         );
     }
+}
+
+#[test]
+fn device_poll_replay_survives_restart_and_expires_after_window() {
+    let tmp = Temp::new();
+    let db_path = tmp.join("api.sqlite");
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let gh1 = FakeGitHub::new();
+    gh1.queue_poll([approved()]);
+    gh1.queue_viewer([Ok(viewer(PERSON, LOGIN))]);
+
+    let (poll, first) = {
+        let env = Env::open(gh1.clone(), &db_path, clock.clone());
+        let ctx = env.ctx();
+        let poll = start_device_poll(&ctx);
+        let first = auth::device_poll(&ctx, &poll, "poll-1").unwrap();
+        assert_eq!(first["status"], json!("ok"));
+        (poll, first)
+    };
+
+    // Simulate API restart with a fresh App on the same SQLite DB, past the old 60 s window but within DEVICE_REPLAY_MS.
+    clock.fetch_add(2 * MIN, Ordering::SeqCst);
+    let gh2 = FakeGitHub::new();
+    let env2 = Env::open(gh2.clone(), &db_path, clock.clone());
+    let ctx2 = env2.ctx();
+    let replayed_1 = auth::device_poll(&ctx2, &poll, "poll-replay-1").unwrap();
+    let replayed_2 = auth::device_poll(&ctx2, &poll, "poll-replay-2").unwrap();
+    assert_eq!(replayed_1, first);
+    assert_eq!(replayed_2, first);
+    assert!(gh2.calls_to("pollDeviceFlow").is_empty());
+    assert!(gh2.calls_to("fetchViewer").is_empty());
+
+    // Advance past DEVICE_REPLAY_MS: replay expires, clears replay_enc, and refuses cleanly.
+    env2.pass(DEVICE_REPLAY_MS);
+    let err = api_error(auth::device_poll(&ctx2, &poll, "poll-expired").unwrap_err());
+    assert_eq!((err.category, err.reason.as_deref()), (Category::InvalidInput, Some("poll-token-already-exchanged")));
+    let remaining: Option<String> = ctx2.db.get("SELECT replay_enc FROM device_flows", []).unwrap().flatten();
+    assert!(remaining.is_none(), "expired replay_enc must be cleared");
+}
+
+#[test]
+fn device_poll_replay_refuses_after_revoke_or_refresh_rotation() {
+    // 1. Revoke invalidates durable replay and clears replay_enc.
+    {
+        let gh = FakeGitHub::new();
+        gh.queue_poll([approved()]);
+        gh.queue_viewer([Ok(viewer(PERSON, LOGIN))]);
+        let env = Env::new(gh);
+        let ctx = env.ctx();
+        let poll = start_device_poll(&ctx);
+        let res = auth::device_poll(&ctx, &poll, "poll-1").unwrap();
+        let sid = res["session_id"].as_str().unwrap();
+        auth::revoke_session(&ctx, PERSON, sid, "revoke").unwrap();
+        let err = api_error(auth::device_poll(&ctx, &poll, "poll-after-revoke").unwrap_err());
+        assert_eq!((err.category, err.reason.as_deref()), (Category::InvalidInput, Some("poll-token-already-exchanged")));
+        let enc: Option<String> = ctx.db.get("SELECT replay_enc FROM device_flows", []).unwrap().flatten();
+        assert!(enc.is_none());
+    }
+
+    // 2. Refresh rotation invalidates durable replay and clears replay_enc.
+    {
+        let gh = FakeGitHub::new();
+        gh.queue_poll([approved()]);
+        gh.queue_viewer([Ok(viewer(PERSON, LOGIN))]);
+        let env = Env::new(gh);
+        let ctx = env.ctx();
+        let poll = start_device_poll(&ctx);
+        let res = auth::device_poll(&ctx, &poll, "poll-1").unwrap();
+        let rt = res["refresh_token"].as_str().unwrap();
+        auth::refresh_session(&ctx, rt, "refresh").unwrap();
+        let err = api_error(auth::device_poll(&ctx, &poll, "poll-after-refresh").unwrap_err());
+        assert_eq!((err.category, err.reason.as_deref()), (Category::InvalidInput, Some("poll-token-already-exchanged")));
+        let enc: Option<String> = ctx.db.get("SELECT replay_enc FROM device_flows", []).unwrap().flatten();
+        assert!(enc.is_none());
+    }
+}
+
+#[test]
+fn device_poll_recovers_from_transient_viewer_503_across_restart() {
+    let tmp = Temp::new();
+    let db_path = tmp.join("api.sqlite");
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let gh1 = FakeGitHub::new();
+    gh1.queue_poll([approved()]);
+    gh1.queue_viewer([
+        unavailable("github-graphql-503"),
+        unavailable("github-graphql-503"),
+    ]);
+
+    let poll = {
+        let env = Env::open(gh1.clone(), &db_path, clock.clone());
+        let ctx = env.ctx();
+        let poll = start_device_poll(&ctx);
+        let err = api_error(auth::device_poll(&ctx, &poll, "poll-1").unwrap_err());
+        assert_eq!((err.category, err.reason.as_deref()), (Category::Unavailable, Some("github-graphql-503")));
+        assert_eq!(gh1.calls_to("pollDeviceFlow").len(), 1);
+        let enc: Option<String> = ctx.db.get("SELECT exchange_enc FROM device_flows", []).unwrap().flatten();
+        let enc = enc.expect("sealed exchange_enc must be persisted on transient 503");
+        assert!(enc.starts_with("v1."));
+        assert!(!enc.contains(GITHUB_TOKEN), "raw GitHub token must never appear in exchange_enc");
+        assert!(!enc.contains(&poll), "raw poll token must never appear in exchange_enc");
+        poll
+    };
+
+    // Fresh App on the same DB completes sign-in without calling pollDeviceFlow again.
+    let gh2 = FakeGitHub::new();
+    gh2.queue_viewer([Ok(viewer(PERSON, LOGIN))]);
+    let env2 = Env::open(gh2.clone(), &db_path, clock);
+    let ctx2 = env2.ctx();
+    let completed = auth::device_poll(&ctx2, &poll, "poll-after-restart").unwrap();
+    assert_eq!(completed["status"], json!("ok"));
+    assert_eq!(completed["person"], json!({ "id": PERSON, "login": LOGIN }));
+    assert!(gh2.calls_to("pollDeviceFlow").is_empty(), "restart recovery must not re-call pollDeviceFlow");
+    assert_eq!(gh2.calls_to("fetchViewer").len(), 1);
+    let exchange_after: Option<String> = ctx2.db.get("SELECT exchange_enc FROM device_flows", []).unwrap().flatten();
+    assert!(exchange_after.is_none(), "exchange_enc must be cleared on completion");
 }

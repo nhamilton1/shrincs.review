@@ -72,6 +72,26 @@ variable "root_volume_gib" {
   default     = 128
 }
 
+variable "root_volume_iops" {
+  description = "Provisioned gp3 IOPS for the API host root volume (default 6000; 3000 baseline saturated under SQLite + Litestream + 15-min VACUUM INTO snapshots)."
+  type        = number
+  default     = 6000
+  validation {
+    condition     = var.root_volume_iops >= 3000 && var.root_volume_iops <= 16000
+    error_message = "root_volume_iops must be between 3000 and 16000 for gp3."
+  }
+}
+
+variable "root_volume_throughput" {
+  description = "Provisioned gp3 throughput in MiB/s for the API host root volume (default 250)."
+  type        = number
+  default     = 250
+  validation {
+    condition     = var.root_volume_throughput >= 125 && var.root_volume_throughput <= 1000
+    error_message = "root_volume_throughput must be between 125 and 1000 MiB/s for gp3."
+  }
+}
+
 variable "api_port" {
   description = "Port the API listens on; CloudFront reaches it over HTTP inside the VPC."
   type        = number

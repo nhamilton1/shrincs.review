@@ -132,6 +132,11 @@ pub fn hmac_hex(key: &str, s: impl js::Utf8) -> String {
     mac.update(&s.utf8());
     hex(&mac.finalize().into_bytes())
 }
+pub fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+    mac.update(data);
+    mac.finalize().into_bytes().into()
+}
 pub fn base64url(b: &[u8]) -> String {
     base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, b)
 }

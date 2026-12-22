@@ -10,9 +10,10 @@
 //! numbers of all open pull requests, or null. `GitHubPullReader` at the end is the client behind it.
 use crate::{
     http_client::{Base, Fault, Http, read_json, send, within}, issuefiler::ReadCredential,
-    audit::{AuditInput, append_audit}, context::{CallError, Ctx}, graveyard_mission::restore_misalignment_slots_for_closed_prs, internal::release_fulfilled_leases_for_closed_prs, js, leases::{has_active_lease_room, lease_row, review_release_cooldown, void_foreign_submissions}, ops::handle_event,
+    audit::{AuditInput, append_audit}, context::{App, CallError, Ctx}, graveyard_mission::restore_misalignment_slots_for_closed_prs, internal::release_fulfilled_leases_for_closed_prs, js, leases::{has_active_lease_room, lease_row, review_release_cooldown, void_foreign_submissions}, ops::handle_event,
     util::{Error, MIN, Ms, Object, Res, iso},
 };
+use parking_lot::Mutex;
 use rusqlite::params;
 use serde_json::{Value, json};
 use reqwest::{Method, Response, header};
@@ -27,6 +28,24 @@ pub struct PullState {
     pub merged_at: Option<String>,
     pub author_id: Option<i64>,
     pub head_sha: Option<String>,
+}
+
+/// Fresh open-PR count observed from GitHub's `openPullNumbers` listing, used by `/status` and `/status/live`
+/// while recent (<= 15 min) so drifted local `prs` rows do not inflate `open_prs`.
+#[derive(Default)]
+struct OpenPullMemo(Mutex<Option<(Ms, usize)>>);
+
+pub(crate) fn observed_open_prs(app: &App) -> Option<(Ms, usize)> {
+    app.state.peek::<OpenPullMemo>().and_then(|m| *m.0.lock())
+}
+
+pub(crate) fn open_prs_count(ctx: &Ctx) -> Res<i64> {
+    if let Some((at, count)) = observed_open_prs(&ctx.app)
+        && (0..=15 * MIN).contains(&(ctx.now() - at))
+    {
+        return Ok(count as i64);
+    }
+    ctx.db.count("SELECT COUNT(*) AS n FROM prs WHERE state = 'open'", [])
 }
 
 /// Pull requests looked up individually per pass when no bulk open-PR set rules them out.
@@ -356,6 +375,7 @@ pub fn reconcile_prs(ctx: &Ctx, checked: &mut CheckedAt, stopped: &dyn Fn() -> b
         }
         if let Some(open) = open {
             let now = ctx.now();
+            *ctx.app.state.get(OpenPullMemo::default).0.lock() = Some((now, open.len()));
             let (still_open, rest): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|c| !c.orphan && !c.failing && open.contains(&c.pr));
             checked.extend(still_open.into_iter().map(|c| (c.pr, now)));
             candidates = rest;

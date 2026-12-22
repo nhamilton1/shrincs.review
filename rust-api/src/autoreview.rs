@@ -33,7 +33,7 @@ use regex::Regex;
 use rusqlite::{params, types::Value as Sql};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
-use std::{collections::{BTreeSet, HashMap, HashSet}, sync::{Arc, LazyLock}};
+use std::{collections::{BTreeSet, HashMap, HashSet}, sync::{Arc, LazyLock, Weak}};
 
 /// Hard billing caps aligned under the $1,000/month Bedrock budget (leaving a $200/month buffer): $2 per item,
 /// $30 a day and $800 a month. `AUTO_REVIEW_ITEM_CAP_USD`, `AUTO_REVIEW_DAILY_CAP_USD` and
@@ -460,6 +460,41 @@ pub fn limits(ctx: &Ctx) -> Value {
         .unwrap_or_else(|| json!({ "perItemUsd": js::num(PER_ITEM_USD), "perDayUsd": js::num(PER_DAY_USD), "perMonthUsd": js::num(PER_MONTH_USD) }))
 }
 
+/// Validated auto-review budget limits in USD; non-numeric / `null` overrides fall back to defaults instead of `$0`.
+#[derive(Clone, Copy, Debug)]
+pub struct ResolvedLimits {
+    pub per_item_usd: f64,
+    pub per_day_usd: f64,
+    pub per_month_usd: f64,
+}
+
+fn finite_num(v: Option<&Value>, allow_zero: bool, default: f64) -> f64 {
+    match v {
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(f) if f.is_finite() && (if allow_zero { f >= 0.0 } else { f > 0.0 }) => f,
+            _ => default,
+        },
+        _ => default,
+    }
+}
+
+pub fn limits_resolved(ctx: &Ctx) -> ResolvedLimits {
+    let l = limits(ctx);
+    ResolvedLimits {
+        per_item_usd: finite_num(l.get("perItemUsd"), false, PER_ITEM_USD),
+        per_day_usd: finite_num(l.get("perDayUsd"), true, PER_DAY_USD),
+        per_month_usd: finite_num(l.get("perMonthUsd"), true, PER_MONTH_USD),
+    }
+}
+
+/// Active auto-review budget cap (`"month-cap"` or `"day-cap"`) when auto-review is enabled and cannot fit one item.
+pub fn active_budget_cap(ctx: &Ctx, now: Ms) -> Res<Option<&'static str>> {
+    if runtime(ctx).is_none() {
+        return Ok(None);
+    }
+    budget_check(ctx, js::round(limits_resolved(ctx).per_item_usd * M), now)
+}
+
 /// One line for the operator's log. The server prints it.
 fn log(ctx: &Ctx, marker: &str, detail: &Value) {
     ctx.tell("autoReview", "log", &[format!("ALERT {marker} {}", js::stringify(detail)).into()]);
@@ -684,13 +719,9 @@ pub fn spend(ctx: &Ctx, now: Ms) -> Res<Spend> {
 /// Refuses cleanly when the remaining day or month budget cannot cover `per_item` so jobs stay `queued`
 /// instead of being dispatched with a tiny clamped budget that causes terminal `auto-review-failed`.
 pub fn budget_check(ctx: &Ctx, per_item: f64, now: Ms) -> Res<Option<&'static str>> {
-    let (l, s) = (limits(ctx), spend(ctx, now)?);
-    let cap = |key: &str, default: f64| {
-        let v = js::number_of(l.get(key));
-        if v.is_finite() { v * M } else { default * M }
-    };
-    let month_cap = cap("perMonthUsd", PER_MONTH_USD);
-    let day_cap = cap("perDayUsd", PER_DAY_USD);
+    let (l, s) = (limits_resolved(ctx), spend(ctx, now)?);
+    let month_cap = l.per_month_usd * M;
+    let day_cap = l.per_day_usd * M;
     Ok(if s.month_micros + per_item > month_cap {
         Some("month-cap")
     } else if s.day_micros + per_item > day_cap {
@@ -940,7 +971,7 @@ crate::row! {
 /// Cached finding eligibility and token document frequencies across `build_job()` calls.
 /// Amortizes `derive_ctx` + `derive_finding` to O(1) on cache hits and O(|changed|) on incremental designation updates.
 struct NeighbourStateSnapshot {
-    repo: Arc<RepoContent>,
+    repo: Weak<RepoContent>,
     key: NeighbourStateKey,
     eligible: Vec<bool>,
     eligible_count: usize,
@@ -1020,7 +1051,7 @@ fn neighbour_state(ctx: &Ctx, repo: &Arc<RepoContent>, index: &NeighbourIndex) -
     let cache = ctx.app.state.get(NeighbourStateCache::default);
     let prev = {
         let guard = cache.0.lock();
-        if let Some(hit) = guard.as_ref().filter(|s| Arc::ptr_eq(&s.repo, repo) && s.key == key) {
+        if let Some(hit) = guard.as_ref().filter(|s| s.repo.upgrade().is_some_and(|r| Arc::ptr_eq(&r, repo)) && s.key == key) {
             return Ok(hit.clone());
         }
         guard.clone()
@@ -1029,7 +1060,7 @@ fn neighbour_state(ctx: &Ctx, repo: &Arc<RepoContent>, index: &NeighbourIndex) -
     let desig_rows = load_finding_desig_stamps(ctx)?;
     // Incremental patch when only a small batch of finding designations changed (common during live sweeps).
     if let Some(prev) = prev.as_ref().filter(|s| {
-        Arc::ptr_eq(&s.repo, repo) && s.key.promoted_ver == key.promoted_ver && s.key.non_desig_ver == key.non_desig_ver
+        s.repo.upgrade().is_some_and(|r| Arc::ptr_eq(&r, repo)) && s.key.promoted_ver == key.promoted_ver && s.key.non_desig_ver == key.non_desig_ver
     }) {
         let mut changed: Vec<&str> = Vec::new();
         for (id, stamp) in &desig_rows {
@@ -1079,8 +1110,8 @@ fn neighbour_state(ctx: &Ctx, repo: &Arc<RepoContent>, index: &NeighbourIndex) -
                     }
                 }
             }
-            let snap = Arc::new(NeighbourStateSnapshot { repo: repo.clone(), key, eligible, eligible_count, df, desig_rows });
-            *cache.0.lock() = Some(snap.clone());
+            let snap = Arc::new(NeighbourStateSnapshot { repo: Arc::downgrade(repo), key, eligible, eligible_count, df, desig_rows });
+            let _old = cache.0.lock().replace(snap.clone());
             return Ok(snap);
         }
     }
@@ -1102,8 +1133,8 @@ fn neighbour_state(ctx: &Ctx, repo: &Arc<RepoContent>, index: &NeighbourIndex) -
             }
         }
     }
-    let snap = Arc::new(NeighbourStateSnapshot { repo: repo.clone(), key, eligible, eligible_count, df, desig_rows });
-    *cache.0.lock() = Some(snap.clone());
+    let snap = Arc::new(NeighbourStateSnapshot { repo: Arc::downgrade(repo), key, eligible, eligible_count, df, desig_rows });
+    let _old = cache.0.lock().replace(snap.clone());
     Ok(snap)
 }
 
@@ -1828,8 +1859,7 @@ pub fn dispatch(ctx: &Ctx, stopped: &dyn Fn() -> bool) -> Res<Dispatched> {
 pub fn dispatch_with_reader(ctx: &Ctx, stopped: &dyn Fn() -> bool, reader: Option<&dyn Fn() -> crate::db::Db>) -> Res<Dispatched> {
     let mut out = Dispatched::default();
     let Some(rt) = runtime(ctx) else { return Ok(out) };
-    let per_item_usd = js::number_of(limits(ctx).get("perItemUsd"));
-    let per_item = js::round((if per_item_usd.is_finite() && per_item_usd > 0.0 { per_item_usd } else { PER_ITEM_USD }) * M);
+    let per_item = js::round(limits_resolved(ctx).per_item_usd * M);
     let max_in_flight = rt.get("maxInFlight").and_then(Value::as_f64).unwrap_or(DEFAULT_MAX_IN_FLIGHT as f64).max(1.0);
     let function = runtime_text(ctx, "functionName").unwrap_or("");
     let jobs = effect_try(due_jobs(ctx, max_in_flight, &mut out.timed_out))?;

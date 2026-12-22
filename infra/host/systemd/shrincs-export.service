@@ -20,7 +20,11 @@ TimeoutStartSec=600
 MemoryMax=8G
 TasksMax=256
 UMask=0027
-Nice=10
+Nice=19
+IOSchedulingClass=idle
+IOSchedulingPriority=7
+CPUWeight=10
+IOWeight=10
 
 # Hardening
 NoNewPrivileges=yes

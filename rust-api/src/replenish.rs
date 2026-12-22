@@ -30,7 +30,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::{collections::{HashMap, HashSet}, sync::{Arc, LazyLock}};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, LazyLock, Weak}};
 
 /// Synthetic-task subject suffix of a question-sourcing task: `<area node ID>#sourcing`.
 pub const SOURCING_SUFFIX: &str = "#sourcing";
@@ -349,17 +349,17 @@ pub struct DigestReplenishResult {
 /// `digestAtlasCache`: the atlas of one content and one state of the designations.
 #[derive(Default)]
 struct DigestAtlas(Mutex<Option<BuiltAtlas>>);
-type BuiltAtlas = (Arc<RepoContent>, String, Arc<KnowledgeAtlas>);
+type BuiltAtlas = (Weak<RepoContent>, String, Arc<KnowledgeAtlas>);
 
 fn digest_atlas(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Arc<KnowledgeAtlas>> {
     let fingerprint = designations_fingerprint(ctx)?;
     let cache = ctx.app.state.get(DigestAtlas::default);
-    if let Some((of, f, atlas)) = &*cache.0.lock() && Arc::ptr_eq(of, repo) && *f == fingerprint && Arc::ptr_eq(&atlas.policy, &ctx.policy) {
+    if let Some((of, f, atlas)) = &*cache.0.lock() && of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, repo)) && *f == fingerprint && Arc::ptr_eq(&atlas.policy, &ctx.policy) {
         return Ok(atlas.clone());
     }
     let dctx = memoized_reads(derive_ctx(ctx, Some(repo))?);
     let atlas = Arc::new(build_knowledge_atlas(repo, BuildAtlasOptions { policy: Some(ctx.policy.clone()), dctx: Some(&dctx), ..Default::default() })?);
-    *cache.0.lock() = Some((repo.clone(), fingerprint, atlas.clone()));
+    let _old = cache.0.lock().replace((Arc::downgrade(repo), fingerprint, atlas.clone()));
     Ok(atlas)
 }
 
@@ -371,13 +371,17 @@ pub fn digest_atlas_ready(ctx: &Ctx) -> Res<bool> {
     let Some(repo) = ctx.repo.as_ref().filter(|_| digests_on(ctx)) else { return Ok(true) };
     let (fingerprint, cache) = (designations_fingerprint(ctx)?, ctx.app.state.get(DigestAtlas::default));
     let kept = cache.0.lock();
-    Ok(kept.as_ref().is_some_and(|(of, f, atlas)| Arc::ptr_eq(of, repo) && *f == fingerprint && Arc::ptr_eq(&atlas.policy, &ctx.policy)))
+    Ok(kept.as_ref().is_some_and(|(of, f, atlas)| of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, repo)) && *f == fingerprint && Arc::ptr_eq(&atlas.policy, &ctx.policy)))
 }
 /// Takes over `fresh`, which was built from this content and these designations a moment ago, or builds one.
 pub fn prepare_digest_atlas(ctx: &Ctx, fresh: Option<Arc<KnowledgeAtlas>>) -> Res {
     let Some(repo) = ctx.repo.as_ref().filter(|_| digests_on(ctx)) else { return Ok(()) };
     match fresh {
-        Some(atlas) => { *ctx.app.state.get(DigestAtlas::default).0.lock() = Some((repo.clone(), designations_fingerprint(ctx)?, atlas)); Ok(()) }
+        Some(atlas) => {
+            let fingerprint = designations_fingerprint(ctx)?;
+            let _old = ctx.app.state.get(DigestAtlas::default).0.lock().replace((Arc::downgrade(repo), fingerprint, atlas));
+            Ok(())
+        }
         None => digest_atlas(ctx, repo).map(drop),
     }
 }
