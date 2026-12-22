@@ -25,7 +25,7 @@ use crate::{
     api_config::Settings, api_workers::{Fault, Hooks, Job, Jobs, Listener, Syncing, Work, start_api_workers}, app::{self, Call, Lane, Stopped, refusal}, autoreview, aws::{Lambda, system_now}, checker::loader,
     contentsync::{ContentSync, ContentSyncOptions, GitHubContentFetcher, LoadRepo, Log}, context::{App, CallError, Content, Ctx, DiskLoader, Flags, Host, Outbound}, db::{Db, DbOptions, Shared, open_db_with, open_reader},
     github::{GITHUB_TIMEOUT, HttpGitHubClient}, http_boundary::{self as http, INTERNAL_BODY_LIMIT, PUBLIC_BODY_LIMIT, RawRequest, Reply}, http_client::{Http, Stop},
-    issuefiler::{Broker, BrokerIssueFiler, ISSUE_FILER_TIMEOUT, ReadCredential}, js, mutation_boundary::{Door, at_the_door}, leases::{apply_worker_outage_grace, sweep}, links, people::record_throughput_changes, pr_reconcile::{self, CheckedAt, GitHubPullReader, reconcile_prs},
+    issuefiler::{Broker, BrokerIssueFiler, ISSUE_FILER_TIMEOUT, ReadCredential}, js, mutation_boundary::{Door, at_the_door}, leases::{self, apply_worker_outage_grace}, links, people::record_throughput_changes, pr_reconcile::{self, CheckedAt, GitHubPullReader, reconcile_prs},
     snapshot::export_data, snapshot_service::SnapshotService, tasks::import_repo, prepared, turns::{self, Class, Turns, class_of}, util::{ApiError, Category, Error, Res},
 };
 use bytes::Bytes;
@@ -695,9 +695,12 @@ fn job(server: &Arc<Server>, name: &'static str, log: &Log, run: impl Fn(&Ctx) -
         async move {
             let done = spawn_blocking(move || {
                 let db = Db::hold(&server.writer);
+                let ctx = server.app.ctx(db);
                 let started = Instant::now();
-                let res = run(&server.app.ctx(db));
-                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let res = run(&ctx);
+                let released = ctx.db.released_duration();
+                drop(ctx);
+                let elapsed_ms = started.elapsed().saturating_sub(released).as_millis() as u64;
                 server.app.note_writer_hold(name, elapsed_ms);
                 if elapsed_ms >= SLOW_WRITER_HOLD_MS {
                     log(&js::stringify(&json!({ "msg": "writer.slow_hold", "job": name, "held_ms": elapsed_ms })));
@@ -755,8 +758,9 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
             hook("ALERT content-sync-failed {\"msg\":\"content-sync.state_dir_unavailable\"}");
         }
         let writer = open_db_with(Some(&s.db_path), DbOptions { wal_autocheckpoint: s.sqlite_wal_autocheckpoint }).map_err(shown)?;
-        // More than cores: some of them wait while another makes an index that all of them need.
-        let readers = 2 * std::thread::available_parallelism().map_or(4, usize::from);
+        // Capped at 8 by default so reader connections do not oversubscribe CPU/memory on larger hosts; SQLITE_READERS overrides.
+        let cpus = std::thread::available_parallelism().map_or(4, usize::from);
+        let readers = s.sqlite_readers.unwrap_or_else(|| (2 * cpus).min(8));
         let reader = || open_reader(&s.db_path).map_err(shown);
         let doors = (0..DOORS).map(|_| reader()).collect::<Result<_, _>>()?;
         let (policy, governance) = loader::load_rules(root)?;
@@ -822,7 +826,12 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
     let (dispatch_stop, dispatch_reader, resettled, resettle_log) = (stop.clone(), server.clone(), server.clone(), log.clone());
     let jobs = Jobs {
         sweep: {
-            let (server, sweep) = (server.clone(), job(&server, "sweep", &log, move |ctx| { grace(ctx)?; sweep(ctx, ctx.now(), None).map(drop) }));
+            let sweep_reader = server.clone();
+            let (server, sweep) = (server.clone(), job(&server, "sweep", &log, move |ctx| {
+                grace(ctx)?;
+                let make_reader = || sweep_reader.reader();
+                leases::sweep_with_reader(ctx, ctx.now(), None, Some(&make_reader)).map(drop)
+            }));
             Arc::new(move || { let (server, sweep) = (server.clone(), sweep.clone()); async move { server.prepare().await; sweep().await }.boxed() })
         },
         dispatch: reviews.then(|| job(&server, "auto-review-dispatch", &log, move |ctx| {

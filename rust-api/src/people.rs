@@ -557,12 +557,17 @@ pub fn refresh_all_tiers(ctx: &Ctx, request_id: &str) -> Res<usize> {
     Ok(changed)
 }
 
+/// Whether the person's stored exception state disagrees with `governance/exceptions.yaml` today.
+pub(crate) fn exception_needs_sync(ctx: &Ctx, p: &PersonRow) -> bool {
+    let stored = parse_object(&p.tier_inputs);
+    let ex = tier_exception(ctx, p.id).map(|e| format!("{}|{}|{}", e.tier, e.issue, e.expires)).unwrap_or_default();
+    exception_key(stored.get("exception").filter(|v| v.is_object())) != ex
+}
+
 /// Apply or expire an exception without waiting for the next sign-in, when the stored state disagrees with
 /// governance/exceptions.yaml today. Cheap when nothing changed (one JSON parse). Returns the fresh row.
 pub fn sync_exception(ctx: &Ctx, p: PersonRow, request_id: &str) -> Res<PersonRow> {
-    let stored = parse_object(&p.tier_inputs);
-    let ex = tier_exception(ctx, p.id).map(|e| format!("{}|{}|{}", e.tier, e.issue, e.expires)).unwrap_or_default();
-    if exception_key(stored.get("exception").filter(|v| v.is_object())) == ex {
+    if !exception_needs_sync(ctx, &p) {
         return Ok(p);
     }
     ctx.db.tx(|| {

@@ -1709,3 +1709,59 @@ async fn device_poll_recovers_across_restart_after_viewer_503_and_after_completi
     assert_eq!(api3.world.exchanges.load(Ordering::SeqCst), 0);
     api3.stop().await;
 }
+
+/// Reader-planned sweep releases the writer mutex during off-lock reader planning so concurrent HTTP writes
+/// proceed without waiting, and `Db::released_duration()` excludes off-lock reader time from writer-hold duration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn reader_planned_sweep_does_not_block_http_writes_and_excludes_released_duration() {
+    let mut api = Start::new(1).go().await;
+    let token = api.sign_in().await;
+    let server = api.server.upgrade().unwrap();
+
+    let in_reader = Arc::new(AtomicBool::new(false));
+    let release_reader = Arc::new(AtomicBool::new(false));
+    let (ir, rr, _guard) = (in_reader.clone(), release_reader.clone(), Release(release_reader.clone()));
+    let srv_sweep = server.clone();
+    let sweep_task = tokio::task::spawn_blocking(move || {
+        let db = Db::hold(&srv_sweep.writer);
+        let ctx = srv_sweep.app.ctx(db);
+        let started = Instant::now();
+        let make_reader = || {
+            ir.store(true, Ordering::SeqCst);
+            while !rr.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Db::hold_reader(&srv_sweep.readers[0])
+        };
+        shrincs_api::leases::sweep_with_reader(&ctx, ctx.now(), Some("srv-nonblocking-sweep"), Some(&make_reader)).unwrap();
+        let released = ctx.db.released_duration();
+        let total = started.elapsed();
+        drop(ctx);
+        (total, released)
+    });
+
+    // Wait until sweep is inside `Db::released()` on its reader planning callback.
+    wait(|| in_reader.load(Ordering::SeqCst)).await;
+    // Sleep 250ms while sweep is off-lock, and execute a real HTTP write concurrently!
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let write_started = Instant::now();
+    let (status, body) = api.post("/api/v1/leases/claim", Some(&token), agent("TASK-000500")).await;
+    assert_eq!(status, 200, "HTTP write must complete while sweep is in reader planning: {body}");
+    assert!(write_started.elapsed() < Duration::from_secs(2), "HTTP write must not wait on reader-planning sweep");
+
+    // Let the sweep finish and verify `released_duration()` excluded the ~250ms off-lock wait.
+    release_reader.store(true, Ordering::SeqCst);
+    let (total, released) = sweep_task.await.unwrap();
+    let writer_held = total.saturating_sub(released);
+    assert!(
+        released >= Duration::from_millis(200),
+        "released_duration should record off-lock reader time: total={total:?} released={released:?}",
+    );
+    assert!(
+        writer_held < released,
+        "actual writer_held ({writer_held:?}) should be strictly smaller than released reader time ({released:?})",
+    );
+
+    drop(server);
+    api.stop().await;
+}

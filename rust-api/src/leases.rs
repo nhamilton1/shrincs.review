@@ -4,13 +4,13 @@
 use crate::{checker::derive::is_finding_id, mirror_feedback::mirror_view_for_finding};
 use crate::{
     attestations::attestations_for_object,
-    audit::{AuditInput, append_audit}, autoreview::{designation_row, designations_fingerprint},
+    audit::{AuditInput, append_audit}, autoreview::designation_row,
     checker::{
         derive::current_round, envelope::{envelope, new_boundary}, follow_ups::{DerivedLead, FOLLOW_UP_SUBJECT_PREFIX, follow_up_leads, follow_up_policy, normalise_text},
-        knowledge_web::{BuildAtlasOptions, KnowledgeAtlas, LeaseKnowledgeInput, build_knowledge_atlas, build_lease_knowledge_context},
+        knowledge_web::{KnowledgeAtlas, LeaseKnowledgeInput, build_lease_knowledge_context},
         model::{AUTONOMY, MAX_SUBAGENTS, Member, RecordFile, RepoContent}, research_methods::research_method, text::{locale_cmp, tokens},
     },
-    context::Ctx, controls::{clusters, is_paused, mode, paused_scopes}, db::{Args, is_unique_violation, number}, question_match::{QuestionMatchIndex, QuestionScope},
+    context::Ctx, controls::{clusters, is_paused, mode, paused_scopes}, db::{Args, Db, is_unique_violation, number}, question_match::{QuestionMatchIndex, QuestionScope},
     graveyard_mission::{
         is_misalignment_task, legacy_misalignment_scope, misalignment_api_verify_only, misalignment_task_instructions,
         original_author_overturns, record_misalignment_guardrail_release,
@@ -21,19 +21,19 @@ use crate::{
         ask_target_pins, is_focus_lab_task, is_focus_symposium_task, is_focus_synthesis_task, merged_focus_lab_leases,
     },
     issue_map::{CallerFilterInput, suggest_alternatives}, js, lint::lint_text, linked_accounts::linked_accounts,
-    people::{PersonRow, effective_tier, is_badge, is_conflicted, limits, new_account_allowance, on_probation, person_row, require_person, sync_exception},
-    replenish::{is_sourcing, replenish, sourcing_progress, sourcing_refusal},
+    people::{PersonRow, effective_tier, exception_needs_sync, is_badge, is_conflicted, limits, new_account_allowance, on_probation, person_row, require_person, sync_exception},
+    replenish::{is_sourcing, replenish_with_reader, sourcing_progress, sourcing_refusal},
     tasks::{
         FOLLOW_UP_REMOVED, LIVE_LEASE_SQL, SUBJECT_DECIDED, SUBJECT_REMOVED, SlotCounts, TaskRow, UNBOUNDED, UNSOLICITED, Withheld, WithheldSets, all_slot_counts, answer_of, answer_record_authors,
-        answer_record_lease, answered_duplicate_index, answered_duplicates, answered_or_pending_task_ids, derive_ctx, has_pending_answer, is_answerable_kind, live_state, memoized_reads, next_id, question_pick_embargo, record_review_history,
+        answer_record_lease, answered_duplicate_index, answered_duplicates, answered_or_pending_task_ids, has_pending_answer, is_answerable_kind, live_state, next_id, question_pick_embargo, record_review_history,
         settle_answered, single_answer_kinds, task_display_title, task_duplicate_texts, task_row, unique_pin_ids, withheld, withheld_sets,
     },
-    throughput::{LEASE_HAS_HOLDER_PR_SQL, is_schnitzel, throughput},
+    throughput::{LEASE_HAS_HOLDER_PR_SQL, PersonThroughput, is_schnitzel, throughput},
     util::{
         ApiError, Category, DAY, Error, GUARDRAIL_REASON, HOUR, MIN, Ms, Object, Res, canonical, fail, hex, iso, not_found, numbers, parse_json, parse_json_or, parse_object, sev_rank, sha256,
         string_array, strings, tier_rank,
     },
-    window::{BACKLOG_REFUSAL, WINDOW_OBJECT, WINDOW_PROMOTE, is_backlogged, refill_window, task_window},
+    window::{BACKLOG_REFUSAL, WINDOW_OBJECT, WINDOW_PROMOTE, is_backlogged, refill_window_with_reader, task_window},
 };
 use indexmap::{IndexMap, IndexSet};
 use parking_lot::Mutex;
@@ -41,7 +41,7 @@ use regex::Regex;
 use rusqlite::params;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
-use std::{cell::OnceCell, collections::{HashMap, HashSet}, path::{Component, Path, PathBuf}, sync::{Arc, LazyLock, Weak}};
+use std::{cell::OnceCell, collections::{HashMap, HashSet}, path::{Component, Path, PathBuf}, sync::{Arc, LazyLock}};
 
 crate::row! {
     /// Stored lease, before projecting the agent JSON and related records for the public API.
@@ -422,6 +422,20 @@ fn says_unblocked(content: &str) -> bool {
     UNBLOCKED.is_match(content)
 }
 
+fn compiled_stuck_pattern(pattern: &str) -> Res<Arc<js::Regex>> {
+    static CACHE: Mutex<Option<(String, Arc<js::Regex>)>> = Mutex::new(None);
+    {
+        let guard = CACHE.lock();
+        if let Some((cached, re)) = guard.as_ref() && cached == pattern {
+            return Ok(re.clone());
+        }
+    }
+    let re = js::regex(pattern, "i").ok_or_else(|| Error::Internal("leases.stuck.blocked_note_pattern: invalid".into()))?;
+    let old = CACHE.lock().replace((pattern.to_owned(), re.clone()));
+    drop(old);
+    Ok(re)
+}
+
 /// Whether an active lease is stuck (policy leases.stuck). Progress is a note that does not say blocked/waiting, or an
 /// open/merged linked submission; heartbeats are not progress. A note says blocked only when its type is in
 /// `blocked_note_types` (policy: `obstacle`; absent = every type) and its text matches `blocked_note_pattern`, so a
@@ -440,7 +454,7 @@ pub fn stuck_state(ctx: &Ctx, l: &LeaseRow, now: Ms) -> Res<Option<StuckState>> 
     let notes = ctx.db.all::<(String, String, String)>("SELECT type, content, at FROM notes WHERE lease = ? ORDER BY seq", [&l.id])?;
     // `new RegExp(undefined)` matches everything.
     let pattern = rule.get("blocked_note_pattern").map_or_else(String::new, |p| js::string_of(Some(p)));
-    let pattern = js::regex(&pattern, "i").ok_or_else(|| Error::Internal("leases.stuck.blocked_note_pattern: invalid".into()))?;
+    let pattern = compiled_stuck_pattern(&pattern)?;
     let types = rule.get("blocked_note_types").filter(|t| js::truthy(Some(t)));
     let says_blocked = notes.last().filter(|(kind, content, _)| types.is_none_or(|t| strings(Some(t)).contains(kind)) && pattern.find(content).is_some());
     let since = match says_blocked {
@@ -2751,48 +2765,53 @@ fn packet_subject(ctx: &Ctx, t: &TaskRow, id: Option<&str>, independent: bool, b
     Ok(out)
 }
 
-/// The atlas of the last work packet, kept while the content and the designations stay the same.
-type LeaseAtlas = Mutex<Option<(Weak<RepoContent>, String, (Arc<KnowledgeAtlas>, String))>>;
-
-/// Held while the lease atlas is built. Requests that find it stale at the same time (new content, or new designations) wait for
-/// the one build and take its atlas: each build is a GB or more of memory on production content, and every lease packet asks for
-/// it, so builds side by side ran the server out of memory.
-#[derive(Default)]
-struct LeaseAtlasBuild(Mutex<()>);
-
-/// The atlas, and when it was built.
+/// The atlas, and when it was built (lazily stamped on first lease read for replay compatibility).
 fn lease_atlas(ctx: &Ctx) -> Res<Option<(Arc<KnowledgeAtlas>, String)>> {
     let Some(repo) = &ctx.repo else { return Ok(None) };
-    let fingerprint = designations_fingerprint(ctx)?;
-    let cache = ctx.app.state.get(LeaseAtlas::default);
-    let kept = || match &*cache.lock() {
-        Some((r, f, atlas)) if r.upgrade().is_some_and(|r| Arc::ptr_eq(&r, repo)) && *f == fingerprint => Some(atlas.clone()),
-        _ => None,
-    };
-    if let Some(atlas) = kept() {
-        return Ok(Some(atlas));
-    }
-    let build = ctx.app.state.get(LeaseAtlasBuild::default);
-    let _one = build.0.lock();
-    if let Some(atlas) = kept() {
-        return Ok(Some(atlas));
-    }
-    let dctx = memoized_reads(derive_ctx(ctx, ctx.repo.as_ref())?);
-    let built = build_knowledge_atlas(repo, BuildAtlasOptions { policy: Some(ctx.policy.clone()), dctx: Some(&dctx), ..Default::default() })?;
-    let atlas = (Arc::new(built), ctx.now_iso());
-    let _old = cache.lock().replace((Arc::downgrade(repo), fingerprint, atlas.clone()));
-    Ok(Some(atlas))
+    Ok(Some(crate::atlas_cache::get_lease_atlas(ctx, repo)?))
 }
 
 /// Whether `lease_atlas` has nothing to build.
 pub fn lease_atlas_ready(ctx: &Ctx) -> Res<bool> {
     let Some(repo) = &ctx.repo else { return Ok(true) };
-    let (fingerprint, cache) = (designations_fingerprint(ctx)?, ctx.app.state.get(LeaseAtlas::default));
-    let kept = cache.lock();
-    Ok(kept.as_ref().is_some_and(|(r, f, _)| r.upgrade().is_some_and(|r| Arc::ptr_eq(&r, repo)) && *f == fingerprint))
+    crate::atlas_cache::ready(ctx, repo)
 }
 pub fn prepare_lease_atlas(ctx: &Ctx) -> Res<Option<Arc<KnowledgeAtlas>>> {
-    Ok(lease_atlas(ctx)?.map(|a| a.0))
+    let Some(repo) = &ctx.repo else { return Ok(None) };
+    Ok(Some(crate::atlas_cache::get_atlas(ctx, repo)?))
+}
+
+/// Prewarm pure-repo `RepoContent.memo` projections and protocol templates on a reader before `Class::Assign` acquires the writer.
+/// Zero DB writes, zero `ctx.random()` draws, zero strong `RepoContent` pins.
+pub fn warm_work_packet_caches(ctx: &Ctx) {
+    let Some(repo) = ctx.repo.as_deref() else { return };
+    let _ = repo.memo.get(|| FindingAt::of(repo));
+    let _ = repo.memo.get(|| NodeOrGraveyardAt::of(repo));
+    let _ = repo.memo.get(|| TaskAt::of(repo));
+    let _ = repo.memo.get(|| ReviewsBySubject::of(repo));
+    let _ = repo.memo.get(|| RecordsByLease::of(repo));
+    let _ = repo.memo.get(|| FollowUpsById(follow_up_leads(repo).0.iter().map(|d| (d.id.clone(), d.clone())).collect()));
+    for kind in [
+        "area-review",
+        "finding-review",
+        "object-review",
+        "reproduce",
+        "refute-attempt",
+        "crosstest-vectors",
+        "crosstest-adapter",
+        "model-section",
+        "proof-recheck",
+        "proof-new",
+        "statement-check",
+        "lead-research",
+        "explainer-module",
+        "graph-curation",
+        "triage",
+        "baseline-update",
+        "unsolicited-finding",
+    ] {
+        let _ = protocol_template_cached(ctx, kind);
+    }
 }
 
 /// The follow-ups a campaign task asks for or forbids. None for a task without such rules.
@@ -2913,6 +2932,10 @@ fn lease_state_error<T>(l: &LeaseRow) -> Res<T> {
 }
 
 pub fn heartbeat(ctx: &Ctx, person: i64, id: &str, body: &Object, request_id: &str) -> Res<Value> {
+    heartbeat_with(ctx, person, id, body, request_id, None)
+}
+
+pub fn heartbeat_with(ctx: &Ctx, person: i64, id: &str, body: &Object, request_id: &str, precomputed: Option<Arc<PersonThroughput>>) -> Res<Value> {
     ctx.db.tx(|| {
         let l = holder_lease(ctx, person, id)?;
         let now = ctx.now();
@@ -2956,7 +2979,10 @@ pub fn heartbeat(ctx: &Ctx, person: i64, id: &str, body: &Object, request_id: &s
         }
         let mut min_gap = if is_schnitzel(ctx, person)? { 0.0 } else { lease_minutes(ctx, "heartbeat_min_interval_minutes") };
         // ADR 0020: a tier default or profile may shorten (never lengthen) the gap.
-        let th = throughput(ctx, &require_person(ctx, person)?, false, None)?;
+        let th = match precomputed {
+            Some(th) => th,
+            None => Arc::new(throughput(ctx, &require_person(ctx, person)?, false, None)?),
+        };
         if let Some(seconds) = th.limits.get("heartbeat_min_interval_seconds") {
             min_gap = min_gap.min(seconds * 1000.0);
         }
@@ -3341,33 +3367,77 @@ pub struct Swept {
 /// Expire and release every due lease, refill the window and the question pool. `now` defaults to `ctx.now()`.
 /// `request_id`: None is `sweep-<now as ISO time>`.
 pub fn sweep(ctx: &Ctx, now: Ms, request_id: Option<&str>) -> Res<Swept> {
+    sweep_with_reader(ctx, now, request_id, None)
+}
+
+/// Same as [`sweep`], optionally planning stuck leases, exception syncs, window refills, and replenish work
+/// on a read-only connection while the writer lock is released.
+pub fn sweep_with_reader(ctx: &Ctx, now: Ms, request_id: Option<&str>, reader: Option<&dyn Fn() -> Db>) -> Res<Swept> {
     ctx.db.about_to_write()?;
     *ctx.app.state.get(LastSweep::default).0.lock() = Some(now);
     let request_id = &sweep_request_id(now, request_id);
-    let out = ctx.db.tx(|| sweep_rows(ctx, now, request_id))?;
+    let use_reader = reader.filter(|_| !ctx.db.in_transaction() && !ctx.db.is_reader());
+    let planned_stuck: Option<Vec<String>> = match use_reader {
+        Some(make_reader) => Some(ctx.db.released(|| {
+            let rctx = ctx.app.ctx(make_reader());
+            let mut ids = Vec::new();
+            for l in rctx.db.all::<LeaseRow>("SELECT * FROM leases WHERE state = 'active' ORDER BY id", [])? {
+                if stuck_state(&rctx, &l, now)?.is_some_and(|s| s.release) {
+                    ids.push(l.id);
+                }
+            }
+            Ok(ids)
+        })?),
+        None => None,
+    };
+    let out = ctx.db.tx(|| sweep_rows(ctx, now, request_id, planned_stuck.as_deref()))?;
     ctx.db.yield_lock();
     // ADR 0019: apply or expire eligibility exceptions on the timer too, so an expired exception stops counting even
     // for a person who never calls GET /me (stored tiers feed leasing, quotas and the gate). Cheap when unchanged.
-    let mut ids: IndexSet<i64> = ctx.governance.exceptions.iter().map(|e| e.id).collect();
-    ids.extend(ctx.db.all::<i64>("SELECT id FROM people WHERE tier_inputs LIKE '%\"exception\"%'", [])?);
-    for id in ids {
-        if let Some(p) = person_row(ctx, id)? {
-            sync_exception(ctx, p, request_id)?;
+    match use_reader {
+        Some(make_reader) => {
+            let changed_ids: Vec<i64> = ctx.db.released(|| {
+                let rctx = ctx.app.ctx(make_reader());
+                let mut ids: IndexSet<i64> = rctx.governance.exceptions.iter().map(|e| e.id).collect();
+                ids.extend(rctx.db.all::<i64>("SELECT id FROM people WHERE tier_inputs LIKE '%\"exception\"%'", [])?);
+                let mut changed = Vec::new();
+                for id in ids {
+                    if let Some(p) = person_row(&rctx, id)? && exception_needs_sync(&rctx, &p) {
+                        changed.push(id);
+                    }
+                }
+                Ok(changed)
+            })?;
+            for id in changed_ids {
+                if let Some(p) = person_row(ctx, id)? {
+                    sync_exception(ctx, p, request_id)?;
+                }
+                ctx.db.yield_lock();
+            }
+        }
+        None => {
+            let mut ids: IndexSet<i64> = ctx.governance.exceptions.iter().map(|e| e.id).collect();
+            ids.extend(ctx.db.all::<i64>("SELECT id FROM people WHERE tier_inputs LIKE '%\"exception\"%'", [])?);
+            for id in ids {
+                if let Some(p) = person_row(ctx, id)? {
+                    sync_exception(ctx, p, request_id)?;
+                }
+            }
         }
     }
     ctx.db.yield_lock();
     // ADR 0041: keep the active task window filled. After the expiries above, so a task whose lease just ended counts
     // as on offer again. Checked at most every `active_window.check_interval_seconds`.
-    refill_window(ctx, request_id, false)?;
+    refill_window_with_reader(ctx, request_id, false, use_reader)?;
     ctx.db.yield_lock();
     // ADR 0040: keep the question pool filled. After the expiries above, so a sourcing lease that just ended is paid
     // and its task counted as free again. Counts the pool at most every `replenish.check_interval_seconds`.
-    replenish(ctx, request_id, false)?;
+    replenish_with_reader(ctx, request_id, false, use_reader)?;
     Ok(out)
 }
 
 /// The leases that are due, and rows that are past keeping.
-fn sweep_rows(ctx: &Ctx, now: Ms, request_id: &str) -> Res<Swept> {
+fn sweep_rows(ctx: &Ctx, now: Ms, request_id: &str, planned_stuck: Option<&[String]>) -> Res<Swept> {
     let mut out = Swept::default();
     let now_iso = iso(now);
     for l in ctx.db.all::<LeaseRow>("SELECT * FROM leases WHERE state = 'active' AND (expires_at <= ?1 OR hard_deadline <= ?1)", [&now_iso])? {
@@ -3375,10 +3445,24 @@ fn sweep_rows(ctx: &Ctx, now: Ms, request_id: &str) -> Res<Swept> {
         out.expired.push(l.id);
     }
     // Stuck leases (session 21): release as no-progress; notes stay, the slot frees (state leaves 'active').
-    for l in ctx.db.all::<LeaseRow>("SELECT * FROM leases WHERE state = 'active' ORDER BY id", [])? {
-        if let Some(st) = stuck_state(ctx, &l, now)?.filter(|s| s.release) {
-            release_stuck_lease(ctx, &l, &st, now, request_id)?;
-            out.released.push(l.id);
+    match planned_stuck {
+        Some(candidates) => {
+            for id in candidates {
+                if let Some(l) = ctx.db.get::<LeaseRow>("SELECT * FROM leases WHERE id = ? AND state = 'active'", [id])?
+                    && let Some(st) = stuck_state(ctx, &l, now)?.filter(|s| s.release)
+                {
+                    release_stuck_lease(ctx, &l, &st, now, request_id)?;
+                    out.released.push(l.id);
+                }
+            }
+        }
+        None => {
+            for l in ctx.db.all::<LeaseRow>("SELECT * FROM leases WHERE state = 'active' ORDER BY id", [])? {
+                if let Some(st) = stuck_state(ctx, &l, now)?.filter(|s| s.release) {
+                    release_stuck_lease(ctx, &l, &st, now, request_id)?;
+                    out.released.push(l.id);
+                }
+            }
         }
     }
     let idempotency = iso(add_ms(now, -ctx.policy.rate("idempotency_window_hours", 24.0) * HOUR as f64)?);
@@ -3388,7 +3472,9 @@ fn sweep_rows(ctx: &Ctx, now: Ms, request_id: &str) -> Res<Swept> {
     ctx.db.run("DELETE FROM device_flows WHERE expires_at < ?", [iso(now - HOUR)])?;
     ctx.db.run("UPDATE device_flows SET replay_enc = NULL WHERE replay_enc IS NOT NULL AND replay_at IS NOT NULL AND replay_at < ?", [iso(now - crate::auth::DEVICE_REPLAY_MS)])?;
     ctx.db.run("UPDATE device_flows SET exchange_enc = NULL WHERE exchange_enc IS NOT NULL AND expires_at < ?", [&now_iso])?;
-    ctx.db.run("DELETE FROM meta WHERE key LIKE 'outage_grace:%' AND value < ?", [&idempotency])?;
+    // Invariant: all outage_grace writers (`apply_worker_outage_grace`) and readers (`lease_outage_grace_at`, `live_status::stale_leases`)
+    // use lowercase `outage_grace:{id}`, so the binary PK range `['outage_grace:', 'outage_grace;')` is exact and sargable.
+    ctx.db.run("DELETE FROM meta WHERE key >= 'outage_grace:' AND key < 'outage_grace;' AND value < ?", [&idempotency])?;
     evict_expired_reservations(ctx, &now_iso)?;
     ctx.db.run("DELETE FROM lease_reservations WHERE state != 'pending' AND COALESCE(ended_at, expires_at) < ?", [&idempotency])?;
     Ok(out)

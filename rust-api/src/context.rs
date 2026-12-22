@@ -8,10 +8,10 @@ use crate::{
     app::SnapshotCache, checker::{loader, minisign::MinisignKey, model::{GovernanceRoster, RepoContent}, policy::Policy}, db::Db, http_boundary::WAITS, js, latch::Latch, ratelimit::{RateLimiter, WorkBudgets}, snapshot_service::SnapshotService,
     util::{ApiError, Category, Error, Ms, Res, base64url, hex},
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{any::{Any, TypeId}, cell::RefCell, collections::HashMap, rc::Rc, sync::{Arc, OnceLock, Weak}, time::Instant};
+use std::{any::{Any, TypeId}, cell::RefCell, collections::HashMap, rc::Rc, sync::{Arc, OnceLock, Weak}, thread::ThreadId, time::Instant};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -182,26 +182,125 @@ impl Loader for DiskLoader {
     }
 }
 
+enum SlotState {
+    Empty,
+    Building(ThreadId),
+    Ready(Arc<dyn Any + Send + Sync>),
+}
+
+struct Slot {
+    state: Mutex<SlotState>,
+    ready: Condvar,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self { state: Mutex::new(SlotState::Empty), ready: Condvar::new() }
+    }
+}
+
 /// Values kept per type: the counterpart of the `WeakMap` caches. Wrap `T` in a type of your module, so that two modules
 /// never share an entry.
 #[derive(Default)]
-pub struct Memo(Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>);
+pub struct Memo {
+    slots: Mutex<HashMap<TypeId, Arc<Slot>>>,
+}
 
 impl Memo {
-    /// The value of type `T`, made on first use. `make` runs without the lock, so it may use other entries.
+    fn slot_for(&self, id: TypeId) -> Arc<Slot> {
+        self.slots.lock().entry(id).or_default().clone()
+    }
+
+    /// The value of type `T`, made once on first use (single-flight across threads). `make` runs without any lock,
+    /// so it may use other entries. Same-thread same-type recursion returns an uncached value instead of deadlocking.
     pub fn get<T: Send + Sync + 'static>(&self, make: impl FnOnce() -> T) -> Arc<T> {
-        if let Some(v) = self.0.lock().get(&TypeId::of::<T>()) {
-            return v.clone().downcast().unwrap();
+        self.try_get(|| Ok(make())).expect("infallible Memo::get builder")
+    }
+
+    /// Fallible single-flight version of [`Memo::get`]. Errors and panics are never cached, and wake waiting threads.
+    pub fn try_get<T: Send + Sync + 'static>(&self, make: impl FnOnce() -> Res<T>) -> Res<Arc<T>> {
+        struct BuildGuard<'a> {
+            slot: &'a Slot,
+            me: ThreadId,
+            armed: bool,
         }
-        let v = Arc::new(make());
-        self.0.lock().entry(TypeId::of::<T>()).or_insert(v).clone().downcast().unwrap()
+        impl Drop for BuildGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let mut guard = self.slot.state.lock();
+                if matches!(&*guard, SlotState::Building(owner) if *owner == self.me) {
+                    *guard = SlotState::Empty;
+                    self.slot.ready.notify_all();
+                }
+            }
+        }
+
+        let slot = self.slot_for(TypeId::of::<T>());
+        let me = std::thread::current().id();
+        {
+            let mut guard = slot.state.lock();
+            loop {
+                match &*guard {
+                    SlotState::Ready(v) => {
+                        let v = v.clone();
+                        drop(guard);
+                        return Ok(v.downcast().unwrap());
+                    }
+                    SlotState::Building(owner) if *owner == me => {
+                        // Same-thread same-type recursion: compute uncached outside the lock to prevent deadlock.
+                        drop(guard);
+                        return Ok(Arc::new(make()?));
+                    }
+                    SlotState::Building(_) => {
+                        slot.ready.wait(&mut guard);
+                    }
+                    SlotState::Empty => {
+                        *guard = SlotState::Building(me);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut build_guard = BuildGuard { slot: &slot, me, armed: true };
+        let built: Arc<dyn Any + Send + Sync> = Arc::new(make()?);
+        let winner = {
+            let mut guard = slot.state.lock();
+            build_guard.armed = false;
+            match &*guard {
+                SlotState::Ready(existing) => existing.clone(),
+                _ => {
+                    *guard = SlotState::Ready(built.clone());
+                    slot.ready.notify_all();
+                    built.clone()
+                }
+            }
+        };
+        drop(built);
+        Ok(winner.downcast().unwrap())
     }
-    /// The value if it was made or set before.
+
+    /// The value if it was made or set before. Never blocks while another thread is building.
     pub fn peek<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        self.0.lock().get(&TypeId::of::<T>()).map(|v| v.clone().downcast().unwrap())
+        let slot = self.slots.lock().get(&TypeId::of::<T>()).cloned()?;
+        let guard = slot.state.lock();
+        match &*guard {
+            SlotState::Ready(v) => Some(v.clone().downcast().unwrap()),
+            SlotState::Empty | SlotState::Building(_) => None,
+        }
     }
+
     pub fn set<T: Send + Sync + 'static>(&self, v: T) {
-        self.0.lock().insert(TypeId::of::<T>(), Arc::new(v));
+        let slot = self.slot_for(TypeId::of::<T>());
+        let next = SlotState::Ready(Arc::new(v));
+        let old = {
+            let mut guard = slot.state.lock();
+            let prev = std::mem::replace(&mut *guard, next);
+            slot.ready.notify_all();
+            prev
+        };
+        drop(old);
     }
 }
 
@@ -686,5 +785,154 @@ impl Ctx {
     /// A decoded outbound answer. One that does not fit its type is an internal error.
     pub fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Res<T> {
         serde_json::from_value(v).map_err(|e| Error::Internal(format!("outbound answer: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn memo_get_is_single_flight_across_20_threads() {
+        let memo = Arc::new(Memo::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(20));
+        let handles: Vec<_> = (0..20)
+            .map(|_| {
+                let (memo, calls, barrier) = (memo.clone(), calls.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    memo.get(|| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(30));
+                        42usize
+                    })
+                })
+            })
+            .collect();
+        let results: Vec<Arc<usize>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for r in &results {
+            assert_eq!(**r, 42);
+            assert!(Arc::ptr_eq(r, &results[0]));
+        }
+    }
+
+    #[test]
+    fn memo_nested_different_types_and_cross_memo_no_deadlock() {
+        struct A(usize);
+        struct B(usize);
+        let m1 = Arc::new(Memo::default());
+        let m2 = Arc::new(Memo::default());
+        let a = m1.get(|| {
+            let b = m1.get(|| B(7));
+            let c = m2.get(|| 10usize);
+            A(b.0 + *c)
+        });
+        assert_eq!(a.0, 17);
+    }
+
+    #[test]
+    fn memo_same_thread_same_type_recursion_does_not_deadlock() {
+        struct Rec(usize);
+        let memo = Memo::default();
+        let v = memo.get(|| {
+            let inner = memo.get(|| Rec(1));
+            Rec(inner.0 + 1)
+        });
+        assert_eq!(v.0, 2);
+        assert_eq!(memo.peek::<Rec>().unwrap().0, 2);
+    }
+
+    #[test]
+    fn memo_panic_and_try_get_error_wake_waiters_and_do_not_cache() {
+        struct Fallible(usize);
+        let memo = Arc::new(Memo::default());
+        let started = Arc::new(Barrier::new(2));
+
+        // 1. Panic in get() wakes waiter and leaves slot empty so retry succeeds.
+        let (m1, s1) = (memo.clone(), started.clone());
+        let t1 = std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                m1.get::<Fallible>(|| {
+                    s1.wait();
+                    std::thread::sleep(Duration::from_millis(20));
+                    panic!("boom");
+                });
+            }));
+        });
+        started.wait();
+        let recovered = memo.get(|| Fallible(99));
+        t1.join().unwrap();
+        assert_eq!(recovered.0, 99);
+        assert_eq!(memo.peek::<Fallible>().unwrap().0, 99);
+
+        // 2. Err in try_get() wakes waiter and does not cache the error.
+        struct TryVal(usize);
+        let memo2 = Arc::new(Memo::default());
+        let started2 = Arc::new(Barrier::new(2));
+        let (m2, s2) = (memo2.clone(), started2.clone());
+        let t2 = std::thread::spawn(move || {
+            m2.try_get::<TryVal>(|| {
+                s2.wait();
+                std::thread::sleep(Duration::from_millis(20));
+                Err(Error::Internal("nope".into()))
+            })
+        });
+        started2.wait();
+        let ok = memo2.try_get(|| Ok(TryVal(7))).unwrap();
+        assert!(t2.join().unwrap().is_err());
+        assert_eq!(ok.0, 7);
+        assert_eq!(memo2.peek::<TryVal>().unwrap().0, 7);
+    }
+
+    #[test]
+    fn memo_concurrent_set_wins_peek_non_blocking_and_drops_outside_lock() {
+        struct DropChecksLock {
+            val: usize,
+            memo: Arc<Memo>,
+            checked: Arc<AtomicBool>,
+        }
+        impl Drop for DropChecksLock {
+            fn drop(&mut self) {
+                // Re-entering peek() from Drop would deadlock if Memo::set dropped the old value under slot.state lock.
+                let _ = self.memo.peek::<DropChecksLock>();
+                self.checked.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let memo = Arc::new(Memo::default());
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let checked_drop = Arc::new(AtomicBool::new(false));
+
+        let (m1, e1, r1, c1) = (memo.clone(), entered.clone(), release.clone(), checked_drop.clone());
+        let builder = std::thread::spawn(move || {
+            m1.get(|| {
+                e1.wait();
+                r1.wait();
+                DropChecksLock { val: 1, memo: m1.clone(), checked: c1 }
+            })
+        });
+        entered.wait();
+        // peek() must return None immediately while builder is running (non-blocking).
+        assert!(memo.peek::<DropChecksLock>().is_none());
+        // Concurrent set() wins and wakes any waiters.
+        memo.set(DropChecksLock { val: 2, memo: memo.clone(), checked: checked_drop.clone() });
+        assert_eq!(memo.peek::<DropChecksLock>().unwrap().val, 2);
+        release.wait();
+        let returned = builder.join().unwrap();
+        assert_eq!(returned.val, 2);
+        // Replacing an existing Ready value drops the old value strictly outside the slot lock.
+        checked_drop.store(false, Ordering::SeqCst);
+        memo.set(DropChecksLock { val: 3, memo: memo.clone(), checked: checked_drop.clone() });
+        drop(returned);
+        assert!(checked_drop.load(Ordering::SeqCst));
+        assert_eq!(memo.peek::<DropChecksLock>().unwrap().val, 3);
     }
 }

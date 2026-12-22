@@ -4,7 +4,7 @@
 //! `App::run` answers the request on a connection the caller chose by the route's lane.
 use crate::{
     auth::{self, Auth}, checker::policy::Policy, http_internal, http_mcp, http_session_writes, context::{ApiSecrets, App, Ctx}, db::Db, http_boundary::{self as http, RawRequest, Reply, TaskRequest}, js, mutation_boundary::{self, Access, Command},
-    people::{person_row, sync_exception}, latch::Latch, snapshot_service::{self, BuiltSnapshot, Look, SnapshotService}, throughput::{is_schnitzel, throughput}, turns::{Class, class_of}, util::{ApiError, Category, Error, MIN, Res, hmac_hex, not_found},
+    people::{person_row, sync_exception}, latch::Latch, snapshot_service::{self, BuiltSnapshot, Look, SnapshotService}, throughput::{PersonThroughput, is_schnitzel, throughput}, turns::{Class, class_of}, util::{ApiError, Category, Error, MIN, Res, hmac_hex, not_found},
 };
 use parking_lot::Mutex;
 use regex::Regex;
@@ -403,10 +403,21 @@ pub fn person_limit(ctx: &Ctx, person: i64, key: &str, fallback: f64) -> Res<f64
     Ok(throughput(ctx, &p, false, None)?.limits.get(key).unwrap_or(fallback))
 }
 
+/// Spends one token of the person's mutation bucket and returns the computed throughput so callers can reuse it.
+pub fn contributor_mutation_with_throughput(ctx: &Ctx, person: i64) -> Res<Option<PersonThroughput>> {
+    let fallback = ctx.policy.rate("contributor_mutations_per_minute", 30.0);
+    let th = match person_row(ctx, person)? {
+        Some(p) => Some(throughput(ctx, &p, false, None)?),
+        None => None,
+    };
+    let per_min = th.as_ref().and_then(|t| t.limits.get("contributor_mutations_per_minute")).unwrap_or(fallback);
+    ctx.app.limiter.lock().take(&format!("mut:{person}"), per_min, per_min / 60_000.0, ctx.now(), "contributor-mutations")?;
+    Ok(th)
+}
+
 /// Spends one token of the person's mutation bucket, shared by HTTP and MCP.
 pub fn contributor_mutation(ctx: &Ctx, person: i64) -> Res {
-    let per_min = person_limit(ctx, person, "contributor_mutations_per_minute", ctx.policy.rate("contributor_mutations_per_minute", 30.0))?;
-    ctx.app.limiter.lock().take(&format!("mut:{person}"), per_min, per_min / 60_000.0, ctx.now(), "contributor-mutations")
+    contributor_mutation_with_throughput(ctx, person).map(drop)
 }
 
 pub fn is_schnitzel_bearer(ctx: &Ctx, authorization: Option<&str>) -> Res<bool> {

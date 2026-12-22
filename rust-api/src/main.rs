@@ -44,6 +44,13 @@ fn main() {
     // So that the linker keeps it.
     std::hint::black_box((&MIGRATIONS_MARK, &SOURCE_MARK));
     let env: Env = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
+    let cpus = std::thread::available_parallelism().map_or(2, usize::from);
+    let rayon_threads = env
+        .get("RAYON_NUM_THREADS")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| (cpus / 2).clamp(2, 4));
+    let _ = rayon::ThreadPoolBuilder::new().num_threads(rayon_threads).stack_size(STACK).build_global();
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match args.split_first() {
         None => {}

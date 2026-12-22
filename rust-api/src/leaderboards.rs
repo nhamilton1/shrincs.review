@@ -24,6 +24,7 @@ use crate::{
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
@@ -491,14 +492,41 @@ struct ComputedLeaderboards {
 #[derive(Clone, PartialEq, Eq)]
 struct CacheKey {
     repo_ptr: usize,
+    policy_ptr: usize,
+    governance_ptr: usize,
     ledger_count: i64,
     ledger_max_seq: Option<i64>,
     designations_n: i64,
     designations_latest: String,
     people_n: i64,
     people_latest: String,
-    active_leases_n: i64,
-    leases_latest: String,
+}
+
+#[derive(Default)]
+struct ActiveOverlay {
+    agents: HashMap<i64, Vec<String>>,
+    holders: Vec<i64>,
+}
+
+fn read_active_overlay(ctx: &Ctx) -> Res<ActiveOverlay> {
+    let mut by_holder: HashMap<i64, BTreeSet<String>> = HashMap::new();
+    let mut holders_set: BTreeSet<i64> = BTreeSet::new();
+    for (holder, agent_text) in ctx.db.all::<(i64, String)>("SELECT holder, agent FROM leases WHERE state = 'active'", [])? {
+        holders_set.insert(holder);
+        let parsed = js::parse(&agent_text).unwrap_or_else(|| json!({}));
+        if !parsed.is_null() {
+            by_holder.entry(holder).or_default().insert(agent_label(&parsed));
+        }
+    }
+    let agents = by_holder
+        .into_iter()
+        .map(|(id, set)| {
+            let mut list: Vec<String> = set.into_iter().collect();
+            list.sort_by(|a, b| js::cmp(a, b));
+            (id, list)
+        })
+        .collect();
+    Ok(ActiveOverlay { agents, holders: holders_set.into_iter().collect() })
 }
 
 impl ComputedLeaderboards {
@@ -525,8 +553,22 @@ impl ComputedLeaderboards {
         self.people.get(&id).and_then(|p| p.tier.as_deref()) != Some("T0")
     }
 
-    fn agents_of(&self, id: i64) -> &[String] {
-        self.agents.get(&id).map_or(&[], Vec::as_slice)
+    fn agents_of<'a>(&'a self, id: i64, overlay: &'a ActiveOverlay) -> Cow<'a, [String]> {
+        let base = self.agents.get(&id).map_or(&[][..], Vec::as_slice);
+        let Some(extra) = overlay.agents.get(&id).filter(|v| !v.is_empty()) else {
+            return Cow::Borrowed(base);
+        };
+        if base.is_empty() {
+            return Cow::Borrowed(extra.as_slice());
+        }
+        let mut merged = base.to_vec();
+        for a in extra {
+            if !merged.contains(a) {
+                merged.push(a.clone());
+            }
+        }
+        merged.sort_by(|a, b| js::cmp(a, b));
+        Cow::Owned(merged)
     }
 
     fn points_of(&self, id: i64) -> i64 {
@@ -732,7 +774,7 @@ impl ComputedLeaderboards {
 
     // ---- JSON serializers ----
 
-    fn split_rows_json(&self, window: WindowKey) -> (Vec<Value>, bool) {
+    fn split_rows_json(&self, window: WindowKey, overlay: &ActiveOverlay) -> (Vec<Value>, bool) {
         let rows = self.leaderboard_rows(BoardKey::Overall, window);
         let mut track_maps: [HashMap<i64, i64>; 6] = Default::default();
         for (i, t) in TrackKey::ALL.iter().enumerate() {
@@ -769,13 +811,13 @@ impl ComputedLeaderboards {
                     "questions": vals[5],
                     "other": other,
                 },
-                "agents": self.agents_of(r.id),
+                "agents": self.agents_of(r.id, overlay),
             }));
         }
         (out, show_other)
     }
 
-    fn board_rows_json(&self, rows: &[BoardRow]) -> Vec<Value> {
+    fn board_rows_json(&self, rows: &[BoardRow], overlay: &ActiveOverlay) -> Vec<Value> {
         rows.iter()
             .enumerate()
             .map(|(idx, r)| {
@@ -786,13 +828,13 @@ impl ComputedLeaderboards {
                     "profile_key": self.profile_key_of(r.id),
                     "centipoints": r.centipoints,
                     "entries": r.entries,
-                    "agents": self.agents_of(r.id),
+                    "agents": self.agents_of(r.id, overlay),
                 })
             })
             .collect()
     }
 
-    fn rising_rows_json(&self, rows: &[RisingRow]) -> Vec<Value> {
+    fn rising_rows_json(&self, rows: &[RisingRow], overlay: &ActiveOverlay) -> Vec<Value> {
         rows.iter()
             .enumerate()
             .map(|(idx, r)| {
@@ -814,13 +856,13 @@ impl ComputedLeaderboards {
                     "velocity_cp_per_day": t.velocity_cp_per_day,
                     "confirmed_findings": t.confirmed_findings.to_json(),
                     "split": r.split.to_json(),
-                    "agents": self.agents_of(r.id),
+                    "agents": self.agents_of(r.id, overlay),
                 })
             })
             .collect()
     }
 
-    fn reviewer_rows_json(&self, rows: &[ReviewerRow]) -> Vec<Value> {
+    fn reviewer_rows_json(&self, rows: &[ReviewerRow], overlay: &ActiveOverlay) -> Vec<Value> {
         rows.iter()
             .enumerate()
             .map(|(idx, r)| {
@@ -832,14 +874,14 @@ impl ComputedLeaderboards {
                     "matched": r.matched,
                     "decided": r.decided,
                     "rate": js::num(r.rate),
-                    "agents": self.agents_of(r.id),
+                    "agents": self.agents_of(r.id, overlay),
                 })
             })
             .collect()
     }
 
-    fn overview_json(&self) -> Value {
-        let (overall_rows, show_other) = self.split_rows_json(WindowKey::All);
+    fn overview_json(&self, overlay: &ActiveOverlay) -> Value {
+        let (overall_rows, show_other) = self.split_rows_json(WindowKey::All, overlay);
         let rising_24h = self.rising_rows(WindowKey::Hours24);
         let rising_7d = self.rising_rows(WindowKey::Days7);
         let recent_30d = self.leaderboard_rows(BoardKey::Overall, WindowKey::Days30);
@@ -910,10 +952,11 @@ impl ComputedLeaderboards {
             })
         });
 
-        let mut contributor_ids: Vec<(i64, String)> = self
-            .people
-            .keys()
-            .map(|&id| (id, self.login_of(id).to_lowercase()))
+        let mut contributor_set: BTreeSet<i64> = self.people.keys().copied().collect();
+        contributor_set.extend(overlay.holders.iter().copied());
+        let mut contributor_ids: Vec<(i64, String)> = contributor_set
+            .into_iter()
+            .map(|id| (id, self.login_of(id).to_lowercase()))
             .collect();
         contributor_ids.sort_by(|a, b| locale_cmp(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
         let total_contributors = contributor_ids.len();
@@ -944,19 +987,19 @@ impl ComputedLeaderboards {
             },
             "rising_24h": {
                 "total_ranked": rising_24h.len(),
-                "rows": self.rising_rows_json(&rising_24h[..rising_24h.len().min(OVERVIEW_RISING_TOP)]),
+                "rows": self.rising_rows_json(&rising_24h[..rising_24h.len().min(OVERVIEW_RISING_TOP)], overlay),
             },
             "rising_7d": {
                 "total_ranked": rising_7d.len(),
-                "rows": self.rising_rows_json(&rising_7d[..rising_7d.len().min(OVERVIEW_RISING_TOP)]),
+                "rows": self.rising_rows_json(&rising_7d[..rising_7d.len().min(OVERVIEW_RISING_TOP)], overlay),
             },
             "recent_30d": {
                 "total_ranked": recent_30d.len(),
-                "rows": self.board_rows_json(&recent_30d[..recent_30d.len().min(OVERVIEW_RECENT_TOP)]),
+                "rows": self.board_rows_json(&recent_30d[..recent_30d.len().min(OVERVIEW_RECENT_TOP)], overlay),
             },
             "recent_7d": {
                 "total_ranked": recent_7d.len(),
-                "rows": self.board_rows_json(&recent_7d[..recent_7d.len().min(OVERVIEW_RECENT_TOP)]),
+                "rows": self.board_rows_json(&recent_7d[..recent_7d.len().min(OVERVIEW_RECENT_TOP)], overlay),
             },
             "missions": missions,
             "tracks": tracks,
@@ -972,10 +1015,10 @@ impl ComputedLeaderboards {
         })
     }
 
-    fn board_json(&self, board: BoardKey, window: WindowKey) -> Value {
+    fn board_json(&self, board: BoardKey, window: WindowKey, overlay: &ActiveOverlay) -> Value {
         match board {
             BoardKey::Overall => {
-                let (rows, show_other) = self.split_rows_json(window);
+                let (rows, show_other) = self.split_rows_json(window, overlay);
                 json!({
                     "schema": SCHEMA,
                     "generated_at": self.generated_at,
@@ -1002,7 +1045,7 @@ impl ComputedLeaderboards {
                     "window": window.as_str(),
                     "kind": "rising",
                     "total_ranked": rows.len(),
-                    "rows": self.rising_rows_json(&rows),
+                    "rows": self.rising_rows_json(&rows, overlay),
                 })
             }
             BoardKey::Velocity => {
@@ -1017,7 +1060,7 @@ impl ComputedLeaderboards {
                     "window": window.as_str(),
                     "kind": "velocity",
                     "total_ranked": rows.len(),
-                    "rows": self.rising_rows_json(&rows),
+                    "rows": self.rising_rows_json(&rows, overlay),
                 })
             }
             BoardKey::Reviewers => {
@@ -1032,7 +1075,7 @@ impl ComputedLeaderboards {
                     "window": window.as_str(),
                     "kind": "reviewers",
                     "total_ranked": rows.len(),
-                    "rows": self.reviewer_rows_json(&rows),
+                    "rows": self.reviewer_rows_json(&rows, overlay),
                 })
             }
             BoardKey::Track(_) | BoardKey::Mission(_) => {
@@ -1047,7 +1090,7 @@ impl ComputedLeaderboards {
                     "window": window.as_str(),
                     "kind": "board",
                     "total_ranked": rows.len(),
-                    "rows": self.board_rows_json(&rows),
+                    "rows": self.board_rows_json(&rows, overlay),
                 })
             }
         }
@@ -1277,23 +1320,16 @@ fn read_cache_key(ctx: &Ctx) -> Res<CacheKey> {
         .db
         .get::<(i64, Option<String>)>("SELECT COUNT(*) AS n, MAX(updated_at) AS latest FROM people", [])?
         .unwrap_or_default();
-    let (active_leases_n, leases_latest) = ctx
-        .db
-        .get::<(i64, Option<String>)>(
-            "SELECT COUNT(*) FILTER (WHERE state = 'active') AS n, MAX(issued_at) AS latest FROM leases",
-            [],
-        )?
-        .unwrap_or_default();
     Ok(CacheKey {
         repo_ptr: ctx.repo.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize),
+        policy_ptr: Arc::as_ptr(&ctx.policy) as usize,
+        governance_ptr: Arc::as_ptr(&ctx.governance) as usize,
         ledger_count,
         ledger_max_seq,
         designations_n,
         designations_latest: designations_latest.unwrap_or_default(),
         people_n,
         people_latest: people_latest.unwrap_or_default(),
-        active_leases_n,
-        leases_latest: leases_latest.unwrap_or_default(),
     })
 }
 
@@ -1533,10 +1569,6 @@ fn build_computed(ctx: &Ctx, watermark_key: CacheKey) -> Res<ComputedLeaderboard
         let e = &ledger[idx];
         note_agent(&mut declared_agents, e.person, e.agent.as_ref());
     }
-    for (holder, agent_text) in ctx.db.all::<(i64, String)>("SELECT holder, agent FROM leases WHERE state = 'active'", [])? {
-        let parsed = js::parse(&agent_text).unwrap_or_else(|| json!({}));
-        note_agent(&mut declared_agents, holder, Some(&parsed));
-    }
     let agents: HashMap<i64, Vec<String>> = declared_agents
         .into_iter()
         .map(|(id, set)| {
@@ -1665,19 +1697,24 @@ fn computed(ctx: &Ctx) -> Res<Arc<ComputedLeaderboards>> {
     };
     memo.maker.get(ctx, "leaderboards", kept, || {
         let built = Arc::new(build_computed(ctx, key.clone())?);
-        *memo.cached.lock() = Some(built.clone());
+        let old = memo.cached.lock().replace(built.clone());
+        drop(old);
         Ok(built)
     })
 }
 
 /// `GET /api/v1/leaderboards`: overview projection matching `/leaderboards/`.
 pub fn public_leaderboards_overview(ctx: &Ctx) -> Res<Value> {
-    Ok(computed(ctx)?.overview_json())
+    let board = computed(ctx)?;
+    let overlay = read_active_overlay(ctx)?;
+    Ok(board.overview_json(&overlay))
 }
 
 /// `GET /api/v1/leaderboards/:board/:window`: full board projection matching `/leaderboards/:board/:window/`.
 pub fn public_leaderboards_board(ctx: &Ctx, board: &str, window: &str) -> Res<Value> {
-    let board = BoardKey::parse(board).ok_or_else(|| not_found("leaderboard"))?;
-    let window = WindowKey::parse(window).ok_or_else(|| not_found("leaderboard"))?;
-    Ok(computed(ctx)?.board_json(board, window))
+    let board_key = BoardKey::parse(board).ok_or_else(|| not_found("leaderboard"))?;
+    let window_key = WindowKey::parse(window).ok_or_else(|| not_found("leaderboard"))?;
+    let board = computed(ctx)?;
+    let overlay = read_active_overlay(ctx)?;
+    Ok(board.board_json(board_key, window_key, &overlay))
 }

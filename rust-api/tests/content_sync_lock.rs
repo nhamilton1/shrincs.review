@@ -605,3 +605,148 @@ fn prepared_governance_import_matches_and_swapped_repo_drops_with_zero_cache_pin
     }
     assert_eq!(weak_v1.strong_count(), 0, "old RepoContent must not be pinned by any process cache after publish");
 }
+
+#[test]
+fn shared_atlas_cache_is_single_flight_zero_pin_policy_aware_and_lazy_built_at() {
+    use shrincs_api::{
+        atlas_cache::drop_stale_atlas,
+        checker::policy::Policy,
+        latch::MakingHook,
+        leases::{claim_task, lease_atlas_ready, prepare_lease_atlas},
+        replenish::{digest_atlas_ready, prepare_digest_atlas},
+        util::{MIN, iso},
+    };
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let dir = Temp::new();
+    let root = dir.join("content");
+    let v1 = Arc::new(content_v2(&root));
+    let policy_v1 = Arc::new(loader::load_policy(&root).unwrap());
+    let gov_v1 = Arc::new(loader::load_governance(&root).unwrap());
+
+    // 1. Concurrent prepare_lease_atlas + prepare_digest_atlas share 1 build and return Arc::ptr_eq.
+    let db_path = dir.join("shared-atlas.sqlite");
+    let writer = shrincs_api::db::open_db(Some(&db_path)).unwrap();
+    let reader_a = shrincs_api::db::open_reader(&db_path).unwrap();
+    let reader_b = shrincs_api::db::open_reader(&db_path).unwrap();
+    let mut env = Env::new();
+    env.db = writer.clone();
+    {
+        let mut c = env.app.content.write();
+        c.policy = policy_v1.clone();
+        c.governance = gov_v1.clone();
+        c.repo = Some(v1.clone());
+        c.repo_root = root.to_string_lossy().into();
+    }
+    {
+        let ctx = env.app.ctx(Db::hold(&writer));
+        import_repo(&ctx, "init", "system:import", Some(v1.clone()), false).unwrap();
+    }
+    let builds = Arc::new(AtomicUsize::new(0));
+    let b_hook = builds.clone();
+    let hook = env.app.state.get(MakingHook::default);
+    let _ = hook.0.set(Box::new(move |name| {
+        if name == "knowledge-atlas" {
+            b_hook.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }));
+
+    let barrier = Arc::new(Barrier::new(2));
+    let (app_a, app_b) = (env.app.clone(), env.app.clone());
+    let (bar_a, bar_b) = (barrier.clone(), barrier.clone());
+    let t_lease = std::thread::spawn(move || {
+        let ctx = app_a.ctx(Db::hold_reader(&reader_a));
+        bar_a.wait();
+        prepare_lease_atlas(&ctx).unwrap().unwrap()
+    });
+    let t_digest = std::thread::spawn(move || {
+        let ctx = app_b.ctx(Db::hold_reader(&reader_b));
+        bar_b.wait();
+        prepare_digest_atlas(&ctx, None).unwrap();
+        prepare_lease_atlas(&ctx).unwrap().unwrap()
+    });
+    let atlas_a = t_lease.join().unwrap();
+    let atlas_b = t_digest.join().unwrap();
+    assert!(Arc::ptr_eq(&atlas_a, &atlas_b), "lease and digest must share one KnowledgeAtlas");
+    assert_eq!(builds.load(Ordering::SeqCst), 1, "concurrent callers must build atlas once");
+
+    // 2. Lazy built_at preserved when digest/prepare built before lease: advancing clock before first claim stamps lease time.
+    let lease_time = common::NOW + 10 * MIN;
+    env.clock.store(lease_time, Ordering::SeqCst);
+    add_person(&env, 88_001, "atlas-claimer");
+    {
+        let ctx = env.app.ctx(Db::hold(&writer));
+        ctx.db.run(
+            "UPDATE people SET tier = 'T2', capability = '{\"tools\":[\"python\",\"rust\"],\"tracks\":[\"cryptography\",\"engineering\",\"general\"]}' WHERE id = 88001",
+            [],
+        ).unwrap();
+        let body = json!({ "task": "TASK-000001", "agent": { "tool": "cc", "model": "m1", "autonomy": "supervised", "operator_reviewed": true, "protocol_version": "0.1.0" } });
+        let pkt = claim_task(&ctx, 88_001, body.as_object().unwrap(), "atlas-claim-1").unwrap();
+        assert_eq!(
+            pkt["knowledge_context"]["snapshot"]["built_at"].as_str(),
+            Some(iso(lease_time).as_str()),
+            "first lease read after prepare/digest must stamp built_at lazily at lease time",
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "claim must reuse prepared atlas without rebuilding");
+    }
+
+    // 3. Same-timestamp verdict update invalidates via DesignationVersion checksum.
+    {
+        let ctx = env.app.ctx(Db::hold(&writer));
+        let ts = "2026-12-10T12:00:00Z";
+        ctx.db.run(
+            "INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, citations, reasoning, model, cost_micros, effect, at, proof_related)
+             VALUES ('FND-000001', 'finding', 'ARJ-1', 'h', 'accept', 'medium', 0.9, '[]', 'r', 'm', 1, 'decides', ?, 0)",
+            [ts],
+        ).unwrap();
+        assert!(!lease_atlas_ready(&ctx).unwrap());
+        let a1 = prepare_lease_atlas(&ctx).unwrap().unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+        // Mutate verdict with IDENTICAL timestamp and length (`accept` -> `refute`, both 6 chars!).
+        ctx.db.run("UPDATE designations SET verdict = 'refute' WHERE object = 'FND-000001'", []).unwrap();
+        assert!(!lease_atlas_ready(&ctx).unwrap(), "same-timestamp same-length verdict edit must invalidate via checksum");
+        let a2 = prepare_lease_atlas(&ctx).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&a1, &a2));
+        assert_eq!(builds.load(Ordering::SeqCst), 3);
+    }
+
+    // 4. Policy-only swap (mutating strata) invalidates shared atlas.
+    {
+        let mut pol_v2 = policy_v1.0.clone();
+        pol_v2["strata"]["version"] = json!("strata-swapped-test");
+        env.app.content.write().policy = Arc::new(Policy(pol_v2));
+        let ctx = env.app.ctx(Db::hold(&writer));
+        assert!(!lease_atlas_ready(&ctx).unwrap(), "strata policy swap must invalidate atlas");
+        assert!(!digest_atlas_ready(&ctx).unwrap() || !ctx.policy.on(&["strata", "synthesis", "auto_dispatch_digests"]));
+        let _ = prepare_lease_atlas(&ctx).unwrap().unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 4);
+    }
+
+    // 5. Content publish + drop_stale_atlas releases old RepoContent with zero strong pins.
+    let weak_v1 = Arc::downgrade(&v1);
+    drop(atlas_a);
+    drop(atlas_b);
+    drop(v1);
+    let v2 = Arc::new(loader::load_repo(&root).unwrap());
+    {
+        let ctx = env.app.ctx(Db::hold(&writer)).staged();
+        env.app.publish(&ctx.db, || {
+            let ctx = &ctx.replace_content(|c| (c.policy, c.governance, c.repo, c.repo_root) = (policy_v1.clone(), gov_v1.clone(), Some(v2.clone()), root.to_string_lossy().into()));
+            let entry = shrincs_api::audit::append_audit(ctx, shrincs_api::audit::AuditInput {
+                at: ctx.now_iso(), actor: "system:test".into(), op: "content.sync", object: "v2-atlas".into(),
+                new_state: Some("imported".into()), request_id: "r-atlas".into(), ..Default::default()
+            })?;
+            Ok(((), ctx.content(), entry.seq))
+        }).unwrap();
+    }
+    drop_stale_atlas(&env.app);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while weak_v1.strong_count() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(weak_v1.strong_count(), 0, "shared atlas cache must hold zero strong RepoContent pins after publish + drop_stale_atlas");
+}

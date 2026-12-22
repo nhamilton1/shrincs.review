@@ -1050,6 +1050,7 @@ impl ContentSync {
         self.app.note_writer_hold("content-sync", writer_ms);
         if result.is_ok() {
             crate::mcp::corpus::drop_stale_corpus(&self.app);
+            crate::atlas_cache::drop_stale_atlas(&self.app);
         } else {
             forget_writer_answered_duplicates(&self.app);
         }

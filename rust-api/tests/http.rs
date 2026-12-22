@@ -300,16 +300,26 @@ fn a_command_sent_twice_is_done_once() {
     let api = Api::new();
     let Who::Token(token) = api.sign_in(9_500_001) else { unreachable!() };
     assert_eq!(api.ask(&Who::Token(token.clone()), "PUT", "/api/v1/me/profile", profile()).0, 200);
-    let send = |key: Option<&str>, body: Value| {
+    let send_raw = |key: Option<&str>, body: Value| {
         let bearer = format!("Bearer {token}");
         let mut headers = vec![("x-forwarded-for", "10.4.0.1"), ("authorization", bearer.as_str()), ("content-type", "application/json")];
         headers.extend(key.map(|k| ("idempotency-key", k)));
-        answer(&api.send("POST", "/api/v1/leases/claim", &headers, &body.to_string()))
+        api.send("POST", "/api/v1/leases/claim", &headers, &body.to_string())
     };
-    let (status, first) = send(Some("a-key-0001"), claim("TASK-000002"));
+    let send = |key: Option<&str>, body: Value| answer(&send_raw(key, body));
+    let first_reply = send_raw(Some("a-key-0001"), claim("TASK-000002"));
+    let (status, first) = answer(&first_reply);
     assert_eq!(status, 200, "{first}");
-    let (status, second) = send(Some("a-key-0001"), claim("TASK-000002"));
+    let second_reply = send_raw(Some("a-key-0001"), claim("TASK-000002"));
+    let (status, second) = answer(&second_reply);
     assert_eq!((status, &second["lease"]["id"]), (200, &first["lease"]["id"]));
+    assert_eq!(first_reply.body, second_reply.body, "replayed idempotent response must be byte-identical");
+    assert_eq!(first["reserved_ids"], second["reserved_ids"]);
+    let stored_body: String = Db::hold(&api.env.db)
+        .get("SELECT body FROM idempotency WHERE key = 'a-key-0001'", [])
+        .unwrap()
+        .expect("idempotency row");
+    assert_eq!(stored_body.as_bytes(), &*first_reply.body);
     assert!(send(Some("a-key-0001"), claim("TASK-000003")).0 >= 400);
     assert_eq!(send(None, claim("TASK-000003")).0, 400);
     assert_eq!(api.count("SELECT COUNT(*) FROM leases"), 1);
@@ -732,4 +742,75 @@ fn auto_review_budget_cap_and_null_fallback() {
     let incidents = status_cap["incidents"].as_array().unwrap();
     assert_eq!(incidents.len(), 1, "{status_cap}");
     assert!(incidents[0]["summary"].as_str().unwrap().contains("Auto-review paused by budget cap (day-cap)"));
+}
+
+#[test]
+fn heartbeat_and_next_reuse_authorized_throughput_and_audit_expire_once() {
+    let api = Api::new();
+    let person_id = 9_500_077;
+    let who = api.sign_in(person_id);
+    assert_eq!(api.ask(&who, "PUT", "/api/v1/me/profile", profile()).0, 200);
+    // Promote to T2 and attach an expired throughput override so the very first mutation triggers `throughput.expire`.
+    {
+        let db = Db::hold(&api.env.db);
+        db.run("UPDATE people SET tier = 'T2' WHERE id = ?", [person_id]).unwrap();
+        db.run(
+            "INSERT INTO controls (scope, value, reason, by, at)
+             VALUES (?, '{\"profile\":\"earned-proven\",\"expires\":\"2026-01-01T00:00:00.000Z\",\"reason\":\"r\",\"by\":\"u1\"}', 'r', 'u1', '2025-12-30T00:00:00.000Z')",
+            [format!("throughput:{person_id}")],
+        )
+        .unwrap();
+    }
+
+    // Claim a task (also exercises authorize -> throughput reuse and expires the stale throughput override exactly once).
+    let (code, claimed) = api.ask(&who, "POST", "/api/v1/leases/claim", claim("TASK-000002"));
+    assert_eq!(code, 200, "{claimed}");
+    let lease_id = claimed["lease"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        api.count(&format!("SELECT COUNT(*) FROM audit WHERE op = 'throughput.expire' AND object = 'u{person_id}'")),
+        1,
+        "expired throughput override must be audited exactly once",
+    );
+
+    // First heartbeat (hb_seq 0 -> 1) always succeeds.
+    let (code, hb1) = api.ask(&who, "POST", &format!("/api/v1/leases/{lease_id}/heartbeat"), json!({ "seq": 1 }));
+    assert_eq!(code, 200, "{hb1}");
+    // Immediate second heartbeat (hb_seq 1 -> 2, 1 second later) must enforce T2 heartbeat_min_interval_seconds via cached AuthorizedThroughput.
+    api.pass(1_000);
+    let (code, hb2) = api.ask(&who, "POST", &format!("/api/v1/leases/{lease_id}/heartbeat"), json!({ "seq": 2 }));
+    assert_eq!((code, hb2["reason"].as_str()), (429, Some("heartbeat-min-interval")), "{hb2}");
+
+    // Grant an active throughput profile with shorter heartbeat_min_interval_seconds (or check fresh request sees updated control):
+    // Fresh request after control/profile change computes fresh throughput (not stale across requests).
+    let short_profile = {
+        let pol = api.env.app.content.read().policy.clone();
+        pol.at(&["rates", "profiles"])
+            .and_then(Value::as_object)
+            .and_then(|m| {
+                m.iter().find_map(|(name, v)| {
+                    let s = v.get("heartbeat_min_interval_seconds").and_then(Value::as_f64)?;
+                    (s <= 10.0).then(|| (name.clone(), s))
+                })
+            })
+    };
+    if let Some((prof_name, secs)) = short_profile {
+        {
+            let db = Db::hold(&api.env.db);
+            db.run(
+                "INSERT OR REPLACE INTO controls (scope, value, reason, by, at) VALUES (?, ?, 'r', 'u1', '2026-12-10T00:00:00.000Z')",
+                [
+                    format!("throughput:{person_id}"),
+                    json!({ "profile": prof_name, "expires": "2099-01-01T00:00:00.000Z", "reason": "r", "by": "u1" }).to_string(),
+                ],
+            )
+            .unwrap();
+        }
+        api.pass((secs as i64 + 1) * 1_000);
+        let (code, hb3) = api.ask(&who, "POST", &format!("/api/v1/leases/{lease_id}/heartbeat"), json!({ "seq": 2 }));
+        assert_eq!(code, 200, "fresh request after profile change must see updated heartbeat_min_interval_seconds: {hb3}");
+    }
+    assert_eq!(
+        api.count(&format!("SELECT COUNT(*) FROM audit WHERE op = 'throughput.expire' AND object = 'u{person_id}'")),
+        1,
+    );
 }

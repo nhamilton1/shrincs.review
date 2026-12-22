@@ -2,7 +2,7 @@
 use crate::{
     app, auth::{self, Auth}, checker::{envelope::envelope, schema::is_lead_auto_id}, context::{App, Ctx}, graveyard_mission::{MISALIGNMENT_SUFFIX, legacy_misalignment_scope},
     http_boundary::{self as http, PUBLIC_BODY_LIMIT, Reply, TaskRequest},
-    js, latch::Latch, tasks, throughput::is_schnitzel, util::{ApiError, Category, Error, HOUR, Object, Res, fail, invalid, sha256},
+    js, latch::Latch, tasks, throughput::{PersonThroughput, is_schnitzel}, util::{ApiError, Category, Error, HOUR, Object, Res, fail, invalid, sha256},
 };
 use parking_lot::Mutex;
 use rusqlite::params;
@@ -53,6 +53,18 @@ fn check_role_and_csrf(ctx: &Ctx, c: &TaskRequest, a: &Auth, access: Access) -> 
     auth::check_origin_and_csrf(ctx, a, c.header("origin").as_deref(), c.header("x-csrf-token").as_deref())
 }
 
+struct AuthorizedThroughput {
+    person: i64,
+    request_id: String,
+    throughput: Arc<PersonThroughput>,
+}
+
+/// Returns the throughput computed during `authorize` for `(person, request_id)` in this request context.
+pub fn authorized_throughput(ctx: &Ctx, person: i64, request_id: &str) -> Option<Arc<PersonThroughput>> {
+    let hit = ctx.memo.peek::<AuthorizedThroughput>()?;
+    (hit.person == person && hit.request_id == request_id).then(|| hit.throughput.clone())
+}
+
 fn authorize(ctx: &Ctx, c: &TaskRequest, a: &Auth, access: Access) -> Res {
     check_role_and_csrf(ctx, c, a, access)?;
     if a.session.role == "orchestrator" {
@@ -63,7 +75,13 @@ fn authorize(ctx: &Ctx, c: &TaskRequest, a: &Auth, access: Access) -> Res {
         }
         ctx.db.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [key, js::number_text(used + 1.0)])?;
     } else if !is_schnitzel(ctx, a.person)? {
-        app::contributor_mutation(ctx, a.person)?;
+        if let Some(th) = app::contributor_mutation_with_throughput(ctx, a.person)? {
+            ctx.memo.set(AuthorizedThroughput {
+                person: a.person,
+                request_id: c.request_id.clone(),
+                throughput: Arc::new(th),
+            });
+        }
     }
     Ok(())
 }

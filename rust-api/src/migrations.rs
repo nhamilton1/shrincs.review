@@ -392,4 +392,17 @@ pub const MIGRATIONS: &[&str] = &[
    ALTER TABLE device_flows ADD COLUMN replay_enc TEXT;
    ALTER TABLE device_flows ADD COLUMN replay_at TEXT;
    ALTER TABLE device_flows ADD COLUMN enc_seq INTEGER NOT NULL DEFAULT 0;"#,
+  // v31: partial & targeted indexes for live_status throughput/triage, auto_review_jobs queue/stall scans,
+  // designations provisional/unverified filters, and sweep lease_reservations cleanup.
+  r#"CREATE INDEX IF NOT EXISTS leases_issued_at ON leases(issued_at);
+   CREATE INDEX IF NOT EXISTS submissions_at ON submissions(at);
+   CREATE INDEX IF NOT EXISTS merges_merged_at ON merges(merged_at);
+   CREATE INDEX IF NOT EXISTS auto_review_jobs_done_updated ON auto_review_jobs(updated_at) WHERE state = 'done';
+   CREATE INDEX IF NOT EXISTS auto_review_jobs_dispatched_updated ON auto_review_jobs(updated_at) WHERE state = 'dispatched';
+   CREATE INDEX IF NOT EXISTS auto_review_jobs_queued_created ON auto_review_jobs(created_at, id) WHERE state = 'queued';
+   CREATE INDEX IF NOT EXISTS intake_state_received_at ON intake(state, received_at, id);
+   CREATE INDEX IF NOT EXISTS reports_state_at ON reports(state, at, id);
+   CREATE INDEX IF NOT EXISTS designations_provisional ON designations(at, object) WHERE effect = 'provisional' AND confirmed_by IS NULL;
+   CREATE INDEX IF NOT EXISTS designations_prover_unverified ON designations(at, object) WHERE proof_related = 1 AND prover_verified_by IS NULL;
+   CREATE INDEX IF NOT EXISTS lease_reservations_ended ON lease_reservations(COALESCE(ended_at, expires_at)) WHERE state != 'pending';"#,
 ];

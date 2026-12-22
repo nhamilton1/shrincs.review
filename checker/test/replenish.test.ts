@@ -13,7 +13,7 @@ const on: ReplenishPolicy = { ...DEFAULT_REPLENISH_POLICY, enabled: true };
 
 describe("replenish policy", () => {
   it("the repository policy turns the rule on at 500 / 2000 with batches of 25, productive-area recycling and mission stratum weights, and a full batch pays question_batch_full", () => {
-    expect(policy.dispatch.version).toBe("dispatch-16");
+    expect(policy.dispatch.version).toBe("dispatch-17");
     expect(replenishPolicy(policy)).toEqual({
       enabled: true, low_water: 500, target: 2000, questions_per_task: 25, max_open_sourcing_tasks: 20, per_person_concurrent: 1,
       per_person_tasks_per_day: 10, per_person_area_cooldown_hours: 24, priority: 96, area_pool: 12, area_kinds: ["SPC", "COD", "IMP", "CON"], min_area_lines: 5,

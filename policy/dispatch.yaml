@@ -1,5 +1,5 @@
 # Next-task ordering (REQ-543). Applied in order; ties broken at random among the top candidates (REQ-592).
-version: dispatch-16
+version: dispatch-17
 order:
   - high-critical-review-slots
   - finding-review-slots
@@ -157,7 +157,8 @@ replenish:
 # issuing work reads every open task, as before dispatch-7.
 active_window:
   enabled: true
-  size: 5000
+  # Reduced from 5000 to 1000 (dispatch-17) to keep /leases/next and snapshot builds lean while refill_below: 500 sustains offer depth.
+  size: 1000
   refill_below: 500
   kinds: [lead-research]
   check_interval_seconds: 15

@@ -17,7 +17,7 @@ use crate::{
         knowledge_web::{BuildAtlasOptions, KnowledgeAtlas, build_knowledge_atlas},
         model::{RecordFile, RepoContent}, policy::Policy, text::{ascii_runs, has_word, tokens},
     },
-    context::Ctx, js, latch::OneMaker, task_catalog::Loose, tasks::{LIVE_LEASE_SQL, MERGED_LEASE_SQL, SlotCounts, derive_ctx, live_state}, window::task_window, util::{Object, Res, numbers, strings},
+    context::Ctx, js, latch::OneMaker, task_catalog::Loose, tasks::{LIVE_LEASE_SQL, MERGED_LEASE_SQL, SlotCounts, derive_ctx, live_state, memoized_reads}, window::task_window, util::{Object, Res, numbers, strings},
 };
 use indexmap::IndexMap;
 use parking_lot::Mutex;
@@ -494,14 +494,14 @@ fn or_null_of(r: &RecordFile, key: &str) -> Value {
 
 /// Lightweight O(1) stamp of designations state without full-row materialization, sorting, or SHA-256 hashing (ADR 0035).
 #[derive(Clone, PartialEq, Eq, Debug)]
-struct DesignationVersion {
+pub(crate) struct DesignationVersion {
     audit_seq: i64,
     count: i64,
     latest: String,
     checksum: i64,
 }
 
-fn designation_version(ctx: &Ctx) -> Res<DesignationVersion> {
+pub(crate) fn designation_version(ctx: &Ctx) -> Res<DesignationVersion> {
     // Four O(log N) covering-index rightmost seeks on `audit_op_seq`.
     let audit_seq = ctx.db.get::<i64>(
         "SELECT MAX(s) FROM (
@@ -667,7 +667,7 @@ fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> R
         finding_targets.push((id, entry_idx as usize, finding_idx));
     }
 
-    let assessment = derive_ctx(ctx, Some(repo))?;
+    let assessment = memoized_reads(derive_ctx(ctx, Some(repo))?);
     let mut live = prev.live.clone();
     let mut outcomes = prev.outcomes.clone();
     let mut outcome_impacted = prev.atlas_stale;
@@ -950,7 +950,7 @@ fn build(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> Res<Corpus> {
         });
     };
     let base = repo.memo.get(|| StaticCache(Arc::new(build_static(&ctx.policy, Some(repo))))).0.clone();
-    let assessment = derive_ctx(ctx, Some(repo))?;
+    let assessment = memoized_reads(derive_ctx(ctx, Some(repo))?);
     let derived_all = derive_all(repo, &assessment, &[])?;
     let outcomes: IndexMap<String, FindingOutcome> = derived_all.findings.iter().map(|o| (o.id.clone(), o.clone())).collect();
 

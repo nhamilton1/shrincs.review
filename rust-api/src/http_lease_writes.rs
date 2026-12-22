@@ -28,7 +28,11 @@ fn is_patron_bot(a: &Auth) -> bool {
 
 fn next(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {
     if !is_schnitzel(ctx, a.person)? {
-        let gap = person_limit(ctx, a.person, "next_task_min_interval_seconds", ctx.policy.rate("next_task_min_interval_seconds", 10.0))?;
+        let fallback = ctx.policy.rate("next_task_min_interval_seconds", 10.0);
+        let gap = match crate::mutation_boundary::authorized_throughput(ctx, a.person, &c.request_id) {
+            Some(th) => th.limits.get("next_task_min_interval_seconds").unwrap_or(fallback),
+            None => person_limit(ctx, a.person, "next_task_min_interval_seconds", fallback)?,
+        };
         ctx.app.limiter.lock().interval(&format!("next:{}", a.person), gap * 1000.0, ctx.now(), "next-task-interval")?;
     }
     sweep_if_stale(ctx)?;
@@ -61,7 +65,8 @@ fn cancel_reservation(ctx: &Ctx, a: &Auth, _: &Object, c: &TaskRequest) -> Res<V
 fn heartbeat(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {
     let id = c.param("id");
     settle_lease(ctx, id, ctx.now(), None)?;
-    leases::heartbeat(ctx, a.person, id, body, &c.request_id)
+    let precomputed = crate::mutation_boundary::authorized_throughput(ctx, a.person, &c.request_id);
+    leases::heartbeat_with(ctx, a.person, id, body, &c.request_id, precomputed)
 }
 
 fn extend(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {

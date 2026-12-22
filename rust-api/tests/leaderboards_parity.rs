@@ -508,3 +508,74 @@ fn reviewer_board_uses_derived_finding_outcomes_not_review_history_table() {
     let api = Api::new();
     assert_eq!(api.get(&Who::Nobody, "/api/v1/leaderboards").0, 200);
 }
+
+#[test]
+fn active_lease_overlay_reflects_agents_with_zero_rebuilds() {
+    use shrincs_api::latch::MakingHook;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let snapshot: Value = serde_json::from_str(&fs::read_to_string(checkout().join("tests/fixtures/api-snapshot.json")).unwrap()).unwrap();
+    let h = FixtureHarness::from_snapshot(&checkout().join("tests/fixtures/content"), &snapshot);
+    let builds = Arc::new(AtomicUsize::new(0));
+    let builds_hook = builds.clone();
+    let hook = h.app.state.get(MakingHook::default);
+    let _ = hook.0.set(Box::new(move |name| {
+        if name == "leaderboards" {
+            builds_hook.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+
+    // Warm leaderboards once via direct function call (bypassing 15s HTTP response cache to exercise ComputedLeaderboards cache directly).
+    let ctx = h.app.ctx(Db::hold(&h.db));
+    let ov1 = shrincs_api::leaderboards::public_leaderboards_overview(&ctx).unwrap();
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    let target_id = ov1["overall"]["rows"].as_array().unwrap()[0]["id"].as_i64().unwrap();
+    let agents_for = |v: &Value| {
+        v["overall"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == target_id)
+            .unwrap()["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert!(!agents_for(&ov1).iter().any(|a| a.contains("overlay-synth-model")));
+
+    // Insert an active lease with a brand-new agent model for `target_id` — must appear with ZERO rebuilds.
+    ctx.db
+        .run(
+            "INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+             VALUES ('LSE-OV-1', 'TASK-OVERLAY-99', 1, ?, 'area-review', '{\"tool\":\"overlay-cli\",\"model\":\"overlay-synth-model\"}',
+                     '2026-12-10T11:59:00Z', '2026-12-10T11:59:00Z', '2026-12-10T12:59:00Z', '2026-12-10T13:59:00Z', 'active', '2026-12-10T11:59:00Z')",
+            [target_id],
+        )
+        .unwrap();
+    let ov2 = shrincs_api::leaderboards::public_leaderboards_overview(&ctx).unwrap();
+    let board2 = shrincs_api::leaderboards::public_leaderboards_board(&ctx, "overall", "all").unwrap();
+    assert_eq!(builds.load(Ordering::SeqCst), 1, "active lease insert must not trigger leaderboard rebuild");
+    assert!(agents_for(&ov2).iter().any(|a| a.contains("overlay-synth-model")), "{:?}", agents_for(&ov2));
+    assert!(
+        board2["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == target_id)
+            .unwrap()["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|a| a.contains("overlay-synth-model"))
+    );
+
+    // Release the lease — agent must disappear immediately with ZERO rebuilds.
+    ctx.db.run("UPDATE leases SET state = 'released' WHERE id = 'LSE-OV-1'", []).unwrap();
+    let ov3 = shrincs_api::leaderboards::public_leaderboards_overview(&ctx).unwrap();
+    assert_eq!(builds.load(Ordering::SeqCst), 1, "active lease release must not trigger leaderboard rebuild");
+    assert!(!agents_for(&ov3).iter().any(|a| a.contains("overlay-synth-model")));
+}

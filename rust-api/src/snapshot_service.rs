@@ -8,12 +8,14 @@ use parking_lot::{Condvar, Mutex};
 use std::{io::Write, sync::{Arc, OnceLock}, time::Duration};
 
 /// A body is refreshed once it is this old.
-const TTL: Ms = 60_000;
+const TTL: Ms = 180_000;
 /// A body older than this is not served while a build can still replace it. The site build accepts up to 5 minutes.
-const MAX_STALE: Ms = 180_000;
+const MAX_STALE: Ms = 225_000;
 const RETRY: Ms = 5_000;
 /// The edge/browser TTL never drops below this, also while a stale body is served during a rebuild.
 const MIN_CACHE_SECONDS: i64 = 30;
+/// Cap advertised edge/browser max-age to 60 s even when origin TTL is longer.
+const MAX_CACHE_SECONDS: i64 = 60;
 /// While a stale body is being replaced, clients may keep using it for this long without blocking.
 const STALE_WHILE_REVALIDATE_SECONDS: i64 = 60;
 
@@ -113,17 +115,21 @@ impl SnapshotService {
     }
     /// For tests: as before the first build.
     pub fn forget(&self) {
-        self.state.lock().good = None;
+        let old = self.state.lock().good.take();
+        drop(old);
     }
 
     /// Before the writer closes. A build that only reads or compresses goes on and is thrown away; what it found missing in the audit
     /// log, the next build finds again.
     pub fn stop(&self) {
-        let mut s = self.state.lock();
-        s.stopping = true;
-        let _ = self.written.wait_while_for(&mut s, |s| s.writing, LAST_WRITE);
+        {
+            let mut s = self.state.lock();
+            s.stopping = true;
+            let _ = self.written.wait_while_for(&mut s, |s| s.writing, LAST_WRITE);
+        }
         // The writer can only empty the write-ahead log when it is the last to close. A build that still runs closes them at its end.
-        *self.connections.lock() = None;
+        let old = self.connections.lock().take();
+        drop(old);
     }
 
     pub fn is_building(&self) -> bool {
@@ -167,16 +173,21 @@ impl SnapshotService {
         let started = std::thread::Builder::new().name("snapshot".into()).stack_size(16 << 20).spawn(move || {
             let Some(service) = app.snapshots.get() else { return };
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&app, service, now)));
-            let mut s = service.state.lock();
-            match out {
-                Ok(Ok(body)) => s.good = Some(Arc::new(body)),
-                failed => {
-                    s.retry_at = app.host.now() + RETRY;
-                    eprintln!("ALERT api-worker-failed {{\"stage\":\"read-snapshot\"}} {}", failed.err().map_or("build failed", |_| "panic"));
-                }
-            }
-            s.building = None;
-            latch.open();
+            let old = {
+                let mut s = service.state.lock();
+                let old = match out {
+                    Ok(Ok(body)) => s.good.replace(Arc::new(body)),
+                    failed => {
+                        s.retry_at = app.host.now() + RETRY;
+                        eprintln!("ALERT api-worker-failed {{\"stage\":\"read-snapshot\"}} {}", failed.err().map_or("build failed", |_| "panic"));
+                        None
+                    }
+                };
+                s.building = None;
+                latch.open();
+                old
+            };
+            drop(old);
         });
         if started.is_err() {
             (s.building, s.retry_at) = (None, now + RETRY);
@@ -208,7 +219,7 @@ fn build(app: &Arc<App>, service: &SnapshotService, now: Ms) -> Res<BuiltSnapsho
 /// `stale-while-revalidate` for browser caches; CloudFront pins its edge TTL with its cache policy.
 fn cache_control(s: &BuiltSnapshot, now: Ms) -> String {
     let age = now - s.built_at;
-    let max_age = (TTL - age).div_euclid(1000).max(MIN_CACHE_SECONDS);
+    let max_age = (TTL - age).div_euclid(1000).clamp(MIN_CACHE_SECONDS, MAX_CACHE_SECONDS);
     if age >= TTL {
         format!("public, max-age={max_age}, stale-while-revalidate={STALE_WHILE_REVALIDATE_SECONDS}")
     } else {
@@ -309,11 +320,12 @@ mod tests {
         let fresh = BuiltSnapshot { body: Body::of("old"), site: Body::of("old-site"), built_at: at };
         let cc = |now| reply(&fresh, View::Full, Some("gzip"), None, now).headers.iter().find(|h| h.0 == "cache-control").map(|h| h.1.clone()).unwrap();
         assert_eq!(cc(at), "public, max-age=60");
-        assert_eq!(cc(at + 55_000), "public, max-age=30");
-        assert_eq!(cc(at + 59_999), "public, max-age=30");
-        assert_eq!(cc(at + 60_000), "public, max-age=30, stale-while-revalidate=60");
+        assert_eq!(cc(at + 120_000), "public, max-age=60");
+        assert_eq!(cc(at + 150_000), "public, max-age=30");
+        assert_eq!(cc(at + 179_999), "public, max-age=30");
+        assert_eq!(cc(at + 180_000), "public, max-age=30, stale-while-revalidate=60");
         let etag = fresh.body.etag().to_owned();
-        let not_modified = reply(&fresh, View::Full, Some("gzip"), Some(&etag), at + 70_000);
+        let not_modified = reply(&fresh, View::Full, Some("gzip"), Some(&etag), at + 190_000);
         assert_eq!(not_modified.status, 304);
         assert!(not_modified.headers.iter().any(|h| h.0 == "cache-control" && h.1 == "public, max-age=30, stale-while-revalidate=60"));
         let site_reply = reply(&fresh, View::Site, None, None, at);

@@ -9,28 +9,28 @@
 //! questions (their subject names the lease), `task.state`, `lease.fulfill` and `ledger.post` the rest.
 use crate::mirror_feedback::mirror_learning_index;
 use crate::{
-    audit::{AuditInput, append_audit}, autoreview::designations_fingerprint,
+    audit::{AuditInput, append_audit},
     checker::{
         follow_ups::{follow_up_leads, follow_up_policy, similar},
-        knowledge_web::{BuildAtlasOptions, DigestShardPlan, KnowledgeAtlas, WebRecordInput, build_knowledge_atlas, compute_inputs_merkle_root, plan_digest_shards, record_content_sha256},
+        knowledge_web::{DigestShardPlan, KnowledgeAtlas, WebRecordInput, compute_inputs_merkle_root, plan_digest_shards, record_content_sha256},
         locus::classify_target_id_stratum,
         model::{RecordFile, RepoContent, Stratum},
         replenish::{Area, AreaMention, ReplenishPolicy, SourcingLeaseHistory, batch_pay, pick_area, plain_question_issue, rank_areas, replenish_policy, sourcing_lease_blocks_area, sourcing_tasks_needed},
         window::window_area,
     },
-    context::Ctx, controls::paused_scopes, db::Args, js, ops::{LedgerInput, post_ledger},
+    context::Ctx, controls::paused_scopes, db::{Args, Db}, js, ops::{LedgerInput, post_ledger},
     tasks::{
-        ANSWERABLE_KINDS, DIGEST_IMPORTED, SlotCounts, SynthSpec, Restore, TaskRow, all_slot_counts, answered_or_pending_task_ids, derive_ctx, digest_arrived, digest_fingerprint,
-        digest_task_input_root, ensure_synthetic, live_state, memoized_reads, published_digests, task_row, withheld_sets,
+        ANSWERABLE_KINDS, DIGEST_IMPORTED, SlotCounts, SynthSpec, Restore, TaskRow, all_slot_counts, answered_or_pending_task_ids, digest_arrived, digest_fingerprint,
+        digest_task_input_root, ensure_synthetic, live_state, published_digests, task_row, withheld_sets,
     },
-    util::{ApiError, Category, Ms, Object, Res, fail, invalid, not_found, parse_json, strings}, window::{backlog_count, task_window},
+    util::{ApiError, Category, Ms, Object, Res, fail, invalid, not_found, parse_json, strings}, window::{backlog_count, task_window, with_placement},
 };
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use regex::Regex;
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::{collections::{HashMap, HashSet}, sync::{Arc, LazyLock, Weak}};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, LazyLock}};
 
 /// Synthetic-task subject suffix of a question-sourcing task: `<area node ID>#sourcing`.
 pub const SOURCING_SUFFIX: &str = "#sourcing";
@@ -70,8 +70,12 @@ pub const SOURCING_CLOSE_REASONS: [&str; 7] = [SOURCING_COMPLETE, SOURCING_EXHAU
 /// `implementer_entries.subject` of a question sent under a sourcing lease: `sourcing:<lease ID>`.
 pub const SOURCED_SUBJECT_PREFIX: &str = "sourcing:";
 
+fn is_sourcing_fields(synthetic: i64, kind: &str, subject: Option<&str>) -> bool {
+    synthetic == 1 && kind == "lead-research" && subject.is_some_and(|s| s.ends_with(SOURCING_SUFFIX))
+}
+
 pub fn is_sourcing(t: &TaskRow) -> bool {
-    t.synthetic == 1 && t.kind == "lead-research" && t.subject.as_ref().is_some_and(|s| s.ends_with(SOURCING_SUFFIX))
+    is_sourcing_fields(t.synthetic, &t.kind, t.subject.as_deref())
 }
 
 /// When the questions of a sourcing lease came in: progress for the stuck-lease rule (they stand in for notes).
@@ -174,6 +178,28 @@ pub fn sourced_under_lease(ctx: &Ctx, lease: &str) -> Res<i64> {
 
 // ---- the pool ------------------------------------------------------------------------------------------------------
 
+crate::row! {
+    struct IssuableTaskRow {
+        id: String,
+        kind: String,
+        synthetic: i64,
+        subject: Option<String>,
+        base_state: String,
+        slots: f64,
+        targets: String,
+    }
+}
+
+crate::row! {
+    struct BacklogStratumRow {
+        id: String,
+        kind: String,
+        synthetic: i64,
+        subject: Option<String>,
+        targets: String,
+    }
+}
+
 /// Question tasks the API could issue now, counted up to `cap`: open tasks of a question kind (`lead-research`; sourcing
 /// tasks are not questions) that are not paused, have a free slot, no active holder, no answer merged and no answer
 /// waiting in an open pull request. This is the strict issue rule of the "no duplicate work" amendment to ADR 0037
@@ -197,13 +223,20 @@ pub fn issuable_questions(ctx: &Ctx, cap: i64) -> Res<i64> {
     let taken = answered_or_pending_task_ids(ctx)?;
     let mut a = Args::default();
     let sql = format!(
-        "SELECT * FROM tasks WHERE base_state = 'open' {} AND kind IN {} ORDER BY id", if window { "AND backlog = 0" } else { "" }, a.list(ANSWERABLE_KINDS.map(str::to_owned)),
+        "SELECT id, kind, synthetic, subject, base_state, slots, targets FROM tasks WHERE base_state = 'open' {} AND kind IN {} ORDER BY id",
+        if window { "AND backlog = 0" } else { "" },
+        a.list(ANSWERABLE_KINDS.map(str::to_owned)),
     );
-    for t in ctx.db.all::<TaskRow>(&sql, a.params())? {
+    for t in ctx.db.all::<IssuableTaskRow>(&sql, a.params())? {
         if n >= cap {
             break;
         }
-        if is_sourcing(&t) || paused.kinds.contains(&t.kind) || paused.tasks.contains(&t.id) || taken.answered.contains(&t.id) || taken.pending.contains(&t.id) {
+        if is_sourcing_fields(t.synthetic, &t.kind, t.subject.as_deref())
+            || paused.kinds.contains(&t.kind)
+            || paused.tasks.contains(&t.id)
+            || taken.answered.contains(&t.id)
+            || taken.pending.contains(&t.id)
+        {
             continue;
         }
         let counts = slots.get(&t.id).copied().unwrap_or(SlotCounts { active: 0, fulfilled: 0 });
@@ -216,33 +249,45 @@ pub fn issuable_questions(ctx: &Ctx, cap: i64) -> Res<i64> {
 
 /// Issuable questions counted per stratum (active untaken + backlog), so a large wave in one stratum cannot mask
 /// starvation in another weighted stratum (#61383).
-fn issuable_questions_by_stratum(ctx: &Ctx) -> Res<HashMap<Stratum, i64>> {
+pub fn issuable_questions_by_stratum(ctx: &Ctx) -> Res<HashMap<Stratum, i64>> {
     let mut by_stratum: HashMap<Stratum, i64> = HashMap::new();
     let paused = paused_scopes(ctx)?;
     if paused.global {
         return Ok(by_stratum);
     }
     let window = task_window(ctx).enabled;
+    if window {
+        // Backlog rows are counted via `tasks_backlog_kind` with a lean 5-column projection (no title/scope/deliverable blobs).
+        let mut a = Args::default();
+        let backlog_sql = format!(
+            "SELECT id, kind, synthetic, subject, targets FROM tasks INDEXED BY tasks_backlog_kind WHERE base_state = 'open' AND backlog = 1 AND kind IN {}",
+            a.list(ANSWERABLE_KINDS.map(str::to_owned)),
+        );
+        for t in ctx.db.all::<BacklogStratumRow>(&backlog_sql, a.params())? {
+            if is_sourcing_fields(t.synthetic, &t.kind, t.subject.as_deref()) || paused.kinds.contains(&t.kind) || paused.tasks.contains(&t.id) {
+                continue;
+            }
+            let area = window_area(&parse_json(Some(&t.targets)));
+            *by_stratum.entry(classify_target_id_stratum(&area, &ctx.policy)?).or_default() += 1;
+        }
+    }
     let slots = all_slot_counts(ctx)?;
     let taken = answered_or_pending_task_ids(ctx)?;
     let mut a = Args::default();
     let sql = format!(
-        "SELECT * FROM tasks WHERE base_state = 'open' AND kind IN {} ORDER BY id",
+        "SELECT id, kind, synthetic, subject, base_state, slots, targets FROM tasks WHERE base_state = 'open' {} AND kind IN {} ORDER BY id",
+        if window { "AND backlog = 0" } else { "" },
         a.list(ANSWERABLE_KINDS.map(str::to_owned)),
     );
-    for t in ctx.db.all::<TaskRow>(&sql, a.params())? {
-        if is_sourcing(&t) || paused.kinds.contains(&t.kind) || paused.tasks.contains(&t.id) {
+    for t in ctx.db.all::<IssuableTaskRow>(&sql, a.params())? {
+        if is_sourcing_fields(t.synthetic, &t.kind, t.subject.as_deref()) || paused.kinds.contains(&t.kind) || paused.tasks.contains(&t.id) {
             continue;
         }
-        let issuable = if window && t.backlog == 1 {
-            true
-        } else if taken.answered.contains(&t.id) || taken.pending.contains(&t.id) {
-            false
-        } else {
-            let counts = slots.get(&t.id).copied().unwrap_or(SlotCounts { active: 0, fulfilled: 0 });
-            counts.active == 0 && live_state(ctx, &t.id, &t.base_state, t.slots, Some(counts), Some(0))? == "open"
-        };
-        if issuable {
+        if taken.answered.contains(&t.id) || taken.pending.contains(&t.id) {
+            continue;
+        }
+        let counts = slots.get(&t.id).copied().unwrap_or(SlotCounts { active: 0, fulfilled: 0 });
+        if counts.active == 0 && live_state(ctx, &t.id, &t.base_state, t.slots, Some(counts), Some(0))? == "open" {
             let area = window_area(&parse_json(Some(&t.targets)));
             *by_stratum.entry(classify_target_id_stratum(&area, &ctx.policy)?).or_default() += 1;
         }
@@ -346,37 +391,8 @@ pub struct DigestReplenishResult {
     pub closed: Vec<String>,
 }
 
-/// `digestAtlasCache`: the atlas of one content and one state of the designations.
-#[derive(Default)]
-struct DigestAtlas(Mutex<Option<BuiltAtlas>>);
-type BuiltAtlas = (Weak<RepoContent>, String, Arc<KnowledgeAtlas>);
-
-/// Held while the digest atlas is built, so that callers that find it stale together wait for one build instead of each making one
-/// (a GB or more of memory each on production content). As `LeaseAtlasBuild`.
-#[derive(Default)]
-struct DigestAtlasBuild(Mutex<()>);
-
 fn digest_atlas(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Arc<KnowledgeAtlas>> {
-    let fingerprint = designations_fingerprint(ctx)?;
-    let cache = ctx.app.state.get(DigestAtlas::default);
-    let kept = || match &*cache.0.lock() {
-        Some((of, f, atlas)) if of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, repo)) && *f == fingerprint && Arc::ptr_eq(&atlas.policy, &ctx.policy) => {
-            Some(atlas.clone())
-        }
-        _ => None,
-    };
-    if let Some(atlas) = kept() {
-        return Ok(atlas);
-    }
-    let build = ctx.app.state.get(DigestAtlasBuild::default);
-    let _one = build.0.lock();
-    if let Some(atlas) = kept() {
-        return Ok(atlas);
-    }
-    let dctx = memoized_reads(derive_ctx(ctx, Some(repo))?);
-    let atlas = Arc::new(build_knowledge_atlas(repo, BuildAtlasOptions { policy: Some(ctx.policy.clone()), dctx: Some(&dctx), ..Default::default() })?);
-    let _old = cache.0.lock().replace((Arc::downgrade(repo), fingerprint, atlas.clone()));
-    Ok(atlas)
+    crate::atlas_cache::get_atlas(ctx, repo)
 }
 
 fn digests_on(ctx: &Ctx) -> bool {
@@ -385,20 +401,19 @@ fn digests_on(ctx: &Ctx) -> bool {
 /// Whether `replenish_digests` has no atlas to build.
 pub fn digest_atlas_ready(ctx: &Ctx) -> Res<bool> {
     let Some(repo) = ctx.repo.as_ref().filter(|_| digests_on(ctx)) else { return Ok(true) };
-    let (fingerprint, cache) = (designations_fingerprint(ctx)?, ctx.app.state.get(DigestAtlas::default));
-    let kept = cache.0.lock();
-    Ok(kept.as_ref().is_some_and(|(of, f, atlas)| of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, repo)) && *f == fingerprint && Arc::ptr_eq(&atlas.policy, &ctx.policy)))
+    crate::atlas_cache::ready(ctx, repo)
 }
 /// Takes over `fresh`, which was built from this content and these designations a moment ago, or builds one.
 pub fn prepare_digest_atlas(ctx: &Ctx, fresh: Option<Arc<KnowledgeAtlas>>) -> Res {
     let Some(repo) = ctx.repo.as_ref().filter(|_| digests_on(ctx)) else { return Ok(()) };
     match fresh {
         Some(atlas) => {
-            let fingerprint = designations_fingerprint(ctx)?;
-            let _old = ctx.app.state.get(DigestAtlas::default).0.lock().replace((Arc::downgrade(repo), fingerprint, atlas));
+            if !crate::atlas_cache::ready(ctx, repo)? {
+                crate::atlas_cache::store_atlas(ctx, repo, atlas)?;
+            }
             Ok(())
         }
-        None => digest_atlas(ctx, repo).map(drop),
+        None => crate::atlas_cache::get_atlas(ctx, repo).map(drop),
     }
 }
 
@@ -498,16 +513,170 @@ impl Protected {
     }
 }
 
+struct PlannedDigestClose {
+    task_id: String,
+    reason: &'static str,
+    shard_id: String,
+}
+
+struct PlannedDigestOpen {
+    shard_id: String,
+    stratum: Stratum,
+    subject: String,
+    targets: Vec<String>,
+    title: String,
+    deliverable: String,
+    scope: String,
+    record_ids: Vec<String>,
+    merkle_root: String,
+    prior_digest: Option<String>,
+    baseline: String,
+    priority: f64,
+}
+
+struct DigestPlan {
+    closes: Vec<PlannedDigestClose>,
+    opens: Vec<PlannedDigestOpen>,
+}
+
+fn plan_digests_on_reader(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<DigestPlan> {
+    let key = |k| ["strata", "synthesis", k];
+    let atlas = digest_atlas(ctx, repo)?;
+    let setting = |k, default| ctx.policy.at(&key(k)).and_then(Value::as_f64).unwrap_or(default);
+    let (max_open, priority) = (setting("max_open_digest_tasks", 8.0), setting("digest_priority", 52.0));
+    let baseline = &repo.baseline_current;
+    let raw: HashMap<&str, &RecordFile> = repo.findings.iter().map(|b| &b.finding).chain(&repo.graveyard).map(|r| (r.id(), &**r)).collect();
+    let exact_inputs = |p: &DigestShardPlan| -> Option<(Vec<WebRecordInput>, String)> {
+        let inputs = p.record_ids.iter().map(|id| {
+            let fact = atlas.records.get(id)?;
+            let sha256 = if fact.sha256.is_empty() { record_content_sha256(raw.get(id.as_str())?) } else { fact.sha256.clone() };
+            Some(WebRecordInput { id: id.clone(), sha256, state: fact.state.clone(), severity: fact.severity.clone().filter(|s| !s.is_empty()) })
+        }).collect::<Option<Vec<_>>>()?;
+        let root = p.inputs_merkle_root.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| compute_inputs_merkle_root(&inputs));
+        Some((inputs, root))
+    };
+    let mut protected = Protected::default();
+    let assignments: Vec<(DigestTask, Option<DigestAssignment>)> = digest_assignments(ctx)?.into_iter().map(|t| { let a = digest_assignment(&t); (t, a) }).collect();
+    let taken = answered_or_pending_task_ids(ctx)?;
+    let prior = ctx.db.all::<(String, String, String, String)>(
+        "SELECT t.id, t.subject, t.title, t.scope FROM tasks t
+      WHERE t.kind = 'graph-curation' AND t.synthetic = 1 AND t.subject LIKE ?
+        AND NOT EXISTS (SELECT 1 FROM audit WHERE object = t.id AND op = ?)
+      ORDER BY t.id", [&format!("%{DIGEST_SUFFIX}"), DIGEST_IMPORTED],
+    )?;
+    let settled: HashSet<(String, String)> = prior.into_iter().filter(|t| taken.answered.contains(&t.0) || taken.pending.contains(&t.0))
+        .filter_map(|(_, subject, title, scope)| Some((subject.strip_suffix(DIGEST_SUFFIX)?.to_owned(), digest_task_input_root(&title, &scope)?))).collect();
+    let reserved: IndexMap<String, Vec<String>> = assignments.iter().map(|(t, a)| (t.shard().to_owned(), a.as_ref().map(|a| a.ids.clone()).unwrap_or_default())).collect();
+    let mut plans = plan_digest_shards(&atlas, &reserved)?;
+    let plan_by_id: HashMap<&str, &DigestShardPlan> = plans.iter().map(|p| (p.shard_id.as_str(), p)).collect();
+    let mut still_open: HashSet<String> = HashSet::new();
+    let mut busy: HashSet<String> = HashSet::new();
+    let mut unknown: Vec<&str> = vec![];
+    let mut active = 0;
+    let mut closes = vec![];
+    for (t, assignment) in &assignments {
+        let plan = plan_by_id.get(t.shard()).filter(|p| {
+            p.fresh || assignment.as_ref().is_some_and(|a| p.blocked_reason.is_some() || exact_inputs(p).map(|(_, root)| root).as_ref() != Some(&a.root))
+        });
+        if let Some(p) = plan && protected.can_close(ctx, t)? {
+            closes.push(PlannedDigestClose {
+                task_id: t.id.clone(),
+                reason: if p.fresh { DIGEST_FRESH } else { DIGEST_CHANGED },
+                shard_id: t.shard().to_owned(),
+            });
+            continue;
+        }
+        active += i64::from(t.base_state == "open" || t.base_state == "paused");
+        still_open.insert(t.shard().to_owned());
+        match assignment { Some(a) => busy.extend(a.ids.iter().cloned()), None => unknown.push(t.shard()) }
+    }
+    let mut opens = vec![];
+    if (active as f64) < max_open {
+        plans.sort_by_key(|p| {
+            if reserved.contains_key(&p.shard_id) { 0 } else if atlas.web_freshness.get(&p.shard_id).is_some_and(|f| f.needs_refresh) { 1 } else { 2 }
+        });
+        for p in &plans {
+            if active as f64 >= max_open {
+                break;
+            }
+            if p.blocked_reason.is_some() || p.fresh || still_open.contains(&p.shard_id) {
+                continue;
+            }
+            if unknown.iter().any(|id| id.starts_with(&format!("DIG-{}-", p.stratum))) || p.record_ids.iter().any(|id| busy.contains(id)) {
+                continue;
+            }
+            let Some((inputs, merkle_root)) = exact_inputs(p) else { continue };
+            if settled.contains(&(p.shard_id.clone(), merkle_root.clone())) {
+                continue;
+            }
+            let targets: Vec<String> = Some(p.primary_anchor.clone()).filter(|a| atlas.curated_node_ids.contains(a)).into_iter().collect();
+            let subject = format!("{}{DIGEST_SUFFIX}", p.shard_id);
+            let prior_digest = repo.nodes.iter().find(|n| n.id() == p.shard_id).map(|n| digest_fingerprint(n));
+            let refresh = p.existing_digest_id.is_some();
+            let title = format!("{} Knowledge Web digest {} ({})", if refresh { "Refresh" } else { "Synthesize" }, p.shard_id, p.stratum);
+            let deliverable = format!("web/digests/{}.md", p.shard_id);
+            let scope = [
+                format!(
+                    "{} the Knowledge Web digest {deliverable} (type: \"web-digest\", stratum: \"{}\", inputs_merkle_root: \"{merkle_root}\") covering {} merged swarm records.",
+                    if refresh { "Refresh" } else { "Write" }, p.stratum, p.record_ids.len(),
+                ),
+                format!("Member records: {}.", p.record_ids.join(", ")),
+                digest_packet_metadata(&inputs),
+                "Inspect each member record in your clone or via MCP (`get`, `topic_synthesis`), then synthesize them in neutral specification-conformance and invariant-verification language (avoid offensive terms like 'vulnerability' or 'exploit').".into(),
+                "Include sections `## Scope`, `## Confirmed discrepancies` (every bullet citing `[FND-...]`), `## Verified invariants` (every bullet citing `[GRV-...]` or `[COV-...]`, stating the exact assumptions under which the invariant held), and `## Unverified boundaries` (open edge conditions for future leases). Follow protocol/templates/graph-curation.md.".into(),
+            ].join(" ");
+            still_open.insert(p.shard_id.clone());
+            busy.extend(p.record_ids.iter().cloned());
+            active += 1;
+            opens.push(PlannedDigestOpen {
+                shard_id: p.shard_id.clone(),
+                stratum: p.stratum,
+                subject,
+                targets,
+                title,
+                deliverable,
+                scope,
+                record_ids: p.record_ids.clone(),
+                merkle_root,
+                prior_digest,
+                baseline: baseline.clone(),
+                priority,
+            });
+        }
+    }
+    Ok(DigestPlan { closes, opens })
+}
+
 /// Closed-loop Knowledge Web synthesis: automatically open `graph-curation` tasks (`<DIG-id>#digest`) for deterministic
 /// shards (`plan_digest_shards`) that have at least `min_records_per_digest` findings/graveyard records and either lack
 /// an authored `web/digests/<DIG-id>.md` or have a stale one (`!fresh`), up to `max_open_digest_tasks`. A generation is
 /// the shard's persisted `inputs_merkle_root`: an answered or in-review task suppresses only its own generation, while
 /// a changed shard mints a new refresh and repeated identical generations do not re-mint (`#41660`).
 pub fn replenish_digests(ctx: &Ctx, request_id: &str) -> Res<DigestReplenishResult> {
+    replenish_digests_with_reader(ctx, request_id, None)
+}
+
+/// Same as [`replenish_digests`], optionally planning closes/opens and SHA-256 input roots on a reader off the writer lock.
+pub fn replenish_digests_with_reader(ctx: &Ctx, request_id: &str, reader: Option<&dyn Fn() -> Db>) -> Res<DigestReplenishResult> {
     let mut res = DigestReplenishResult::default();
     let mut protected = Protected::default();
     let key = |k| ["strata", "synthesis", k];
     if !digests_on(ctx) {
+        if let Some(make_reader) = reader.filter(|_| !ctx.db.in_transaction() && !ctx.db.is_reader()) {
+            let any_closable = ctx.db.released(|| {
+                let rctx = ctx.app.ctx(make_reader());
+                let mut rprot = Protected::default();
+                for t in digest_assignments(&rctx)? {
+                    if rprot.can_close(&rctx, &t)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })?;
+            if !any_closable {
+                return Ok(res);
+            }
+        }
         return ctx.db.tx(|| {
             for t in digest_assignments(ctx)? {
                 if protected.can_close(ctx, &t)? {
@@ -519,6 +688,91 @@ pub fn replenish_digests(ctx: &Ctx, request_id: &str) -> Res<DigestReplenishResu
         });
     }
     let Some(repo) = &ctx.repo else { return Ok(res) };
+    if let Some(make_reader) = reader.filter(|_| !ctx.db.in_transaction() && !ctx.db.is_reader()) {
+        let planned = ctx.db.released(|| {
+            let rctx = ctx.app.ctx(make_reader());
+            let same_repo = rctx.repo.as_ref().is_some_and(|r| Arc::ptr_eq(r, repo));
+            if !same_repo || !Arc::ptr_eq(&rctx.policy, &ctx.policy) {
+                return Ok(None);
+            }
+            plan_digests_on_reader(&rctx, repo).map(Some)
+        })?;
+        if let Some(plan) = planned {
+            if plan.closes.is_empty() && plan.opens.is_empty() {
+                return Ok(res);
+            }
+            let setting = |k, default| ctx.policy.at(&key(k)).and_then(Value::as_f64).unwrap_or(default);
+            let max_open = setting("max_open_digest_tasks", 8.0);
+            return ctx.db.tx(|| with_placement(ctx, || {
+                let assignments: Vec<(DigestTask, Option<DigestAssignment>)> = digest_assignments(ctx)?.into_iter().map(|t| { let a = digest_assignment(&t); (t, a) }).collect();
+                let by_task_id: HashMap<&str, &DigestTask> = assignments.iter().map(|(t, _)| (t.id.as_str(), t)).collect();
+                let mut closed_ids: HashSet<String> = HashSet::new();
+                for c in &plan.closes {
+                    if let Some(&t) = by_task_id.get(c.task_id.as_str()) && protected.can_close(ctx, t)? {
+                        close_task(ctx, &t.id, c.reason, request_id, json!({ "shard_id": c.shard_id }))?;
+                        closed_ids.insert(t.id.clone());
+                        res.closed.push(t.id.clone());
+                    }
+                }
+                if plan.opens.is_empty() {
+                    return Ok(res);
+                }
+                let mut still_open: HashSet<String> = HashSet::new();
+                let mut busy: HashSet<String> = HashSet::new();
+                let mut unknown: Vec<&str> = vec![];
+                let mut active = 0;
+                for (t, assignment) in &assignments {
+                    if closed_ids.contains(&t.id) {
+                        continue;
+                    }
+                    active += i64::from(t.base_state == "open" || t.base_state == "paused");
+                    still_open.insert(t.shard().to_owned());
+                    match assignment { Some(a) => busy.extend(a.ids.iter().cloned()), None => unknown.push(t.shard()) }
+                }
+                if active as f64 >= max_open {
+                    return Ok(res);
+                }
+                let taken = answered_or_pending_task_ids(ctx)?;
+                let prior = ctx.db.all::<(String, String, String, String)>(
+                    "SELECT t.id, t.subject, t.title, t.scope FROM tasks t
+                  WHERE t.kind = 'graph-curation' AND t.synthetic = 1 AND t.subject LIKE ?
+                    AND NOT EXISTS (SELECT 1 FROM audit WHERE object = t.id AND op = ?)
+                  ORDER BY t.id", [&format!("%{DIGEST_SUFFIX}"), DIGEST_IMPORTED],
+                )?;
+                let settled: HashSet<(String, String)> = prior.into_iter().filter(|t| taken.answered.contains(&t.0) || taken.pending.contains(&t.0))
+                    .filter_map(|(_, subject, title, scope)| Some((subject.strip_suffix(DIGEST_SUFFIX)?.to_owned(), digest_task_input_root(&title, &scope)?))).collect();
+                for p in &plan.opens {
+                    if active as f64 >= max_open {
+                        break;
+                    }
+                    if still_open.contains(&p.shard_id)
+                        || unknown.iter().any(|id| id.starts_with(&format!("DIG-{}-", p.stratum)))
+                        || p.record_ids.iter().any(|id| busy.contains(id))
+                        || settled.contains(&(p.shard_id.clone(), p.merkle_root.clone()))
+                    {
+                        continue;
+                    }
+                    let round = next_round(ctx, "graph-curation", &p.subject)?;
+                    ensure_synthetic(ctx, &SynthSpec {
+                        kind: "graph-curation".into(), subject: p.subject.clone(), round, slots: 1.0, min_tier: "T1".into(), track: "general".into(), baseline: p.baseline.clone(), pins: Some(vec![]),
+                        priority: Some(p.priority),
+                        audit: object(json!({
+                            "title": p.title, "scope": p.scope, "deliverable": p.deliverable, "targets": p.targets, "baseline": p.baseline, "priority": js::num(p.priority),
+                            "record_ids": p.record_ids, "inputs_merkle_root": p.merkle_root, "prior_digest": p.prior_digest,
+                        })),
+                        title: p.title.clone(), targets: p.targets.clone(), scope: Some(p.scope.clone()), deliverable: Some(p.deliverable.clone()), ..Default::default()
+                    }, request_id, "system:replenish")?;
+                    if let Some(id) = task_of_round(ctx, "graph-curation", &p.subject, round)? {
+                        res.opened.push(id);
+                        still_open.insert(p.shard_id.clone());
+                        busy.extend(p.record_ids.iter().cloned());
+                        active += 1;
+                    }
+                }
+                Ok(res)
+            }));
+        }
+    }
     let atlas = digest_atlas(ctx, repo)?;
     let setting = |k, default| ctx.policy.at(&key(k)).and_then(Value::as_f64).unwrap_or(default);
     let (max_open, priority) = (setting("max_open_digest_tasks", 8.0), setting("digest_priority", 52.0));
@@ -681,6 +935,162 @@ fn area_of(subject: &str) -> String {
     subject.strip_suffix(SOURCING_SUFFIX).unwrap_or(subject).to_owned()
 }
 
+enum ReplenishPlan {
+    Noop { pool: Option<i64> },
+    Apply {
+        has_unpaid: bool,
+        pool: Option<i64>,
+        starved_strata: HashSet<Stratum>,
+        starved_deficit: f64,
+        ranked: Option<Vec<Area>>,
+        exhausted: Option<Vec<String>>,
+    },
+}
+
+fn has_unpaid_sourcing_pay(ctx: &Ctx) -> Res<bool> {
+    ctx.db.exists(
+        "SELECT 1 FROM leases l JOIN tasks t ON t.id = l.task
+         WHERE t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ?1 AND l.state != 'active'
+           AND NOT EXISTS (SELECT 1 FROM ledger g WHERE g.event = ?2 AND g.subject = l.id)
+           AND EXISTS (SELECT 1 FROM implementer_entries ie WHERE ie.kind = 'question' AND ie.subject = ?3 || l.id)
+         LIMIT 1",
+        params![format!("%{SOURCING_SUFFIX}"), QUESTION_BATCH_EVENT, SOURCED_SUBJECT_PREFIX],
+    )
+}
+
+fn plan_replenish_on_reader(ctx: &Ctx, pol: &ReplenishPolicy, like: &str) -> Res<ReplenishPlan> {
+    if !pol.enabled && !ctx.db.exists("SELECT 1 AS x FROM tasks WHERE kind = 'lead-research' AND synthetic = 1 AND subject LIKE ? LIMIT 1", [like])? {
+        return Ok(ReplenishPlan::Noop { pool: None });
+    }
+    let has_unpaid = has_unpaid_sourcing_pay(ctx)?;
+    let mut open = ctx.db.all::<(String, String)>("SELECT id, subject FROM tasks WHERE kind = 'lead-research' AND synthetic = 1 AND subject LIKE ? AND base_state = 'open' ORDER BY id", [like])?;
+    let mut declined_close: HashSet<String> = HashSet::new();
+    if pol.close_after_declined > 0.0 {
+        for (t, _) in &open {
+            let n = ctx.db.count(
+                "SELECT COUNT(DISTINCT holder) AS n FROM leases WHERE task = ? AND state = 'released' AND release_reason IN ('already-reported','premise-doubtful','out-of-scope')", [t],
+            )?;
+            if (n as f64) >= pol.close_after_declined && sourced_under_task(ctx, t)? == 0 && !has_active_lease(ctx, t)? {
+                declined_close.insert(t.clone());
+            }
+        }
+    }
+    open.retain(|t| !declined_close.contains(&t.0));
+    if !pol.enabled {
+        let mut any_unheld = false;
+        for (t, _) in &open {
+            if !has_active_lease(ctx, t)? {
+                any_unheld = true;
+                break;
+            }
+        }
+        return Ok(if !has_unpaid && declined_close.is_empty() && !any_unheld {
+            ReplenishPlan::Noop { pool: None }
+        } else {
+            ReplenishPlan::Apply {
+                has_unpaid,
+                pool: None,
+                starved_strata: HashSet::new(),
+                starved_deficit: 0.0,
+                ranked: None,
+                exhausted: None,
+            }
+        });
+    }
+    let pool = issuable_questions(ctx, pol.target as i64)?;
+    let mut starved_strata: HashSet<Stratum> = HashSet::new();
+    let mut starved_deficit = 0.0_f64;
+    if let Some(weights) = pol.stratum_weights.as_ref().filter(|w| !w.is_empty())
+        && (pool as f64) >= pol.low_water
+        && ctx.repo.is_some()
+    {
+        let total_w: f64 = weights.values().sum();
+        if total_w > 0.0 {
+            let by_stratum = issuable_questions_by_stratum(ctx)?;
+            for (&s, &w) in weights {
+                let s_low = (pol.low_water * (w / total_w)).floor().max(1.0);
+                let s_target = (pol.target * (w / total_w)).floor().max(1.0);
+                let cur = by_stratum.get(&s).copied().unwrap_or(0) as f64;
+                if cur < s_low {
+                    starved_strata.insert(s);
+                    starved_deficit += (s_target - cur).max(0.0);
+                }
+            }
+        }
+    }
+    if pool as f64 >= pol.target && starved_strata.is_empty() {
+        let mut any_unheld = false;
+        for (t, _) in &open {
+            if !has_active_lease(ctx, t)? {
+                any_unheld = true;
+                break;
+            }
+        }
+        return Ok(if !has_unpaid && declined_close.is_empty() && !any_unheld {
+            ReplenishPlan::Noop { pool: Some(pool) }
+        } else {
+            ReplenishPlan::Apply {
+                has_unpaid,
+                pool: Some(pool),
+                starved_strata,
+                starved_deficit,
+                ranked: None,
+                exhausted: None,
+            }
+        });
+    }
+    let mut any_non_starved_close = false;
+    if pool as f64 >= pol.target && !starved_strata.is_empty() {
+        let mut kept_open = Vec::with_capacity(open.len());
+        for (t, subj) in open {
+            let area_stratum = classify_target_id_stratum(&area_of(&subj), &ctx.policy)?;
+            if !starved_strata.contains(&area_stratum) && !has_active_lease(ctx, &t)? {
+                any_non_starved_close = true;
+            } else {
+                kept_open.push((t, subj));
+            }
+        }
+        open = kept_open;
+    }
+    let mut capacity = 0.0;
+    for (t, subj) in &open {
+        if !starved_strata.is_empty() {
+            let area_stratum = classify_target_id_stratum(&area_of(subj), &ctx.policy)?;
+            if !starved_strata.contains(&area_stratum) {
+                continue;
+            }
+        }
+        capacity += (pol.questions_per_task - sourced_under_task(ctx, t)? as f64).max(0.0);
+    }
+    let need = if !starved_strata.is_empty() {
+        let room = (pol.max_open_sourcing_tasks - open.len() as f64).max(0.0);
+        let gap = (starved_deficit - capacity).max(0.0);
+        if pol.questions_per_task > 0.0 && gap > 0.0 {
+            (gap / pol.questions_per_task).ceil().min(room)
+        } else {
+            0.0
+        }
+    } else {
+        sourcing_tasks_needed(pol, pool as f64, open.len() as f64, capacity)
+    };
+    if !has_unpaid && declined_close.is_empty() && !any_non_starved_close && (need <= 0.0 || ctx.repo.is_none()) {
+        return Ok(ReplenishPlan::Noop { pool: Some(pool) });
+    }
+    let (ranked, exhausted) = if need > 0.0 && ctx.repo.is_some() {
+        (Some(ranked_areas(ctx)?), Some(exhausted_areas(ctx, pol)?))
+    } else {
+        (None, None)
+    };
+    Ok(ReplenishPlan::Apply {
+        has_unpaid,
+        pool: Some(pool),
+        starved_strata,
+        starved_deficit,
+        ranked,
+        exhausted,
+    })
+}
+
 /// The replenish rule. Called from the sweep (timer, next-task, claim), at most every `check_interval_seconds` unless
 /// `force`. Pays ended sourcing leases, then:
 /// - switch off: sourcing tasks nobody holds are closed; nothing is opened;
@@ -688,6 +1098,11 @@ fn area_of(subject: &str) -> String {
 /// - pool below `low_water`: opens `sourcing_tasks_needed` tasks, each on a part drawn from the least explored;
 /// - in between: nothing changes, so sourcing tasks already open stay on offer until the pool reaches the target.
 pub fn replenish(ctx: &Ctx, request_id: &str, force: bool) -> Res<ReplenishResult> {
+    replenish_with_reader(ctx, request_id, force, None)
+}
+
+/// Same as [`replenish`], optionally running read-only pool counting and area ranking on a reader off the writer lock.
+pub fn replenish_with_reader(ctx: &Ctx, request_id: &str, force: bool, reader: Option<&dyn Fn() -> Db>) -> Res<ReplenishResult> {
     let pol = replenish_policy(&ctx.policy);
     let mut out = ReplenishResult::default();
     let now = ctx.now();
@@ -700,8 +1115,133 @@ pub fn replenish(ctx: &Ctx, request_id: &str, force: bool) -> Res<ReplenishResul
         *last = Some(now);
     }
     out.ran = true;
-    replenish_digests(ctx, request_id)?;
+    replenish_digests_with_reader(ctx, request_id, reader)?;
     let like = format!("%{SOURCING_SUFFIX}");
+    if let Some(make_reader) = reader.filter(|_| !ctx.db.in_transaction() && !ctx.db.is_reader()) {
+        let planned = ctx.db.released(|| {
+            let rctx = ctx.app.ctx(make_reader());
+            let same_repo = match (&rctx.repo, &ctx.repo) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_repo || !Arc::ptr_eq(&rctx.policy, &ctx.policy) {
+                return Ok(None);
+            }
+            plan_replenish_on_reader(&rctx, &pol, &like).map(Some)
+        })?;
+        if let Some(plan) = planned {
+            match plan {
+                ReplenishPlan::Noop { pool } => {
+                    out.pool = pool;
+                    return Ok(out);
+                }
+                ReplenishPlan::Apply { has_unpaid, pool, starved_strata, starved_deficit, ranked, exhausted } => {
+                    ctx.db.tx(|| with_placement(ctx, || {
+                        if has_unpaid {
+                            out.paid = settle_sourcing_pay(ctx, request_id)?;
+                        }
+                        let mut open = ctx.db.all::<(String, String)>("SELECT id, subject FROM tasks WHERE kind = 'lead-research' AND synthetic = 1 AND subject LIKE ? AND base_state = 'open' ORDER BY id", [&like])?;
+                        out.closed = close_declined(ctx, &pol, &open, request_id)?;
+                        open.retain(|t| !out.closed.contains(&t.0));
+                        let close_unheld = |closed: &mut Vec<String>, reason: &str, data: Value| -> Res {
+                            for (t, _) in &open {
+                                if !has_active_lease(ctx, t)? {
+                                    close_task(ctx, t, reason, request_id, data.clone())?;
+                                    closed.push(t.clone());
+                                }
+                            }
+                            Ok(())
+                        };
+                        if !pol.enabled {
+                            return close_unheld(&mut out.closed, SOURCING_OFF, json!({}));
+                        }
+                        let pool = match pool {
+                            Some(p) => p,
+                            None => issuable_questions(ctx, pol.target as i64)?,
+                        };
+                        out.pool = Some(pool);
+                        if pool as f64 >= pol.target && starved_strata.is_empty() {
+                            return close_unheld(&mut out.closed, SOURCING_NOT_NEEDED, json!({ "pool": pool, "target": js::num(pol.target) }));
+                        }
+                        if pool as f64 >= pol.target && !starved_strata.is_empty() {
+                            for (t, subj) in &open {
+                                let area_stratum = classify_target_id_stratum(&area_of(subj), &ctx.policy)?;
+                                if !starved_strata.contains(&area_stratum) && !has_active_lease(ctx, t)? {
+                                    close_task(ctx, t, SOURCING_NOT_NEEDED, request_id, json!({ "pool": pool, "target": js::num(pol.target) }))?;
+                                    out.closed.push(t.clone());
+                                }
+                            }
+                            open.retain(|t| !out.closed.contains(&t.0));
+                        }
+                        let mut capacity = 0.0;
+                        for (t, subj) in &open {
+                            if !starved_strata.is_empty() {
+                                let area_stratum = classify_target_id_stratum(&area_of(subj), &ctx.policy)?;
+                                if !starved_strata.contains(&area_stratum) {
+                                    continue;
+                                }
+                            }
+                            capacity += (pol.questions_per_task - sourced_under_task(ctx, t)? as f64).max(0.0);
+                        }
+                        let need = if !starved_strata.is_empty() {
+                            let room = (pol.max_open_sourcing_tasks - open.len() as f64).max(0.0);
+                            let gap = (starved_deficit - capacity).max(0.0);
+                            if pol.questions_per_task > 0.0 && gap > 0.0 {
+                                (gap / pol.questions_per_task).ceil().min(room)
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            sourcing_tasks_needed(&pol, pool as f64, open.len() as f64, capacity)
+                        };
+                        if need <= 0.0 || ctx.repo.is_none() {
+                            return Ok(());
+                        }
+                        let mut ranked = match ranked {
+                            Some(r) => r,
+                            None => ranked_areas(ctx)?,
+                        };
+                        if !starved_strata.is_empty() {
+                            ranked.retain(|a| starved_strata.contains(&a.stratum));
+                            if ranked.is_empty() {
+                                return Ok(());
+                            }
+                        }
+                        let exhausted = match exhausted {
+                            Some(e) => e,
+                            None => exhausted_areas(ctx, &pol)?,
+                        };
+                        let mut open_areas: HashSet<String> = open.iter().map(|t| area_of(&t.1)).collect();
+                        let mut exclude: HashSet<String> = exhausted.into_iter().chain(open_areas.iter().cloned()).collect();
+                        let pick = |exclude: &HashSet<String>| pick_area(&ranked, exclude, pol.area_pool, &|| ctx.random(), pol.stratum_weights.as_ref());
+                        while (out.opened.len() as f64) < need {
+                            let Some(area) = pick(&exclude) else { break };
+                            exclude.insert(area.id.clone());
+                            open_areas.insert(area.id.clone());
+                            let subject = format!("{}{SOURCING_SUFFIX}", area.id);
+                            let round = next_round(ctx, "lead-research", &subject)?;
+                            ensure_synthetic(ctx, &sourcing_spec(ctx, &pol, area, round), request_id, "system:replenish")?;
+                            out.opened.extend(task_of_round(ctx, "lead-research", &subject, round)?);
+                        }
+                        if !out.opened.is_empty() {
+                            let reason = if starved_strata.is_empty() { "pool-below-low-water" } else { "stratum-below-low-water" };
+                            append_audit(ctx, AuditInput {
+                                at: ctx.now_iso(), actor: "system:replenish".into(), op: "replenish.open", object: "question-pool".into(), new_state: Some(out.opened.len().to_string()),
+                                request_id: request_id.into(), reason: Some(reason.into()),
+                                data: json!({
+                                    "pool": pool, "low_water": js::num(pol.low_water), "target": js::num(pol.target), "questions_per_task": js::num(pol.questions_per_task), "open_before": open.len(),
+                                    "capacity_before": js::num(capacity), "opened": out.opened,
+                                }), ..Default::default()
+                            })?;
+                        }
+                        Ok(())
+                    }))?;
+                    return Ok(out);
+                }
+            }
+        }
+    }
     if !pol.enabled && !ctx.db.exists("SELECT 1 AS x FROM tasks WHERE kind = 'lead-research' AND synthetic = 1 AND subject LIKE ? LIMIT 1", [&like])? {
         return Ok(out); // the switch is off and it never ran: nothing to look at
     }

@@ -16,6 +16,14 @@ enum Row {
     Lease(i64),
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct LeaseLinkState {
+    id: String,
+    task: String,
+    holder: i64,
+    orphan_open: bool,
+}
+
 struct Kept {
     repo: Option<Weak<RepoContent>>,
     /// `PRAGMA data_version`: another process has written when it changes.
@@ -25,6 +33,8 @@ struct Kept {
     pr_task: HashMap<i64, String>,
     /// Rowid of a submission -> its task.
     submission_task: HashMap<i64, String>,
+    /// Rowid of a lease -> link-relevant fields; skips heartbeat/extend/grace noise that cannot change `sets`.
+    lease_state: HashMap<i64, LeaseLinkState>,
 }
 
 #[derive(Default)]
@@ -90,6 +100,12 @@ pub fn kept(ctx: &Ctx) -> Res<Option<AnsweredOrPending>> {
             repo: ctx.repo.as_ref().map(Arc::downgrade), version, sets: read_answered_or_pending(ctx)?,
             pr_task: ctx.db.all::<(i64, String)>("SELECT p.pr, l.task FROM prs p JOIN leases l ON l.id = p.lease", [])?.into_iter().collect(),
             submission_task: ctx.db.all::<(i64, String)>("SELECT s.rowid, l.task FROM submissions s JOIN leases l ON l.id = s.lease", [])?.into_iter().collect(),
+            lease_state: ctx.db.all::<(i64, String, String, i64, bool)>(
+                "SELECT rowid, id, task, holder,
+                   (state IN ('active', 'fulfilled') OR (state = 'released' AND COALESCE(release_reason, 'submitted') = 'submitted'))
+                 FROM leases",
+                [],
+            )?.into_iter().map(|(rowid, id, task, holder, orphan_open)| (rowid, LeaseLinkState { id, task, holder, orphan_open })).collect(),
         },
     };
     // A rollback, also one of a savepoint, reports nothing: a row stays here until it was looked at after the end of the transaction
@@ -116,8 +132,34 @@ impl Kept {
                     tasks.extend(ctx.db.all::<String>("SELECT l.task FROM submissions s JOIN leases l ON l.id = s.lease WHERE s.pr = ?", [pr])?);
                 }
                 Row::Submission(id) => submissions.push(id),
-                Row::Lease(id) => {
-                    let Some((lease, task)) = ctx.db.get::<(String, String)>("SELECT id, task FROM leases WHERE rowid = ?", [id])? else { continue };
+                Row::Lease(rowid) => {
+                    let row = ctx.db.get::<(String, String, i64, bool)>(
+                        "SELECT id, task, holder,
+                           (state IN ('active', 'fulfilled') OR (state = 'released' AND COALESCE(release_reason, 'submitted') = 'submitted'))
+                         FROM leases WHERE rowid = ?",
+                        [rowid],
+                    )?;
+                    let Some((lease, task, holder, orphan_open)) = row else {
+                        if let Some(prev) = self.lease_state.remove(&rowid) {
+                            tasks.insert(prev.task);
+                            prs.extend(ctx.db.all::<i64>("SELECT pr FROM prs WHERE lease = ?", [&prev.id])?);
+                            submissions.extend(ctx.db.all::<i64>("SELECT rowid FROM submissions WHERE lease = ?", [&prev.id])?);
+                        }
+                        continue;
+                    };
+                    let next = LeaseLinkState { id: lease.clone(), task: task.clone(), holder, orphan_open };
+                    if self.lease_state.get(&rowid) == Some(&next) {
+                        continue;
+                    }
+                    if let Some(prev) = self.lease_state.insert(rowid, next) {
+                        if prev.task != task {
+                            tasks.insert(prev.task);
+                        }
+                        if prev.id != lease {
+                            prs.extend(ctx.db.all::<i64>("SELECT pr FROM prs WHERE lease = ?", [&prev.id])?);
+                            submissions.extend(ctx.db.all::<i64>("SELECT rowid FROM submissions WHERE lease = ?", [&prev.id])?);
+                        }
+                    }
                     tasks.insert(task);
                     prs.extend(ctx.db.all::<i64>("SELECT pr FROM prs WHERE lease = ?", [&lease])?);
                     submissions.extend(ctx.db.all::<i64>("SELECT rowid FROM submissions WHERE lease = ?", [&lease])?);
@@ -153,5 +195,119 @@ impl Kept {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        checker::loader,
+        context::{ApiConfig, ApiSecrets, CallError, Content, DiskLoader, Flags, Host, Outbound},
+        db::{Db, open_db},
+    };
+    use serde_json::Value;
+
+    struct Dummy;
+    impl Host for Dummy {
+        fn now(&self) -> i64 { 1_797_300_000_000 }
+        fn random(&self) -> f64 { 0.0 }
+        fn random_bytes(&self, n: usize) -> Vec<u8> { vec![0; n] }
+    }
+    impl Outbound for Dummy {
+        fn call(&self, _: &str, _: &str, _: &[Value]) -> Result<Value, CallError> { unreachable!() }
+    }
+
+    #[test]
+    fn heartbeat_update_keeps_arc_ptr_eq_and_state_transitions_and_rollbacks_stay_exact() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let content = Content {
+            policy: loader::load_policy(root).unwrap().into(),
+            governance: loader::load_governance(root).unwrap().into(),
+            repo: None,
+            repo_root: "".into(),
+        };
+        let app = Arc::new(App::new(
+            Box::new(Dummy),
+            Box::new(Dummy),
+            Box::new(DiskLoader),
+            ApiConfig::default(),
+            ApiSecrets::default(),
+            Flags::default(),
+            content,
+        ));
+        let db = open_db(None).unwrap();
+        watch(&app, &db, |_| {});
+        let ctx = app.ctx(Db::hold(&db));
+
+        ctx.db.run(
+            "INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+             VALUES ('LSE-1', 'TASK-1', 1, 100, 'lead-research', '{}', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z', '2026-12-10T01:00:00Z', '2026-12-10T02:00:00Z', 'active', '2026-12-10T00:00:00Z')",
+            [],
+        ).unwrap();
+        ctx.db.run(
+            "INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, closing, at)
+             VALUES ('LSE-1', 101, 'https://github.com/shrincsnet/shrincs.review/pull/101', 'h', '2026-12-10T00:05:00Z', 1, '2026-12-10T00:05:00Z')",
+            [],
+        ).unwrap();
+
+        let s1 = kept(&ctx).unwrap().unwrap();
+        assert!(s1.pending.contains("TASK-1"));
+
+        // Heartbeat-only update must not mutate or clone `answered` or `pending` Arcs.
+        ctx.db.run(
+            "UPDATE leases SET last_heartbeat_at = '2026-12-10T00:10:00Z', expires_at = '2026-12-10T01:10:00Z', hb_seq = 1 WHERE id = 'LSE-1'",
+            [],
+        ).unwrap();
+        let s2 = kept(&ctx).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&s1.answered, &s2.answered));
+        assert!(Arc::ptr_eq(&s1.pending, &s2.pending));
+
+        // Transition active -> fulfilled keeps orphan submission pending.
+        ctx.db.run("UPDATE leases SET state = 'fulfilled' WHERE id = 'LSE-1'", []).unwrap();
+        let s3 = kept(&ctx).unwrap().unwrap();
+        assert!(s3.pending.contains("TASK-1"));
+
+        // Transition fulfilled -> released with reason 'submitted' keeps orphan submission pending.
+        ctx.db.run("UPDATE leases SET state = 'released', release_reason = 'submitted' WHERE id = 'LSE-1'", []).unwrap();
+        let s4 = kept(&ctx).unwrap().unwrap();
+        assert!(s4.pending.contains("TASK-1"));
+
+        // Transition released ('submitted') -> released ('other') clears pending.
+        ctx.db.run("UPDATE leases SET state = 'released', release_reason = 'other' WHERE id = 'LSE-1'", []).unwrap();
+        let s5 = kept(&ctx).unwrap().unwrap();
+        assert!(!s5.pending.contains("TASK-1"));
+
+        // Transition back to active, then expired -> clears pending.
+        ctx.db.run("UPDATE leases SET state = 'active', release_reason = NULL WHERE id = 'LSE-1'", []).unwrap();
+        assert!(kept(&ctx).unwrap().unwrap().pending.contains("TASK-1"));
+        ctx.db.run("UPDATE leases SET state = 'expired' WHERE id = 'LSE-1'", []).unwrap();
+        assert!(!kept(&ctx).unwrap().unwrap().pending.contains("TASK-1"));
+
+        // Tx rollback restores state accurately (debug_assertions compares against full table read).
+        ctx.db.run("UPDATE leases SET state = 'active' WHERE id = 'LSE-1'", []).unwrap();
+        assert!(kept(&ctx).unwrap().unwrap().pending.contains("TASK-1"));
+        let _: crate::util::Res<()> = ctx.db.tx(|| {
+            ctx.db.run("UPDATE leases SET state = 'released', release_reason = 'other' WHERE id = 'LSE-1'", [])?;
+            assert!(!kept(&ctx)?.unwrap().pending.contains("TASK-1"));
+            Err(crate::util::Error::Internal("force rollback".into()))
+        });
+        assert!(kept(&ctx).unwrap().unwrap().pending.contains("TASK-1"));
+
+        // Nested savepoint rollback inside an outer transaction also restores state accurately.
+        ctx.db.tx(|| {
+            let _: crate::util::Res<()> = ctx.db.tx(|| {
+                ctx.db.run("UPDATE leases SET state = 'expired' WHERE id = 'LSE-1'", [])?;
+                assert!(!kept(&ctx)?.unwrap().pending.contains("TASK-1"));
+                Err(crate::util::Error::Internal("force savepoint rollback".into()))
+            });
+            assert!(kept(&ctx)?.unwrap().pending.contains("TASK-1"));
+            Ok(())
+        }).unwrap();
+        assert!(kept(&ctx).unwrap().unwrap().pending.contains("TASK-1"));
+
+        // Delete lease clears pending.
+        ctx.db.run("DELETE FROM leases WHERE id = 'LSE-1'", []).unwrap();
+        assert!(!kept(&ctx).unwrap().unwrap().pending.contains("TASK-1"));
     }
 }

@@ -26,6 +26,8 @@ pub struct Db {
     write_wanted: Cell<bool>,
     /// `after_commit`
     later: RefCell<Vec<Box<dyn FnOnce()>>>,
+    /// Cumulative time spent unlocked inside `Db::released()` so caller hold metrics exclude off-lock work.
+    released_dur: Cell<Duration>,
 }
 
 impl Db {
@@ -33,7 +35,7 @@ impl Db {
     pub fn hold(source: &Shared) -> Db {
         Db {
             source: source.clone(), held: RefCell::new(Some(source.lock_arc())), turn: RefCell::default(), depth: Cell::new(0), reader: false, suppressed: Cell::new(false),
-            write_wanted: Cell::new(false), later: RefCell::default(),
+            write_wanted: Cell::new(false), later: RefCell::default(), released_dur: Cell::new(Duration::ZERO),
         }
     }
     /// The writer, for a request that has its turn.
@@ -50,6 +52,7 @@ impl Db {
         Some(Db {
             source: source.clone(), held: RefCell::new(Some(guard)), turn: RefCell::new(Some((turns.clone(), Some(turn)))),
             depth: Cell::new(0), reader: false, suppressed: Cell::new(false), write_wanted: Cell::new(false), later: RefCell::default(),
+            released_dur: Cell::new(Duration::ZERO),
         })
     }
     /// Briefly drop and re-acquire the writer mutex outside a transaction so waiting HTTP write requests can
@@ -105,7 +108,12 @@ impl Db {
         self.depth.get() > 0
     }
 
-    /// Runs `f` (a network call) without holding the connection. Refused inside a transaction.
+    /// Total duration spent unlocked inside [`Db::released`].
+    pub fn released_duration(&self) -> Duration {
+        self.released_dur.get()
+    }
+
+    /// Runs `f` (a network call or reader-side planning) without holding the connection. Refused inside a transaction.
     pub fn released<T>(&self, f: impl FnOnce() -> Res<T>) -> Res<T> {
         if self.depth.get() > 0 {
             return Err(Error::Internal("outbound call inside a transaction".into()));
@@ -115,7 +123,9 @@ impl Db {
         if let Some((_, turn)) = &mut *self.turn.borrow_mut() {
             *turn = None;
         }
+        let released_at = std::time::Instant::now();
         let out = f();
+        self.released_dur.set(self.released_dur.get().saturating_add(released_at.elapsed()));
         if let Some((turns, turn)) = &mut *self.turn.borrow_mut() {
             *turn = Some(turns.back());
         }

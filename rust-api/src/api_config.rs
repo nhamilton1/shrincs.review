@@ -149,6 +149,8 @@ pub struct Settings {
     /// SQLITE_WAL_AUTOCHECKPOINT: `PRAGMA wal_autocheckpoint` in pages; None leaves SQLite's 1000. With 0 nothing but Litestream
     /// checkpoints, so the WAL grows without a limit while Litestream is down. That is an operator's decision, never inferred.
     pub sqlite_wal_autocheckpoint: Option<u32>,
+    /// SQLITE_READERS: optional override for the SQLite reader pool size (1..=64); None defaults to `(2 * cpus).min(8)`.
+    pub sqlite_readers: Option<usize>,
 }
 
 fn outside(env: &Env) -> Result<Outside, String> {
@@ -251,6 +253,7 @@ pub fn load_api_config(env: &Env, log: &dyn Fn(&str)) -> Result<Settings, String
     let issue_filer = env.get("ISSUE_FILER").map(String::as_str);
     let issue_filer_absence = if issue_filer_enabled(issue_filer, outside.broker.as_deref()).is_some() { None } else if issue_filer == Some("0") { Some("disabled") } else { Some("unconfigured") };
     let sqlite_wal_autocheckpoint = number(env, "SQLITE_WAL_AUTOCHECKPOINT", |n| n.fract() == 0.0 && (0.0..=f64::from(i32::MAX)).contains(&n))?.map(|n| n as u32);
+    let sqlite_readers = number(env, "SQLITE_READERS", |n| n.fract() == 0.0 && (1.0..=64.0).contains(&n))?.map(|n| n as usize);
     Ok(Settings {
         secrets: ApiSecrets {
             internal_hmac_key: required(env, "INTERNAL_HMAC_KEY")?,
@@ -268,5 +271,6 @@ pub fn load_api_config(env: &Env, log: &dyn Fn(&str)) -> Result<Settings, String
         snapshots_aside: env.get("READ_WORKERS").is_none_or(|v| v != "0"),
         max_connections: number(env, "MAX_CONNECTIONS", |n| n.fract() == 0.0 && (1.0..=100_000.0).contains(&n))?.map_or(800, |n| n as usize),
         sqlite_wal_autocheckpoint,
+        sqlite_readers,
     })
 }

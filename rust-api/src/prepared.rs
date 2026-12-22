@@ -9,9 +9,9 @@ pub fn ready(ctx: &Ctx) -> bool {
     matches!((leases::lease_atlas_ready(ctx), replenish::digest_atlas_ready(ctx)), (Ok(true) | Err(_), Ok(true) | Err(_)))
 }
 
-/// Builds what is missing.
+/// Builds what is missing and prewarms pure-repo work-packet caches off the writer lock.
 pub fn prepare(ctx: &Ctx) -> Res {
-    let built = !leases::lease_atlas_ready(ctx)?;
-    let atlas = leases::prepare_lease_atlas(ctx)?;
-    if replenish::digest_atlas_ready(ctx)? { Ok(()) } else { replenish::prepare_digest_atlas(ctx, atlas.filter(|_| built)) }
+    let _ = leases::prepare_lease_atlas(ctx)?;
+    leases::warm_work_packet_caches(ctx);
+    Ok(())
 }

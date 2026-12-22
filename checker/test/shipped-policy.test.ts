@@ -28,10 +28,10 @@ describe("the shipped policy", () => {
 
   it("offers work: the window, the pool of questions, review debt, and who repeats what", () => {
     expect(policy.dispatch).toMatchObject({
-      version: "dispatch-16", allow_backlog_claim: true, question_pick_delay_minutes: 120, already_reported_retire_after: 3,
+      version: "dispatch-17", allow_backlog_claim: true, question_pick_delay_minutes: 120, already_reported_retire_after: 3,
       mcp_validate_draft_task_targets: true,
       active_window: {
-        enabled: true, size: 5000, refill_below: 500, kinds: ["lead-research"], check_interval_seconds: 15,
+        enabled: true, size: 1000, refill_below: 500, kinds: ["lead-research"], check_interval_seconds: 15,
         stratum_weights: { "core-protocol": 50, "core-consensus": 22, "core-node": 18, "auxiliary-apps": 10 },
       },
       review_debt: { applies_to_tiers: ["T1", "T2", "T3", "T4", "T5"] },

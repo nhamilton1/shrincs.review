@@ -4,7 +4,7 @@
 use crate::{
     autoreview::{DEFAULT_MAX_IN_FLIGHT, active_budget_cap, limits_resolved, runtime}, bugreport::BUGS_PER_DAY, checker::{derive::derive_all, follow_ups::follow_up_leads, model::{RecordFile, RepoContent}}, context::{Ctx, WriteOverloadStats},
     controls::{mode, pauses}, db::{Args, FromRow}, internal::queue_snapshot, js, latch::OneMaker, leases::{LeaseRow, effective_last_heartbeat_at, stuck_state}, questions::queue_policy, release::release_version, snapshot::protocol_info,
-    task_catalog::Loose, tasks::{all_merged_slots, all_slot_counts, derive_ctx, live_state}, util::{DAY, HOUR, MIN, Ms, Res, iso}, window::{task_window, window_status},
+    task_catalog::Loose, tasks::{all_merged_slots, all_slot_counts, derive_ctx, live_state, memoized_reads}, util::{DAY, HOUR, MIN, Ms, Res, iso}, window::{task_window, window_status},
 };
 use parking_lot::Mutex;
 use regex::Regex;
@@ -54,7 +54,7 @@ fn repo_sitrep(ctx: &Ctx) -> Res<Arc<RepoSitrep>> {
     if let Some(hit) = memo.0.lock().as_ref().filter(|h| h.key == key) {
         return Ok(hit.clone());
     }
-    let derived = derive_all(repo, &derive_ctx(ctx, Some(repo))?, &[])?;
+    let derived = derive_all(repo, &memoized_reads(derive_ctx(ctx, Some(repo))?), &[])?;
     let mut s = RepoSitrep { key, ..Default::default() };
     for o in &derived.findings {
         match o.state.as_str() {
@@ -74,7 +74,8 @@ fn repo_sitrep(ctx: &Ctx) -> Res<Arc<RepoSitrep>> {
     s.authors = authors(repo);
     s.tasks = Some(repo.tasks.iter().filter_map(|t| t.str("id").map(str::to_owned)).collect());
     let s = Arc::new(s);
-    *memo.0.lock() = Some(s.clone());
+    let old = memo.0.lock().replace(s.clone());
+    drop(old);
     Ok(s)
 }
 
@@ -311,7 +312,7 @@ fn read_throughput(ctx: &Ctx, now: Ms) -> Res<Throughput> {
     for at in ctx.db.all::<String>("SELECT at FROM deliveries INDEXED BY deliveries_at WHERE at >= ?", [&day])? {
         t.add(&at, Some(5), |w| w.deliveries += 1);
     }
-    for at in ctx.db.all::<String>("SELECT updated_at FROM auto_review_jobs INDEXED BY auto_review_jobs_state WHERE state = 'done' AND updated_at >= ?", [&day])? {
+    for at in ctx.db.all::<String>("SELECT updated_at FROM auto_review_jobs INDEXED BY auto_review_jobs_done_updated WHERE state = 'done' AND updated_at >= ?", [&day])? {
         t.add(&at, Some(6), |w| w.auto_reviews += 1);
     }
     // Like the windows, these counts have no upper time bound.
@@ -476,7 +477,7 @@ fn build_live_status(ctx: &Ctx, overload: WriteOverloadStats) -> Res<Value> {
     // 3) Auto-review failures, stalled dispatched jobs, unconfirmed provisional high/critical, and unverified proof-related
     let failed_jobs = of(&jobs, "auto-review-failed");
     let stalled_cut = iso(now - STALLED_DISPATCH);
-    let stalled_jobs = ctx.db.count("SELECT COUNT(*) AS n FROM auto_review_jobs INDEXED BY auto_review_jobs_state WHERE state = 'dispatched' AND updated_at <= ?", [&stalled_cut])?;
+    let stalled_jobs = ctx.db.count("SELECT COUNT(*) AS n FROM auto_review_jobs INDEXED BY auto_review_jobs_dispatched_updated WHERE state = 'dispatched' AND updated_at <= ?", [&stalled_cut])?;
     let failed_or_stalled: Vec<Value> = ctx.db.all::<(String, String, String, String, String, Option<String>)>(
         "SELECT id, object, kind, state, updated_at, error
      FROM auto_review_jobs

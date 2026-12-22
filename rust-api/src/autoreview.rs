@@ -1948,7 +1948,7 @@ fn due_jobs(ctx: &Ctx, max_in_flight: f64, timed_out: &mut Vec<String>) -> Res<V
     if limit <= 0.0 {
         return Ok(vec![]);
     }
-    let queued = ctx.db.all::<JobRow>("SELECT * FROM auto_review_jobs WHERE state = 'queued' ORDER BY created_at, id LIMIT ?", [number(limit + requeued.len() as f64)])?;
+    let queued = ctx.db.all::<JobRow>("SELECT * FROM auto_review_jobs INDEXED BY auto_review_jobs_queued_created WHERE state = 'queued' ORDER BY created_at, id LIMIT ?", [number(limit + requeued.len() as f64)])?;
     Ok(queued.into_iter().filter(|j| !requeued.contains(&j.id)).take(limit as usize).collect())
 }
 

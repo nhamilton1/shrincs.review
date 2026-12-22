@@ -9,10 +9,10 @@ const c = (id: string, priority: number, area: string, since = "2026-12-01T00:00
 describe("windowPolicy", () => {
   const policy = loadPolicy(ROOT);
 
-  it("reads the shipped block (dispatch-16)", () => {
-    expect(policy.dispatch.version).toBe("dispatch-16");
+  it("reads the shipped block (dispatch-17)", () => {
+    expect(policy.dispatch.version).toBe("dispatch-17");
     expect(windowPolicy(policy)).toEqual({
-      enabled: true, size: 5000, refill_below: 500, kinds: ["lead-research"], check_interval_seconds: 15,
+      enabled: true, size: 1000, refill_below: 500, kinds: ["lead-research"], check_interval_seconds: 15,
       stratum_weights: { "core-protocol": 50, "core-consensus": 22, "core-node": 18, "auxiliary-apps": 10 },
     });
   });

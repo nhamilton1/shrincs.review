@@ -44,6 +44,17 @@ fn checkpoints_are_the_hosts_only_when_it_says_so() {
     assert_eq!((pages(&[("SQLITE_WAL_AUTOCHECKPOINT", "0")]), pages(&[("SQLITE_WAL_AUTOCHECKPOINT", "5000")])), (Some(0), Some(5000)));
 }
 
+#[test]
+fn sqlite_readers_env_validation() {
+    assert_eq!(load(checkout(), &[]).unwrap().sqlite_readers, None);
+    assert_eq!(load(checkout(), &[("SQLITE_READERS", "8")]).unwrap().sqlite_readers, Some(8));
+    assert_eq!(load(checkout(), &[("SQLITE_READERS", "1")]).unwrap().sqlite_readers, Some(1));
+    assert_eq!(load(checkout(), &[("SQLITE_READERS", "64")]).unwrap().sqlite_readers, Some(64));
+    for bad in ["0", "65", "1.5", "-2", "", "abc"] {
+        assert_eq!(error(load(checkout(), &[("SQLITE_READERS", bad)])), "invalid environment variable SQLITE_READERS", "{bad}");
+    }
+}
+
 /// Everything that could reach the world has to be named twice.
 #[test]
 fn real_addresses_are_refused() {

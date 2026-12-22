@@ -979,7 +979,7 @@
      "status": {
       "task_window": {
        "enabled": true,
-       "size": 5000,
+       "size": 1000,
        "refill_below": 500,
        "kinds": [
         "lead-research"

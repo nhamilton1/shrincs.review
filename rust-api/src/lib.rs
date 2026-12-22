@@ -5,6 +5,7 @@
 pub mod api_config;
 pub mod api_workers;
 pub mod app;
+pub mod atlas_cache;
 pub mod attestations;
 pub mod audit;
 pub mod auth;
