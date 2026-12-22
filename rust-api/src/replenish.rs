@@ -1396,25 +1396,30 @@ pub fn sourced_duplicate_of(ctx: &Ctx, title: &str, question: &str) -> Res<Optio
     let p = follow_up_policy(&ctx.policy);
     let hit = |t: Option<&str>| t.is_some_and(|t| !t.is_empty() && (similar(t, title, &p) || similar(t, question, &p)));
     let rejected: HashSet<String> = ctx.db.all::<String>("SELECT question FROM question_reviews WHERE decision = 'rejected'", [])?.into_iter().collect();
-    for (id, body) in ctx.db.all::<(String, String)>("SELECT id, body FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id", [])? {
-        if rejected.contains(&id) {
-            continue;
+    let entries = ctx.db.all::<(String, String)>("SELECT id, body FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id", [])?;
+    // Comparing with every entry, task, finding, graveyard record and lead takes seconds and needs no connection: the writer is free
+    // meanwhile.
+    ctx.db.compute_released(|| {
+        for (id, body) in entries {
+            if rejected.contains(&id) {
+                continue;
+            }
+            let same = match body.split_once("\n\n") { Some((first, rest)) => hit(Some(first)) || hit(Some(rest)), None => hit(Some(&body)) };
+            if same {
+                return Some(id);
+            }
         }
-        let same = match body.split_once("\n\n") { Some((first, rest)) => hit(Some(first)) || hit(Some(rest)), None => hit(Some(&body)) };
-        if same {
-            return Ok(Some(id));
+        let repo = ctx.repo.as_ref()?;
+        let groups: [(Vec<&Arc<RecordFile>>, &[&str]); 4] = [
+            (repo.tasks.iter().collect(), &["title"]), (repo.findings.iter().map(|b| &b.finding).collect(), &["title", "claim"]), (repo.graveyard.iter().collect(), &["title"]),
+            (repo.leads.iter().collect(), &["title", "hypothesis"]),
+        ];
+        let record = groups.iter().find_map(|(records, keys)| records.iter().find(|r| keys.iter().any(|k| hit(r.str(k)))));
+        if let Some(r) = record {
+            return Some(r.id().to_owned());
         }
-    }
-    let Some(repo) = &ctx.repo else { return Ok(None) };
-    let groups: [(Vec<&Arc<RecordFile>>, &[&str]); 4] = [
-        (repo.tasks.iter().collect(), &["title"]), (repo.findings.iter().map(|b| &b.finding).collect(), &["title", "claim"]), (repo.graveyard.iter().collect(), &["title"]),
-        (repo.leads.iter().collect(), &["title", "hypothesis"]),
-    ];
-    let record = groups.iter().find_map(|(records, keys)| records.iter().find(|r| keys.iter().any(|k| hit(r.str(k)))));
-    if let Some(r) = record {
-        return Ok(Some(r.id().to_owned()));
-    }
-    Ok(follow_up_leads(repo).0.iter().find(|d| hit(Some(&d.title)) || hit(Some(&d.question))).map(|d| d.id.clone()))
+        follow_up_leads(repo).0.iter().find(|d| hit(Some(&d.title)) || hit(Some(&d.question))).map(|d| d.id.clone())
+    })
 }
 
 /// How many questions the task still asks for; refused when the batch is already full. Call inside the storing transaction.

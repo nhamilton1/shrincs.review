@@ -140,6 +140,15 @@ impl Db {
         out
     }
 
+    /// Runs `f`, CPU work that uses no connection, with the writer given back so that other writes go on meanwhile (a request's
+    /// duplicate scan held the writer for 15 s, 2026-12-22). Inline on a reader or inside a transaction, where it cannot be given back.
+    pub fn compute_released<T>(&self, f: impl FnOnce() -> T) -> Res<T> {
+        if self.reader || self.depth.get() > 0 {
+            return Ok(f());
+        }
+        self.released(|| Ok(f()))
+    }
+
     /// Every row.
     pub fn all<T: FromRow>(&self, sql: &str, params: impl Params) -> Res<Vec<T>> {
         self.with(|c| {
@@ -659,5 +668,18 @@ mod tests {
         let failed: Res = db.tx(|| { set("gone")?; db.released(|| Ok(())) });
         assert!(failed.is_err() && db.get_meta("gone").unwrap().is_none());
         assert_eq!(db.count("SELECT version FROM schema_version", []).unwrap(), MIGRATIONS.len() as i64);
+    }
+
+    /// CPU work leaves the writer to others, except inside a transaction (and on a reader), where it runs as it is, holding on.
+    #[test]
+    fn compute_released_frees_the_writer_outside_a_transaction() {
+        let shared = open_db(None).unwrap();
+        let db = Db::hold(&shared);
+        let free = || shared.try_lock().is_some();
+        assert!(!free());
+        assert!(db.compute_released(free).unwrap(), "the writer is given back while it computes");
+        assert!(!free() && db.get_meta("x").unwrap().is_none(), "and taken again afterwards");
+        let inside: Res<bool> = db.tx(|| db.compute_released(free));
+        assert!(!inside.unwrap(), "a transaction keeps the writer");
     }
 }

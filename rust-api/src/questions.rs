@@ -194,22 +194,25 @@ fn duplicate_in_entries(ctx: &Ctx, title: &str, question: &str, except: Option<&
     let p = follow_up_policy(&ctx.policy);
     let hit = |texts: [&str; 2]| texts.iter().any(|t| similar(t, title, &p) || similar(t, question, &p));
     let rejected: HashSet<String> = ctx.db.all::<String>("SELECT question FROM question_reviews WHERE decision = 'rejected'", [])?.into_iter().collect();
+    // (id, body, round task), in the order they are compared.
+    type Candidate = (String, String, Option<String>);
     let entries = match after_rowid {
-        Some(rowid) => ctx.db.all::<EntryRow>("SELECT * FROM implementer_entries WHERE kind IN ('question', 'focus') AND rowid > ? ORDER BY at, id", [rowid])?,
-        None => ctx.db.all::<EntryRow>("SELECT * FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id", [])?,
+        Some(rowid) => ctx.db.all::<Candidate>("SELECT id, body, round_task FROM implementer_entries WHERE kind IN ('question', 'focus') AND rowid > ? ORDER BY at, id", [rowid])?,
+        None => ctx.db.all::<Candidate>("SELECT id, body, round_task FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id", [])?,
     };
-    for e in entries {
-        if Some(e.id.as_str()) == except || rejected.contains(&e.id) {
+    // The comparison with every entry is the slow part, and needs no connection: the writer is free meanwhile.
+    let similar_entries: Vec<(String, Option<String>)> = ctx.db.compute_released(|| {
+        entries
+            .into_iter()
+            .filter(|(id, body, _)| Some(id.as_str()) != except && !rejected.contains(id) && { let (t, q) = split(body); hit([t, q]) })
+            .map(|(id, _, round_task)| (id, round_task))
+            .collect()
+    })?;
+    for (id, round_task) in similar_entries {
+        if closed(task_state_of(ctx, round_task.as_deref())?.as_ref().map(|t| t.0.as_str())) {
             continue;
         }
-        let (t, q) = split(&e.body);
-        if !hit([t, q]) {
-            continue;
-        }
-        if closed(task_state_of(ctx, e.round_task.as_deref())?.as_ref().map(|t| t.0.as_str())) {
-            continue;
-        }
-        return Ok(Some(e.id));
+        return Ok(Some(id));
     }
     Ok(None)
 }
@@ -229,7 +232,7 @@ pub fn duplicate_of(ctx: &Ctx, title: &str, question: &str, except: Option<&str>
     if let Some(id) = duplicate_in_entries(ctx, title, question, except, None)? {
         return Ok(Some(id));
     }
-    Ok(duplicate_in_follow_ups(ctx, title, question))
+    ctx.db.compute_released(|| duplicate_in_follow_ups(ctx, title, question))
 }
 
 fn seconds_to_next_utc_day(now: i64) -> f64 {
