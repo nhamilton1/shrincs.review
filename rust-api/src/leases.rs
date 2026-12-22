@@ -2754,13 +2754,28 @@ fn packet_subject(ctx: &Ctx, t: &TaskRow, id: Option<&str>, independent: bool, b
 /// The atlas of the last work packet, kept while the content and the designations stay the same.
 type LeaseAtlas = Mutex<Option<(Weak<RepoContent>, String, (Arc<KnowledgeAtlas>, String))>>;
 
+/// Held while the lease atlas is built. Requests that find it stale at the same time (new content, or new designations) wait for
+/// the one build and take its atlas: each build is a GB or more of memory on production content, and every lease packet asks for
+/// it, so builds side by side ran the server out of memory.
+#[derive(Default)]
+struct LeaseAtlasBuild(Mutex<()>);
+
 /// The atlas, and when it was built.
 fn lease_atlas(ctx: &Ctx) -> Res<Option<(Arc<KnowledgeAtlas>, String)>> {
     let Some(repo) = &ctx.repo else { return Ok(None) };
     let fingerprint = designations_fingerprint(ctx)?;
     let cache = ctx.app.state.get(LeaseAtlas::default);
-    if let Some((r, f, atlas)) = &*cache.lock() && r.upgrade().is_some_and(|r| Arc::ptr_eq(&r, repo)) && *f == fingerprint {
-        return Ok(Some(atlas.clone()));
+    let kept = || match &*cache.lock() {
+        Some((r, f, atlas)) if r.upgrade().is_some_and(|r| Arc::ptr_eq(&r, repo)) && *f == fingerprint => Some(atlas.clone()),
+        _ => None,
+    };
+    if let Some(atlas) = kept() {
+        return Ok(Some(atlas));
+    }
+    let build = ctx.app.state.get(LeaseAtlasBuild::default);
+    let _one = build.0.lock();
+    if let Some(atlas) = kept() {
+        return Ok(Some(atlas));
     }
     let dctx = memoized_reads(derive_ctx(ctx, ctx.repo.as_ref())?);
     let built = build_knowledge_atlas(repo, BuildAtlasOptions { policy: Some(ctx.policy.clone()), dctx: Some(&dctx), ..Default::default() })?;

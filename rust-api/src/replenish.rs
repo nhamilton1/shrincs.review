@@ -351,11 +351,27 @@ pub struct DigestReplenishResult {
 struct DigestAtlas(Mutex<Option<BuiltAtlas>>);
 type BuiltAtlas = (Weak<RepoContent>, String, Arc<KnowledgeAtlas>);
 
+/// Held while the digest atlas is built, so that callers that find it stale together wait for one build instead of each making one
+/// (a GB or more of memory each on production content). As `LeaseAtlasBuild`.
+#[derive(Default)]
+struct DigestAtlasBuild(Mutex<()>);
+
 fn digest_atlas(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Arc<KnowledgeAtlas>> {
     let fingerprint = designations_fingerprint(ctx)?;
     let cache = ctx.app.state.get(DigestAtlas::default);
-    if let Some((of, f, atlas)) = &*cache.0.lock() && of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, repo)) && *f == fingerprint && Arc::ptr_eq(&atlas.policy, &ctx.policy) {
-        return Ok(atlas.clone());
+    let kept = || match &*cache.0.lock() {
+        Some((of, f, atlas)) if of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, repo)) && *f == fingerprint && Arc::ptr_eq(&atlas.policy, &ctx.policy) => {
+            Some(atlas.clone())
+        }
+        _ => None,
+    };
+    if let Some(atlas) = kept() {
+        return Ok(atlas);
+    }
+    let build = ctx.app.state.get(DigestAtlasBuild::default);
+    let _one = build.0.lock();
+    if let Some(atlas) = kept() {
+        return Ok(atlas);
     }
     let dctx = memoized_reads(derive_ctx(ctx, Some(repo))?);
     let atlas = Arc::new(build_knowledge_atlas(repo, BuildAtlasOptions { policy: Some(ctx.policy.clone()), dctx: Some(&dctx), ..Default::default() })?);

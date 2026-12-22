@@ -679,7 +679,7 @@ impl ContentSync {
                 let this = self.clone();
                 let done = ok!(blocking(move || Ok(this.run_steps())).await);
                 self.log(&js::stringify(&json!({ "msg": "content-sync.steps_retried", "sha": target.sha, "failed": done.failed, "held_ms": held_json(&done.held_ms) })));
-                if let (None, Some(tell)) = (done.failed, self.imported.get()) {
+                if let Some(tell) = self.imported.get() {
                     tell();
                 }
             }
@@ -708,11 +708,16 @@ impl ContentSync {
         let this = self.clone();
         let commit = target.clone();
         let Some((mut result, publish_ms)) = ok!(blocking(move || this.import_and_swap(verified, &commit)).await) else { return Err(Cancelled) };
-        // The content and its task rows are in force. The rest of the import follows in holds of its own.
+        // The content and its task rows are in force, and requests see it from now on: the atlas is built for it now, once, not by
+        // each request that needs it while the steps run (each build is a GB or more of memory). The rest of the import follows in
+        // holds of its own, and then the atlas is brought up to date with what the steps changed.
+        if let Some(tell) = self.imported.get() {
+            tell();
+        }
         let this = self.clone();
         let done = ok!(blocking(move || Ok(this.run_steps())).await);
         (result.synthesized, result.ledger_posted) = (done.synthesized, done.ledger_posted);
-        if let (None, Some(tell)) = (done.failed, self.imported.get()) {
+        if let Some(tell) = self.imported.get() {
             tell();
         }
         let writer_ms = done.held_ms.iter().map(|(_, ms)| *ms).chain([publish_ms]).max().unwrap_or(publish_ms);
