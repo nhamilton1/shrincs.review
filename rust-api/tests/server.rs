@@ -803,7 +803,8 @@ async fn live_status_shows_who_held_the_writer() {
     let writer = live.pointer("/service/writer").unwrap_or_else(|| panic!("no service.writer: {live}"));
     let labels = |k: &str| writer[k].as_array().unwrap().iter().map(|h| h["label"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
     let holds = labels("holds_5m");
-    for want in ["http:POST /api/v1/leases/claim", "http:POST /api/v1/leases/:id/heartbeat", "outage-grace"] {
+    // The claim's due sweep ran before its transaction, on its own (`leases::sweep_ahead_of_request`).
+    for want in ["http:POST /api/v1/leases/claim", "http:POST /api/v1/leases/:id/heartbeat", "outage-grace", "http-sweep"] {
         assert!(holds.iter().any(|l| l == want), "{want} missing from {holds:?}");
     }
     assert!(labels("waits_5m").iter().any(|l| l == "assign"), "{writer}");

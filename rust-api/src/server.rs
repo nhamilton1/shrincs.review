@@ -354,6 +354,20 @@ impl Server {
                     let ready = prepared::ready(&ctx);
                     match ctx.into_db() { Some(d) if ready => db = d, _ => return Err((call, active)) }
                 }
+                if class == Class::Assign {
+                    // The due sweep, with a reader and outside the request's transaction (see `sweep_ahead_of_request`).
+                    let started = std::time::Instant::now();
+                    let ctx = this.app.ctx(db);
+                    let make_reader = || this.reader();
+                    // A failure is left to the request, which then sweeps inline.
+                    let swept = leases::sweep_ahead_of_request(&ctx, &make_reader).unwrap_or(false);
+                    let held = started.elapsed().saturating_sub(ctx.db.released_duration()).as_millis() as u64;
+                    let Some(d) = ctx.into_db() else { return Ok(this.busy(&call)) };
+                    db = d;
+                    if swept {
+                        this.app.note_writer_hold("http-sweep", held);
+                    }
+                }
                 if std::time::Instant::now() >= lock_deadline {
                     drop(db);
                     return Ok(this.busy(&call));

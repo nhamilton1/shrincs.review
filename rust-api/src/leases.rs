@@ -3418,6 +3418,26 @@ pub fn sweep_if_stale(ctx: &Ctx) -> Res {
     sweep(ctx, now, None).map(drop)
 }
 
+/// `sweep_if_stale` for the server, just before it answers a request that picks or hands out tasks, outside the request's
+/// transaction: stuck leases, exception syncs, window refills and the question pool are then planned on a reader from `reader`
+/// while the writer is free, and the writer is given back between phases. Run inside the request's transaction (as
+/// `sweep_if_stale` is when nothing ran it before), all of that held the writer: `leases/next` was the largest holder of the
+/// writer during the 503 storms of 2026-12-22. The request's own `sweep_if_stale` then finds the sweep fresh. On a failure the
+/// last sweep is as before, so that the request sweeps inline as it would have. True when it swept.
+pub fn sweep_ahead_of_request(ctx: &Ctx, reader: &dyn Fn() -> Db) -> Res<bool> {
+    let now = ctx.now();
+    let cell = ctx.app.state.get(LastSweep::default);
+    let last = *cell.0.lock();
+    if last.is_some_and(|last| now >= last && now - last < REQUEST_SWEEP_MIN_INTERVAL_MS) {
+        return Ok(false);
+    }
+    let out = sweep_with_reader(ctx, now, None, Some(reader)).map(|_| true);
+    if out.is_err() {
+        *cell.0.lock() = last;
+    }
+    out
+}
+
 /// What a sweep changed: lease IDs.
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Swept {
