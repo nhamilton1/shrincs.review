@@ -404,6 +404,7 @@ impl Server {
         let this = self.clone();
         let _ = spawn_blocking(move || {
             let _held = permit;
+            let _job = this.app.heavy_job("prepare");
             let _ = prepared::prepare(&this.app.ctx(this.reader()));
         }).await;
     }
@@ -738,6 +739,7 @@ fn export_job(server: &Arc<Server>, dir: PathBuf, db: PathBuf) -> Job {
     Arc::new(move || {
         let (server, dir, db) = (server.clone(), dir.clone(), db.clone());
         let run = move || -> Res {
+            let _job = server.app.heavy_job("export");
             let ctx = server.app.ctx(Db::hold_reader(&open_reader(&db)?));
             let ctx = ctx.deferring_throughput_audit(ctx.now());
             export_data(&ctx, &dir, 1000)?;
@@ -795,6 +797,8 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
             crate::node_ssr::load_ssr_assets_from_file(&app, path);
         }
         links::watch(&app, &writer, |_| {});
+        crate::memory_watch::start(&app, Some(s.db_path.with_file_name("memory-trail.json")));
+        let startup = app.heavy_job("startup-import");
         let repo = load(root, None)?;
         {
             let ctx = app.ctx(Db::hold(&writer));
@@ -802,6 +806,7 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
             import_repo(&ctx, "startup", "system:import", Some(repo.into()), settle).map_err(shown)?;
             let _ = links::kept(&ctx);
         }
+        drop(startup);
         let readers = (0..readers).map(|_| reader()).collect::<Result<_, _>>()?;
         // Unless READ_WORKERS=0: snapshots are built beside the requests, over a reader of their own.
         if s.snapshots_aside {

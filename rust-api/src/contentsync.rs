@@ -581,7 +581,9 @@ impl ContentSync {
         // In a task of its own: it goes on when nobody waits for it.
         let task = tokio::spawn(async move {
             let failed = |sha: &Option<String>| SyncOutcome::Failed { sha: sha.clone(), error: CANCELLED.into() };
+            let job = this.app.heavy_job("content-sync");
             let out = if this.stop.stopped() { failed(&sha) } else { this.attempt(&sha).await.unwrap_or_else(|Cancelled| failed(&sha)) };
+            drop(job);
             this.opts.fetcher.settle(out.status() != "failed");
             // What waits is scheduled before anybody else can look: a push that came later would run first, and the older commit would
             // then replace it, unless the newer one contains it. After a force-push it need not.

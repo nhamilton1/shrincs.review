@@ -52,6 +52,7 @@ pub mod js;
 pub mod latch;
 pub mod leaderboards;
 pub mod lease_note_validation;
+pub mod memory_watch;
 pub mod lease_totals;
 pub mod leases;
 pub mod ledger_reads;

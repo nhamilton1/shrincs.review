@@ -584,6 +584,10 @@ fn build_live_status(ctx: &Ctx, overload: WriteOverloadStats) -> Res<Value> {
     if let Some(writer) = ctx.app.writer_hold_stats() {
         service["writer"] = writer;
     }
+    // Only the server starts the memory watch, so replay and the in-process tests never see this field either.
+    if let Some(memory) = crate::memory_watch::status(&ctx.app) {
+        service["memory_detail"] = memory;
+    }
     let mut auto_review_budget = json!({
         "enabled": auto_review.is_some(),
         "day_usd": day_usd,

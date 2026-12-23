@@ -89,6 +89,7 @@ pub(crate) fn get_atlas(ctx: &Ctx, repo: &Arc<RepoContent>) -> Res<Arc<Knowledge
             .map(|e| e.atlas.clone())
     };
     cache.maker.get(ctx, "knowledge-atlas", kept, || {
+        let _job = ctx.app.heavy_job("knowledge-atlas");
         let dctx = memoized_reads(derive_ctx(ctx, Some(repo))?);
         let atlas = Arc::new(build_knowledge_atlas(
             repo,

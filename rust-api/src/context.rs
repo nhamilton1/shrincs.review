@@ -341,6 +341,8 @@ pub struct App {
     turns: OnceLock<Weak<crate::turns::Turns>>,
     /// How long each kind of work held the writer, and how long HTTP writes waited for it, over the last five minutes.
     writer_holds: Mutex<WriterHolds>,
+    /// Memory around heavy jobs (`memory_watch`). Set by the server only.
+    pub(crate) memory_watch: OnceLock<Arc<crate::memory_watch::MemoryWatch>>,
     /// Set when snapshots are built beside the requests (`readWorkers`), as in production.
     pub snapshots: OnceLock<SnapshotService>,
     /// State of one module, by type: `ctx.app.state.get(|| Mutex::new(Replays::default()))`.
@@ -515,12 +517,17 @@ impl App {
         App {
             host, outbound, loader, config: RwLock::new(config.into()), secrets: RwLock::new(secrets.into()), flags: RwLock::new(flags.into()), content: RwLock::new(content), publication: Mutex::default(),
             limiter: Default::default(), ip_limiter: Default::default(), mcp_work: Default::default(), cache: Default::default(), snapshots: OnceLock::new(), state: Memo::default(),
-            write_overload: Mutex::default(), turns: OnceLock::new(), writer_holds: Mutex::default(),
+            write_overload: Mutex::default(), turns: OnceLock::new(), writer_holds: Mutex::default(), memory_watch: OnceLock::new(),
         }
     }
 
     pub(crate) fn attach_turns(&self, turns: &Arc<crate::turns::Turns>) {
         let _ = self.turns.set(Arc::downgrade(turns));
+    }
+
+    /// Records `job` in the memory watch until the guard drops: when it ran, and how high the resident memory went meanwhile.
+    pub fn heavy_job(&self, job: &'static str) -> crate::memory_watch::HeavyJob {
+        crate::memory_watch::HeavyJob::start(self.memory_watch.get(), job)
     }
 
     /// One hold of the writer by `job` (a background job, a content-sync step, or `http:<METHOD> <route>`), in milliseconds.

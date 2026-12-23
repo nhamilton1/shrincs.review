@@ -28,7 +28,10 @@ fn snapshot_site(ctx: &Ctx, _: &TaskRequest) -> Res<Reply> {
 
 fn snapshot_view(ctx: &Ctx, site: bool) -> Res<Reply> {
     let make = |c: &Ctx| if site { build_site_snapshot(c, 500, false) } else { build_snapshot(c, 500, false) };
-    let Some(service) = ctx.app.snapshots.get().filter(|_| ctx.db.is_reader()) else { return Ok(Reply::json(200, &make(ctx)?)) };
+    let Some(service) = ctx.app.snapshots.get().filter(|_| ctx.db.is_reader()) else {
+        let _job = ctx.app.heavy_job("snapshot-inline");
+        return Ok(Reply::json(200, &make(ctx)?));
+    };
     // As the service itself does: the build holds a reader only, and the writer is asked for what it found missing in the audit log.
     let view = ctx.deferring_throughput_audit(ctx.now());
     let body = make(&view)?;

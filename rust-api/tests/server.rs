@@ -812,6 +812,13 @@ async fn live_status_shows_who_held_the_writer() {
         assert!(h["count"].as_u64().unwrap() >= 1 && h["max_ms"].as_u64().unwrap() <= h["total_ms"].as_u64().unwrap(), "{h}");
     }
     assert!(writer["busy_pct_5m"].as_f64().unwrap() >= 0.0);
+    // The memory watch: the startup's import is the first heavy job, and nothing heavy is left running.
+    let memory = live.pointer("/service/memory_detail").unwrap_or_else(|| panic!("no service.memory_detail: {live}"));
+    let jobs = memory["recent"].as_array().unwrap().iter().map(|j| j["job"].as_str().unwrap()).collect::<Vec<_>>();
+    assert!(jobs.contains(&"startup-import"), "{memory}");
+    for k in ["rss_mb", "peak_rss_mb", "anon_mb", "file_mb"] {
+        assert!(memory[k].is_u64(), "{k}: {memory}");
+    }
     api.stop().await;
 }
 

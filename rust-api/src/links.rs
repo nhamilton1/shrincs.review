@@ -240,6 +240,7 @@ pub fn kept(ctx: &Ctx) -> Res<Option<AnsweredOrPending>> {
         None => {
             // Before the tables: a process that writes after this moves it again.
             let external_epoch = ctx.db.get_meta(EXTERNAL_EPOCH)?;
+            let _job = ctx.app.heavy_job("links-rebuild");
             let (db_answered, db_pending) = read_db_answered_and_pending(ctx)?;
             let pr_task: HashMap<i64, String> = ctx.db.all::<(i64, String)>("SELECT p.pr, l.task FROM prs p JOIN leases l ON l.id = p.lease", [])?.into_iter().collect();
             let submission_task: HashMap<i64, String> = ctx.db.all::<(i64, String)>("SELECT s.rowid, l.task FROM submissions s JOIN leases l ON l.id = s.lease", [])?.into_iter().collect();

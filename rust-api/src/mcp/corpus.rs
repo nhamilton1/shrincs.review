@@ -637,6 +637,7 @@ fn is_derived_graveyard_state(state: &str) -> bool {
 /// Incrementally patch finding outcomes when only a small batch of finding designations changed,
 /// avoiding full 123k-record `derive_all` and debouncing `build_knowledge_atlas` rebuilds.
 fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> Res<PatchOutcome> {
+    let _job = ctx.app.heavy_job("mcp-corpus-patch");
     let designations: HashMap<String, DesignationRow> = ctx.db.all::<DesignationRow>("SELECT * FROM designations", [])?.into_iter().map(|r| (r.object.clone(), r)).collect();
     let mut changed: Vec<String> = Vec::new();
     for (id, row) in &designations {
@@ -937,6 +938,7 @@ fn build_derived_entries(base: &StaticCorpus, graveyard: &[crate::checker::deriv
 struct StaticCache(Arc<StaticCorpus>);
 
 fn build(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> Res<Corpus> {
+    let _job = ctx.app.heavy_job("mcp-corpus");
     let built_at = || ctx.now_iso();
     let now_ms = ctx.now();
     let Some(repo) = repo else {

@@ -172,7 +172,9 @@ impl SnapshotService {
         // Nested JSON needs more stack than the default.
         let started = std::thread::Builder::new().name("snapshot".into()).stack_size(16 << 20).spawn(move || {
             let Some(service) = app.snapshots.get() else { return };
+            let job = app.heavy_job("snapshot");
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&app, service, now)));
+            drop(job);
             let old = {
                 let mut s = service.state.lock();
                 let old = match out {
