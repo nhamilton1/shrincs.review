@@ -578,6 +578,32 @@ pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
     let cache = ctx.app.state.get(Cache::default);
     // A postponed atlas is due even when no other designation follows the one that left it behind.
     let last = || cache.last.lock().as_ref().filter(|(r, v, c)| Arc::ptr_eq(r, repo) && *v == version && !c.atlas_due(ctx.now())).map(|k| k.2.clone());
+    if let Some(c) = last() {
+        return Ok(c);
+    }
+    // A build or a patch is due. It takes its turn among the heavy jobs (`App::heavy_turn`): a full build adds GB, and one beside a
+    // content sync took the API near its memory limit (2026-12-23).
+    let _held = loop {
+        match ctx.app.try_heavy_turn_or_end("mcp-corpus") {
+            Ok(turn) => break (Some(turn), None),
+            Err(ended) => {
+                // Meanwhile the corpus of this content serves as it is: designations that changed since show once the turn comes.
+                let kept = cache.last.lock().as_ref().filter(|(r, _, _)| Arc::ptr_eq(r, repo)).map(|(_, _, c)| c.clone());
+                if let Some(kept) = kept {
+                    return Ok(kept);
+                }
+                // There is none for this content yet: wait for the turn, without the connection, as long as a request can wait.
+                // After that it is built beside the other job, and recorded as such.
+                if ctx.waited_out {
+                    break (None, Some(ctx.app.heavy_job("mcp-corpus-beside")));
+                }
+                ctx.wait_for(ended)?;
+                if let Some(c) = last() {
+                    return Ok(c);
+                }
+            }
+        }
+    };
     cache.maker.get(ctx, "corpus", last, || {
         let prev = cache.last.lock().as_ref().filter(|(r, _, _)| Arc::ptr_eq(r, repo)).map(|(_, _, c)| c.clone());
         let c = if let Some(prev) = prev {
@@ -637,7 +663,6 @@ fn is_derived_graveyard_state(state: &str) -> bool {
 /// Incrementally patch finding outcomes when only a small batch of finding designations changed,
 /// avoiding full 123k-record `derive_all` and debouncing `build_knowledge_atlas` rebuilds.
 fn try_patch_corpus(ctx: &Ctx, repo: &Arc<RepoContent>, prev: &Arc<Corpus>) -> Res<PatchOutcome> {
-    let _job = ctx.app.heavy_job("mcp-corpus-patch");
     let designations: HashMap<String, DesignationRow> = ctx.db.all::<DesignationRow>("SELECT * FROM designations", [])?.into_iter().map(|r| (r.object.clone(), r)).collect();
     let mut changed: Vec<String> = Vec::new();
     for (id, row) in &designations {
@@ -938,7 +963,6 @@ fn build_derived_entries(base: &StaticCorpus, graveyard: &[crate::checker::deriv
 struct StaticCache(Arc<StaticCorpus>);
 
 fn build(ctx: &Ctx, repo: Option<&Arc<RepoContent>>) -> Res<Corpus> {
-    let _job = ctx.app.heavy_job("mcp-corpus");
     let built_at = || ctx.now_iso();
     let now_ms = ctx.now();
     let Some(repo) = repo else {

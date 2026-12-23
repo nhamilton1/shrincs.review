@@ -112,9 +112,26 @@ fn drop_later(old: Content) {
 /// A heavy background job's turn (`App::heavy_turn`), until dropped.
 #[must_use = "the turn ends when it is dropped"]
 pub struct HeavyTurn {
-    // Dropped first: the job's end is recorded before the next job can start.
+    // Dropped in this order: the job's end is recorded before the next job can start, and those waiting for the end are told after
+    // the turn is free.
     _job: crate::memory_watch::HeavyJob,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _ended: TurnEnded,
+}
+
+/// The heavy jobs' turn: one permit, and a latch that opens when the turn of whoever has it ends.
+struct HeavyGate {
+    permits: Arc<tokio::sync::Semaphore>,
+    ended: Mutex<Arc<Latch>>,
+}
+
+/// Opens the gate's latch, and puts a new one in its place for the next turn.
+struct TurnEnded(Arc<HeavyGate>);
+impl Drop for TurnEnded {
+    fn drop(&mut self) {
+        let ended = std::mem::take(&mut *self.0.ended.lock());
+        ended.open();
+    }
 }
 
 /// The clock and the random sources. The replay answers all three from the trace.
@@ -351,8 +368,8 @@ pub struct App {
     writer_holds: Mutex<WriterHolds>,
     /// Memory around heavy jobs (`memory_watch`). Set by the server only.
     pub(crate) memory_watch: OnceLock<Arc<crate::memory_watch::MemoryWatch>>,
-    /// One permit: heavy background jobs take turns (`heavy_turn`).
-    heavy: Arc<tokio::sync::Semaphore>,
+    /// Heavy jobs take turns (`heavy_turn`).
+    heavy: Arc<HeavyGate>,
     /// Set when snapshots are built beside the requests (`readWorkers`), as in production.
     pub snapshots: OnceLock<SnapshotService>,
     /// State of one module, by type: `ctx.app.state.get(|| Mutex::new(Replays::default()))`.
@@ -528,7 +545,7 @@ impl App {
             host, outbound, loader, config: RwLock::new(config.into()), secrets: RwLock::new(secrets.into()), flags: RwLock::new(flags.into()), content: RwLock::new(content), publication: Mutex::default(),
             limiter: Default::default(), ip_limiter: Default::default(), mcp_work: Default::default(), cache: Default::default(), snapshots: OnceLock::new(), state: Memo::default(),
             write_overload: Mutex::default(), turns: OnceLock::new(), writer_holds: Mutex::default(), memory_watch: OnceLock::new(),
-            heavy: Arc::new(tokio::sync::Semaphore::new(1)),
+            heavy: Arc::new(HeavyGate { permits: Arc::new(tokio::sync::Semaphore::new(1)), ended: Mutex::default() }),
         }
     }
 
@@ -546,14 +563,22 @@ impl App {
     /// The job is recorded in the memory watch while it has the turn.
     pub async fn heavy_turn(&self, job: &'static str) -> HeavyTurn {
         // The semaphore is never closed, so the permit is always there.
-        let permit = self.heavy.clone().acquire_owned().await.ok();
-        HeavyTurn { _job: self.heavy_job(job), _permit: permit }
+        let permit = self.heavy.permits.clone().acquire_owned().await.ok();
+        HeavyTurn { _job: self.heavy_job(job), _permit: permit, _ended: TurnEnded(self.heavy.clone()) }
     }
 
     /// The turn, if no other heavy job has it.
     pub fn try_heavy_turn(&self, job: &'static str) -> Option<HeavyTurn> {
-        let permit = self.heavy.clone().try_acquire_owned().ok()?;
-        Some(HeavyTurn { _job: self.heavy_job(job), _permit: Some(permit) })
+        let permit = self.heavy.permits.clone().try_acquire_owned().ok()?;
+        Some(HeavyTurn { _job: self.heavy_job(job), _permit: Some(permit), _ended: TurnEnded(self.heavy.clone()) })
+    }
+
+    /// The turn, or what to wait for when another heavy job has it: a latch that opens when its turn ends. For a request, which
+    /// waits for that without its connection (`Ctx::wait_for`) and then asks again.
+    pub fn try_heavy_turn_or_end(&self, job: &'static str) -> Result<HeavyTurn, Arc<Latch>> {
+        // Taken before the try: a turn that ends in between opens this one.
+        let ended = self.heavy.ended.lock().clone();
+        self.try_heavy_turn(job).ok_or(ended)
     }
 
     /// For a thread outside the runtime: asks again every 250 ms until it has the turn, or until `give_up`.
