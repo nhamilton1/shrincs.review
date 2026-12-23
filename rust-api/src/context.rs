@@ -541,7 +541,7 @@ impl App {
         crate::memory_watch::HeavyJob::start(self.memory_watch.get(), job)
     }
 
-    /// Waits for the turn of a heavy background job: content sync, export, snapshot builds and `prepare` each add several GB of
+    /// Waits for the turn of a heavy background job: content sync, export and snapshot builds each add several GB of
     /// resident memory for a minute or two, and the memory cgroup kills the API (`MemoryMax=24G`) when some of them overlap.
     /// The job is recorded in the memory watch while it has the turn.
     pub async fn heavy_turn(&self, job: &'static str) -> HeavyTurn {

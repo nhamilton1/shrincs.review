@@ -400,11 +400,13 @@ impl Server {
     /// Builds on a reader what assignments and the sweep would build on the writer. A failure shows there.
     async fn prepare(self: &Arc<Self>) {
         let _one = self.preparing.lock().await;
-        let turn = self.app.heavy_turn("prepare").await;
+        // Not a heavy turn: Assign requests wait for this (`write`), and behind a content sync they ran out of time and built the
+        // atlas on the writer instead (2026-12-23). It is recorded in the memory watch all the same.
         let Ok(permit) = self.reads.acquire().await.map(|p| p.forget()).map(|()| Permit(self.clone(), |s| &s.reads)) else { return };
         let this = self.clone();
         let _ = spawn_blocking(move || {
-            let (_held, _turn) = (permit, turn);
+            let _held = permit;
+            let _job = this.app.heavy_job("prepare");
             let _ = prepared::prepare(&this.app.ctx(this.reader()));
         }).await;
     }
