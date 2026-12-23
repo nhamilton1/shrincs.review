@@ -572,7 +572,29 @@ pub(crate) fn drop_stale_corpus(app: &crate::context::App) {
     drop(stale);
 }
 
+/// The corpus of the content in force: the one kept, or one made now. A build or a patch takes its turn among the heavy jobs
+/// (`App::heavy_turn`): a full build adds GB, and one beside a content sync took the API near its memory limit (2026-12-23).
+/// Requests never wait for the turn.
 pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
+    corpus_in(ctx, false)
+}
+
+/// After an import that put new content in force, with the import's turn: the corpus requests used meanwhile was the one of the
+/// content before (`corpus` serves it while the turn is taken). It is made anew for the new content now, once, beside no other
+/// heavy job. Nothing when no request has used a corpus: then the old one is only dropped.
+pub(crate) fn refresh_after_import(ctx: &Ctx) -> Res {
+    let stale = ctx.app.state.peek::<Cache>().is_some_and(|cache| {
+        let current = ctx.repo.as_ref().map(Arc::as_ptr);
+        cache.last.lock().as_ref().is_some_and(|(r, _, _)| current != Some(Arc::as_ptr(r)))
+    });
+    if stale {
+        let _job = ctx.app.heavy_job("mcp-corpus");
+        corpus_in(ctx, true)?;
+    }
+    Ok(())
+}
+
+fn corpus_in(ctx: &Ctx, have_turn: bool) -> Res<Arc<Corpus>> {
     let Some(repo) = &ctx.repo else { return build(ctx, None).map(Arc::new) };
     let version = designation_version(ctx)?;
     let cache = ctx.app.state.get(Cache::default);
@@ -581,30 +603,22 @@ pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
     if let Some(c) = last() {
         return Ok(c);
     }
-    // A build or a patch is due. It takes its turn among the heavy jobs (`App::heavy_turn`): a full build adds GB, and one beside a
-    // content sync took the API near its memory limit (2026-12-23).
-    let _held = loop {
-        match ctx.app.try_heavy_turn_or_end("mcp-corpus") {
-            Ok(turn) => break (Some(turn), None),
-            Err(ended) => {
-                // Meanwhile the corpus of this content serves as it is: designations that changed since show once the turn comes.
-                let kept = cache.last.lock().as_ref().filter(|(r, _, _)| Arc::ptr_eq(r, repo)).map(|(_, _, c)| c.clone());
-                if let Some(kept) = kept {
-                    return Ok(kept);
-                }
-                // There is none for this content yet: wait for the turn, without the connection, as long as a request can wait.
-                // After that it is built beside the other job, and recorded as such.
-                if ctx.waited_out {
-                    break (None, Some(ctx.app.heavy_job("mcp-corpus-beside")));
-                }
-                ctx.wait_for(ended)?;
-                if let Some(c) = last() {
-                    return Ok(c);
-                }
-            }
+    let turn = if have_turn { None } else { ctx.app.try_heavy_turn("mcp-corpus") };
+    if turn.is_none() && !have_turn {
+        // Another heavy job has the turn. The corpus kept serves as it is meanwhile: designations that changed since, or the content an
+        // import put in force (which makes it anew at its end), show once the turn is free. A request that waited for the turn instead
+        // ran out of time, and each such request then made a corpus of its own: fifteen at once after a restart (2026-12-23).
+        let kept = cache.last.lock().as_ref().map(|(_, _, c)| c.clone());
+        if let Some(kept) = kept {
+            return Ok(kept);
         }
-    };
+    }
+    // Without the turn and without any corpus (the first after a start), it is made beside the other job: one for all requests, as
+    // `OneMaker` shares it, and recorded as such.
+    let beside = turn.is_none() && !have_turn;
+    let _turn = turn;
     cache.maker.get(ctx, "corpus", last, || {
+        let _beside = beside.then(|| ctx.app.heavy_job("mcp-corpus-beside"));
         let prev = cache.last.lock().as_ref().filter(|(r, _, _)| Arc::ptr_eq(r, repo)).map(|(_, _, c)| c.clone());
         let c = if let Some(prev) = prev {
             match try_patch_corpus(ctx, repo, &prev)? {

@@ -1358,8 +1358,9 @@ async fn heavy_jobs_take_turns() {
     api.stop().await;
 }
 
-/// The MCP corpus takes its turn among the heavy jobs. With none for this content, it waits for the turn. With one, it serves that
-/// while another job has the turn, and catches up with the designations once the turn comes.
+/// The MCP corpus takes its turn among the heavy jobs, and requests never wait for it. With none at all while another job has the
+/// turn, one is made beside it for every request. With one, that serves while the turn is taken, and the designations show once the
+/// turn is free.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_mcp_corpus_takes_its_turn() {
     let mut api = Start::new(0).go().await;
@@ -1369,14 +1370,22 @@ async fn the_mcp_corpus_takes_its_turn() {
         let (app, writer) = (app.clone(), server.writer.clone());
         move || shrincs_api::mcp::corpus::corpus(&app.ctx(Db::hold(&writer))).unwrap()
     };
+    let jobs = |name: &str| {
+        let live = shrincs_api::memory_watch::status(&app).unwrap();
+        live["recent"].as_array().unwrap().iter().filter(|j| j["job"] == name).count()
+    };
     // Startup jobs (a snapshot build, the first content-sync poll) may have the turn still.
     let held = app.heavy_turn("held").await;
-    let first = tokio::task::spawn_blocking(corpus.clone());
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(!first.is_finished(), "the first corpus waits for the turn");
+    let asked: Vec<_> = (0..6).map(|_| tokio::task::spawn_blocking(corpus.clone())).collect();
+    let mut made = vec![];
+    for a in asked {
+        made.push(a.await.unwrap());
+    }
+    assert!(made.iter().all(|c| Arc::ptr_eq(c, &made[0])), "one corpus for all");
+    assert_eq!(jobs("mcp-corpus-beside"), 1, "made once, beside the job that has the turn");
     drop(held);
-    let first = first.await.unwrap();
-    // A designation changes the version: while another job has the turn the corpus is served as it is, then rebuilt.
+    let first = made.swap_remove(0);
+    // A designation changes the version: while another job has the turn the corpus is served as it is, then made anew.
     server.writer.lock().execute(
         "INSERT INTO designations (object, kind, job, content_hash, verdict, confidence, citations, reasoning, model, cost_micros, effect, at)
          VALUES ('FND-999999', 'finding', 'j', 'h', 'accepted', 0.9, '[]', 'r', 'm', 0, 'none', '2026-12-23T00:00:00.000Z')", [],
@@ -1387,11 +1396,36 @@ async fn the_mcp_corpus_takes_its_turn() {
     drop(held);
     let next = tokio::task::spawn_blocking(corpus.clone()).await.unwrap();
     assert!(!Arc::ptr_eq(&first, &next), "made anew once the turn is free");
-    let live = answer(api.get("/api/v1/status/live").await).await.1;
-    let jobs: Vec<&str> = live["service"]["memory_detail"]["recent"].as_array().unwrap().iter().filter_map(|j| j["job"].as_str()).collect();
-    assert_eq!(jobs.iter().filter(|j| **j == "mcp-corpus").count(), 2, "{jobs:?}");
-    assert!(!jobs.contains(&"mcp-corpus-beside"), "{jobs:?}");
-    drop((app, server, first, kept, next));
+    assert_eq!((jobs("mcp-corpus"), jobs("mcp-corpus-beside")), (1, 1));
+    drop((app, server, first, made, kept, next));
+    api.stop().await;
+}
+
+/// An import keeps the MCP corpus of the content before for the requests meanwhile, and makes the new one at its end, with its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_makes_the_mcp_corpus_anew_at_its_end() {
+    let mut api = Start::new(0).go().await;
+    let server = api.server.upgrade().unwrap();
+    let app = server.app.clone();
+    let corpus = {
+        let (app, writer) = (app.clone(), server.writer.clone());
+        move || shrincs_api::mcp::corpus::corpus(&app.ctx(Db::hold(&writer))).unwrap()
+    };
+    let jobs = |name: &str| {
+        let live = shrincs_api::memory_watch::status(&app).unwrap();
+        live["recent"].as_array().unwrap().iter().filter(|j| j["job"] == name).count()
+    };
+    let _ = app.heavy_turn("startup").await;
+    let before = tokio::task::spawn_blocking(corpus.clone()).await.unwrap();
+    assert_eq!(jobs("mcp-corpus"), 1);
+    api.world.publish(B, "TASK-000900");
+    api.event(json!({ "type": "push", "ref": "refs/heads/main", "after": B })).await;
+    wait(|| jobs("mcp-corpus") == 2).await;
+    assert!(app.content.read().repo_root.contains(B));
+    let after = tokio::task::spawn_blocking(corpus.clone()).await.unwrap();
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert_eq!((jobs("mcp-corpus"), jobs("mcp-corpus-beside")), (2, 0), "the request found the import's corpus");
+    drop((app, server, before, after));
     api.stop().await;
 }
 

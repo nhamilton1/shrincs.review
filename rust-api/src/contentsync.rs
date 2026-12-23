@@ -584,6 +584,7 @@ impl ContentSync {
             let failed = |sha: &Option<String>| SyncOutcome::Failed { sha: sha.clone(), error: CANCELLED.into() };
             let job = this.app.heavy_turn("content-sync").await;
             let out = if this.stop.stopped() { failed(&sha) } else { this.attempt(&sha).await.unwrap_or_else(|Cancelled| failed(&sha)) };
+            this.refresh_corpus().await;
             drop(job);
             this.opts.fetcher.settle(out.status() != "failed");
             // What waits is scheduled before anybody else can look: a push that came later would run first, and the older commit would
@@ -609,6 +610,19 @@ impl ContentSync {
         self.check()?;
         Ok(out)
     }
+    /// Still with the import's turn: the MCP corpus for the content in force, made on the import's reader if requests used one of the
+    /// content before (`corpus::refresh_after_import`). Without a reader, or when that fails, the old one is only dropped.
+    async fn refresh_corpus(self: &Arc<Self>) {
+        let this = self.clone();
+        let _ = blocking(move || {
+            let made = this.opts.reader.as_ref().filter(|_| !this.stop.stopped()).map(|reader| crate::mcp::corpus::refresh_after_import(&this.app.ctx(Db::hold_reader(reader))));
+            if !matches!(made, Some(Ok(()))) {
+                crate::mcp::corpus::drop_stale_corpus(&this.app);
+            }
+            Ok(())
+        }).await;
+    }
+
     fn check(&self) -> Result<(), Cancelled> {
         if self.stop.stopped() { Err(Cancelled) } else { Ok(()) }
     }
@@ -1081,7 +1095,8 @@ impl ContentSync {
         let writer_ms = held.elapsed().as_millis() as u64;
         self.app.note_writer_hold("content-sync:rows", writer_ms);
         if result.is_ok() {
-            crate::mcp::corpus::drop_stale_corpus(&self.app);
+            // The MCP corpus of the content before is kept: requests use it until the import makes the new one at its end
+            // (`refresh_corpus`).
             crate::atlas_cache::drop_stale_atlas(&self.app);
         } else {
             forget_writer_answered_duplicates(&self.app);
