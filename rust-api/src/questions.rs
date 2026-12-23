@@ -13,7 +13,7 @@ use crate::{
     implementers::{AskInput, AskKind, EntryRow, ask_policy, asks_today, contributor_text, is_implementer, open_ask_task, store_ask},
     js::{self, DAY, number_text},
     people::{PersonRow, effective_tier, is_maintainer, require_person, sync_exception},
-    replenish::{SOURCED_SUBJECT_PREFIX, after_sourced_question, check_sourced_question, require_sourcing_room, sourced_duplicate_of, sourcing_lease_for},
+    replenish::{SOURCED_SUBJECT_PREFIX, after_sourced_question, check_sourced_question, require_sourcing_room, sourced_duplicate_among_new_entries, sourced_duplicate_of, sourcing_lease_for},
     task_catalog::Loose,
     tasks::{MERGED_LEASE_SQL, SlotCounts, UNBOUNDED, live_state},
     util::{ApiError, Category, Error, Object, Res, fail, invalid, string_array},
@@ -309,7 +309,6 @@ pub fn ask_question(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> 
     let queued = src_pre.is_none() && !free && qp.review_tiers.iter().any(|t| t == effective_tier(ctx, &asker));
     check_limits(queued, src_pre.is_some(), free, &qp)?;
     let entries_before = ctx.db.count("SELECT COALESCE(MAX(rowid), 0) FROM implementer_entries", [])?;
-    let tasks_before = if src_pre.is_some() { ctx.db.count("SELECT COALESCE(MAX(rowid), 0) FROM tasks", [])? } else { 0 };
     let mut dup = duplicate_of(ctx, &title, &question, None)?;
     if dup.is_none() && src_pre.is_some() {
         dup = sourced_duplicate_of(ctx, &title, &question)?;
@@ -326,11 +325,10 @@ pub fn ask_question(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> 
         check_limits(queued, src.is_some(), free, &qp)?;
         let entries_now = ctx.db.count("SELECT COALESCE(MAX(rowid), 0) FROM implementer_entries", [])?;
         let mut dup = if entries_now > entries_before { duplicate_in_entries(ctx, &title, &question, None, Some(entries_before))? } else { None };
-        if dup.is_none() && src.is_some() {
-            let tasks_now = ctx.db.count("SELECT COALESCE(MAX(rowid), 0) FROM tasks", [])?;
-            if entries_now > entries_before || tasks_now > tasks_before {
-                dup = sourced_duplicate_of(ctx, &title, &question)?;
-            }
+        // What the precheck compared cannot have changed but for the new entries: the content (tasks, findings, graveyard, leads and
+        // follow-ups) is this request's own.
+        if dup.is_none() && src.is_some() && entries_now > entries_before {
+            dup = sourced_duplicate_among_new_entries(ctx, &title, &question, entries_before)?;
         }
         if let Some(dup) = dup {
             return Err(dup_error(dup, src.is_some()));

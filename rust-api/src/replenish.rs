@@ -1393,10 +1393,24 @@ pub fn check_sourced_question(ctx: &Ctx, src: &SourcingLease, title: &str, quest
 /// lead and every follow-up. Rejected questions are not compared, as in the ordinary check. Same similarity rule
 /// (`follow_ups.similarity`, `min_tokens`).
 pub fn sourced_duplicate_of(ctx: &Ctx, title: &str, question: &str) -> Res<Option<String>> {
+    sourced_duplicate(ctx, title, question, None)
+}
+
+/// `sourced_duplicate_of` again, inside the storing transaction, after `sourced_duplicate_of` found nothing: only the entries stored
+/// since (`rowid` above `after_rowid`) can be new. The content is the request's own and was compared already. In the transaction the
+/// writer cannot be given back, and the whole comparison held it for up to 11 s per question (2026-12-23).
+pub fn sourced_duplicate_among_new_entries(ctx: &Ctx, title: &str, question: &str, after_rowid: i64) -> Res<Option<String>> {
+    sourced_duplicate(ctx, title, question, Some(after_rowid))
+}
+
+fn sourced_duplicate(ctx: &Ctx, title: &str, question: &str, after_rowid: Option<i64>) -> Res<Option<String>> {
     let p = follow_up_policy(&ctx.policy);
     let hit = |t: Option<&str>| t.is_some_and(|t| !t.is_empty() && (similar(t, title, &p) || similar(t, question, &p)));
     let rejected: HashSet<String> = ctx.db.all::<String>("SELECT question FROM question_reviews WHERE decision = 'rejected'", [])?.into_iter().collect();
-    let entries = ctx.db.all::<(String, String)>("SELECT id, body FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id", [])?;
+    let entries = match after_rowid {
+        Some(rowid) => ctx.db.all::<(String, String)>("SELECT id, body FROM implementer_entries WHERE kind IN ('question', 'focus') AND rowid > ? ORDER BY at, id", [rowid])?,
+        None => ctx.db.all::<(String, String)>("SELECT id, body FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id", [])?,
+    };
     // Comparing with every entry, task, finding, graveyard record and lead takes seconds and needs no connection: the writer is free
     // meanwhile.
     ctx.db.compute_released(|| {
@@ -1408,6 +1422,9 @@ pub fn sourced_duplicate_of(ctx: &Ctx, title: &str, question: &str) -> Res<Optio
             if same {
                 return Some(id);
             }
+        }
+        if after_rowid.is_some() {
+            return None;
         }
         let repo = ctx.repo.as_ref()?;
         let groups: [(Vec<&Arc<RecordFile>>, &[&str]); 4] = [
@@ -1605,6 +1622,38 @@ mod tests {
         assert!(scope.contains("Digest input tuples for inputs_merkle_root"), "{scope}");
         assert!(scope.contains(&format!("GRV-000921|{s1}|accepted|")), "{scope}");
         assert!(scope.contains(&format!("GRV-000922|{s2}|accepted|")), "{scope}");
+    }
+
+    #[test]
+    fn the_second_look_inside_the_transaction_compares_only_new_entries() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let policy = loader::load_policy(root).unwrap();
+        let title = "Does the hypertree verifier reject a truncated authentication path at layer zero";
+        let repo = RepoContent {
+            tasks: vec![Arc::new(RecordFile { path: "tasks/TASK-000001.md".into(), data: json!({ "id": "TASK-000001", "title": title }), body: String::new() })],
+            ..Default::default()
+        };
+        let content = Content { policy: Arc::new(policy), governance: Default::default(), repo: Some(Arc::new(repo)), repo_root: "test".into() };
+        let app = Arc::new(App::new(Box::new(Clock), Box::new(NoOutbound), Box::new(DiskLoader), ApiConfig::default(), ApiSecrets::default(), Flags::default(), content));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+        let entry = |id: &str, body: &str| {
+            ctx.db.run(
+                "INSERT INTO implementer_entries (id, kind, subject, author, version, body, at) VALUES (?, 'question', 'general', 1, 1, ?, '2026-12-23T00:00:00.000Z')",
+                params![id, body],
+            ).unwrap();
+            ctx.db.count("SELECT MAX(rowid) FROM implementer_entries", []).unwrap()
+        };
+        let question = "Check whether the verifier accepts it.";
+        // The full look finds the content's task.
+        assert_eq!(sourced_duplicate_of(&ctx, title, question).unwrap().as_deref(), Some("TASK-000001"));
+        let before = entry("ASK-000001", &format!("{title}\n\nAn older entry."));
+        // Neither the content nor the entries up to `before` are looked at again.
+        assert_eq!(sourced_duplicate_among_new_entries(&ctx, title, question, before).unwrap(), None);
+        entry("ASK-000002", &format!("{title}\n\nStored meanwhile."));
+        assert_eq!(sourced_duplicate_among_new_entries(&ctx, title, question, before).unwrap().as_deref(), Some("ASK-000002"));
+        ctx.db.run("INSERT INTO question_reviews (question, decision, queued_at) VALUES ('ASK-000002', 'rejected', '2026-12-23T00:00:00.000Z')", []).unwrap();
+        assert_eq!(sourced_duplicate_among_new_entries(&ctx, title, question, before).unwrap(), None);
     }
 
     #[test]
