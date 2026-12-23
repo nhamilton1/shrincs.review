@@ -515,11 +515,14 @@ fn sign_in_inner(ctx: &Ctx, github_token: &str, channel: &str, request_id: &str,
             at: iso(now), actor, op: "auth.session.create", object: tokens.session_id.clone(), new_state: Some(role.into()), reason: Some(channel.into()),
             request_id: request_id.into(), ..Default::default()
         })?;
-        // ADR 0019: the same standing fields as GET /me, so the agent can show the result and one next action.
-        let standing = standing(ctx, &require_person(ctx, viewer.database_id)?)?;
         let mut out = object(json!({ "status": "ok" }));
         out.extend(tokens.to_object());
-        out.extend(standing);
+        // ADR 0019: the same standing fields as GET /me, so the agent can show the result and one next action. Not for the browser:
+        // its callback answers with a redirect and cookies and never shows them, and working them out (`peek_first_task` ranks the
+        // tasks on offer) held the writer for seconds inside this transaction (14.6 s once, 2026-12-22).
+        if channel != "browser" {
+            out.extend(standing(ctx, &require_person(ctx, viewer.database_id)?)?);
+        }
         out.insert("role".into(), role.into());
         out.insert("person".into(), json!({ "id": viewer.database_id, "login": viewer.login }));
         if let Some(d) = device {
