@@ -3,7 +3,7 @@
 //!
 //! SQLite reports every row that the writer's connection changes. Only the tasks behind changed submissions, pull requests and new
 //! leases are looked at again. `answered_or_pending_task_ids` gives the same from the tables alone: debug builds compare the two.
-use crate::{checker::model::RepoContent, context::{App, Ctx}, db::Shared, tasks::{AnsweredOrPending, answer_index, read_answered_or_pending, repo_answers}, util::Res};
+use crate::{checker::model::RepoContent, context::{App, Ctx}, db::{Db, Shared}, tasks::{AnsweredOrPending, answer_index, read_answered_or_pending, repo_answers}, util::Res};
 use indexmap::IndexSet;
 use parking_lot::Mutex;
 use rusqlite::hooks::Action;
@@ -29,6 +29,9 @@ struct Kept {
     repo: Option<Weak<RepoContent>>,
     /// `PRAGMA data_version`: another process has written when it changes.
     version: i64,
+    /// `meta` `EXTERNAL_EPOCH` when the sets were read from the tables: another process that may change leases, pull requests or
+    /// submissions moves it (`note_external_write`). A move of `version` alone (the WAL backup's checkpoints) changes none of them.
+    external_epoch: Option<String>,
     sets: AnsweredOrPending,
     /// Tasks answered by SQLite rows (`prs`/`submissions`), independent of `ctx.repo` swaps.
     db_answered: IndexSet<String>,
@@ -64,6 +67,16 @@ pub struct Links {
     sets_gen: AtomicU64,
     /// Recent clean committed snapshots shared with readers whose `begin_snapshot()` observed the same `gen`.
     published: Mutex<VecDeque<Published>>,
+}
+
+/// The `meta` key that another process moves after it may have written leases, pull requests or submissions.
+pub const EXTERNAL_EPOCH: &str = "links.external_epoch";
+
+/// For a process other than the server (an operator command), after it may have written: the server's kept sets are read again
+/// from the tables instead of being updated from what the server itself changed.
+pub fn note_external_write(db: &Db) -> Res {
+    let next = db.get_meta(EXTERNAL_EPOCH)?.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + 1;
+    db.set_meta(EXTERNAL_EPOCH, &next.to_string())
 }
 
 /// From here on `writer` reports what it changes, to `also` too: a connection has one hook. Without this nothing is kept.
@@ -167,17 +180,24 @@ pub fn sync_after_write(ctx: &Ctx) {
     if !needs_sync {
         return;
     }
-    // Only a cheap, incremental sync here, after every write. When another connection has written since the sets were kept
-    // (`PRAGMA data_version` moved; the WAL backup does), `kept` would rebuild them from every lease, pull request and submission:
-    // about a second with the writer held, and production heartbeats paid it (2026-12-23). Forget them instead: the next caller
-    // that needs them (next, claim) builds them, as before this hook, and readers read the tables meanwhile.
+    // Only a cheap, incremental sync here, after every write. When another process may have changed the rows (`still_valid`),
+    // `kept` would rebuild the sets from every lease, pull request and submission: about a second with the writer held, and
+    // production heartbeats paid it (2026-12-23). Forget them instead: the next caller that needs them builds them, and readers
+    // read the tables meanwhile.
     let Ok(version) = ctx.db.count("PRAGMA data_version", []) else { return };
-    let current = links.kept.lock().as_ref().map(|k| k.version == version);
-    match current {
-        Some(true) => drop(kept(ctx)),
-        Some(false) => forget(&ctx.app),
+    let valid = links.kept.lock().as_ref().map(|k| still_valid(ctx, k, version));
+    match valid {
+        Some(Ok(true)) => drop(kept(ctx)),
+        Some(_) => forget(&ctx.app),
         None => {}
     }
+}
+
+/// Whether `k` can be updated from the server's own changes: nobody else has written since it was read (`version`), or only a
+/// process that changes none of its rows (the WAL backup's checkpoints move `data_version` several times a minute, and each
+/// move rebuilt the sets on the next `next` or `claim`).
+fn still_valid(ctx: &Ctx, k: &Kept, version: i64) -> Res<bool> {
+    Ok(k.version == version || k.external_epoch == ctx.db.get_meta(EXTERNAL_EPOCH)?)
 }
 
 /// The sets for the caller's view of the database. None when they have to be read.
@@ -204,8 +224,13 @@ pub fn kept(ctx: &Ctx) -> Res<Option<AnsweredOrPending>> {
     // Taken out while it changes: after an error it is gone.
     // On a `content-sync` repo swap (`k.version == version` but `k.repo != ctx.repo`), keep all 500k+ SQLite
     // row maps intact and recompute only `repo_answered` in memory instead of rescanning the full database.
-    let next = match slot.take().filter(|k| k.version == version) {
+    let valid = match slot.take() {
+        Some(k) => still_valid(ctx, &k, version)?.then_some(k),
+        None => None,
+    };
+    let next = match valid {
         Some(mut k) => {
+            k.version = version;
             k.update(ctx, &changed)?;
             if !same_repo(&k.repo, &ctx.repo) {
                 k.refresh_repo(ctx);
@@ -213,6 +238,8 @@ pub fn kept(ctx: &Ctx) -> Res<Option<AnsweredOrPending>> {
             k
         }
         None => {
+            // Before the tables: a process that writes after this moves it again.
+            let external_epoch = ctx.db.get_meta(EXTERNAL_EPOCH)?;
             let (db_answered, db_pending) = read_db_answered_and_pending(ctx)?;
             let pr_task: HashMap<i64, String> = ctx.db.all::<(i64, String)>("SELECT p.pr, l.task FROM prs p JOIN leases l ON l.id = p.lease", [])?.into_iter().collect();
             let submission_task: HashMap<i64, String> = ctx.db.all::<(i64, String)>("SELECT s.rowid, l.task FROM submissions s JOIN leases l ON l.id = s.lease", [])?.into_iter().collect();
@@ -232,7 +259,7 @@ pub fn kept(ctx: &Ctx) -> Res<Option<AnsweredOrPending>> {
             all_answered.extend(db_answered.iter().cloned());
             let sets = AnsweredOrPending { answered: all_answered.into(), pending: db_pending.into() };
             Kept {
-                repo: ctx.repo.as_ref().map(Arc::downgrade), version, sets, db_answered, repo_answered, pr_task, submission_task, lease_state, lease_by_id,
+                repo: ctx.repo.as_ref().map(Arc::downgrade), version, external_epoch, sets, db_answered, repo_answered, pr_task, submission_task, lease_state, lease_by_id,
             }
         }
     };
@@ -383,10 +410,11 @@ mod tests {
         fn call(&self, _: &str, _: &str, _: &[Value]) -> Result<Value, CallError> { unreachable!() }
     }
 
-    /// After another connection has written (`PRAGMA data_version` moved), the hook after a write forgets the sets instead of
-    /// rebuilding them with the writer held; the next caller that needs them builds them, right.
+    /// Another connection's write that changes none of the rows (the WAL backup's checkpoints) keeps the sets, updated from the
+    /// server's own changes. An operator command's write (`note_external_write`) has them forgotten by the hook after a write,
+    /// not rebuilt with the writer held, and the next caller reads them again from the tables, with what the command changed.
     #[test]
-    fn a_write_after_another_connection_wrote_forgets_instead_of_rebuilding() {
+    fn outside_writes_keep_the_sets_unless_an_operator_command_wrote() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let content = Content { policy: loader::load_policy(root).unwrap().into(), governance: loader::load_governance(root).unwrap().into(), repo: None, repo_root: "".into() };
         let app = Arc::new(App::new(Box::new(Dummy), Box::new(Dummy), Box::new(DiskLoader), ApiConfig::default(), ApiSecrets::default(), Flags::default(), content));
@@ -406,24 +434,30 @@ mod tests {
              VALUES ('LSE-1', 101, 'https://github.com/shrincsnet/shrincs.review/pull/101', 'h', '2026-12-10T00:05:00Z', 1, '2026-12-10T00:05:00Z')",
             [],
         ).unwrap();
-        assert!(kept(&ctx).unwrap().unwrap().pending.contains("TASK-1"));
+        let first = kept(&ctx).unwrap().unwrap();
+        assert!(first.pending.contains("TASK-1"));
         let links = app.state.get(Links::default);
         let heartbeat = |at: &str| ctx.db.run("UPDATE leases SET last_heartbeat_at = ? WHERE id = 'LSE-1'", [at]).unwrap();
+        let other = open_db(Some(&file)).unwrap();
 
-        // Nobody else wrote: kept and synced.
+        // Another connection writes a row the sets do not depend on, then a heartbeat: still kept, no rebuild (same Arcs).
+        Db::hold(&other).set_meta("_litestream_like", "1").unwrap();
         heartbeat("2026-12-10T00:10:00Z");
         sync_after_write(&ctx);
         assert!(links.kept.lock().is_some() && links.changed.lock().is_empty());
+        let again = kept(&ctx).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&again.pending, &first.pending) && Arc::ptr_eq(&again.answered, &first.answered));
 
-        // Another connection writes, then a heartbeat on the writer: forgotten, not rebuilt.
-        Db::hold(&open_db(Some(&file)).unwrap()).set_meta("elsewhere", "1").unwrap();
+        // An operator command merges the pull request and says so: the hook forgets, the next caller reads the tables.
+        let op = Db::hold(&other);
+        op.run("INSERT INTO prs (pr, author, state, lease, updated_at) VALUES (101, 100, 'merged', 'LSE-1', '2026-12-10T00:15:00Z')", []).unwrap();
+        note_external_write(&op).unwrap();
+        drop(op);
         heartbeat("2026-12-10T00:20:00Z");
         sync_after_write(&ctx);
         assert!(links.kept.lock().is_none() && links.published.lock().is_empty());
-
-        // The next caller builds them from the tables.
-        assert!(kept(&ctx).unwrap().unwrap().pending.contains("TASK-1"));
-        assert!(links.kept.lock().is_some());
+        let read = kept(&ctx).unwrap().unwrap();
+        assert!(read.answered.contains("TASK-1") && !read.pending.contains("TASK-1"), "the command's merge is seen");
         drop(ctx);
         std::fs::remove_dir_all(dir).unwrap();
     }

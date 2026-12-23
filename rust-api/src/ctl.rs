@@ -77,7 +77,11 @@ fn with_database(env: &Env, whole_repo: bool, work: impl FnOnce(&Ctx, &str) -> c
     let path = required(env, "DB_PATH")?;
     let app = app(env, whole_repo)?;
     let db = open_existing(Path::new(path)).map_err(shown)?;
-    work(&app.ctx(Db::hold(&db)), &request_id()).map_err(shown)
+    let out = work(&app.ctx(Db::hold(&db)), &request_id()).map_err(shown);
+    // The server keeps sets read from leases, pull requests and submissions; after a command it reads them again (also after an
+    // error: part of the work may be written).
+    crate::links::note_external_write(&Db::hold(&db)).map_err(shown)?;
+    out
 }
 
 /// `op-<a random UUID>`.
@@ -179,6 +183,7 @@ fn export(env: &Env, args: &[String]) -> Out {
     if !people.is_empty() {
         let writer = open_existing(&path).map_err(shown)?;
         record_throughput_changes(&app.ctx(Db::hold(&writer)), &people).map_err(shown)?;
+        crate::links::note_external_write(&Db::hold(&writer)).map_err(shown)?;
     }
     Ok(json!({ "manifest": out["manifest"], "files": out["files"].as_array().map_or(0, Vec::len) }))
 }
