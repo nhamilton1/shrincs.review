@@ -243,8 +243,9 @@ async fn starts_serves_and_stops() {
     assert_eq!((health.status().as_u16(), health.headers()["cache-control"].to_str().unwrap()), (200, "no-store"));
     assert_eq!(answer(health).await.1, json!({ "ok": true }));
     assert_eq!(api.get("/api/v1/status").await.status(), 200);
-    // The boot poll found a newer main.
+    // The boot poll found a newer main, and its import ended: after the rows come the atlas it waits for and its steps.
     wait(|| !api.rows("SELECT 1 FROM tasks WHERE id = 'TASK-000900'").is_empty()).await;
+    wait(|| api.lines().iter().any(|l| l.contains("\"content-sync.imported\""))).await;
     {
         let s = api.server.upgrade().unwrap();
         let f = s.app.flags.read().clone();
@@ -405,6 +406,35 @@ async fn reads_go_on_during_an_import_and_never_see_half_of_it() {
     assert_eq!(api.rows("SELECT COUNT(*) AS n FROM audit WHERE op = 'content.sync' AND new_state = 'imported'"), [json!({ "n": 3 })]);
     drop(server);
     api.stop().await;
+}
+
+/// An import records its phases in the memory watch, and waits for the knowledge atlas it puts in hand after publishing before its
+/// steps begin: built beside them, the two together added GB to its peak.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_builds_the_atlas_before_its_steps() {
+    let mut api = Start::new(0).go().await;
+    let server = api.server.upgrade().unwrap();
+    // An atlas that takes long, as in production: a prepare that ran beside the steps would still run when they begin.
+    let _ = server.app.state.get(MakingHook::default).0.set(Box::new(|name| if name == "knowledge-atlas" { std::thread::sleep(Duration::from_millis(300)) }));
+    api.world.publish(B, "TASK-000900");
+    api.event(json!({ "type": "push", "ref": "refs/heads/main", "after": B })).await;
+    let jobs = || {
+        let live = shrincs_api::memory_watch::status(&server.app).unwrap();
+        live["recent"].as_array().unwrap().iter().map(|j| (j["job"].as_str().unwrap().to_owned(), js_ms(&j["at"]), j["ms"].as_i64().unwrap())).collect::<Vec<_>>()
+    };
+    wait(|| jobs().iter().any(|j| j.0 == "content-sync:steps")).await;
+    let jobs = jobs();
+    let find = |name: &str| jobs.iter().find(|j| j.0 == name).unwrap_or_else(|| panic!("{name}: {jobs:?}")).clone();
+    let (verify, publish, steps) = (find("content-sync:verify"), find("content-sync:publish"), find("content-sync:steps"));
+    assert!(verify.1 + verify.2 <= publish.1 && publish.1 + publish.2 <= steps.1, "{jobs:?}");
+    let between = jobs.iter().filter(|j| j.0 == "prepare" && j.1 >= publish.1 + publish.2 && j.1 + j.2 <= steps.1).count();
+    assert!(between >= 1, "a prepare between publishing and the steps: {jobs:?}");
+    drop(server);
+    api.stop().await;
+}
+
+fn js_ms(v: &Value) -> i64 {
+    shrincs_api::js::parse_date(v.as_str().unwrap()).unwrap()
 }
 
 /// COMMIT itself can wait for the disk. Reads that begin then get the side that their snapshot is on, and wait for nothing.
@@ -1305,7 +1335,8 @@ async fn heavy_jobs_take_turns() {
     let read = Arc::new(AtomicBool::new(false));
     let seen = read.clone();
     let _ = app.snapshots.get().unwrap().stage.set(Box::new(move |stage| if stage == Stage::Read { seen.store(true, Ordering::SeqCst) }));
-    let held = app.try_heavy_turn("held").expect("no heavy job at rest");
+    // Startup jobs (a snapshot build, the first content-sync poll and the prepare it waits for) may have the turn still.
+    let held = app.heavy_turn("held").await;
     assert!(app.try_heavy_turn("other").is_none() && app.heavy_turn_blocking("other", || true).is_none());
     let waiter = tokio::spawn({
         let app = app.clone();

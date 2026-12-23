@@ -464,8 +464,9 @@ pub struct ContentSync {
     opts: ContentSyncOptions,
     stop: Stop,
     state: Mutex<State>,
-    /// Called when new content has come into force and the writer is free again.
-    pub imported: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Called when new content has come into force and the writer is free again. The import waits for what it returns (the server's
+    /// `prepare`, which builds the knowledge atlas), so that it does not run beside the import's next phase.
+    pub imported: OnceLock<Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>,
     /// For tests: called between the end of a run and the start of the one that waits.
     pub handing_over: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
@@ -682,7 +683,7 @@ impl ContentSync {
                 let done = ok!(blocking(move || Ok(this.run_steps())).await);
                 self.log(&js::stringify(&json!({ "msg": "content-sync.steps_retried", "sha": target.sha, "failed": done.failed, "held_ms": held_json(&done.held_ms) })));
                 if let Some(tell) = self.imported.get() {
-                    tell();
+                    tell().await;
                 }
             }
             return Ok(Ok(SyncOutcome::Unchanged { sha: current }));
@@ -702,25 +703,33 @@ impl ContentSync {
             self.log(&js::stringify(&json!({ "msg": "content-sync.older", "sha": target.sha, "current": current })));
             return Ok(Ok(SyncOutcome::Older { sha: target.sha, current: current.unwrap_or_default() }));
         }
+        // Each phase is recorded in the memory watch (`service.memory_detail`), to tell which one a peak of the import belongs to.
         at.stage = "verify";
         let before = resident_mib();
+        let phase = self.app.heavy_job("content-sync:verify");
         let verified = ok!(self.fetch_verified(&target.sha).await?);
+        drop(phase);
         let loaded = resident_mib();
         at.stage = "publish";
         let this = self.clone();
         let commit = target.clone();
+        let phase = self.app.heavy_job("content-sync:publish");
         let Some((mut result, publish_ms)) = ok!(blocking(move || this.import_and_swap(verified, &commit)).await) else { return Err(Cancelled) };
+        drop(phase);
         // The content and its task rows are in force, and requests see it from now on: the atlas is built for it now, once, not by
-        // each request that needs it while the steps run (each build is a GB or more of memory). The rest of the import follows in
-        // holds of its own, and then the atlas is brought up to date with what the steps changed.
+        // each request that needs it while the steps run (each build is a GB or more of memory). The import waits for it: built beside
+        // the steps, the two together added GB to the import's peak (2026-12-23). The rest of the import follows in holds of its own,
+        // and then the atlas is brought up to date with what the steps changed.
         if let Some(tell) = self.imported.get() {
-            tell();
+            tell().await;
         }
         let this = self.clone();
+        let phase = self.app.heavy_job("content-sync:steps");
         let done = ok!(blocking(move || Ok(this.run_steps())).await);
+        drop(phase);
         (result.synthesized, result.ledger_posted) = (done.synthesized, done.ledger_posted);
         if let Some(tell) = self.imported.get() {
-            tell();
+            tell().await;
         }
         let writer_ms = done.held_ms.iter().map(|(_, ms)| *ms).chain([publish_ms]).max().unwrap_or(publish_ms);
         let mut held = vec![("publish", publish_ms)];

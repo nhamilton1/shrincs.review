@@ -19,8 +19,8 @@ use std::{
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 /// Ten minutes of one-second samples: longer than any heavy job (a content sync takes up to about two minutes).
 const SAMPLES_KEPT: usize = 600;
-/// Finished heavy jobs shown, newest first.
-const JOBS_KEPT: usize = 20;
+/// Finished heavy jobs shown, newest first. `prepare` alone ends one every 30 s, and an import records its phases too.
+const JOBS_KEPT: usize = 48;
 /// Samples between two writes of the trail file.
 const TRAIL_EVERY: u64 = 5;
 const MB: u64 = 1024 * 1024;

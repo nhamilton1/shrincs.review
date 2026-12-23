@@ -391,10 +391,16 @@ impl Server {
 
     /// `prepare` beside everything else, unless the server stops. The shutdown waits for it.
     fn prepare_soon(self: Arc<Self>, runtime: &Handle) {
+        runtime.spawn(self.prepare_tracked());
+    }
+
+    /// `prepare`, unless the server stops, for whoever waits for it. The shutdown waits for it too.
+    fn prepare_tracked(self: Arc<Self>) -> BoxFuture<'static, ()> {
         let active = Active::enter(&self.active);
-        if !self.stop.stopped() {
-            runtime.spawn(async move { self.prepare().await; drop(self); drop(active) });
+        if self.stop.stopped() {
+            return async {}.boxed();
         }
+        async move { self.prepare().await; drop(self); drop(active) }.boxed()
     }
 
     /// Builds on a reader what assignments and the sweep would build on the writer. A failure shows there.
@@ -842,8 +848,8 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
     });
     if let Some(sync) = &content_sync {
         let _ = clients.content_sync.set(Arc::downgrade(sync));
-        let (server, runtime) = (Arc::downgrade(&server), Handle::current());
-        let _ = sync.imported.set(Box::new(move || if let Some(server) = server.upgrade() { server.prepare_soon(&runtime) }));
+        let server = Arc::downgrade(&server);
+        let _ = sync.imported.set(Box::new(move || match server.upgrade() { Some(server) => server.prepare_tracked(), None => async {}.boxed() }));
     }
     // The worker's first sweep tick comes one interval after start, but next/claim/heartbeat sweep on demand. Extend the leases
     // for the downtime before listening so no request expires them without the grace (#28884). Fail-open on purpose: a failure
