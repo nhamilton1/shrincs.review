@@ -9,7 +9,7 @@ use shrincs_api::{
     context::{ApiConfig, ApiSecrets, App, Content, DiskLoader, Flags},
     db::{Db, Shared, open_db, open_reader, params},
     leases::{sweep, sweep_with_reader},
-    replenish::{issuable_questions_by_stratum, replenish_digests_with_reader},
+    replenish::{issuable_questions_by_stratum, replenish_digests_with_reader, replenish_with_reader},
     tasks::import_repo,
     util::{Error, HOUR, MIN, iso},
     window::{refill_window_with_reader, task_window},
@@ -347,4 +347,34 @@ fn issuable_questions_by_stratum_counts_backlog_tasks() {
     let after = issuable_questions_by_stratum(&ctx).unwrap();
     let after_cp = after.get("core-protocol").copied().unwrap_or(0);
     assert_eq!(after_cp, before_cp + 1, "backlog tasks MUST be included in issuable_questions_by_stratum (kIYAjgeH5c_tHe7n/7)");
+}
+
+/// A sweep that began before an import put new content in force does not refill the window or the question pool on the writer with
+/// the old content: that held the writer for 31.6 s (2026-12-23). The next sweep does it, planned on a reader.
+#[test]
+fn a_sweep_older_than_the_content_leaves_the_refills_to_the_next() {
+    let dir = Temp::new();
+    let (app, writer, reader, _) = file_backed_env(&dir, "swapped.sqlite");
+    let now = common::NOW;
+    seed_sweep_scenario(&Db::hold(&writer), now);
+    let make_reader = || Db::hold_reader(&reader);
+    {
+        // As in `stale_plan_revalidation_protects_concurrently_mutated_rows`: the window's kinds are known, so it plans on a reader.
+        let ctx = app.ctx(Db::hold(&writer));
+        refill_window_with_reader(&ctx, "prime", true, None).unwrap();
+        ctx.db.run("UPDATE tasks SET backlog = 1 WHERE id LIKE 'TASK-BK-%'", []).unwrap();
+    }
+    let old = app.ctx(Db::hold(&writer));
+    // The import: the same policy, put in force anew.
+    drop(old.replace_content(|c| c.policy = Arc::new((*c.policy).clone())));
+    let before = hash_of_all_tables(&old.db);
+    let window = refill_window_with_reader(&old, "old-window", true, Some(&make_reader)).unwrap();
+    let pool = replenish_with_reader(&old, "old-replenish", true, Some(&make_reader)).unwrap();
+    assert!(!window.ran && !pool.ran, "{window:?} {pool:?}");
+    assert_eq!(hash_of_all_tables(&old.db), before, "nothing written with the old content");
+    drop(old);
+    let ctx = app.ctx(Db::hold(&writer));
+    let window = refill_window_with_reader(&ctx, "new-window", true, Some(&make_reader)).unwrap();
+    assert!(window.ran && !window.promoted.is_empty(), "{window:?}");
+    assert!(replenish_with_reader(&ctx, "new-replenish", true, Some(&make_reader)).unwrap().ran);
 }

@@ -578,6 +578,10 @@ pub fn refill_window_with_reader(ctx: &Ctx, request_id: &str, force: bool, reade
             })?;
             return Ok(out);
         }
+        // The content or policy changed since this sweep began (a content-sync import put new ones in force): the next sweep plans
+        // with them on a reader. Done here instead, on the old ones, all of it held the writer (31.6 s in one sweep, 2026-12-23).
+        out.ran = false;
+        return Ok(out);
     }
     ctx.db.tx(|| {
         // A kind that left the window (a policy change, so once per process and configuration) gets its tasks back.

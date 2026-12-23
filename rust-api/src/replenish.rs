@@ -772,6 +772,9 @@ pub fn replenish_digests_with_reader(ctx: &Ctx, request_id: &str, reader: Option
                 Ok(res)
             }));
         }
+        // The content or policy changed since this sweep began (a content-sync import put new ones in force): the next sweep plans
+        // with them on a reader. Done here instead, on the old ones, all of it held the writer (31.6 s in one sweep, 2026-12-23).
+        return Ok(res);
     }
     let atlas = digest_atlas(ctx, repo)?;
     let setting = |k, default| ctx.policy.at(&key(k)).and_then(Value::as_f64).unwrap_or(default);
@@ -1106,14 +1109,14 @@ pub fn replenish_with_reader(ctx: &Ctx, request_id: &str, force: bool, reader: O
     let pol = replenish_policy(&ctx.policy);
     let mut out = ReplenishResult::default();
     let now = ctx.now();
-    {
+    let previous = {
         let run = ctx.app.state.get(LastRun::default);
         let mut last = run.0.lock();
         if !force && last.is_some_and(|last| ((now - last) as f64) < pol.check_interval_seconds * 1000.0 && now >= last) {
             return Ok(out);
         }
-        *last = Some(now);
-    }
+        last.replace(now)
+    };
     out.ran = true;
     replenish_digests_with_reader(ctx, request_id, reader)?;
     let like = format!("%{SOURCING_SUFFIX}");
@@ -1241,6 +1244,11 @@ pub fn replenish_with_reader(ctx: &Ctx, request_id: &str, force: bool, reader: O
                 }
             }
         }
+        // The content or policy changed since this sweep began (a content-sync import put new ones in force): the next sweep plans
+        // with them on a reader. Done here instead, on the old ones, all of it held the writer (31.6 s in one sweep, 2026-12-23).
+        *ctx.app.state.get(LastRun::default).0.lock() = previous;
+        out.ran = false;
+        return Ok(out);
     }
     if !pol.enabled && !ctx.db.exists("SELECT 1 AS x FROM tasks WHERE kind = 'lead-research' AND synthetic = 1 AND subject LIKE ? LIMIT 1", [&like])? {
         return Ok(out); // the switch is off and it never ran: nothing to look at
