@@ -611,7 +611,7 @@ impl Drop for Landing<'_> {
 }
 
 /// For a request that has waited long enough for an answer that others make.
-fn still_building() -> ApiError {
+pub(crate) fn still_building() -> ApiError {
     ApiError::new(Category::Unavailable, "still-building").retry(5.0)
 }
 

@@ -172,14 +172,17 @@ impl SnapshotService {
         // Nested JSON needs more stack than the default.
         let started = std::thread::Builder::new().name("snapshot".into()).stack_size(16 << 20).spawn(move || {
             let Some(service) = app.snapshots.get() else { return };
-            let job = app.heavy_job("snapshot");
-            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&app, service, now)));
-            drop(job);
+            // The stale body is served meanwhile. A server that stops builds nothing more.
+            let turn = app.heavy_turn_blocking("snapshot", || service.state.lock().stopping);
+            let out = turn.as_ref().map(|_| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&app, service, now))));
+            // Before the latch opens: a request that finds the build failed can take the turn for its own (`http_public`).
+            drop(turn);
             let old = {
                 let mut s = service.state.lock();
                 let old = match out {
-                    Ok(Ok(body)) => s.good.replace(Arc::new(body)),
-                    failed => {
+                    None => None,
+                    Some(Ok(Ok(body))) => s.good.replace(Arc::new(body)),
+                    Some(failed) => {
                         s.retry_at = app.host.now() + RETRY;
                         eprintln!("ALERT api-worker-failed {{\"stage\":\"read-snapshot\"}} {}", failed.err().map_or("build failed", |_| "panic"));
                         None

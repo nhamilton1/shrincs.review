@@ -1,7 +1,7 @@
 //! Public reads with a form of their own: live status, the snapshot and the intake page.
 //! Its other routes are in http_issue_map.rs, http_community.rs and http_mcp.rs.
 use crate::{
-    app::{Lane, Route, cached, plain, public_read}, context::Ctx, http_boundary::{Reply, TaskRequest, log_failure}, live_status::live_status_bytes, snapshot::{INTAKE_CSP, build_site_snapshot, build_snapshot, render_asked_question, render_intake}, snapshot_service::writer_ctx,
+    app::{Lane, Route, cached, plain, public_read, still_building}, context::Ctx, http_boundary::{Reply, TaskRequest, log_failure}, live_status::live_status_bytes, snapshot::{INTAKE_CSP, build_site_snapshot, build_snapshot, render_asked_question, render_intake}, snapshot_service::writer_ctx,
     people::record_throughput_changes, util::{Error, Res},
 };
 
@@ -32,6 +32,8 @@ fn snapshot_view(ctx: &Ctx, site: bool) -> Res<Reply> {
         let _job = ctx.app.heavy_job("snapshot-inline");
         return Ok(Reply::json(200, &make(ctx)?));
     };
+    // When the service has nothing and its build failed. Not beside another heavy job: try again shortly.
+    let Some(_turn) = ctx.app.try_heavy_turn("snapshot-fallback") else { return Err(still_building().into()) };
     // As the service itself does: the build holds a reader only, and the writer is asked for what it found missing in the audit log.
     let view = ctx.deferring_throughput_audit(ctx.now());
     let body = make(&view)?;

@@ -400,11 +400,11 @@ impl Server {
     /// Builds on a reader what assignments and the sweep would build on the writer. A failure shows there.
     async fn prepare(self: &Arc<Self>) {
         let _one = self.preparing.lock().await;
+        let turn = self.app.heavy_turn("prepare").await;
         let Ok(permit) = self.reads.acquire().await.map(|p| p.forget()).map(|()| Permit(self.clone(), |s| &s.reads)) else { return };
         let this = self.clone();
         let _ = spawn_blocking(move || {
-            let _held = permit;
-            let _job = this.app.heavy_job("prepare");
+            let (_held, _turn) = (permit, turn);
             let _ = prepared::prepare(&this.app.ctx(this.reader()));
         }).await;
     }
@@ -734,12 +734,19 @@ fn job(server: &Arc<Server>, name: &'static str, log: &Log, run: impl Fn(&Ctx) -
 
 /// Writes the export beside the requests: it reads every table and takes seconds. A throughput change that it finds missing in the
 /// audit log is written after it, as with the snapshot, and is in the next export.
+/// How long the export waits for its turn among the heavy jobs before it skips a run. The next run is 15 minutes later.
+const EXPORT_WAIT: Duration = Duration::from_secs(300);
+
 fn export_job(server: &Arc<Server>, dir: PathBuf, db: PathBuf) -> Job {
     let (server, dir, db) = (server.clone(), Arc::new(dir), Arc::new(db));
     Arc::new(move || {
         let (server, dir, db) = (server.clone(), dir.clone(), db.clone());
         let run = move || -> Res {
-            let _job = server.app.heavy_job("export");
+            let waiting = Instant::now();
+            let Some(_turn) = server.app.heavy_turn_blocking("export", || server.stop.stopped() || waiting.elapsed() > EXPORT_WAIT) else {
+                eprintln!("{{\"msg\":\"export.deferred\",\"reason\":\"another heavy job\"}}");
+                return Ok(());
+            };
             let ctx = server.app.ctx(Db::hold_reader(&open_reader(&db)?));
             let ctx = ctx.deferring_throughput_audit(ctx.now());
             export_data(&ctx, &dir, 1000)?;

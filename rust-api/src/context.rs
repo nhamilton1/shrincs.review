@@ -109,6 +109,14 @@ fn drop_later(old: Content) {
     }
 }
 
+/// A heavy background job's turn (`App::heavy_turn`), until dropped.
+#[must_use = "the turn ends when it is dropped"]
+pub struct HeavyTurn {
+    // Dropped first: the job's end is recorded before the next job can start.
+    _job: crate::memory_watch::HeavyJob,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
 /// The clock and the random sources. The replay answers all three from the trace.
 pub trait Host: Send + Sync {
     fn now(&self) -> Ms;
@@ -343,6 +351,8 @@ pub struct App {
     writer_holds: Mutex<WriterHolds>,
     /// Memory around heavy jobs (`memory_watch`). Set by the server only.
     pub(crate) memory_watch: OnceLock<Arc<crate::memory_watch::MemoryWatch>>,
+    /// One permit: heavy background jobs take turns (`heavy_turn`).
+    heavy: Arc<tokio::sync::Semaphore>,
     /// Set when snapshots are built beside the requests (`readWorkers`), as in production.
     pub snapshots: OnceLock<SnapshotService>,
     /// State of one module, by type: `ctx.app.state.get(|| Mutex::new(Replays::default()))`.
@@ -518,6 +528,7 @@ impl App {
             host, outbound, loader, config: RwLock::new(config.into()), secrets: RwLock::new(secrets.into()), flags: RwLock::new(flags.into()), content: RwLock::new(content), publication: Mutex::default(),
             limiter: Default::default(), ip_limiter: Default::default(), mcp_work: Default::default(), cache: Default::default(), snapshots: OnceLock::new(), state: Memo::default(),
             write_overload: Mutex::default(), turns: OnceLock::new(), writer_holds: Mutex::default(), memory_watch: OnceLock::new(),
+            heavy: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -528,6 +539,34 @@ impl App {
     /// Records `job` in the memory watch until the guard drops: when it ran, and how high the resident memory went meanwhile.
     pub fn heavy_job(&self, job: &'static str) -> crate::memory_watch::HeavyJob {
         crate::memory_watch::HeavyJob::start(self.memory_watch.get(), job)
+    }
+
+    /// Waits for the turn of a heavy background job: content sync, export, snapshot builds and `prepare` each add several GB of
+    /// resident memory for a minute or two, and the memory cgroup kills the API (`MemoryMax=24G`) when some of them overlap.
+    /// The job is recorded in the memory watch while it has the turn.
+    pub async fn heavy_turn(&self, job: &'static str) -> HeavyTurn {
+        // The semaphore is never closed, so the permit is always there.
+        let permit = self.heavy.clone().acquire_owned().await.ok();
+        HeavyTurn { _job: self.heavy_job(job), _permit: permit }
+    }
+
+    /// The turn, if no other heavy job has it.
+    pub fn try_heavy_turn(&self, job: &'static str) -> Option<HeavyTurn> {
+        let permit = self.heavy.clone().try_acquire_owned().ok()?;
+        Some(HeavyTurn { _job: self.heavy_job(job), _permit: Some(permit) })
+    }
+
+    /// For a thread outside the runtime: asks again every 250 ms until it has the turn, or until `give_up`.
+    pub fn heavy_turn_blocking(&self, job: &'static str, mut give_up: impl FnMut() -> bool) -> Option<HeavyTurn> {
+        loop {
+            if let Some(turn) = self.try_heavy_turn(job) {
+                return Some(turn);
+            }
+            if give_up() {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
     }
 
     /// One hold of the writer by `job` (a background job, a content-sync step, or `http:<METHOD> <route>`), in milliseconds.

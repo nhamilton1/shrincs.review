@@ -5,7 +5,7 @@ use common::{Answer, Fake, Temp, content_tree, ok, status, tarball, wait};
 use reqwest::{Method, Response};
 use serde_json::{Value, json};
 use shrincs_api::{
-    api_config::{Env, load_api_config}, checker::loader, db::{Db, open_db}, http_client::Stop, latch::MakingHook, snapshot_service::Stage, server::{Parts, Server, serve}, util::hmac_hex,
+    api_config::{Env, load_api_config}, checker::loader, db::{Db, open_db}, http_client::Stop, latch::MakingHook, snapshot_service::{SnapshotService, Stage}, server::{Parts, Server, serve}, util::hmac_hex,
 };
 use std::{
     collections::HashSet, net::SocketAddr, path::Path, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}}, time::{Duration, Instant},
@@ -1293,6 +1293,38 @@ async fn mcp_without_the_writer() {
     drop(busy);
     drop(server);
     Arc::into_inner(api).unwrap().stop().await;
+}
+
+/// Heavy background jobs take turns: a snapshot build does not start beside another heavy job, and its turn is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heavy_jobs_take_turns() {
+    let mut api = Start::new(0).go().await;
+    let server = api.server.upgrade().unwrap();
+    let app = server.app.clone();
+    without_a_snapshot(&server).await;
+    let read = Arc::new(AtomicBool::new(false));
+    let seen = read.clone();
+    let _ = app.snapshots.get().unwrap().stage.set(Box::new(move |stage| if stage == Stage::Read { seen.store(true, Ordering::SeqCst) }));
+    let held = app.try_heavy_turn("held").expect("no heavy job at rest");
+    assert!(app.try_heavy_turn("other").is_none() && app.heavy_turn_blocking("other", || true).is_none());
+    let waiter = tokio::spawn({
+        let app = app.clone();
+        async move { drop(app.heavy_turn("waiter").await) }
+    });
+    SnapshotService::begin(&app);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!waiter.is_finished() && app.snapshots.get().unwrap().is_building() && !read.load(Ordering::SeqCst));
+    drop(held);
+    waiter.await.unwrap();
+    wait(|| !app.snapshots.get().unwrap().is_building()).await;
+    assert!(read.load(Ordering::SeqCst));
+    let live = answer(api.get("/api/v1/status/live").await).await.1;
+    let jobs: Vec<&str> = live["service"]["memory_detail"]["recent"].as_array().unwrap().iter().filter_map(|j| j["job"].as_str()).collect();
+    for job in ["held", "waiter", "snapshot"] {
+        assert!(jobs.contains(&job), "{job}: {jobs:?}");
+    }
+    drop((app, server));
+    api.stop().await;
 }
 
 /// When the service cannot build a snapshot, the request builds it, without the writer.
