@@ -164,8 +164,19 @@ pub fn sync_after_write(ctx: &Ctx) {
     }
     let needs_sync = !links.changed.lock().is_empty()
         || links.published.lock().back().is_none_or(|p| !same_repo(&p.repo, &ctx.repo));
-    if needs_sync && links.kept.lock().is_some() {
-        let _ = kept(ctx);
+    if !needs_sync {
+        return;
+    }
+    // Only a cheap, incremental sync here, after every write. When another connection has written since the sets were kept
+    // (`PRAGMA data_version` moved; the WAL backup does), `kept` would rebuild them from every lease, pull request and submission:
+    // about a second with the writer held, and production heartbeats paid it (2026-12-23). Forget them instead: the next caller
+    // that needs them (next, claim) builds them, as before this hook, and readers read the tables meanwhile.
+    let Ok(version) = ctx.db.count("PRAGMA data_version", []) else { return };
+    let current = links.kept.lock().as_ref().map(|k| k.version == version);
+    match current {
+        Some(true) => drop(kept(ctx)),
+        Some(false) => forget(&ctx.app),
+        None => {}
     }
 }
 
@@ -370,6 +381,51 @@ mod tests {
     }
     impl Outbound for Dummy {
         fn call(&self, _: &str, _: &str, _: &[Value]) -> Result<Value, CallError> { unreachable!() }
+    }
+
+    /// After another connection has written (`PRAGMA data_version` moved), the hook after a write forgets the sets instead of
+    /// rebuilding them with the writer held; the next caller that needs them builds them, right.
+    #[test]
+    fn a_write_after_another_connection_wrote_forgets_instead_of_rebuilding() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let content = Content { policy: loader::load_policy(root).unwrap().into(), governance: loader::load_governance(root).unwrap().into(), repo: None, repo_root: "".into() };
+        let app = Arc::new(App::new(Box::new(Dummy), Box::new(Dummy), Box::new(DiskLoader), ApiConfig::default(), ApiSecrets::default(), Flags::default(), content));
+        let dir = std::env::temp_dir().join(format!("shrincs-links-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("api.sqlite");
+        let db = open_db(Some(&file)).unwrap();
+        watch(&app, &db, |_| {});
+        let ctx = app.ctx(Db::hold(&db));
+        ctx.db.run(
+            "INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+             VALUES ('LSE-1', 'TASK-1', 1, 100, 'lead-research', '{}', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z', '2026-12-10T01:00:00Z', '2026-12-10T02:00:00Z', 'active', '2026-12-10T00:00:00Z')",
+            [],
+        ).unwrap();
+        ctx.db.run(
+            "INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, closing, at)
+             VALUES ('LSE-1', 101, 'https://github.com/shrincsnet/shrincs.review/pull/101', 'h', '2026-12-10T00:05:00Z', 1, '2026-12-10T00:05:00Z')",
+            [],
+        ).unwrap();
+        assert!(kept(&ctx).unwrap().unwrap().pending.contains("TASK-1"));
+        let links = app.state.get(Links::default);
+        let heartbeat = |at: &str| ctx.db.run("UPDATE leases SET last_heartbeat_at = ? WHERE id = 'LSE-1'", [at]).unwrap();
+
+        // Nobody else wrote: kept and synced.
+        heartbeat("2026-12-10T00:10:00Z");
+        sync_after_write(&ctx);
+        assert!(links.kept.lock().is_some() && links.changed.lock().is_empty());
+
+        // Another connection writes, then a heartbeat on the writer: forgotten, not rebuilt.
+        Db::hold(&open_db(Some(&file)).unwrap()).set_meta("elsewhere", "1").unwrap();
+        heartbeat("2026-12-10T00:20:00Z");
+        sync_after_write(&ctx);
+        assert!(links.kept.lock().is_none() && links.published.lock().is_empty());
+
+        // The next caller builds them from the tables.
+        assert!(kept(&ctx).unwrap().unwrap().pending.contains("TASK-1"));
+        assert!(links.kept.lock().is_some());
+        drop(ctx);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
