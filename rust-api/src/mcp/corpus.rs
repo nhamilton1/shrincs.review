@@ -581,17 +581,21 @@ pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
 
 /// After an import that put new content in force, with the import's turn: the corpus requests used meanwhile was the one of the
 /// content before (`corpus` serves it while the turn is taken). It is made anew for the new content now, once, beside no other
-/// heavy job. Nothing when no request has used a corpus: then the old one is only dropped.
+/// heavy job. Nothing when no request has used a corpus.
+///
+/// The old corpus, and the old content it keeps, are dropped before the new one is made: made beside them, the new one was the
+/// import's peak (+3.6 GB on 23.2 GB, 2026-12-23). Requests meanwhile find none and wait for this one (`OneMaker`).
 pub(crate) fn refresh_after_import(ctx: &Ctx) -> Res {
-    let stale = ctx.app.state.peek::<Cache>().is_some_and(|cache| {
-        let current = ctx.repo.as_ref().map(Arc::as_ptr);
-        cache.last.lock().as_ref().is_some_and(|(r, _, _)| current != Some(Arc::as_ptr(r)))
-    });
-    if stale {
-        let _job = ctx.app.heavy_job("mcp-corpus");
-        corpus_in(ctx, true)?;
-    }
-    Ok(())
+    let Some(cache) = ctx.app.state.peek::<Cache>() else { return Ok(()) };
+    let current = ctx.repo.as_ref().map(Arc::as_ptr);
+    let old = {
+        let mut kept = cache.last.lock();
+        if kept.as_ref().is_some_and(|(r, _, _)| current != Some(Arc::as_ptr(r))) { kept.take() } else { None }
+    };
+    let Some(old) = old else { return Ok(()) };
+    drop(old);
+    let _job = ctx.app.heavy_job("mcp-corpus");
+    corpus_in(ctx, true).map(drop)
 }
 
 fn corpus_in(ctx: &Ctx, have_turn: bool) -> Res<Arc<Corpus>> {

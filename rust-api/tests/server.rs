@@ -1418,14 +1418,21 @@ async fn an_import_makes_the_mcp_corpus_anew_at_its_end() {
     let _ = app.heavy_turn("startup").await;
     let before = tokio::task::spawn_blocking(corpus.clone()).await.unwrap();
     assert_eq!(jobs("mcp-corpus"), 1);
+    // The old corpus is gone before the new one is made: made beside it, the new one was the import's peak.
+    let old = Arc::downgrade(&before);
+    drop(before);
+    let seen = Arc::new(Mutex::new(vec![]));
+    let (o, s) = (Arc::new(Mutex::new(old.clone())), seen.clone());
+    let _ = app.state.get(MakingHook::default).0.set(Box::new(move |name| if name == "corpus" { s.lock().unwrap().push(o.lock().unwrap().strong_count()) }));
     api.world.publish(B, "TASK-000900");
     api.event(json!({ "type": "push", "ref": "refs/heads/main", "after": B })).await;
     wait(|| jobs("mcp-corpus") == 2).await;
     assert!(app.content.read().repo_root.contains(B));
+    assert_eq!(*seen.lock().unwrap(), [0], "one corpus made, after the old one was dropped");
     let after = tokio::task::spawn_blocking(corpus.clone()).await.unwrap();
-    assert!(!Arc::ptr_eq(&before, &after));
+    assert!(old.upgrade().is_none());
     assert_eq!((jobs("mcp-corpus"), jobs("mcp-corpus-beside")), (2, 0), "the request found the import's corpus");
-    drop((app, server, before, after));
+    drop((app, server, after));
     api.stop().await;
 }
 
