@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, normalize, sep } from "node:path";
 import type { RecordCheckout } from "../../../checker/src/loader.ts";
 
@@ -32,6 +32,16 @@ export class ArchiveCheckout implements RecordCheckout {
   /** Freeze this snapshot so its directory sets and buffers can be shared by `forkWithDelta`. */
   seal(): void {
     this.sealed = true;
+  }
+
+  /** Empty again, as if new: for a load that failed part way and starts over from another source. */
+  reset(): void {
+    if (this.sealed) throw new Error("archive checkout: sealed");
+    this.files.clear();
+    this.dirs.clear();
+    this.bytes = 0;
+    if (this.spilled) rmSync(this.root, { recursive: true, force: true });
+    this.spilled = false;
   }
 
   private writeDisk(path: string, data: Buffer) {

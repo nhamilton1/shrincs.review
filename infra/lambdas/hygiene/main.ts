@@ -53,6 +53,7 @@ import {
   reconcileQueueGateEffect,
   requireNativeQueueCiEffect,
 } from "./queue-gate.ts";
+import { s3SharedArchives, type SharedArchives } from "./shared-archives.ts";
 import { HYGIENE_API_LOOKUP_BUDGET_MS, HYGIENE_API_WRITE_BUDGET_MS, lookupDeadline, writeDeadline } from "./lookup-budget.ts";
 import { isQueueTip } from "./queue-identity.ts";
 import { isTrainVerdictRequest, trainVerdict, trainVerdictPrs, TRAIN_VERDICT_KIND, type TrainVerdictRequest, type TrainVerdictResult } from "./train-verdict.ts";
@@ -65,6 +66,7 @@ export const OPTIONAL_ENV = [
   "DISCUSSION_QUEUE_URL",
   "VERIFY_MERGE_GROUP_CI",
   "QUEUE_CI_BUCKET",
+  "BASE_ARCHIVE_BUCKET",
   "ORCHESTRATOR_BOT_USER_ID",
   "READ_BROKER_FUNCTION_NAME",
   "TRAIN_VERDICT_ONLY",
@@ -85,6 +87,8 @@ export interface HygienePorts {
   /** Override the broker token source (tests). */
   tokens?: TokenSource;
   queueStore?: QueueCheckpoint["store"];
+  /** Override the shared base archives (tests); production reads BASE_ARCHIVE_BUCKET. */
+  sharedArchives?: SharedArchives;
   fetch?: FetchLike;
   sleep?: (ms: number) => Promise<void>;
   scratchDir?: string;
@@ -147,6 +151,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
   }
   if (verifyCi && !cfg.QUEUE_CI_BUCKET) throw new Error("hygiene: missing QUEUE_CI_BUCKET");
   const checkpoint = verifyCi ? { bucket: cfg.QUEUE_CI_BUCKET!, store: ports.queueStore ?? new S3ObjectStore() } : undefined;
+  const sharedArchives = ports.sharedArchives ?? (cfg.BASE_ARCHIVE_BUCKET ? s3SharedArchives(new S3ObjectStore(), cfg.BASE_ARCHIVE_BUCKET) : undefined);
   const log = ports.logger ?? makeLogger({ fn: "hygiene" });
   // Effect log events go to the same JSON lines as `log` (message as `msg`, annotations as fields).
   const effectLogs = EffectLogger.layer([EffectLogger.make(({ logLevel, message, fiber }) => {
@@ -612,7 +617,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
       const { lookupApi: api, writeApi } = createTaskApiClients();
       const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
       const trees = yield* Effect.acquireRelease(
-        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles, undefined, { sleep: timedSleep })),
+        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles, undefined, { sleep: timedSleep }, sharedArchives)),
         (t) => Effect.sync(() => t.cleanup()),
       );
       // Evaluated as a merge group (head files always read, no open-PR count), never as a queue tip.
@@ -653,7 +658,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
       const { lookupApi: api, writeApi } = createTaskApiClients();
       const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
       const trees = yield* Effect.acquireRelease(
-        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles, undefined, { sleep: timedSleep })),
+        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles, undefined, { sleep: timedSleep }, sharedArchives)),
         (t) => Effect.sync(() => t.cleanup()),
       );
       return yield* Effect.gen(function* () {

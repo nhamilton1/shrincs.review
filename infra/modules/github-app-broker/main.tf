@@ -115,6 +115,7 @@ locals {
       BROKER_FUNCTION_NAME       = "${var.name_prefix}-broker-hygiene"
       VERIFY_MERGE_GROUP_CI      = tostring(var.verify_merge_group_ci)
       QUEUE_CI_BUCKET            = aws_s3_bucket.audit.id
+      BASE_ARCHIVE_BUCKET        = aws_s3_bucket.base_archives.id
       ORCHESTRATOR_BOT_USER_ID   = var.orchestrator_bot_user_id
       PR_BROKER_BOT_USER_IDS     = join(",", var.pr_broker_bot_user_ids)
       DISCUSSION_QUEUE_URL       = aws_sqs_queue.discussions.url
@@ -270,6 +271,70 @@ resource "aws_secretsmanager_secret" "internal_hmac_mirror" {
   description             = "Mirror-tier internal HMAC key for mirror-feedback-translator and mirror-sync."
   recovery_window_in_days = 7
   tags                    = { "shrincs:role" = "internal-hmac" }
+}
+
+# ---------------------------------------------------------------- base archives (hygiene)
+
+# One copy of a main commit's GitHub tarball, shared by every hygiene instance (infra/lambdas/hygiene/shared-archives.ts).
+# After each merge-train push, every warm instance downloaded the whole 442 MB archive from GitHub again: 353 times
+# in 20 minutes on 2026-12-24. Keyed by commit SHA, so a copy never changes; kept two days.
+resource "aws_s3_bucket" "base_archives" {
+  bucket = "${var.name_prefix}-base-archives-${local.account_id}"
+  tags   = { "shrincs:role" = "hygiene" }
+}
+
+resource "aws_s3_bucket_public_access_block" "base_archives" {
+  bucket                  = aws_s3_bucket.base_archives.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "base_archives" {
+  bucket = aws_s3_bucket.base_archives.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "base_archives" {
+  bucket = aws_s3_bucket.base_archives.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "TlsOnly"
+      Effect    = "Deny"
+      Principal = "*"
+      Action    = "s3:*"
+      Resource  = [aws_s3_bucket.base_archives.arn, "${aws_s3_bucket.base_archives.arn}/*"]
+      Condition = { Bool = { "aws:SecureTransport" = "false" } }
+    }]
+  })
+}
+
+resource "aws_s3_bucket_lifecycle_configuration" "base_archives" {
+  bucket = aws_s3_bucket.base_archives.id
+  rule {
+    id     = "abort-incomplete-mpu"
+    status = "Enabled"
+    filter {}
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 1
+    }
+  }
+  rule {
+    id     = "archives-2d"
+    status = "Enabled"
+    filter {
+      prefix = "archives/"
+    }
+    expiration {
+      days = 2
+    }
+  }
 }
 
 # ---------------------------------------------------------------- audit bucket (webhook payloads, dedup)
@@ -548,6 +613,10 @@ resource "aws_iam_role_policy" "hygiene" {
         { Sid = "InternalHmac", Effect = "Allow", Action = "secretsmanager:GetSecretValue", Resource = aws_secretsmanager_secret.internal_hmac.arn },
         { Sid = "DiscussionBucket", Effect = "Allow", Action = ["sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"], Resource = aws_sqs_queue.discussions.arn },
         { Sid = "Logs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.fn["hygiene"].arn}:*" },
+        { Sid = "BaseArchives", Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload"], Resource = "${aws_s3_bucket.base_archives.arn}/archives/*" },
+        # A missing copy answers 404 (not 403) only with ListBucket, and a prefix condition does not apply to GetObject or
+        # HeadObject. The bucket holds nothing else.
+        { Sid = "BaseArchivesList", Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.base_archives.arn },
       ],
       var.verify_merge_group_ci ? [{ Sid = "QueueCiAttempts", Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.audit.arn}/queue-ci/*" }] : [],
     )

@@ -34,12 +34,13 @@ import { BudgetExhaustedError, GitHubClient, GitHubError, RateLimitedError, effe
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
 import { HttpAttemptTimeout, retryDelay, runHttpClient } from "../lib/http-attempt.ts";
 import type { Sleep } from "../lib/ports.ts";
-import { extractTarGz, safeRelative, type TarLimits, type TarPathFilter } from "../lib/tar.ts";
+import { extractTarGz, safeRelative, type TarLimits, type TarPathFilter, type TarResult } from "../lib/tar.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { GithubPort, PrDetails, TaskApiPort } from "./handler.ts";
 import { ArchiveCheckout, OverlayArchiveCheckout } from "./archive-checkout.ts";
 import { advanceBaseCheckoutEffect } from "./base-archive-advance.ts";
 import { queuedHead } from "./queue-head.ts";
+import { teeToFile, type SharedArchives } from "./shared-archives.ts";
 
 /** Label namespaces the App may add or remove (01 §7.4). `triage:` is the orchestrator's, `gate:` maintainers'. */
 export const APP_LABEL_NAMESPACES = ["kind:", "state:", "sev:", "hygiene:"];
@@ -515,6 +516,7 @@ export class HeadTrees {
       paths?: ReadonlySet<string>,
       dir?: string,
       checkout?: ArchiveCheckout,
+      shared = false,
     ): Effect.fn.Return<string, unknown> {
       const targetDir = dir ?? join(this.scratch, `tree-${sha}-${randomUUID()}`);
       return yield* Effect.gen({ self: this }, function* () {
@@ -585,13 +587,47 @@ export class HeadTrees {
             return targetDir;
           }
         }
-        t?.count("archives");
-        const download = downloadArchiveWithRetryEffect(this.gh, sha, this.downloadRetry);
-        const a = yield* (t ? t.timeEffect("archive", download) : download);
         // Includes streamed transfer and decompression even when we only write changed files.
         const filter: TarPathFilter | undefined = paths ?? (checkout ? shouldKeepValidationPath : undefined);
-        const unpack = port(() => extractTarGz(a.body, targetDir, this.limits, filter, checkout?.add.bind(checkout)));
-        const r = yield* (t ? t.timeEffect(paths ? "extract_head" : "extract", unpack) : unpack);
+        const unpackFrom = (body: Download["body"] | AsyncIterable<Uint8Array>) =>
+          port(() => extractTarGz(body, targetDir, this.limits, filter, checkout?.add.bind(checkout)));
+        // A base checkout reads the copy another instance uploaded, and uploads its own when there is none.
+        const store = shared && checkout && !paths && /^[a-f0-9]{40}$/.test(sha) ? this.sharedArchives : undefined;
+        let r: TarResult | undefined;
+        if (store) {
+          const hit = yield* store.get(sha).pipe(Effect.catch(() => Effect.succeed(undefined)));
+          if (hit) {
+            const fromShared = unpackFrom(hit);
+            r = yield* (t ? t.timeEffect("extract_shared", fromShared) : fromShared).pipe(
+              Effect.tap(() => Effect.sync(() => t?.count("archive_shared_hit"))),
+              // A copy that does not unpack is read from GitHub instead, into an emptied checkout.
+              Effect.catch(() => Effect.sync(() => {
+                t?.count("archive_shared_bad");
+                checkout!.reset();
+                return undefined;
+              })),
+            );
+          } else t?.count("archive_shared_miss");
+        }
+        if (!r) {
+          t?.count("archives");
+          const download = downloadArchiveWithRetryEffect(this.gh, sha, this.downloadRetry);
+          const a = yield* (t ? t.timeEffect("archive", download) : download);
+          const file = store ? join(this.scratch, `archive-${sha}-${randomUUID()}.tar.gz`) : undefined;
+          const unpack = unpackFrom(file ? teeToFile(a.body, file) : a.body);
+          r = yield* (t ? t.timeEffect(paths ? "extract_head" : "extract", unpack) : unpack).pipe(
+            Effect.onError(() => Effect.sync(() => file && rmSync(file, { force: true }))),
+          );
+          if (store && file) {
+            const put = store.put(sha, file);
+            yield* (t ? t.timeEffect("archive_shared_put", put) : put).pipe(
+              Effect.tap((how) => Effect.sync(() => t?.count(how === "stored" ? "archive_shared_stored" : "archive_shared_present"))),
+              // The checkout is complete; the next instance will download it from GitHub as well.
+              Effect.catch(() => Effect.sync(() => t?.count("archive_shared_put_failed"))),
+              Effect.ensuring(Effect.sync(() => rmSync(file, { force: true }))),
+            );
+          }
+        }
         this.specials.set(sha, new Set(r.special));
         this.executables.set(sha, new Set(r.executable ?? []));
         if (eligibleSingle && this.headFiles && r.files === 1 && !r.special.includes(single)) {
@@ -660,7 +696,7 @@ export class HeadTrees {
     function* (this: HeadTrees, sha: string): Effect.fn.Return<ArchiveCheckout, unknown> {
       const targetDir = join(this.scratch, `base-${sha.slice(0, 12)}-${randomUUID()}`);
       const checkout = new ArchiveCheckout(targetDir, this.validationByteLimit);
-      yield* this.extractEffect(sha, undefined, targetDir, checkout);
+      yield* this.runExtract(sha, undefined, targetDir, checkout, true);
       this.times?.count(checkout.source ? "tree_memory" : "tree_spill");
       // An unspilled ArchiveCheckout lives purely in RAM; remove the empty scratch dir immediately so it cannot leak.
       if (checkout.source) rmSync(targetDir, { recursive: true, force: true });
@@ -676,6 +712,7 @@ export class HeadTrees {
     private readonly headFiles?: HeadFileCache,
     private readonly validationByteLimit = VALIDATION_ARCHIVE_BYTE_LIMIT,
     private readonly downloadRetry?: DownloadRetryOptions,
+    private readonly sharedArchives?: SharedArchives,
   ) {}
 
   private extractEffect(sha: string, paths?: ReadonlySet<string>, dir?: string, checkout?: ArchiveCheckout): Effect.Effect<string, unknown> {
