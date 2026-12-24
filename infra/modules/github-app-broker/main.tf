@@ -771,7 +771,7 @@ resource "aws_lambda_function" "train_verdict" {
   architectures                  = ["arm64"]
   memory_size                    = var.train_verdict_memory_mb
   timeout                        = local.fn_settings["hygiene"].timeout
-  reserved_concurrent_executions = var.hygiene_reserved_concurrency
+  reserved_concurrent_executions = var.train_verdict_reserved_concurrency
 
   ephemeral_storage {
     size = 2048

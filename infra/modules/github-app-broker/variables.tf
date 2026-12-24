@@ -329,6 +329,16 @@ variable "train_verdict_memory_mb" {
   }
 }
 
+variable "train_verdict_reserved_concurrency" {
+  description = "Reserved concurrency of the train-verdict Lambda. The train invokes it 4 chunks at a time (VERDICT_CONCURRENCY); without a reservation it shared the account's unreserved pool with hygiene and was throttled while hygiene re-gated a backlog, and a cycle pushed nothing (2026-12-24). -1: unreserved."
+  type        = number
+  default     = 8
+  validation {
+    condition     = var.train_verdict_reserved_concurrency == -1 || (var.train_verdict_reserved_concurrency >= 4 && var.train_verdict_reserved_concurrency <= 50)
+    error_message = "train_verdict_reserved_concurrency must be -1 or between 4 and 50."
+  }
+}
+
 variable "site_deployer_function_name" {
   description = "The site-deployer Lambda (modules/web-host) that webhook-ingest invokes on site-relevant pushes."
   type        = string

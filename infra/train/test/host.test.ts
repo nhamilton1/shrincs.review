@@ -185,7 +185,7 @@ describe("host helpers (ADR 5098)", () => {
           const nums = req.train.prs.map((p) => p.number);
           sent.push(nums);
           if (nums.includes(21)) {
-            return yield* new AwsRequestError({ service: "lambda", target: "invoke:h", status: 429, body: "throttled" });
+            return yield* new AwsRequestError({ service: "lambda", target: "invoke:h", status: 500, body: "ServiceException" });
           }
           return { verdicts: nums.map((n) => ({ number: n, conclusion: "success", reasons: ["ok"] })) } as never;
         }),
@@ -1115,6 +1115,31 @@ describe("host helpers (ADR 5098)", () => {
     expect(peak).toBeLessThanOrEqual(VERDICT_CONCURRENCY);
     expect(attempts.get(1)).toBe(2);
     expect(v.size).toBe(250);
+  });
+
+  it("hygieneVerdictLayer waits out a throttled invoke instead of leaving its chunk unavailable (2026-12-24)", async () => {
+    let calls = 0;
+    const awsLayer = TrainAws.testLayer({
+      invoke: (_fn, payload) =>
+        Effect.gen(function* () {
+          calls++;
+          if (calls <= 2) {
+            return yield* new AwsRequestError({ service: "lambda", target: "invoke:h", status: 429, body: "TooManyRequestsException" });
+          }
+          const nums = (payload as { train: { prs: { number: number }[] } }).train.prs.map((p) => p.number);
+          return { verdicts: nums.map((num) => ({ number: num, conclusion: "success", reasons: ["ok"] })) } as never;
+        }),
+    });
+    const v = await Effect.runPromise(
+      Effect.gen(function* () {
+        const provider = yield* VerdictProvider;
+        const fiber = yield* Effect.forkChild(provider.evaluate([{ number: 1, head_sha: "a".repeat(40) }], "train-throttled"));
+        for (let i = 0; i < 20; i++) yield* TestClock.adjust(Duration.seconds(1));
+        return yield* Fiber.join(fiber);
+      }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), hygieneVerdictLayer("h", "o/r").pipe(Layer.provide(awsLayer))))),
+    );
+    expect(calls).toBe(3);
+    expect(v.get(1)?.conclusion).toBe("success");
   });
 
   it("pruneStatusBook drops closed open-PR entries, expired final states, and entries above maxEntries", () => {

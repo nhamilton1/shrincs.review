@@ -188,6 +188,16 @@ const VERDICT_FUNCTION_ERROR_RETRY = Schedule.exponential(Duration.millis(500)).
   Schedule.jittered,
   Schedule.upTo({ times: 2 }),
 );
+/**
+ * A throttled invoke (429 TooManyRequestsException) is sent again after 2, 4, 8, 16 and 32 s. Hygiene and the verdict
+ * function share the account's 166 unreserved executions; while hygiene re-gated the backlog, three of 46 chunks were
+ * throttled, their PRs were parked as verdict-unavailable, and the cycle pushed nothing (2026-12-24).
+ */
+const VERDICT_THROTTLE_RETRY = Schedule.exponential(Duration.seconds(2)).pipe(
+  Schedule.jittered,
+  Schedule.upTo({ times: 5 }),
+);
+const isThrottled = (e: { readonly _tag: string }) => e._tag === "TrainAws.RequestError" && (e as { status?: number }).status === 429;
 
 /** hygiene's train.verdict, 10 PRs per synchronous invoke, with bounded chunk concurrency. */
 export const hygieneVerdictLayer = (fn: string, repo: string, concurrency = VERDICT_CONCURRENCY) =>
@@ -224,6 +234,7 @@ export const hygieneVerdictLayer = (fn: string, repo: string, concurrency = VERD
                 schedule: VERDICT_FUNCTION_ERROR_RETRY,
                 while: (e) => e._tag === "TrainAws.FunctionError",
               }),
+              Effect.retry({ schedule: VERDICT_THROTTLE_RETRY, while: isThrottled }),
               Effect.flatMap(decodeHygieneVerdictResponse),
               Effect.map((r) =>
                 (r.verdicts ?? []).map((v) => [v.number, { conclusion: v.conclusion, reasons: v.reasons }] as const),
