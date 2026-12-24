@@ -7,8 +7,9 @@
 //
 // The copy is addressed by commit SHA and is the GitHub tarball of that commit, byte for byte: an instance only
 // uploads what it downloaded from GitHub for that SHA and unpacked without error. It is read with the same tar limits.
-import { closeSync, createReadStream, openSync, writeSync } from "node:fs";
-import { Readable } from "node:stream";
+// A copy is never replaced: the upload is a single PUT with `If-None-Match: *`, and the bucket policy refuses any
+// PutObject without it, so an instance that went wrong cannot overwrite the copy the others read.
+import { closeSync, openSync, readFileSync, writeSync } from "node:fs";
 import * as Effect from "effect/Effect";
 import type { S3ObjectStoreEffect } from "../lib/aws/s3.ts";
 
@@ -16,7 +17,7 @@ import type { S3ObjectStoreEffect } from "../lib/aws/s3.ts";
 export interface SharedArchives {
   /** The archive of `sha`, or undefined when there is none yet. */
   get(sha: string): Effect.Effect<ReadableStream<Uint8Array> | undefined, unknown>;
-  /** Stores the archive of `sha` from a local file, unless it is already there. */
+  /** Stores the archive of `sha` from a local file, unless there is one already (which is never replaced). */
   put(sha: string, file: string): Effect.Effect<"stored" | "present", unknown>;
 }
 
@@ -27,7 +28,7 @@ export function sharedArchiveKey(sha: string): string {
   return `archives/${sha}.tar.gz`;
 }
 
-type Store = Pick<S3ObjectStoreEffect, "getStreamEffect" | "headEffect" | "putStreamEffect">;
+type Store = Pick<S3ObjectStoreEffect, "getStreamEffect" | "putIfAbsentEffect">;
 
 /** `SharedArchives` in an S3 bucket (`BASE_ARCHIVE_BUCKET`), which expires objects after a few days. */
 export function s3SharedArchives(store: Store, bucket: string): SharedArchives {
@@ -37,11 +38,10 @@ export function s3SharedArchives(store: Store, bucket: string): SharedArchives {
     put: (sha, file) =>
       Effect.gen(function* () {
         const key = sharedArchiveKey(sha);
-        // Instances that missed together all upload; skip once one has finished.
-        if (yield* store.headEffect(bucket, key)) return "present" as const;
-        const body = Readable.toWeb(createReadStream(file)) as ReadableStream<Uint8Array>;
-        yield* store.putStreamEffect(bucket, key, body, { contentType: "application/gzip" });
-        return "stored" as const;
+        // One PUT (the compressed limit is 1 GiB, under S3's 5 GB): instances that missed together all try, the first wins.
+        const body = yield* Effect.try({ try: () => readFileSync(file), catch: (e) => e });
+        const stored = yield* store.putIfAbsentEffect(bucket, key, body, { contentType: "application/gzip" });
+        return stored ? ("stored" as const) : ("present" as const);
       }),
   };
 }

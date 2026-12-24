@@ -1,6 +1,6 @@
 // Base archives shared through S3 (2026-12-24): after each merge-train push every warm hygiene instance downloaded
 // the whole 442 MB archive from GitHub again. The first instance now uploads it and the others read that copy.
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -151,7 +151,7 @@ describe("shared base archives", () => {
 });
 
 describe("s3SharedArchives", () => {
-  it("keys by commit SHA, and uploads only when the object is not there yet", async () => {
+  it("keys by commit SHA, and uploads with If-None-Match so a copy is never replaced", async () => {
     expect(sharedArchiveKey(BASE)).toBe(`archives/${BASE}.tar.gz`);
     expect(() => sharedArchiveKey("../x")).toThrow();
     const file = join(scratch(), "a.tar.gz");
@@ -159,24 +159,24 @@ describe("s3SharedArchives", () => {
     for await (const _ of teeToFile(stream(src), file)) { /* drain */ }
     expect(readFileSync(file)).toEqual(src);
 
-    let present = false;
-    const uploaded: Buffer[] = [];
+    // putIfAbsentEffect sends If-None-Match: * and answers false on 412: the object is already there.
+    const objects = new Map<string, Buffer>();
     const store = {
       getStreamEffect: vi.fn((_b: string, key: string) => Effect.succeed(key.endsWith(`${BASE}.tar.gz`) ? { body: stream(src) } : undefined)),
-      headEffect: vi.fn(() => Effect.succeed(present ? { size: src.length } : undefined)),
-      putStreamEffect: vi.fn((_b: string, _k: string, body: ReadableStream<Uint8Array>) =>
-        Effect.promise(async () => {
-          for await (const c of body as unknown as AsyncIterable<Uint8Array>) uploaded.push(Buffer.from(c));
-          return src.length;
+      putIfAbsentEffect: vi.fn((_b: string, key: string, body: Buffer) =>
+        Effect.sync(() => {
+          if (objects.has(key)) return false;
+          objects.set(key, body);
+          return true;
         })),
     };
     const archives = s3SharedArchives(store as never, "bucket");
     expect(await Effect.runPromise(archives.put(BASE, file))).toBe("stored");
-    expect(Buffer.concat(uploaded)).toEqual(src);
-    expect(store.putStreamEffect).toHaveBeenCalledWith("bucket", `archives/${BASE}.tar.gz`, expect.anything(), { contentType: "application/gzip" });
-    present = true;
+    expect(objects.get(`archives/${BASE}.tar.gz`)).toEqual(src);
+    expect(store.putIfAbsentEffect).toHaveBeenCalledWith("bucket", `archives/${BASE}.tar.gz`, src, { contentType: "application/gzip" });
+    writeFileSync(file, "something else");
     expect(await Effect.runPromise(archives.put(BASE, file))).toBe("present");
-    expect(store.putStreamEffect).toHaveBeenCalledTimes(1);
+    expect(objects.get(`archives/${BASE}.tar.gz`)).toEqual(src);
     expect(await Effect.runPromise(archives.get(BASE))).toBeDefined();
     expect(await Effect.runPromise(archives.get("c".repeat(40)))).toBeUndefined();
     expect(existsSync(file)).toBe(true);

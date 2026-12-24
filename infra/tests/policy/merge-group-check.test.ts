@@ -55,6 +55,14 @@ describe("hygiene verification of merge group CI (ADR 0036)", () => {
     }
     expect(s3Statements).toHaveLength(3);
   });
+
+  it("never lets a shared base archive be replaced: every PutObject must carry If-None-Match", () => {
+    const policy = resources(broker, "aws_s3_bucket_policy").find((r) => r.name === "base_archives")!.body;
+    expect(policy).toMatch(/Sid\s*=\s*"NoOverwrite"\s+Effect\s*=\s*"Deny"\s+Principal\s*=\s*"\*"\s+Action\s*=\s*"s3:PutObject"\s+Resource\s*=\s*"\$\{aws_s3_bucket\.base_archives\.arn\}\/\*"\s+Condition\s*=\s*\{ Null = \{ "s3:if-none-match" = "true" \} \}/);
+    const hygiene = resources(broker, "aws_iam_role_policy").find((r) => r.name === "hygiene")!.body;
+    expect(hygiene).not.toMatch(/s3:DeleteObject|s3:AbortMultipartUpload/);
+    expect(code("lambdas/hygiene/shared-archives.ts")).toMatch(/putIfAbsentEffect\(bucket, key, body/);
+  });
 });
 
 describe("ci-merge-group as a required check (ADR 0027)", () => {

@@ -277,7 +277,9 @@ resource "aws_secretsmanager_secret" "internal_hmac_mirror" {
 
 # One copy of a main commit's GitHub tarball, shared by every hygiene instance (infra/lambdas/hygiene/shared-archives.ts).
 # After each merge-train push, every warm instance downloaded the whole 442 MB archive from GitHub again: 353 times
-# in 20 minutes on 2026-12-24. Keyed by commit SHA, so a copy never changes; kept two days.
+# in 20 minutes on 2026-12-24. Keyed by commit SHA, so a copy never changes; kept two days. A copy is never replaced:
+# every PutObject must carry If-None-Match (the code uploads with one PUT), so a hygiene instance that processed a
+# hostile PR cannot overwrite the copy the other instances read.
 resource "aws_s3_bucket" "base_archives" {
   bucket = "${var.name_prefix}-base-archives-${local.account_id}"
   tags   = { "shrincs:role" = "hygiene" }
@@ -304,14 +306,25 @@ resource "aws_s3_bucket_policy" "base_archives" {
   bucket = aws_s3_bucket.base_archives.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Sid       = "TlsOnly"
-      Effect    = "Deny"
-      Principal = "*"
-      Action    = "s3:*"
-      Resource  = [aws_s3_bucket.base_archives.arn, "${aws_s3_bucket.base_archives.arn}/*"]
-      Condition = { Bool = { "aws:SecureTransport" = "false" } }
-    }]
+    Statement = [
+      {
+        Sid       = "TlsOnly"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource  = [aws_s3_bucket.base_archives.arn, "${aws_s3_bucket.base_archives.arn}/*"]
+        Condition = { Bool = { "aws:SecureTransport" = "false" } }
+      },
+      {
+        # Also refuses multipart uploads (CreateMultipartUpload and UploadPart carry no If-None-Match).
+        Sid       = "NoOverwrite"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutObject"
+        Resource  = "${aws_s3_bucket.base_archives.arn}/*"
+        Condition = { Null = { "s3:if-none-match" = "true" } }
+      },
+    ]
   })
 }
 
@@ -613,7 +626,7 @@ resource "aws_iam_role_policy" "hygiene" {
         { Sid = "InternalHmac", Effect = "Allow", Action = "secretsmanager:GetSecretValue", Resource = aws_secretsmanager_secret.internal_hmac.arn },
         { Sid = "DiscussionBucket", Effect = "Allow", Action = ["sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"], Resource = aws_sqs_queue.discussions.arn },
         { Sid = "Logs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.fn["hygiene"].arn}:*" },
-        { Sid = "BaseArchives", Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload"], Resource = "${aws_s3_bucket.base_archives.arn}/archives/*" },
+        { Sid = "BaseArchives", Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.base_archives.arn}/archives/*" },
         # A missing copy answers 404 (not 403) only with ListBucket, and a prefix condition does not apply to GetObject or
         # HeadObject. The bucket holds nothing else.
         { Sid = "BaseArchivesList", Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.base_archives.arn },
