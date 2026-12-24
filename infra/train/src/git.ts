@@ -74,11 +74,17 @@ export function make(dir: string, baseEnv: Record<string, string | undefined> = 
         { env, maxBuffer: 256 * 1024 * 1024, encoding: "utf8", timeout, killSignal: "SIGKILL" },
         (err, stdout, stderr) => {
         const code = err ? (typeof (err as { code?: unknown }).code === "number" ? (err as { code: number }).code : 1) : 0;
+        // Killed at its timeout (or by a signal), git has no exit code and, run with -q, no stderr either: the log read
+        // "git repack exited 1: " and could not say why (2026-12-24). Name the signal and the timeout instead.
+        const signal = err ? (err as { signal?: unknown }).signal : undefined;
+        const killed = typeof signal === "string" && signal !== ""
+          ? `killed by ${signal}${(err as { killed?: boolean }).killed ? ` after the ${timeout >= 1000 ? `${Math.round(timeout / 1000)} s` : `${timeout} ms`} timeout` : ""}`
+          : "";
         if (code !== 0 && !opts.allowFail) {
           resume(Effect.fail(new GitCommandError({
             command: args[0] ?? "git",
             code,
-            stderr: stderr.trim().slice(0, 500),
+            stderr: [killed, stderr.trim()].filter(Boolean).join("; ").slice(0, 500),
           })));
         } else {
           resume(Effect.succeed({ code, stdout, stderr }));

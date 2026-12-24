@@ -325,6 +325,23 @@ describe("historyOffence when commit dates on main are out of order (2026-12-15:
   });
 });
 
+describe("TrainGit errors", () => {
+  it("says when git was killed at its timeout instead of a bare 'exited 1:' (2026-12-24)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "train-git-timeout-"));
+    try {
+      execFileSync("git", ["init", "-q", dir]);
+      const git = TrainGit.make(dir, process.env);
+      // hash-object --stdin waits for input that never comes.
+      const err = await Effect.runPromise(Effect.flip(git.run(["hash-object", "--stdin"], { timeoutMs: 200 })));
+      expect(err.message).toMatch(/^git hash-object exited \d+: killed by SIGKILL after the 200 ms timeout/);
+      const plain = await Effect.runPromise(Effect.flip(git.run(["rev-parse", "--verify", "nope"])));
+      expect(plain.message).not.toContain("killed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("fast-import ancestor-head parity with mergeSingle (#60539)", () => {
   const ancDir = mkdtempSync(join(tmpdir(), "train-anc-"));
   afterAll(() => rmSync(ancDir, { recursive: true, force: true }));
