@@ -55,6 +55,8 @@ export interface TrainConfig {
   readonly queueStarveMs?: number;
   /** Pause between scan pages (ms). */
   readonly scanPageDelayMs?: number;
+  /** Pages of the full open-PR scan read per cycle; the scan resumes from its cursor on the next cycle (default 20). */
+  readonly fullScanPagesPerCycle?: number;
   /** File that keeps the parked PRs across restarts (a restart otherwise re-discovers every refused PR). */
   readonly parkFile?: string;
   /** When true in live mode, auto-close PRs dropped for actionable merge/check failures with structured feedback. */
@@ -323,12 +325,21 @@ interface ParkedEntry {
   readonly why: string;
 }
 
+interface FullPass {
+  /** Cursor after the last page read; null before the first page. */
+  after: string | null;
+  /** Open PRs read since the pass began, by its pages or by incremental scans in between. */
+  readonly seen: Set<number>;
+}
+
 interface TrainInternalState {
   readonly eligible: Map<number, Extract<Verdict, { ok: true }>>;
   readonly skips: Map<number, Extract<Verdict, { ok: false }>>;
   /** Epoch ms when `applyPull` last read each open PR from GitHub. */
   readonly checkedAtMs: Map<number, number>;
   scanCheckpoint: string;
+  /** The full open-PR scan under way: read a slice per cycle, with batches in between. */
+  fullPass: FullPass | undefined;
   lastFullScan: number;
   /** Earliest epoch ms to retry a periodic full scan after a transient full-scan failure. */
   fullScanRetryAt: number;
@@ -365,6 +376,11 @@ interface PendingClose {
 const CLOSE_ATTEMPTS = 10;
 /** Cooldown before retrying a periodic full open-PR scan after a transient GitHub failure. */
 const FULL_SCAN_RETRY_BACKOFF_MS = 15 * 60_000;
+/**
+ * With 8,900 open PRs a full scan was 356 pages and took 32 minutes, during which the train merged nothing (2026-12-24).
+ * It now reads this many pages per cycle (about 2 minutes) and batches in between.
+ */
+const DEFAULT_FULL_SCAN_PAGES_PER_CYCLE = 20;
 
 function loadParkedMap(parkFile: string | undefined): Map<number, ParkedEntry> {
   const parked = new Map<number, ParkedEntry>();
@@ -418,6 +434,7 @@ export const layer = Layer.effect(
       skips: new Map(),
       checkedAtMs: new Map(),
       scanCheckpoint: "",
+      fullPass: undefined,
       lastFullScan: 0,
       fullScanRetryAt: 0,
       lastWaitingRefresh: 0,
@@ -525,137 +542,137 @@ export const layer = Layer.effect(
       yield* git.run(["config", "gc.auto", "0"]);
     });
 
-    const scan = Effect.fn("Train.scan")(function* (fullScan: boolean) {
+    type OpenPrsPage = { repository: { pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: GqlPull[] } } };
+    const openPrsPage = (after: string | null): Effect.Effect<OpenPrsPage, GitHubError> =>
+      gh.graphql<OpenPrsPage>(OPEN_PRS_QUERY, { owner: cfg.owner, name: cfg.name, base: cfg.base, after });
+
+    /** Everything updated since the checkpoint, newest first; moves the checkpoint to the newest PR read. */
+    const scanIncremental = Effect.fn("Train.scanIncremental")(function* () {
       const st = yield* Ref.get(stRef);
-      const seenNumbers = fullScan ? new Set<number>() : undefined;
+      const scanNowMs = yield* Clock.currentTimeMillis;
       let after: string | null = null;
       let newest = "";
       let seen = 0;
-      let reachedCheckpoint = false;
-      type OpenPrsPage = { repository: { pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: GqlPull[] } } };
+      for (;;) {
+        const page: OpenPrsPage["repository"]["pullRequests"] = (yield* openPrsPage(after)).repository.pullRequests;
+        let stop = false;
+        for (const p of page.nodes) {
+          if (!newest) newest = p.updatedAt;
+          if (p.updatedAt < st.scanCheckpoint) {
+            stop = true;
+            break;
+          }
+          st.fullPass?.seen.add(p.number);
+          applyPull(st, p, scanNowMs);
+          seen++;
+        }
+        if (stop || !page.pageInfo.hasNextPage) break;
+        after = page.pageInfo.endCursor;
+        if (cfg.scanPageDelayMs) yield* Effect.sleep(Duration.millis(cfg.scanPageDelayMs));
+      }
+      if (newest) st.scanCheckpoint = newest;
+      st.lastScanAt = scanNowMs;
+      return seen;
+    });
+
+    /**
+     * The next slice of the full open-PR scan, which catches what incremental scans cannot (a PR whose checks changed
+     * without its `updatedAt`, a PR closed elsewhere). It reads `fullScanPagesPerCycle` pages from where the last slice
+     * stopped, so batches go on between slices. Ordered by `updatedAt`, newest first: a PR updated meanwhile moves to the
+     * top, where the incremental scans read it, and the cursor does not shift when PRs close.
+     */
+    const scanFullSlice = Effect.fn("Train.scanFullSlice")(function* () {
+      const st = yield* Ref.get(stRef);
       const scanNowMs = yield* Clock.currentTimeMillis;
-      const runPages = Effect.gen(function* () {
+      const pass = (st.fullPass ??= { after: null, seen: new Set() });
+      const starting = pass.after === null;
+      const maxPages = cfg.fullScanPagesPerCycle ?? DEFAULT_FULL_SCAN_PAGES_PER_CYCLE;
+      let newest = "";
+      let pages = 0;
+      let seen = 0;
+      const readPages = Effect.gen(function* () {
         for (;;) {
-          const data: OpenPrsPage = yield* gh.graphql<OpenPrsPage>(
-            OPEN_PRS_QUERY,
-            { owner: cfg.owner, name: cfg.name, base: cfg.base, after },
-          );
-          const page = data.repository.pullRequests;
-          let stop = false;
+          const page: OpenPrsPage["repository"]["pullRequests"] = (yield* openPrsPage(pass.after)).repository.pullRequests;
           for (const p of page.nodes) {
             if (!newest) newest = p.updatedAt;
-            if (st.scanCheckpoint && p.updatedAt < st.scanCheckpoint) {
-              reachedCheckpoint = true;
-              if (!fullScan) {
-                stop = true;
-                break;
-              }
-            }
-            seenNumbers?.add(p.number);
+            pass.seen.add(p.number);
             applyPull(st, p, scanNowMs);
             seen++;
           }
-          if (stop || !page.pageInfo.hasNextPage) return "completed" as const;
+          pages++;
+          if (!page.pageInfo.hasNextPage) return "completed" as const;
+          pass.after = page.pageInfo.endCursor;
+          if (pages >= maxPages) return "paused" as const;
           const ghStats = yield* gh.stats();
-          if ((ghStats.lastRate?.remaining ?? Infinity) < (cfg.minGraphqlRemaining ?? 0)) return "budget-floor" as const;
-          after = page.pageInfo.endCursor;
+          if ((ghStats.lastRate?.remaining ?? Infinity) < (cfg.minGraphqlRemaining ?? 0)) return "paused" as const;
           if (cfg.scanPageDelayMs) yield* Effect.sleep(Duration.millis(cfg.scanPageDelayMs));
         }
       });
-
-      const outcome = yield* runPages.pipe(
+      const outcome = yield* readPages.pipe(
         Effect.catchTag(
           ["TrainGitHub.HttpError", "TrainGitHub.GraphQLError", "TrainGitHub.TransportError"],
           (e) =>
             Effect.gen(function* () {
-              if (!fullScan) return yield* Effect.fail(e);
+              // Batching goes on; the pass resumes from its cursor after the backoff (incident 2026-12-20).
               const detail = e._tag === "TrainGitHub.TransportError" ? String(e.cause) : e.message;
-              if (st.scanCheckpoint && reachedCheckpoint) {
-                // We already read every PR updated since the previous checkpoint before the deeper full-scan page
-                // failed: advance the incremental checkpoint, back off the full scan, and keep batching (2026-12-20).
-                if (newest) st.scanCheckpoint = newest;
-                st.lastScanAt = scanNowMs;
-                st.fullScanRetryAt = scanNowMs + FULL_SCAN_RETRY_BACKOFF_MS;
-                yield* Effect.logWarning("train.full-scan-failed").pipe(
-                  Effect.annotateLogs({ error: e._tag, detail: detail.slice(0, 200), seen, fallback: "incremental-covered" }),
-                );
-                return "incremental-covered" as const;
-              }
-              if (st.scanCheckpoint && seen > 0) {
-                // Keep the previous checkpoint intact and fall back to an incremental scan on later cycles so a flaky
-                // full scan never stalls batching (incident 2026-12-20).
-                st.fullScanRetryAt = scanNowMs + FULL_SCAN_RETRY_BACKOFF_MS;
-                yield* Effect.logWarning("train.full-scan-failed").pipe(
-                  Effect.annotateLogs({ error: e._tag, detail: detail.slice(0, 200), seen, fallback: "incremental" }),
-                );
-                return "fallback-incremental" as const;
-              }
-              const ready = pick(st, scanNowMs).length;
-              if (!st.scanCheckpoint && newest && ready > 0) {
-                // Cold-start partial scan already populated ready PRs: keep the top checkpoint so incremental scans
-                // can drain the backlog while retrying the full sweep after cooldown, without advancing lastScanAt.
-                st.scanCheckpoint = newest;
-                st.fullScanRetryAt = scanNowMs + FULL_SCAN_RETRY_BACKOFF_MS;
-                yield* Effect.logWarning("train.full-scan-partial").pipe(
-                  Effect.annotateLogs({ error: e._tag, detail: detail.slice(0, 200), seen, ready }),
-                );
-                return "partial-cold-start" as const;
-              }
-              return yield* Effect.fail(e);
+              st.fullScanRetryAt = scanNowMs + FULL_SCAN_RETRY_BACKOFF_MS;
+              yield* Effect.logWarning("train.full-scan-failed").pipe(
+                Effect.annotateLogs({ error: e._tag, detail: detail.slice(0, 200), seen, pages }),
+              );
+              return "failed" as const;
             }),
         ),
       );
-      if (outcome !== "completed") return { seen, fallbackIncremental: outcome === "fallback-incremental" };
+      // The first page of a cold start is the top of the list: incremental scans continue from it.
+      if (starting && newest && !st.scanCheckpoint) st.scanCheckpoint = newest;
+      yield* Effect.logInfo("train.full-scan-slice").pipe(Effect.annotateLogs({ outcome, pages, seen, pass_seen: pass.seen.size }));
+      if (outcome !== "completed") return outcome;
 
-      if (newest) st.scanCheckpoint = newest;
-      st.lastScanAt = scanNowMs;
-      if (fullScan) {
-        // When it ended, not when it began: with 8,900 open PRs a full scan took 32 min, longer than the 30 min after which
-        // the next one is due, so the train ran full scans back to back and batched once per scan (2026-12-24).
-        st.lastFullScan = yield* Clock.currentTimeMillis;
-        st.fullScanRetryAt = 0;
-      }
+      const seenNumbers = pass.seen;
+      st.fullPass = undefined;
+      if (starting) st.lastScanAt = scanNowMs;
+      // When it ended, not when it began: a 32-minute scan was otherwise already due again when it finished (2026-12-24).
+      st.lastFullScan = yield* Clock.currentTimeMillis;
+      st.fullScanRetryAt = 0;
       // Completed full open-PR scan: sweep entries for PRs that closed externally and no longer appear in OPEN_PRS_QUERY.
-      if (seenNumbers) {
-        for (const [num, el] of st.eligible) {
-          if (!seenNumbers.has(num)) {
-            st.eligible.delete(num);
-            if (st.heads.get(el.headOid) === num) st.heads.delete(el.headOid);
-          }
-        }
-        for (const num of st.skips.keys()) {
-          if (!seenNumbers.has(num)) st.skips.delete(num);
-        }
-        for (const num of st.checkedAtMs.keys()) {
-          if (!seenNumbers.has(num)) st.checkedAtMs.delete(num);
-        }
-        for (const num of st.refused.keys()) {
-          if (!seenNumbers.has(num)) st.refused.delete(num);
-        }
-        for (const num of pendingCloses.keys()) {
-          if (!seenNumbers.has(num)) pendingCloses.delete(num);
-        }
-        let parkedChanged = false;
-        for (const num of st.parked.keys()) {
-          if (!seenNumbers.has(num) && !st.pushed.has(num)) {
-            st.parked.delete(num);
-            parkedChanged = true;
-          }
-        }
-        for (const num of st.staleHeadMoves.keys()) {
-          if (!seenNumbers.has(num)) st.staleHeadMoves.delete(num);
-        }
-        if (parkedChanged) saveParkedMap(cfg.parkFile, st.parked);
-        for (const [sha, num] of st.heads) {
-          if (!seenNumbers.has(num) && !st.pushed.has(num)) st.heads.delete(sha);
-        }
-        const activeGateKeys = new Set<string>();
-        for (const v of st.eligible.values()) activeGateKeys.add(gateKey(v));
-        for (const key of st.confirmedGates) {
-          if (!activeGateKeys.has(key)) st.confirmedGates.delete(key);
+      for (const [num, el] of st.eligible) {
+        if (!seenNumbers.has(num)) {
+          st.eligible.delete(num);
+          if (st.heads.get(el.headOid) === num) st.heads.delete(el.headOid);
         }
       }
-      return { seen, fallbackIncremental: false };
+      for (const num of st.skips.keys()) {
+        if (!seenNumbers.has(num)) st.skips.delete(num);
+      }
+      for (const num of st.checkedAtMs.keys()) {
+        if (!seenNumbers.has(num)) st.checkedAtMs.delete(num);
+      }
+      for (const num of st.refused.keys()) {
+        if (!seenNumbers.has(num)) st.refused.delete(num);
+      }
+      for (const num of pendingCloses.keys()) {
+        if (!seenNumbers.has(num)) pendingCloses.delete(num);
+      }
+      let parkedChanged = false;
+      for (const num of st.parked.keys()) {
+        if (!seenNumbers.has(num) && !st.pushed.has(num)) {
+          st.parked.delete(num);
+          parkedChanged = true;
+        }
+      }
+      for (const num of st.staleHeadMoves.keys()) {
+        if (!seenNumbers.has(num)) st.staleHeadMoves.delete(num);
+      }
+      if (parkedChanged) saveParkedMap(cfg.parkFile, st.parked);
+      for (const [sha, num] of st.heads) {
+        if (!seenNumbers.has(num) && !st.pushed.has(num)) st.heads.delete(sha);
+      }
+      const activeGateKeys = new Set<string>();
+      for (const v of st.eligible.values()) activeGateKeys.add(gateKey(v));
+      for (const key of st.confirmedGates) {
+        if (!activeGateKeys.has(key)) st.confirmedGates.delete(key);
+      }
+      return outcome;
     });
 
     const refresh = Effect.fn("Train.refresh")(function* (numbers: readonly number[]) {
@@ -726,12 +743,12 @@ export const layer = Layer.effect(
       const fullScanDue =
         !st.scanCheckpoint ||
         (nowMs >= st.fullScanRetryAt &&
-          (nowMs - st.lastFullScan >= 120 * 60_000 ||
+          (st.fullPass !== undefined ||
+            nowMs - st.lastFullScan >= 120 * 60_000 ||
             (nowMs - st.lastFullScan >= 30 * 60_000 && readyCount < cfg.maxBatch)));
-      const scanRes = yield* scan(fullScanDue);
-      if (scanRes.fallbackIncremental) {
-        yield* scan(false);
-      }
+      // Incremental first: what changed since the last cycle is batched even while a full pass is under way.
+      if (st.scanCheckpoint) yield* scanIncremental();
+      if (fullScanDue) yield* scanFullSlice();
       const waitingDue =
         nowMs - st.lastWaitingRefresh >= 30 * 60_000 ||
         (nowMs - st.lastWaitingRefresh >= 5 * 60_000 && pick(st, nowMs).length < cfg.maxBatch);

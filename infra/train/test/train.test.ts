@@ -1484,11 +1484,11 @@ describe("Train.cycle (ADR 5098)", () => {
         const r2 = yield* t.cycle();
         expect(r2.pushed?.prs).toEqual([2]);
         expect(scanPages).toBe(3);
-        // +90 min (total 125 min >= 120 min cap): full rescan fires even with ready PRs (+2 pages).
+        // +90 min (total 125 min >= 120 min cap): full rescan fires even with ready PRs (+1 incremental page, +2 full pages).
         yield* TestClock.adjust(Duration.minutes(90));
         const r3 = yield* t.cycle();
         expect(r3.pushed?.prs).toEqual([3]);
-        expect(scanPages).toBe(5);
+        expect(scanPages).toBe(6);
       }).pipe(Effect.provide(layer)),
     );
   });
@@ -1798,6 +1798,99 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(Option.getOrUndefined(beforeHead)).toBe(1);
     expect(Option.isNone(afterHead)).toBe(true);
     expect(afterEligible).toBe(0);
+  });
+
+  /** Open PRs one per page, newest first, with index cursors; records the cursor of every page read. */
+  const pagedGitHub = (open: () => GqlPull[], reads: (string | null)[]) =>
+    Layer.succeed(
+      TrainGitHub.Service,
+      TrainGitHub.Service.of({
+        graphql: ((q: string, vars?: Record<string, unknown>) => {
+          if (q.includes("mergeQueue")) return Effect.succeed({ repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } } } });
+          const list = [...open()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+          if (q.includes("pullRequests(")) {
+            const after = (vars?.after as string | null | undefined) ?? null;
+            reads.push(after);
+            const at = after ? Number(after) : 0;
+            return Effect.succeed({
+              repository: { pullRequests: { nodes: list.slice(at, at + 1), pageInfo: { hasNextPage: at + 1 < list.length, endCursor: String(at + 1) } } },
+            });
+          }
+          const repoObj: Record<string, GqlPull | null> = {};
+          for (const p of list) repoObj[`p${p.number}`] = p;
+          return Effect.succeed({ repository: repoObj });
+        }) as never,
+        rest: () => Effect.succeed({ check_runs: [] }) as never,
+        gitEnv: () => Effect.succeed(ENV),
+        stats: () => Effect.succeed({ spent: 0, restCalls: 0, lastRate: { remaining: 5000, resetAt: "2099-01-01T00:00:00Z" } } as never),
+      }),
+    );
+
+  it("reads the full scan a slice per cycle and batches between slices (2026-12-24)", async () => {
+    setup([1, 2, 3, 4, 5]);
+    const open = [1, 2, 3, 4, 5].map((n) => pull(n, { updatedAt: `2026-12-24T10:00:0${n}Z` }));
+    const reads: (string | null)[] = [];
+    const layer = makeTrainLayer(cfg("live", { maxBatch: 1, fullScanPagesPerCycle: 2 }), pagedGitHub(() => open, reads)).pipe(
+      Layer.merge(TestClock.layer()),
+    );
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-24T10:01:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // Cold start: the first slice (PRs 5 and 4), and a batch before the rest is read.
+        const r1 = yield* t.cycle();
+        expect(reads).toEqual([null, "1"]);
+        expect(r1.pushed?.prs).toHaveLength(1);
+        // Each later cycle: the incremental scan from the top to the checkpoint, then the next slice, then a batch.
+        reads.length = 0;
+        yield* TestClock.adjust(Duration.minutes(1));
+        const r2 = yield* t.cycle();
+        expect(reads).toEqual([null, "1", "2", "3"]);
+        expect(r2.pushed?.prs).toHaveLength(1);
+        reads.length = 0;
+        yield* TestClock.adjust(Duration.minutes(1));
+        const r3 = yield* t.cycle();
+        expect(reads).toEqual([null, "1", "4"]);
+        expect(r3.pushed?.prs).toHaveLength(1);
+        // The pass is complete: the next full scan is due 30 minutes after it ended.
+        reads.length = 0;
+        yield* TestClock.adjust(Duration.minutes(29));
+        yield* t.cycle();
+        expect(reads).toEqual([null, "1"]);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it("sweeps a PR closed during a sliced full scan only when the pass completes, and keeps PRs read by incremental scans", async () => {
+    setup([1, 2, 3, 4]);
+    let open = [1, 2, 3].map((n) => pull(n, { updatedAt: `2026-12-24T10:00:0${n}Z` }));
+    const reads: (string | null)[] = [];
+    const layer = makeTrainLayer(cfg("dry-run", { fullScanPagesPerCycle: 1 }), pagedGitHub(() => open, reads)).pipe(
+      Layer.merge(TestClock.layer()),
+    );
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-24T10:01:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // The first pass reads PRs 3, 2 and 1 over three cycles.
+        for (let i = 0; i < 3; i++) yield* t.cycle();
+        expect(yield* t.eligibleCount()).toBe(3);
+        // 31 minutes later a second pass begins with PR 3.
+        yield* TestClock.adjust(Duration.minutes(31));
+        yield* t.cycle();
+        // PR 1 closes, and PR 4 opens at the top, where only the incremental scans read it.
+        open = [pull(4, { updatedAt: "2026-12-24T10:40:00Z" }), ...open.filter((p) => p.number !== 1)];
+        yield* t.cycle();
+        expect(Option.getOrUndefined(yield* t.numberForHead(heads.get(1)!))).toBe(1);
+        // The pass completes: PR 1 is swept, PR 4 stays.
+        for (let i = 0; i < 3; i++) yield* t.cycle();
+        expect(Option.isNone(yield* t.numberForHead(heads.get(1)!))).toBe(true);
+        expect(Option.getOrUndefined(yield* t.numberForHead(heads.get(4)!))).toBe(4);
+        expect(yield* t.eligibleCount()).toBe(3);
+      }).pipe(Effect.provide(layer)),
+    );
   });
 
   it("selectWaitingRefresh rotates past >500 waiting PRs, handles wrap-around, removed cursor PR, and <500 entries (#72840)", () => {

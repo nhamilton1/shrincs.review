@@ -73,6 +73,7 @@ export const hostConfig = Config.all({
   maxPerHour: Config.schema(PositiveIntFromString, "MAX_PER_HOUR").pipe(Config.withDefault(1200)),
   minGraphqlRemaining: Config.schema(PositiveIntFromString, "MIN_GRAPHQL_REMAINING").pipe(Config.withDefault(3000)),
   scanPageDelayMs: Config.schema(PositiveIntFromString, "SCAN_PAGE_DELAY_MS").pipe(Config.withDefault(1000)),
+  fullScanPagesPerCycle: Config.schema(PositiveIntFromString, "FULL_SCAN_PAGES_PER_CYCLE").pipe(Config.withDefault(20)),
   holdForQueue: Config.String("HOLD_FOR_GITHUB_QUEUE").pipe(
     Config.map((v) => v.trim().toLowerCase() === "true" || v === "1"),
     Config.withDefault(false),
@@ -1199,6 +1200,7 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
       queueStarveMs: cfg.queueStarveMinutes * 60_000,
       ignoreHoldInDryRun: cfg.ignoreHoldInDryRun,
       scanPageDelayMs: cfg.scanPageDelayMs,
+      fullScanPagesPerCycle: cfg.fullScanPagesPerCycle,
       identity: { name: cfg.gitIdentityName, email: cfg.gitIdentityEmail },
     });
 
