@@ -2022,6 +2022,65 @@ describe("Train.cycle (ADR 5098)", () => {
     );
   });
 
+  it("counts the 30 minutes to the next full scan from the end of a full scan that took longer", async () => {
+    setup([1, 2, 3]);
+    const allPulls = [
+      pull(1, { updatedAt: "2026-12-24T10:00:03Z" }),
+      pull(2, { updatedAt: "2026-12-24T10:00:02Z" }),
+      pull(3, { updatedAt: "2026-12-24T10:00:01Z" }),
+    ];
+    let page2Calls = 0;
+    const ghLayer = Layer.succeed(
+      TrainGitHub.Service,
+      TrainGitHub.Service.of({
+        graphql: ((q: string, vars?: Record<string, unknown>) => {
+          if (q.includes("mergeQueue")) return Effect.succeed({ repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } } } });
+          if (q.includes("pullRequests(")) {
+            const after = vars?.after as string | null | undefined;
+            if (!after) {
+              return Effect.succeed({
+                repository: { pullRequests: { nodes: [allPulls[0]!, allPulls[1]!], pageInfo: { hasNextPage: true, endCursor: "p2" } } },
+              });
+            }
+            page2Calls++;
+            // A full scan of 8,900 open PRs took 32 min (2026-12-24).
+            return TestClock.adjust(Duration.minutes(32)).pipe(
+              Effect.as({ repository: { pullRequests: { nodes: [allPulls[2]!], pageInfo: { hasNextPage: false, endCursor: null } } } }),
+            );
+          }
+          const repoObj: Record<string, GqlPull | null> = {};
+          for (const p of allPulls) repoObj[`p${p.number}`] = p;
+          return Effect.succeed({ repository: repoObj });
+        }) as never,
+        rest: () => Effect.succeed({ check_runs: [] }) as never,
+        gitEnv: () => Effect.succeed(ENV),
+        stats: () => Effect.succeed({ spent: 0, restCalls: 0, lastRate: { remaining: 5000, resetAt: "2099-01-01T00:00:00Z" } } as never),
+      }),
+    );
+
+    // maxBatch above the ready count: a full scan is due 30 min after the last one.
+    const layer = makeTrainLayer(cfg("live", { maxBatch: 10 }), ghLayer).pipe(Layer.merge(TestClock.layer()));
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-24T10:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // Cycle 1: the initial full scan reads both pages, taking 32 min.
+        yield* t.cycle();
+        expect(page2Calls).toBe(1);
+        // Right after it, and 29 min after it ended, cycles scan incrementally.
+        yield* t.cycle();
+        yield* TestClock.adjust(Duration.minutes(29));
+        yield* t.cycle();
+        expect(page2Calls).toBe(1);
+        // 30 min after it ended, the next full scan runs.
+        yield* TestClock.adjust(Duration.minutes(2));
+        yield* t.cycle();
+        expect(page2Calls).toBe(2);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
   it("cold-start partial full scan proceeds with ready PRs already read without advancing lastScanAt", async () => {
     setup([1, 2]);
     const p1 = pull(1, { updatedAt: "2026-12-20T10:00:02Z" });

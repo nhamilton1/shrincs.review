@@ -610,7 +610,9 @@ export const layer = Layer.effect(
       if (newest) st.scanCheckpoint = newest;
       st.lastScanAt = scanNowMs;
       if (fullScan) {
-        st.lastFullScan = scanNowMs;
+        // When it ended, not when it began: with 8,900 open PRs a full scan took 32 min, longer than the 30 min after which
+        // the next one is due, so the train ran full scans back to back and batched once per scan (2026-12-24).
+        st.lastFullScan = yield* Clock.currentTimeMillis;
         st.fullScanRetryAt = 0;
       }
       // Completed full open-PR scan: sweep entries for PRs that closed externally and no longer appear in OPEN_PRS_QUERY.
