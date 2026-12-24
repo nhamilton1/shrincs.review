@@ -62,14 +62,17 @@ describe("extractTarGz stops reading its source after a failure", () => {
   });
 });
 
-describe("default limits (2026-12-17: main passed 850 MiB unpacked / ~133k tar entries)", () => {
+describe("default limits (2026-12-24: main passed 2 GiB unpacked / ~312k tar entries / 422 MiB compressed)", () => {
   it("leave the content repository room to grow, and fit the disk of the Lambdas that unpack it", () => {
     const MiB = 1024 * 1024;
-    expect(DEFAULT_TAR_LIMITS.maxCompressedBytes).toBe(600 * MiB);
-    expect(DEFAULT_TAR_LIMITS.maxTotalBytes).toBe(2 * 1024 * MiB);
-    expect(DEFAULT_TAR_LIMITS.maxEntries).toBe(400_000);
+    expect(DEFAULT_TAR_LIMITS.maxCompressedBytes).toBe(1024 * MiB);
+    expect(DEFAULT_TAR_LIMITS.maxTotalBytes).toBe(4 * 1024 * MiB);
+    expect(DEFAULT_TAR_LIMITS.maxEntries).toBe(800_000);
     expect(DEFAULT_TAR_LIMITS.maxFileBytes).toBe(20 * MiB);
-    expect(DEFAULT_TAR_LIMITS.maxTotalBytes).toBeGreaterThanOrEqual(2 * 850 * MiB);
+    // Room to grow over main on 2026-12-24 (e402017: 2,149,611,520 bytes unpacked, 442,798,264 compressed, ~312k entries).
+    expect(DEFAULT_TAR_LIMITS.maxTotalBytes).toBeGreaterThanOrEqual(1.8 * 2_149_611_520);
+    expect(DEFAULT_TAR_LIMITS.maxCompressedBytes).toBeGreaterThanOrEqual(2 * 442_798_264);
+    expect(DEFAULT_TAR_LIMITS.maxEntries).toBeGreaterThanOrEqual(2.5 * 312_000);
 
     const tf = readFileSync(new URL("../../modules/github-app-broker/main.tf", import.meta.url), "utf8");
     const m = /lookup\(\{ hygiene = (\d+), sweeper = (\d+) \}, each\.key, 512\)/.exec(tf);

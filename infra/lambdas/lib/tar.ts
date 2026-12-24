@@ -22,10 +22,14 @@ export interface TarLimits {
 // 59,000 files), and by 2026-12-17 it passed 850 MiB (~133k tar entries), approaching the 1 GiB / 200k-entry cap.
 // Lambdas that unpack it need the disk (or selective path filtering) for it: see ephemeral_storage in
 // infra/modules/github-app-broker/main.tf.
+// On 2026-12-24 a PR head's tarball passed 2 GiB (main at e402017: 2,149,611,520 bytes unpacked, 422 MiB compressed,
+// ~312k entries), and from 00:10Z hygiene refused every PR with "archive larger than the decompressed limit": no gate
+// ran, and the merge train merged nothing while 8,000 PRs waited. 4 GiB is the most the hygiene disk allows (it can
+// spill two full trees to its 10 GiB /tmp); past that, Lambdas must stop unpacking the whole repository.
 export const DEFAULT_TAR_LIMITS: TarLimits = {
-  maxCompressedBytes: 600 * 1024 * 1024,
-  maxTotalBytes: 2 * 1024 * 1024 * 1024,
-  maxEntries: 400_000,
+  maxCompressedBytes: 1024 * 1024 * 1024,
+  maxTotalBytes: 4 * 1024 * 1024 * 1024,
+  maxEntries: 800_000,
   maxFileBytes: 20 * 1024 * 1024,
 };
 
