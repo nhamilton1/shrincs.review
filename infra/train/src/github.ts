@@ -98,6 +98,10 @@ const isRateLimitResponse = (status: number, headers: { get(name: string): strin
   if (status !== 403) return false;
   if (headers.get("retry-after") !== null) return true;
   if (headers.get("x-ratelimit-remaining") === "0") return true;
+  // A permission 403 always says why ("Resource not accessible by integration"). One without a readable message came
+  // beside the secondary rate limit, and failing the cycle on it cancelled the requests waiting that limit out: four
+  // cycles in a row failed that way, 10 s after GitHub asked for a 300 s wait (2026-12-24).
+  if (message === "") return true;
   return /rate limit|abuse detection/i.test(message);
 };
 
@@ -233,9 +237,10 @@ export const layer = (options: GitHubOptions = {}) =>
         asFinalError<A, E, never>(retry ? attempt.pipe(Effect.retry(retryPolicy(reportRateLimit))) : attempt);
 
       /** Classifies a non-OK response: retryable (5xx, rate limit) or a final `GitHubHttpError`. */
-      const failedResponse = Effect.fnUntraced(function* (res: Response, path: string, finalMessage?: string) {
+      const failedResponse = Effect.fnUntraced(function* (res: Response, path: string, finalMessage?: string, fallback = "") {
         const message = yield* readErrorMessage(res);
-        const reported = finalMessage ?? message;
+        // The log shows only the message: without one, "TrainGitHub.HttpError" said nothing of the status (2026-12-24).
+        const reported = finalMessage ?? (message || fallback);
         if (isRetryable5xx(res.status)) {
           return yield* new GitHubRetryableResponse({ kind: "server-error", status: res.status, path, message: reported, waitMs: 0 });
         }
@@ -285,7 +290,7 @@ export const layer = (options: GitHubOptions = {}) =>
               yield* tokens.invalidate();
               continue;
             }
-            if (!res.ok) return yield* failedResponse(res, "/graphql");
+            if (!res.ok) return yield* failedResponse(res, "/graphql", undefined, `HTTP ${res.status}`);
             const rawText = yield* Effect.tryPromise({
               try: () => res.text(),
               catch: (cause) => new GitHubTransportError({ url: "https://api.github.com/graphql", cause }),

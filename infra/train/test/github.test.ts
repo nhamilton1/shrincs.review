@@ -59,7 +59,7 @@ describe("GitHub client rate limits", () => {
     expect(res).toMatchObject({ ok: true });
     expect(new Set(bodies).size).toBe(1); // the same request three times: the scan keeps its cursor
     expect(waits).toEqual([60_000, 60_000]);
-    expect(seen).toEqual(["403:You have exceeded a secondary rate limit.", "429:"]);
+    expect(seen).toEqual(["403:You have exceeded a secondary rate limit.", "429:HTTP 429"]);
     expect(stats.spent).toBe(12);
     expect(stats.rateLimitWaits).toBe(2);
   }));
@@ -206,6 +206,31 @@ describe("GitHub client rate limits", () => {
     );
     expect(Exit.isFailure(exit)).toBe(true);
     expect(calls).toBe(1);
+  });
+
+  it("waits out a 403 without a message as a rate limit, and names the status of a GraphQL failure", async () => {
+    const answers = [
+      () => new Response("<html>slow down</html>", { status: 403 }),
+      () => new Response(JSON.stringify({ data: { ok: true } }), { status: 200 }),
+      () => new Response("", { status: 400 }),
+    ];
+    const fetchImpl = (async () => answers.shift()!()) as unknown as typeof fetch;
+    const ghLayer = TrainGitHub.layer({ fetchImpl, onRateLimit: () => Effect.void }).pipe(
+      Layer.provide(TrainTokenSource.envLayer(Redacted.make("t"))),
+    );
+    const { res, stats, failed } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const gh = yield* TrainGitHub.Service;
+        const fiber = yield* Effect.forkChild(gh.graphql<{ ok: boolean }>("q", {}));
+        yield* TestClock.adjust(Duration.seconds(60));
+        const res = yield* Fiber.join(fiber);
+        const failed = yield* Effect.flip(gh.graphql("q", {}));
+        return { res, stats: yield* gh.stats(), failed };
+      }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), ghLayer))),
+    );
+    expect(res).toEqual({ ok: true });
+    expect(stats.rateLimitWaits).toBe(1);
+    expect(failed).toMatchObject({ _tag: "TrainGitHub.HttpError", status: 400, path: "/graphql", message: "HTTP 400" });
   });
 
   describe("REST under the shared retry policy", () => {
