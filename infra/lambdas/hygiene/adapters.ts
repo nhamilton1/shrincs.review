@@ -595,11 +595,31 @@ export class HeadTrees {
         const store = shared && checkout && !paths && /^[a-f0-9]{40}$/.test(sha) ? this.sharedArchives : undefined;
         let r: TarResult | undefined;
         if (store) {
-          const hit = yield* store.get(sha).pipe(Effect.catch(() => Effect.succeed(undefined)));
+          const lookup = store.get(sha).pipe(Effect.catch(() => Effect.succeed(undefined)));
+          let hit = yield* lookup;
+          let counted = "archive_shared_hit";
+          if (!hit) {
+            t?.count("archive_shared_miss");
+            // One instance downloads it; the others wait for its copy, and download it themselves if none comes.
+            const mine = yield* store.claim(sha).pipe(Effect.catch(() => Effect.succeed(true)));
+            if (!mine) {
+              const waitFor = Effect.gen(function* () {
+                const until = (yield* Clock.currentTimeMillis) + store.waitMs;
+                for (;;) {
+                  yield* Effect.sleep(store.pollMs);
+                  const got = yield* lookup;
+                  if (got || (yield* Clock.currentTimeMillis) >= until) return got;
+                }
+              });
+              hit = yield* (t ? t.timeEffect("archive_shared_wait", waitFor) : waitFor);
+              counted = hit ? "archive_shared_waited" : "archive_shared_wait_timeout";
+              if (!hit) t?.count(counted);
+            } else t?.count("archive_shared_claimed");
+          }
           if (hit) {
             const fromShared = unpackFrom(hit);
             r = yield* (t ? t.timeEffect("extract_shared", fromShared) : fromShared).pipe(
-              Effect.tap(() => Effect.sync(() => t?.count("archive_shared_hit"))),
+              Effect.tap(() => Effect.sync(() => t?.count(counted))),
               // A copy that does not unpack is read from GitHub instead, into an emptied checkout.
               Effect.catch(() => Effect.sync(() => {
                 t?.count("archive_shared_bad");
@@ -607,7 +627,7 @@ export class HeadTrees {
                 return undefined;
               })),
             );
-          } else t?.count("archive_shared_miss");
+          }
         }
         if (!r) {
           t?.count("archives");

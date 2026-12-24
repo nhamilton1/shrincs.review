@@ -10,6 +10,7 @@
 // A copy is never replaced: the upload is a single PUT with `If-None-Match: *`, and the bucket policy refuses any
 // PutObject without it, so an instance that went wrong cannot overwrite the copy the others read.
 import { closeSync, openSync, readFileSync, writeSync } from "node:fs";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type { S3ObjectStoreEffect } from "../lib/aws/s3.ts";
 
@@ -19,7 +20,19 @@ export interface SharedArchives {
   get(sha: string): Effect.Effect<ReadableStream<Uint8Array> | undefined, unknown>;
   /** Stores the archive of `sha` from a local file, unless there is one already (which is never replaced). */
   put(sha: string, file: string): Effect.Effect<"stored" | "present", unknown>;
+  /**
+   * After a miss: true for the one instance that downloads `sha` from GitHub (and uploads it), false for the others,
+   * which wait for that copy. Right after a merge-train push every instance missed at once and all 182 downloaded from
+   * GitHub, so the copy helped only those that came later (2026-12-24). A claim lasts `CLAIM_WINDOW_MS`: one whose
+   * instance failed holds the others back no longer than that, and they then download it themselves.
+   */
+  claim(sha: string): Effect.Effect<boolean, unknown>;
+  /** How long an instance that did not claim waits for the copy, and how often it looks (ms). */
+  readonly waitMs: number;
+  readonly pollMs: number;
 }
+
+export const CLAIM_WINDOW_MS = 2 * 60_000;
 
 const SHA = /^[a-f0-9]{40}$/;
 
@@ -31,8 +44,16 @@ export function sharedArchiveKey(sha: string): string {
 type Store = Pick<S3ObjectStoreEffect, "getStreamEffect" | "putIfAbsentEffect">;
 
 /** `SharedArchives` in an S3 bucket (`BASE_ARCHIVE_BUCKET`), which expires objects after a few days. */
-export function s3SharedArchives(store: Store, bucket: string): SharedArchives {
+export function s3SharedArchives(store: Store, bucket: string, wait = { waitMs: 90_000, pollMs: 3_000 }): SharedArchives {
   return {
+    ...wait,
+    // A small object put with If-None-Match, like the copies (the bucket refuses any other put), in a two-minute window:
+    // claims cannot be deleted or replaced, so a stale one only lasts until the window turns.
+    claim: (sha) =>
+      Effect.gen(function* () {
+        const window = Math.floor((yield* Clock.currentTimeMillis) / CLAIM_WINDOW_MS);
+        return yield* store.putIfAbsentEffect(bucket, `${sharedArchiveKey(sha)}.claim-${window}`, "", { contentType: "text/plain" });
+      }),
     get: (sha) =>
       Effect.suspend(() => store.getStreamEffect(bucket, sharedArchiveKey(sha))).pipe(Effect.map((o) => o?.body)),
     put: (sha, file) =>

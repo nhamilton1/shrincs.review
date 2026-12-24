@@ -61,13 +61,20 @@ function github(bytes = tarGz(MAIN)) {
   return { gh: { downloadArchive } as unknown as GitHubClient, downloadArchive, bytes };
 }
 
-/** An in-memory `SharedArchives` that records what was put. */
-function memoryArchives(initial?: Buffer, putFails = false) {
+/** An in-memory `SharedArchives` that records what was put. `claimed`: another instance already claimed the download. */
+function memoryArchives(initial?: Buffer, putFails = false, claimed = false) {
   const stored = new Map<string, Buffer>();
   if (initial) stored.set(BASE, initial);
   const puts: Buffer[] = [];
+  let gets = 0;
   const archives: SharedArchives = {
-    get: (sha) => Effect.sync(() => (stored.has(sha) ? stream(stored.get(sha)!) : undefined)),
+    waitMs: 50,
+    pollMs: 5,
+    claim: () => Effect.succeed(!claimed),
+    get: (sha) => Effect.sync(() => {
+      gets++;
+      return stored.has(sha) ? stream(stored.get(sha)!) : undefined;
+    }),
     put: (sha, file) =>
       Effect.suspend(() => {
         if (putFails) return Effect.fail(new Error("s3 down"));
@@ -77,7 +84,7 @@ function memoryArchives(initial?: Buffer, putFails = false) {
         return Effect.succeed("stored" as const);
       }),
   };
-  return { archives, stored, puts };
+  return { archives, stored, puts, gets: () => gets };
 }
 
 function trees(gh: GitHubClient, dir: string, archives: SharedArchives, times = new StepTimes()) {
@@ -136,6 +143,35 @@ describe("shared base archives", () => {
     expect(readdirSync(dir)).toEqual([]);
   });
 
+  it("waits for the copy of the instance that claimed the download, instead of downloading too", async () => {
+    const dir = scratch();
+    const { gh, downloadArchive } = github();
+    const shared = memoryArchives(undefined, false, true);
+    // The claiming instance uploads after the third look.
+    const get = shared.archives.get;
+    shared.archives.get = (sha) => Effect.suspend(() => {
+      if (shared.gets() === 3) shared.stored.set(BASE, tarGz(MAIN));
+      return get(sha);
+    });
+    const { trees: t, times } = trees(gh, dir, shared.archives);
+    const checkout = await Effect.runPromise(t.loadBaseCheckoutEffect(BASE));
+    expect(checkout.read(join(checkout.root, "tasks/TASK-000001/task.md"))).toBe("one\n");
+    expect(downloadArchive).not.toHaveBeenCalled();
+    expect(Object.keys(times.report())).toEqual(expect.arrayContaining(["archive_shared_miss", "archive_shared_wait", "archive_shared_waited"]));
+  });
+
+  it("downloads it itself when the claimed copy does not come in time", async () => {
+    const dir = scratch();
+    const { gh, downloadArchive } = github();
+    const shared = memoryArchives(undefined, false, true);
+    const { trees: t, times } = trees(gh, dir, shared.archives);
+    const checkout = await Effect.runPromise(t.loadBaseCheckoutEffect(BASE));
+    expect(checkout.read(join(checkout.root, "tasks/TASK-000001/task.md"))).toBe("one\n");
+    expect(downloadArchive).toHaveBeenCalledTimes(1);
+    expect(shared.gets()).toBeGreaterThan(2);
+    expect(times.report()).toHaveProperty("archive_shared_wait_timeout");
+  });
+
   it("is used only for base checkouts of a commit SHA", async () => {
     const dir = scratch();
     const { gh, downloadArchive } = github();
@@ -174,6 +210,10 @@ describe("s3SharedArchives", () => {
     expect(await Effect.runPromise(archives.put(BASE, file))).toBe("stored");
     expect(objects.get(`archives/${BASE}.tar.gz`)).toEqual(src);
     expect(store.putIfAbsentEffect).toHaveBeenCalledWith("bucket", `archives/${BASE}.tar.gz`, src, { contentType: "application/gzip" });
+    // A claim is a conditional put in a two-minute window: the first instance gets it, the others wait.
+    expect(await Effect.runPromise(archives.claim(BASE))).toBe(true);
+    expect(await Effect.runPromise(archives.claim(BASE))).toBe(false);
+    expect([...objects.keys()].filter((k) => k.startsWith(`archives/${BASE}.tar.gz.claim-`))).toHaveLength(1);
     writeFileSync(file, "something else");
     expect(await Effect.runPromise(archives.put(BASE, file))).toBe("present");
     expect(objects.get(`archives/${BASE}.tar.gz`)).toEqual(src);
