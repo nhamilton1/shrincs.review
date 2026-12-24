@@ -2100,15 +2100,15 @@ describe("Train.cycle (ADR 5098)", () => {
         expect(r2.pushed?.prs).toEqual([2]);
         expect(page2Calls).toBe(2);
 
-        // +1 min (within 15-min full-scan backoff): stays incremental (does NOT call page 2 again), merges PR 3!
-        yield* TestClock.adjust(Duration.minutes(1));
+        // +30 s (within the 1-minute retry backoff): stays incremental (does NOT call page 2 again), merges PR 3!
+        yield* TestClock.adjust(Duration.seconds(30));
         const r3 = yield* t.cycle();
         expect(r3.pushed?.prs).toEqual([3]);
         expect(page2Calls).toBe(2);
 
-        // +16 min (past 15-min backoff): periodic full scan retries and succeeds (page2Calls=3).
+        // +31 s (past the 1-minute backoff): the pass resumes from its cursor and completes (page2Calls=3).
         failPage2 = false;
-        yield* TestClock.adjust(Duration.minutes(16));
+        yield* TestClock.adjust(Duration.seconds(31));
         yield* t.cycle();
         expect(page2Calls).toBe(3);
       }).pipe(Effect.provide(layer)),

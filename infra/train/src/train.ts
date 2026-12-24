@@ -375,7 +375,12 @@ interface PendingClose {
 /** Cycles in which a dropped PR's comment and close are tried before the train gives up (logged with `final: true`). */
 const CLOSE_ATTEMPTS = 10;
 /** Cooldown before retrying a periodic full open-PR scan after a transient GitHub failure. */
-const FULL_SCAN_RETRY_BACKOFF_MS = 15 * 60_000;
+/**
+ * After a failed slice, the pass resumes from its cursor this much later. It was 15 minutes, set for the old 30-minute
+ * scan; for a 20-page slice it stalled the pass at 2,000 of 4,700 open PRs while GitHub answered a 502 or a GraphQL
+ * error every few slices, and the train ran out of PRs it knew to be ready (2026-12-24).
+ */
+const FULL_SCAN_RETRY_BACKOFF_MS = 60_000;
 /**
  * With 8,900 open PRs a full scan was 356 pages and took 32 minutes, during which the train merged nothing (2026-12-24).
  * It now reads this many pages per cycle (about 2 minutes) and batches in between.
