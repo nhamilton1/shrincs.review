@@ -323,6 +323,14 @@ export class MergeQueue {
           res.truncated = true;
           break;
         }
+        // A 5xx on a later page, likewise: the pages read are processed and the next scan resumes at the failed page.
+        // Failing the run instead stopped the missing-gate backstop for as long as GitHub answered 500s and 502s, while
+        // about 3,000 open PRs still had no gate (2026-12-24).
+        if (err instanceof GitHubError && err.status >= 500 && open.length > 0) {
+          this.d.log("merge-queue.scan-server-error", { pages: page, collected: open.length, status: err.status });
+          res.truncated = true;
+          break;
+        }
         return yield* Effect.fail(err);
       }
       open.push(...step.success.pulls);

@@ -706,6 +706,28 @@ describe("merge-queue", () => {
     expect(r3.truncated).toBe(true);
     expect(r3.enqueued).toEqual([31]);
     expect(cursor2).toBe("1");
+
+    // So does a 5xx on page 2 (2026-12-24); a 4xx still fails the run.
+    for (const [status, fails] of [[502, false], [404, true]] as const) {
+      let n = 0;
+      let cursor3: string | undefined;
+      const s3 = setup([pr(41), pr(42)], { pageSize: 1 });
+      s3.deps.scanCursor = { get: () => cursor3, set: (c) => { cursor3 = c; } };
+      const list = s3.deps.github.listOpenPulls.bind(s3.deps.github);
+      s3.deps.github.listOpenPulls = async (q) => {
+        if (++n === 2) throw new GitHubError(status, "POST", "/graphql", "");
+        return list(q);
+      };
+      const run = s3.mq.run({ time: "2026-12-12T18:20:00Z" });
+      if (fails) {
+        await expect(run).rejects.toBeInstanceOf(GitHubError);
+        continue;
+      }
+      const r4 = await run;
+      expect(r4.truncated).toBe(true);
+      expect(r4.enqueued).toEqual([41]);
+      expect(cursor3).toBe("1");
+    }
   });
 
   it("does not retry after a manual removal until a fresh gate result, even if another CI check finishes green", async () => {
