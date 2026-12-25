@@ -23,6 +23,7 @@ import {
   CheckRunner,
   createCycleVerdictMemo,
   DEFAULT_GC_TIMEOUT_MS,
+  INITIAL_FETCH_TIMEOUT_MS,
   selectWaitingRefresh,
   STALE_TEMP_PACK_AGE_MS,
   StateSink,
@@ -1725,6 +1726,50 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(packsBefore).toBeGreaterThan(2);
     expect(packsAfter).toBeLessThan(packsBefore);
     expect(existsSync(join(mirrorDir, "objects", "info", "commit-graph"))).toBe(true);
+  });
+
+  it("gives a fetch into an empty mirror the long initial timeout, and later fetches git's default (2026-12-25)", async () => {
+    setup([1, 2]);
+    const config = cfg("live", { maxBatch: 1 });
+    const fetchTimeouts: (number | undefined)[] = [];
+    const recordingGit = Layer.sync(TrainGit.Service, () => {
+      const real = TrainGit.make(config.mirrorDir);
+      return {
+        ...real,
+        run: (args: readonly string[], opts?: Parameters<typeof real.run>[1]) => {
+          if (args[0] === "fetch") fetchTimeouts.push(opts?.timeoutMs);
+          return real.run(args, opts);
+        },
+      };
+    });
+    const layer = Train.layer.pipe(
+      Layer.provide(Layer.mergeAll(
+        Layer.succeed(TrainConfigService, config),
+        recordingGit,
+        fakeGitHubLayer(() => [pull(1), pull(2)]),
+        passLayer,
+        sinkLayer,
+        allGreenLayer,
+      )),
+    );
+    const [r1, r2] = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const r1 = yield* t.cycle();
+        const before = fetchTimeouts.length;
+        const r2 = yield* t.cycle();
+        return [r1, { ...r2, later: fetchTimeouts.slice(before) }] as const;
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(r1.pushed?.prs).toEqual([1]);
+    // The first cycle's fetch fills the empty mirror.
+    expect(fetchTimeouts[0]).toBe(45 * 60_000);
+    expect(INITIAL_FETCH_TIMEOUT_MS).toBe(45 * 60_000);
+    // Once main is there, fetches are incremental and keep the default.
+    expect(r2.pushed?.prs).toEqual([2]);
+    expect(r2.later.length).toBeGreaterThan(0);
+    expect(r2.later.every((t) => t === undefined)).toBe(true);
   });
 
   it("repairs a damaged mirror when a fetch fails on it, and leaves other fetch failures alone (2026-12-25)", async () => {

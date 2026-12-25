@@ -295,6 +295,13 @@ export const DEFAULT_TEMP_PACK_SWEEP_INTERVAL_MS = 10 * 60_000;
 export const MIDX_REPACK_BATCH_SIZE = "2g";
 const TEMP_PACK_NAME = /^(tmp_|\.tmp-)/;
 /**
+ * Time a fetch into an empty mirror gets: on first start, or after the mirror repair recreated it. That fetch downloads
+ * the whole repository with every open PR's head (tens of GB at about 70 MB/s on 2026-12-25), and git's default
+ * 180 s killed it at 15:27Z and 15:34Z: each try started over, so the train could not recover by itself. A GitHub
+ * App token lasts an hour.
+ */
+export const INITIAL_FETCH_TIMEOUT_MS = 45 * 60_000;
+/**
  * `git fetch` errors that mean the mirror itself is damaged, not GitHub or the network. On 2026-12-25 the disk filled
  * at 02:25Z; after the 12:11Z reboot every fetch failed with "commit … exists in commit-graph but not in the object
  * database", and the train merged nothing until an operator repaired the mirror by hand.
@@ -1088,8 +1095,19 @@ export const layer = Layer.effect(
         }),
       );
 
+    const mirrorHasBase = (): boolean => {
+      if (existsSync(join(cfg.mirrorDir, "refs", "heads", cfg.base))) return true;
+      try {
+        return readFileSync(join(cfg.mirrorDir, "packed-refs"), "utf8").includes(` refs/heads/${cfg.base}\n`);
+      } catch {
+        return false;
+      }
+    };
+
     const fetchMirrorOnce = Effect.fn("Train.fetchMirror")(function* (prs: readonly number[]) {
       const gitEnv = yield* gh.gitEnv();
+      // Read the ref files rather than run git: the fetch runs alongside the verdict, and a git call here shifts timing.
+      const fetchOpts = mirrorHasBase() ? { env: gitEnv } : { env: gitEnv, timeoutMs: INITIAL_FETCH_TIMEOUT_MS };
       // GitHub can list a PR as open and green and still not serve its ref, and git then fails the whole fetch: on
       // 2026-12-15 one such PR (34115) stopped the train for over an hour. Fetch the others; the batch build drops a
       // PR whose head the mirror does not have. git names one missing ref per run, hence the loop.
@@ -1100,7 +1118,7 @@ export const layer = Layer.effect(
           `+refs/heads/${cfg.base}:refs/heads/${cfg.base}`,
           ...wanted.map((n) => `+refs/pull/${n}/head:refs/pull/${n}/head`),
         ];
-        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "origin", ...refspecs], { env: gitEnv }).pipe(
+        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "origin", ...refspecs], fetchOpts).pipe(
           Effect.as(undefined),
           Effect.catchTag("TrainGit.CommandError", (e) => {
             const n = Number(/couldn't find remote ref refs\/pull\/(\d+)\/head/.exec(e.stderr)?.[1]);
@@ -1119,7 +1137,7 @@ export const layer = Layer.effect(
       let mergeWanted = missingHeads;
       while (mergeWanted.length > 0) {
         const refspecs = mergeWanted.map((n) => `+refs/pull/${n}/merge:refs/pull/${n}/merge`);
-        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "origin", ...refspecs], { env: gitEnv }).pipe(
+        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "origin", ...refspecs], fetchOpts).pipe(
           Effect.as(undefined),
           Effect.catchTag("TrainGit.CommandError", (e) => {
             const n = Number(/couldn't find remote ref refs\/pull\/(\d+)\/merge/.exec(e.stderr)?.[1]);
