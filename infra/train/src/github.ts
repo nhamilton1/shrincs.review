@@ -7,6 +7,7 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Random from "effect/Random";
 import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
@@ -108,10 +109,22 @@ const isRateLimitResponse = (status: number, headers: { get(name: string): strin
 const isRetryable5xx = (status: number): boolean =>
   status === 500 || status === 502 || status === 503 || status === 504;
 
+const TRANSIENT_GRAPHQL_MESSAGE_RE = /^Something went wrong while executing your query\b/i;
+
 /**
- * A response the shared retry policy may send again: one of GitHub's transient 5xx, an empty 200 GraphQL body, or a
- * rate limit. Internal to this module: when the policy stops (or the request may not be retried) it becomes a
- * `GitHubHttpError` or `GitHubGraphQLError`.
+ * Transient GraphQL errors inside an HTTP 200 envelope: explicit `INTERNAL` / `SERVICE_UNAVAILABLE` types, or
+ * GitHub's typeless `"Something went wrong while executing your query..."` timeout/backend failures (2026-12-25:
+ * 17:19:40Z, 17:20:49Z, 18:11:55Z, 18:13:49Z aborted merge-train cycles immediately because `e.type` was omitted).
+ */
+const isTransientGraphQLError = (e: { message?: string; type?: string }): boolean =>
+  e.type === "INTERNAL" ||
+  e.type === "SERVICE_UNAVAILABLE" ||
+  (!e.type && typeof e.message === "string" && TRANSIENT_GRAPHQL_MESSAGE_RE.test(e.message));
+
+/**
+ * A response the shared retry policy may send again: one of GitHub's transient 5xx, a transient or empty 200 GraphQL
+ * body, or a rate limit. Internal to this module: when the policy stops (or the request may not be retried) it becomes
+ * a `GitHubHttpError` or `GitHubGraphQLError`.
  */
 class GitHubRetryableResponse extends Schema.TaggedError<GitHubRetryableResponse>()(
   "TrainGitHub.RetryableResponse",
@@ -135,16 +148,32 @@ const asFinalError = <A, E, R>(self: Effect.Effect<A, E | GitHubRetryableRespons
         : (e as Exclude<E, GitHubRetryableResponse>)),
   );
 
-/** At most this many waits after a 5xx or empty 200 GraphQL body, 2 s longer each time (2, 4, 6 s). */
-export const SERVER_ERROR_RETRIES = 3;
+/** At most this many waits after a 5xx or transient/empty 200 GraphQL response. */
+export const SERVER_ERROR_RETRIES = 5;
+/** Base delay for server-error exponential backoff (2, 4, 8, 16, 30 s before ±20% jitter). */
+export const SERVER_ERROR_BASE_DELAY_MS = 2_000;
+/** Cap on each unjittered server-error backoff step so 5 retries span 48–72 s (mean 60 s). */
+export const SERVER_ERROR_MAX_DELAY_MS = 30_000;
 /** At most this many rate-limit waits, each as long as GitHub asks (`rateLimitWaitMs`). */
 export const RATE_LIMIT_RETRIES = 8;
 
 /**
- * The shared retry policy for GitHub requests (GraphQL and idempotent REST): a 5xx or empty 200 GraphQL response is
- * sent again up to 3 times after 2, 4 and 6 s; a rate limit up to 8 times, each after the wait GitHub asked for. The
- * two budgets are separate, as they were in the GraphQL loop this replaces. Anything else (transport errors, other
- * statuses) stops at once. Each wait for a rate limit is counted and reported through `onRateLimit` before the wait.
+ * Exponential backoff for a 1-based server-error retry attempt: `min(30 s, 2 s * 2^(attempt - 1))` with ±20% jitter
+ * (`random` in `[0, 1)`), matching Effect's `Schedule.jittered`. Five retries span 48–72 s (mean 60 s) so a ~60 s
+ * GitHub 502 blip does not abort the cycle (2026-12-25: 16:47:08Z exhausted the old 3-retry / 12 s budget).
+ */
+export function serverErrorBackoffMs(attempt: number, random: number): number {
+  const base = Math.min(SERVER_ERROR_MAX_DELAY_MS, SERVER_ERROR_BASE_DELAY_MS * 2 ** Math.max(0, attempt - 1));
+  const unit = Number.isFinite(random) ? Math.min(1, Math.max(0, random)) : 0.5;
+  return Math.round(base * (0.8 + 0.4 * unit));
+}
+
+/**
+ * The shared retry policy for GitHub requests (GraphQL and idempotent REST): a 5xx or transient/empty 200 GraphQL
+ * response is sent again up to 5 times with capped exponential backoff (2, 4, 8, 16, 30 s, ±20% jitter); a rate limit
+ * up to 8 times, each after the wait GitHub asked for. The two budgets are separate, as they were in the GraphQL loop
+ * this replaces. Anything else (transport errors, other statuses) stops at once. Each wait for a rate limit is counted
+ * and reported through `onRateLimit` before the wait.
  */
 const retryPolicy = (onRateLimit: (event: RateLimitEvent) => Effect.Effect<void>) =>
   Schedule.fromStep(
@@ -156,7 +185,10 @@ const retryPolicy = (onRateLimit: (event: RateLimitEvent) => Effect.Effect<void>
         if (input.kind === "server-error" || input.kind === "empty-graphql") {
           if (serverErrors >= SERVER_ERROR_RETRIES) return Cause.done(serverErrors);
           serverErrors++;
-          return Effect.succeed([serverErrors, Duration.millis(2000 * serverErrors)] as [number, Duration.Duration]);
+          const attempt = serverErrors;
+          return Random.next.pipe(
+            Effect.map((r) => [attempt, Duration.millis(serverErrorBackoffMs(attempt, r))] as [number, Duration.Duration]),
+          );
         }
         if (limited >= RATE_LIMIT_RETRIES) return Cause.done(limited);
         limited++;
@@ -262,7 +294,8 @@ export const layer = (options: GitHubOptions = {}) =>
        * merge-queue Lambda, and two scans at once trip the secondary limit): wait as long as `Retry-After` or
        * `X-RateLimit-Reset` says (at least 30 s, at most 10 minutes) and send the same request again, up to 8 times, so a
        * scan keeps its place instead of starting over. Incident 2026-12-15: without this the daemon restarted its whole
-       * scan every 15 s and spent the limit the Lambda needs. A 5xx is sent again up to 3 times (`retryPolicy`).
+       * scan every 15 s and spent the limit the Lambda needs. A 5xx or transient GraphQL error is sent again up to 5
+       * times (`retryPolicy`).
        */
       const graphql = Effect.fn("TrainGitHub.graphql")(function* <T>(query: string, variables: Record<string, unknown>) {
         let authRetried = false;
@@ -349,7 +382,7 @@ export const layer = (options: GitHubOptions = {}) =>
                 });
               }
               // GitHub's own transient failures inside a 200 envelope get the same budget as a 5xx.
-              if (fatalErrors.every((e) => e.type === "INTERNAL" || e.type === "SERVICE_UNAVAILABLE")) {
+              if (fatalErrors.every(isTransientGraphQLError)) {
                 return yield* new GitHubRetryableResponse({
                   kind: "empty-graphql",
                   status: res.status,
