@@ -163,6 +163,14 @@ describe("API host: private, no public ingress, reached only through a CloudFron
     expect(p).not.toMatch(/web-snapshots\/\*"\][^}]*DeleteObject/);
   });
 
+  it("host role: export GC deletes and lists only data/api/, never the manifest or the train's status", () => {
+    const p = /data "aws_iam_policy_document" "api" \{([\s\S]*?)\n\}/.exec(code(web))?.[1] ?? "";
+    expect(p).toMatch(/sid\s*=\s*"ApiDataExportGc"\s*\n\s*actions\s*=\s*\["s3:DeleteObject"\]\s*\n\s*resources\s*=\s*\["\$\{aws_s3_bucket\.site\.arn\}\/data\/api\/\*\.json"\]/);
+    expect(p).toMatch(/sid\s*=\s*"ApiDataExportList"\s*\n\s*actions\s*=\s*\["s3:ListBucket"\]\s*\n\s*resources\s*=\s*\[aws_s3_bucket\.site\.arn\]\s*\n\s*condition \{\s*test\s*=\s*"StringEquals"\s*variable\s*=\s*"s3:prefix"\s*values\s*=\s*\["data\/api\/"\]/);
+    expect(p).toMatch(/sid\s*=\s*"DenyMergeTrainStatusOverwrite"\s*\n\s*effect\s*=\s*"Deny"\s*\n\s*actions\s*=\s*\["s3:PutObject", "s3:DeleteObject"\]/);
+    expect(p.match(/"s3:DeleteObject"/g)?.length).toBe(3); // WAL, export GC, and the merge-train deny
+  });
+
   it("backups: snapshots expire when their Object Lock ends, not before and not never", () => {
     const lc = block("modules/web-host/main.tf", "aws_s3_bucket_lifecycle_configuration", "backups");
     expect(lc).toMatch(/prefix = "backups\/web-snapshots\/"\s*\}\s*expiration \{\s*days = var\.snapshot_lock_days\s*\}\s*noncurrent_version_expiration \{\s*noncurrent_days = 1/);

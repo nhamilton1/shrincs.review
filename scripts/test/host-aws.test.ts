@@ -11,7 +11,7 @@ import * as Cause from "effect/Cause";
 import { afterAll, describe, expect, it } from "vitest";
 import { bypassProxy, getCredentials, proxyFor, s3ObjectUrl, s3Put, type Fetch } from "../../infra/host/src/aws.ts";
 import { parseEnvFile, parseSecretArns, renderSecretsEnv } from "../../infra/host/src/envfile.ts";
-import { cleanSnapshotTmp, exportAndUpload, fetchSecrets, makeSnapshot, makeSnapshotFile, planUploads, retainUntil, secretsBackoffMs, snapshot, snapshotKey } from "../../infra/host/src/hostctl.ts";
+import { cleanSnapshotTmp, EXPORT_GC_GRACE_MS, EXPORT_GC_MAX_DELETES, exportAndUpload, fetchSecrets, gcExports, planExportGc, makeSnapshot, makeSnapshotFile, planUploads, retainUntil, secretsBackoffMs, snapshot, snapshotKey } from "../../infra/host/src/hostctl.ts";
 import { sign, signingKey } from "../../infra/host/src/sigv4.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "host-aws-test-"));
@@ -339,6 +339,121 @@ describe("hostctl", () => {
     expect((await exportAndUpload(env, f2, write)).uploaded).toBe(1);
     expect(calls2.filter((c) => c.method === "PUT" && c.url.includes(".s3.")).at(-1)!.url).toContain("/data/api-manifest.json");
     expect(readdirSync(join(env.EXPORT_DIR, "api")).length).toBe(3);
+  });
+
+  describe("export GC (2026-12-25: data/api/ held 232 GB of never-deleted exports)", () => {
+    const now = new Date("2026-12-25T03:00:00Z");
+    const ago = (ms: number) => new Date(now.getTime() - ms);
+    const key = (kind: string, c: string) => `data/api/${kind}-${c.repeat(64)}.json`;
+
+    it("deletes only old export files no recent manifest names, oldest first, at most the cap", () => {
+      const listed = [
+        { key: key("leases", "a"), lastModified: ago(5 * 3_600_000) }, // old, unreferenced
+        { key: key("ledger", "b"), lastModified: ago(30 * 86_400_000) }, // old, still named (unchanged kind)
+        { key: key("leases", "c"), lastModified: ago(10 * 60_000) }, // young, unreferenced
+        { key: key("tasks", "d"), lastModified: ago(EXPORT_GC_GRACE_MS) }, // exactly at the grace, unreferenced
+        { key: key("audit", "e"), lastModified: ago(2 * 86_400_000) }, // old, unreferenced, oldest
+        { key: "data/api/merge-train/status.json", lastModified: ago(86_400_000) }, // not an export name
+        { key: "data/api/notes.txt", lastModified: ago(86_400_000) },
+        { key: `data/api/LEASES-${"f".repeat(64)}.json`, lastModified: ago(86_400_000) },
+      ];
+      const keep = new Set([key("ledger", "b")]);
+      expect(planExportGc(listed, keep, now)).toEqual([key("audit", "e"), key("leases", "a"), key("tasks", "d")]);
+      expect(planExportGc(listed, keep, now, EXPORT_GC_GRACE_MS, 2)).toEqual([key("audit", "e"), key("leases", "a")]);
+      expect(planExportGc(listed, keep, now, EXPORT_GC_GRACE_MS, 0)).toEqual([]);
+      expect(EXPORT_GC_GRACE_MS).toBeGreaterThanOrEqual(3_600_000);
+    });
+
+    /** A bucket for exportAndUpload: PUTs store objects, ListObjectsV2 pages them, DeleteObjects removes them. */
+    const bucketAws = (opts: { failDeleteOf?: Set<string>; deleteStatus?: number; pageSize?: number } = {}) => {
+      const { f: base } = fakeAws();
+      const objects = new Map<string, Date>();
+      const deletes: string[][] = [];
+      let clock = new Date("2026-12-24T00:00:00Z");
+      const f: Fetch = async (url, init) => {
+        if (!url.includes(".s3.")) return base(url, init);
+        const u = new URL(url);
+        const ok = (s: string) => ({ status: 200, text: async () => s });
+        if (init.method === "PUT") {
+          const k = decodeURIComponent(u.pathname.slice(1));
+          if (init.headers["if-none-match"] === "*" && objects.has(k)) return { status: 412, text: async () => "PreconditionFailed" };
+          objects.set(k, clock);
+          return ok("");
+        }
+        if (init.method === "GET") {
+          expect(u.searchParams.get("prefix")).toBe("data/api/");
+          expect(u.searchParams.get("delimiter")).toBe("/");
+          const all = [...objects.keys()].filter((k) => k.startsWith("data/api/") && !k.slice(9).includes("/")).sort();
+          const start = Number(u.searchParams.get("continuation-token") ?? 0), size = opts.pageSize ?? 1000;
+          const page = all.slice(start, start + size), more = start + size < all.length;
+          return ok(`<ListBucketResult>${page.map((k) => `<Contents><Key>${k}</Key><LastModified>${objects.get(k)!.toISOString()}</LastModified></Contents>`).join("")}<IsTruncated>${more}</IsTruncated>${more ? `<NextContinuationToken>${start + size}</NextContinuationToken>` : ""}</ListBucketResult>`);
+        }
+        if (init.method === "POST" && u.searchParams.has("delete")) {
+          expect(init.headers["content-md5"]).toBeTruthy();
+          if (opts.deleteStatus) return { status: opts.deleteStatus, text: async () => "AccessDenied" };
+          const ks = [...String(new TextDecoder().decode(init.body as Uint8Array)).matchAll(/<Key>(.*?)<\/Key>/g)].map((m) => m[1]!);
+          deletes.push(ks);
+          const errs = ks.filter((k) => opts.failDeleteOf?.has(k));
+          for (const k of ks) if (!errs.includes(k)) objects.delete(k);
+          return ok(`<DeleteResult>${errs.map((k) => `<Error><Key>${k}</Key><Code>InternalError</Code></Error>`).join("")}</DeleteResult>`);
+        }
+        return { status: 400, text: async () => "" };
+      };
+      return { f, objects, deletes, setClock: (d: Date) => { clock = d; } };
+    };
+
+    it("after publishing, keeps the current and previous manifests' files and removes older unreferenced ones", async () => {
+      const env = { AWS_REGION: "us-east-1", SITE_BUCKET: "shrincs-review-site-123", EXPORT_DIR: join(tmp, "gc") };
+      const b = bucketAws({ pageSize: 2 });
+      b.objects.set("data/api/merge-train/status.json", new Date("2026-01-01T00:00:00Z"));
+      const write = writing(["audit", "status"]);
+      const t0 = new Date("2026-12-24T00:00:00Z"), at = (min: number) => new Date(t0.getTime() + min * 60_000);
+      const status = () => [...b.objects.keys()].filter((k) => k.startsWith("data/api/status-")).sort();
+      // Run 1: no record of an earlier manifest, so it only records.
+      expect((await exportAndUpload(env, b.f, write, () => at(0))).gc).toMatch(/skipped/);
+      const s1 = status();
+      b.setClock(at(15));
+      expect((await exportAndUpload(env, b.f, write, () => at(15))).gc).toEqual({ deleted: 0, failed: 0 });
+      b.setClock(at(30));
+      // Run 3 at 30 min: s1 is named by neither manifest now but is younger than the grace, so it stays.
+      expect((await exportAndUpload(env, b.f, write, () => at(30))).gc).toEqual({ deleted: 0, failed: 0 });
+      expect(status()).toHaveLength(3);
+      b.setClock(at(90));
+      // Run 4 at 90 min: s1 and s2 are over an hour old and unnamed; s3 (previous) and s4 (current) stay.
+      const s2s3 = status().filter((k) => !s1.includes(k));
+      expect((await exportAndUpload(env, b.f, write, () => at(90))).gc).toEqual({ deleted: 2, failed: 0 });
+      expect(status()).not.toContain(s1[0]);
+      expect(status()).toHaveLength(2);
+      expect(status().filter((k) => s2s3.includes(k))).toHaveLength(1);
+      // The audit file (unchanged, written at minute 0) is still named, so it stays however old it gets.
+      expect([...b.objects.keys()].some((k) => k.startsWith("data/api/audit-"))).toBe(true);
+      expect(b.objects.has("data/api/merge-train/status.json")).toBe(true);
+      expect(b.objects.has("data/api-manifest.json")).toBe(true);
+    });
+
+    it("batches deletes by 1000, caps them per run, and leaves state retryable when S3 refuses some or all", async () => {
+      const now2 = new Date("2026-12-25T00:00:00Z");
+      const many = Array.from({ length: 2_500 }, (_, i) => `data/api/leases-${i.toString(16).padStart(64, "0")}.json`);
+      const b = bucketAws({ failDeleteOf: new Set([many[3]!]) });
+      for (const k of many) b.objects.set(k, new Date("2026-12-20T00:00:00Z"));
+      const a = { fetch: b.f, region: "us-east-1", credentials: { accessKeyId: "A", secretAccessKey: "S" } };
+      expect(await gcExports(a, "shrincs-review-site-123", new Set(), now2)).toEqual({ deleted: EXPORT_GC_MAX_DELETES - 1, failed: 1 });
+      expect(b.deletes.map((d) => d.length)).toEqual([1000, 1000]);
+      expect(b.objects.has(many[3]!)).toBe(true);
+      expect(await gcExports(a, "shrincs-review-site-123", new Set(), now2)).toEqual({ deleted: 500, failed: 1 });
+      expect([...b.objects.keys()]).toEqual([many[3]]);
+
+      // A refused DeleteObjects (e.g. before the IAM change is applied) is reported, and the export still succeeds.
+      const env = { AWS_REGION: "us-east-1", SITE_BUCKET: "shrincs-review-site-123", EXPORT_DIR: join(tmp, "gc-denied") };
+      const denied = bucketAws({ deleteStatus: 403 });
+      const write = writing(["status"]);
+      await exportAndUpload(env, denied.f, write, () => now2);
+      denied.objects.set(`data/api/tasks-${"9".repeat(64)}.json`, new Date("2026-12-01T00:00:00Z"));
+      const r = await exportAndUpload(env, denied.f, write, () => now2);
+      expect(r.gc).toMatch(/^failed: s3 DeleteObjects .*HTTP 403/);
+      expect(r.uploaded).toBe(1);
+      expect(denied.objects.has(`data/api/tasks-${"9".repeat(64)}.json`)).toBe(true);
+    });
   });
 
   it("uploads nothing when the API could not write the export, or when the manifest names another kind of file", async () => {

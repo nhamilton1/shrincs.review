@@ -14,7 +14,7 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createZstdCompress } from "node:zlib";
 import * as Effect from "effect/Effect";
-import { getCredentials, getSecretValue, proxyFor, realFetch, s3ObjectUrl, s3Put, type AwsCtx, type Fetch, type PutOptions } from "./aws.ts";
+import { getCredentials, getSecretValue, proxyFor, realFetch, s3DeleteBatch, s3ListDirect, s3ObjectUrl, s3Put, type AwsCtx, type Fetch, type PutOptions, type S3Listed } from "./aws.ts";
 import { REQUIRED_SECRETS, parseSecretArns, renderSecretsEnv } from "./envfile.ts";
 import { sign } from "./sigv4.ts";
 
@@ -325,7 +325,49 @@ function writeJsonAtomic(path: string, value: unknown): void {
   }
 }
 
-export async function exportAndUpload(env: Env, f: Fetch, write: WriteExport = runExport): Promise<{ uploaded: number; manifest: string }> {
+// ---- export garbage collection -------------------------------------------------------------------------
+// Content-addressed exports were never deleted: on 2026-12-25 data/api/ held 10,552 objects / 232 GB, growing about
+// 40 GB/day (leases-* alone about 300 MB per 15-minute export). An age-only lifecycle rule is unsafe because an unchanged
+// kind keeps its old LastModified while the manifest still names it, so the host deletes what no manifest names.
+
+/** Only names the export itself writes; delimiter `/` keeps data/api/merge-train/ (the train's status) out of the listing. */
+const EXPORT_KEY = /^data\/api\/[a-z-]+-[0-9a-f]{64}\.json$/;
+/** The manifest is cached 60 s and checked every 15 min; an hour covers clients and edges still holding an older one. */
+export const EXPORT_GC_GRACE_MS = 3_600_000;
+/** Two DeleteObjects batches per 15-minute run: the 2026-12-25 backlog (about 10.5k keys) clears in about 1.5 h. */
+export const EXPORT_GC_MAX_DELETES = 2_000;
+
+/**
+ * Keys to delete: export files that neither the manifest just published nor the one published before it name,
+ * and that were last written more than `graceMs` ago. At most `max` keys, oldest first.
+ */
+export function planExportGc(listed: S3Listed[], keep: Set<string>, now: Date, graceMs = EXPORT_GC_GRACE_MS, max = EXPORT_GC_MAX_DELETES): string[] {
+  return listed
+    .filter((o) => EXPORT_KEY.test(o.key) && !keep.has(o.key) && now.getTime() - o.lastModified.getTime() >= graceMs)
+    .sort((x, y) => x.lastModified.getTime() - y.lastModified.getTime() || (x.key < y.key ? -1 : 1))
+    .slice(0, Math.max(0, max))
+    .map((o) => o.key);
+}
+
+/** Deletes unreferenced exports in batches of 1000. Nothing is recorded locally, so a failed run is simply retried next time. */
+export async function gcExports(a: AwsCtx, bucket: string, keep: Set<string>, now: Date): Promise<{ deleted: number; failed: number }> {
+  const doomed = planExportGc(await s3ListDirect(a, bucket, "data/api/"), keep, now);
+  let deleted = 0, failed = 0;
+  for (let i = 0; i < doomed.length; i += 1000) {
+    const batch = doomed.slice(i, i + 1000);
+    const errors = await s3DeleteBatch(a, bucket, batch);
+    failed += errors.length;
+    deleted += batch.length - errors.length;
+  }
+  return { deleted, failed };
+}
+
+export async function exportAndUpload(
+  env: Env,
+  f: Fetch,
+  write: WriteExport = runExport,
+  now: () => Date = () => new Date(),
+): Promise<{ uploaded: number; manifest: string; gc: { deleted: number; failed: number } | string }> {
   const dir = env.EXPORT_DIR ?? "/var/lib/shrincs/export";
   const bucket = req(env, "SITE_BUCKET");
   write(env, dir);
@@ -375,7 +417,22 @@ export async function exportAndUpload(env: Env, f: Fetch, write: WriteExport = r
   const keep = new Set(files.map((x) => x.path));
   for (const n of readdirSync(join(dir, "api"))) if (!keep.has(`api/${n}`)) rmSync(join(dir, "api", n), { force: true });
   writeJsonAtomic(statePath, [...uploaded].filter((p) => keep.has(p)).sort());
-  return { uploaded: todo.length, manifest: `s3://${bucket}/data/api-manifest.json` };
+  // Remember what each published manifest named: the previous one stays live for clients mid-fetch. Without a record
+  // (first run, or a lost export dir) only record, so nothing an unknown earlier manifest named is deleted.
+  const publishedPath = join(dir, ".published.json");
+  const previous = existsSync(publishedPath) ? (JSON.parse(readFileSync(publishedPath, "utf8")) as string[]) : undefined;
+  writeJsonAtomic(publishedPath, [...keep].sort());
+  let gc: { deleted: number; failed: number } | string = "skipped (no previous manifest recorded)";
+  if (previous) {
+    const live = new Set([...keep, ...previous].map((p) => `data/${p}`));
+    // The export is already published; a GC failure (e.g. the role lacks the delete right yet) must not fail the unit.
+    try {
+      gc = await gcExports(a, bucket, live, now());
+    } catch (err) {
+      gc = `failed: ${(err as Error).message}`;
+    }
+  }
+  return { uploaded: todo.length, manifest: `s3://${bucket}/data/api-manifest.json`, gc };
 }
 
 // ---- CLI -----------------------------------------------------------------------------------------------
@@ -397,7 +454,8 @@ export async function main(argv: string[], env: Env = process.env): Promise<void
       return;
     case "export": {
       const r = await exportAndUpload(env, f);
-      console.log(`export: ${r.uploaded} new files, manifest ${r.manifest}`);
+      const gc = typeof r.gc === "string" ? r.gc : `${r.gc.deleted} deleted, ${r.gc.failed} failed`;
+      console.log(`export: ${r.uploaded} new files, manifest ${r.manifest}, gc ${gc}`);
       return;
     }
     default:

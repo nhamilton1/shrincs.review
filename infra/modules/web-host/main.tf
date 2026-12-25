@@ -1633,11 +1633,28 @@ data "aws_iam_policy_document" "api" {
     actions   = ["s3:PutObject"]
     resources = ["${aws_s3_bucket.site.arn}/data/api/*.json", "${aws_s3_bucket.site.arn}/data/api-manifest.json"]
   }
-  # Keep the API host's `data/api/*.json` wildcard out of the merge-train's status prefix.
+  # Export GC (hostctl gcExports): delete content-addressed exports no recent manifest names. On 2026-12-25 nothing
+  # deleted them and data/api/ held 232 GB, growing about 40 GB/day. The listing only covers the data/api/ "folder".
+  statement {
+    sid       = "ApiDataExportGc"
+    actions   = ["s3:DeleteObject"]
+    resources = ["${aws_s3_bucket.site.arn}/data/api/*.json"]
+  }
+  statement {
+    sid       = "ApiDataExportList"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.site.arn]
+    condition {
+      test     = "StringEquals"
+      variable = "s3:prefix"
+      values   = ["data/api/"]
+    }
+  }
+  # Keep the API host's `data/api/*.json` wildcards out of the merge-train's status prefix.
   statement {
     sid       = "DenyMergeTrainStatusOverwrite"
     effect    = "Deny"
-    actions   = ["s3:PutObject"]
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
     resources = ["${aws_s3_bucket.site.arn}/data/api/merge-train/*"]
   }
   statement {

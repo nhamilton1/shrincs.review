@@ -65,7 +65,7 @@ that fails goes back to the release before by itself. By hand: `sudo shrincs-rel
 | `shrincs-api.service` | `bin/shrincs-api` on `0.0.0.0:$API_PORT`. `ExecStartPre` = `hostctl fetch-secrets` writes `/run/shrincs/api-secrets.env` (tmpfs, 0600, removed once the service has started). Hardened: `NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, `ReadWritePaths=/var/lib/shrincs` only, empty capability set, `MemoryMax=24G`, `Restart=always` |
 | `litestream.service` | `litestream-writer replicate`, 60 s sync to `s3://$BACKUP_BUCKET/backups/web-wal/` (`max-checkpoint-page-count: 0` selects `PASSIVE`). Only the sequence write after a passive checkpoint retries SQLite busy, with 25 ms backoff and a 40 s context deadline. A persistent lock remains an error. |
 | `shrincs-snapshot.timer/.service` | every 15 min: `VACUUM INTO` + `integrity_check` + zstd → `s3://$BACKUP_BUCKET/backups/web-snapshots/YYYY/MM/DD/api-<ts>.sqlite.zst` with a 30-day Governance Object Lock, `If-None-Match: *`; hardened with `MemoryMax=12G`, `TimeoutStartSec=2400` |
-| `shrincs-export.timer/.service` | every 15 min (offset 7 min): `shrincs-api ctl export` writes the files (streaming audit and ledger rows to disk), `hostctl export` sends them → `s3://$SITE_BUCKET/data/api/<kind>-<sha256>.json` (immutable), then `data/api-manifest.json` last; hardened with `MemoryMax=8G`, `TimeoutStartSec=600` |
+| `shrincs-export.timer/.service` | every 15 min (offset 7 min): `shrincs-api ctl export` writes the files (streaming audit and ledger rows to disk), `hostctl export` sends them → `s3://$SITE_BUCKET/data/api/<kind>-<sha256>.json` (immutable), then `data/api-manifest.json` last, then deletes up to 2,000 `data/api/` exports that neither that manifest nor the one before it names and that are over 1 h old (the bucket is versioned: noncurrent versions expire after `site_noncurrent_retention_days`); hardened with `MemoryMax=8G`, `TimeoutStartSec=600` |
 
 Uploads from the host: `app/hostctl.js` is a small Bun program with a hand-written SigV4 signer (tested against the
 AWS published vectors) and `fetch`; credentials come from the instance role over IMDSv2. No AWS CLI or SDK is
@@ -105,7 +105,7 @@ Plain `KEY=VALUE` lines, no quotes, no secret values (install.sh refuses the fou
 
 - `secretsmanager:GetSecretValue` on exactly the ARNs in `SECRET_ARNS` (+ `kms:Decrypt` via Secrets Manager if a CMK is used), reached through the proxy: allow-list `secretsmanager.<region>.amazonaws.com`.
 - S3 `PutObject` (+ `PutObjectRetention`) on `backups/web-snapshots/*`; Litestream also needs `GetObject`, `DeleteObject` on `backups/web-wal/*` and `ListBucket` with prefix `backups/web-wal/`.
-- S3 `PutObject` on `data/api/*` **and** `data/api-manifest.json` in the site bucket (the manifest sits next to `data/content-manifest.json`, 03 §2.3 A).
+- S3 `PutObject` on `data/api/*` **and** `data/api-manifest.json` in the site bucket (the manifest sits next to `data/content-manifest.json`, 03 §2.3 A), plus `DeleteObject` on `data/api/*.json` and `ListBucket` with prefix `data/api/` for the export GC (never `data/api/merge-train/*`).
 - Ingress: `API_PORT`/tcp from the CloudFront VPC origin only. Egress: the proxy port, the S3 prefix list, IMDS.
 - cloud-init: fetch the tarball and `.sha256` (e.g. from the backups/releases bucket via the gateway endpoint), `sha256sum -c`, write `api.env`, run `install.sh`.
 
