@@ -1217,6 +1217,9 @@ export interface MergeResultOptions {
   sleep?: Sleep;
 }
 
+/** Default waits before the first re-reads of a pending test merge; later waits are 3 s. */
+const DEFAULT_MERGE_RESULT_DELAYS_MS: readonly number[] = [1000, 2000];
+
 /** Thrown when GitHub has no current test merge yet. The invocation fails, so Lambda retries it; nothing is posted. */
 export class MergeResultPendingError extends Error {
   constructor(readonly pr: number) {
@@ -1232,8 +1235,13 @@ export const resolveMergeResultEffect = Effect.fn("hygiene.resolveMergeResult")(
   headSha: string,
   o: MergeResultOptions = {},
 ): Effect.fn.Return<MergeResult, unknown> {
-  const attempts = Math.ceil(o.attempts ?? 8);
+  const attempts = Math.ceil(o.attempts ?? 9);
   if (!(attempts > 0)) return yield* Effect.fail(new MergeResultPendingError(number));
+  // GitHub usually has the test merge within a second or two, so the default waits ramp 1 s, 2 s, then 3 s (21 s over
+  // 9 reads, as the flat 3 s over 8 reads did) instead of always sleeping 3 s. An explicit delayMs stays flat.
+  const delays = o.delayMs === undefined ? DEFAULT_MERGE_RESULT_DELAYS_MS : [];
+  const flatDelayMs = o.delayMs ?? 3000;
+  let waits = 0;
   const read = Effect.gen(function* (): Effect.gen.Return<MergeResult | undefined, unknown> {
     const p = yield* port(() => gh.getPr(number));
     if (p.state !== "open") return { state: "closed" };
@@ -1247,7 +1255,7 @@ export const resolveMergeResultEffect = Effect.fn("hygiene.resolveMergeResult")(
   });
   const poll = Schedule.recurs(attempts - 1).pipe(
     Schedule.while(({ input }) => input === undefined),
-    Schedule.tap(() => retryDelay(o.delayMs ?? 3000, o.sleep)),
+    Schedule.tap(() => retryDelay(delays[waits++] ?? flatDelayMs, o.sleep)),
   );
   const result = yield* Effect.repeat(read, { schedule: poll });
   if (!result) return yield* Effect.fail(new MergeResultPendingError(number));
