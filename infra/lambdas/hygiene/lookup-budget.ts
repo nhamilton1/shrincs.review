@@ -14,12 +14,13 @@ export function lookupDeadline(nowMs: number, budgetMs: number = HYGIENE_API_LOO
   return () => deadlineAt;
 }
 
-/** Separate absolute epoch-millisecond write deadline: the lookup budget plus a reserved write budget after it. */
-export function writeDeadline(
-  nowMs: number,
-  lookupBudgetMs: number = HYGIENE_API_LOOKUP_BUDGET_MS,
-  writeBudgetMs: number = HYGIENE_API_WRITE_BUDGET_MS,
-): () => number {
-  const deadlineAt = nowMs + lookupBudgetMs + writeBudgetMs;
-  return () => deadlineAt;
+/**
+ * Write deadline that starts at the first write, not at the start of the evaluation. Writes (`pr.opened`,
+ * `pr.synchronized`, `pr.checks`) come after the tree evaluation, and a cold base-archive load blocks the event loop
+ * for 100-400 s; a deadline counted from the start had expired by then, so slow runs dropped their writes, including
+ * failing `pr.checks` that nothing replays.
+ */
+export function writeDeadline(writeBudgetMs: number = HYGIENE_API_WRITE_BUDGET_MS, now: () => number = Date.now): () => number {
+  let deadlineAt: number | undefined;
+  return () => (deadlineAt ??= now() + writeBudgetMs);
 }

@@ -422,13 +422,16 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
     && unreservedRecordIds(files, contents, new Set()).length > 0;
   const filesIncomplete = pr.changed_files === undefined || files.length < pr.changed_files;
   const overlayPaths = [...new Set(files.flatMap((f) => (f.previous ? [f.path, f.previous] : [f.path])))];
-  const [lease, held, tree] = yield* Effect.all([
+  // Task API lookups finish before the tree validation starts: a cold base-archive load builds its snapshot
+  // synchronously (adapters.ts ensurePrepared) and blocks the event loop for 100-400 s, so lookups run beside it hit
+  // their per-attempt timeouts and became lease-unverified waits that the reconciler re-runs.
+  const [lease, held] = yield* Effect.all([
     verify(deps, pr, contents),
     needsHolderIds
       ? Effect.result(port(() => deps.api.heldIds!(pr.author_id)))
       : Effect.succeed(undefined),
-    Effect.result(port(() => deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers, { overlayPaths, filesIncomplete }))),
-  ], { concurrency: 3 });
+  ], { concurrency: 2 });
+  const tree = yield* Effect.result(port(() => deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers, { overlayPaths, filesIncomplete })));
   if (Result.isFailure(tree)) return yield* Effect.fail(tree.failure);
   const treeIssues = tree.success;
   let holderReservedIds: string[] | undefined;

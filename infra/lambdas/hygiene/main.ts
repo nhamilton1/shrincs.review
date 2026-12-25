@@ -181,8 +181,8 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
   const timedSleep = (ms: number) => (times ? times.time("sleep", () => innerSleep(ms)) : innerSleep(ms));
   const lookupBudgetMs = ports.lookupBudgetMs ?? HYGIENE_API_LOOKUP_BUDGET_MS;
   const writeBudgetMs = ports.writeBudgetMs ?? HYGIENE_API_WRITE_BUDGET_MS;
-  // One lookup deadline per evaluation, plus a separate write client whose deadline reserves time after lookups so
-  // a recovered API can still receive pr.opened/sync/checks once the lookup budget is spent.
+  // One lookup deadline per evaluation, plus a separate write client whose budget starts at its first write, so the
+  // writes after a long base-archive load still get their full budget.
   const createTaskApiClients = () => {
     const startedAt = Date.now();
     const common = {
@@ -193,7 +193,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
     };
     return {
       lookupApi: new TaskApiClient({ ...common, deadline: lookupDeadline(startedAt, lookupBudgetMs) }),
-      writeApi: new TaskApiClient({ ...common, deadline: writeDeadline(startedAt, lookupBudgetMs, writeBudgetMs) }),
+      writeApi: new TaskApiClient({ ...common, deadline: writeDeadline(writeBudgetMs) }),
     };
   };
   const trustedLoader = new TrustedConfigLoader(cfg.DEFAULT_BRANCH ?? "main", 5 * 60_000, Date.now, ports.scratchDir);

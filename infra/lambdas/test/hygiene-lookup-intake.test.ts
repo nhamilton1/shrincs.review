@@ -21,11 +21,15 @@ const event = (kind = "pull_request.opened") => ({
 }) as unknown as NormalizedEvent;
 
 describe("hygiene lookup and write budgets", () => {
-  it("reserves a separate write deadline after the lookup budget", () => {
+  it("starts the write deadline at the first write, not at the start of the evaluation", () => {
     expect(HYGIENE_API_WRITE_BUDGET_MS).toBeGreaterThan(0);
     expect(lookupDeadline(1_000, HYGIENE_API_LOOKUP_BUDGET_MS)()).toBe(1_000 + HYGIENE_API_LOOKUP_BUDGET_MS);
-    expect(writeDeadline(1_000, 90_000, 60_000)()).toBe(151_000);
-    expect(writeDeadline(1_000)()).toBeGreaterThan(lookupDeadline(1_000)());
+    let clock = 1_000;
+    const write = writeDeadline(60_000, () => clock);
+    clock = 400_000; // a 400 s base-archive load before the first write
+    expect(write()).toBe(460_000);
+    clock = 450_000;
+    expect(write()).toBe(460_000);
   });
 
   it("stops TaskApiClient retries at the lookup deadline without another dispatch or full backoff", async () => {
