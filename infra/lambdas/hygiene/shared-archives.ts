@@ -9,7 +9,7 @@
 // uploads what it downloaded from GitHub for that SHA and unpacked without error. It is read with the same tar limits.
 // A copy is never replaced: the upload is a single PUT with `If-None-Match: *`, and the bucket policy refuses any
 // PutObject without it, so an instance that went wrong cannot overwrite the copy the others read.
-import { closeSync, openSync, readFileSync, writeSync } from "node:fs";
+import { closeSync, createReadStream, openSync, statSync, writeSync } from "node:fs";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type { S3ObjectStoreEffect } from "../lib/aws/s3.ts";
@@ -60,9 +60,14 @@ export function s3SharedArchives(store: Store, bucket: string, wait = { waitMs: 
       Effect.gen(function* () {
         const key = sharedArchiveKey(sha);
         // One PUT (the compressed limit is 1 GiB, under S3's 5 GB): instances that missed together all try, the first wins.
-        const body = yield* Effect.try({ try: () => readFileSync(file), catch: (e) => e });
-        const stored = yield* store.putIfAbsentEffect(bucket, key, body, { contentType: "application/gzip" });
-        return stored ? ("stored" as const) : ("present" as const);
+        // Streamed from the file: reading the ~442 MB tarball into one Buffer added that much to a heap already at the
+        // 10 GB limit (2026-12-24/25: 41 Runtime.OutOfMemory in 6 h).
+        const contentLength = yield* Effect.try({ try: () => statSync(file).size, catch: (e) => e });
+        return yield* Effect.acquireUseRelease(
+          Effect.sync(() => createReadStream(file)),
+          (body) => store.putIfAbsentEffect(bucket, key, body, { contentType: "application/gzip", contentLength }),
+          (body) => Effect.sync(() => body.destroy()),
+        ).pipe(Effect.map((stored) => (stored ? ("stored" as const) : ("present" as const))));
       }),
   };
 }

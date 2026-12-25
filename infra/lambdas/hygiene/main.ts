@@ -754,7 +754,9 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
                 catch: (e) => e,
               })),
             );
-        log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, github_calls: gh.used, step_ms: steps.report(), record_cache: { ...treeValidation.records.stats }, rate_limit: gh.rateLimit, calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
+        // rss_mb: the process's resident memory at the end of the run, to see how close a warm instance is to its 10 GB
+        // (41 Runtime.OutOfMemory in 6 h on 2026-12-24/25, which leave no log line of their own).
+        log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, github_calls: gh.used, step_ms: steps.report(), rss_mb: Math.round(process.memoryUsage.rss() / 2 ** 20), record_cache: { ...treeValidation.records.stats }, rate_limit: gh.rateLimit, calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
         return res;
       }).pipe(
         Effect.catch((raw): Effect.Effect<HygieneResult, unknown> => {

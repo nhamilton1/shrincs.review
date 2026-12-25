@@ -510,6 +510,39 @@ describe("validateMergeTreeEffect base-tree overlay", () => {
     expect(existsSync(staleBase)).toBe(false);
     expect(existsSync(keepBase)).toBe(true);
   });
+
+  it("BaseArchiveCache releases the previous base before a full reload builds the next one", async () => {
+    // Holding the old base until the new one was built kept two full trees live: 41 OOMs at 10 GB in 6 h (2026-12-24/25).
+    const scratch = makeScratch();
+    const cache = new BaseArchiveCache();
+    const seen: { sha: string; cached: string | undefined; current: boolean; oldRootExists: boolean }[] = [];
+    const roots: string[] = [];
+    const fakeTrees = {
+      loadBaseCheckoutEffect: (sha: string) => Effect.sync(() => {
+        seen.push({ sha, cached: cache.sha, current: cache.current() !== undefined, oldRootExists: roots.some((r) => existsSync(r)) });
+        const root = join(scratch, `base-${sha.slice(0, 4)}`);
+        mkdirSync(root, { recursive: true });
+        roots.push(root);
+        return new ArchiveCheckout(root);
+      }),
+    } as unknown as HeadTrees;
+    try {
+      await Effect.runPromise(cache.loadEffect(fakeTrees, BASE));
+      expect(cache.sha).toBe(BASE);
+      await Effect.runPromise(cache.loadEffect(fakeTrees, MAIN));
+      expect(seen).toEqual([
+        { sha: BASE, cached: undefined, current: false, oldRootExists: false },
+        { sha: MAIN, cached: undefined, current: false, oldRootExists: false },
+      ]);
+      expect(cache.sha).toBe(MAIN);
+      expect(cache.activeRoot).toBe(roots[1]);
+      // A repeat load of the warm SHA is still a hit and builds nothing.
+      await Effect.runPromise(cache.loadEffect(fakeTrees, MAIN));
+      expect(seen).toHaveLength(2);
+    } finally {
+      cache.close();
+    }
+  });
 });
 
 // ---------------------------------------------------------------- main.ts transient errors and early skips

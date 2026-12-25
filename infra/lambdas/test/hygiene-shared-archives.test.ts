@@ -2,6 +2,7 @@
 // the whole 442 MB archive from GitHub again. The first instance now uploads it and the others read that copy.
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { Readable } from "node:stream";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import * as Effect from "effect/Effect";
@@ -199,17 +200,24 @@ describe("s3SharedArchives", () => {
     const objects = new Map<string, Buffer>();
     const store = {
       getStreamEffect: vi.fn((_b: string, key: string) => Effect.succeed(key.endsWith(`${BASE}.tar.gz`) ? { body: stream(src) } : undefined)),
-      putIfAbsentEffect: vi.fn((_b: string, key: string, body: Buffer) =>
-        Effect.sync(() => {
+      putIfAbsentEffect: vi.fn((_b: string, key: string, body: string | Buffer | Readable, _opts?: { contentType?: string; contentLength?: number }) =>
+        Effect.promise(async () => {
+          const bytes = typeof body === "string" || Buffer.isBuffer(body) ? Buffer.from(body) : Buffer.concat(await body.toArray());
           if (objects.has(key)) return false;
-          objects.set(key, body);
+          objects.set(key, bytes);
           return true;
         })),
     };
     const archives = s3SharedArchives(store as never, "bucket");
     expect(await Effect.runPromise(archives.put(BASE, file))).toBe("stored");
     expect(objects.get(`archives/${BASE}.tar.gz`)).toEqual(src);
-    expect(store.putIfAbsentEffect).toHaveBeenCalledWith("bucket", `archives/${BASE}.tar.gz`, src, { contentType: "application/gzip" });
+    // The archive is streamed from the file with its length, never read into one Buffer: at ~442 MB that pushed a heap
+    // already at hygiene's 10 GB limit over it (2026-12-24/25).
+    const [, putKey, putBody, putOpts] = store.putIfAbsentEffect.mock.calls[0]!;
+    expect(putKey).toBe(`archives/${BASE}.tar.gz`);
+    expect(putBody).toBeInstanceOf(Readable);
+    expect(putOpts).toEqual({ contentType: "application/gzip", contentLength: src.length });
+    expect((putBody as Readable).destroyed).toBe(true);
     // A claim is a conditional put in a two-minute window: the first instance gets it, the others wait.
     expect(await Effect.runPromise(archives.claim(BASE))).toBe(true);
     expect(await Effect.runPromise(archives.claim(BASE))).toBe(false);

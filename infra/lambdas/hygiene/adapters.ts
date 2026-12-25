@@ -976,7 +976,7 @@ export class BaseArchiveCache {
         if (opts.policy) this.ensurePrepared(exact, opts);
         return this.view(exact);
       }
-      const previous = this.entry;
+      let previous = this.entry;
       if (gh && previous && previous.checkout.source) {
         if (opts.policy) this.ensurePrepared(previous, opts);
         const advanced = await Effect.runPromise(advanceBaseCheckoutEffect(gh, previous.sha, previous.checkout, sha, {
@@ -1047,6 +1047,14 @@ export class BaseArchiveCache {
         }
         if (this.closed) return this.view(previous);
       }
+      // Full reload: let go of the old base (checkout, snapshot and index) before building the new one. Holding it
+      // until the new one was ready kept two full trees live at peak; on 2026-12-24/25 hygiene (10 GB) hit
+      // 41 Runtime.OutOfMemory in 6 h, p50 max memory 10,218 MB. If this load fails, the next one starts cold.
+      if (previous) {
+        this.entry = undefined;
+        rmSync(previous.checkout.root, { recursive: true, force: true });
+        previous = undefined;
+      }
       const checkout = await Effect.runPromise(trees.loadBaseCheckoutEffect(sha));
       if (!checkout.source || this.closed) {
         rmSync(checkout.root, { recursive: true, force: true });
@@ -1065,7 +1073,6 @@ export class BaseArchiveCache {
         return { checkout: entry.checkout, snapshot: entry.snapshot, baseIndex: entry.baseIndex };
       }
       this.entry = entry;
-      if (previous && previous.checkout !== checkout) rmSync(previous.checkout.root, { recursive: true, force: true });
       return this.view(entry);
     });
   }
