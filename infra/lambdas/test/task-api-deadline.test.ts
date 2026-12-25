@@ -62,7 +62,8 @@ describe("TaskApiClient shared lookup deadline", () => {
   });
 
   it("keeps the hygiene lookup budget well below the 300 s Lambda timeout and shares one deadline", () => {
-    expect(HYGIENE_API_LOOKUP_BUDGET_MS).toBeGreaterThan(40_000);
+    // Must still cover the lease lookup's retry waits (2 + 5 + 10 s) against a healthy API.
+    expect(HYGIENE_API_LOOKUP_BUDGET_MS).toBeGreaterThan(20_000);
     expect(HYGIENE_API_LOOKUP_BUDGET_MS).toBeLessThan(150_000);
     const deadline = lookupDeadline(1_000, 50);
     expect(deadline()).toBe(1_050);
