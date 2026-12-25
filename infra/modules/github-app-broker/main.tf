@@ -630,6 +630,8 @@ resource "aws_iam_role_policy" "hygiene" {
         # A missing copy answers 404 (not 403) only with ListBucket, and a prefix condition does not apply to GetObject or
         # HeadObject. The bucket holds nothing else.
         { Sid = "BaseArchivesList", Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.base_archives.arn },
+        # Lambda sends the async on-failure record with the function's own role.
+        { Sid = "AsyncFailureDlq", Effect = "Allow", Action = "sqs:SendMessage", Resource = aws_sqs_queue.async_failures["hygiene"].arn },
       ],
       var.verify_merge_group_ci ? [{ Sid = "QueueCiAttempts", Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.audit.arn}/queue-ci/*" }] : [],
     )
@@ -647,7 +649,8 @@ resource "aws_iam_role_policy" "merge_queue" {
       { Sid = "GroupGateViaHygiene", Effect = "Allow", Action = "lambda:InvokeFunction", Resource = aws_lambda_function.fn["hygiene"].arn },
       { Sid = "ScanCursor", Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.audit.arn}/merge-queue/*" },
       { Sid = "ScanCursorList", Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.audit.arn, Condition = { StringLike = { "s3:prefix" = ["merge-queue/*"] } } },
-      { Sid = "Logs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.fn["merge-queue"].arn}:*" }
+      { Sid = "Logs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.fn["merge-queue"].arn}:*" },
+      { Sid = "AsyncFailureDlq", Effect = "Allow", Action = "sqs:SendMessage", Resource = aws_sqs_queue.async_failures["merge-queue"].arn }
     ]
   })
 }
@@ -849,10 +852,31 @@ resource "aws_lambda_function_event_invoke_config" "reconciler" {
 
 # These functions acknowledge transient/superseded work cleanly or recover on the next scheduled run
 # (reconciler, sweeper); their large async retries would only amplify error storms.
+# Retries stay 0 for hygiene: a run costs up to 600 s at 10 GiB, and the reconciler resync and the merge-queue gate
+# backstop already re-request it. But a failed event must not vanish silently: on 2026-12-24/25 hygiene dropped 178
+# async events in 6 h (AsyncEventsDropped = Errors, OOMs and timeouts) and merge-queue failed 109 times, with no record.
+# The failure queues keep each event for triage and alarm on the first one.
 resource "aws_lambda_function_event_invoke_config" "no_async_retry" {
   for_each               = toset(["hygiene", "merge-queue", "sweeper"])
   function_name          = aws_lambda_function.fn[each.key].function_name
   maximum_retry_attempts = 0
+  dynamic "destination_config" {
+    for_each = contains(keys(aws_sqs_queue.async_failures), each.key) ? [aws_sqs_queue.async_failures[each.key].arn] : []
+    content {
+      on_failure {
+        destination = destination_config.value
+      }
+    }
+  }
+  depends_on = [aws_iam_role_policy.hygiene, aws_iam_role_policy.merge_queue]
+}
+
+resource "aws_sqs_queue" "async_failures" {
+  for_each                  = toset(["hygiene", "merge-queue"])
+  name                      = "${var.name_prefix}-${each.key}-async-failures-dlq"
+  message_retention_seconds = 1209600
+  sqs_managed_sse_enabled   = true
+  tags                      = { "shrincs:role" = each.key }
 }
 
 resource "aws_lambda_permission" "scheduled" {

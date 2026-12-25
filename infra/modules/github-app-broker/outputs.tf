@@ -48,6 +48,11 @@ output "all_function_names" {
   )
 }
 
+output "dlq_names" {
+  description = "Async on-failure queues for hygiene and merge-queue (alarmed by observability on any visible message)."
+  value       = [for q in aws_sqs_queue.async_failures : q.name]
+}
+
 output "audit_bucket" {
   value = aws_s3_bucket.audit.bucket
 }

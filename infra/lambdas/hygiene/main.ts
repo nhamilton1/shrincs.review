@@ -781,7 +781,9 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
             return Effect.succeed({ evaluated: [], closed: [], intake: [], skipped: transient });
           }
           log.error("hygiene.failed", { delivery: event.delivery, kind: event.kind, error: e, github_calls: gh.used, step_ms: steps.report(), calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
-          return Effect.fail(raw); // async invoke: Lambda retries, then the reconciler's sweep catches up (REQ-741)
+          // Async invoke with 0 retries: the event goes to the hygiene async-failures DLQ (2026-12-25) and the
+          // reconciler's resync catches the PR up (REQ-741).
+          return Effect.fail(raw);
         }),
       );
     },

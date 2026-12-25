@@ -348,6 +348,7 @@ module "observability" {
     flatten(module.mirror_bridge[*].queue_names),
   )
   sqs_dlq_names = concat(
+    module.github_app_broker.dlq_names,
     flatten(module.orchestrator[*].dlq_names),
     flatten(module.mirror_bridge[*].dlq_names),
   )

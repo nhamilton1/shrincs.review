@@ -342,6 +342,24 @@ describe("billing cost guardrails (right-sizing, S3 lifecycle, async retries, co
     expect(retryConfig).toMatch(/for_each\s*=\s*toset\(\["hygiene", "merge-queue", "sweeper"\]\)/);
   });
 
+  // 2026-12-24/25: with 0 retries and no destination, hygiene dropped 178 async events in 6 h without a trace.
+  it("sends failed hygiene and merge-queue async events to an encrypted, alarmed DLQ", () => {
+    const retryConfig = block(gabMain, "aws_lambda_function_event_invoke_config", "no_async_retry");
+    expect(retryConfig).toMatch(/on_failure\s*\{\s*destination\s*=\s*destination_config\.value\s*\}/);
+    expect(retryConfig).toMatch(/aws_sqs_queue\.async_failures\[each\.key\]\.arn/);
+    const dlq = block(gabMain, "aws_sqs_queue", "async_failures");
+    expect(dlq).toMatch(/for_each\s*=\s*toset\(\["hygiene", "merge-queue"\]\)/);
+    expect(dlq).toMatch(/sqs_managed_sse_enabled\s*=\s*true/);
+    expect(dlq).toMatch(/message_retention_seconds\s*=\s*1209600/);
+    for (const [policy, fn] of [["hygiene", "hygiene"], ["merge_queue", "merge-queue"]] as const) {
+      expect(block(gabMain, "aws_iam_role_policy", policy), fn).toMatch(
+        new RegExp(`Action\\s*=\\s*"sqs:SendMessage",\\s*Resource\\s*=\\s*aws_sqs_queue\\.async_failures\\["${fn}"\\]\\.arn`),
+      );
+    }
+    expect(code("modules/github-app-broker/outputs.tf")).toMatch(/output\s+"dlq_names"[\s\S]*?aws_sqs_queue\.async_failures/);
+    expect(code("envs/prod/main.tf")).toMatch(/sqs_dlq_names\s*=\s*concat\(\s*module\.github_app_broker\.dlq_names,/);
+  });
+
   it("tightens S3 noncurrent/deletion-marker lifecycles and deployer cadence", () => {
     expect(variableDefault(webVars, "site_noncurrent_retention_days")).toBe("2");
     expect(variableDefault(webVars, "deployer_schedule")).toBe('"rate(15 minutes)"');
