@@ -3,7 +3,7 @@
 // culprits, bisecting when the output names none), re-read every head, then push main once (live) or record what
 // would have been pushed (dry-run). GitHub's queue keeps platform PRs; while it has entries the train holds, because a
 // push that bypasses the queue restarts every merge group (merge-queue runbook 3.1).
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -294,6 +294,17 @@ export const DEFAULT_TEMP_PACK_SWEEP_INTERVAL_MS = 10 * 60_000;
 /** `git multi-pack-index repack --batch-size`: the most pack data one bounded consolidation step rewrites. */
 export const MIDX_REPACK_BATCH_SIZE = "2g";
 const TEMP_PACK_NAME = /^(tmp_|\.tmp-)/;
+/**
+ * `git fetch` errors that mean the mirror itself is damaged, not GitHub or the network. On 2026-12-25 the disk filled
+ * at 02:25Z; after the 12:11Z reboot every fetch failed with "commit … exists in commit-graph but not in the object
+ * database", and the train merged nothing until an operator repaired the mirror by hand.
+ */
+export const COMMIT_GRAPH_DAMAGE = /exists in commit-graph but not in the object database|commit-graph (?:file|chain)[^\n]*(?:corrupt|invalid|too small)|multi-pack-index[^\n]*(?:corrupt|invalid|missing|checksum)/i;
+export const MIRROR_OBJECT_DAMAGE = /\bbad object\b|missing (?:blob|tree|commit|tag) object|did not send all necessary objects|unable to read [0-9a-f]{40}|loose object [0-9a-f]{40}[^\n]* is corrupt|packfile [^\n]* cannot be accessed|fatal: not a git repository/i;
+/** A full disk or a dropped connection also breaks a fetch's pack; starting the mirror over would not help either. */
+const NOT_MIRROR_DAMAGE = /No space left on device|early EOF|RPC failed|Could not resolve host|Connection (?:reset|timed out)|HTTP [45]\d\d/i;
+const isMirrorDamage = (e: GitCommandError) =>
+  e.command === "fetch" && !NOT_MIRROR_DAMAGE.test(e.stderr) && (COMMIT_GRAPH_DAMAGE.test(e.stderr) || MIRROR_OBJECT_DAMAGE.test(e.stderr));
 /** Consecutive identical `(headOid, fetchedRefOid)` `head-moved` drops before escalating to permanent park + close. */
 export const STALE_HEAD_MOVED_CLOSE_THRESHOLD = 3;
 export const MAX_HEADS_CACHE = 20_000;
@@ -1026,7 +1037,56 @@ export const layer = Layer.effect(
       );
     });
 
-    const fetchMirror = Effect.fn("Train.fetchMirror")(function* (prs: readonly number[]) {
+    /** Drops the commit-graph and multi-pack-index (with its bitmap and reverse index): both are rebuilt by GC. */
+    const dropDerivedIndexes = () =>
+      Effect.sync(() => {
+        const info = join(cfg.mirrorDir, "objects", "info");
+        const pack = join(cfg.mirrorDir, "objects", "pack");
+        rmSync(join(info, "commit-graph"), { force: true });
+        rmSync(join(info, "commit-graphs"), { recursive: true, force: true });
+        let names: string[] = [];
+        try {
+          names = readdirSync(pack);
+        } catch {
+          // No pack directory: nothing to drop.
+        }
+        for (const n of names) if (n.startsWith("multi-pack-index")) rmSync(join(pack, n), { force: true });
+      });
+
+    /**
+     * A fetch that fails because the mirror is damaged repairs it and tries again, at most twice: first by dropping
+     * the derived indexes (enough when only the commit-graph names lost commits), then by starting the mirror over.
+     * The mirror is a cache of GitHub: the next fetch downloads what it needs. Any other failure is returned as is.
+     */
+    const fetchMirror = (prs: readonly number[]) =>
+      fetchMirrorOnce(prs).pipe(
+        Effect.catchTag("TrainGit.CommandError", (e) => {
+          if (!isMirrorDamage(e)) return Effect.fail(e);
+          return Effect.gen(function* () {
+            yield* Effect.logWarning("train.mirror-repair").pipe(
+              Effect.annotateLogs({ step: "drop-indexes", error: e.stderr.slice(0, 200) }),
+            );
+            yield* dropDerivedIndexes();
+            return yield* fetchMirrorOnce(prs);
+          });
+        }),
+        Effect.catchTag("TrainGit.CommandError", (e) => {
+          if (!isMirrorDamage(e)) return Effect.fail(e);
+          return Effect.gen(function* () {
+            yield* Effect.logWarning("train.mirror-repair").pipe(
+              Effect.annotateLogs({ step: "recreate", error: e.stderr.slice(0, 200) }),
+            );
+            yield* Effect.try({
+              try: () => rmSync(cfg.mirrorDir, { recursive: true, force: true }),
+              catch: (cause) => new TrainStateError({ operation: "mirror-repair.remove", cause }),
+            });
+            yield* ensureMirror();
+            return yield* fetchMirrorOnce(prs);
+          });
+        }),
+      );
+
+    const fetchMirrorOnce = Effect.fn("Train.fetchMirror")(function* (prs: readonly number[]) {
       const gitEnv = yield* gh.gitEnv();
       // GitHub can list a PR as open and green and still not serve its ref, and git then fails the whole fetch: on
       // 2026-12-15 one such PR (34115) stopped the train for over an hour. Fetch the others; the batch build drops a

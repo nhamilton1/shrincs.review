@@ -1727,6 +1727,78 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(existsSync(join(mirrorDir, "objects", "info", "commit-graph"))).toBe(true);
   });
 
+  it("repairs a damaged mirror when a fetch fails on it, and leaves other fetch failures alone (2026-12-25)", async () => {
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    const bin = join(root, `fake-git-${n}`);
+    mkdirSync(bin, { recursive: true });
+    // Stands in for the damage git reports: a fetch fails while the marker file is in the mirror.
+    writeFileSync(join(bin, "git"), [
+      "#!/bin/sh",
+      'for a in "$@"; do [ "$a" = fetch ] || continue',
+      '  [ -f "$FAKE_MIRROR/objects/info/commit-graph" ] && { echo "error: commit e003608b64e25e8ab0e2f9729faa515155edfb00 exists in commit-graph but not in the object database" >&2; exit 128; }',
+      '  [ -f "$FAKE_MIRROR/objects/info/lost-objects" ] && { echo "fatal: bad object refs/pull/1/head" >&2; exit 128; }',
+      '  [ -f "$FAKE_MIRROR/objects/info/offline" ] && { echo "fatal: unable to access \'https://github.com/o/r.git/\': Could not resolve host: github.com" >&2; exit 128; }',
+      '  [ -f "$FAKE_MIRROR/objects/info/disk-full" ] && { echo "fatal: write error: No space left on device fatal: fetch-pack: invalid index-pack output" >&2; exit 128; }',
+      "done",
+      `exec ${realGit} "$@"`,
+      "",
+    ].join("\n"));
+    chmodSync(join(bin, "git"), 0o755);
+    const saved = { PATH: process.env.PATH, FAKE_MIRROR: process.env.FAKE_MIRROR };
+
+    const run = async (damage: string[]) => {
+      setup([1]);
+      const mirrorDir = join(work, "mirror.git");
+      process.env.PATH = `${bin}:${saved.PATH}`;
+      process.env.FAKE_MIRROR = mirrorDir;
+      const logs: Record<string, unknown>[] = [];
+      const capture = Logger.make(({ message, fiber }) => {
+        const msg = Array.isArray(message) ? message.join(" ") : String(message);
+        logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+      });
+      const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1)])).pipe(Layer.merge(Logger.layer([capture])));
+      const exit = await Effect.runPromiseExit(
+        Effect.gen(function* () {
+          const t = yield* Train.Service;
+          yield* t.ensureMirror();
+          for (const f of damage) writeFileSync(join(mirrorDir, "objects", "info", f), "x");
+          return yield* t.cycle();
+        }).pipe(Effect.provide(layer)),
+      );
+      return { exit, mirrorDir, steps: logs.filter((l) => l.msg === "train.mirror-repair").map((l) => l.step) };
+    };
+
+    try {
+      // Only the commit-graph names lost commits: dropping it is enough.
+      const a = await run(["commit-graph"]);
+      expect(Exit.isSuccess(a.exit) && a.exit.value.pushed?.prs).toEqual([1]);
+      expect(a.steps).toEqual(["drop-indexes"]);
+      expect(existsSync(join(a.mirrorDir, "objects", "info", "commit-graph"))).toBe(false);
+
+      // Objects are gone too: the mirror starts over and the cycle still merges.
+      const b = await run(["commit-graph", "lost-objects"]);
+      expect(Exit.isSuccess(b.exit) && b.exit.value.pushed?.prs).toEqual([1]);
+      expect(b.steps).toEqual(["drop-indexes", "recreate"]);
+      expect(existsSync(join(b.mirrorDir, "objects", "info", "lost-objects"))).toBe(false);
+
+      // GitHub unreachable is not damage: no repair, and the mirror is kept.
+      const c = await run(["offline"]);
+      expect(Exit.isFailure(c.exit)).toBe(true);
+      expect(c.steps).toEqual([]);
+      expect(existsSync(join(c.mirrorDir, "objects", "info", "offline"))).toBe(true);
+
+      // Nor is a full disk, although git's message names the pack: the mirror is kept for the temp-pack sweep.
+      const d = await run(["disk-full"]);
+      expect(Exit.isFailure(d.exit)).toBe(true);
+      expect(d.steps).toEqual([]);
+      expect(existsSync(join(d.mirrorDir, "HEAD"))).toBe(true);
+    } finally {
+      process.env.PATH = saved.PATH;
+      if (saved.FAKE_MIRROR === undefined) delete process.env.FAKE_MIRROR;
+      else process.env.FAKE_MIRROR = saved.FAKE_MIRROR;
+    }
+  });
+
   it("removes stale temporary packs at startup and keeps fresh ones", async () => {
     setup([1]);
     const mirrorDir = join(work, "mirror.git");
