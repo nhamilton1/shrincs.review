@@ -7,6 +7,7 @@ import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
@@ -21,9 +22,11 @@ import { TrainGit } from "../src/git.ts";
 import { GitHubGraphQLError, GitHubHttpError, TrainGitHub, type GitHubError, type RateLimit } from "../src/github.ts";
 import {
   CheckRunner,
+  CONFIRM_PUSHED_AFTER_MS,
   createCycleVerdictMemo,
   DEFAULT_GC_TIMEOUT_MS,
   INITIAL_FETCH_TIMEOUT_MS,
+  PUSH_TIMEOUT_MS,
   selectWaitingRefresh,
   STALE_TEMP_PACK_AGE_MS,
   StateSink,
@@ -307,7 +310,8 @@ describe("Train.cycle (ADR 5098)", () => {
       }),
     );
     const parkFile = join(work, "parked.json");
-    const firstLayer = makeTrainLayer(cfg("live", { parkFile }), fakeGitHubLayer(() => [pull(1), pull(2), pull(3)]), {
+    // Exercise the post-build verdict rebuild path; pre-build prefetch filtering is tested below.
+    const firstLayer = makeTrainLayer(cfg("live", { parkFile, verdictPrefetch: false }), fakeGitHubLayer(() => [pull(1), pull(2), pull(3)]), {
       checks: checksLayer,
       verdict: verdictLayer,
     });
@@ -328,7 +332,7 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(() => g(remote, "merge-base", "--is-ancestor", heads.get(2)!, "main")).toThrow();
 
     // A restart keeps PR 2 parked (same head and gate): it is not offered again.
-    const secondLayer = makeTrainLayer(cfg("live", { parkFile }), fakeGitHubLayer(() => [pull(2)]), {
+    const secondLayer = makeTrainLayer(cfg("live", { parkFile, verdictPrefetch: false }), fakeGitHubLayer(() => [pull(2)]), {
       checks: checksLayer,
       verdict: verdictLayer,
     });
@@ -1980,7 +1984,10 @@ describe("Train.cycle (ADR 5098)", () => {
         const t = yield* Train.Service;
         yield* t.ensureMirror();
         return yield* t.cycle();
-      }).pipe(Effect.provide(makeTrainLayer(cfg("live"), ghLayer, { checks: checksLayer, verdict: verdictLayer }))),
+      }).pipe(
+        // Exercise the post-verdict rebuild + head-move path rather than pre-build prefetch filtering.
+        Effect.provide(makeTrainLayer(cfg("live", { verdictPrefetch: false }), ghLayer, { checks: checksLayer, verdict: verdictLayer })),
+      ),
     );
     expect(r.pushed?.prs).toEqual([1]);
     // Verdict provider was called once for [1, 2, 3]; survivor PR 1 hit the intra-cycle memo after PR 3 moved!
@@ -2602,5 +2609,423 @@ describe("Train.cycle (ADR 5098)", () => {
         expect(r4.candidates).toBe(0);
       }).pipe(Effect.provide(layer)),
     );
+  });
+
+  it("TrainGit.run with allowFail includes the signal and timeout in stderr when git is killed (2026-12-25)", async () => {
+    setup([]);
+    mkdirSync(work, { recursive: true });
+    const repo = join(work, "timeout-repo.git");
+    g(work, "init", "-q", "--bare", repo);
+    const git = TrainGit.make(repo);
+    const r = await Effect.runPromise(
+      git.run(["-c", "alias.hang=!sleep 5", "hang"], { allowFail: true, timeoutMs: 100 }),
+    );
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(/killed by SIGKILL after the 100 ms timeout/);
+  });
+
+  describe("push timeout, settle re-fetch, and same-base retry (2026-12-25)", () => {
+    it("gives live git push the 600 s timeout and settles a push that lands during the 5 s settle window", async () => {
+      setup([1]);
+      const config = cfg("live");
+      const pushTimeouts: (number | undefined)[] = [];
+      let pushCalls = 0;
+      let postPushFetches = 0;
+      let pushedTip = "";
+      let checkCalls = 0;
+
+      const wrappedGit = Layer.sync(TrainGit.Service, () => {
+        const real = TrainGit.make(config.mirrorDir);
+        return {
+          ...real,
+          run: (args: readonly string[], opts?: Parameters<typeof real.run>[1]) => {
+            if (args[0] === "push") {
+              pushCalls++;
+              pushTimeouts.push(opts?.timeoutMs);
+              // Capture the batch tip being pushed, simulate a SIGKILL timeout before remote updates main.
+              pushedTip = (args.at(-1) ?? "").split(":")[0] ?? "";
+              return Effect.succeed({ code: 1, stdout: "", stderr: "killed by SIGKILL after the 600 s timeout" });
+            }
+            if (args[0] === "fetch" && pushCalls > 0) {
+              postPushFetches++;
+              if (postPushFetches === 2) {
+                // Simulate GitHub finishing the ref update right before the settle re-fetch.
+                g(config.mirrorDir, "push", "-q", "origin", `${pushedTip}:refs/heads/main`);
+              }
+            }
+            return real.run(args, opts);
+          },
+        };
+      });
+
+      const checksLayer = Layer.succeed(
+        CheckRunner,
+        CheckRunner.of({
+          run: () =>
+            Effect.sync(() => {
+              checkCalls++;
+              return passOutcome;
+            }),
+        }),
+      );
+      const layer = Train.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(TrainConfigService, config),
+            wrappedGit,
+            fakeGitHubLayer(() => [pull(1)]),
+            checksLayer,
+            sinkLayer,
+            allGreenLayer,
+          ),
+        ),
+        Layer.merge(TestClock.layer()),
+      );
+
+      const r = await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-25T17:18:00Z"));
+          const t = yield* Train.Service;
+          yield* t.ensureMirror();
+          const fiber = yield* Effect.forkChild(t.cycle());
+          // Wait until the cycle enters the 5 s settle sleep (postPushFetches === 1 and TestClock has a pending sleep).
+          let settled = false;
+          for (let i = 0; i < 500 && !settled; i++) {
+            if (fiber.pollUnsafe() !== undefined) break;
+            const pending = yield* TestClock.testClockWith((tc) => Effect.sync(() => tc.stateUnsafe().sleeps.length));
+            if (postPushFetches === 1 && pending > 0) {
+              yield* TestClock.adjust(Duration.seconds(5));
+              settled = true;
+            } else {
+              yield* Effect.promise(() => new Promise((res) => setTimeout(res, 10)));
+            }
+          }
+          expect(settled).toBe(true);
+          return yield* Fiber.join(fiber);
+        }).pipe(Effect.provide(layer)),
+      );
+
+      expect(PUSH_TIMEOUT_MS).toBe(600_000);
+      expect(pushTimeouts).toEqual([600_000]);
+      expect(pushCalls).toBe(1);
+      expect(postPushFetches).toBe(2);
+      expect(checkCalls).toBe(1);
+      expect(r.pushed).toMatchObject({ tip: pushedTip, prs: [1], dryRun: false });
+      expect(states).toEqual([[1, "merged"]]);
+      expect(g(remote, "rev-parse", "main")).toBe(pushedTip);
+    });
+
+    it("retries an idempotent push up to 2 extra times when main stays unchanged, succeeding on the 3rd attempt without rebuilding", async () => {
+      setup([1]);
+      const config = cfg("live", { pushSettleDelayMs: 0 });
+      let pushCalls = 0;
+      let checkCalls = 0;
+      const logs: Record<string, unknown>[] = [];
+      const capture = Logger.make(({ message, fiber }) => {
+        const msg = Array.isArray(message) ? message.join(" ") : String(message);
+        logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+      });
+
+      const wrappedGit = Layer.sync(TrainGit.Service, () => {
+        const real = TrainGit.make(config.mirrorDir);
+        return {
+          ...real,
+          run: (args: readonly string[], opts?: Parameters<typeof real.run>[1]) => {
+            if (args[0] === "push") {
+              pushCalls++;
+              if (pushCalls <= 2) {
+                return Effect.succeed({ code: 1, stdout: "", stderr: "killed by SIGKILL after the 600 s timeout" });
+              }
+            }
+            return real.run(args, opts);
+          },
+        };
+      });
+
+      const checksLayer = Layer.succeed(
+        CheckRunner,
+        CheckRunner.of({
+          run: () =>
+            Effect.sync(() => {
+              checkCalls++;
+              return passOutcome;
+            }),
+        }),
+      );
+      const layer = Train.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(TrainConfigService, config),
+            wrappedGit,
+            fakeGitHubLayer(() => [pull(1)]),
+            checksLayer,
+            sinkLayer,
+            allGreenLayer,
+          ),
+        ),
+        Layer.merge(Logger.layer([capture])),
+      );
+
+      const r = await Effect.runPromise(
+        Effect.gen(function* () {
+          const t = yield* Train.Service;
+          yield* t.ensureMirror();
+          return yield* t.cycle();
+        }).pipe(Effect.provide(layer)),
+      );
+
+      expect(pushCalls).toBe(3);
+      expect(checkCalls).toBe(1);
+      expect(r.pushed?.prs).toEqual([1]);
+      expect(logs.filter((l) => l.msg === "train.push-retry").map((l) => l.attempt)).toEqual([1, 2]);
+      expect(g(remote, "rev-parse", "main")).toBe(r.pushed!.tip);
+    });
+
+    it("fails with the push diagnostic stderr after exhausting 2 same-base retries", async () => {
+      setup([1]);
+      const config = cfg("live", { pushSettleDelayMs: 0 });
+      let pushCalls = 0;
+
+      const wrappedGit = Layer.sync(TrainGit.Service, () => {
+        const real = TrainGit.make(config.mirrorDir);
+        return {
+          ...real,
+          run: (args: readonly string[], opts?: Parameters<typeof real.run>[1]) => {
+            if (args[0] === "push") {
+              pushCalls++;
+              return Effect.succeed({ code: 1, stdout: "", stderr: "killed by SIGKILL after the 600 s timeout" });
+            }
+            return real.run(args, opts);
+          },
+        };
+      });
+
+      const layer = Train.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(TrainConfigService, config),
+            wrappedGit,
+            fakeGitHubLayer(() => [pull(1)]),
+            passLayer,
+            sinkLayer,
+            allGreenLayer,
+          ),
+        ),
+      );
+
+      const exit = await Effect.runPromiseExit(
+        Effect.gen(function* () {
+          const t = yield* Train.Service;
+          yield* t.ensureMirror();
+          return yield* t.cycle();
+        }).pipe(Effect.provide(layer)),
+      );
+
+      expect(pushCalls).toBe(3);
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) {
+        const err = Cause.findError(exit.cause);
+        expect(Result.isSuccess(err)).toBe(true);
+        if (Result.isSuccess(err)) {
+          expect(err.success).toMatchObject({
+            _tag: "TrainGit.CommandError",
+            command: "push",
+            stderr: "killed by SIGKILL after the 600 s timeout",
+          });
+        }
+      }
+    });
+  });
+
+  it("writes commit-graph on fetch (--write-commit-graph) and proactively in ensureMirror when missing (2026-12-25)", async () => {
+    setup([1]);
+    const mirrorDir = join(work, "mirror.git");
+    const logs: Record<string, unknown>[] = [];
+    const capture = Logger.make(({ message, fiber }) => {
+      const msg = Array.isArray(message) ? message.join(" ") : String(message);
+      logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+    });
+    const layer = makeTrainLayer(cfg("live", { gcIntervalMs: 6 * 3600_000 }), fakeGitHubLayer(() => [pull(1)])).pipe(
+      Layer.merge(TestClock.layer()),
+      Layer.merge(Logger.layer([capture])),
+    );
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-25T15:30:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // Busy cycle 1 fetches into an empty mirror without running 6 h GC: fetch --write-commit-graph builds the graph immediately.
+        yield* t.cycle();
+        expect(logs.filter((l) => l.msg === "train.gc")).toHaveLength(0);
+        const hasGraphAfterFetch =
+          existsSync(join(mirrorDir, "objects", "info", "commit-graph")) ||
+          existsSync(join(mirrorDir, "objects", "info", "commit-graphs", "commit-graph-chain"));
+        expect(hasGraphAfterFetch).toBe(true);
+
+        // Remove the commit-graph (simulating an existing graph-less mirror on restart) and call ensureMirror().
+        rmSync(join(mirrorDir, "objects", "info", "commit-graph"), { force: true });
+        rmSync(join(mirrorDir, "objects", "info", "commit-graphs"), { recursive: true, force: true });
+        yield* t.ensureMirror();
+        expect(existsSync(join(mirrorDir, "objects", "info", "commit-graph"))).toBe(true);
+        expect(logs.filter((l) => l.msg === "train.commit-graph-written").map((l) => l.reason)).toEqual(["ensure-mirror"]);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it("joins verdictPrefetch before buildChecked so gate-failed and head-moved PRs never trigger builds or rebuilds (2026-12-25)", async () => {
+    setup([1, 2, 3, 4]);
+    const checkedBatches: number[][] = [];
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (batch: Batch) =>
+          Effect.sync(() => {
+            checkedBatches.push(batch.entries.map((e) => e.number));
+            return passOutcome;
+          }),
+      }),
+    );
+    const verdictLayer = Layer.succeed(
+      VerdictProvider,
+      VerdictProvider.of({
+        evaluate: (prs) =>
+          Effect.succeed(
+            new Map<number, VerdictDecision>(
+              prs.map((p) => {
+                if (p.number === 2) return [p.number, { conclusion: "failure", reasons: ["no-lease"] }];
+                if (p.number === 3) return [p.number, { conclusion: "failure", reasons: ["head-moved"] }];
+                return [p.number, { conclusion: "success", reasons: ["ok"] }];
+              }),
+            ),
+          ),
+      }),
+    );
+    const restCalls: { path: string; method?: string }[] = [];
+    const ghLayer = fakeGitHubLayer(() => [pull(1), pull(2), pull(3), pull(4)], {
+      rest: (path, restOpts) => {
+        restCalls.push({ path, method: restOpts?.method });
+        return {};
+      },
+    });
+    const layer = makeTrainLayer(cfg("live", { closeDropped: true }), ghLayer, {
+      checks: checksLayer,
+      verdict: verdictLayer,
+    });
+
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+
+    // CheckRunner ran ONCE on the clean survivors [1, 4], with zero rebuilds!
+    expect(checkedBatches).toEqual([[1, 4]]);
+    expect(r.batch?.rebuilds).toBe(0);
+    expect(r.pushed).toMatchObject({ prs: [1, 4], dryRun: false });
+    expect(r.batch?.verdict).toEqual({ failed: [2], unavailable: [3] });
+    expect(r.batch?.dropped).toEqual([
+      { number: 3, reason: "head-moved", detail: "changed before verdict" },
+      { number: 2, reason: "gate-failed", detail: "merge-group gate: no-lease" },
+    ]);
+    // PR 2 dropped state was recorded exactly once (not duplicated by post-build processDrops).
+    expect(states.filter(([pr, st]) => pr === 2 && st === "dropped")).toHaveLength(1);
+    expect(restCalls.some((c) => c.path === "/repos/o/r/pulls/2" && c.method === "PATCH")).toBe(true);
+    expect(restCalls.some((c) => c.path.startsWith("/repos/o/r/pulls/3"))).toBe(false);
+    expect(() => g(remote, "merge-base", "--is-ancestor", heads.get(2)!, "main")).toThrow();
+    expect(() => g(remote, "merge-base", "--is-ancestor", heads.get(3)!, "main")).toThrow();
+  });
+
+  it("skips buildChecked completely when verdictPrefetch rejects every candidate (2026-12-25)", async () => {
+    setup([1]);
+    let checkCalls = 0;
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: () =>
+          Effect.sync(() => {
+            checkCalls++;
+            return passOutcome;
+          }),
+      }),
+    );
+    const verdictLayer = Layer.succeed(
+      VerdictProvider,
+      VerdictProvider.of({
+        evaluate: (prs) => Effect.succeed(new Map(prs.map((p) => [p.number, { conclusion: "failure" as const, reasons: ["no-lease"] }]))),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1)]), {
+      checks: checksLayer,
+      verdict: verdictLayer,
+    });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(checkCalls).toBe(0);
+    expect(r.pushed).toBeUndefined();
+    expect(r.batch?.verdict).toEqual({ failed: [1], unavailable: [] });
+  });
+
+  it("confirmPushed waits until CONFIRM_PUSHED_AFTER_MS (10 min) before polling pushed PRs over GraphQL (2026-12-25)", async () => {
+    setup([1, 2]);
+    let open = [pull(1)];
+    const refreshedPerCycle: number[][] = [];
+    let currentRefreshes: number[] = [];
+    const ghLayer = fakeGitHubLayer(() => open, {
+      graphql: (query: string) => {
+        if (query.includes("mergeQueue")) {
+          return { repository: { mergeQueue: { entries: { totalCount: 0, nodes: [] } } } };
+        }
+        if (query.includes("pullRequests(states: OPEN")) {
+          return { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: "" }, nodes: open } } };
+        }
+        const asked = [...query.matchAll(/p(\d+): pullRequest/g)].map((m) => Number(m[1]));
+        currentRefreshes.push(...asked);
+        const repo: Record<string, GqlPull> = {};
+        for (const p of open) if (asked.includes(p.number)) repo[`p${p.number}`] = { ...p, state: "OPEN" };
+        return { repository: repo };
+      },
+    });
+    const layer = makeTrainLayer(cfg("live"), ghLayer).pipe(Layer.merge(TestClock.layer()));
+
+    const { r2, r3 } = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-25T17:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+
+        currentRefreshes = [];
+        yield* t.cycle(); // pushes PR 1 at t=0
+        refreshedPerCycle.push(currentRefreshes);
+
+        // +2 min (< 10 min): confirmPushed must NOT re-query PR 1 over GraphQL; cycle 2 only refreshes PR 2 at verify.
+        yield* TestClock.adjust(Duration.minutes(2));
+        open = [pull(1), pull(2)];
+        currentRefreshes = [];
+        const r2 = yield* t.cycle();
+        refreshedPerCycle.push(currentRefreshes);
+
+        // +9 min (t=11m: PR 1 is 11m old >= 10m, PR 2 is 9m old < 10m): confirmPushed polls PR 1 only.
+        yield* TestClock.adjust(Duration.minutes(9));
+        currentRefreshes = [];
+        const r3 = yield* t.cycle();
+        refreshedPerCycle.push(currentRefreshes);
+
+        return { r2, r3 };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(r2.pushed?.prs).toEqual([2]);
+    expect(refreshedPerCycle[1]).toEqual([2]);
+    expect(refreshedPerCycle[2]).toEqual([1]);
+    expect(r3.unconfirmed).toEqual([1]);
+    expect(CONFIRM_PUSHED_AFTER_MS).toBe(10 * 60_000);
   });
 });

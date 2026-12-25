@@ -80,6 +80,8 @@ export interface TrainConfig {
    * The verdict step still requires a passing verdict for every head pushed; only the calls move earlier.
    */
   readonly verdictPrefetch?: boolean;
+  /** Pause (ms) before re-fetching `main` after a failed push whose immediate fetch still sees `currentBase` (default `PUSH_SETTLE_DELAY_MS`). */
+  readonly pushSettleDelayMs?: number;
 }
 
 export class TrainConfigError extends Schema.TaggedError<TrainConfigError>()(
@@ -301,6 +303,26 @@ const TEMP_PACK_NAME = /^(tmp_|\.tmp-)/;
  * on the host's 2 vCPUs), too close to the limit. Only the download uses the GitHub App token (valid an hour).
  */
 export const INITIAL_FETCH_TIMEOUT_MS = 90 * 60_000;
+/**
+ * Time a live `git push` of `main` gets. On 2026-12-25 17:18Z an 834-PR push (~52.8 MB uploaded) hit git's 180 s
+ * default timeout and was SIGKILLed right as GitHub finished advancing `main`.
+ */
+export const PUSH_TIMEOUT_MS = 10 * 60_000;
+/**
+ * Pause before re-fetching `main` after a failed push whose immediate fetch still sees the old tip: on 2026-12-25
+ * 17:18Z GitHub landed `149d32a039` seconds after our immediate ancestry check saw `b8ab79b6bf`.
+ */
+export const PUSH_SETTLE_DELAY_MS = 5_000;
+/** Extra attempts of the same idempotent push when `main` is still unchanged after the settle check. */
+export const PUSH_SAME_BASE_RETRIES = 2;
+/** Max time to wait for prefetched verdicts after `fetchMirror` before letting `buildChecked` proceed in parallel. */
+export const VERDICT_PREFETCH_WAIT_MS = 180_000;
+/**
+ * Wait this long after a push before polling `st.pushed` PRs individually over GraphQL: webhooks and scans clear
+ * normal merges and `report.unconfirmed` only flags PRs still open past ten minutes. Polling at 10 s caused 20-34
+ * redundant `pullsByNumberQuery` calls on the very next cycle after a large push (2026-12-25).
+ */
+export const CONFIRM_PUSHED_AFTER_MS = 10 * 60_000;
 /**
  * `git fetch` errors that mean the mirror itself is damaged, not GitHub or the network. On 2026-12-25 the disk filled
  * at 02:25Z; after the 12:11Z reboot every fetch failed with "commit … exists in commit-graph but not in the object
@@ -617,9 +639,49 @@ export const layer = Layer.effect(
       }
     });
 
+    const mirrorHasBase = (): boolean => {
+      if (existsSync(join(cfg.mirrorDir, "refs", "heads", cfg.base))) return true;
+      try {
+        return readFileSync(join(cfg.mirrorDir, "packed-refs"), "utf8").includes(` refs/heads/${cfg.base}\n`);
+      } catch {
+        return false;
+      }
+    };
+
+    const mirrorHasCommitGraph = (): boolean =>
+      existsSync(join(cfg.mirrorDir, "objects", "info", "commit-graph")) ||
+      existsSync(join(cfg.mirrorDir, "objects", "info", "commit-graphs", "commit-graph-chain"));
+
+    /**
+     * Write a reachable commit-graph when the mirror has `base` but no commit-graph yet (startup on an existing
+     * graph-less mirror, or right after mirror recreate / initial fetch). On 2026-12-25 after the 15:24Z mirror
+     * recreate, 0 GC ran before the 6 h gate and `buildBatch` took 33.5 min on a graph-less mirror. Non-fatal.
+     */
+    const ensureCommitGraph = Effect.fn("Train.ensureCommitGraph")(function* (reason: string) {
+      if (mirrorHasCommitGraph() || !mirrorHasBase()) return false;
+      const timeoutMs = cfg.gcTimeoutMs ?? DEFAULT_GC_TIMEOUT_MS;
+      const startedAt = yield* Clock.currentTimeMillis;
+      const ok = yield* git.run(["commit-graph", "write", "--reachable"], { timeoutMs }).pipe(
+        Effect.as(true),
+        Effect.catchTag("TrainGit.CommandError", (e) =>
+          Effect.logWarning("train.commit-graph-failed").pipe(
+            Effect.annotateLogs({ reason, error: e.message.slice(0, 200) }),
+            Effect.as(false),
+          ),
+        ),
+      );
+      if (ok) {
+        yield* Effect.logInfo("train.commit-graph-written").pipe(
+          Effect.annotateLogs({ reason, ms: (yield* Clock.currentTimeMillis) - startedAt }),
+        );
+      }
+      return ok;
+    });
+
     const ensureMirror = Effect.fn("Train.ensureMirror")(function* () {
       if (existsSync(join(cfg.mirrorDir, "HEAD"))) {
         yield* sweepTempPacks(true);
+        yield* ensureCommitGraph("ensure-mirror");
         return;
       }
       yield* Effect.try({
@@ -914,10 +976,10 @@ export const layer = Layer.effect(
     const confirmPushed = Effect.fn("Train.confirmPushed")(function* (report: CycleReport) {
       const nowMs = yield* Clock.currentTimeMillis;
       const st = yield* Ref.get(stRef);
-      const due = [...st.pushed].filter(([, p]) => nowMs - p.at >= 10_000).map(([n]) => n);
+      const due = [...st.pushed].filter(([, p]) => nowMs - p.at >= CONFIRM_PUSHED_AFTER_MS).map(([n]) => n);
       if (!due.length) return;
       yield* refresh(due);
-      const late = [...st.pushed].filter(([, p]) => nowMs - p.at >= 10 * 60_000).map(([n]) => n);
+      const late = [...st.pushed].filter(([, p]) => nowMs - p.at >= CONFIRM_PUSHED_AFTER_MS).map(([n]) => n);
       if (late.length) report.unconfirmed = late;
     });
 
@@ -1090,24 +1152,18 @@ export const layer = Layer.effect(
               catch: (cause) => new TrainStateError({ operation: "mirror-repair.remove", cause }),
             });
             yield* ensureMirror();
-            return yield* fetchMirrorOnce(prs);
+            const base = yield* fetchMirrorOnce(prs);
+            yield* ensureCommitGraph("mirror-repair");
+            return base;
           });
         }),
       );
 
-    const mirrorHasBase = (): boolean => {
-      if (existsSync(join(cfg.mirrorDir, "refs", "heads", cfg.base))) return true;
-      try {
-        return readFileSync(join(cfg.mirrorDir, "packed-refs"), "utf8").includes(` refs/heads/${cfg.base}\n`);
-      } catch {
-        return false;
-      }
-    };
-
     const fetchMirrorOnce = Effect.fn("Train.fetchMirror")(function* (prs: readonly number[]) {
       const gitEnv = yield* gh.gitEnv();
       // Read the ref files rather than run git: the fetch runs alongside the verdict, and a git call here shifts timing.
-      const fetchOpts = mirrorHasBase() ? { env: gitEnv } : { env: gitEnv, timeoutMs: INITIAL_FETCH_TIMEOUT_MS };
+      const initialFetch = !mirrorHasBase();
+      const fetchOpts = initialFetch ? { env: gitEnv, timeoutMs: INITIAL_FETCH_TIMEOUT_MS } : { env: gitEnv };
       // GitHub can list a PR as open and green and still not serve its ref, and git then fails the whole fetch: on
       // 2026-12-15 one such PR (34115) stopped the train for over an hour. Fetch the others; the batch build drops a
       // PR whose head the mirror does not have. git names one missing ref per run, hence the loop.
@@ -1118,7 +1174,7 @@ export const layer = Layer.effect(
           `+refs/heads/${cfg.base}:refs/heads/${cfg.base}`,
           ...wanted.map((n) => `+refs/pull/${n}/head:refs/pull/${n}/head`),
         ];
-        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "origin", ...refspecs], fetchOpts).pipe(
+        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "--write-commit-graph", "origin", ...refspecs], fetchOpts).pipe(
           Effect.as(undefined),
           Effect.catchTag("TrainGit.CommandError", (e) => {
             const n = Number(/couldn't find remote ref refs\/pull\/(\d+)\/head/.exec(e.stderr)?.[1]);
@@ -1137,7 +1193,7 @@ export const layer = Layer.effect(
       let mergeWanted = missingHeads;
       while (mergeWanted.length > 0) {
         const refspecs = mergeWanted.map((n) => `+refs/pull/${n}/merge:refs/pull/${n}/merge`);
-        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "origin", ...refspecs], fetchOpts).pipe(
+        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "--write-commit-graph", "origin", ...refspecs], fetchOpts).pipe(
           Effect.as(undefined),
           Effect.catchTag("TrainGit.CommandError", (e) => {
             const n = Number(/couldn't find remote ref refs\/pull\/(\d+)\/merge/.exec(e.stderr)?.[1]);
@@ -1149,6 +1205,7 @@ export const layer = Layer.effect(
         // Same for a merge ref that has disappeared remotely: never leave an earlier fetch behind for the fallback.
         yield* git.run(["update-ref", "-d", `refs/pull/${missing}/merge`]);
       }
+      if (initialFetch) yield* ensureCommitGraph("initial-fetch");
       return yield* TrainGit.revParse(`refs/heads/${cfg.base}`).pipe(
         Effect.provideService(TrainGit.Service, git),
       );
@@ -1504,8 +1561,8 @@ export const layer = Layer.effect(
       const ms = { fetch: 0, build: 0, checks: 0, verify: 0, verdict: 0, push: 0, total: 0 };
       const report: CycleReport = { at: DateTime.formatIso(DateTime.makeUnsafe(t0)), candidates: 0, ms, graphqlPoints: 0 };
       const cycleVerdict = Option.map(verdictOpt, createCycleVerdictMemo);
-      // Verdicts asked for ahead of the verdict step, while the batch is built and checked (see below).
-      let verdictPrefetch: Fiber.Fiber<void> | undefined;
+      // Verdicts asked for ahead of the build, alongside `fetchMirror` (see below).
+      let verdictPrefetch: Fiber.Fiber<Option.Option<ReadonlyMap<number, VerdictDecision>>> | undefined;
 
       const finish = Effect.fnUntraced(function* (idle = false) {
         // A cycle that ends before its verdict step never leaves verdict calls running into the next cycle.
@@ -1551,18 +1608,22 @@ export const layer = Layer.effect(
       let t = yield* Clock.currentTimeMillis;
       const confirmed = yield* confirmGates(cands, report);
       if (confirmed.length === 0) return yield* finish();
-      // Ask for the merge-group verdicts of every confirmed candidate now, alongside the fetch, build and checks rather
-      // than after them: a verdict depends only on (pr, head_sha), never on the batch tree, and the cycle's memo serves
-      // these to the verdict step below. This only moves the calls earlier. The verdict step still requires a passing
-      // verdict for the exact head of every PR in the batch, a head that moved is asked again, and `unavailable` or
-      // wait-only answers are never memoized, so they are asked again there too.
+      // Ask for the merge-group verdicts of every confirmed candidate now, alongside `fetchMirror`, then join them
+      // before `buildChecked` so known gate failures (`no-lease`, `lease-invalid`, `head-moved`) never waste a full
+      // batch build and check run (2026-12-25 17:21Z: PR 195895 failed `no-lease` at 17:27Z, yet ~1,000 PRs were built
+      // and checked first). `unavailable` / wait-only answers are not memoized and stay for the post-build verdict step
+      // so transient blips still get a second chance. The post-build verdict step still requires a passing verdict for
+      // the exact head of every PR pushed.
       if (Option.isSome(cycleVerdict) && cfg.verdictPrefetch !== false) {
         verdictPrefetch = yield* cycleVerdict.value
           .evaluate(confirmed.map((c) => ({ number: c.number, head_sha: c.headOid })), `train-pre-${t0}`)
-          .pipe(Effect.asVoid, Effect.ignore, Effect.forkChild);
+          .pipe(Effect.option, Effect.forkChild);
       }
       const base = yield* fetchMirror(confirmed.map((c) => c.number));
       ms.fetch = (yield* Clock.currentTimeMillis) - t;
+
+      const isHeadMovedVerdict = (verdict: VerdictDecision | undefined): boolean =>
+        verdict?.conclusion === "failure" && verdict.reasons.length > 0 && verdict.reasons.every((r) => r === "head-moved");
 
       const processDrops = Effect.fnUntraced(function* (drops: readonly DroppedEntry[]) {
         const escalated = new Set<number>();
@@ -1598,8 +1659,52 @@ export const layer = Layer.effect(
       const when = Math.floor((yield* Clock.currentTimeMillis) / 1000);
       const b: NonNullable<CycleReport["batch"]> = { base, tip: base, prs: [], dropped: [], checks: [], rebuilds: 0 };
       report.batch = b;
-      const builtOpt = yield* buildChecked(base, confirmed, when, b, ms);
-      yield* processDrops(b.dropped);
+
+      let buildCands = confirmed;
+      if (verdictPrefetch !== undefined) {
+        t = yield* Clock.currentTimeMillis;
+        const prefetched = yield* Fiber.join(verdictPrefetch).pipe(
+          Effect.timeoutOption(Duration.millis(VERDICT_PREFETCH_WAIT_MS)),
+        );
+        ms.verdict += (yield* Clock.currentTimeMillis) - t;
+        if (Option.isSome(prefetched)) {
+          verdictPrefetch = undefined;
+          if (Option.isSome(prefetched.value)) {
+            const pv = prefetched.value.value;
+            const preHeadMoved = confirmed.filter((c) => isHeadMovedVerdict(pv.get(c.number))).map((c) => c.number);
+            const preFailed = confirmed.filter((c) => {
+              const verdict = pv.get(c.number);
+              return verdict?.conclusion === "failure" && !isWaitOnlyDecision(verdict) && !isHeadMovedVerdict(verdict);
+            }).map((c) => c.number);
+            if (preFailed.length > 0 || preHeadMoved.length > 0) {
+              b.verdict = { failed: preFailed, unavailable: preHeadMoved };
+              for (const n of preHeadMoved) {
+                b.dropped.push({ number: n, reason: "head-moved", detail: "changed before verdict" });
+                yield* park(n, "head-moved", true);
+              }
+              for (const n of preFailed) {
+                yield* park(n, "gate-failed");
+                const reasons = [...(pv.get(n)?.reasons ?? [])];
+                const droppedEntry: DroppedEntry = {
+                  number: n,
+                  reason: "gate-failed",
+                  detail: `merge-group gate: ${reasons.join(",")}`,
+                };
+                b.dropped.push(droppedEntry);
+                yield* stateSink.prState(n, "dropped", { reason: "gate", reasons });
+                yield* notifyAndCloseDropped(droppedEntry);
+              }
+              const preOut = new Set([...preFailed, ...preHeadMoved]);
+              buildCands = confirmed.filter((c) => !preOut.has(c.number));
+              if (buildCands.length === 0) return yield* finish();
+            }
+          }
+        }
+      }
+
+      const dropsBeforeBuild = b.dropped.length;
+      const builtOpt = yield* buildChecked(base, buildCands, when, b, ms);
+      yield* processDrops(b.dropped.slice(dropsBeforeBuild));
       if (Option.isNone(builtOpt)) return yield* finish();
       let batch = builtOpt.value;
       b.tip = batch.tip;
@@ -1658,8 +1763,6 @@ export const layer = Layer.effect(
             `train-${batch.tip.slice(0, 12)}`,
           );
           ms.verdict += (yield* Clock.currentTimeMillis) - t;
-          const isHeadMovedVerdict = (verdict: VerdictDecision | undefined): boolean =>
-            verdict?.conclusion === "failure" && verdict.reasons.length > 0 && verdict.reasons.every((r) => r === "head-moved");
           const headMoved = batch.entries.filter((e) => isHeadMovedVerdict(v.get(e.number))).map((e) => e.number);
           const failed = batch.entries.filter((e) => {
             const verdict = v.get(e.number);
@@ -1673,7 +1776,11 @@ export const layer = Layer.effect(
             if (b.verdict === undefined) b.verdict = "passed";
             break;
           }
-          b.verdict = { failed, unavailable: [...unavailable, ...headMoved] };
+          const prevVerdict = typeof b.verdict === "object" ? b.verdict : undefined;
+          b.verdict = {
+            failed: [...(prevVerdict?.failed ?? []), ...failed],
+            unavailable: [...(prevVerdict?.unavailable ?? []), ...unavailable, ...headMoved],
+          };
           for (const n of headMoved) {
             b.dropped.push({ number: n, reason: "head-moved", detail: "changed before verdict" });
             yield* park(n, "head-moved", true);
@@ -1746,7 +1853,9 @@ export const layer = Layer.effect(
       if (cfg.mode === "live") {
         let currentBase = base;
         let pushedAt = 0;
-        for (let pushAttempt = 0; pushAttempt < 3; pushAttempt++) {
+        let nffReplays = 0;
+        let sameBaseRetries = 0;
+        for (;;) {
           // Verify fast-forward ancestry before pushing: Ruleset M refuses anything else, and a moved main makes push fail safely.
           const okAnc = yield* TrainGit.isAncestor(currentBase, batch.tip).pipe(Effect.provideService(TrainGit.Service, git));
           if (!okAnc) {
@@ -1761,20 +1870,27 @@ export const layer = Layer.effect(
             Effect.gen(function* () {
               const r = yield* git.run(
                 ["push", "--quiet", "--porcelain", "origin", `${batch.tip}:refs/heads/${cfg.base}`],
-                { env: gitEnv, allowFail: true },
+                { env: gitEnv, allowFail: true, timeoutMs: PUSH_TIMEOUT_MS },
               );
               if (r.code !== 0) {
                 // What main is now decides, not git's wording: GitHub also answers a lost race with `[remote rejected]
-                // (cannot lock ref ...)`. Unchanged: the push failed for another reason. A push can also land although
-                // git reports a failure (a lost connection): then it is done.
-                yield* git.run(["fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${cfg.base}:refs/heads/${cfg.base}`], { env: gitEnv });
-                const newBase = yield* TrainGit.revParse(`refs/heads/${cfg.base}`).pipe(Effect.provideService(TrainGit.Service, git));
-                const landed = yield* TrainGit.isAncestor(batch.tip, newBase).pipe(Effect.provideService(TrainGit.Service, git));
-                if (!landed) {
-                  if (newBase === currentBase || pushAttempt >= 2) {
-                    return yield* new GitCommandError({ command: "push", code: r.code, stderr: `${r.stdout}\n${r.stderr}`.trim().slice(0, 500) });
-                  }
-                  return { ok: false as const, newBase };
+                // (cannot lock ref ...)`. A push can also land although git reports a failure (timeout or dropped
+                // connection); if the first fetch still sees `currentBase`, wait briefly and re-fetch once before
+                // deciding it did not land (2026-12-25 17:18Z: 834-PR push landed seconds after our immediate check).
+                const fetchMainAndCheck = Effect.gen(function* () {
+                  yield* git.run(["fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${cfg.base}:refs/heads/${cfg.base}`], { env: gitEnv });
+                  const newBase = yield* TrainGit.revParse(`refs/heads/${cfg.base}`).pipe(Effect.provideService(TrainGit.Service, git));
+                  const landed = yield* TrainGit.isAncestor(batch.tip, newBase).pipe(Effect.provideService(TrainGit.Service, git));
+                  return { newBase, landed };
+                });
+                let check = yield* fetchMainAndCheck;
+                if (!check.landed && check.newBase === currentBase) {
+                  yield* Effect.sleep(Duration.millis(cfg.pushSettleDelayMs ?? PUSH_SETTLE_DELAY_MS));
+                  check = yield* fetchMainAndCheck;
+                }
+                if (!check.landed) {
+                  const error = new GitCommandError({ command: "push", code: r.code, stderr: `${r.stdout}\n${r.stderr}`.trim().slice(0, 500) });
+                  return { ok: false as const, newBase: check.newBase, error };
                 }
               }
               const nowMs = yield* Clock.currentTimeMillis;
@@ -1792,6 +1908,21 @@ export const layer = Layer.effect(
             pushedAt = pushResult.nowMs;
             break;
           }
+          if (pushResult.newBase === currentBase) {
+            if (sameBaseRetries >= PUSH_SAME_BASE_RETRIES) {
+              return yield* pushResult.error;
+            }
+            sameBaseRetries++;
+            yield* Effect.logWarning("train.push-retry").pipe(
+              Effect.annotateLogs({ attempt: sameBaseRetries, error: pushResult.error.stderr.slice(0, 200) }),
+            );
+            continue;
+          }
+          if (nffReplays >= 2) {
+            return yield* pushResult.error;
+          }
+          nffReplays++;
+          sameBaseRetries = 0;
           // `main` moved while this batch was building/checking: rebuild & check onto the new tip, and re-verify live PR
           // freshness (`refresh`) and `train.verdict` before pushing (SEC-05).
           const { newBase } = pushResult;

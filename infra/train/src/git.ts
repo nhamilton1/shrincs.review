@@ -75,19 +75,21 @@ export function make(dir: string, baseEnv: Record<string, string | undefined> = 
         (err, stdout, stderr) => {
         const code = err ? (typeof (err as { code?: unknown }).code === "number" ? (err as { code: number }).code : 1) : 0;
         // Killed at its timeout (or by a signal), git has no exit code and, run with -q, no stderr either: the log read
-        // "git repack exited 1: " and could not say why (2026-12-24). Name the signal and the timeout instead.
+        // "git repack exited 1: " (2026-12-24) and "git push exited 1: " under allowFail (2026-12-25 17:18Z). Name the
+        // signal and the timeout on both paths.
         const signal = err ? (err as { signal?: unknown }).signal : undefined;
         const killed = typeof signal === "string" && signal !== ""
           ? `killed by ${signal}${(err as { killed?: boolean }).killed ? ` after the ${timeout >= 1000 ? `${Math.round(timeout / 1000)} s` : `${timeout} ms`} timeout` : ""}`
           : "";
+        const diagStderr = killed ? [killed, stderr.trim()].filter(Boolean).join("; ") : stderr;
         if (code !== 0 && !opts.allowFail) {
           resume(Effect.fail(new GitCommandError({
             command: args[0] ?? "git",
             code,
-            stderr: [killed, stderr.trim()].filter(Boolean).join("; ").slice(0, 500),
+            stderr: diagStderr.trim().slice(0, 500),
           })));
         } else {
-          resume(Effect.succeed({ code, stdout, stderr }));
+          resume(Effect.succeed({ code, stdout, stderr: diagStderr }));
         }
       });
       if (opts.input !== undefined) child.stdin?.end(opts.input);
