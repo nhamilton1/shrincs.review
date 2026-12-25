@@ -93,8 +93,9 @@ export interface GateInput {
   /** Gate clock (ISO 8601), for the follow-up `created` bound (ADR 0016); defaults to the current time. */
   now?: string;
   /**
-   * When the pull request was opened (ISO 8601). New records' `created` must be fresh at submission, not at every later
-   * evaluation: a queued PR is gated again by the merge train and by reviews. Unknown: measured against `now`.
+   * When the pull request was opened (ISO 8601). New records' `created`, follow-up `created` and new bug-credit
+   * `granted_at` dates must be fresh at submission, not at every later evaluation: a queued PR is gated again by the
+   * merge train and by reviews. Unknown: measured against `now`.
    */
   submittedAt?: string;
 }
@@ -670,7 +671,7 @@ function bugCreditChanges(input: GateInput): Issue[] {
       level: "error",
     }];
   }
-  return checkBugCreditChanges(base, input.contents[BUG_CREDITS_PATH], input.now ?? new Date().toISOString());
+  return checkBugCreditChanges(base, input.contents[BUG_CREDITS_PATH], input.now ?? new Date().toISOString(), input.submittedAt);
 }
 
 /**
@@ -736,7 +737,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   const errors = [
     ...r.issues,
     ...checkFollowUpCap(input.contents, policy),
-    ...checkFollowUpCreated(input.contents, input.files, input.now ?? new Date().toISOString()),
+    ...checkFollowUpCreated(input.contents, input.files, input.now ?? new Date().toISOString(), input.submittedAt),
     ...checkFindingMissionScope(input.contents, input.files, policy, { branch: r.branch, baseContents: input.baseContents, taskSubject: input.lease.task_subject }),
     ...bugCreditChanges(input),
     ...input.treeIssues,

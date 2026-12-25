@@ -301,6 +301,18 @@ describe("platform bug, feature and security credits (governance/bug-credits.yam
       expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2099-01-01" })))).toEqual(["bug-credit.backdated"]);
       expect(rulesOf(file(legacy, item({ issue: 30000, granted_at: "2026-12-17" })))).toEqual(["bug-credit.backdated"]);
     });
+    // 2026-12-25: a credit PR re-gated by the merge train after the window was failed and closed.
+    it("dates the window's start from submission and its end from now", () => {
+      const head = (day: string) => file(legacy, item({ issue: 30000, granted_at: day }));
+      const at = (day: string, submittedAt?: string) => checkBugCreditChanges(base, head(day), "2026-12-23T00:14:00Z", submittedAt).map((i) => i.rule);
+      expect(at("2026-12-17", "2026-12-19T18:05:00Z")).toEqual([]);
+      expect(at("2026-12-16", "2026-12-19T18:05:00Z")).toEqual(["bug-credit.backdated"]);
+      expect(at("2026-12-17")).toEqual(["bug-credit.backdated"]);
+      expect(at("2026-12-17", "garbage")).toEqual(["bug-credit.backdated"]);
+      expect(at("2026-12-17", "2026-12-24T00:00:00Z")).toEqual(["bug-credit.backdated"]);
+      expect(at("2026-12-23", "2026-12-19T18:05:00Z")).toEqual([]);
+      expect(at("2026-12-24", "2026-12-19T18:05:00Z")).toEqual(["bug-credit.backdated"]);
+    });
     it("refuses a legacy grade on a new entry, whatever its date", () => {
       expect(rulesOf(file(legacy, item({ issue: 30000, severity: "blocker", granted_at: "2026-12-20" })))).toEqual(["bug-credit.backdated"]);
       // The legacy entry already on the base keeps its legacy grade

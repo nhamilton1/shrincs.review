@@ -239,16 +239,21 @@ function subjectOf(e: Record<string, unknown>): string | undefined {
  * sees one file and so can only check order; this compares the head file with the base branch's and the gate's clock:
  * - bug-credit.redated: an entry already on the base keeps its `granted_at`;
  * - bug-credit.backdated: a new entry (a subject the base does not credit) is dated no later than `now`'s UTC day and
- *   no more than BUG_CREDIT_DATE_SLACK_DAYS before it, and uses a points-11 grade, never a legacy one.
+ *   no more than BUG_CREDIT_DATE_SLACK_DAYS before `submittedAt`'s, and uses a points-11 grade, never a legacy one.
+ * The earliest day comes from when the PR was opened: from `now`, a credit PR that waited in the merge queue failed
+ * when the train gated it again and was closed (2026-12-25, the same bug as gate.created-stale). An unknown,
+ * unparsable or later-than-now `submittedAt` falls back to `now`, the stricter bound.
  * Returns nothing when the head file is unchanged or either text does not parse (the tree validation reports that).
  */
-export function checkBugCreditChanges(baseText: string | undefined, headText: string | undefined, now: string): Issue[] {
+export function checkBugCreditChanges(baseText: string | undefined, headText: string | undefined, now: string, submittedAt?: string): Issue[] {
   const head = creditList(headText);
   const base = baseText === undefined ? [] : creditList(baseText);
   const t = Date.parse(now);
   if (!head || !base || Number.isNaN(t)) return [];
+  const submitted = submittedAt !== undefined ? Date.parse(submittedAt) : NaN;
+  const since = Number.isFinite(submitted) && submitted < t ? submitted : t;
   const today = new Date(t).toISOString().slice(0, 10);
-  const earliest = new Date(t - BUG_CREDIT_DATE_SLACK_DAYS * 86_400_000).toISOString().slice(0, 10);
+  const earliest = new Date(since - BUG_CREDIT_DATE_SLACK_DAYS * 86_400_000).toISOString().slice(0, 10);
   const baseDates = new Map<string, unknown>();
   for (const e of base) {
     const s = subjectOf(e);

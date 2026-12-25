@@ -1011,18 +1011,24 @@ export const FOLLOW_UP_TREE_RULES: ReadonlySet<string> = new Set([
   "follow-up.duplicate", "follow-up.rate-limit", "follow-up.promotes-unknown", "follow-up.promoted-twice",
 ]);
 
-/** How far a new record's `created` may lie from the gate's clock when it carries follow-ups. */
+/** How far a new record's `created` may lie from submission (back) or the gate's clock (forward) with follow-ups. */
 export const FOLLOW_UP_CREATED_SLACK_DAYS = 3;
 
 /**
  * `created` is author-written. The rate limit and dedupe order records by it, so a record that the PR ADDS with
- * follow-ups must carry a `created` within FOLLOW_UP_CREATED_SLACK_DAYS of `now` (no back- or forward-dating).
+ * follow-ups must carry a `created` within FOLLOW_UP_CREATED_SLACK_DAYS of submission (no backdating) and of `now`
+ * (no forward-dating). Backdating is measured from `submittedAt`, when the PR was opened: measured from `now`, a PR
+ * that waited in the merge queue went stale when the train gated it again and was closed (2026-12-25, the same bug
+ * as gate.created-stale). An unknown, unparsable or later-than-now `submittedAt` falls back to `now`, the stricter bound.
  */
 export function checkFollowUpCreated(
-  contents: Record<string, string>, files: { path: string; status?: string }[], now: string,
+  contents: Record<string, string>, files: { path: string; status?: string }[], now: string, submittedAt?: string,
 ): Issue[] {
   const added = new Set(files.filter((f) => f.status === "added" || f.status === "renamed").map((f) => f.path));
   const t = Date.parse(now);
+  const submitted = submittedAt !== undefined ? Date.parse(submittedAt) : NaN;
+  const since = Number.isFinite(submitted) && submitted < t ? submitted : t;
+  const slack = FOLLOW_UP_CREATED_SLACK_DAYS * DAY_MS;
   const out: Issue[] = [];
   for (const [path, text] of Object.entries(contents)) {
     if (!path.endsWith(".md") || !added.has(path)) continue;
@@ -1030,7 +1036,7 @@ export function checkFollowUpCreated(
     try { data = parseFrontMatter(text, path).data as Record<string, unknown>; } catch { continue; }
     if (!Array.isArray(data.follow_ups) || data.follow_ups.length === 0) continue;
     const c = Date.parse(String(data.created ?? ""));
-    if (Number.isNaN(c) || Math.abs(t - c) > FOLLOW_UP_CREATED_SLACK_DAYS * DAY_MS) {
+    if (Number.isNaN(c) || since - c > slack || c - t > slack) {
       out.push(err(path, "follow-up.created-stale", `created: a new record with follow_ups must be dated within ${FOLLOW_UP_CREATED_SLACK_DAYS} days of submission`));
     }
   }

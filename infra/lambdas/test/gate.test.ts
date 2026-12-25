@@ -66,6 +66,17 @@ describe("shrincs-gate", () => {
     expect(d.conclusion).toBe("failure");
     expect(d.issues).toContainEqual({ path: "findings/FND-000010/finding.md", rule: "follow-up.created-stale" });
   });
+  // 2026-12-25: queued PRs gated again by the train were measured from the train's clock and closed.
+  it("measures follow-up created from when the PR was opened, not from a later re-evaluation", () => {
+    const md = (created: string) => `---\nid: FND-000010\ncreated: ${created}\npins:\n  - {pin: PIN-R4-bip, path: SHRINCS.md}\nfollow_ups:\n  - {title: t, question: q, why: w, targets: [SPC-root]}\n---\nbody\n`;
+    const stale = (submittedAt?: string) => evaluateGate(base({
+      now: "2026-12-14T00:14:00Z", ...(submittedAt !== undefined ? { submittedAt } : {}),
+      contents: { "findings/FND-000010/finding.md": md("2026-12-10T08:00:00Z") },
+    }), policy).issues.filter((i) => i.rule === "follow-up.created-stale");
+    expect(stale("2026-12-10T18:05:00Z")).toEqual([]);
+    expect(stale()).toHaveLength(1);
+    expect(stale("2026-12-15T00:00:00Z")).toHaveLength(1);
+  });
   it("closes T0 PRs without intake (REQ-212, REQ-1211)", () => {
     const d = evaluateGate(base({ author: { tier: "T0", open_prs: 0, maintainer: false } }), policy);
     expect(d.close).toBe("tier-t0");
@@ -252,6 +263,11 @@ describe("shrincs-gate", () => {
     const unreadable = evaluateGate({ ...pr(credit(24522, "feature", "2026-12-19")), bugCreditsBase: undefined }, policy);
     expect(unreadable.conclusion).toBe("failure");
     expect(unreadable.issues).toContainEqual({ path: "governance/bug-credits.yaml", rule: "bug-credit.base-unreadable" });
+    // 2026-12-25: the earliest day comes from when the PR was opened, so a queued credit PR is not failed by the train.
+    const queued = (submittedAt?: string) => evaluateGate({ ...pr(old + credit(30000, "low", "2026-12-17")), now: "2026-12-23T00:14:00Z", ...(submittedAt !== undefined ? { submittedAt } : {}) }, policy)
+      .issues.map((i) => i.rule).filter((r) => r.startsWith("bug-credit."));
+    expect(queued("2026-12-19T18:05:00Z")).toEqual([]);
+    expect(queued()).toEqual(["bug-credit.backdated"]);
   });
   it("fails missing trailers", () => {
     const d = evaluateGate(base({ commits: [{ sha: "c".repeat(40), message: "x\n\nAgent: a/b\n" }] }), policy);
