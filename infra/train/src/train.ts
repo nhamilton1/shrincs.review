@@ -3,7 +3,7 @@
 // culprits, bisecting when the output names none), re-read every head, then push main once (live) or record what
 // would have been pushed (dry-run). GitHub's queue keeps platform PRs; while it has entries the train holds, because a
 // push that bypasses the queue restarts every merge group (merge-queue runbook 3.1).
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -73,6 +73,8 @@ export interface TrainConfig {
   readonly gcPruneExpire?: string;
   /** Per-command timeout (ms) for mirror maintenance commands (default 10 minutes). */
   readonly gcTimeoutMs?: number;
+  /** `git multi-pack-index repack --batch-size` when the geometric repack fails (default `MIDX_REPACK_BATCH_SIZE`). */
+  readonly midxRepackBatchSize?: string;
   /**
    * Ask for the merge-group verdicts of the candidates while the batch is built and checked, not after (default true).
    * The verdict step still requires a passing verdict for every head pushed; only the calls move earlier.
@@ -280,6 +282,18 @@ export const DEFAULT_PRUNE_PACKED_INTERVAL_MS = 10 * 60_000;
 export const DEFAULT_GC_INTERVAL_MS = 6 * 3600_000;
 export const DEFAULT_GC_PRUNE_EXPIRE = "1.hour.ago";
 export const DEFAULT_GC_TIMEOUT_MS = 600_000;
+/**
+ * A `git fetch` or `repack` that is killed or fails leaves its partial pack behind as `objects/pack/tmp_*` (or
+ * `.tmp-*`, `objects/tmp_obj_*`). Git deletes those only in `git prune`, which the mirror GC runs only after a
+ * successful repack. On 2026-12-25 the train host's 200 GB disk filled with 641 of them (130 GB) after every repack
+ * since 2026-12-22 had failed, and the train stopped for ten hours. Files older than this are never in use: a fetch or
+ * repack that old has been killed by its own timeout.
+ */
+export const STALE_TEMP_PACK_AGE_MS = 3600_000;
+export const DEFAULT_TEMP_PACK_SWEEP_INTERVAL_MS = 10 * 60_000;
+/** `git multi-pack-index repack --batch-size`: the most pack data one bounded consolidation step rewrites. */
+export const MIDX_REPACK_BATCH_SIZE = "2g";
+const TEMP_PACK_NAME = /^(tmp_|\.tmp-)/;
 /** Consecutive identical `(headOid, fetchedRefOid)` `head-moved` drops before escalating to permanent park + close. */
 export const STALE_HEAD_MOVED_CLOSE_THRESHOLD = 3;
 export const MAX_HEADS_CACHE = 20_000;
@@ -350,6 +364,7 @@ interface TrainInternalState {
   firstCycleAt: number | undefined;
   lastRefPruneAt: number | undefined;
   lastPrunePackedAt: number | undefined;
+  lastTempPackSweepAt: number | undefined;
   lastGcAt: number | undefined;
   readonly parked: Map<number, ParkedEntry>;
   /** Consecutive identical `(headOid, fetchedRefOid)` `head-moved` drops to detect stuck GitHub pull refs. */
@@ -448,6 +463,7 @@ export const layer = Layer.effect(
       firstCycleAt: undefined,
       lastRefPruneAt: undefined,
       lastPrunePackedAt: undefined,
+      lastTempPackSweepAt: undefined,
       lastGcAt: undefined,
       parked: loadParkedMap(cfg.parkFile),
       staleHeadMoves: new Map(),
@@ -536,8 +552,56 @@ export const layer = Layer.effect(
       return true;
     };
 
+    /**
+     * Deletes leftover temporary packs (`STALE_TEMP_PACK_AGE_MS`) from killed or failed fetches and repacks. Runs at
+     * startup, before each GC and at most every `DEFAULT_TEMP_PACK_SWEEP_INTERVAL_MS` at the end of a cycle, whether
+     * or not the repack succeeds. File ages use the wall clock, as the file times do.
+     */
+    const sweepTempPacks = Effect.fn("Train.sweepTempPacks")(function* (force = false) {
+      const st = yield* Ref.get(stRef);
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (!force && st.lastTempPackSweepAt !== undefined && nowMs - st.lastTempPackSweepAt < DEFAULT_TEMP_PACK_SWEEP_INTERVAL_MS) return;
+      st.lastTempPackSweepAt = nowMs;
+      const swept = yield* Effect.sync(() => {
+        const cutoff = Date.now() - STALE_TEMP_PACK_AGE_MS;
+        let files = 0;
+        let bytes = 0;
+        let failed = 0;
+        for (const dir of [join(cfg.mirrorDir, "objects", "pack"), join(cfg.mirrorDir, "objects")]) {
+          let names: string[];
+          try {
+            names = readdirSync(dir);
+          } catch {
+            continue;
+          }
+          for (const name of names) {
+            if (!TEMP_PACK_NAME.test(name)) continue;
+            const path = join(dir, name);
+            try {
+              const stat = statSync(path);
+              if (!stat.isFile() || stat.mtimeMs > cutoff) continue;
+              unlinkSync(path);
+              files++;
+              bytes += stat.size;
+            } catch {
+              failed++;
+            }
+          }
+        }
+        return { files, bytes, failed };
+      });
+      if (swept.files > 0 || swept.failed > 0) {
+        yield* Effect.logWarning("train.temp-packs-removed").pipe(
+          Effect.annotateLogs({ files: swept.files, mb: Math.round(swept.bytes / 1e6), failed: swept.failed }),
+        );
+      }
+    });
+
     const ensureMirror = Effect.fn("Train.ensureMirror")(function* () {
-      if (existsSync(join(cfg.mirrorDir, "HEAD"))) return;
+      if (existsSync(join(cfg.mirrorDir, "HEAD"))) {
+        yield* sweepTempPacks(true);
+        return;
+      }
       yield* Effect.try({
         try: () => mkdirSync(cfg.mirrorDir, { recursive: true }),
         catch: (cause) => new TrainStateError({ operation: "ensureMirror.mkdir", cause }),
@@ -1267,6 +1331,8 @@ export const layer = Layer.effect(
       const pruneExpire = cfg.gcPruneExpire ?? DEFAULT_GC_PRUNE_EXPIRE;
 
       const gcStart = yield* Clock.currentTimeMillis;
+      // Free the space first: a repack writes a new pack before it deletes the old ones.
+      yield* sweepTempPacks(true);
       const repacked = yield* git
         .run(["repack", "-q", "-d", "-l", "--geometric=2", "--write-midx", "--write-bitmap-index"], { timeoutMs })
         .pipe(
@@ -1301,14 +1367,35 @@ export const layer = Layer.effect(
           ),
         );
       } else {
-        yield* git.run(["multi-pack-index", "write"], { timeoutMs }).pipe(
+        const indexed = yield* git.run(["multi-pack-index", "write"], { timeoutMs }).pipe(
+          Effect.as(true),
           Effect.catchTag("TrainGit.CommandError", (e) =>
             Effect.logWarning("train.gc-failed").pipe(
               Effect.annotateLogs({ step: "multi-pack-index", error: e.message.slice(0, 200) }),
-              Effect.asVoid,
+              Effect.as(false),
             ),
           ),
         );
+        // A geometric repack of thousands of packs can outrun its timeout on every run (2026-12-22 to 12-25: 3,015
+        // packs, each repack killed after ten minutes), so the pack count only grows. Consolidate in bounded steps
+        // instead, like `git maintenance`'s incremental repack: rewrite the smallest packs up to one batch, then drop
+        // the packs the multi-pack-index no longer uses. Only this process reads the mirror, so the old packs can go
+        // in the same run. Repeated runs converge.
+        if (indexed) {
+          for (const [step, args] of [
+            ["midx-repack", ["multi-pack-index", "repack", `--batch-size=${cfg.midxRepackBatchSize ?? MIDX_REPACK_BATCH_SIZE}`]],
+            ["midx-expire", ["multi-pack-index", "expire"]],
+          ] as const) {
+            yield* git.run([...args], { timeoutMs }).pipe(
+              Effect.catchTag("TrainGit.CommandError", (e) =>
+                Effect.logWarning("train.gc-failed").pipe(
+                  Effect.annotateLogs({ step, error: e.message.slice(0, 200) }),
+                  Effect.asVoid,
+                ),
+              ),
+            );
+          }
+        }
       }
 
       const graphed = yield* git
@@ -1345,7 +1432,10 @@ export const layer = Layer.effect(
         if (verdictPrefetch !== undefined) yield* Fiber.interrupt(verdictPrefetch);
         yield* pruneStalePullRefs();
         const gcRan = yield* runMirrorGc({ idle });
-        if (!gcRan) yield* prunePackedObjects();
+        if (!gcRan) {
+          yield* prunePackedObjects();
+          yield* sweepTempPacks();
+        }
         const nowEnd = yield* Clock.currentTimeMillis;
         const statsEnd = yield* gh.stats();
         ms.total = nowEnd - t0;

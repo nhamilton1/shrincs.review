@@ -1,6 +1,6 @@
 // The merge-train cycle end to end against a local bare repository standing in for GitHub (ADR 5098).
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Cause from "effect/Cause";
@@ -24,6 +24,7 @@ import {
   createCycleVerdictMemo,
   DEFAULT_GC_TIMEOUT_MS,
   selectWaitingRefresh,
+  STALE_TEMP_PACK_AGE_MS,
   StateSink,
   Train,
   TrainConfigService,
@@ -1670,11 +1671,104 @@ describe("Train.cycle (ADR 5098)", () => {
       }).pipe(Effect.provide(layer)),
     );
 
-    expect(logs.filter((l) => l.msg === "train.gc-failed").map((l) => l.step)).toEqual(["repack"]);
+    const failed = logs.filter((l) => l.msg === "train.gc-failed").map((l) => l.step);
+    // The bounded consolidation reads the same broken pack.depth, so it may fail too; the indexes must not.
+    expect(failed[0]).toBe("repack");
+    expect(failed).not.toContain("multi-pack-index");
+    expect(failed).not.toContain("commit-graph");
     expect(logs.filter((l) => l.msg === "train.gc").map((l) => l.repacked)).toEqual([false]);
     expect(readdirSync(join(mirrorDir, "objects", "pack"))).toContain("multi-pack-index");
     expect(existsSync(join(mirrorDir, "objects", "info", "commit-graph"))).toBe(true);
     expect(DEFAULT_GC_TIMEOUT_MS).toBe(600_000);
+  });
+
+  it("consolidates packs in bounded multi-pack-index steps when the geometric repack fails", async () => {
+    setup([1]);
+    const mirrorDir = join(work, "mirror.git");
+    const logs: Record<string, unknown>[] = [];
+    const capture = Logger.make(({ message, fiber }) => {
+      const msg = Array.isArray(message) ? message.join(" ") : String(message);
+      logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+    });
+    let open = [pull(1)];
+    const layer = makeTrainLayer(
+      // Batch size 0 consolidates every pack at once; production batches 2 GB of the smallest packs per run.
+      cfg("live", { gcIntervalMs: 6 * 3600_000, midxRepackBatchSize: "0" }),
+      fakeGitHubLayer(() => open),
+    ).pipe(Layer.merge(TestClock.layer()), Layer.merge(Logger.layer([capture])));
+
+    let packsBefore = 0;
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-16T12:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        yield* t.cycle();
+        // Many small packs, as fetches leave them. `git repack` reads `repack.writeBitmaps` and refuses the bad value;
+        // the `multi-pack-index` steps and `commit-graph` do not read it.
+        for (let i = 0; i < 6; i++) {
+          const sha = execFileSync("git", ["-C", mirrorDir, "hash-object", "-w", "--stdin"], { input: `extra-${i}\n`, encoding: "utf8" }).trim();
+          execFileSync("git", ["-C", mirrorDir, "pack-objects", "-q", join(mirrorDir, "objects", "pack", "pack")], { input: `${sha}\n` });
+        }
+        g(mirrorDir, "multi-pack-index", "write");
+        packsBefore = readdirSync(join(mirrorDir, "objects", "pack")).filter((f) => f.endsWith(".pack")).length;
+        g(mirrorDir, "config", "repack.writeBitmaps", "not-a-bool");
+        open = [];
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+
+    const failed = logs.filter((l) => l.msg === "train.gc-failed").map((l) => l.step);
+    expect(failed).toEqual(["repack"]);
+    const packsAfter = readdirSync(join(mirrorDir, "objects", "pack")).filter((f) => f.endsWith(".pack")).length;
+    expect(packsBefore).toBeGreaterThan(2);
+    expect(packsAfter).toBeLessThan(packsBefore);
+    expect(existsSync(join(mirrorDir, "objects", "info", "commit-graph"))).toBe(true);
+  });
+
+  it("removes stale temporary packs at startup and keeps fresh ones", async () => {
+    setup([1]);
+    const mirrorDir = join(work, "mirror.git");
+    const logs: Record<string, unknown>[] = [];
+    const capture = Logger.make(({ message, fiber }) => {
+      const msg = Array.isArray(message) ? message.join(" ") : String(message);
+      logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+    });
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [])).pipe(
+      Layer.merge(TestClock.layer()),
+      Layer.merge(Logger.layer([capture])),
+    );
+    const packDir = join(mirrorDir, "objects", "pack");
+    const old = (Date.now() - 2 * STALE_TEMP_PACK_AGE_MS) / 1000;
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        // Left behind by fetches killed at their timeout, and one still being written.
+        writeFileSync(join(packDir, "tmp_pack_stale1"), "x".repeat(1000));
+        writeFileSync(join(packDir, ".tmp-123-pack-stale2.pack"), "x");
+        writeFileSync(join(mirrorDir, "objects", "tmp_obj_stale3"), "x");
+        writeFileSync(join(packDir, "tmp_pack_fresh"), "x");
+        for (const f of [join(packDir, "tmp_pack_stale1"), join(packDir, ".tmp-123-pack-stale2.pack"), join(mirrorDir, "objects", "tmp_obj_stale3")]) {
+          utimesSync(f, old, old);
+        }
+        // The next start sweeps them.
+        yield* t.ensureMirror();
+      }).pipe(Effect.provide(layer)),
+    );
+
+    const left = readdirSync(packDir);
+    expect(left).not.toContain("tmp_pack_stale1");
+    expect(left).not.toContain(".tmp-123-pack-stale2.pack");
+    expect(existsSync(join(mirrorDir, "objects", "tmp_obj_stale3"))).toBe(false);
+    expect(left).toContain("tmp_pack_fresh");
+    const removed = logs.filter((l) => l.msg === "train.temp-packs-removed");
+    expect(removed).toHaveLength(1);
+    expect(removed[0]?.files).toBe(3);
+    // Real git state is untouched.
+    expect(existsSync(join(mirrorDir, "HEAD"))).toBe(true);
   });
 
   it("memoizes (pr, head_sha) verdicts within a cycle across rebuilds without caching unavailable results", async () => {
