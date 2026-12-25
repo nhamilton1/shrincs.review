@@ -14,6 +14,7 @@ const DAY = 86_400;
 
 export interface Interface {
   readonly lock: (owner: string, leaseSeconds?: number) => Effect.Effect<boolean, TrainStateError>;
+  readonly release: (owner: string) => Effect.Effect<boolean, TrainStateError>;
   readonly report: (r: CycleReport) => Effect.Effect<void, TrainStateError>;
   readonly status: (fields: Record<string, unknown>) => Effect.Effect<void, TrainStateError>;
   readonly prState: (pr: number, state: string, detail: Record<string, unknown>) => Effect.Effect<void, TrainStateError>;
@@ -47,6 +48,22 @@ export const layer = (table: string) =>
           Effect.as(true),
           Effect.catchTag("TrainAws.ConditionalCheckFailed", () => Effect.succeed(false)),
           Effect.mapError((cause) => new TrainStateError({ operation: "dynamo.lock", cause })),
+        );
+      });
+
+      // Deletes the lock only while `owner` still holds it, so a stopping writer can never free another's lease.
+      // Returns false when the lock is gone or someone else's.
+      const release = Effect.fn("TrainHost.DynamoState.release")(function* (owner: string) {
+        return yield* aws.ddb("DeleteItem", {
+          TableName: table,
+          Key: { pk: s("lock"), sk: s("writer") },
+          ConditionExpression: "#o = :me",
+          ExpressionAttributeNames: { "#o": "owner" },
+          ExpressionAttributeValues: { ":me": s(owner) },
+        }).pipe(
+          Effect.as(true),
+          Effect.catchTag("TrainAws.ConditionalCheckFailed", () => Effect.succeed(false)),
+          Effect.mapError((cause) => new TrainStateError({ operation: "dynamo.release", cause })),
         );
       });
 
@@ -90,7 +107,7 @@ export const layer = (table: string) =>
         }).pipe(Effect.mapError((cause) => new TrainStateError({ operation: "dynamo.prState", cause })));
       });
 
-      return Service.of({ lock, report, status, prState });
+      return Service.of({ lock, release, report, status, prState });
     }),
   );
 

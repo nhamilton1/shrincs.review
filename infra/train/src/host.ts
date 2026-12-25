@@ -586,6 +586,34 @@ export const withHeldLease = <A, E, R>(
     });
   }).pipe(Effect.ensuring(Ref.set(lockHeld, false)));
 
+/**
+ * Runs the daemon loop and, once it ends (SIGTERM/SIGINT interrupt it), frees the writer lock if `owner` still holds
+ * it. The owner is per process, so before this every restart left the old lease standing and the new process sat in
+ * `train.lock-wait` until it expired: 10 restarts on 2026-12-24 each idled the train about 4.5 minutes (9-10
+ * waits). The release is a finalizer, so it runs only after the current pass has stopped (the push is uninterruptible),
+ * and it is conditional on the owner, so it never frees another writer's lease. A failed release is only logged:
+ * the lease still expires on its own. The DeleteItem is one request bounded by the 30 s AWS fetch timeout, inside
+ * systemd's 90 s stop timeout.
+ */
+export const releaseLockOnExit = <A, E, R>(
+  state: Pick<TrainDynamoState.Interface, "release">,
+  owner: string,
+  work: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.ensuring(
+    work,
+    state.release(owner).pipe(
+      Effect.flatMap((released) =>
+        Effect.logInfo("train.lock-released").pipe(Effect.annotateLogs({ owner, released })),
+      ),
+      Effect.catch((e) =>
+        Effect.logWarning("train.lock-release-failed").pipe(
+          Effect.annotateLogs({ owner, error: String(e.cause).slice(0, 200) }),
+        ),
+      ),
+    ),
+  );
+
 /** How often a running cycle refreshes status.json while it is in flight. */
 export const STATUS_HEARTBEAT_EVERY = Duration.seconds(30);
 /** A cycle still running after this long is reported as stalled (well above normal cycles and a six-minute full scan). */
@@ -1261,7 +1289,7 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
           me,
         });
 
-        yield* onePass.pipe(Effect.repeat(Schedule.forever));
+        yield* releaseLockOnExit(state, me, onePass.pipe(Effect.repeat(Schedule.forever)));
       });
 
       if (Option.isSome(cfg.logGroup)) {

@@ -37,6 +37,7 @@ import {
   prsFromEvents,
   pruneStatusBook,
   readHostConfig,
+  releaseLockOnExit,
   STALE_MARGIN_MS,
   syncStatusBookVerdicts,
   VERDICT_CONCURRENCY,
@@ -174,6 +175,79 @@ describe("host helpers (ADR 5098)", () => {
     expect(first).toBe(true);
     expect(JSON.stringify(calls[0])).toContain("attribute_not_exists(pk) OR #o = :me OR #u < :now");
     expect(second).toBe(false);
+  });
+
+  it("the lock release is a conditional delete that only frees our own lease", async () => {
+    const calls: [string, unknown][] = [];
+    let fail = false;
+    const awsLayer = TrainAws.testLayer({
+      ddb: (op, p) =>
+        Effect.gen(function* () {
+          calls.push([op, p]);
+          if (fail) {
+            return yield* new AwsConditionalCheckFailed({ target: "DynamoDB_20120810.DeleteItem", body: "not ours" });
+          }
+          return {} as never;
+        }),
+    });
+    const { first, second } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const st = yield* TrainDynamoState.Service;
+        const first = yield* st.release("host-1-100");
+        fail = true;
+        const second = yield* st.release("host-1-100");
+        return { first, second };
+      }).pipe(Effect.provide(TrainDynamoState.layer("tbl").pipe(Layer.provide(awsLayer)))),
+    );
+    expect(first).toBe(true);
+    expect(second).toBe(false);
+    expect(calls[0]).toEqual([
+      "DeleteItem",
+      {
+        TableName: "tbl",
+        Key: { pk: { S: "lock" }, sk: { S: "writer" } },
+        ConditionExpression: "#o = :me",
+        ExpressionAttributeNames: { "#o": "owner" },
+        ExpressionAttributeValues: { ":me": { S: "host-1-100" } },
+      },
+    ]);
+  });
+
+  describe("releasing the writer lock on shutdown", () => {
+    // 2026-12-24: every restart left the old process's lease standing, and the new one waited about 4.5 minutes.
+    it("releases our lock after the interrupted loop has stopped", async () => {
+      const events: string[] = [];
+      const state = {
+        release: (owner: string) => Effect.sync(() => (events.push(`release:${owner}`), true)),
+      };
+      const exit = await Effect.runPromise(
+        Effect.gen(function* () {
+          const loop = Effect.never.pipe(Effect.ensuring(Effect.sync(() => void events.push("loop-stopped"))));
+          const fiber = yield* Effect.forkChild(releaseLockOnExit(state, "host-1-100", loop));
+          yield* Effect.yieldNow;
+          expect(events).toEqual([]);
+          yield* Fiber.interrupt(fiber);
+          return yield* Fiber.await(fiber);
+        }),
+      );
+      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+      expect(events).toEqual(["loop-stopped", "release:host-1-100"]);
+    });
+
+    it("a failed release is logged, not a startup failure", async () => {
+      const exit = await Effect.runPromise(
+        Effect.gen(function* () {
+          const state = {
+            release: () => Effect.fail(new TrainStateError({ operation: "dynamo.release", cause: "timeout" })),
+          };
+          const fiber = yield* Effect.forkChild(releaseLockOnExit(state, "me", Effect.never));
+          yield* Effect.yieldNow;
+          yield* Fiber.interrupt(fiber);
+          return yield* Fiber.await(fiber);
+        }),
+      );
+      expect(daemonExitLine(exit)).toBeUndefined();
+    });
   });
 
   it("asks hygiene 10 PRs at a time and treats a failed chunk as unavailable (absent)", async () => {
