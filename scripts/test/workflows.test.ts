@@ -371,6 +371,8 @@ describe("workflow files", () => {
     const build = wf.jobs!.build!;
     expect(build.permissions).toEqual({ contents: "read" });
     expect(build["runs-on"]).toBe("${{ vars.CI_SITE_RUNNER || vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}");
+    // The full build job took ~33 min on 2026-12-24/25 and 30 minutes cancelled two scheduled publishes.
+    expect(build["timeout-minutes"]).toBe(60);
     expect(build.concurrency).toEqual({ group: "site-build", "cancel-in-progress": "${{ github.event_name == 'push' }}" });
     const packStep = (build.steps ?? []).find((s) => s.name === "pack site.tgz")!;
     expect(packStep.run).toContain("set -euo pipefail");

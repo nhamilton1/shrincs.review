@@ -65,7 +65,10 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.SITE_SCHEDULE_ENABLED == 'true')
     runs-on: ${{ vars.CI_SITE_RUNNER || vars.CI_PLATFORM_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    # 60, the policy maximum: on 2026-12-24 the build step grew from 742-946 s to 1,459-1,657 s on the 16 GiB
+    # runner (shard 0 near its 6 GiB heap), the job to ~33 min, and the 30-minute limit cancelled the 20:26Z and
+    # 00:41Z scheduled runs after `build` had finished. A larger CI_SITE_RUNNER is the lever past this.
+    timeout-minutes: 60
     concurrency:
       group: site-build
       cancel-in-progress: ${{ github.event_name == 'push' }}
