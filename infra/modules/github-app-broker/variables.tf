@@ -253,12 +253,12 @@ variable "webhook_reserved_concurrency" {
 }
 
 variable "hygiene_reserved_concurrency" {
-  description = "Reserved concurrency of the hygiene Lambda; -1 = unreserved. A reservation is also a cap: the gate reached 188 concurrent runs on 2026-12-17, and the 400 account limit, the 100 AWS keeps unreserved and the other reservations leave no room for a cap that high. Set one only after the account limit is raised."
+  description = "Reserved concurrency of the hygiene Lambda, which is also its cap; -1 = unreserved. Capped at 20 since 2026-12-25: about 85-95% of hygiene's GB-seconds are 200-400 s base-archive loads at 10 GB, and each extra warm instance adds its own loads, so the cost scales with concurrency, not with events (166-188 concurrent runs on 12-17 and 12-24). Hygiene is invoked asynchronously, so throttled events stay in Lambda's queue and are retried for up to 6 hours (backoff up to 5 minutes) and expired ones reach the async-failures queue. A replay of 12-24's flood arrivals put the p99 queue delay at about 200 s with 20 slots, and 0 s at normal volume. Raise it if the failures queue or the gate's latency alarm fires."
   type        = number
-  default     = -1
+  default     = 20
   validation {
-    condition     = var.hygiene_reserved_concurrency == -1 || var.hygiene_reserved_concurrency >= 200
-    error_message = "hygiene_reserved_concurrency must be -1 (unreserved) or at least 200, above the gate's observed peak."
+    condition     = var.hygiene_reserved_concurrency == -1 || var.hygiene_reserved_concurrency >= 10
+    error_message = "hygiene_reserved_concurrency must be -1 (unreserved) or at least 10."
   }
 }
 

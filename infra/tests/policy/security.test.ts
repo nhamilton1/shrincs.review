@@ -165,9 +165,9 @@ describe("edge WAFv2 and security EventBridge feeds", () => {
     expect(orch).toMatch(/scheduler\.amazonaws\.com[\s\S]*?aws:SourceAccount/);
   });
 
-  it("brokers reserve concurrency by default and hygiene is not capped below its peak; GitHub rulesets enforce CODEOWNERS stale-review dismissal, content-PR queueability, and refs/tags/* (SEC-19, SEC-23)", () => {
+  it("brokers reserve concurrency by default and hygiene has a cost cap; GitHub rulesets enforce CODEOWNERS stale-review dismissal, content-PR queueability, and refs/tags/* (SEC-19, SEC-23)", () => {
     const gabVars = tf.find((t) => t.path === "modules/github-app-broker/variables.tf")?.code ?? "";
-    expect(gabVars).toMatch(/variable "hygiene_reserved_concurrency"[\s\S]*?default\s*=\s*-1\b/);
+    expect(gabVars).toMatch(/variable "hygiene_reserved_concurrency"[\s\S]*?default\s*=\s*20\b/);
     expect(gabVars).toMatch(/variable "broker_reserved_concurrency"[\s\S]*?default\s*=\s*2\b/);
     const gh = tf.find((t) => t.path === "modules/github/main.tf")?.code ?? "";
     const mainRuleset = resources(gh, "github_repository_ruleset").find((r) => r.name === "main")?.body ?? "";
