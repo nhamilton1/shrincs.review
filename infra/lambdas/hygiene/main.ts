@@ -130,7 +130,10 @@ export function transientHygieneSkipReason(error: unknown): TransientHygieneSkip
   if (e instanceof Error && e.message === "hygiene: PR head changed during evaluation") return "head-changed";
   if (e instanceof GitHubError) {
     if (e.status === 422 && /diff is taking too long/i.test(e.message)) return "diff-timeout";
-    if (e.status === 502 || e.status === 503 || e.status === 504) return "github-5xx";
+    // 500 too: on 2026-12-24/25 GitHub answered 500 on `POST /check-runs` 123 times in 6 h, each logged as
+    // hygiene.failed. With async retries at 0 the event is dropped either way; the reconciler sweep recovers it,
+    // as for 502-504. Matches the >= 500 rule in adapters.ts, handler.ts and lib/github.ts.
+    if (e.status === 500 || e.status === 502 || e.status === 503 || e.status === 504) return "github-5xx";
   }
   return undefined;
 }

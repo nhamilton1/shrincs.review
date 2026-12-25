@@ -613,13 +613,14 @@ describe("main transient error clean acks and early skips", () => {
     ["merge-pending", "merge-pending"],
     ["rate-limited", "rate-limited"],
     ["503", "github-5xx"],
+    ["500", "github-5xx"],
     ["422", "diff-timeout"],
   ] as const)("cleanly acknowledges %s without retrying", async (mode, skipped) => {
     const { h } = makeTransientHandler(mode);
     await expect(h(prOpened())).resolves.toMatchObject({ evaluated: [], closed: [], intake: [], skipped });
   });
 
-  it.each(["401", "500"] as const)("still fails on non-transient %s", async (mode) => {
+  it.each(["401"] as const)("still fails on non-transient %s", async (mode) => {
     const { h } = makeTransientHandler(mode);
     await expect(h(prOpened())).rejects.toBeInstanceOf(GitHubError);
   });
@@ -634,7 +635,10 @@ describe("main transient error clean acks and early skips", () => {
     expect(transientHygieneSkipReason(new GitHubError(503, "GET", "/pulls/5", "unavailable"))).toBe("github-5xx");
     expect(transientHygieneSkipReason(new GitHubError(422, "GET", "/pulls/5/files", "Sorry, this diff is taking too long to generate."))).toBe("diff-timeout");
     expect(transientHygieneSkipReason(new GitHubError(401, "GET", "/pulls/5", "Bad credentials"))).toBeUndefined();
-    expect(transientHygieneSkipReason(new GitHubError(500, "GET", "/pulls/5", "boom"))).toBeUndefined();
+    // 2026-12-24/25: 123 x 500 on POST /check-runs in 6 h were dropped as hygiene.failed.
+    expect(transientHygieneSkipReason(new GitHubError(500, "POST", "/check-runs", "boom"))).toBe("github-5xx");
+    expect(transientHygieneSkipReason(new GitHubError(404, "POST", "/check-runs", "Not Found"))).toBeUndefined();
+    expect(transientHygieneSkipReason(new GitHubError(501, "GET", "/pulls/5", "not implemented"))).toBeUndefined();
   });
 
   it("skips workflow_run without checkpoint before scratch cleanup or any GitHub call", async () => {
