@@ -1764,8 +1764,8 @@ describe("Train.cycle (ADR 5098)", () => {
     );
     expect(r1.pushed?.prs).toEqual([1]);
     // The first cycle's fetch fills the empty mirror.
-    expect(fetchTimeouts[0]).toBe(45 * 60_000);
-    expect(INITIAL_FETCH_TIMEOUT_MS).toBe(45 * 60_000);
+    expect(fetchTimeouts[0]).toBe(90 * 60_000);
+    expect(INITIAL_FETCH_TIMEOUT_MS).toBe(90 * 60_000);
     // Once main is there, fetches are incremental and keep the default.
     expect(r2.pushed?.prs).toEqual([2]);
     expect(r2.later.length).toBeGreaterThan(0);

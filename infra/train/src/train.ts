@@ -296,11 +296,11 @@ export const MIDX_REPACK_BATCH_SIZE = "2g";
 const TEMP_PACK_NAME = /^(tmp_|\.tmp-)/;
 /**
  * Time a fetch into an empty mirror gets: on first start, or after the mirror repair recreated it. That fetch downloads
- * the whole repository with every open PR's head (tens of GB at about 70 MB/s on 2026-12-25), and git's default
- * 180 s killed it at 15:27Z and 15:34Z: each try started over, so the train could not recover by itself. A GitHub
- * App token lasts an hour.
+ * the whole repository with every open PR's head. On 2026-12-25 git's default 180 s killed it twice; with 45 minutes
+ * the recreated mirror filled in about 47 minutes of cycle (10 GB downloaded in about 10, then about 30 of index-pack
+ * on the host's 2 vCPUs), too close to the limit. Only the download uses the GitHub App token (valid an hour).
  */
-export const INITIAL_FETCH_TIMEOUT_MS = 45 * 60_000;
+export const INITIAL_FETCH_TIMEOUT_MS = 90 * 60_000;
 /**
  * `git fetch` errors that mean the mirror itself is damaged, not GitHub or the network. On 2026-12-25 the disk filled
  * at 02:25Z; after the 12:11Z reboot every fetch failed with "commit … exists in commit-graph but not in the object
