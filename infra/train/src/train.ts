@@ -300,7 +300,9 @@ const TEMP_PACK_NAME = /^(tmp_|\.tmp-)/;
  * database", and the train merged nothing until an operator repaired the mirror by hand.
  */
 export const COMMIT_GRAPH_DAMAGE = /exists in commit-graph but not in the object database|commit-graph (?:file|chain)[^\n]*(?:corrupt|invalid|too small)|multi-pack-index[^\n]*(?:corrupt|invalid|missing|checksum)/i;
-export const MIRROR_OBJECT_DAMAGE = /\bbad object\b|missing (?:blob|tree|commit|tag) object|did not send all necessary objects|unable to read [0-9a-f]{40}|loose object [0-9a-f]{40}[^\n]* is corrupt|packfile [^\n]* cannot be accessed|fatal: not a git repository/i;
+// "Could not read <oid>" is what git printed once the commit-graph was gone and the objects were too (2026-12-25 14:30Z);
+// the first pattern missed it, so the train dropped its indexes every cycle and never recreated the mirror.
+export const MIRROR_OBJECT_DAMAGE = /\bbad object\b|missing (?:blob|tree|commit|tag) object|did not send all necessary objects|(?:unable to|could not) read [0-9a-f]{40}|could not parse object [0-9a-f]{40}|unable to parse commit [0-9a-f]{40}|object file [^\n]* is empty|loose object [0-9a-f]{40}[^\n]* is corrupt|packfile [^\n]* cannot be accessed|fatal: not a git repository/i;
 /** A full disk or a dropped connection also breaks a fetch's pack; starting the mirror over would not help either. */
 const NOT_MIRROR_DAMAGE = /No space left on device|early EOF|RPC failed|Could not resolve host|Connection (?:reset|timed out)|HTTP [45]\d\d/i;
 const isMirrorDamage = (e: GitCommandError) =>

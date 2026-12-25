@@ -1737,6 +1737,7 @@ describe("Train.cycle (ADR 5098)", () => {
       'for a in "$@"; do [ "$a" = fetch ] || continue',
       '  [ -f "$FAKE_MIRROR/objects/info/commit-graph" ] && { echo "error: commit e003608b64e25e8ab0e2f9729faa515155edfb00 exists in commit-graph but not in the object database" >&2; exit 128; }',
       '  [ -f "$FAKE_MIRROR/objects/info/lost-objects" ] && { echo "fatal: bad object refs/pull/1/head" >&2; exit 128; }',
+      '  [ -f "$FAKE_MIRROR/objects/info/unreadable" ] && { echo "error: Could not read 322d96bd8ce37242f9dc341eb3395aad74adbcd7" >&2; echo "error: Could not read e402017234484f50097e804258f22b61e95aceea" >&2; exit 128; }',
       '  [ -f "$FAKE_MIRROR/objects/info/offline" ] && { echo "fatal: unable to access \'https://github.com/o/r.git/\': Could not resolve host: github.com" >&2; exit 128; }',
       '  [ -f "$FAKE_MIRROR/objects/info/disk-full" ] && { echo "fatal: write error: No space left on device fatal: fetch-pack: invalid index-pack output" >&2; exit 128; }',
       "done",
@@ -1780,6 +1781,11 @@ describe("Train.cycle (ADR 5098)", () => {
       expect(Exit.isSuccess(b.exit) && b.exit.value.pushed?.prs).toEqual([1]);
       expect(b.steps).toEqual(["drop-indexes", "recreate"]);
       expect(existsSync(join(b.mirrorDir, "objects", "info", "lost-objects"))).toBe(false);
+
+      // What production printed once the commit-graph was dropped (2026-12-25 14:30Z): recreate as well.
+      const b2 = await run(["commit-graph", "unreadable"]);
+      expect(Exit.isSuccess(b2.exit) && b2.exit.value.pushed?.prs).toEqual([1]);
+      expect(b2.steps).toEqual(["drop-indexes", "recreate"]);
 
       // GitHub unreachable is not damage: no repair, and the mirror is kept.
       const c = await run(["offline"]);
