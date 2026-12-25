@@ -6,7 +6,7 @@ import { FakeInvoker, MemoryObjectStore, MemoryQueue, StaticSecrets, fakeFetch, 
 import { SITE_TRIGGERS, bodyHash, signGithub, sideRoutesFor, toApiEvent } from "../webhook-ingest/core.ts";
 import { S3Dedup } from "../webhook-ingest/dedup.ts";
 import { ALLOWED_TRIGGERS } from "../site-deployer/attestation.ts";
-import { configFromEnv, isDisabledQueue, makeWebhookHandler, parseBotSenderIds, REQUIRED_ENV } from "../webhook-ingest/main.ts";
+import { API_ROUTE_TIMEOUT_MS, configFromEnv, isDisabledQueue, makeWebhookHandler, parseBotSenderIds, REQUIRED_ENV } from "../webhook-ingest/main.ts";
 import type { Logger } from "../lib/env.ts";
 
 const WEBHOOK = "whsec-test";
@@ -243,8 +243,35 @@ describe("webhook-ingest main", () => {
     expect(down.store.objects.has("audit-bucket/audit/d-retry")).toBe(true);
     expect([...down.store.objects.keys()].some((k) => k.endsWith("/done"))).toBe(false);
     expect([...down.store.objects.keys()].some((k) => k.endsWith("/lock"))).toBe(false);
-    expect(down.f.requests.length).toBe(3); // idempotent call, two retries
+    // One attempt, no retries (API_ROUTE_TIMEOUT_MS): the reconciler's redelivery is the retry. The job is queued first.
+    expect(down.f.requests.length).toBe(1);
+    expect(down.queue.json(env.JOB_QUEUE_URL)).toHaveLength(1);
+    expect(down.logs.filter((l) => l.level === "error")).toStrictEqual([
+      { level: "error", msg: "webhook.fanout-failed", fields: { operation: "send", route: "api", api_status: 503 } },
+    ]);
   });
+
+  it("gives up on a hanging Task API after one 2.5 s attempt, inside GitHub's 10 s, after the queue routes (2026-12-24/25)", async () => {
+    const w = world();
+    const hang = vi.fn((_url: string, init: RequestInit = {}) => new Promise<Response>((_, reject) => {
+      init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    }));
+    const h = makeWebhookHandler(configFromEnv(env), { secrets: w.secrets, store: w.store, queue: w.queue, invoker: w.invoker, fetch: hang, sleep: async () => {}, now: () => NOW, logger: {
+      debug() {}, info() {}, warn() {}, error: (msg, fields) => void w.logs.push({ level: "error", msg, fields }), child() { return this; },
+    } });
+    const started = Date.now();
+    const r = await h(event("push", { ref: "refs/heads/main", after: "b".repeat(40), repository }, "d-hang"));
+    const elapsed = Date.now() - started;
+    expect(r.statusCode).toBe(502);
+    expect(hang).toHaveBeenCalledTimes(1);
+    expect(elapsed).toBeGreaterThanOrEqual(API_ROUTE_TIMEOUT_MS - 50);
+    expect(elapsed).toBeLessThan(4000);
+    expect(w.queue.json(env.JOB_QUEUE_URL)).toHaveLength(1);
+    expect(w.queue.json(env.TRAIN_QUEUE_URL)).toHaveLength(1);
+    expect(w.logs).toStrictEqual([
+      { level: "error", msg: "webhook.fanout-failed", fields: { operation: "send", route: "api", api_failure: "timeout" } },
+    ]);
+  }, 10_000);
 
   it("invokes merge-queue only on successful Actions PR check suites, and site-deployer on a successful site workflow run on main", async () => {
     const w = world();
@@ -463,12 +490,17 @@ describe("webhook-ingest dedup and replay protection", () => {
 
   function flakyWorld(opts: { apiAlwaysDuplicate?: boolean; botIds?: string } = {}) {
     const apiCalls: string[] = [];
+    let failApi = 0;
     let applied = new Set<string>();
     const f = fakeFetch((r) => {
       if (r.url.pathname !== "/internal/events") return undefined;
       const v = verifyInternal(HMAC, { timestamp: r.headers["x-shrincs-timestamp"], delivery: r.headers["x-shrincs-delivery"], signature: r.headers["x-shrincs-signature-256"] }, r.body, NOW);
       if (!v.ok) return jsonResponse({ error: "unauthenticated" }, 401);
       apiCalls.push(v.delivery);
+      if (failApi > 0) {
+        failApi--;
+        return jsonResponse({ error: "unavailable" }, 503);
+      }
       // The real API: a second use of a delivery ID is 409 duplicate-delivery.
       if (applied.has(v.delivery) || opts.apiAlwaysDuplicate) return jsonResponse({ error: "idempotency-conflict", reason: "duplicate-delivery" }, 409);
       applied.add(v.delivery);
@@ -497,20 +529,20 @@ describe("webhook-ingest dedup and replay protection", () => {
     const h = makeWebhookHandler(configFromEnv({ ...env, BOT_SENDER_IDS: opts.botIds }), {
       secrets: new StaticSecrets({ "arn:webhook": WEBHOOK, "arn:hmac": HMAC }), store, queue, invoker, fetch: f, sleep: async () => {}, now: () => new Date(now), logger: quietLog,
     });
-    return { h, store, queue, invoker, apiCalls, deletes, failNextJobs: (n: number) => (failJobs = n), advance: (ms: number) => (now += ms), resetApi: () => (applied = new Set()) };
+    return { h, store, queue, invoker, apiCalls, deletes, failNextJobs: (n: number) => (failJobs = n), failNextApi: (n: number) => (failApi = n), advance: (ms: number) => (now += ms), resetApi: () => (applied = new Set()) };
   }
 
-  it("(a) partial failure: api succeeded, jobs failed → 502; the byte-identical redelivery re-runs only jobs, then is a duplicate", async () => {
+  it("(a) partial failure: jobs succeeded, api failed → 502; the byte-identical redelivery re-runs only api, then is a duplicate", async () => {
     const w = flakyWorld();
     const e = event("push", push, "aaaaaaaa-0000-0000-0000-000000000001");
-    w.failNextJobs(1);
+    w.failNextApi(1);
     expect((await w.h(e)).statusCode).toBe(502);
     expect(w.apiCalls).toEqual(["aaaaaaaa-0000-0000-0000-000000000001"]);
-    expect(w.queue.json(env.JOB_QUEUE_URL)).toHaveLength(0);
+    expect(w.queue.json(env.JOB_QUEUE_URL)).toHaveLength(1); // api runs last, after the queue routes
     const again = await w.h(e);
     expect(again.statusCode).toBe(202);
-    expect(w.apiCalls).toHaveLength(1); // api route already complete: not re-sent
-    expect(w.queue.json(env.JOB_QUEUE_URL)).toHaveLength(1);
+    expect(w.apiCalls).toHaveLength(2);
+    expect(w.queue.json(env.JOB_QUEUE_URL)).toHaveLength(1); // jobs route already complete: not re-sent
     expect(JSON.parse((await w.h(e)).body).outcome).toBe("duplicate");
     expect(w.queue.json(env.JOB_QUEUE_URL)).toHaveLength(1);
   });
@@ -864,7 +896,7 @@ describe("webhook-ingest early event filtering (zero S3 / fan-out for dead event
 
     const closed = await w.h(event("pull_request", pr("closed", { merged: true }), "d-pr-close"));
     expect(JSON.parse(closed.body)).toEqual({ outcome: "accepted" });
-    expect(w.logs.filter((l) => l.msg === "webhook").at(-1)?.fields?.routes).toEqual(["hygiene", "api", "orchestrator", "train"]);
+    expect(w.logs.filter((l) => l.msg === "webhook").at(-1)?.fields?.routes).toEqual(["hygiene", "orchestrator", "train", "api"]);
     expect(w.store.objects.has("audit-bucket/audit/d-pr-close")).toBe(true);
     expect(w.received.at(-1)?.body).toMatchObject({ type: "pr.merged", pr: 12 });
     expect(w.invoker.calls.map((c) => c.name)).toEqual([env.HYGIENE_FUNCTION_NAME, env.HYGIENE_FUNCTION_NAME]);

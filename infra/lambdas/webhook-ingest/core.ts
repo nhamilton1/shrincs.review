@@ -519,7 +519,11 @@ export async function ingest(req: IngestRequest, deps: IngestDeps): Promise<Inge
   }
   const allRoutes: Route[] = routesFor(eventName, action, payload);
   if (deps.sideRoutes) allRoutes.push(...sideRoutesFor(eventName, action, payload, deps.sideRoutes));
-  const routes = allRoutes.filter((route) => !deps.disabledRoutes?.has(route));
+  // `api` goes last (a stable move; routes are independent and each has its own completion marker): it is the one
+  // synchronous HTTP call and the slowest route, and when it times out the queue and invoke routes before it are
+  // already marked done, so a redelivery repeats only `api` (2026-12-24/25: 159 api failures at the API restart).
+  const routes = allRoutes.filter((route) => !deps.disabledRoutes?.has(route) && route !== "api");
+  if (allRoutes.includes("api") && !deps.disabledRoutes?.has("api")) routes.push("api");
   // No consumer: return before any lock, audit or dedup S3 write.
   if (routes.length === 0) return { status: 202, outcome: "ignored-event" };
   return Effect.runPromise(deliverWebhook(req.body, delivery, eventName, payload, routes, deps));

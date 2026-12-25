@@ -93,7 +93,7 @@ describe("webhook-ingest", () => {
   it("routes pushes to the default branch only", async () => {
     const { d } = deps();
     const base = { repository: { full_name: "o/r", default_branch: "main" }, before: "a", after: "b" };
-    expect((await ingest(req("push", { ...base, ref: "refs/heads/main" }, "p1"), d)).routes).toEqual(["api", "jobs"]);
+    expect((await ingest(req("push", { ...base, ref: "refs/heads/main" }, "p1"), d)).routes).toEqual(["jobs", "api"]);
     expect((await ingest(req("push", { ...base, ref: "refs/heads/other" }, "p2"), d)).outcome).toBe("ignored-event");
   });
 

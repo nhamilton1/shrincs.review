@@ -16,7 +16,7 @@ import { S3ObjectStore } from "../lib/aws/s3.ts";
 import { SqsQueue } from "../lib/aws/sqs.ts";
 import { DEFAULT_REPO, intEnv, makeLogger, readEnv, type Logger } from "../lib/env.ts";
 import type { FetchLike, FunctionInvoker, ObjectStore, Queue, SecretStore } from "../lib/ports.ts";
-import { TaskApiClient } from "../lib/task-api.ts";
+import { TaskApiClient, TaskApiError } from "../lib/task-api.ts";
 import { ingest, MAX_BODY_BYTES, toApiEvent, type FanoutFailure, type NormalizedEvent, type Route } from "./core.ts";
 import { S3Dedup } from "./dedup.ts";
 import type { FunctionUrlEvent } from "./handler.ts";
@@ -67,6 +67,23 @@ export interface FunctionUrlResult {
   body: string;
 }
 
+/**
+ * The Task API call budget for the `api` route: one attempt, 2.5 s. GitHub gives a delivery 10 s, and on 2026-12-24/25
+ * the client defaults (8 s x 3 attempts) kept invocations open up to 20.75 s (122 over 10 s in 6 h), pinning the
+ * function at its 110 reserved concurrency and throttling 962 deliveries. A failed or slow call answers 502 instead;
+ * the reconciler redelivers every delivery without a 2xx, the API's own workers back it up (pr_reconcile for
+ * pr.merged/pr.closed, the content sync interval for push), and the redelivery's same delivery ID makes an
+ * already-applied event a 409 duplicate, which counts as success.
+ */
+export const API_ROUTE_TIMEOUT_MS = 2500;
+
+/** Fixed classification of a failed `api` send for `webhook.fanout-failed` (never an error message). */
+function apiFailureFields(e: unknown): Record<string, string | number> {
+  if (e instanceof TaskApiError) return { api_status: e.status };
+  if (e instanceof DOMException && e.name === "TimeoutError") return { api_failure: "timeout" };
+  return { api_failure: "error" };
+}
+
 const reply = (statusCode: number, outcome: string): FunctionUrlResult => ({ statusCode, headers: { "content-type": "application/json" }, body: JSON.stringify({ outcome }) });
 
 /** Safe for logs: only short lowercase identifiers; unsigned headers never reach the log verbatim. */
@@ -76,7 +93,10 @@ function logToken(v: unknown): string | undefined {
 
 export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
   const log = ports.logger ?? makeLogger({ fn: "webhook-ingest" });
-  const api = new TaskApiClient({ base: cfg.TASK_API_BASE, secret: () => ports.secrets.getString(cfg.INTERNAL_HMAC_SECRET_ARN), fetch: ports.fetch, sleep: ports.sleep, now: ports.now });
+  const api = new TaskApiClient({
+    base: cfg.TASK_API_BASE, secret: () => ports.secrets.getString(cfg.INTERNAL_HMAC_SECRET_ARN), fetch: ports.fetch, sleep: ports.sleep, now: ports.now,
+    timeoutMs: API_ROUTE_TIMEOUT_MS, retries: 0,
+  });
   const repos = new Set([cfg.CONTENT_REPO, cfg.PLATFORM_REPO]);
   const botSenderIds = parseBotSenderIds(cfg.BOT_SENDER_IDS);
   const botSenderLogins = cfg.BOT_SENDER_LOGINS?.trim()
@@ -149,6 +169,7 @@ export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
 
     const webhookSecret = await ports.secrets.getString(cfg.WEBHOOK_SECRET_ARN);
     let failure: FanoutFailure | undefined;
+    let apiFailure: Record<string, string | number> | undefined;
     try {
       const r = await ingest({ headers, body }, {
         webhookSecret,
@@ -172,7 +193,12 @@ export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
             log.warn("webhook.foreign-repo", { route });
             return;
           }
-          await send(route, ev);
+          try {
+            await send(route, ev);
+          } catch (e) {
+            if (route === "api") apiFailure = apiFailureFields(e);
+            throw e;
+          }
         },
       });
       // The signature covers neither header. Only log internal classifications and allowlisted event/action tokens,
@@ -195,7 +221,7 @@ export function makeWebhookHandler(cfg: WebhookConfig, ports: WebhookPorts) {
       });
       return reply(r.status, r.outcome);
     } catch {
-      log.error("webhook.fanout-failed", failure ?? { operation: "ingest" });
+      log.error("webhook.fanout-failed", { ...(failure ?? { operation: "ingest" }), ...(apiFailure ?? {}) });
       return reply(502, "fanout-failed");
     }
   };
