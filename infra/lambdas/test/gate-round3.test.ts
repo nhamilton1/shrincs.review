@@ -62,6 +62,28 @@ describe("gate round 3: record ownership and immutability", () => {
     expect(today).not.toContain("gate.created-future");
   });
 
+  // 2026-12-25 00Z: queued PRs gated again by the train went stale at midnight and were closed.
+  it("measures created freshness from when the PR was opened, not from a later re-evaluation", () => {
+    const wdr = "findings/FND-000010/withdrawal.md";
+    const later = (created: string, submittedAt?: string) => mkInput({
+      files: [{ path: wdr, status: "added", bytes: 100 }],
+      contents: { [wdr]: `---\nid: WDR-000010\nauthors:\n  - 100\ncreated: ${created}\n---\n` },
+      now: "2026-12-18T00:14:00Z",
+      ...(submittedAt !== undefined ? { submittedAt } : {}),
+    });
+    const queued = rules(later("2026-12-15", NOW), wdr);
+    expect(queued).not.toContain("gate.created-stale");
+    expect(queued).not.toContain("gate.withdrawal-backdated");
+    expect(rules(later("2026-12-14", NOW), wdr)).toContain("gate.withdrawal-backdated");
+    expect(rules(later("2026-12-12", NOW), wdr)).toContain("gate.created-stale");
+    // Unknown, unparsable or future submission times fall back to the gate clock.
+    expect(rules(later("2026-12-15"), wdr)).toContain("gate.created-stale");
+    expect(rules(later("2026-12-15", "garbage"), wdr)).toContain("gate.created-stale");
+    expect(rules(later("2026-12-15", "2026-12-19T00:00:00Z"), wdr)).toContain("gate.created-stale");
+    // The future bound stays on the gate clock.
+    expect(rules(later("2026-12-18", NOW), wdr)).not.toContain("gate.created-future");
+  });
+
   describe("amendments", () => {
     const amend = (head: string, amendmentBase?: GateInput["amendmentBase"]) => mkInput({
       pr: { ...mkInput().pr, branch: "a/FND-000010", title: "FND-000010 amend: clarify" },

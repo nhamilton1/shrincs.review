@@ -247,6 +247,8 @@ export interface GhPull {
   labels?: { name: string }[];
   /** Present on a single-PR GET; the files listing stops at 3000 of them. */
   changed_files?: number;
+  /** When the pull request was opened (ISO 8601). */
+  created_at?: string;
 }
 
 export interface GhPullFile {

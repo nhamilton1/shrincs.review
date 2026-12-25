@@ -92,6 +92,11 @@ export interface GateInput {
   queueHeadChanged?: boolean;
   /** Gate clock (ISO 8601), for the follow-up `created` bound (ADR 0016); defaults to the current time. */
   now?: string;
+  /**
+   * When the pull request was opened (ISO 8601). New records' `created` must be fresh at submission, not at every later
+   * evaluation: a queued PR is gated again by the merge train and by reviews. Unknown: measured against `now`.
+   */
+  submittedAt?: string;
 }
 
 
@@ -341,6 +346,12 @@ function checkRecordOwnershipAndImmutability(
   if (input.pr.number >= AUTHOR_CHECK_PR_NUMBER_MIN) {
     const added = new Set(input.files.filter((f) => f.status === "added" || f.status === "renamed").map((f) => f.path));
     const nowMs = input.now !== undefined ? Date.parse(input.now) : NaN;
+    // Staleness and backdating are measured from when the PR was opened, not from this evaluation. Measured from
+    // `now`, a date-only `created` went stale at 00:00Z two days on while its PR sat in the merge queue: by
+    // 2026-12-25 02:35Z the train had failed 283 queued PRs and closed 147 (PR 177794 passed at 18:05Z and was closed
+    // at 00:14Z, same head). An unknown or later-than-now time falls back to `now`, the stricter bound.
+    const submittedParsed = input.submittedAt !== undefined ? Date.parse(input.submittedAt) : NaN;
+    const submittedMs = Number.isFinite(submittedParsed) && submittedParsed < nowMs ? submittedParsed : nowMs;
     for (const [path, text] of Object.entries(input.contents)) {
       if (!path.endsWith(".md") || !added.has(path)) continue;
       let data: Record<string, unknown>;
@@ -369,7 +380,7 @@ function checkRecordOwnershipAndImmutability(
       }
       if (Number.isFinite(nowMs) && typeof data.created === "string") {
         const createdMs = Date.parse(data.created);
-        if (Number.isNaN(createdMs) || nowMs - createdMs > RECORD_CREATED_SLACK_MS) {
+        if (Number.isNaN(createdMs) || submittedMs - createdMs > RECORD_CREATED_SLACK_MS) {
           out.push({
             path,
             rule: "gate.created-stale",
@@ -379,7 +390,7 @@ function checkRecordOwnershipAndImmutability(
         } else if (createdMs > nowMs + RECORD_CREATED_FUTURE_MS) {
           // A future `created` would place a review after an automatic designation it actually fed.
           out.push({ path, rule: "gate.created-future", message: "new record created date may not be in the future", level: "error" });
-        } else if (/\/withdrawal\.md$/.test(path) && createdMs < nowMs - (data.created.includes("T") ? WITHDRAWAL_BACKDATE_ISO_MS : WITHDRAWAL_BACKDATE_MS)) {
+        } else if (/\/withdrawal\.md$/.test(path) && createdMs < submittedMs - (data.created.includes("T") ? WITHDRAWAL_BACKDATE_ISO_MS : WITHDRAWAL_BACKDATE_MS)) {
           // A backdated withdrawal would erase a refutation decided before it was filed.
           out.push({ path, rule: "gate.withdrawal-backdated", message: "withdrawal created date must be today (UTC)", level: "error" });
         }

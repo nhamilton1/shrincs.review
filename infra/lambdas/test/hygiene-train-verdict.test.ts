@@ -53,6 +53,23 @@ describe("hygiene train.verdict (ADR 5098)", () => {
     expect(writes).toEqual([]);
   });
 
+  // 2026-12-25: 283 queued PRs failed here once their date-only `created` was two days old, and the train
+  // closed them (PR 177794 passed at 18:05Z and was closed at 00:14Z on the same head).
+  it("judges a new record's created date against when the PR was opened", async () => {
+    const dated = FINDING.replace("---\nid: FND-000010\n", "---\nid: FND-000010\nauthors:\n  - 42\ncreated: 2026-12-22\n");
+    const verdict = async (created_at?: string) => {
+      const { deps } = fake({
+        pr: { number: 177794, ...(created_at !== undefined ? { created_at } : {}) },
+        gh: { readFile: async (_sha, path) => (path === "findings/FND-000010/finding.md" ? dated : undefined) },
+      });
+      const [v] = (await trainVerdict({ ...deps, nowMs: () => Date.parse("2026-12-25T00:14:00Z") }, [{ number: 177794, head_sha: HEAD }])).verdicts;
+      return v;
+    };
+    expect(await verdict("2026-12-22T17:50:00Z")).toMatchObject({ conclusion: "success", reasons: ["ok"] });
+    // Without the PR's opening time the evaluation time is the bound, as before.
+    expect(await verdict()).toMatchObject({ conclusion: "failure", reasons: ["schema"] });
+  });
+
   it("fails a PR whose head is not the one the train built", async () => {
     const { deps } = fake();
     expect((await trainVerdict(deps, [{ number: 5, head_sha: "a".repeat(40) }])).verdicts[0]).toMatchObject({ conclusion: "failure", reasons: ["head-moved"] });

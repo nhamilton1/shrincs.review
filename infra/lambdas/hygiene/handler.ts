@@ -34,6 +34,8 @@ export interface PrDetails {
   draft?: boolean;
   /** GitHub's count of changed files; the file listing stops at 3000. Unknown counts as incomplete. */
   changed_files?: number;
+  /** When the pull request was opened (GitHub `created_at`, ISO 8601): the gate's submission time. */
+  created_at?: string;
 }
 
 export interface GithubPort {
@@ -452,6 +454,7 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
     orchestratorBotUserId: deps.orchestratorBotUserId,
     queueHeadChanged,
     now: new Date(deps.nowMs?.() ?? Date.now()).toISOString(),
+    ...(pr.created_at !== undefined ? { submittedAt: pr.created_at } : {}),
   }, deps.policy);
   return { pr, decision, lease };
 });
