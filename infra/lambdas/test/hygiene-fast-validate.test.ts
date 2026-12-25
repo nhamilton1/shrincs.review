@@ -232,9 +232,14 @@ function createGitHub(opts: {
       }
       const distance = Math.abs(ih - ib);
       if (ih > ib) {
+        // Like GitHub: the file list stops at 300 for the whole comparison; the commits are listed oldest first,
+        // each with its parent on the `order` line.
+        const order = opts.order ?? [];
+        const files = diffFiles(baseTree, headTree);
         return {
-          status: "ahead", ahead_by: distance, behind_by: 0, total_commits: distance, commits: [],
-          files: diffFiles(baseTree, headTree),
+          status: "ahead", ahead_by: distance, behind_by: 0, total_commits: distance,
+          commits: order.slice(ib + 1, ih + 1).map((c, k) => ({ sha: c, commit: { message: "m" }, parents: [{ sha: order[ib + k]! }] })),
+          files: files.length > 300 ? files.slice(0, 300) : files,
         };
       }
       return {
@@ -704,6 +709,114 @@ describe("hygiene fast validation end-to-end", () => {
       memo.close();
       trees.cleanup();
     }
+  });
+
+  describe("deltas over GitHub's 300-file compare listing", () => {
+    // BASE1 -> BASE2 adds 200 tasks; BASE2 -> BASE3 adds 200 more, deletes one BASE2 task again, deletes a fixture
+    // task and modifies another. BASE1 -> BASE3 is over 300 files, so one compare cannot list it.
+    function bigBases() {
+      const base1 = fixtureFiles();
+      const step1: Record<string, string | null> = {};
+      for (let i = 0; i < 200; i++) step1[`tasks/TASK-2${String(i).padStart(5, "0")}.md`] = taskRecord(`TASK-2${String(i).padStart(5, "0")}`);
+      const base2 = applyDelta(base1, step1);
+      const step2: Record<string, string | null> = {
+        "tasks/TASK-200007.md": null,
+        "tasks/TASK-000005.md": null,
+        "tasks/TASK-000002.md": taskRecord("TASK-000002", { title: "Modified in the second burst" }),
+      };
+      for (let i = 0; i < 200; i++) step2[`tasks/TASK-3${String(i).padStart(5, "0")}.md`] = taskRecord(`TASK-3${String(i).padStart(5, "0")}`);
+      const base3 = applyDelta(base2, step2);
+      return { base1, base2, base3 };
+    }
+
+    it("advances the warm base in hops and serves an older base ephemerally, with exact parity and one tarball", async () => {
+      const { base1, base2, base3 } = bigBases();
+      const trusted = makeTrusted();
+      const h = createGitHub({ trees: { [BASE1]: base1, [BASE2]: base2, [BASE3]: base3 }, order: [BASE1, BASE2, BASE3] });
+      const pr1Changes = { "findings/FND-000070/finding.md": findingRecord("FND-000070") };
+      const pr2Changes = { "findings/FND-000071/finding.md": findingRecord("FND-000071") };
+      const pr3Changes = { "findings/FND-000072/finding.md": findingRecord("FND-000072") };
+      h.merges.set(1, { mergeSha: MERGE1, headSha: HEAD1, baseSha: BASE1 });
+      h.commits.set(MERGE1, applyDelta(base1, pr1Changes));
+      h.merges.set(2, { mergeSha: MERGE2, headSha: HEAD2, baseSha: BASE3 });
+      h.commits.set(MERGE2, applyDelta(base3, pr2Changes));
+      h.merges.set(3, { mergeSha: MERGE3, headSha: HEAD3, baseSha: BASE1 });
+      h.commits.set(MERGE3, applyDelta(base1, pr3Changes));
+
+      const scratch = makeScratch();
+      const times = new StepTimes(() => 0);
+      const trees = new HeadTrees(h.gh, scratch, undefined, times);
+      const memo = new TreeValidation(32, () => DATE, scratch);
+      try {
+        const p1 = ["findings/FND-000070/finding.md"];
+        const got1 = await Effect.runPromise(validateMergeTreeEffect(h.gh, trees, trusted, { number: 1, head_sha: HEAD1 }, p1, { memo }));
+        expect(got1).toEqual(referenceIssues(applyDelta(base1, pr1Changes), trusted, p1));
+        expect(h.downloads).toEqual([BASE1]);
+
+        // Ahead by more than one compare can list: walked in two hops, no tarball.
+        h.compareCalls.length = 0;
+        const p2 = ["findings/FND-000071/finding.md"];
+        const got2 = await Effect.runPromise(validateMergeTreeEffect(h.gh, trees, trusted, { number: 2, head_sha: HEAD2 }, p2, { memo }));
+        expect(got2).toEqual(referenceIssues(applyDelta(base3, pr2Changes), trusted, p2));
+        expect(h.downloads).toEqual([BASE1]);
+        expect(memo.baseArchives.sha).toBe(BASE3);
+        expect(h.compareCalls).toEqual([
+          { base: BASE1, head: BASE3 },
+          { base: BASE1, head: BASE2 },
+          { base: BASE2, head: BASE3 },
+        ]);
+        // The re-deleted task was read at BASE3 and found absent; the deleted fixture task too.
+        const advanceReads = h.graphqlCalls.filter((c) => c.oid === BASE3).flatMap((c) => c.paths);
+        expect(advanceReads).toContain("tasks/TASK-200007.md");
+        expect(advanceReads).toContain("tasks/TASK-000005.md");
+
+        // An older base, also beyond one compare: an ephemeral overlay on the warm entry, which stays at BASE3.
+        const p3 = ["findings/FND-000072/finding.md"];
+        const got3 = await Effect.runPromise(validateMergeTreeEffect(h.gh, trees, trusted, { number: 3, head_sha: HEAD3 }, p3, { memo }));
+        expect(got3).toEqual(referenceIssues(applyDelta(base1, pr3Changes), trusted, p3));
+        expect(h.downloads).toEqual([BASE1]);
+        expect(memo.baseArchives.sha).toBe(BASE3);
+        expect(times.noted("base_sha")).toBe([BASE1, BASE3].join(","));
+        expect(times.noted("advance_outcome")).toBe("full-reload:cold,advanced:hops=2,behind-ephemeral:hops=2");
+      } finally {
+        memo.close();
+        trees.cleanup();
+      }
+    });
+
+    it("fails closed to the full tarball when a hop compare fails, and says why", async () => {
+      const { base1, base2, base3 } = bigBases();
+      const trusted = makeTrusted();
+      const h = createGitHub({ trees: { [BASE1]: base1, [BASE2]: base2, [BASE3]: base3 }, order: [BASE1, BASE2, BASE3] });
+      const pr1Changes = { "findings/FND-000073/finding.md": findingRecord("FND-000073") };
+      const pr2Changes = { "findings/FND-000074/finding.md": findingRecord("FND-000074") };
+      h.merges.set(1, { mergeSha: MERGE1, headSha: HEAD1, baseSha: BASE1 });
+      h.commits.set(MERGE1, applyDelta(base1, pr1Changes));
+      h.merges.set(2, { mergeSha: MERGE2, headSha: HEAD2, baseSha: BASE3 });
+      h.commits.set(MERGE2, applyDelta(base3, pr2Changes));
+
+      const scratch = makeScratch();
+      const times = new StepTimes(() => 0);
+      const trees = new HeadTrees(h.gh, scratch, undefined, times);
+      const memo = new TreeValidation(32, () => DATE, scratch);
+      try {
+        const p1 = ["findings/FND-000073/finding.md"];
+        await Effect.runPromise(validateMergeTreeEffect(h.gh, trees, trusted, { number: 1, head_sha: HEAD1 }, p1, { memo }));
+        expect(h.downloads).toEqual([BASE1]);
+
+        h.hooks.compareError = (base, head) => (base === BASE1 && head === BASE2 ? new Error("hop compare failed") : undefined);
+        const p2 = ["findings/FND-000074/finding.md"];
+        const got2 = await Effect.runPromise(validateMergeTreeEffect(h.gh, trees, trusted, { number: 2, head_sha: HEAD2 }, p2, { memo }));
+        expect(got2).toEqual(referenceIssues(applyDelta(base3, pr2Changes), trusted, p2));
+        expect(h.downloads).toEqual([BASE1, BASE3]);
+        expect(memo.baseArchives.sha).toBe(BASE3);
+        expect(h.graphqlCalls.filter((c) => c.oid === BASE3)).toHaveLength(0);
+        expect(times.noted("advance_outcome")).toBe("full-reload:cold,full-reload:hop-gap");
+      } finally {
+        memo.close();
+        trees.cleanup();
+      }
+    });
   });
 
   it("behind-base PR does not mutate warm FollowUpBaseIndex or pollute LeanRecordCache before a subsequent ahead advance", async () => {

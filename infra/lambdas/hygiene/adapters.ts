@@ -38,7 +38,7 @@ import { extractTarGz, safeRelative, type TarLimits, type TarPathFilter, type Ta
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { GithubPort, PrDetails, TaskApiPort } from "./handler.ts";
 import { ArchiveCheckout, OverlayArchiveCheckout } from "./archive-checkout.ts";
-import { advanceBaseCheckoutEffect } from "./base-archive-advance.ts";
+import { advanceBaseCheckoutEffect, type AdvanceBaseResult } from "./base-archive-advance.ts";
 import { queuedHead } from "./queue-head.ts";
 import { teeToFile, type SharedArchives } from "./shared-archives.ts";
 
@@ -155,6 +155,7 @@ export class TrustedConfigLoader {
  */
 export class StepTimes {
   private readonly ms: Record<string, number> = {};
+  private readonly notes = new Map<string, string[]>();
   private readonly started: number;
   constructor(private readonly now: () => number = () => performance.now()) {
     this.started = now();
@@ -182,6 +183,20 @@ export class StepTimes {
     } finally {
       this.add(step, this.now() - t);
     }
+  }
+  /**
+   * Records a short string fact for the `hygiene.done` line (`base_sha`, `advance_outcome`). Distinct values are kept
+   * in order, at most 8 per key, for runs that load more than one base.
+   */
+  note(key: string, value: string): void {
+    const values = this.notes.get(key) ?? [];
+    if (!values.includes(value) && values.length < 8) values.push(value);
+    this.notes.set(key, values);
+  }
+  /** The values noted for `key`, comma-joined, or undefined when none were. */
+  noted(key: string): string | undefined {
+    const values = this.notes.get(key);
+    return values && values.length > 0 ? values.join(",") : undefined;
   }
   report(): Record<string, number> {
     const out: Record<string, number> = {};
@@ -936,11 +951,13 @@ export class BaseArchiveCache {
     gh?: GitHubClient,
     opts: BaseArchiveLoadOptions = {},
   ): Effect.Effect<BaseArchiveView, unknown> {
+    trees.times?.note("base_sha", sha);
     const hit = this.entry;
     if (
       hit?.sha === sha
       && (!opts.policy || (hit.snapshot !== undefined && hit.baseIndex !== undefined && this.matchesPolicy(hit.baseIndex, opts.policy)))
     ) {
+      trees.times?.note("advance_outcome", "hit");
       return Effect.succeed(this.view(hit));
     }
     const existing = this.inFlight.get(sha);
@@ -971,24 +988,30 @@ export class BaseArchiveCache {
     opts: BaseArchiveLoadOptions,
   ): Promise<BaseArchiveView> {
     return this.serialize(async () => {
+      const times = trees.times;
       const exact = this.entry;
       if (exact?.sha === sha) {
         if (opts.policy) this.ensurePrepared(exact, opts);
+        times?.note("advance_outcome", "hit");
         return this.view(exact);
       }
       let previous = this.entry;
+      let reloadReason = !previous ? "cold" : !previous.checkout.source ? "spilled" : !gh ? "no-client" : "unknown";
       if (gh && previous && previous.checkout.source) {
         if (opts.policy) this.ensurePrepared(previous, opts);
         const advanced = await Effect.runPromise(advanceBaseCheckoutEffect(gh, previous.sha, previous.checkout, sha, {
           shouldKeepPath: shouldKeepValidationPath,
           isRateLimitError: isGitHubRateLimitError,
           times: trees.times,
+          onFallback: (reason) => {
+            reloadReason = reason;
+          },
         }));
         if (advanced) {
-          const times = trees.times;
           const advanceAdded = new Set(advanced.delta.addedOrModified.keys());
           const advanceDeleted = advanced.delta.deleted;
           const emptyDelta = advanceAdded.size === 0 && advanceDeleted.size === 0;
+          times?.note("advance_outcome", advanceOutcome(advanced));
           if (!advanced.commitAsBase) times?.count("base_archive_behind");
           else if (advanced.checkout === previous.checkout && emptyDelta) times?.count("base_archive_identical");
           else times?.count("base_archive_advance");
@@ -1047,9 +1070,14 @@ export class BaseArchiveCache {
         }
         if (this.closed) return this.view(previous);
       }
+      times?.note("advance_outcome", `full-reload:${reloadReason}`);
       // Full reload: let go of the old base (checkout, snapshot and index) before building the new one. Holding it
       // until the new one was ready kept two full trees live at peak; on 2026-12-24/25 hygiene (10 GB) hit
       // 41 Runtime.OutOfMemory in 6 h, p50 max memory 10,218 MB. If this load fails, the next one starts cold.
+      // This holds for a base BEHIND the warm one too (`full-reload:behind:<reason>`): a behind base within the
+      // advance limits is served above as an ephemeral overlay on the warm entry, but a full ephemeral load beside the
+      // warm entry would be two full trees again (about 5 GB each: checkout bytes, parsed records, index), so the warm
+      // entry moves back. The next request for current main walks it forward again in hops, without a tarball.
       if (previous) {
         this.entry = undefined;
         rmSync(previous.checkout.root, { recursive: true, force: true });
@@ -1083,6 +1111,12 @@ export class BaseArchiveCache {
     if (this.entry) rmSync(this.entry.checkout.root, { recursive: true, force: true });
     this.entry = undefined;
   }
+}
+
+/** `advance_outcome` for the `hygiene.done` line: `identical`, `advanced:hops=N` or `behind-ephemeral:hops=N`. */
+function advanceOutcome(advanced: AdvanceBaseResult): string {
+  if (!advanced.commitAsBase) return `behind-ephemeral:hops=${advanced.hops}`;
+  return advanced.hops === 0 ? "identical" : `advanced:hops=${advanced.hops}`;
 }
 
 /** Cache scope key for a PR's changed paths: SHA-1 of the JSON-encoded sorted unique paths. */
@@ -1344,12 +1378,15 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
       }
       const entry = memo.baseArchives.current();
       if (entry && entry.checkout.source && typeof gh.compareCommits === "function" && typeof gh.graphqlEffect === "function") {
+        t?.note("base_sha", entry.sha);
         const advanced = yield* advanceBaseCheckoutEffect(gh, entry.sha, entry.checkout, groupSha, {
           shouldKeepPath: shouldKeepValidationPath,
           isRateLimitError: isGitHubRateLimitError,
           times: trees.times,
+          onFallback: (reason) => t?.note("advance_outcome", `group-full-load:${reason}`),
         });
         if (advanced) {
+          t?.note("advance_outcome", `group-${advanceOutcome(advanced)}`);
           if (!advanced.commitAsBase) t?.count("base_archive_behind");
           else if (advanced.checkout === entry.checkout && advanced.delta.addedOrModified.size === 0 && advanced.delta.deleted.size === 0) t?.count("base_archive_identical");
           else t?.count("base_archive_advance");

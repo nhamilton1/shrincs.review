@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import { afterEach, describe, expect, it } from "vitest";
 import { ArchiveCheckout, needsBytes } from "../hygiene/archive-checkout.ts";
 import {
+  BASE_ADVANCE_CALL_RESERVE,
   BASE_ADVANCE_MAX_COMMITS,
   BASE_ADVANCE_MAX_FILES,
   GITHUB_COMPARE_FILES_CAP,
@@ -337,6 +338,16 @@ function makeAdvanceGithub(opts: GhOpts) {
     },
   };
   return { gh: gh as unknown as GitHubClient, compareCalls, graphqlCalls };
+}
+
+/** Compare-page commits for a first-parent line (each a merge whose first parent is the previous entry). */
+function linearCommits(line: readonly string[]) {
+  return line.slice(1).map((sha, i) => ({ sha, commit: { message: "m" }, parents: [{ sha: line[i]! }, { sha: "f".repeat(40) }] }));
+}
+
+/** A file list at GitHub's listing limit (may be cut, so it can never be used as-is). */
+function manyFiles300() {
+  return Array.from({ length: GITHUB_COMPARE_FILES_CAP }, (_, i) => ({ filename: `site/page-${i}.html`, status: "modified" }));
 }
 
 function baseFixture() {
@@ -690,8 +701,7 @@ describe("advanceBaseCheckoutEffect", () => {
       Array.from({ length: n }, (_, i) => ({ filename: `tasks/TASK-${String(i + 100).padStart(6, "0")}.md`, status: "added" }));
     const cases: [string, unknown][] = [
       ["diverged", { status: "diverged", ahead_by: 1, behind_by: 1, commits: [] }],
-      ["over 120 files", { status: "ahead", ahead_by: 1, behind_by: 0, commits: [], files: manyFiles(BASE_ADVANCE_MAX_FILES + 1) }],
-      ["300-cap files", { status: "ahead", ahead_by: 1, behind_by: 0, commits: [], files: manyFiles(GITHUB_COMPARE_FILES_CAP) }],
+      ["300-cap files, no commits to hop through", { status: "ahead", ahead_by: 1, behind_by: 0, commits: [], files: manyFiles(GITHUB_COMPARE_FILES_CAP) }],
       ["truncated compare", { status: "ahead", ahead_by: 1, behind_by: 0, truncated: true, commits: [], files: manyFiles(1) }],
       ["too many commits", { status: "ahead", ahead_by: 1, behind_by: 0, total_commits: BASE_ADVANCE_MAX_COMMITS + 1, commits: [], files: manyFiles(1) }],
       ["missing files", { status: "ahead", ahead_by: 1, behind_by: 0, commits: [] }],
@@ -707,8 +717,8 @@ describe("advanceBaseCheckoutEffect", () => {
       expect(res, what).toBeUndefined();
       expect(graphqlCalls, what).toHaveLength(0);
     }
-    expect(BASE_ADVANCE_MAX_FILES).toBe(120);
-    expect(BASE_ADVANCE_MAX_COMMITS).toBe(500);
+    expect(BASE_ADVANCE_MAX_FILES).toBe(1000);
+    expect(BASE_ADVANCE_MAX_COMMITS).toBe(2000);
     expect(GITHUB_COMPARE_FILES_CAP).toBe(300);
   });
 
@@ -844,7 +854,7 @@ describe("advanceBaseCheckoutEffect", () => {
     const badSwapped: [string, unknown][] = [
       ["swapped diverged", { status: "diverged", ahead_by: 0, behind_by: 0, commits: [] }],
       ["swapped truncated", { status: "ahead", ahead_by: 1, behind_by: 0, truncated: true, commits: [], files: [] }],
-      ["swapped too many files", { status: "ahead", ahead_by: 1, behind_by: 0, commits: [], files: Array.from({ length: 121 }, (_, i) => ({ filename: `tasks/TASK-${String(i + 100).padStart(6, "0")}.md`, status: "modified" })) }],
+      ["swapped 300-cap files, no commits to hop through", { status: "ahead", ahead_by: 1, behind_by: 0, commits: [], files: Array.from({ length: GITHUB_COMPARE_FILES_CAP }, (_, i) => ({ filename: `tasks/TASK-${String(i + 100).padStart(6, "0")}.md`, status: "modified" })) }],
       ["swapped behind_by nonzero", { status: "ahead", ahead_by: 1, behind_by: 1, commits: [], files: [] }],
       ["swapped unchanged entry", { status: "ahead", ahead_by: 1, behind_by: 0, commits: [], files: [{ filename: "tasks/TASK-000002.md", status: "unchanged" }] }],
     ];
@@ -855,16 +865,30 @@ describe("advanceBaseCheckoutEffect", () => {
       expect(await Effect.runPromise(advance(gh, base.checkout)), what).toBeUndefined();
       expect(graphqlCalls, what).toHaveLength(0);
     }
-    // 120 renames touch 240 unique validation paths (> BASE_ADVANCE_MAX_FILES) -> fallback.
-    const renames = Array.from({ length: 120 }, (_, i) => ({
-      filename: `tasks/TASK-${String(i + 1000).padStart(6, "0")}.md`,
+    // Four hops of 150 renames touch 1200 unique validation paths (> BASE_ADVANCE_MAX_FILES) -> fallback, no reads.
+    const hopShas = ["c", "d", "e"].map((c) => c.repeat(40));
+    const line = [TARGET, ...hopShas, CACHED];
+    const renames = (hop: number) => Array.from({ length: 150 }, (_, i) => ({
+      filename: `tasks/TASK-${String(hop * 1000 + i).padStart(6, "0")}.md`,
       status: "renamed",
-      previous_filename: `findings/FND-${String(i + 1000).padStart(6, "0")}/finding.md`,
+      previous_filename: `findings/FND-${String(hop * 1000 + i).padStart(6, "0")}/finding.md`,
     }));
+    const reasons: string[] = [];
     const { gh, graphqlCalls } = makeAdvanceGithub({
-      compare: (_base, _head, callIndex) => callIndex === 0 ? behind : { status: "ahead", ahead_by: 1, behind_by: 0, commits: [], files: renames },
+      compare: (b, hd) => {
+        if (b === CACHED && hd === TARGET) return { status: "behind", ahead_by: 0, behind_by: 4, commits: [] };
+        const from = line.indexOf(b);
+        const to = line.indexOf(hd);
+        if (to - from === 1) return { status: "ahead", ahead_by: 1, behind_by: 0, commits: [], files: renames(from) };
+        return { status: "ahead", ahead_by: to - from, behind_by: 0, commits: linearCommits(line.slice(from, to + 1)), files: manyFiles300() };
+      },
     });
-    expect(await Effect.runPromise(advance(gh, base.checkout))).toBeUndefined();
+    expect(await Effect.runPromise(advanceBaseCheckoutEffect(gh, CACHED, base.checkout, TARGET, {
+      shouldKeepPath: shouldKeepValidationPath,
+      isRateLimitError: isGitHubRateLimitError,
+      onFallback: (r) => reasons.push(r),
+    }))).toBeUndefined();
+    expect(reasons).toEqual(["behind:too-many-files"]);
     expect(graphqlCalls).toHaveLength(0);
   });
 
@@ -983,5 +1007,197 @@ describe("advanceBaseCheckoutEffect", () => {
       compareCommits: async () => ({ status: "identical", ahead_by: 0, behind_by: 0, commits: [] }),
     } as unknown as GitHubClient;
     expect(await Effect.runPromise(advance(ghNoGraphql, base.checkout))).toBeUndefined();
+  });
+});
+
+describe("advanceBaseCheckoutEffect across deltas over GitHub's 300-file listing", () => {
+  const C1 = "c".repeat(40);
+  const C2 = "d".repeat(40);
+  const PR = "e".repeat(40);
+  // CACHED -> C1 -> C2 -> TARGET on main's first-parent line; PR is a PR-branch commit off CACHED (not a merge).
+  const LINE = [CACHED, C1, C2, TARGET];
+  const hopFiles: Record<string, { filename: string; status: string; previous_filename?: string }[]> = {
+    // Hop 1: add TASK-000002, modify the finding.
+    [`${CACHED}..${C1}`]: [
+      { filename: "tasks/TASK-000002.md", status: "added" },
+      { filename: "findings/FND-000001/finding.md", status: "modified" },
+    ],
+    // Hop 2: remove TASK-000002 again, rename TASK-000003 -> TASK-000006.
+    [`${C1}..${C2}`]: [
+      { filename: "tasks/TASK-000002.md", status: "removed" },
+      { filename: "tasks/TASK-000006.md", status: "renamed", previous_filename: "tasks/TASK-000003.md" },
+    ],
+    // Hop 3: re-add TASK-000002, remove TASK-000001.
+    [`${C2}..${TARGET}`]: [
+      { filename: "tasks/TASK-000002.md", status: "added" },
+      { filename: "tasks/TASK-000001.md", status: "removed" },
+    ],
+  };
+  const atTarget = new Map<string, Entry>([
+    ["tasks/TASK-000002.md", blob("task2-final")],
+    ["findings/FND-000001/finding.md", blob("finding1-final")],
+    ["tasks/TASK-000006.md", blob("task3")],
+  ]);
+
+  /** Linear-line compare: one-commit ranges list their hop's files; longer ones hit the 300-file limit. */
+  function lineCompare(opts: { pageOf?: (from: number, to: number) => unknown[]; override?: (b: string, h: string) => unknown } = {}) {
+    return (b: string, h: string) => {
+      const o = opts.override?.(b, h);
+      if (o !== undefined) return o;
+      const from = LINE.indexOf(b);
+      const to = LINE.indexOf(h);
+      if (from < 0 || to < 0) return { status: "diverged", ahead_by: 1, behind_by: 1, commits: [] };
+      if (to < from) return { status: "behind", ahead_by: 0, behind_by: from - to, commits: [] };
+      const ahead = to - from;
+      const commits = opts.pageOf ? opts.pageOf(from, to) : linearCommits(LINE.slice(from, to + 1));
+      if (ahead === 1) return { status: "ahead", ahead_by: 1, behind_by: 0, total_commits: 1, commits, files: hopFiles[`${b}..${h}`] };
+      return { status: "ahead", ahead_by: ahead, behind_by: 0, total_commits: ahead, commits, files: manyFiles300() };
+    };
+  }
+
+  function run(gh: GitHubClient, checkout: ArchiveCheckout, reasons: string[] = [], target = TARGET, cached = CACHED) {
+    return Effect.runPromise(advanceBaseCheckoutEffect(gh, cached, checkout, target, {
+      shouldKeepPath: shouldKeepValidationPath,
+      isRateLimitError: isGitHubRateLimitError,
+      onFallback: (r) => reasons.push(r),
+    }));
+  }
+
+  it("composes three hops in order (last operation wins) and reads every composed path at the target", async () => {
+    const base = baseFixture();
+    const { gh, compareCalls, graphqlCalls } = makeAdvanceGithub({
+      compare: lineCompare(),
+      entries: (oid, path) => (oid === TARGET ? atTarget.get(path) : undefined),
+    });
+    const reasons: string[] = [];
+    const res = await run(gh, base.checkout, reasons);
+    expect(reasons).toEqual([]);
+    expect(res).toBeDefined();
+    expect(res!.hops).toBe(3);
+    expect(res!.commitAsBase).toBe(true);
+    // Farthest first-parent commit first (C2: cut list), halved to C1; then C2; then the rest lists completely.
+    expect(compareCalls).toEqual([
+      { base: CACHED, head: TARGET },
+      { base: CACHED, head: C2 },
+      { base: CACHED, head: C1 },
+      { base: C1, head: TARGET },
+      { base: C1, head: C2 },
+      { base: C2, head: TARGET },
+    ]);
+    expect([...res!.delta.addedOrModified.keys()].sort()).toEqual([
+      "findings/FND-000001/finding.md",
+      "tasks/TASK-000002.md",
+      "tasks/TASK-000006.md",
+    ]);
+    expect([...res!.delta.deleted].sort()).toEqual(["tasks/TASK-000001.md", "tasks/TASK-000003.md"]);
+    // Removed paths are read too after a walk, and must be absent at the target.
+    expect(graphqlCalls.every((c) => c.oid === TARGET)).toBe(true);
+    expect(graphqlCalls.flatMap((c) => c.paths).sort()).toEqual([
+      "findings/FND-000001/finding.md",
+      "tasks/TASK-000001.md",
+      "tasks/TASK-000002.md",
+      "tasks/TASK-000003.md",
+      "tasks/TASK-000006.md",
+    ]);
+    expect(res!.checkout.read(join(base.root, "tasks/TASK-000002.md"))).toBe("task2-final");
+    expect(res!.checkout.read(join(base.root, "tasks/TASK-000006.md"))).toBe("task3");
+    expect(res!.checkout.exists(join(base.root, "tasks/TASK-000003.md"))).toBe(false);
+    expect(res!.checkout.exists(join(base.root, "tasks/TASK-000001.md"))).toBe(false);
+    expect(base.checkout.read(join(base.root, "tasks/TASK-000001.md"))).toBe("task1");
+  });
+
+  it("follows the merge, not a PR commit sharing its first parent", async () => {
+    const base = baseFixture();
+    const pageOf = (from: number, to: number) => [
+      ...(from === 0 ? [{ sha: PR, commit: { message: "pr" }, parents: [{ sha: CACHED }] }] : []),
+      ...linearCommits(LINE.slice(from, to + 1)),
+    ];
+    const { gh, compareCalls } = makeAdvanceGithub({
+      compare: lineCompare({ pageOf }),
+      entries: (oid, path) => (oid === TARGET ? atTarget.get(path) : undefined),
+    });
+    const res = await run(gh, base.checkout);
+    expect(res?.hops).toBe(3);
+    expect(compareCalls.some((c) => c.head === PR)).toBe(false);
+  });
+
+  it("fails closed, with no reads, on every hop inconsistency", async () => {
+    const base = baseFixture();
+    const cases: [string, Parameters<typeof lineCompare>[0], string][] = [
+      ["hop compare fails", { override: (b, h) => (b === CACHED && h === C1 ? null : undefined) }, "hop-gap"],
+      ["hop diverged", { override: (b, h) => (b === C1 && h === C2 ? { status: "diverged", ahead_by: 1, behind_by: 1, commits: [] } : undefined) }, "hop-gap"],
+      ["remaining range diverged", { override: (b, h) => (b === C1 && h === TARGET ? { status: "diverged", ahead_by: 2, behind_by: 1, commits: [] } : undefined) }, "hop-gap"],
+      // Commit counts that do not partition the range: a gap between hops.
+      ["hop counts do not add up", { override: (b, h) => (b === C1 && h === TARGET ? { status: "ahead", ahead_by: 1, behind_by: 0, commits: linearCommits([C1, C2, TARGET]), files: manyFiles300() } : undefined) }, "hop-gap"],
+      ["hop truncated even at one commit", { override: (b, h) => (b === CACHED && h === C1 ? { status: "ahead", ahead_by: 1, behind_by: 0, truncated: true, commits: [], files: [] } : undefined) }, "hop-too-large"],
+      ["no first-parent commits on the page", { pageOf: () => [] }, "hop-no-chain"],
+      ["malformed commit on the page", { pageOf: () => [{ sha: "nope", parents: [] }] }, "hop-no-chain"],
+      ["unexpected file status in a hop", { override: (b, h) => (b === C2 && h === TARGET ? { status: "ahead", ahead_by: 1, behind_by: 0, commits: [], files: [{ filename: "tasks/TASK-000002.md", status: "unchanged" }] } : undefined) }, "bad-file-entry"],
+    ];
+    for (const [what, opts, reason] of cases) {
+      const { gh, graphqlCalls } = makeAdvanceGithub({ compare: lineCompare(opts), entries: (oid, path) => (oid === TARGET ? atTarget.get(path) : undefined) });
+      const reasons: string[] = [];
+      expect(await run(gh, base.checkout, reasons), what).toBeUndefined();
+      expect(reasons, what).toEqual([reason]);
+      expect(graphqlCalls, what).toHaveLength(0);
+    }
+  });
+
+  it("fails closed when the target disagrees with the composition", async () => {
+    const base = baseFixture();
+    // TASK-000003 was renamed away in hop 2, but the target still has it.
+    const disagree = new Map(atTarget);
+    disagree.set("tasks/TASK-000003.md", blob("still-here"));
+    const { gh } = makeAdvanceGithub({ compare: lineCompare(), entries: (oid, path) => (oid === TARGET ? disagree.get(path) : undefined) });
+    const reasons: string[] = [];
+    expect(await run(gh, base.checkout, reasons)).toBeUndefined();
+    expect(reasons).toEqual(["presence-mismatch"]);
+  });
+
+  it("keeps the invocation's GitHub call reserve: walks only while it lasts", async () => {
+    const base = baseFixture();
+    const { gh, compareCalls, graphqlCalls } = makeAdvanceGithub({ compare: lineCompare(), entries: (oid, path) => (oid === TARGET ? atTarget.get(path) : undefined) });
+    Object.defineProperty(gh, "remaining", { get: () => BASE_ADVANCE_CALL_RESERVE + 1 - (compareCalls.length - 1) });
+    const reasons: string[] = [];
+    expect(await run(gh, base.checkout, reasons)).toBeUndefined();
+    expect(reasons).toEqual(["hop-call-budget"]);
+    expect(graphqlCalls).toHaveLength(0);
+  });
+
+  it("serves a base behind by more than one compare lists as an ephemeral overlay (commitAsBase false)", async () => {
+    // The warm checkout holds TARGET's tree; the request is for CACHED, three hops behind.
+    const warm = buildCheckout("behind-hops", {
+      "tasks/TASK-000002.md": "task2-final",
+      "tasks/TASK-000006.md": "task3",
+      "findings/FND-000001/finding.md": "finding1-final",
+      "keep/keep.md": "keep",
+    });
+    const atCached = new Map<string, Entry>([
+      ["tasks/TASK-000001.md", blob("task1")],
+      ["tasks/TASK-000003.md", blob("task3")],
+      ["findings/FND-000001/finding.md", blob("finding1")],
+    ]);
+    const { gh, graphqlCalls } = makeAdvanceGithub({
+      compare: lineCompare(),
+      entries: (oid, path) => (oid === CACHED ? atCached.get(path) : undefined),
+    });
+    const reasons: string[] = [];
+    const res = await run(gh, warm.checkout, reasons, CACHED, TARGET);
+    expect(reasons).toEqual([]);
+    expect(res).toBeDefined();
+    expect(res!.commitAsBase).toBe(false);
+    expect(res!.hops).toBe(3);
+    expect(graphqlCalls.every((c) => c.oid === CACHED)).toBe(true);
+    expect([...res!.delta.addedOrModified.keys()].sort()).toEqual([
+      "findings/FND-000001/finding.md",
+      "tasks/TASK-000001.md",
+      "tasks/TASK-000003.md",
+    ]);
+    expect([...res!.delta.deleted].sort()).toEqual(["tasks/TASK-000002.md", "tasks/TASK-000006.md"]);
+    expect(res!.checkout.read(join(warm.root, "findings/FND-000001/finding.md"))).toBe("finding1");
+    expect(res!.checkout.read(join(warm.root, "keep/keep.md"))).toBe("keep");
+    // The warm checkout is untouched.
+    expect(warm.checkout.read(join(warm.root, "tasks/TASK-000002.md"))).toBe("task2-final");
+    expect(warm.checkout.exists(join(warm.root, "tasks/TASK-000001.md"))).toBe(false);
   });
 });
