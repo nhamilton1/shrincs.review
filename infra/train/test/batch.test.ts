@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { afterAll, describe, expect, it } from "vitest";
 import { buildBatch, historyOffence, mergeMessage } from "../src/batch.ts";
@@ -397,5 +398,234 @@ describe("fast-import ancestor-head parity with mergeSingle (#60539)", () => {
     const lsTree = ancSh("ls-tree", "-r", "--name-only", batch.tip).split("\n");
     expect(lsTree).not.toContain("findings/FND-000001/evidence/deleted.txt");
     expect(lsTree).toContain("reviews/REV-000012.md");
+  });
+});
+
+describe("batched ancestry and single-commit diff-tree in buildBatch (2026-12-25)", () => {
+  const fastDir = mkdtempSync(join(tmpdir(), "train-fast-anc-"));
+  afterAll(() => rmSync(fastDir, { recursive: true, force: true }));
+  const at = (when: number, ...args: string[]) => execFileSync("git", ["-C", fastDir, ...args], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@e",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@e",
+      GIT_AUTHOR_DATE: `${when} +0000`,
+      GIT_COMMITTER_DATE: `${when} +0000`,
+      GIT_CONFIG_NOSYSTEM: "1",
+      HOME: fastDir,
+    },
+  }).trim();
+  const put = (path: string, text: string) => {
+    mkdirSync(join(fastDir, path, ".."), { recursive: true });
+    writeFileSync(join(fastDir, path), text);
+  };
+  const NEW = 1_800_000_000;
+  const OLD = 1_700_000_000;
+
+  at(OLD, "init", "-q", "-b", "main");
+  put("README.md", "root\n");
+  at(NEW, "add", "-A");
+  at(NEW, "commit", "-qm", "init");
+  put("site/platform.ts", "1\n");
+  at(NEW + 1, "add", "-A");
+  at(NEW + 1, "commit", "-qm", "platform");
+  const fork = at(NEW + 1, "rev-parse", "HEAD");
+
+  // PR 200: merged into main via --no-ff (so its head is a 2nd parent in base), then its file is deleted on main.
+  at(NEW + 2, "checkout", "-q", "--detach", fork);
+  put("findings/FND-000200/evidence/gone.txt", "deleted later\n");
+  at(NEW + 2, "add", "-A");
+  at(NEW + 2, "commit", "-qm", `PR 200\n\n${TRAILERS}`);
+  const mergedViaSecondParent = at(NEW + 2, "rev-parse", "HEAD");
+  at(NEW + 2, "update-ref", "refs/pull/200/head", mergedViaSecondParent);
+
+  at(OLD + 1, "checkout", "-q", "main");
+  at(OLD + 1, "merge", "--no-ff", "-qm", "merge PR 200", mergedViaSecondParent);
+  at(OLD + 2, "rm", "-q", "findings/FND-000200/evidence/gone.txt");
+  at(OLD + 2, "commit", "-qm", "delete gone.txt on main");
+  // Out-of-order timestamps on main (older than `fork`).
+  for (let i = 0; i < 5; i++) {
+    put(`reviews/REV-90000${i}.md`, `main ${i}\n`);
+    at(OLD + 3 + i, "add", "-A");
+    at(OLD + 3 + i, "commit", "-qm", `main ${i}`);
+  }
+  const fastBase = at(NEW, "rev-parse", "main");
+
+  const makeCleanPr = (n: number, from: string, files: Record<string, string>) => {
+    at(NEW + 10 + n, "checkout", "-q", "--detach", from);
+    for (const [p, t] of Object.entries(files)) put(p, t);
+    at(NEW + 10 + n, "add", "-A");
+    at(NEW + 10 + n, "commit", "-qm", `PR ${n}\n\n${TRAILERS}`);
+    const head = at(NEW, "rev-parse", "HEAD");
+    at(NEW, "update-ref", `refs/pull/${n}/head`, head);
+    return head;
+  };
+
+  // 12 clean 1-commit PRs ahead of base (fast-import eligible).
+  const cleanPrs = Array.from({ length: 12 }, (_, idx) => {
+    const n = 201 + idx;
+    const oid = makeCleanPr(n, fork, { [`reviews/REV-${String(n).padStart(6, "0")}.md`]: `clean ${n}\n` });
+    return c(n, oid);
+  });
+
+  // Behind-base PRs: strict ancestor of base and equal to base.
+  at(NEW, "update-ref", "refs/pull/220/head", fork);
+  at(NEW, "update-ref", "refs/pull/221/head", fastBase);
+
+  // 2-commit clean PR ahead of base (parent NOT in base).
+  at(NEW + 50, "checkout", "-q", "--detach", fork);
+  put("reviews/REV-000222.md", "first\n");
+  at(NEW + 50, "add", "-A");
+  at(NEW + 50, "commit", "-qm", "PR 222 part 1");
+  put("reviews/REV-000223.md", "second\n");
+  at(NEW + 51, "add", "-A");
+  at(NEW + 51, "commit", "-qm", `PR 222\n\n${TRAILERS}`);
+  const twoCommitClean = at(NEW, "rev-parse", "HEAD");
+  at(NEW, "update-ref", "refs/pull/222/head", twoCommitClean);
+
+  // 2-commit hostile PR: adds then deletes a platform file in commit 1/2 (must be caught by historyOffence).
+  at(NEW + 52, "checkout", "-q", "--detach", fork);
+  put("site/secret.ts", "hidden\n");
+  at(NEW + 52, "add", "-A");
+  at(NEW + 52, "commit", "-qm", "add secret");
+  at(NEW + 53, "rm", "-q", "site/secret.ts");
+  put("reviews/REV-000224.md", "cover\n");
+  at(NEW + 53, "add", "-A");
+  at(NEW + 53, "commit", "-qm", `PR 223\n\n${TRAILERS}`);
+  const twoCommitHostile = at(NEW, "rev-parse", "HEAD");
+  at(NEW, "update-ref", "refs/pull/223/head", twoCommitHostile);
+
+  // Merge-commit PR (2 parents).
+  const mergeBranchA = makeCleanPr(298, fork, { "reviews/REV-000298.md": "a\n" });
+  const mergeBranchB = makeCleanPr(299, fork, { "reviews/REV-000299.md": "b\n" });
+  at(NEW + 54, "checkout", "-q", "--detach", mergeBranchA);
+  at(NEW + 54, "merge", "--no-ff", "-qm", `PR 224\n\n${TRAILERS}`, mergeBranchB);
+  const mergePrHead = at(NEW, "rev-parse", "HEAD");
+  at(NEW, "update-ref", "refs/pull/224/head", mergePrHead);
+
+  // Unrelated / orphan history PR with 1 parent (parent not in base -> merge-tree rejects as conflict).
+  at(NEW + 55, "checkout", "-q", "--orphan", "orphan-pr");
+  at(NEW + 55, "rm", "-rfq", ".");
+  put("README.md", "orphan\n");
+  at(NEW + 55, "add", "-A");
+  at(NEW + 55, "commit", "-qm", "orphan root");
+  put("reviews/REV-000225.md", "orphan record\n");
+  at(NEW + 56, "add", "-A");
+  at(NEW + 56, "commit", "-qm", `PR 225\n\n${TRAILERS}`);
+  const orphanHead = at(NEW, "rev-parse", "HEAD");
+  at(NEW, "update-ref", "refs/pull/225/head", orphanHead);
+
+  // Empty 1-commit PR off fork.
+  at(NEW + 57, "checkout", "-q", "--detach", fork);
+  at(NEW + 57, "commit", "--allow-empty", "-qm", `PR 226\n\n${TRAILERS}`);
+  const emptyCommitHead = at(NEW, "rev-parse", "HEAD");
+  at(NEW, "update-ref", "refs/pull/226/head", emptyCommitHead);
+
+  // 1-commit PR adding tricky filenames (leading colon and 40-hex OID name) to verify diff-tree --stdin parser safety.
+  const trickyPathHead = makeCleanPr(227, fork, {
+    ":colon.txt": "x\n",
+    ["a".repeat(40)]: "y\n",
+  });
+
+  const mixedCandidates = [
+    cleanPrs[0]!,
+    c(200, mergedViaSecondParent),
+    c(220, fork),
+    c(221, fastBase),
+    c(222, twoCommitClean),
+    c(223, twoCommitHostile),
+    c(224, mergePrHead),
+    c(225, orphanHead),
+    c(226, emptyCommitHead),
+    c(227, trickyPathHead),
+    cleanPrs[1]!,
+  ];
+
+  const makeRecordingGit = (opts?: { failBatched?: boolean }) => {
+    const calls: (readonly string[])[] = [];
+    const layer = Layer.sync(TrainGit.Service, () => {
+      const real = TrainGit.make(fastDir);
+      return TrainGit.Service.of({
+        run: (args, runOpts) => {
+          calls.push(args);
+          if (opts?.failBatched) {
+            if (args[0] === "rev-list" && args.length === 2 && args[1] === fastBase) {
+              return Effect.fail(new TrainGit.GitCommandError({ command: "rev-list", code: 1, stderr: "simulated maxBuffer" }));
+            }
+            if (args[0] === "diff-tree" && args.includes("--stdin")) {
+              return Effect.fail(new TrainGit.GitCommandError({ command: "diff-tree", code: 1, stderr: "simulated failure" }));
+            }
+          }
+          return real.run(args, runOpts);
+        },
+      });
+    });
+    return { calls, layer };
+  };
+
+  it("uses O(1) git subprocesses (single rev-list and single diff-tree --stdin) regardless of batch size", async () => {
+    const small = makeRecordingGit();
+    const smallBatch = await Effect.runPromise(
+      buildBatch(fastBase, cleanPrs.slice(0, 2), who).pipe(Effect.provide(small.layer)),
+    );
+    expect(smallBatch.entries.map((e) => e.number)).toEqual([201, 202]);
+    expect(smallBatch.dropped).toEqual([]);
+
+    const large = makeRecordingGit();
+    const largeBatch = await Effect.runPromise(
+      buildBatch(fastBase, cleanPrs, who).pipe(Effect.provide(large.layer)),
+    );
+    expect(largeBatch.entries.map((e) => e.number)).toEqual(cleanPrs.map((x) => x.number));
+    expect(largeBatch.dropped).toEqual([]);
+
+    // Zero per-OID `merge-base --is-ancestor` forks; one `rev-list <base>` and one `diff-tree --stdin`.
+    expect(large.calls.filter((a) => a[0] === "merge-base")).toHaveLength(0);
+    expect(large.calls.filter((a) => a[0] === "rev-list" && a.length === 2 && a[1] === fastBase)).toHaveLength(1);
+    const diffTreeCalls = large.calls.filter((a) => a[0] === "diff-tree");
+    expect(diffTreeCalls).toHaveLength(1);
+    expect(diffTreeCalls[0]).toContain("--stdin");
+    // Scaling from 2 PRs to 12 PRs adds zero extra git subprocesses.
+    expect(large.calls.length).toBe(small.calls.length);
+  });
+
+  it("matches exact ancestry semantics across merged, behind-base, ahead-of-base, merge-commit, orphan, empty, and tricky-path PRs, and matches per-OID fallback bit-for-bit", async () => {
+    const batchedRec = makeRecordingGit();
+    const batched = await Effect.runPromise(
+      buildBatch(fastBase, mixedCandidates, who).pipe(Effect.provide(batchedRec.layer)),
+    );
+
+    expect(batched.entries.map((e) => e.number)).toEqual([201, 222, 202]);
+    expect(batched.dropped).toEqual([
+      { number: 200, reason: "empty" },
+      { number: 220, reason: "empty" },
+      { number: 221, reason: "empty" },
+      { number: 223, reason: "history", detail: expect.stringContaining("touches site/secret.ts") },
+      { number: 224, reason: "history", detail: expect.stringContaining("merge commit") },
+      { number: 225, reason: "conflict" },
+      { number: 226, reason: "empty" },
+      { number: 227, reason: "not-record-only", detail: expect.stringContaining("not a record path") },
+    ]);
+
+    const tipFiles = at(NEW, "ls-tree", "-r", "--name-only", batched.tip).split("\n");
+    expect(tipFiles).not.toContain("findings/FND-000200/evidence/gone.txt");
+    expect(tipFiles).toContain("reviews/REV-000201.md");
+    expect(tipFiles).toContain("reviews/REV-000222.md");
+    expect(tipFiles).toContain("reviews/REV-000223.md");
+    expect(tipFiles).toContain("reviews/REV-000202.md");
+
+    // Verify per-OID fallback produces the exact same tip, entries, dropped list, and scope.
+    const fallbackRec = makeRecordingGit({ failBatched: true });
+    const fallback = await Effect.runPromise(
+      buildBatch(fastBase, mixedCandidates, who).pipe(Effect.provide(fallbackRec.layer)),
+    );
+    expect(fallbackRec.calls.filter((a) => a[0] === "merge-base").length).toBeGreaterThan(0);
+    expect(fallbackRec.calls.filter((a) => a[0] === "diff-tree" && !a.includes("--stdin")).length).toBeGreaterThan(0);
+    expect(fallback.tip).toBe(batched.tip);
+    expect(fallback.entries).toEqual(batched.entries);
+    expect(fallback.dropped).toEqual(batched.dropped);
+    expect(fallback.scope).toEqual(batched.scope);
   });
 });

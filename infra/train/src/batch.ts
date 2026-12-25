@@ -239,20 +239,138 @@ interface SingleCommitCheck {
   readonly changes: ReadonlyArray<RawChange>;
 }
 
+/**
+ * Determine which commit OIDs in `targets` are ancestors of `base` in one `git rev-list <base>` walk instead of up to
+ * `2N` `git merge-base --is-ancestor` subprocesses. On 2026-12-25, per-OID `merge-base` forks on a graph-less mirror
+ * drove `buildBatch` to 2,012 s (33.5 min) in one cycle. A pure positive `rev-list <base>` has no negative tips, so it
+ * is immune to out-of-order commit dates on `main` (unlike `^base`). Falls back to per-OID `isAncestor` if `rev-list`
+ * fails (e.g. stdout exceeds `maxBuffer`) or returns malformed output.
+ */
+const ancestorsOfBase = Effect.fnUntraced(function* (base: string, targets: ReadonlyArray<string>) {
+  const out = new Map<string, boolean>();
+  if (targets.length === 0) return out;
+  const wanted = new Set(targets);
+  const git = yield* TrainGit.Service;
+  const revList = yield* git.run(["rev-list", base]).pipe(
+    Effect.map(Option.some),
+    Effect.catchTag("TrainGit.CommandError", () => Effect.succeed(Option.none<{ readonly stdout: string }>())),
+  );
+  if (Option.isSome(revList)) {
+    const stdout = revList.value.stdout;
+    const firstEnd = stdout.indexOf("\n");
+    const firstLine = (firstEnd === -1 ? stdout : stdout.slice(0, firstEnd)).replace(/\r$/, "");
+    // A valid `rev-list <base>` always emits `base` itself on line 1 (matching `base` literally when `base` is an OID).
+    if (OID.test(firstLine) && (!OID.test(base) || firstLine === base)) {
+      const found = new Set<string>();
+      let pos = 0;
+      while (pos < stdout.length && found.size < wanted.size) {
+        let end = stdout.indexOf("\n", pos);
+        if (end === -1) end = stdout.length;
+        const lineEnd = end > pos && stdout.charCodeAt(end - 1) === 13 ? end - 1 : end;
+        if (lineEnd - pos === 40) {
+          const oid = stdout.slice(pos, lineEnd);
+          if (wanted.has(oid)) found.add(oid);
+        }
+        pos = end + 1;
+      }
+      for (const oid of wanted) out.set(oid, found.has(oid));
+      return out;
+    }
+  }
+  yield* Effect.forEach(
+    [...wanted],
+    (oid) =>
+      TrainGit.isAncestor(oid, base).pipe(
+        Effect.tap((ok) => Effect.sync(() => { out.set(oid, ok); })),
+      ),
+    { concurrency: 16, discard: true },
+  );
+  return out;
+});
+
+function checkSingleCommitChanges(head: string, changes: ReadonlyArray<RawChange>): SingleCommitCheck {
+  for (const ch of changes) {
+    if (!RECORD_PATH.test(ch.path) && !EVIDENCE_PATH.test(ch.path) && !GRAPH_PATH.test(ch.path) && !TASK_PATH.test(ch.path)) {
+      return { offence: Option.some(`commit ${head.slice(0, 12)} touches ${ch.path}`), changes };
+    }
+    if (!ADDED_REGULAR.test(ch.meta)) {
+      return { offence: Option.some(`commit ${head.slice(0, 12)} non-regular-addition ${ch.path}`), changes };
+    }
+  }
+  return { offence: Option.none<string>(), changes };
+}
+
 /** Single-commit history check when `parent` is already verified as an ancestor of `base`; retains parsed changes. */
 const singleCommitHistoryCheck = Effect.fnUntraced(function* (parent: string, head: string) {
   const git = yield* TrainGit.Service;
   const raw = yield* git.run(["diff-tree", "-r", "-z", "--raw", "--no-renames", parent, head]);
   const changes = yield* Effect.fromResult(parseRawZ(raw.stdout));
-  for (const ch of changes) {
-    if (!RECORD_PATH.test(ch.path) && !EVIDENCE_PATH.test(ch.path) && !GRAPH_PATH.test(ch.path) && !TASK_PATH.test(ch.path)) {
-      return { offence: Option.some(`commit ${head.slice(0, 12)} touches ${ch.path}`), changes } satisfies SingleCommitCheck;
+  return checkSingleCommitChanges(head, changes);
+});
+
+/**
+ * Parse `git diff-tree --stdin -r -z --raw --no-renames --always` output: each commit starts with its 40-hex OID
+ * followed by zero or more `:<meta>\0<path>\0` pairs. Because raw metadata always starts with `:` and OIDs never do,
+ * paths starting with `:` or shaped like OIDs are always consumed as the second token of a pair.
+ */
+function parseBatchDiffTreeZ(stdout: string): Map<string, RawChange[]> | undefined {
+  const parts = stdout.split("\0");
+  if (parts.at(-1) === "") parts.pop();
+  const out = new Map<string, RawChange[]>();
+  let current: RawChange[] | undefined;
+  let i = 0;
+  while (i < parts.length) {
+    const token = parts[i]!;
+    if (token.startsWith(":")) {
+      if (current === undefined || i + 1 >= parts.length) return undefined;
+      current.push({ meta: token, path: parts[i + 1]! });
+      i += 2;
+      continue;
     }
-    if (!ADDED_REGULAR.test(ch.meta)) {
-      return { offence: Option.some(`commit ${head.slice(0, 12)} non-regular-addition ${ch.path}`), changes } satisfies SingleCommitCheck;
+    if (!OID.test(token) || out.has(token)) return undefined;
+    current = [];
+    out.set(token, current);
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Batch `singleCommitHistoryCheck` across all 1-commit PRs whose parent is in `base` and whose head is not, using one
+ * `git diff-tree --stdin` subprocess instead of `N` per-PR forks. Falls back to per-commit `diff-tree` on any git or
+ * parse mismatch.
+ */
+const batchSingleCommitHistoryChecks = Effect.fnUntraced(function* (
+  specs: ReadonlyArray<{ readonly head: string; readonly parent: string }>,
+) {
+  const out = new Map<string, SingleCommitCheck>();
+  if (specs.length === 0) return out;
+  const unique = new Map<string, string>();
+  for (const s of specs) {
+    if (!unique.has(s.head)) unique.set(s.head, s.parent);
+  }
+  const git = yield* TrainGit.Service;
+  const input = `${[...unique.entries()].map(([head, parent]) => `${head} ${parent}`).join("\n")}\n`;
+  const res = yield* git.run(["diff-tree", "--stdin", "-r", "-z", "--raw", "--no-renames", "--always"], { input }).pipe(
+    Effect.map(Option.some),
+    Effect.catchTag("TrainGit.CommandError", () => Effect.succeed(Option.none<{ readonly stdout: string }>())),
+  );
+  if (Option.isSome(res)) {
+    const parsed = parseBatchDiffTreeZ(res.value.stdout);
+    if (parsed !== undefined && parsed.size === unique.size && [...unique.keys()].every((oid) => parsed.has(oid))) {
+      for (const [head, changes] of parsed) out.set(head, checkSingleCommitChanges(head, changes));
+      return out;
     }
   }
-  return { offence: Option.none<string>(), changes } satisfies SingleCommitCheck;
+  yield* Effect.forEach(
+    [...unique.entries()],
+    ([head, parent]) =>
+      singleCommitHistoryCheck(parent, head).pipe(
+        Effect.tap((chk) => Effect.sync(() => { out.set(head, chk); })),
+      ),
+    { concurrency: 16, discard: true },
+  );
+  return out;
 });
 
 function ancestorPrefixes(path: string): string[] {
@@ -423,39 +541,26 @@ export const buildBatch = Effect.fn("TrainBatch.buildBatch")(function* (
   ]);
   let tipTree = baseTreeRes.stdout.trim();
 
-  // Memoize `isAncestor(oid, base)` across both unique single parents and their heads so we exclude any head already
-  // reachable from `base` (e.g. whose added file was later deleted on `main`) and let `mergeSingle` drop it as `empty`.
+  // Resolve `isAncestor(oid, base)` in one `rev-list <base>` walk across both unique single parents and their heads so
+  // we exclude any head already reachable from `base` (e.g. whose added file was later deleted on `main`) and let
+  // `mergeSingle` drop it as `empty`.
   const singleParentHeads = verifiedOids.filter((oid) => {
     const p = commitMeta.get(oid)?.parents;
     return p !== undefined && p.length === 1;
   });
-  const ancestorOfBase = new Map<string, boolean>();
   const ancestorTargets = [...new Set([
     ...singleParentHeads.map((oid) => commitMeta.get(oid)!.parents[0]!),
     ...singleParentHeads,
   ])];
-  yield* Effect.forEach(
-    ancestorTargets,
-    (oid) =>
-      TrainGit.isAncestor(oid, base).pipe(
-        Effect.tap((ok) => Effect.sync(() => { ancestorOfBase.set(oid, ok); })),
-      ),
-    { concurrency: 16, discard: true },
-  );
+  const ancestorOfBase = yield* ancestorsOfBase(base, ancestorTargets);
 
-  // Pre-check history in parallel for 1-commit PRs whose parent is already in `base` and whose head is NOT in `base`.
-  const singleChecks = new Map<string, SingleCommitCheck>();
+  // Pre-check history in one `diff-tree --stdin` call for 1-commit PRs whose parent is in `base` and head is not.
   const singleCommitHeads = singleParentHeads.filter((oid) => {
     const parent = commitMeta.get(oid)!.parents[0]!;
     return ancestorOfBase.get(parent) === true && ancestorOfBase.get(oid) === false;
   });
-  yield* Effect.forEach(
-    singleCommitHeads,
-    (oid) =>
-      singleCommitHistoryCheck(commitMeta.get(oid)!.parents[0]!, oid).pipe(
-        Effect.tap((chk) => Effect.sync(() => { singleChecks.set(oid, chk); })),
-      ),
-    { concurrency: 16, discard: true },
+  const singleChecks = yield* batchSingleCommitHistoryChecks(
+    singleCommitHeads.map((head) => ({ head, parent: commitMeta.get(head)!.parents[0]! })),
   );
 
   // Batch-check which paths added by clean 1-commit record PRs already exist in `base` (one `git cat-file` call).
