@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { bundle, findingData, policy } from "../../../checker/test/fixtures.ts";
-import { LOAD_MAIN_RESERVE_MS, MAX_CHECK_RUN_PAGES, MIN_REMAINING_MS, PR_READ_CONCURRENCY, Sweeper, diffLabels, isTrustedMaintainerPull, makeHandler, protectedLabel, type SweepPullMetadata } from "../sweeper/handler.ts";
+import { LOAD_MAIN_RESERVE_MS, MAX_CHECK_RUN_PAGES, MAX_LOAD_MAIN_ATTEMPTS, MIN_REMAINING_MS, PR_READ_CONCURRENCY, Sweeper, diffLabels, isTrustedMaintainerPull, makeHandler, protectedLabel, type SweepPullMetadata } from "../sweeper/handler.ts";
 import { REQUIRED_ENV, configFromEnv } from "../sweeper/main.ts";
 import type { SweepCheckRun, SweepDiscussion, SweepPull, SweeperDeps } from "../sweeper/ports.ts";
 import { Clock } from "./dispatcher-fakes.ts";
@@ -269,6 +269,45 @@ describe("sweeper", () => {
     expect(r).toMatchObject({ phase: "discussions", done: false, calls: 0 });
     expect(calls.loads).toBe(0);
     expect(state()).toMatchObject({ phase: "discussions" });
+  });
+
+  it("goes on to open PRs after MAX_LOAD_MAIN_ATTEMPTS loads of main died without finishing (2026-12-24 peak: 5,103 of 5,120 MB)", async () => {
+    const now = Date.parse("2026-12-10T12:00:00Z");
+    const { deps, calls, state, w } = setup({
+      discussions: [{ id: "D1", number: 11, title: "FND-000001 sec: claim", labels: ["state:accepted"] }],
+      pulls: [pull(1, "t/TASK-000001/5/FND-000002", [], { checks: [gate(1, "failure", 8, now)] })],
+    });
+    // An OOM kill ends the invocation inside loadMain: no handler runs, so only the checkpoint written before the load stays.
+    let saved: string | undefined;
+    deps.state = { getObject: async () => saved, putObject: async (b) => void (saved = b) };
+    deps.loadMain = async () => {
+      calls.loads++;
+      throw new Error("killed");
+    };
+    for (let i = 1; i <= MAX_LOAD_MAIN_ATTEMPTS; i++) {
+      await expect(new Sweeper(deps).run()).rejects.toThrow("killed");
+      expect(JSON.parse(saved!)).toMatchObject({ phase: "discussions", load_main_attempts: i });
+    }
+    const logs: string[] = [];
+    deps.log = (m) => void logs.push(m);
+    const r = await new Sweeper(deps).run();
+    expect(calls.loads).toBe(MAX_LOAD_MAIN_ATTEMPTS);
+    expect(logs).toContain("sweeper.discussions_skipped");
+    expect(r).toMatchObject({ phase: "done", done: true, closed: [{ pr: 1, reason: "stale" }] });
+    expect(w.discussions[0]!.labels).toEqual(["state:accepted"]);
+    expect(state()).toBeUndefined(); // only the replaced store was written
+  });
+
+  it("clears the load attempt count once main has loaded", async () => {
+    const { deps, calls } = setup({ discussions: [], pulls: [pull(1, "r/REV-000001")] });
+    let saved: string | undefined = JSON.stringify({ version: 1, day: "2026-12-10", phase: "discussions", conflict_since: {}, load_main_attempts: MAX_LOAD_MAIN_ATTEMPTS - 1 });
+    const puts: Record<string, unknown>[] = [];
+    deps.state = { getObject: async () => saved, putObject: async (b) => void puts.push(JSON.parse((saved = b))) };
+    const r = await new Sweeper(deps).run();
+    expect(calls.loads).toBe(1);
+    expect(puts[0]).toMatchObject({ phase: "discussions", load_main_attempts: MAX_LOAD_MAIN_ATTEMPTS });
+    expect(r.done).toBe(true);
+    expect(JSON.parse(saved).load_main_attempts).toBeUndefined();
   });
 
   it("skips starting a readOne chunk wave once remaining time drops below MIN_REMAINING_MS and preserves cursor", async () => {

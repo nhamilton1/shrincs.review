@@ -521,6 +521,21 @@ function parseFrontMatterYaml(yamlText: string, path: string): Record<string, un
   return data as Record<string, unknown>;
 }
 
+/**
+ * The leading `---` block of `text` through its closing fence, as a fresh string: `parseFrontMatter` of it gives the
+ * same `data` and an empty body. Text that has CRs or that `parseFrontMatter` would reject is returned whole, so the
+ * same error is reported. For readers that never use bodies (the sweeper holds ~39k findings and reviews at once).
+ */
+export function frontMatterOnly(text: string): string {
+  if (text.includes("\r") || !text.startsWith("---\n")) return text;
+  const fenceRe = /\n---[ \t]*(?:\n|$)/g;
+  fenceRe.lastIndex = 4;
+  const fence = fenceRe.exec(text);
+  if (!fence) return text;
+  // Copy rather than slice: a V8 sliced string keeps the whole file text alive.
+  return Buffer.from(text.slice(0, fence.index + fence[0].length), "utf8").toString("utf8");
+}
+
 /** Parse a Markdown file with a leading `---` YAML block. Throws FrontMatterError when malformed. */
 export function parseFrontMatter(text: string, path = "<input>"): Parsed {
   const normalized = text.includes("\r") ? text.replace(/\r\n?/g, "\n") : text;

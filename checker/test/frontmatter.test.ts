@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isBunYamlVersionSupported, parseFrontMatter } from "../src/frontmatter.ts";
+import { frontMatterOnly, isBunYamlVersionSupported, parseFrontMatter } from "../src/frontmatter.ts";
 
 describe("isBunYamlVersionSupported", () => {
   it("rejects Bun 1.3.x and missing or malformed versions", () => {
@@ -76,5 +76,21 @@ describe("parseFrontMatter", () => {
     expect(() => parseFrontMatter("---\nid: GRV-000001\n- x: y\n---\nbody\n")).toThrow(/invalid YAML/i);
     expect(() => parseFrontMatter("---\nitems:\n  - x: a: b\n---\nbody\n")).toThrow(/invalid YAML/i);
     expect(() => parseFrontMatter('---\nagent: "foo"\n  tool: codex\n---\nbody\n')).toThrow(/invalid YAML/i);
+  });
+});
+
+describe("frontMatterOnly", () => {
+  it("keeps the front matter through its fence, so parsing gives the same data and an empty body", () => {
+    const text = "---\nid: FND-000001\ntitle: \"a --- b\"\n---  \n# Body\n\n---\nmore\n";
+    const only = frontMatterOnly(text);
+    expect(only).toBe("---\nid: FND-000001\ntitle: \"a --- b\"\n---  \n");
+    expect(parseFrontMatter(only)).toEqual({ data: parseFrontMatter(text).data, body: "" });
+    expect(frontMatterOnly("---\nid: x\n---")).toBe("---\nid: x\n---");
+  });
+
+  it("returns text it cannot cut whole, so the parser reports the same error", () => {
+    for (const text of ["no front matter\n", "---\nid: x\nbody\n", "---\r\nid: x\r\n---\r\nbody\r\n"]) {
+      expect(frontMatterOnly(text)).toBe(text);
+    }
   });
 });

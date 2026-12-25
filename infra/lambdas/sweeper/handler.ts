@@ -18,6 +18,12 @@ const DAY_MS = 86_400_000;
 export const MIN_REMAINING_MS = 90_000;
 /** Extra wall-clock reserve (ms) required before starting a fresh `loadMain()` tarball download + unpack. */
 export const LOAD_MAIN_RESERVE_MS = 30_000;
+/**
+ * `loadMain` attempts in a day that may end without loading main before the Discussions phase is skipped for the day.
+ * The daily run peaked at 5,103 of 5,120 MB on 2026-12-24 (then still loading the whole repo): an OOM kill in `loadMain`
+ * would otherwise stall the open-PR phase, and its stale closes, for the rest of the day.
+ */
+export const MAX_LOAD_MAIN_ATTEMPTS = 3;
 /** Gate runs per page, and the most pages read for one head (each page is one budgeted GitHub call). */
 export const CHECK_RUN_PAGE_SIZE = 100;
 export const MAX_CHECK_RUN_PAGES = 5;
@@ -186,15 +192,21 @@ export class Sweeper {
     const save = Effect.tryPromise(() => this.d.state.putObject(JSON.stringify(st)));
     // Keep pages and writes serial: each dispatch consumes budget and a close shifts pagination.
     const scan = Effect.gen({ self: this }, function* () {
+      if (st.phase === "discussions" && (st.load_main_attempts ?? 0) >= MAX_LOAD_MAIN_ATTEMPTS) {
+        // `loadMain` died this many times today (a Lambda OOM kill skips every handler): go on to the open PRs, whose
+        // stale closes do not depend on main, instead of retrying the same load each hour until the day ends.
+        this.d.log("sweeper.discussions_skipped", { load_main_attempts: st.load_main_attempts });
+        st.phase = "prs";
+        st.cursor = "1";
+        yield* save;
+      }
       if (st.phase === "discussions") {
         yield* this.assertBudget(MIN_REMAINING_MS + LOAD_MAIN_RESERVE_MS);
-        const main = yield* Effect.tryPromise(() => this.d.loadMain());
-        st.main_sha = main.sha;
-        const roster = main.governance?.maintainers ?? [];
-        st.maintainer_ids = roster.map((m) => m.id).filter((id) => Number.isSafeInteger(id) && id > 0);
-        st.maintainer_logins = roster.map((m) => m.login.trim().toLowerCase()).filter(Boolean);
-        const ctx = defaultContext(main.policy, { governance: main.governance } as RepoContent, now);
-        const byId = new Map(main.findings.map((b) => deriveFinding(b, ctx)).map((f) => [f.id, f]));
+        // Checkpoint the attempt first: a killed invocation never reaches the reset below.
+        st.load_main_attempts = (st.load_main_attempts ?? 0) + 1;
+        yield* save;
+        const byId = yield* this.mainOutcomes(st, now);
+        delete st.load_main_attempts;
         for (;;) {
           const page = yield* this.gh(() => this.d.github.listDiscussions({ category: this.d.config.findingsCategory, first: this.d.config.pageSize, ...(st.cursor ? { after: st.cursor } : {}) }));
           for (const disc of page.nodes) res.relabelled += yield* this.discussion(disc, byId);
@@ -279,6 +291,20 @@ export class Sweeper {
     res.done = st.phase === "done";
     res.calls = this.calls;
     return res;
+  }
+
+  /**
+   * Finding outcomes at main. The loaded records stay local to this method so they can be collected once derived,
+   * rather than staying reachable from the sweep's generator through the Discussions and PR phases.
+   */
+  private *mainOutcomes(st: InternalSweeperState, now: Date) {
+    const main = yield* Effect.tryPromise(() => this.d.loadMain());
+    st.main_sha = main.sha;
+    const roster = main.governance?.maintainers ?? [];
+    st.maintainer_ids = roster.map((m) => m.id).filter((id) => Number.isSafeInteger(id) && id > 0);
+    st.maintainer_logins = roster.map((m) => m.login.trim().toLowerCase()).filter(Boolean);
+    const ctx = defaultContext(main.policy, { governance: main.governance } as RepoContent, now);
+    return new Map(main.findings.map((b) => deriveFinding(b, ctx)).map((f) => [f.id, f]));
   }
 
   private *discussion(disc: SweepDiscussion, byId: Map<string, FindingOutcome>) {

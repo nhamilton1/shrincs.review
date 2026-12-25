@@ -65,6 +65,8 @@ export interface SweeperState {
   /** PR number → ISO time the merge conflict was first seen (kept across days). */
   conflict_since: Record<string, string>;
   main_sha?: string;
+  /** `loadMain` attempts today that have not loaded main yet (a Lambda OOM kill ends one without any handler). */
+  load_main_attempts?: number;
   /** ISO timestamp when the latest PR pass completed (recorded when `resweepIntervalMinutes` is configured). */
   completed_at?: string;
 }

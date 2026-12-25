@@ -71,8 +71,8 @@ function makeGh(fetchFn: ReturnType<typeof fakeFetch>, maxRetries = 0) {
   });
 }
 
-function minimalMainTarGz(): Buffer {
-  const files: [string, Buffer][] = [
+function minimalMainFiles(): [string, Buffer][] {
+  return [
     ["repo/policy/quorum.yaml", Buffer.from("version: 1\nquorum: 2\n")],
     ["repo/policy/severity.yaml", Buffer.from("version: 1\nseverities: [critical, high, medium, low, info]\n")],
     ["repo/policy/points.yaml", Buffer.from("version: 1\n")],
@@ -88,7 +88,10 @@ function minimalMainTarGz(): Buffer {
     ["repo/policy/throughput.yaml", Buffer.from("version: 1\n")],
     ["repo/baseline/CURRENT", Buffer.from("R4\n")],
   ];
-  return gzipSync(writeTar(files));
+}
+
+function minimalMainTarGz(): Buffer {
+  return gzipSync(writeTar(minimalMainFiles()));
 }
 
 describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
@@ -109,6 +112,27 @@ describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
     expect(loaded.findings).toEqual([]);
     expect(loaded.policy.paths.platform).toEqual(["infra/**"]);
     expect(readdirSync(scratchDir)).toEqual([]);
+  });
+
+  it("keeps only the front matter of finding records (bodies were 58% of their heap on 2026-12-25)", async () => {
+    const scratchDir = makeScratchDir();
+    const body = "# Claim\n\n" + "x".repeat(64 * 1024) + "\n";
+    const files: [string, Buffer][] = [
+      ...minimalMainFiles(),
+      ["repo/findings/FND-000001/finding.md", Buffer.from(`---\nid: FND-000001\nclaimed_severity: high\n---\n${body}`)],
+      ["repo/findings/FND-000001/reviews/REV-000001.md", Buffer.from(`---\nid: REV-000001\nfinding: FND-000001\n---\n${body}`)],
+      ["repo/findings/FND-000001/evidence/witness.json", Buffer.from("{\"ok\":true}")],
+    ];
+    const tarball = gzipSync(writeTar(files));
+    const f = fakeFetch((req) => req.url.pathname === `/repos/${REPO}/tarball/${SHA}` ? new Response(new Uint8Array(tarball), { status: 200 }) : undefined);
+
+    const loaded = await Effect.runPromise(loadMainArchiveEffect(makeGh(f), SHA, scratchDir));
+    expect(loaded.findings).toHaveLength(1);
+    const [b] = loaded.findings;
+    expect(b!.finding).toEqual({ path: "findings/FND-000001/finding.md", data: { id: "FND-000001", claimed_severity: "high" }, body: "" });
+    expect(b!.reviews).toEqual([{ path: "findings/FND-000001/reviews/REV-000001.md", data: { id: "REV-000001", finding: "FND-000001" }, body: "" }]);
+    expect(b!.evidence).toEqual(["findings/FND-000001/evidence/witness.json"]);
+    expect(b!.witnessRaw).toBe("{\"ok\":true}");
   });
 
   it("filters out everything but findings, policy and governance while loading", async () => {

@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { loadFindings, loadGovernance } from "../../../checker/src/loader.ts";
+import { frontMatterCheckout, loadFindings, loadGovernance } from "../../../checker/src/loader.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import type { Issue } from "../../../checker/src/issues.ts";
 import { LambdaInvoker } from "../lib/aws/lambda.ts";
@@ -286,6 +286,21 @@ export function cleanupLeakedScratchDirs(scratchRoot: string, fs: ScratchFs = no
 }
 
 /**
+ * Findings, governance and policy from an unpacked main. Records keep only their front matter: `deriveFinding` never
+ * reads bodies. On main of 2026-12-25 (~9.6k findings, ~29.5k reviews, ~290 MB of Markdown) bodies were 58% of the
+ * loaded records' live heap (631 MB, 268 MB without them), and the record count grows daily.
+ */
+export function loadMainRecords(dir: string, issues: Issue[] = []) {
+  // Malformed records are skipped, not fatal (CI rejects them at PR time).
+  const files = frontMatterCheckout(dir);
+  return {
+    findings: loadFindings(dir, issues, undefined, undefined, files),
+    governance: loadGovernance(dir, issues, files),
+    policy: loadPolicy(dir),
+  };
+}
+
+/**
  * Download, extract, and load records + policy for `sha` inside a scoped scratch directory.
  * Uses `Effect.acquireRelease` + `Effect.scoped` for deterministic temp-dir removal and archive
  * stream cancellation on failure or interruption; a cleanup error takes precedence as in JS `finally`.
@@ -340,14 +355,8 @@ export const loadMainArchiveEffect = Effect.fn("sweeper.loadMainArchive")(
               { interruptible: true },
             );
             yield* extractTarGzEffect(archive.body, acquiredDir, undefined, shouldKeepSweeperPath);
-            const issues: Issue[] = []; // malformed records are skipped, not fatal (CI rejects them at PR time)
             return yield* Effect.try({
-              try: () => ({
-                sha,
-                findings: loadFindings(acquiredDir, issues),
-                governance: loadGovernance(acquiredDir, issues),
-                policy: loadPolicy(acquiredDir),
-              }),
+              try: () => ({ sha, ...loadMainRecords(acquiredDir) }),
               catch: (error) => error,
             });
           }),
@@ -447,7 +456,8 @@ export function makeSweeperHandlerEffect(env: Record<string, string | undefined>
           (error): error is BaseBranchMissingError => error instanceof BaseBranchMissingError,
           (error) => Effect.sync(() => {
             // Expected before main is first pushed: nothing to derive from, and PRs can only target an existing base.
-            // The day's state stays at its phase, so the next hourly run starts over once main exists.
+            // The day's state stays at its phase, so the next hourly run starts over once main exists. Each such run
+            // counts as a `loadMain` attempt; after MAX_LOAD_MAIN_ATTEMPTS the day goes on to open PRs (none without main).
             log.warn("sweeper.base-missing", { branch: error.branch, status: error.status, github_calls: gh.used });
             return {
               phase: "discussions",

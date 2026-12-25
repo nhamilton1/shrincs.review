@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { basename, join, relative, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { loadCampaignsSync } from "./campaigns.ts";
-import { parseFrontMatter, parseFrontMatterBytes } from "./frontmatter.ts";
+import { frontMatterOnly, parseFrontMatter, parseFrontMatterBytes } from "./frontmatter.ts";
 import { PIN_FILE } from "./ids.ts";
 import { err, type Issue } from "./issues.ts";
 import type { RecordCache } from "./record-cache.ts";
@@ -179,6 +179,20 @@ function diskCheckoutFor(root: string): RecordCheckout {
       if (!walked.has(p) && !isContainedPath(p, getRootReal())) throw Object.assign(new Error(`ENOENT: path escapes checkout root: ${p}`), { code: "ENOENT" });
       return readFileSync(p);
     },
+  };
+}
+
+/**
+ * A disk checkout of `root` whose `.md` reads stop at the end of the front matter, so loaded records have empty
+ * bodies. For callers that only use `data` and paths (the sweeper's `deriveFinding` over every finding at main).
+ */
+export function frontMatterCheckout(root: string): RecordCheckout {
+  const disk = diskCheckoutFor(root);
+  return {
+    walk: disk.walk,
+    list: disk.list,
+    exists: disk.exists,
+    read: (p) => (p.endsWith(".md") ? frontMatterOnly(disk.read(p)) : disk.read(p)),
   };
 }
 
