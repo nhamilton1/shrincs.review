@@ -616,8 +616,12 @@ export const releaseLockOnExit = <A, E, R>(
 
 /** How often a running cycle refreshes status.json while it is in flight. */
 export const STATUS_HEARTBEAT_EVERY = Duration.seconds(30);
-/** A cycle still running after this long is reported as stalled (well above normal cycles and a six-minute full scan). */
-export const STATUS_STALLED_AFTER_MS = 10 * 60_000;
+/**
+ * A cycle still running after this long is reported as stalled. Raised from 10 to 30 minutes after 2026-12-25
+ * batches ran 17-30+ minutes (e.g. 16:48Z 834-PR batch ~30m, 17:21Z cycle 48.7m with build=2,012s / checks=319s /
+ * push=568s) and falsely flagged `stalled: true` while heartbeating normally.
+ */
+export const STATUS_STALLED_AFTER_MS = 30 * 60_000;
 
 export interface CycleFailure {
   /** When the cycle failed (ISO). */
@@ -642,6 +646,8 @@ export interface StatusFreshness {
   readonly cycleFinishedAtMs: number | null;
   readonly lastSuccessAtMs: number | null;
   readonly lastFailure: CycleFailure | null;
+  /** Failure from an earlier cycle, kept while a retry cycle is in flight and cleared on the next success. */
+  readonly previousFailure?: CycleFailure | null;
   readonly lastPublishFailure: PublishFailure | null;
 }
 
@@ -700,6 +706,7 @@ export const initialStatusFreshness = (): StatusFreshness => ({
   cycleFinishedAtMs: null,
   lastSuccessAtMs: null,
   lastFailure: null,
+  previousFailure: null,
   lastPublishFailure: null,
 });
 
@@ -707,6 +714,11 @@ export const beginStatusCycle = (f: StatusFreshness, startedAtMs: number): Statu
   ...f,
   cycleStartedAtMs: startedAtMs,
   cycleFinishedAtMs: null,
+  // Clear `lastFailure` when a new cycle starts so healthy retry heartbeats do not look like an active
+  // failure (2026-12-25: 17:20:49Z `cycle_error` lingered on `last_failure` throughout the 48.7m 17:21Z run).
+  // Preserve it in `previousFailure` until a cycle succeeds so operators still see why `last_success_at` lagged.
+  lastFailure: null,
+  previousFailure: f.lastFailure ?? f.previousFailure ?? null,
 });
 
 export const failStatusCycle = (
@@ -723,6 +735,7 @@ export const failStatusCycle = (
     started_at: new Date(startedAtMs).toISOString(),
     error: asPublicFailureCategory(category),
   },
+  previousFailure: null,
 });
 
 const isoOrNull = (ms: number | null): string | null => (ms === null ? null : new Date(ms).toISOString());
@@ -735,17 +748,20 @@ export const statusFreshnessFields = (
 ): Record<string, unknown> => {
   const started = f.cycleStartedAtMs;
   const inProgress = started !== null && f.cycleFinishedAtMs === null;
-  const stalled = started !== null && f.cycleFinishedAtMs === null && nowMs - started >= stalledAfterMs;
+  const cycleElapsedMs = inProgress ? Math.max(0, nowMs - started) : null;
+  const stalled = inProgress && nowMs - started >= stalledAfterMs;
   const stale = f.lastSuccessAtMs === null || f.lastFailure !== null || f.lastPublishFailure !== null || inProgress;
   return {
     cycle_started_at: isoOrNull(f.cycleStartedAtMs),
     cycle_finished_at: isoOrNull(f.cycleFinishedAtMs),
     cycle_in_progress: inProgress,
+    cycle_elapsed_ms: cycleElapsedMs,
     stalled,
     stale,
     last_success_at: isoOrNull(f.lastSuccessAtMs),
     last_success_age_ms: f.lastSuccessAtMs === null ? null : Math.max(0, nowMs - f.lastSuccessAtMs),
     last_failure: f.lastFailure,
+    previous_failure: f.previousFailure ?? null,
     last_publish_failure: f.lastPublishFailure,
   };
 };
@@ -850,6 +866,7 @@ export const publishFreshCycle = (
       cycleFinishedAtMs: finishedAtMs,
       lastSuccessAtMs: finishedAtMs,
       lastFailure: null,
+      previousFailure: null,
       lastPublishFailure: null,
     };
     const all = ctx.book.documents(fields, finishedAtMs) as Record<string, Record<string, unknown>>;
@@ -880,6 +897,8 @@ export const publishFreshCycle = (
             ...f,
             cycleStartedAtMs: startedAtMs,
             cycleFinishedAtMs: finishedAtMs,
+            lastFailure: null,
+            previousFailure: null,
             lastPublishFailure: { at: new Date(nowMs).toISOString(), error: PUBLIC_FAILURE.publish },
           }));
           yield* publishStatusHeartbeat(ctx, nowMs);

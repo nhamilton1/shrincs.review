@@ -223,7 +223,8 @@ describe("merge-train status freshness (#57126)", () => {
   it("a delayed cycle heartbeats as stale and then stalled while leaving the PR snapshot timestamp at last success", async () => {
     const lastSuccess = Date.parse("2026-12-17T00:16:13.171Z");
     const t0 = Date.parse("2026-12-17T00:17:00.000Z");
-    const finishedAt = t0 + 15 * 60_000;
+    const cycleDurationMs = STATUS_STALLED_AFTER_MS + 5 * 60_000;
+    const finishedAt = t0 + cycleDurationMs;
     const program = Effect.gen(function* () {
       yield* TestClock.setTime(lastSuccess);
       const { calls, book, make } = setup(lastSuccess);
@@ -234,7 +235,7 @@ describe("merge-train status freshness (#57126)", () => {
 
       yield* TestClock.setTime(t0);
       const fiber = yield* Effect.forkChild(
-        runMonitoredCycle(ctx, t0, Effect.sleep(Duration.minutes(15)).pipe(Effect.as("done"))),
+        runMonitoredCycle(ctx, t0, Effect.sleep(Duration.millis(cycleDurationMs)).pipe(Effect.as("done"))),
       );
       yield* Effect.yieldNow;
       expect(statusOf(calls[beforeDelay]!)).toMatchObject({
@@ -275,7 +276,7 @@ describe("merge-train status freshness (#57126)", () => {
       // No heartbeat during a delayed cycle touches the old PR/batches snapshots.
       for (const call of calls.slice(beforeDelay)) expect(Object.keys(call)).toEqual(["status.json"]);
 
-      yield* TestClock.adjust(Duration.millis(Duration.toMillis(Duration.minutes(15)) - (STATUS_STALLED_AFTER_MS - 1_000) - 30_000));
+      yield* TestClock.adjust(Duration.millis(cycleDurationMs - (STATUS_STALLED_AFTER_MS - 1_000) - 30_000));
       const exit = yield* Fiber.join(fiber);
       expect(Exit.isSuccess(exit)).toBe(true);
       if (Exit.isSuccess(exit)) expect(exit.value).toBe("done");

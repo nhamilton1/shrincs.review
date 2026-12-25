@@ -21,12 +21,15 @@ import { checkRequest, MAX_CHECKER_REQUEST_BYTES, serve } from "../src/checker-m
 import { TrainDynamoState } from "../src/dynamo-state.ts";
 import {
   askChecker,
+  beginStatusCycle,
   CheckerSocketError,
   daemonExitLine,
   drainEvents,
+  failStatusCycle,
   HOLD_RECHECK_MS,
   holdBackoffMs,
   hygieneVerdictLayer,
+  initialStatusFreshness,
   LOCK_RENEW_EVERY,
   LockLost,
   makeDaemonPass,
@@ -36,9 +39,13 @@ import {
   MAX_STALE_RECEIVES,
   prsFromEvents,
   pruneStatusBook,
+  publishFreshCycle,
   readHostConfig,
   releaseLockOnExit,
+  runMonitoredCycle,
   STALE_MARGIN_MS,
+  STATUS_STALLED_AFTER_MS,
+  statusFreshnessFields,
   syncStatusBookVerdicts,
   VERDICT_CONCURRENCY,
   withEventCoalescer,
@@ -1279,6 +1286,169 @@ describe("host helpers (ADR 5098)", () => {
       state: "merged",
       tip: "d".repeat(40),
       at: "2026-12-19T16:40:00.000Z",
+    });
+  });
+
+  describe("status stall threshold and retry-cycle failure clarity (2026-12-25)", () => {
+    it("waits 30 minutes before reporting stalled and reports cycle_elapsed_ms while running", () => {
+      expect(STATUS_STALLED_AFTER_MS).toBe(30 * 60_000);
+      const t0 = Date.parse("2026-12-25T17:21:49.000Z");
+      const running = beginStatusCycle(initialStatusFreshness(), t0);
+
+      // At 28 minutes (the 17:50Z report window on 2026-12-25), an active large-batch cycle is not stalled.
+      const at28m = statusFreshnessFields(running, t0 + 28 * 60_000);
+      expect(at28m).toMatchObject({
+        cycle_in_progress: true,
+        cycle_elapsed_ms: 28 * 60_000,
+        stalled: false,
+        last_failure: null,
+        previous_failure: null,
+      });
+
+      // Genuine hangs past 30 minutes are still flagged as stalled.
+      const at30m = statusFreshnessFields(running, t0 + 30 * 60_000);
+      expect(at30m).toMatchObject({
+        cycle_in_progress: true,
+        cycle_elapsed_ms: 30 * 60_000,
+        stalled: true,
+      });
+    });
+
+    it("clears sticky last_failure into previous_failure when a retry cycle starts, and clears both on success", async () => {
+      const tSuccess = Date.parse("2026-12-25T16:45:41.000Z");
+      const tFailStart = Date.parse("2026-12-25T17:20:40.000Z");
+      const tFailEnd = Date.parse("2026-12-25T17:20:49.000Z");
+      const tRetryStart = Date.parse("2026-12-25T17:21:49.000Z");
+      const tRetryEnd = tRetryStart + 25 * 60_000;
+
+      const published: Record<string, Record<string, unknown>>[] = [];
+      const book = new StatusBook();
+      const fields = { mode: "live", eligible: 50, skips: {}, graphqlRemaining: 4000 };
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(tSuccess);
+          const ctx = yield* makeStatusContext({
+            book,
+            mode: "live",
+            publishDocs: (docs) =>
+              Effect.sync(() => void published.push(JSON.parse(JSON.stringify(docs)) as Record<string, Record<string, unknown>>)),
+          });
+
+          // 1. Healthy baseline cycle succeeds.
+          expect(yield* publishFreshCycle(ctx, tSuccess - 60_000, tSuccess, fields)).toBe(true);
+
+          // 2. Subsequent cycle fails (e.g. transient GraphQL error at 17:20:49Z).
+          yield* TestClock.setTime(tFailStart);
+          const failExit = yield* runMonitoredCycle(
+            ctx,
+            tFailStart,
+            Effect.gen(function* () {
+              yield* TestClock.adjust(Duration.millis(tFailEnd - tFailStart));
+              return yield* Effect.fail(new Error("transient graphql"));
+            }),
+          );
+          expect(Exit.isFailure(failExit)).toBe(true);
+          const failedDoc = published.at(-1)!["status.json"]!;
+          expect(failedDoc).toMatchObject({
+            cycle_in_progress: false,
+            cycle_elapsed_ms: null,
+            stalled: false,
+            stale: true,
+            last_failure: {
+              at: new Date(tFailEnd).toISOString(),
+              started_at: new Date(tFailStart).toISOString(),
+              error: "cycle_error",
+            },
+            previous_failure: null,
+          });
+
+          // 3. New retry cycle starts at 17:21:49Z and runs for 25 minutes: last_failure clears immediately,
+          //    previous_failure preserves the earlier failure context, and stalled stays false.
+          yield* TestClock.setTime(tRetryStart);
+          const retryFiber = yield* Effect.forkChild(
+            runMonitoredCycle(ctx, tRetryStart, Effect.sleep(Duration.minutes(25)).pipe(Effect.as("ok"))),
+          );
+          yield* Effect.yieldNow;
+          const retryStartDoc = published.at(-1)!["status.json"]!;
+          expect(retryStartDoc).toMatchObject({
+            cycle_in_progress: true,
+            cycle_elapsed_ms: 0,
+            stalled: false,
+            stale: true,
+            last_failure: null,
+            previous_failure: {
+              at: new Date(tFailEnd).toISOString(),
+              started_at: new Date(tFailStart).toISOString(),
+              error: "cycle_error",
+            },
+          });
+
+          yield* TestClock.adjust(Duration.minutes(20));
+          const midRetryDoc = published.at(-1)!["status.json"]!;
+          expect(midRetryDoc).toMatchObject({
+            cycle_in_progress: true,
+            cycle_elapsed_ms: 20 * 60_000,
+            stalled: false,
+            stale: true,
+            last_failure: null,
+            previous_failure: {
+              at: new Date(tFailEnd).toISOString(),
+              started_at: new Date(tFailStart).toISOString(),
+              error: "cycle_error",
+            },
+          });
+
+          yield* TestClock.adjust(Duration.minutes(5));
+          const retryExit = yield* Fiber.join(retryFiber);
+          expect(Exit.isSuccess(retryExit)).toBe(true);
+
+          // 4. Fresh publish after the retry succeeds clears both last_failure and previous_failure.
+          yield* TestClock.setTime(tRetryEnd);
+          expect(yield* publishFreshCycle(ctx, tRetryStart, tRetryEnd, fields)).toBe(true);
+          const freshDoc = published.at(-1)!["status.json"]!;
+          expect(freshDoc).toMatchObject({
+            cycle_in_progress: false,
+            cycle_elapsed_ms: null,
+            stalled: false,
+            stale: false,
+            last_success_at: new Date(tRetryEnd).toISOString(),
+            last_failure: null,
+            previous_failure: null,
+            last_publish_failure: null,
+          });
+        }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), Logger.layer([Logger.make(() => {})])))),
+      );
+    });
+
+    it("preserves previous_failure across an unfailed restart of beginStatusCycle and replaces it on a new failure", () => {
+      const t0 = Date.parse("2026-12-25T17:20:40.000Z");
+      const t1 = t0 + 9_000;
+      const t2 = t1 + 60_000;
+      const t3 = t2 + 120_000;
+      const t4 = t3 + 15_000;
+
+      const failed1 = failStatusCycle(initialStatusFreshness(), t0, t1, "cycle_error");
+      const retry1 = beginStatusCycle(failed1, t2);
+      const retry2 = beginStatusCycle(retry1, t3);
+      expect(statusFreshnessFields(retry2, t3 + 5_000)).toMatchObject({
+        last_failure: null,
+        previous_failure: {
+          at: new Date(t1).toISOString(),
+          started_at: new Date(t0).toISOString(),
+          error: "cycle_error",
+        },
+      });
+
+      const failed2 = failStatusCycle(retry2, t3, t4, "state_error");
+      expect(statusFreshnessFields(failed2, t4)).toMatchObject({
+        last_failure: {
+          at: new Date(t4).toISOString(),
+          started_at: new Date(t3).toISOString(),
+          error: "state_error",
+        },
+        previous_failure: null,
+      });
     });
   });
 });
