@@ -71,7 +71,7 @@ export interface TrainConfig {
   readonly gcIntervalMs?: number;
   /** Expiry passed to `git prune --expire=<v>` during mirror GC (default `1.hour.ago`). */
   readonly gcPruneExpire?: string;
-  /** Per-command timeout (ms) for mirror maintenance commands (default 10 minutes). */
+  /** Per-command timeout (ms) for mirror maintenance commands other than the repack (default 10 minutes). */
   readonly gcTimeoutMs?: number;
   /**
    * Ask for the merge-group verdicts of the candidates while the batch is built and checked, not after (default true).
@@ -234,6 +234,8 @@ export interface Interface {
   readonly skipCounts: () => Effect.Effect<Record<string, number>>;
   readonly verdicts: () => Effect.Effect<ReadonlyArray<readonly [number, ObservedVerdict]>>;
   readonly eligibleCount: () => Effect.Effect<number>;
+  /** Waits for the background mirror GC started by a cycle, if one is running (tests; the daemon never waits). */
+  readonly awaitMirrorGc: () => Effect.Effect<void>;
 }
 
 export class Service extends Context.Service<Service, Interface>()(
@@ -280,6 +282,12 @@ export const DEFAULT_PRUNE_PACKED_INTERVAL_MS = 10 * 60_000;
 export const DEFAULT_GC_INTERVAL_MS = 6 * 3600_000;
 export const DEFAULT_GC_PRUNE_EXPIRE = "1.hour.ago";
 export const DEFAULT_GC_TIMEOUT_MS = 600_000;
+/**
+ * The repack alone gets an hour. At 600 s every repack from 2026-12-23 to 12-25 was SIGKILLed at 606-629 s with
+ * nothing repacked, so the packs never consolidated (2026-12-21: 1,549 packs, 41 GiB). GC runs off the cycle, so the
+ * hour no longer holds up merges; it stays well inside the 6 h `gcIntervalMs`.
+ */
+export const DEFAULT_GC_REPACK_TIMEOUT_MS = 3_600_000;
 /** Consecutive identical `(headOid, fetchedRefOid)` `head-moved` drops before escalating to permanent park + close. */
 export const STALE_HEAD_MOVED_CLOSE_THRESHOLD = 3;
 export const MAX_HEADS_CACHE = 20_000;
@@ -424,6 +432,8 @@ export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const cfg = yield* TrainConfigService;
+    // Owns the background mirror GC fiber: closing the layer (daemon shutdown) interrupts it and kills its git.
+    const layerScope = yield* Effect.scope;
     const git = yield* TrainGit.Service;
     const gh = yield* TrainGitHub.Service;
     const checks = yield* CheckRunner;
@@ -1246,8 +1256,16 @@ export const layer = Layer.effect(
      * already-packed and expired unreachable loose objects (from aborted/rebuilt `merge-tree` runs), and refresh
      * the reachable commit-graph. Runs on idle windows and at least once per `gcIntervalMs` under sustained load so
      * busy periods cannot starve GC into ENOSPC.
+     *
+     * The cycle only starts it, on its own fiber, and never waits: inline, each SIGKILLed 600 s repack held the train
+     * about 10 minutes, four times a day (2026-12-23 to 12-25). Running alongside the cycle is safe: `repack -d` deletes
+     * only the packs it has just rewritten, `geometric` keeps every object of the packs it rolls up, and `prune` keeps
+     * loose objects younger than `gcPruneExpire` (1 h), far longer than a cycle holds an unreferenced merge tree.
+     * At most one GC runs at a time, and the cycle skips its own `prune-packed` while one does.
      */
-    const runMirrorGc = Effect.fn("Train.runMirrorGc")(function* (opts: { readonly force?: boolean; readonly idle?: boolean } = {}) {
+    let mirrorGcFiber: Fiber.Fiber<boolean> | undefined;
+    const startMirrorGc = Effect.fn("Train.startMirrorGc")(function* (opts: { readonly force?: boolean; readonly idle?: boolean } = {}) {
+      if (mirrorGcFiber !== undefined) return true;
       if (!existsSync(join(cfg.mirrorDir, "HEAD"))) return false;
       const st = yield* Ref.get(stRef);
       const nowMs = yield* Clock.currentTimeMillis;
@@ -1263,12 +1281,24 @@ export const layer = Layer.effect(
         }
       }
       st.lastGcAt = nowMs;
+      mirrorGcFiber = yield* mirrorGc(idle, st).pipe(
+        Effect.ensuring(Effect.sync(() => {
+          mirrorGcFiber = undefined;
+        })),
+        Effect.forkIn(layerScope),
+      );
+      return true;
+    });
+
+    const mirrorGc = Effect.fnUntraced(function* (idle: boolean, st: TrainInternalState) {
       const timeoutMs = cfg.gcTimeoutMs ?? DEFAULT_GC_TIMEOUT_MS;
       const pruneExpire = cfg.gcPruneExpire ?? DEFAULT_GC_PRUNE_EXPIRE;
 
       const gcStart = yield* Clock.currentTimeMillis;
       const repacked = yield* git
-        .run(["repack", "-q", "-d", "-l", "--geometric=2", "--write-midx", "--write-bitmap-index"], { timeoutMs })
+        .run(["repack", "-q", "-d", "-l", "--geometric=2", "--write-midx", "--write-bitmap-index"], {
+          timeoutMs: DEFAULT_GC_REPACK_TIMEOUT_MS,
+        })
         .pipe(
           Effect.as(true),
           Effect.catchTag("TrainGit.CommandError", (e) =>
@@ -1344,8 +1374,8 @@ export const layer = Layer.effect(
         // A cycle that ends before its verdict step never leaves verdict calls running into the next cycle.
         if (verdictPrefetch !== undefined) yield* Fiber.interrupt(verdictPrefetch);
         yield* pruneStalePullRefs();
-        const gcRan = yield* runMirrorGc({ idle });
-        if (!gcRan) yield* prunePackedObjects();
+        const gcRunning = yield* startMirrorGc({ idle });
+        if (!gcRunning) yield* prunePackedObjects();
         const nowEnd = yield* Clock.currentTimeMillis;
         const statsEnd = yield* gh.stats();
         ms.total = nowEnd - t0;
@@ -1786,6 +1816,7 @@ export const layer = Layer.effect(
       skipCounts,
       verdicts,
       eligibleCount,
+      awaitMirrorGc: () => (mirrorGcFiber === undefined ? Effect.void : Fiber.await(mirrorGcFiber).pipe(Effect.asVoid)),
     });
   }),
 );

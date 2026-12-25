@@ -22,6 +22,7 @@ import { GitHubGraphQLError, GitHubHttpError, TrainGitHub, type GitHubError, typ
 import {
   CheckRunner,
   createCycleVerdictMemo,
+  DEFAULT_GC_REPACK_TIMEOUT_MS,
   DEFAULT_GC_TIMEOUT_MS,
   selectWaitingRefresh,
   StateSink,
@@ -172,11 +173,12 @@ function makeTrainLayer(
   opts: {
     checks?: Layer.Layer<CheckRunner>;
     verdict?: Layer.Layer<VerdictProvider> | null;
+    git?: Layer.Layer<TrainGit.Service>;
   } = {},
 ) {
   const baseDeps = Layer.mergeAll(
     Layer.succeed(TrainConfigService, config),
-    TrainGit.layer(config.mirrorDir),
+    opts.git ?? TrainGit.layer(config.mirrorDir),
     ghLayer,
     opts.checks ?? passLayer,
     sinkLayer,
@@ -1558,16 +1560,19 @@ describe("Train.cycle (ADR 5098)", () => {
         open = [];
         yield* TestClock.adjust(Duration.minutes(1));
         yield* t.cycle();
+        yield* t.awaitMirrorGc();
         expect(logs.filter((l) => l.msg === "train.gc")).toHaveLength(1);
 
         // Another idle cycle inside gcIntervalMs -> skipped.
         yield* TestClock.adjust(Duration.hours(1));
         yield* t.cycle();
+        yield* t.awaitMirrorGc();
         expect(logs.filter((l) => l.msg === "train.gc")).toHaveLength(1);
 
         // Idle cycle past gcIntervalMs -> runs again.
         yield* TestClock.adjust(Duration.hours(6));
         yield* t.cycle();
+        yield* t.awaitMirrorGc();
         expect(logs.filter((l) => l.msg === "train.gc")).toHaveLength(2);
       }).pipe(Effect.provide(layer)),
     );
@@ -1625,6 +1630,7 @@ describe("Train.cycle (ADR 5098)", () => {
         open = [pull(3)];
         yield* TestClock.adjust(Duration.hours(6));
         yield* t.cycle();
+        yield* t.awaitMirrorGc();
         const gcLogs = logs.filter((l) => l.msg === "train.gc");
         expect(gcLogs).toHaveLength(1);
         expect(gcLogs[0]?.idle).toBe(false);
@@ -1667,6 +1673,7 @@ describe("Train.cycle (ADR 5098)", () => {
         open = [];
         yield* TestClock.adjust(Duration.minutes(1));
         yield* t.cycle();
+        yield* t.awaitMirrorGc();
       }).pipe(Effect.provide(layer)),
     );
 
@@ -1676,6 +1683,71 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(existsSync(join(mirrorDir, "objects", "info", "commit-graph"))).toBe(true);
     expect(DEFAULT_GC_TIMEOUT_MS).toBe(600_000);
   });
+
+  it("runs the mirror GC off the cycle, one at a time, with an hour for the repack", async () => {
+    // 2026-12-23 to 12-25: every repack was SIGKILLed at its 600 s timeout, holding the train ~10 min each time.
+    setup([1]);
+    const mirrorDir = join(work, "mirror.git");
+    const logs: Record<string, unknown>[] = [];
+    const capture = Logger.make(({ message, fiber }) => {
+      const msg = Array.isArray(message) ? message.join(" ") : String(message);
+      logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+    });
+    // The repack blocks until released; it frees itself after 3 s so a cycle that waits on it ends, late.
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+      setTimeout(resolve, 3_000);
+    });
+    let repackFinished = false;
+    const repackTimeouts: (number | undefined)[] = [];
+    const prunePacked: number[] = [];
+    const real = TrainGit.make(mirrorDir);
+    const git = Layer.succeed(TrainGit.Service, TrainGit.Service.of({
+      run: (args, opts) => {
+        if (args[0] === "prune-packed") prunePacked.push(1);
+        if (args[0] !== "repack") return real.run(args, opts);
+        repackTimeouts.push(opts?.timeoutMs);
+        return Effect.promise(() => gate).pipe(
+          Effect.andThen(real.run(args, opts)),
+          Effect.tap(() => Effect.sync(() => void (repackFinished = true))),
+        );
+      },
+    }));
+    let open = [pull(1)];
+    const layer = makeTrainLayer(
+      cfg("live", { gcIntervalMs: 6 * 3600_000, prunePackedIntervalMs: 10 * 60_000 }),
+      fakeGitHubLayer(() => open),
+      { git },
+    ).pipe(Layer.merge(TestClock.layer()), Layer.merge(Logger.layer([capture])));
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-16T12:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        yield* t.cycle();
+        // Idle cycle starts the GC and returns while the repack is still running.
+        open = [];
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* t.cycle();
+        expect(repackFinished).toBe(false);
+        // A cycle past gcIntervalMs while that GC runs starts no second one, and no `prune-packed` beside it.
+        const prunesBefore = prunePacked.length;
+        yield* TestClock.adjust(Duration.hours(7));
+        yield* t.cycle();
+        expect(repackFinished).toBe(false);
+        expect(prunePacked.length).toBe(prunesBefore);
+        release();
+        yield* t.awaitMirrorGc();
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(repackFinished).toBe(true);
+    expect(repackTimeouts).toEqual([DEFAULT_GC_REPACK_TIMEOUT_MS]);
+    expect(DEFAULT_GC_REPACK_TIMEOUT_MS).toBe(3_600_000);
+    expect(logs.filter((l) => l.msg === "train.gc").map((l) => l.repacked)).toEqual([true]);
+  }, 30_000);
 
   it("memoizes (pr, head_sha) verdicts within a cycle across rebuilds without caching unavailable results", async () => {
     const calls: { number: number; head_sha: string }[][] = [];
