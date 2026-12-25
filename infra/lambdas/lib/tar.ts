@@ -2,7 +2,8 @@
 // Safety (03 §2.3 B "tar-bomb isolation" applies to job VMs; this is the Lambda-side equivalent for content checks):
 // - only regular files are written; symlinks, hard links, devices and FIFOs are skipped and listed in `special`;
 // - the first path component (`<owner>-<repo>-<sha>/`) is stripped; absolute paths and `..` segments are refused;
-// - limits on compressed bytes, decompressed bytes, entry count and per-file size (larger files are skipped and listed).
+// - limits on compressed bytes, kept bytes, decompressed stream bytes, entry count and per-file size (larger files are
+//   skipped and listed).
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
@@ -13,10 +14,19 @@ import * as Stream from "effect/Stream";
 
 export interface TarLimits {
   maxCompressedBytes: number;
+  /** Bytes of the regular files actually kept (passing the path filter and `maxFileBytes`), written or sunk. */
   maxTotalBytes: number;
+  /** Decompressed tar stream bytes, kept or not (decompression-bomb bound). Defaults to `STREAM_BYTES_FACTOR * maxTotalBytes`. */
+  maxStreamBytes?: number;
   maxEntries: number;
   maxFileBytes: number;
 }
+
+// Filtered extractions read the whole archive but keep a slice of it. Charging skipped bytes to `maxTotalBytes` made
+// mirror-sync fail with the full repository (2,149,611,520 bytes unpacked on 2026-12-24, growing ~170 MiB/day) while it
+// kept a few MiB: 46 failed runs from 00:34Z to 13:34Z at the old 2 GiB cap. Skipped bytes cost only gunzip CPU, so
+// they get a looser bound; the default 16 GiB still stops a decompression bomb.
+export const STREAM_BYTES_FACTOR = 4;
 
 // The content repository's own tarball must fit with room to grow. On 2026-12-15 it passed 400 MiB (410 MiB,
 // 59,000 files), and by 2026-12-17 it passed 850 MiB (~133k tar entries), approaching the 1 GiB / 200k-entry cap.
@@ -174,6 +184,7 @@ export const extractTarGzEffect = Effect.fn("tar.extractTarGz")(
     const root = resolve(dest);
     const keep = typeof selected === "function" ? selected : selected ? (p: string) => selected.has(p) : undefined;
     const res: TarResult = { files: 0, bytes: 0, skipped: [], special: [], executable: [] };
+    const maxStreamBytes = limits.maxStreamBytes ?? STREAM_BYTES_FACTOR * limits.maxTotalBytes;
     let total = 0;
     let entries = 0;
     let buf: Buffer = Buffer.alloc(0);
@@ -205,6 +216,7 @@ export const extractTarGzEffect = Effect.fn("tar.extractTarGz")(
       }
       const abs = join(root, s.path);
       if (!abs.startsWith(root + sep)) return;
+      if (res.bytes + data.length > limits.maxTotalBytes) throw new TarLimitError("archive larger than the decompressed limit");
       if (sink) sink(abs, data);
       else {
         mkdirSync(dirname(abs), { recursive: true });
@@ -216,7 +228,7 @@ export const extractTarGzEffect = Effect.fn("tar.extractTarGz")(
 
     const consumeChunk = (chunk: Buffer) => {
       total += chunk.length;
-      if (total > limits.maxTotalBytes) throw new TarLimitError("archive larger than the decompressed limit");
+      if (total > maxStreamBytes) throw new TarLimitError("archive stream larger than the decompressed stream limit");
       if (done) return;
       buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
       for (;;) {
@@ -244,7 +256,7 @@ export const extractTarGzEffect = Effect.fn("tar.extractTarGz")(
           }
           const regular = type === "0" || type === "\0" || type === "7";
           // Filter only the materialized files. Still parse metadata, record special/executable/unsafe entries,
-          // and charge the entire archive to all limits.
+          // and charge the entire archive to the entry and stream limits (only kept files count toward maxTotalBytes).
           const relPath = regular ? safeRelative(rawName) : undefined;
           if (regular && relPath === undefined) {
             res.special.push(rawName);

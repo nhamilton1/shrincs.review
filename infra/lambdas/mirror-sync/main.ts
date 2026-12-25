@@ -14,9 +14,9 @@
  *  5. Persist full per-mirror, per-finding, and per-run tracking state to DynamoDB `STATE_TABLE`.
  */
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { join } from "node:path";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { loadMirrorsConfig } from "../../../checker/src/mirrors.ts";
 import {
@@ -212,12 +212,9 @@ export async function fetchMirrorRepoSlice(
   const rootDir = mkdtempSync(join(tmpdir(), "shrincs-mirror-sync-"));
   let promoted = false;
   try {
-    const tarStats = await extractTarGz(tarRes.body, rootDir, DEFAULT_TAR_LIMITS, undefined, (abs, data) => {
-      const rel = relative(rootDir, abs).replace(/\\/g, "/");
-      if (!shouldExtractMirrorPath(rel)) return;
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, data);
-    });
+    // The filter goes to the extractor, not a sink, so only the slice counts toward the kept-byte limit (2026-12-24:
+    // filtering in the sink charged the whole 2.15 GB repository and failed 46 runs).
+    const tarStats = await extractTarGz(tarRes.body, rootDir, DEFAULT_TAR_LIMITS, shouldExtractMirrorPath);
     log.info("extracted content slice", { runId, files: tarStats.files, bytes: tarStats.bytes });
     const etag = tarRes.headers.get("etag");
     const previous = cachedRepoSlice;

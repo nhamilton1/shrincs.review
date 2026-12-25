@@ -279,7 +279,8 @@ describe("tar extractor", () => {
   it("enforces size limits (tar-bomb)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tar-"));
     const big = tgz(entry("top/big.bin", Buffer.alloc(300_000)));
-    await expect(extractTarGz([big], dir, { maxCompressedBytes: 1e9, maxTotalBytes: 100_000, maxEntries: 10, maxFileBytes: 1e9 }, new Set(["other"]))).rejects.toBeInstanceOf(TarLimitError);
+    // Filtered out, it is charged only to the stream limit (4x maxTotalBytes by default).
+    await expect(extractTarGz([big], dir, { maxCompressedBytes: 1e9, maxTotalBytes: 70_000, maxEntries: 10, maxFileBytes: 1e9 }, new Set(["other"]))).rejects.toBeInstanceOf(TarLimitError);
     await expect(extractTarGz([big], dir, { maxCompressedBytes: 1e9, maxTotalBytes: 100_000, maxEntries: 10, maxFileBytes: 1e9 })).rejects.toBeInstanceOf(TarLimitError);
     const r = await extractTarGz([big], dir, { maxCompressedBytes: 1e9, maxTotalBytes: 1e9, maxEntries: 10, maxFileBytes: 1000 });
     expect(r.skipped).toEqual(["big.bin"]);

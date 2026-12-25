@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
-import { DEFAULT_TAR_LIMITS, TarLimitError, extractTarGz } from "../lib/tar.ts";
+import { DEFAULT_TAR_LIMITS, extractTarGz } from "../lib/tar.ts";
 
 const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -55,7 +55,7 @@ describe("extractTarGz stops reading its source after a failure", () => {
     const { s, iterable } = source(function* () {
       for (let i = 0; i < gz.length; i += slice) yield gz.subarray(i, i + slice);
     });
-    await expect(extractTarGz(iterable, scratch(), { ...DEFAULT_TAR_LIMITS, maxTotalBytes: 64 * 1024 })).rejects.toThrow(/decompressed limit/);
+    await expect(extractTarGz(iterable, scratch(), { ...DEFAULT_TAR_LIMITS, maxTotalBytes: 64 * 1024 })).rejects.toThrow(/decompressed stream limit/);
     await settle();
     expect(s.closed).toBe(true);
     expect(s.pulled).toBeLessThan(total / 4);
@@ -145,10 +145,43 @@ describe("extractTarGz predicate path filter", () => {
     expect(existsSync(join(dir, "tasks/TASK-000001.md"))).toBe(false);
     expect(existsSync(join(dir, "..", "escape.md"))).toBe(false);
 
-    // Archive-wide decompressed limit still rejects tar-bombs even when the predicate filters them out.
-    const bomb = makeTgz(tarEntry("repo/tasks/big.bin", Buffer.alloc(200_000)));
+    // The archive-wide stream limit (4x maxTotalBytes by default) still rejects tar-bombs the predicate filters out.
+    const bomb = makeTgz(tarEntry("repo/tasks/big.bin", Buffer.alloc(300_000)));
     await expect(
       extractTarGz([bomb], scratch(), { maxCompressedBytes: 1e9, maxTotalBytes: 64 * 1024, maxEntries: 10, maxFileBytes: 1e9 }, () => false),
-    ).rejects.toBeInstanceOf(TarLimitError);
+    ).rejects.toThrow(/decompressed stream limit/);
+  });
+});
+
+// 2026-12-24 00:34-13:34Z: mirror-sync keeps a few MiB of a 2.15 GB repository, but every skipped byte counted toward
+// maxTotalBytes, so 46 runs failed at the 2 GiB cap.
+describe("extractTarGz charges maxTotalBytes only to kept files", () => {
+  const limits = { maxCompressedBytes: 1e9, maxTotalBytes: 64 * 1024, maxEntries: 10, maxFileBytes: 1e9 };
+
+  it("extracts a filtered slice when the skipped entries exceed maxTotalBytes", async () => {
+    const dir = scratch();
+    const archive = makeTgz(
+      tarEntry("repo/tasks/a.bin", Buffer.alloc(100_000)),
+      tarEntry("repo/config/mirrors.yaml", "version: 1\n"),
+      tarEntry("repo/tasks/b.bin", Buffer.alloc(100_000)),
+    );
+    const r = await extractTarGz([archive], dir, limits, (p) => p.startsWith("config/"));
+    expect(r).toMatchObject({ files: 1, bytes: "version: 1\n".length });
+    expect(readFileSync(join(dir, "config/mirrors.yaml"), "utf8")).toBe("version: 1\n");
+    expect(existsSync(join(dir, "tasks"))).toBe(false);
+  });
+
+  it("still fails when the kept entries exceed maxTotalBytes, before writing the file that crosses it", async () => {
+    const dir = scratch();
+    const archive = makeTgz(tarEntry("repo/config/a.bin", Buffer.alloc(40_000)), tarEntry("repo/config/b.bin", Buffer.alloc(40_000)));
+    await expect(extractTarGz([archive], dir, limits, (p) => p.startsWith("config/"))).rejects.toThrow(/decompressed limit/);
+    expect(existsSync(join(dir, "config/a.bin"))).toBe(true);
+    expect(existsSync(join(dir, "config/b.bin"))).toBe(false);
+    await expect(extractTarGz([archive], scratch(), limits)).rejects.toThrow(/decompressed limit/);
+  });
+
+  it("honours an explicit maxStreamBytes", async () => {
+    const archive = makeTgz(tarEntry("repo/tasks/a.bin", Buffer.alloc(100_000)));
+    await expect(extractTarGz([archive], scratch(), { ...limits, maxStreamBytes: 50_000 }, () => false)).rejects.toThrow(/decompressed stream limit/);
   });
 });

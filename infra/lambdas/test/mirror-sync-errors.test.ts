@@ -226,6 +226,29 @@ describe("mirror-sync warm-container tarball slice cache", () => {
     }
   });
 
+  it("filters in the extractor, so only the mirror slice counts toward the tar byte limit (2026-12-24 outage)", async () => {
+    resetMirrorSyncRepoCacheForTests();
+    let sliceDir = "";
+    try {
+      const lines: string[] = [];
+      const log = makeLogger({ lambda: "mirror-sync" }, (line) => lines.push(line));
+      const archive = makeTgz(
+        tarEntry("owner-repo-v1/tasks/TASK-000001.md", Buffer.alloc(4096, 0x78)),
+        tarEntry("owner-repo-v1/config/mirrors.yaml", "version: 1\n", "0"),
+      );
+      const fetchFn = (async () => new Response(archive, { status: 200 })) as typeof fetch;
+      const slice = await fetchMirrorRepoSlice(cfg, fetchFn, log, "run-1");
+      sliceDir = slice.dir;
+      expect(existsSync(join(slice.dir, "tasks"))).toBe(false);
+      const extracted = lines.find((l) => l.includes("extracted content slice"));
+      expect(extracted).toBeDefined();
+      expect(JSON.parse(extracted!)).toMatchObject({ files: 1, bytes: "version: 1\n".length });
+    } finally {
+      if (sliceDir) rmSync(sliceDir, { recursive: true, force: true });
+      resetMirrorSyncRepoCacheForTests();
+    }
+  });
+
   it("does not promote an extraction without an ETag and leaves cleanup to the caller", async () => {
     resetMirrorSyncRepoCacheForTests();
     let sliceDir = "";
