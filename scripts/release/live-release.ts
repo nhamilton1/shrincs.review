@@ -15,7 +15,7 @@ import { SSMClient, SendCommandCommand, ListCommandInvocationsCommand, type SSMC
 import { STSClient, GetCallerIdentityCommand } from "@aws-sdk/client-sts";
 import { fromSSO } from "@aws-sdk/credential-provider-sso";
 import { sha256Hex } from "../package/util.ts";
-import { backupJobsProbe } from "./host-probes.ts";
+import { backupJobsProbe, backupJobsWaitSeconds } from "./host-probes.ts";
 import { fileDigest, releaseArchive, requireRelease, type ReleaseHost, type ReleasePin } from "./release-bundle.ts";
 import { apiHealth, parseReleaseJson, ReleaseError, siteDeployment } from "./release-json.ts";
 import {
@@ -78,12 +78,12 @@ export function releaseRemote(config: SSMClientConfig, signal: AbortSignal) {
   const reader = new SSMClient({ ...config, retryMode: "standard", maxAttempts: 3 });
   const options = () => ({ abortSignal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) });
   return async function remote(instance: string, command: string, phase = "host check",
-    submitted?: (commandId: string) => void): Promise<string> {
+    submitted?: (commandId: string) => void, timeoutSeconds = 1200): Promise<string> {
     signal.throwIfAborted();
     const uncertain = `Unknown ${phase} outcome on ${instance}; inspect SSM before retry`;
     const sent = await sender.send(new SendCommandCommand({
       InstanceIds: [instance], DocumentName: "AWS-RunShellScript",
-      Parameters: { commands: [`set -eu\n${command}`], executionTimeout: ["1200"] },
+      Parameters: { commands: [`set -eu\n${command}`], executionTimeout: [String(timeoutSeconds)] },
     }), options()).catch(() => { throw new ReleaseError(uncertain); });
     const id = sent.Command?.CommandId;
     requireRelease(id, uncertain);
@@ -92,7 +92,7 @@ export function releaseRemote(config: SSMClientConfig, signal: AbortSignal) {
       submitted(id);
     }
     const interrupted = () => { throw new ReleaseError(`${uncertain}: ${id}`); };
-    const deadline = performance.now() + 1_260_000;
+    const deadline = performance.now() + (timeoutSeconds + 60) * 1000;
     let progress = performance.now() + 30_000;
     while (performance.now() < deadline) {
       if (signal.aborted) interrupted();
@@ -171,7 +171,9 @@ export async function connectReleaseAWS(profile: string, account: string, role: 
   }
 
   async function backups(bucket: string, instance: string, wait: boolean): Promise<void> {
-    const rounds = wait ? await remote(instance, backupJobsProbe, "snapshot/export readiness (16 minute limit)") : "0";
+    const rounds = wait
+      ? await remote(instance, backupJobsProbe, "snapshot/export readiness (42 minute limit)", undefined, backupJobsWaitSeconds + 180)
+      : "0";
     requireRelease(/^\d+$/.test(rounds), "Unknown backup readiness result");
     const generation = await remote(instance,
       "systemctl is-active --quiet litestream\ncat /var/lib/shrincs/.api.sqlite-litestream/generation");

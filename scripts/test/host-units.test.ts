@@ -5,6 +5,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseEnvFile, parseSecretArns, REQUIRED_SECRETS } from "../../infra/host/src/envfile.ts";
+import { backupJobsWaitSeconds } from "../release/host-probes.ts";
 
 const hostDir = resolve(import.meta.dirname, "../../infra/host");
 const unitDir = join(hostDir, "systemd");
@@ -111,7 +112,11 @@ describe("systemd units", () => {
       expect(t.Unit).toEqual([n.replace(".timer", ".service")]);
     }
     expect(units["shrincs-snapshot.service"]!.unit.Service!.MemoryMax).toEqual(["12G"]);
-    expect(units["shrincs-snapshot.service"]!.unit.Service!.TimeoutStartSec).toEqual(["900"]);
+    // 900 s killed most snapshots on 2026-12-24 (38 of 96 uploaded; a healthy run took 13.9 min). The release readiness wait
+    // must outlast a run that is allowed to finish.
+    const snapshotTimeout = Number(units["shrincs-snapshot.service"]!.unit.Service!.TimeoutStartSec?.[0]);
+    expect(snapshotTimeout).toBe(2400);
+    expect(backupJobsWaitSeconds).toBeGreaterThan(snapshotTimeout);
     expect(units["shrincs-export.service"]!.unit.Service!.MemoryMax).toEqual(["8G"]);
     expect(units["shrincs-export.service"]!.unit.Service!.TimeoutStartSec).toEqual(["600"]);
     expect(units["shrincs-snapshot.service"]!.unit.Service!.ExecStopPost).toEqual([

@@ -6,7 +6,7 @@ import { Readable } from "node:stream";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { sha256Hex } from "../package/util.ts";
 import { deployRelease, type ReleaseSession } from "../release/deploy-release.ts";
-import { apiAuditProbe, backupJobsProbe } from "../release/host-probes.ts";
+import { apiAuditProbe, backupJobsProbe, backupJobsWaitSeconds } from "../release/host-probes.ts";
 import { archiveFileManifest, releaseRemote, verifyReplication, verifySnapshot } from "../release/live-release.ts";
 import { releaseReceipt, withReleaseWorkspace } from "../release/operator-session.ts";
 import { runReleaseProcess } from "../release/release-process.ts";
@@ -197,7 +197,9 @@ systemctl() {
 ${backupJobsProbe}`, "check", rounds, finish], { encoding: "utf8" });
   expect(run("0", "failed").status).not.toBe(0);
   expect(run("0", "unknown").status).not.toBe(0);
-  expect(run("200", "inactive").status).not.toBe(0);
+  expect(run(String(backupJobsWaitSeconds / 5 + 8), "inactive").status).not.toBe(0);
+  // A 20-minute snapshot is within shrincs-snapshot.service's TimeoutStartSec=2400 and must not fail the release.
+  expect(run("240", "inactive").stdout.trim()).toBe("240");
   expect(run("2", "inactive").stdout.trim()).toBe("2");
 });
 
@@ -530,12 +532,14 @@ test("lost install acknowledgement leaves a private marker and blocks a fresh at
 
 function fakeSSM(statuses: number[], controller = new AbortController()) {
   const calls: string[] = [];
+  const bodies: string[] = [];
   const remote = releaseRemote({
     region: "us-east-1", credentials: { accessKeyId: "fixture", secretAccessKey: "fixture" },
     requestHandler: {
-      async handle(request: { headers: Record<string, string> }) {
+      async handle(request: { headers: Record<string, string>; body?: unknown }) {
         const method = request.headers["x-amz-target"]!.split(".").at(-1)!;
         calls.push(method);
+        bodies.push(String(request.body ?? ""));
         const statusCode = statuses.shift() ?? 400;
         const data = statusCode !== 200 ? { __type: "InternalServerError", message: "private" }
           : method === "SendCommand" ? { Command: { CommandId: "test-id" } }
@@ -544,8 +548,18 @@ function fakeSSM(statuses: number[], controller = new AbortController()) {
       },
     },
   }, controller.signal);
-  return { calls, remote };
+  return { calls, bodies, remote };
 }
+
+test("SSM commands time out after 20 minutes unless the caller allows longer, as the backup readiness wait does", async () => {
+  const timeout = (body: string) => JSON.parse(body).Parameters.executionTimeout;
+  const install = fakeSSM([200, 200]);
+  await expect(install.remote("instance", "install")).resolves.toBe("done");
+  expect(timeout(install.bodies[0]!)).toEqual(["1200"]);
+  const backups = fakeSSM([200, 200]);
+  await expect(backups.remote("instance", backupJobsProbe, "readiness", undefined, backupJobsWaitSeconds + 180)).resolves.toBe("done");
+  expect(timeout(backups.bodies[0]!)).toEqual([String(backupJobsWaitSeconds + 180)]);
+});
 
 test("SSM retries transient reads but never resends a mutation, even after a server error", async () => {
   const sent = fakeSSM([500, 200]);

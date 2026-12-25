@@ -95,7 +95,7 @@ availability while content imports; a train batch may retry.
   [isolated restore drill](docs/runbooks/api-release.md#isolated-restore-drill) passed within the
   last hour. This is an operator prerequisite. The tool checks for a nonempty WAL upload from the active Litestream generation
   within five minutes, the snapshot job, a retained snapshot started
-  within 45 minutes and idle snapshot/export jobs. It waits up to 16 minutes per readiness
+  within 45 minutes and idle snapshot/export jobs. It waits up to 42 minutes per readiness
   check for running jobs, then rechecks backup freshness. Before each install it rechecks
   public health, the host, Lambda revisions, state and launch pins even if the jobs were idle. A failed
   snapshot stops the release. The snapshot writer runs `integrity_check`

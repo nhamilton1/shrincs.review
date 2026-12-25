@@ -48,10 +48,14 @@ sha256sum /etc/shrincs/train.env
 `;
 }
 
-/** Bound scheduled snapshot/export contention to 16 minutes per readiness check. */
+/**
+ * Bound scheduled snapshot/export contention to 42 minutes per readiness check: just over shrincs-snapshot.service's
+ * TimeoutStartSec=2400, so a slow but healthy snapshot (13.9 min on 2026-12-25) never fails a release.
+ */
+export const backupJobsWaitSeconds = 2520;
 export const backupJobsProbe = `
 for unit in shrincs-snapshot.timer shrincs-export.timer litestream; do systemctl is-active --quiet "$unit"; done
-for n in $(seq 0 192); do
+for n in $(seq 0 ${backupJobsWaitSeconds / 5}); do
   busy=0
   for unit in shrincs-snapshot shrincs-export; do
     test "$(systemctl show -p LoadState --value "$unit")" = loaded
@@ -63,7 +67,7 @@ for n in $(seq 0 192); do
     esac
   done
   if [ "$busy" = 0 ]; then break; fi
-  test "$n" -lt 192
+  test "$n" -lt ${backupJobsWaitSeconds / 5}
   sleep 5
 done
 test "$(systemctl show -p Result --value shrincs-snapshot)" = success
