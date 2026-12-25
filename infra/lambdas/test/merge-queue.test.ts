@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import { TestClock } from "effect/testing";
 import { describe, expect, it, vi } from "vitest";
@@ -728,6 +729,28 @@ describe("merge-queue", () => {
       expect(r4.enqueued).toEqual([41]);
       expect(cursor3).toBe("1");
     }
+
+    // Slow pages stop at the scan time budget, not at the Lambda timeout: 268.6 s of 300 s with 50 pages (2026-12-25).
+    let t = Date.parse("2026-12-12T18:30:00Z");
+    let cursor4: string | undefined;
+    const s4 = setup(Array.from({ length: MAX_SCAN_PAGES + 2 }, (_, i) => pr(i + 101)), { pageSize: 1, maxApiCalls: 500 });
+    s4.deps.scanCursor = { get: () => cursor4, set: (c) => { cursor4 = c; } };
+    const list4 = s4.deps.github.listOpenPulls.bind(s4.deps.github);
+    s4.deps.github.listOpenPulls = async (q) => {
+      t += 10_000;
+      return list4(q);
+    };
+    const clock = {
+      currentTimeMillisUnsafe: () => t, currentTimeMillis: Effect.sync(() => t),
+      currentTimeNanosUnsafe: () => BigInt(t) * 1_000_000n, currentTimeNanos: Effect.sync(() => BigInt(t) * 1_000_000n),
+      monotonicTimeNanosUnsafe: () => BigInt(t) * 1_000_000n, monotonicTimeNanos: Effect.sync(() => BigInt(t) * 1_000_000n),
+      sleep: () => Effect.void,
+    } as Clock.Clock;
+    const pages = 12; // 10 s a page against the 120 s scan budget
+    const r5 = await Effect.runPromise(s4.mq.runEffect({ time: "2026-12-12T18:30:00Z" }).pipe(Effect.provideService(Clock.Clock, clock)));
+    expect(r5.truncated).toBe(true);
+    expect(r5.enqueued).toHaveLength(pages);
+    expect(cursor4).toBe(String(pages));
   });
 
   it("does not retry after a manual removal until a fresh gate result, even if another CI check finishes green", async () => {

@@ -30,6 +30,12 @@ export const MAX_SCAN_CONSECUTIVE_UNPROCESSABLE = 5;
 export const MAX_SCAN_CONSECUTIVE_PR_ERRORS = 5;
 /** Stop starting new work before Lambda's 300 s hard timeout so the scan commits its cursor cleanly. */
 export const MAX_RUN_DURATION_MS = 240_000;
+/**
+ * Stop reading open-PR pages once the run is this old, so the missing-gate backstop, admission and the cursor save
+ * still fit in the run. With MAX_SCAN_PAGES=50 at about 5 s a page, scans reached 268.6 s of the 300 s timeout
+ * (2026-12-25), and a timeout skips both the backstop and the cursor save.
+ */
+export const MAX_SCAN_DURATION_MS = MAX_RUN_DURATION_MS / 2;
 // Port calls consider() makes for one PR: gate, queue history and the PR when it stops at an uncomputed
 // `mergeable`; those three plus files and the enqueue when it goes all the way. With handOffRecordsToTrain the files
 // are read first, so a PR that stops at an uncomputed `mergeable` costs one more.
@@ -223,6 +229,7 @@ export class MergeQueue {
   private startCursor: string | undefined;
   private pendingNextCursor: string | undefined;
   private hasPendingCursor = false;
+  private startedAt = 0;
   /** PRs whose mergeability GitHub had not computed on the first look. */
   private unknown: QueueCandidate[] = [];
   constructor(private readonly d: MergeQueueDeps) {}
@@ -302,6 +309,12 @@ export class MergeQueue {
     const maxPages = c.maxScanPages ?? MAX_SCAN_PAGES;
     const ciMergeGroupCheck = c.requireCiMergeGroup ? (c.ciMergeGroupCheck ?? "ci-merge-group") : undefined;
     for (let page = 0; page < maxPages; page++) {
+      // Like a rate limit: process the pages read and resume at this one on the next scan.
+      if (open.length > 0 && (yield* Clock.currentTimeMillis) - this.startedAt >= MAX_SCAN_DURATION_MS) {
+        this.d.log("merge-queue.scan-time-budget", { pages: page, collected: open.length, budget_ms: MAX_SCAN_DURATION_MS });
+        res.truncated = true;
+        break;
+      }
       const step = yield* Effect.result(
         this.call(() => github.listOpenPulls({
           base: c.baseRef, gateCheckName: c.gateCheckName, first: c.pageSize, after, ...(c.handOffRecordsToTrain ? { recordFiles: true } : {}),
@@ -442,6 +455,7 @@ export class MergeQueue {
     this.isScan = !ev.kind && !ev.check && !ev.pr && !ev.review;
     this.unknown = [];
     const startedAt = yield* Clock.currentTimeMillis;
+    this.startedAt = startedAt;
     const res: MergeQueueResult = { enqueued: [], skipped: {}, calls: 0, truncated: false };
     const stopFullQueue = () => {
       res.truncated = true;
