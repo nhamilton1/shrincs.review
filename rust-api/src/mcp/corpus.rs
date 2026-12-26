@@ -25,10 +25,12 @@ use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHasher};
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, Weak},
+    time::{Duration, Instant},
 };
 
 /// Kinds the MCP tools filter on. `node` covers the curated graph (SPC, CON, COD, IMP, QST, EXP, PRF, TVS, ADP).
@@ -576,7 +578,39 @@ pub(crate) fn drop_stale_corpus(app: &crate::context::App) {
 /// (`App::heavy_turn`): a full build adds GB, and one beside a content sync took the API near its memory limit (2026-12-23).
 /// Requests never wait for the turn.
 pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
-    corpus_in(ctx, false)
+    corpus_in(ctx, false, None)
+}
+
+/// How long the corpus made after an import waits for the corpus and content before it to be freed. Requests that started before
+/// the import keep them for a few seconds; a build that started meanwhile ran with both contents in memory and took the API past its
+/// limit (2026-12-26: from 22.4 GB, with 18-19 GB once they were freed). After this, it is made anyway, as before.
+const BEFORE_FREED_WAIT: Duration = Duration::from_secs(60);
+
+/// How the corpus made after an import waited for the one before it to be freed, for the import's log line.
+#[derive(Clone, Copy, Debug)]
+pub struct Refreshed {
+    pub waited_ms: u64,
+    pub before_freed: bool,
+}
+
+/// The corpus and content an import replaced, which the new corpus waits for to be gone (`BEFORE_FREED_WAIT`).
+struct Before {
+    repo: Weak<RepoContent>,
+    corpus: Weak<Corpus>,
+    waited: Cell<Option<Refreshed>>,
+}
+impl Before {
+    fn wait_freed(&self) {
+        let started = Instant::now();
+        loop {
+            let freed = self.repo.strong_count() == 0 && self.corpus.strong_count() == 0;
+            if freed || started.elapsed() >= BEFORE_FREED_WAIT {
+                self.waited.set(Some(Refreshed { waited_ms: started.elapsed().as_millis() as u64, before_freed: freed }));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 /// After an import that put new content in force, with the import's turn: the corpus requests used meanwhile was the one of the
@@ -584,21 +618,24 @@ pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
 /// heavy job. Nothing when no request has used a corpus.
 ///
 /// The old corpus, and the old content it keeps, are dropped before the new one is made: made beside them, the new one was the
-/// import's peak (+3.6 GB on 23.2 GB, 2026-12-23). Requests meanwhile find none and wait for this one (`OneMaker`).
-pub(crate) fn refresh_after_import(ctx: &Ctx) -> Res {
-    let Some(cache) = ctx.app.state.peek::<Cache>() else { return Ok(()) };
+/// import's peak (+3.6 GB on 23.2 GB, 2026-12-23). Requests meanwhile find none and wait for this one (`OneMaker`). Dropped here, they
+/// can still be held by requests that started before: the new one is made once they are gone (`BEFORE_FREED_WAIT`).
+pub(crate) fn refresh_after_import(ctx: &Ctx) -> Res<Option<Refreshed>> {
+    let Some(cache) = ctx.app.state.peek::<Cache>() else { return Ok(None) };
     let current = ctx.repo.as_ref().map(Arc::as_ptr);
     let old = {
         let mut kept = cache.last.lock();
         if kept.as_ref().is_some_and(|(r, _, _)| current != Some(Arc::as_ptr(r))) { kept.take() } else { None }
     };
-    let Some(old) = old else { return Ok(()) };
+    let Some(old) = old else { return Ok(None) };
+    let before = Before { repo: Arc::downgrade(&old.0), corpus: Arc::downgrade(&old.2), waited: Cell::new(None) };
     drop(old);
     let _job = ctx.app.heavy_job("mcp-corpus");
-    corpus_in(ctx, true).map(drop)
+    corpus_in(ctx, true, Some(&before))?;
+    Ok(before.waited.get())
 }
 
-fn corpus_in(ctx: &Ctx, have_turn: bool) -> Res<Arc<Corpus>> {
+fn corpus_in(ctx: &Ctx, have_turn: bool, before: Option<&Before>) -> Res<Arc<Corpus>> {
     let Some(repo) = &ctx.repo else { return build(ctx, None).map(Arc::new) };
     let version = designation_version(ctx)?;
     let cache = ctx.app.state.get(Cache::default);
@@ -622,6 +659,10 @@ fn corpus_in(ctx: &Ctx, have_turn: bool) -> Res<Arc<Corpus>> {
     let beside = turn.is_none() && !have_turn;
     let _turn = turn;
     cache.maker.get_once(ctx, "corpus", last, || {
+        // Inside the maker: requests meanwhile wait for this one rather than make their own.
+        if let Some(before) = before {
+            before.wait_freed();
+        }
         let _beside = beside.then(|| ctx.app.heavy_job("mcp-corpus-beside"));
         let prev = cache.last.lock().as_ref().filter(|(r, _, _)| Arc::ptr_eq(r, repo)).map(|(_, _, c)| c.clone());
         let c = if let Some(prev) = prev {

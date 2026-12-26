@@ -616,8 +616,12 @@ impl ContentSync {
         let this = self.clone();
         let _ = blocking(move || {
             let made = this.opts.reader.as_ref().filter(|_| !this.stop.stopped()).map(|reader| crate::mcp::corpus::refresh_after_import(&this.app.ctx(Db::hold_reader(reader))));
-            if !matches!(made, Some(Ok(()))) {
-                crate::mcp::corpus::drop_stale_corpus(&this.app);
+            match made {
+                Some(Ok(Some(r))) => this.log(&js::stringify(&json!({
+                    "msg": "content-sync.corpus_refreshed", "waited_ms": r.waited_ms, "before_freed": r.before_freed, "rss_mib": resident_mib(),
+                }))),
+                Some(Ok(None)) => {}
+                _ => crate::mcp::corpus::drop_stale_corpus(&this.app),
             }
             Ok(())
         }).await;

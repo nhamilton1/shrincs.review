@@ -1476,6 +1476,40 @@ async fn an_import_makes_the_mcp_corpus_anew_at_its_end() {
     api.stop().await;
 }
 
+/// The corpus an import makes waits for the one before, and its content, to be freed: a request that started before the import holds
+/// them, and a build beside them took the API past its memory limit (2026-12-26).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_mcp_corpus_after_an_import_waits_for_the_one_before_to_be_freed() {
+    let mut api = Start::new(0).go().await;
+    let server = api.server.upgrade().unwrap();
+    let app = server.app.clone();
+    let corpus = {
+        let (app, writer) = (app.clone(), server.writer.clone());
+        move || shrincs_api::mcp::corpus::corpus(&app.ctx(Db::hold(&writer))).unwrap()
+    };
+    let jobs = |name: &str| {
+        let live = shrincs_api::memory_watch::status(&app).unwrap();
+        live["recent"].as_array().unwrap().iter().filter(|j| j["job"] == name).count()
+    };
+    let _ = app.heavy_turn("startup").await;
+    // A request that started before the import, and still has the corpus of the content before.
+    let before = tokio::task::spawn_blocking(corpus.clone()).await.unwrap();
+    assert_eq!(jobs("mcp-corpus"), 1);
+    let old = Arc::downgrade(&before);
+    api.world.publish(B, "TASK-000900");
+    api.event(json!({ "type": "push", "ref": "refs/heads/main", "after": B })).await;
+    wait(|| app.content.read().repo_root.contains(B)).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(jobs("mcp-corpus"), 1, "no corpus made while the one before is held");
+    drop(before);
+    wait(|| jobs("mcp-corpus") == 2).await;
+    assert!(old.upgrade().is_none());
+    let after = tokio::task::spawn_blocking(corpus.clone()).await.unwrap();
+    assert_eq!((jobs("mcp-corpus"), jobs("mcp-corpus-beside")), (2, 0), "the request found the import's corpus");
+    drop((app, server, after));
+    api.stop().await;
+}
+
 /// When the service cannot build a snapshot, the request builds it, without the writer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_fallback_snapshot_takes_no_writer() {
