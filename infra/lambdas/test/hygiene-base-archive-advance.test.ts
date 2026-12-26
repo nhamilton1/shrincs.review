@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ArchiveCheckout, needsBytes } from "../hygiene/archive-checkout.ts";
 import {
   BASE_ADVANCE_CALL_RESERVE,
+  BASE_ADVANCE_MAX_COMPARES,
   BASE_ADVANCE_MAX_COMMITS,
   BASE_ADVANCE_MAX_FILES,
   GITHUB_COMPARE_FILES_CAP,
@@ -717,8 +718,8 @@ describe("advanceBaseCheckoutEffect", () => {
       expect(res, what).toBeUndefined();
       expect(graphqlCalls, what).toHaveLength(0);
     }
-    expect(BASE_ADVANCE_MAX_FILES).toBe(1000);
-    expect(BASE_ADVANCE_MAX_COMMITS).toBe(2000);
+    expect(BASE_ADVANCE_MAX_FILES).toBe(2000);
+    expect(BASE_ADVANCE_MAX_COMMITS).toBe(4000);
     expect(GITHUB_COMPARE_FILES_CAP).toBe(300);
   });
 
@@ -865,10 +866,13 @@ describe("advanceBaseCheckoutEffect", () => {
       expect(await Effect.runPromise(advance(gh, base.checkout)), what).toBeUndefined();
       expect(graphqlCalls, what).toHaveLength(0);
     }
-    // Four hops of 150 renames touch 1200 unique validation paths (> BASE_ADVANCE_MAX_FILES) -> fallback, no reads.
+    // Four hops of renames (each under the 300-file listing) touch more unique validation paths than
+    // BASE_ADVANCE_MAX_FILES -> fallback, no reads.
     const hopShas = ["c", "d", "e"].map((c) => c.repeat(40));
     const line = [TARGET, ...hopShas, CACHED];
-    const renames = (hop: number) => Array.from({ length: 150 }, (_, i) => ({
+    const perHop = Math.ceil((BASE_ADVANCE_MAX_FILES + 1) / 8);
+    expect(perHop).toBeLessThan(GITHUB_COMPARE_FILES_CAP);
+    const renames = (hop: number) => Array.from({ length: perHop }, (_, i) => ({
       filename: `tasks/TASK-${String(hop * 1000 + i).padStart(6, "0")}.md`,
       status: "renamed",
       previous_filename: `findings/FND-${String(hop * 1000 + i).padStart(6, "0")}/finding.md`,
@@ -1075,14 +1079,15 @@ describe("advanceBaseCheckoutEffect across deltas over GitHub's 300-file listing
     expect(res).toBeDefined();
     expect(res!.hops).toBe(3);
     expect(res!.commitAsBase).toBe(true);
-    // Farthest first-parent commit first (C2: cut list), halved to C1; then C2; then the rest lists completely.
+    // Back from the head: the farthest first-parent commit first (C1: cut list), halved to C2; then the range left
+    // (CACHED..C2), whose hop is C1..C2; then the rest lists completely.
     expect(compareCalls).toEqual([
       { base: CACHED, head: TARGET },
-      { base: CACHED, head: C2 },
-      { base: CACHED, head: C1 },
       { base: C1, head: TARGET },
-      { base: C1, head: C2 },
       { base: C2, head: TARGET },
+      { base: CACHED, head: C2 },
+      { base: C1, head: C2 },
+      { base: CACHED, head: C1 },
     ]);
     expect([...res!.delta.addedOrModified.keys()].sort()).toEqual([
       "findings/FND-000001/finding.md",
@@ -1106,11 +1111,12 @@ describe("advanceBaseCheckoutEffect across deltas over GitHub's 300-file listing
     expect(base.checkout.read(join(base.root, "tasks/TASK-000001.md"))).toBe("task1");
   });
 
-  it("follows the merge, not a PR commit sharing its first parent", async () => {
+  it("follows the merges' first parents, never a PR commit on the page", async () => {
     const base = baseFixture();
+    // PR is the second parent of every merge here, and branched from CACHED.
     const pageOf = (from: number, to: number) => [
       ...(from === 0 ? [{ sha: PR, commit: { message: "pr" }, parents: [{ sha: CACHED }] }] : []),
-      ...linearCommits(LINE.slice(from, to + 1)),
+      ...linearCommits(LINE.slice(from, to + 1)).map((c) => ({ ...c, parents: [c.parents[0]!, { sha: PR }] })),
     ];
     const { gh, compareCalls } = makeAdvanceGithub({
       compare: lineCompare({ pageOf }),
@@ -1124,12 +1130,17 @@ describe("advanceBaseCheckoutEffect across deltas over GitHub's 300-file listing
   it("fails closed, with no reads, on every hop inconsistency", async () => {
     const base = baseFixture();
     const cases: [string, Parameters<typeof lineCompare>[0], string][] = [
-      ["hop compare fails", { override: (b, h) => (b === CACHED && h === C1 ? null : undefined) }, "hop-gap"],
+      ["remaining range compare fails", { override: (b, h) => (b === CACHED && h === C1 ? null : undefined) }, "hop-gap"],
       ["hop diverged", { override: (b, h) => (b === C1 && h === C2 ? { status: "diverged", ahead_by: 1, behind_by: 1, commits: [] } : undefined) }, "hop-gap"],
-      ["remaining range diverged", { override: (b, h) => (b === C1 && h === TARGET ? { status: "diverged", ahead_by: 2, behind_by: 1, commits: [] } : undefined) }, "hop-gap"],
+      ["remaining range diverged", { override: (b, h) => (b === CACHED && h === C2 ? { status: "diverged", ahead_by: 2, behind_by: 1, commits: [] } : undefined) }, "hop-gap"],
+      ["hop as long as the range", { override: (b, h) => (b === C1 && h === TARGET ? { status: "ahead", ahead_by: 3, behind_by: 0, commits: [], files: manyFiles300() } : undefined) }, "hop-gap"],
       // Commit counts that do not partition the range: a gap between hops.
-      ["hop counts do not add up", { override: (b, h) => (b === C1 && h === TARGET ? { status: "ahead", ahead_by: 1, behind_by: 0, commits: linearCommits([C1, C2, TARGET]), files: manyFiles300() } : undefined) }, "hop-gap"],
-      ["hop truncated even at one commit", { override: (b, h) => (b === CACHED && h === C1 ? { status: "ahead", ahead_by: 1, behind_by: 0, truncated: true, commits: [], files: [] } : undefined) }, "hop-too-large"],
+      ["hop counts do not add up", { override: (b, h) => (b === CACHED && h === C2 ? { status: "ahead", ahead_by: 1, behind_by: 0, commits: linearCommits([CACHED, C1, C2]), files: manyFiles300() } : undefined) }, "hop-gap"],
+      // A remaining range that claims more commits than it can hold and lists only part of them: without the count
+      // check the walk would compose hops 1 and 3, skip hop 2's rename, and pass every read at the target.
+      ["remaining range overlaps the hop", { override: (b, h) => (b === CACHED && h === C2 ? { status: "ahead", ahead_by: 3, behind_by: 0, total_commits: 3, commits: linearCommits([CACHED, C1, C2]), files: hopFiles[`${CACHED}..${C1}`] } : undefined) }, "hop-gap"],
+      ["hop truncated even at one commit", { override: (b, h) => (b === C2 && h === TARGET ? { status: "ahead", ahead_by: 1, behind_by: 0, truncated: true, commits: [], files: [] } : undefined) }, "hop-too-large"],
+      ["head not on the page", { pageOf: (from, to) => linearCommits(LINE.slice(from, to)) }, "hop-no-chain"],
       ["no first-parent commits on the page", { pageOf: () => [] }, "hop-no-chain"],
       ["malformed commit on the page", { pageOf: () => [{ sha: "nope", parents: [] }] }, "hop-no-chain"],
       ["unexpected file status in a hop", { override: (b, h) => (b === C2 && h === TARGET ? { status: "ahead", ahead_by: 1, behind_by: 0, commits: [], files: [{ filename: "tasks/TASK-000002.md", status: "unchanged" }] } : undefined) }, "bad-file-entry"],
@@ -1199,5 +1210,233 @@ describe("advanceBaseCheckoutEffect across deltas over GitHub's 300-file listing
     // The warm checkout is untouched.
     expect(warm.checkout.read(join(warm.root, "tasks/TASK-000002.md"))).toBe("task2-final");
     expect(warm.checkout.exists(join(warm.root, "tasks/TASK-000001.md"))).toBe(false);
+  });
+});
+
+/**
+ * A main history shaped like shrincsnet/shrincs.review's on 2026-12-26: each PR lands as a merge whose parents are
+ * [previous main, PR head]; the PR head was branched from an older main commit and most were written long before
+ * they merged. PR i adds `tasks/TASK-<i>.md`; every tenth PR also removes the task added five PRs earlier.
+ */
+function realisticMain(merges: number) {
+  const mergeSha = (i: number) => `a${i.toString(16).padStart(39, "0")}`;
+  const headSha = (i: number) => `c${i.toString(16).padStart(39, "0")}`;
+  const t0 = Date.UTC(2026, 11, 25, 18, 0, 0);
+  // Two in three PRs were written 600 merges before they landed, the rest just before.
+  const lag = (i: number) => (i % 3 === 0 ? 10 : 600);
+  const at = (minute: number) => new Date(t0 + minute * 60_000).toISOString();
+  const task = (i: number) => `tasks/TASK-${String(i).padStart(6, "0")}.md`;
+  const addedAt = new Map<string, number>();
+  const removedAt = new Map<string, number>();
+  const changesOf: string[][] = [[]];
+  for (let i = 1; i <= merges; i++) {
+    const changed = [task(i)];
+    addedAt.set(task(i), i);
+    if (i % 10 === 0) {
+      removedAt.set(task(i - 5), i);
+      changed.push(task(i - 5));
+    }
+    changesOf.push(changed);
+  }
+  const exists = (path: string, k: number) => {
+    const a = addedAt.get(path);
+    const r = removedAt.get(path);
+    return a !== undefined && a <= k && (r === undefined || r > k);
+  };
+  const indexOf = new Map<string, number>();
+  for (let i = 0; i <= merges; i++) indexOf.set(mergeSha(i), i);
+  const commit = (sha: string, minute: number, parents: string[]) => ({
+    sha,
+    commit: { message: "m", committer: { date: at(minute) } },
+    parents: parents.map((p) => ({ sha: p })),
+  });
+  /** Commits in (a, b], ordered by commit date like GitHub's compare (oldest first). */
+  const range = (a: number, b: number) => {
+    const out: { minute: number; c: ReturnType<typeof commit> }[] = [];
+    for (let i = a + 1; i <= b; i++) {
+      const written = i - lag(i);
+      out.push({ minute: written, c: commit(headSha(i), written, [mergeSha(Math.max(0, written - 1))]) });
+      out.push({ minute: i, c: commit(mergeSha(i), i, [mergeSha(i - 1), headSha(i)]) });
+    }
+    return out.sort((x, y) => x.minute - y.minute).map((x) => x.c);
+  };
+  const filesOf = (a: number, b: number) => {
+    const paths = new Set<string>();
+    for (let i = a + 1; i <= b; i++) for (const p of changesOf[i]!) paths.add(p);
+    const files: { filename: string; status: string }[] = [];
+    for (const p of [...paths].sort()) {
+      const before = exists(p, a);
+      const after = exists(p, b);
+      if (before && after) files.push({ filename: p, status: "modified" });
+      else if (after) files.push({ filename: p, status: "added" });
+      else if (before) files.push({ filename: p, status: "removed" });
+    }
+    return files;
+  };
+  /**
+   * GitHub's compare: unpaged it lists the NEWEST 250 commits, oldest first; with per_page/page it lists the OLDEST
+   * first, and only page 1 carries the files. Files stop at 300 for the whole comparison; `total_commits` at 10,000.
+   */
+  const compare = (base: string, head: string, paging?: { perPage: number; page: number }) => {
+    const a = indexOf.get(base);
+    const b = indexOf.get(head);
+    if (a === undefined || b === undefined) throw new GitHubError(404, "GET", "/compare", "Not Found");
+    if (a === b) return { status: "identical", ahead_by: 0, behind_by: 0, total_commits: 0, commits: [], files: [] };
+    if (b < a) {
+      return { status: "behind", ahead_by: 0, behind_by: 2 * (a - b), total_commits: 0, commits: [], files: filesOf(b, a).slice(0, 300) };
+    }
+    const all = range(a, b);
+    const commits = paging
+      ? all.slice((paging.page - 1) * paging.perPage, paging.page * paging.perPage)
+      : all.slice(-250);
+    const files = !paging || paging.page === 1 ? filesOf(a, b).slice(0, GITHUB_COMPARE_FILES_CAP) : undefined;
+    return { status: "ahead", ahead_by: all.length, behind_by: 0, total_commits: Math.min(all.length, 10_000), commits, files };
+  };
+  /** The tree's validation entries at main commit `k`. */
+  const entryAt = (path: string, k: number): Entry | undefined => (exists(path, k) ? blob(`body of ${path}`) : undefined);
+  const treeAt = (k: number) => {
+    const files: Record<string, string> = { "keep/keep.md": "keep" };
+    for (const p of addedAt.keys()) if (exists(p, k)) files[p] = `body of ${p}`;
+    return files;
+  };
+  return { mergeSha, headSha, indexOf, compare, filesOf, entryAt, treeAt };
+}
+
+describe("advanceBaseCheckoutEffect against GitHub's compare ordering (newest 250 unpaged, oldest first paged)", () => {
+  /** A GitHub double over `realisticMain` that records every compare and spends the invocation's call budget. */
+  function realisticGithub(main: ReturnType<typeof realisticMain>, budget?: number, fail?: (base: string, head: string) => unknown) {
+    const compareCalls: { base: string; head: string; extra: number }[] = [];
+    let calls = 0;
+    const mocked = makeAdvanceGithub({
+      compare: (base, head) => {
+        calls++;
+        const err = fail?.(base, head);
+        if (err) throw err;
+        return main.compare(base, head);
+      },
+      entries: (oid, path) => {
+        const k = main.indexOf.get(oid);
+        return k === undefined ? undefined : main.entryAt(path, k);
+      },
+    });
+    const gh = mocked.gh as unknown as Record<string, unknown>;
+    const inner = gh.compareCommits as (b: string, h: string) => Promise<unknown>;
+    // Any extra argument would be a paging request: the walk must never send one.
+    gh.compareCommits = (b: string, h: string, ...extra: unknown[]) => {
+      compareCalls.push({ base: b, head: h, extra: extra.length });
+      return inner(b, h);
+    };
+    if (budget !== undefined) {
+      Object.defineProperty(gh, "remaining", { get: () => budget - calls - mocked.graphqlCalls.length });
+    }
+    return { gh: mocked.gh, compareCalls, graphqlCalls: mocked.graphqlCalls };
+  }
+
+  function runAdvance(gh: GitHubClient, checkout: ArchiveCheckout, cached: string, target: string, reasons: string[]) {
+    return Effect.runPromise(advanceBaseCheckoutEffect(gh, cached, checkout, target, {
+      shouldKeepPath: shouldKeepValidationPath,
+      isRateLimitError: isGitHubRateLimitError,
+      onFallback: (r) => reasons.push(r),
+    }));
+  }
+
+  /** The advanced checkout holds exactly main's tree at `k`. */
+  function expectTreeAt(main: ReturnType<typeof realisticMain>, res: AdvanceBaseResult, root: string, k: number) {
+    const want = main.treeAt(k);
+    const got = res.checkout.walk(res.checkout.root, () => true).map((abs) => relative(root, abs)).sort();
+    expect(got).toEqual(Object.keys(want).sort());
+    for (const [rel, body] of Object.entries(want)) expect(res.checkout.read(join(root, rel))).toBe(body);
+  }
+
+  it("is a faithful double: unpaged lists the newest 250 ending at the head, paged lists old PR commits first", () => {
+    const main = realisticMain(800);
+    const unpaged = main.compare(main.mergeSha(0), main.mergeSha(800)) as { ahead_by: number; commits: { sha: string; parents: { sha: string }[] }[]; files: unknown[] };
+    expect(unpaged.ahead_by).toBe(1600);
+    expect(unpaged.commits).toHaveLength(250);
+    expect(unpaged.commits.at(-1)!.sha).toBe(main.mergeSha(800));
+    expect(unpaged.files).toHaveLength(GITHUB_COMPARE_FILES_CAP);
+    // The oldest 400 commits of the range are all PR commits written before their merges: no main commit at all, so
+    // a walk forward from the base finds nothing to hop to (live, the oldest 500 of a 1,563-commit range held none).
+    const paged = main.compare(main.mergeSha(0), main.mergeSha(800), { perPage: 400, page: 1 }) as typeof unpaged;
+    expect(paged.commits).toHaveLength(400);
+    expect(paged.commits.filter((c) => c.parents.length > 1)).toHaveLength(0);
+    expect(paged.files).toHaveLength(GITHUB_COMPARE_FILES_CAP);
+    expect((main.compare(main.mergeSha(0), main.mergeSha(800), { perPage: 400, page: 2 }) as typeof unpaged).files).toBeUndefined();
+  });
+
+  for (const [what, merges] of [["over 250 commits (800)", 400], ["over 2000 commits (2400)", 1200], ["near the commit cap (3990)", 1995]] as const) {
+    it(`advances ${what} in hops within hygiene's 120-call budget, with the exact target tree`, async () => {
+      const main = realisticMain(merges);
+      const base = buildCheckout(`realistic-${merges}`, main.treeAt(0));
+      base.checkout.seal();
+      // Hygiene's per-invocation budget is 120; about 10 calls are spent before the base loads.
+      const { gh, compareCalls, graphqlCalls } = realisticGithub(main, 110);
+      const reasons: string[] = [];
+      const res = await runAdvance(gh, base.checkout, main.mergeSha(0), main.mergeSha(merges), reasons);
+      expect(reasons).toEqual([]);
+      expect(res).toBeDefined();
+      expect(res!.commitAsBase).toBe(true);
+      expect(res!.hops).toBeGreaterThan(1);
+      expect(compareCalls.every((c) => c.extra === 0)).toBe(true);
+      expect(compareCalls.length).toBeLessThanOrEqual(BASE_ADVANCE_MAX_COMPARES);
+      // Each hop is one try and one remaining-range compare: the farthest commit on the newest 250 lists in full.
+      expect(compareCalls).toHaveLength(2 * res!.hops - 1);
+      expect(110 - compareCalls.length - graphqlCalls.length).toBeGreaterThanOrEqual(BASE_ADVANCE_CALL_RESERVE);
+      expectTreeAt(main, res!, base.root, merges);
+      expect(base.checkout.exists(join(base.root, "tasks/TASK-000001.md"))).toBe(false);
+    });
+  }
+
+  it("advances from a mid-line warm base, and serves a base 800 commits behind as an ephemeral overlay", async () => {
+    const main = realisticMain(1000);
+    const warm = buildCheckout("realistic-behind", main.treeAt(600));
+    warm.checkout.seal();
+    const ahead = realisticGithub(main, 110);
+    const reasons: string[] = [];
+    const res = await runAdvance(ahead.gh, warm.checkout, main.mergeSha(600), main.mergeSha(1000), reasons);
+    expect(reasons).toEqual([]);
+    expectTreeAt(main, res!, warm.root, 1000);
+
+    const behind = realisticGithub(main, 110);
+    const back = await runAdvance(behind.gh, warm.checkout, main.mergeSha(600), main.mergeSha(200), reasons);
+    expect(reasons).toEqual([]);
+    expect(back!.commitAsBase).toBe(false);
+    expect(back!.hops).toBeGreaterThan(1);
+    expect(behind.compareCalls.every((c) => c.extra === 0)).toBe(true);
+    // The forward compare that found the base behind counts toward the cap too.
+    expect(behind.compareCalls.length).toBeLessThanOrEqual(BASE_ADVANCE_MAX_COMPARES);
+    expectTreeAt(main, back!, warm.root, 200);
+    // The warm checkout still holds main at 600.
+    expect(warm.checkout.exists(join(warm.root, "tasks/TASK-000600.md"))).toBe(true);
+    expect(warm.checkout.exists(join(warm.root, "tasks/TASK-000201.md"))).toBe(true);
+  });
+
+  it("falls back, with no reads, past the commit cap and whenever a compare fails mid-walk", async () => {
+    const main = realisticMain(2100);
+    const base = buildCheckout("realistic-fail", main.treeAt(0));
+    const cases: [string, number, ((b: string, h: string) => unknown) | undefined, string][] = [
+      ["past BASE_ADVANCE_MAX_COMMITS", 2100, undefined, "too-many-commits"],
+      ["a hop compare errors", 1000, (b, h) => (h === main.mergeSha(1000) && b !== main.mergeSha(0) ? new GitHubError(500, "GET", "/compare", "boom") : undefined), "hop-gap"],
+      ["a remaining-range compare errors", 1000, (b, h) => (b === main.mergeSha(0) && h !== main.mergeSha(1000) ? new GitHubError(502, "GET", "/compare", "bad gateway") : undefined), "hop-gap"],
+    ];
+    expect(2 * 2100).toBeGreaterThan(BASE_ADVANCE_MAX_COMMITS);
+    for (const [what, target, fail, reason] of cases) {
+      const { gh, graphqlCalls } = realisticGithub(main, 110, fail);
+      const reasons: string[] = [];
+      expect(await runAdvance(gh, base.checkout, main.mergeSha(0), main.mergeSha(target), reasons), what).toBeUndefined();
+      expect(reasons, what).toEqual([reason]);
+      expect(graphqlCalls, what).toHaveLength(0);
+    }
+  });
+
+  it("falls back when the invocation's call budget cannot pay for the reads", async () => {
+    const main = realisticMain(1995);
+    const base = buildCheckout("realistic-budget", main.treeAt(0));
+    // 60 calls left: the hops fit, the 2000-odd reads (40 per call) would cut into the reserve.
+    const { gh, graphqlCalls } = realisticGithub(main, 60);
+    const reasons: string[] = [];
+    expect(await runAdvance(gh, base.checkout, main.mergeSha(0), main.mergeSha(1995), reasons)).toBeUndefined();
+    expect(reasons).toEqual(["call-budget"]);
+    expect(graphqlCalls).toHaveLength(0);
   });
 });

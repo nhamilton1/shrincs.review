@@ -761,10 +761,11 @@ describe("hygiene fast validation end-to-end", () => {
         expect(got2).toEqual(referenceIssues(applyDelta(base3, pr2Changes), trusted, p2));
         expect(h.downloads).toEqual([BASE1]);
         expect(memo.baseArchives.sha).toBe(BASE3);
+        // Walked back from the head: the hop BASE2..BASE3, then the range left (BASE1..BASE2) lists in full.
         expect(h.compareCalls).toEqual([
           { base: BASE1, head: BASE3 },
-          { base: BASE1, head: BASE2 },
           { base: BASE2, head: BASE3 },
+          { base: BASE1, head: BASE2 },
         ]);
         // The re-deleted task was read at BASE3 and found absent; the deleted fixture task too.
         const advanceReads = h.graphqlCalls.filter((c) => c.oid === BASE3).flatMap((c) => c.paths);

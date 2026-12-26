@@ -8,6 +8,13 @@
 // hops' file operations are composed in order, and the composed delta is read at the target. During the 2026-12-24
 // PR flood main landed in bursts of about 300 one-file merges every 5-10 min (median warm-reload delta 300 files,
 // p90 600), so one compare could not cover a typical delta and every warm instance reloaded the 10 GB base.
+//
+// Hop ends are found walking BACK from the range's head. An unpaged compare lists at most 250 commits and they are
+// the NEWEST (checked against shrincsnet/shrincs.review 2026-12-26: 1,563 commits ahead, 250 listed, the head's
+// first-parent line ran 234 merges back through them). A paged compare lists the OLDEST first, ordered by commit date,
+// so PR-branch commits written hours before they merged come first: on that range the oldest 500 held no merge at
+// all and the oldest 1,000 held 281. Walking forward from the base therefore found no chain once a range passed 250
+// commits (`hop-no-chain`), while the newest 250 always end at the head.
 import * as Effect from "effect/Effect";
 import { BudgetExhaustedError, RateLimitedError, type GhPullFile, type GitHubClient } from "../lib/github.ts";
 import { DEFAULT_TAR_LIMITS, safeRelative } from "../lib/tar.ts";
@@ -15,18 +22,25 @@ import { normalize, join } from "node:path";
 import { ArchiveCheckout, needsBytes } from "./archive-checkout.ts";
 import type { StepTimes } from "./adapters.ts";
 
-/** Most validation paths (kept by `shouldKeepPath`) one advance may read or delete, across all hops. */
-export const BASE_ADVANCE_MAX_FILES = 1000;
-/** Most commits (GitHub's `ahead_by`/`behind_by`, merges and PR commits alike) one advance may span. */
-export const BASE_ADVANCE_MAX_COMMITS = 2000;
+/**
+ * Most validation paths (kept by `shouldKeepPath`) one advance may read or delete, across all hops. About one path
+ * per merge and two commits per merge, so this matches BASE_ADVANCE_MAX_COMMITS; reading it takes 50 GraphQL calls.
+ */
+export const BASE_ADVANCE_MAX_FILES = 2000;
+/**
+ * Most commits (GitHub's `ahead_by`/`behind_by`, merges and PR commits alike) one advance may span. Main moved up to
+ * about 1,400 commits/h on 2026-12-26 and the warm bases that fell back were mostly 2,500-4,000 commits behind; a hop
+ * covers about 470 commits, so this is about 9 hops (19 compares) plus the reads, inside the per-invocation budget.
+ */
+export const BASE_ADVANCE_MAX_COMMITS = 4000;
 /** GitHub lists at most this many files per comparison; a list this long may be cut, so it fails closed. */
 export const GITHUB_COMPARE_FILES_CAP = 300;
 /** Most compares in a multi-hop walk (each hop plus its failed, halved tries and the remaining-range compares). */
-export const BASE_ADVANCE_MAX_COMPARES = 24;
+export const BASE_ADVANCE_MAX_COMPARES = 30;
 /** Most hops in one walk. */
-export const BASE_ADVANCE_MAX_HOPS = 10;
+export const BASE_ADVANCE_MAX_HOPS = 12;
 /**
- * GitHub calls an advance leaves for the rest of the invocation (the client's per-invocation budget defaults to 120;
+ * GitHub calls an advance leaves for the rest of the invocation (hygiene's per-invocation budget defaults to 120;
  * a gate run otherwise makes about 12). When the walk or the reads would cut into this, the advance falls back to the
  * full load (one tarball download) rather than starve the gate's own reads.
  */
@@ -267,14 +281,16 @@ function filesListed(r: CompareResult): r is CompareResult & { files: GhPullFile
 }
 
 /**
- * Commits of a compare page that continue `start`'s first-parent line, in order. Main lands through the merge queue,
- * so each main commit is a merge whose first parent is the previous main commit; a PR commit branched from the same
- * main commit shares that first parent but is not a merge. Where the next step is ambiguous or a listed commit is
- * malformed the chain stops (or is empty). The chain only proposes hop ends: every hop is checked by its own compare.
+ * `head`'s first-parent ancestors listed on a compare page, nearest first, stopping before `base` and at the first
+ * parent the page does not list. An unpaged compare lists the range's newest commits (the head among them), so this
+ * line runs from the head back as far as the page reaches. Main lands through the merge queue, so each main commit's
+ * first parent is the previous main commit; PR-branch commits on the page are never on this line. Empty when the head
+ * is not listed or any listed commit is malformed. The line only proposes hop ends: every hop is checked by its own
+ * compare.
  */
-function firstParentChain(start: string, commits: unknown): string[] {
+function firstParentChain(head: string, base: string, commits: unknown): string[] {
   if (!Array.isArray(commits)) return [];
-  const children = new Map<string, { sha: string; merge: boolean }[]>();
+  const firstParent = new Map<string, string>();
   for (const c of commits) {
     if (!c || typeof c !== "object") return [];
     const sha = (c as { sha?: unknown }).sha;
@@ -282,32 +298,29 @@ function firstParentChain(start: string, commits: unknown): string[] {
     if (typeof sha !== "string" || !SHA_RE.test(sha) || !Array.isArray(parents) || parents.length === 0) return [];
     const first = (parents[0] as { sha?: unknown } | null | undefined)?.sha;
     if (typeof first !== "string" || !SHA_RE.test(first)) return [];
-    const kids = children.get(first) ?? [];
-    kids.push({ sha, merge: parents.length >= 2 });
-    children.set(first, kids);
+    firstParent.set(sha, first);
   }
   const chain: string[] = [];
-  const seen = new Set<string>([start]);
-  let current = start;
+  const seen = new Set<string>([head, base]);
+  let current = head;
   for (;;) {
-    const kids = children.get(current);
-    if (!kids) break;
-    const merges = kids.filter((k) => k.merge);
-    const next = merges.length === 1 ? merges[0] : merges.length === 0 && kids.length === 1 ? kids[0] : undefined;
-    if (!next || seen.has(next.sha)) break;
-    seen.add(next.sha);
-    chain.push(next.sha);
-    current = next.sha;
+    const parent = firstParent.get(current);
+    if (parent === undefined || seen.has(parent) || !firstParent.has(parent)) break;
+    seen.add(parent);
+    chain.push(parent);
+    current = parent;
   }
   return chain;
 }
 
 /**
  * Composes the tree delta `from` → `to` (`first` is the validated `ahead` compare of that range). When `first` lists
- * its files completely that is one hop. Otherwise the walk takes the first-parent commits on `first`'s page, tries the
- * farthest one and halves on a cut list, and repeats from the hop's end. Each hop is checked: the hop and the
- * remaining range must both be `ahead` and their `ahead_by` must add up to the range's (a commit set that does not
- * partition is a gap). Tree diffs of consecutive ancestor ranges compose exactly, last operation per path winning.
+ * its files completely that is one hop. Otherwise the walk takes the first-parent line back from the range's head on
+ * the range's compare page, tries the farthest commit on it as the hop's start and halves toward the head on a cut
+ * list, then repeats on the range that is left (`from` to the hop's start), whose compare lists its own newest
+ * commits. Each hop is checked: the hop and the remaining range must both be `ahead` and their `ahead_by` must add up
+ * to the range's (a commit set that does not partition is a gap). Tree diffs of consecutive ancestor ranges compose
+ * exactly; the hops are found newest first and composed oldest first, last operation per path winning.
  * Returns a reason string on any failure.
  */
 function walkAhead(
@@ -317,13 +330,16 @@ function walkAhead(
   first: CompareResult,
   composeOps: boolean,
   callsLeft: () => number | undefined,
+  /** Compares already made for this advance, `first` included (the behind path also made the forward one). */
+  spent: number,
 ): Effect.Effect<Walk | string, unknown> {
   return Effect.gen(function* () {
     const problem = aheadProblem(first);
     if (problem) return problem;
-    const ops = new Map<string, PathOp>();
     const touched = new Set<string>();
-    const apply = (files: readonly GhPullFile[]): string | undefined => {
+    // Per hop, newest first: its present/absent paths (only when composing).
+    const found: { present: string[]; absent: string[] }[] = [];
+    const take = (files: readonly GhPullFile[]): string | undefined => {
       const validated = validateCompareFiles(files);
       if (!validated) return "bad-file-entry";
       for (const entry of validated) {
@@ -333,44 +349,36 @@ function walkAhead(
       if (composeOps) {
         const hop = aheadOps(validated);
         if (!hop) return "conflicting-ops";
-        for (const path of hop.absent) {
-          ops.delete(path);
-          ops.set(path, "absent");
-        }
-        for (const path of hop.present) {
-          ops.delete(path);
-          ops.set(path, "present");
-        }
+        found.push(hop);
       }
       if (touched.size > MAX_COMPOSED_PATHS) return "too-many-files";
       return undefined;
     };
-    let compares = 1;
+    let compares = spent;
     const spend = (): boolean => {
       compares++;
       if (compares > BASE_ADVANCE_MAX_COMPARES) return false;
       const left = callsLeft();
       return left === undefined || left > BASE_ADVANCE_CALL_RESERVE;
     };
-    let start = from;
+    let end = to;
     let current = first;
     let hops = 0;
     for (;;) {
       if (filesListed(current)) {
-        const bad = apply(current.files);
+        const bad = take(current.files);
         if (bad) return bad;
-        return { ops, touched, hops: hops + 1 };
+        hops++;
+        break;
       }
       if (hops + 1 >= BASE_ADVANCE_MAX_HOPS) return "too-many-hops";
-      const chain = firstParentChain(start, current.commits);
-      const atTarget = chain.indexOf(to);
-      if (atTarget >= 0) chain.length = atTarget;
+      const chain = firstParentChain(end, from, current.commits);
       if (chain.length === 0) return "hop-no-chain";
       let idx = chain.length - 1;
       let hop: (CompareResult & { files: GhPullFile[] }) | undefined;
       for (;;) {
         if (!spend()) return "hop-call-budget";
-        const tried = yield* compare(start, chain[idx]!);
+        const tried = yield* compare(chain[idx]!, end);
         if (!isAhead(tried) || tried.ahead_by >= current.ahead_by) return "hop-gap";
         if (filesListed(tried)) {
           hop = tried;
@@ -379,15 +387,28 @@ function walkAhead(
         if (idx === 0) return "hop-too-large";
         idx = Math.floor(idx / 2);
       }
-      const bad = apply(hop.files);
+      const bad = take(hop.files);
       if (bad) return bad;
       hops++;
-      start = chain[idx]!;
+      end = chain[idx]!;
       if (!spend()) return "hop-call-budget";
-      const rest = yield* compare(start, to);
+      const rest = yield* compare(from, end);
       if (!isAhead(rest) || hop.ahead_by + rest.ahead_by !== current.ahead_by) return "hop-gap";
       current = rest;
     }
+    const ops = new Map<string, PathOp>();
+    for (let i = found.length - 1; i >= 0; i--) {
+      const hop = found[i]!;
+      for (const path of hop.absent) {
+        ops.delete(path);
+        ops.set(path, "absent");
+      }
+      for (const path of hop.present) {
+        ops.delete(path);
+        ops.set(path, "present");
+      }
+    }
+    return { ops, touched, hops };
   });
 }
 
@@ -425,6 +446,8 @@ export function advanceBaseCheckoutEffect(
   }
   const propagate = (e: unknown): boolean =>
     e instanceof RateLimitedError || e instanceof BudgetExhaustedError || opts.isRateLimitError(e);
+  // Unpaged on purpose: the walk needs the range's NEWEST commits (see `firstParentChain`); a paged compare lists the
+  // oldest and puts the file list on page 1 only.
   const compare = (base: string, head: string): Effect.Effect<CompareResult | undefined, unknown> =>
     (typeof gh.compareCommitsEffect === "function"
       ? (gh.compareCommitsEffect(base, head) as Effect.Effect<CompareResult, unknown>)
@@ -457,7 +480,7 @@ export function advanceBaseCheckoutEffect(
     }
 
     if (first.status === "ahead") {
-      const walk = yield* walkAhead(compare, cachedSha, targetBaseSha, first, true, callsLeft);
+      const walk = yield* walkAhead(compare, cachedSha, targetBaseSha, first, true, callsLeft, 1);
       if (typeof walk === "string") return fail(walk);
       const present: string[] = [];
       const absent: string[] = [];
@@ -512,7 +535,7 @@ export function advanceBaseCheckoutEffect(
       const problem = aheadProblem(swapped);
       if (problem) return failBehind(problem);
       if (swapped!.ahead_by !== first.behind_by) return failBehind("count-mismatch");
-      const walk = yield* walkAhead(compare, targetBaseSha, cachedSha, swapped!, false, callsLeft);
+      const walk = yield* walkAhead(compare, targetBaseSha, cachedSha, swapped!, false, callsLeft, 2);
       if (typeof walk === "string") return failBehind(walk);
       const paths = [...walk.touched].filter(opts.shouldKeepPath);
       if (paths.length === 0) {
