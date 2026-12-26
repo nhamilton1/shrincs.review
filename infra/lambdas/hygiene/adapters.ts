@@ -1690,6 +1690,9 @@ export function makeGithubPort(
     const baseSha = mg?.base_sha;
     if (baseSha) {
       const cmp = yield* port(() => gh.compareCommits(baseSha, headSha));
+      // An unpaged compare lists only the newest 250 commits. A short list would silently drop the older pull
+      // requests from the batch, so report the group as unresolved: the caller posts a failing check.
+      if (cmp.truncated === true || cmp.ahead_by > cmp.commits.length || (cmp.total_commits ?? 0) > cmp.commits.length) return [];
       for (const c of cmp.commits) {
         const t = /\(#(\d+)\)\s*$/.exec(c.commit.message.split("\n")[0] ?? "");
         if (t) nums.add(Number(t[1]));

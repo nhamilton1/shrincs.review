@@ -629,6 +629,32 @@ describe("PeopleCache.getEffect & port adapters", () => {
     await expect(port2.queueHeadChanged!(5, GROUP)).resolves.toBe(false);
   });
 
+  it("prsForMergeGroup fails closed when the unpaged compare lists fewer commits than ahead_by", async () => {
+    const trusted = { governance: { maintainers: [] } } as unknown as TrustedConfig;
+    const ev = {
+      delivery: "d-2",
+      kind: "merge_group.checks_requested",
+      repo: "shrincsnet/shrincs.review",
+      sender: { id: null, login: null },
+      merge_group: { head_sha: GROUP, base_sha: BASE, head_ref: `refs/heads/gh-readonly-queue/main/pr-5-${BASE}` },
+    } as NormalizedEvent;
+    const mk = (n: number, ahead: number, extra: object = {}) => ({
+      compareCommits: async () => ({
+        status: "ahead", ahead_by: ahead, behind_by: 0,
+        commits: Array.from({ length: n }, (_, i) => ({ commit: { message: `PR ${i} (#${1000 + i})` } })),
+        ...extra,
+      }),
+    }) as unknown as GitHubClient;
+    const run = (gh: GitHubClient) => makeGithubPort(gh, {} as HeadTrees, trusted, ev).prsForMergeGroup(GROUP);
+
+    // Complete list: every PR number is read.
+    expect(await run(mk(3, 3))).toEqual([5, 1000, 1001, 1002]);
+    // 250 listed of 300 ahead: unresolved, not the newest 250.
+    expect(await run(mk(250, 300))).toEqual([]);
+    expect(await run(mk(250, 250, { total_commits: 300 }))).toEqual([]);
+    expect(await run(mk(3, 3, { truncated: true }))).toEqual([]);
+  });
+
   it("makeTaskApiPort.person falls back to listOpenPrNumbers and throws PersonNotFoundError for unknown IDs", async () => {
     const trusted = { governance: { maintainers: [] } } as unknown as TrustedConfig;
     const ev = { delivery: "d-1", kind: "pull_request.opened", repo: "shrincsnet/shrincs.review", sender: { id: null, login: null } } as NormalizedEvent;
