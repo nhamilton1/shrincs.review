@@ -1401,6 +1401,46 @@ async fn the_mcp_corpus_takes_its_turn() {
     api.stop().await;
 }
 
+/// A request that waited too long for the corpus another is making comes again later instead of making one of its own: each such
+/// request made a full corpus beside the first, seven at once after an import (2026-12-26), and the API went past its memory limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_waited_out_the_mcp_corpus_does_not_make_another() {
+    let mut api = Start::new(0).go().await;
+    let server = api.server.upgrade().unwrap();
+    let app = server.app.clone();
+    let jobs = |name: &str| {
+        let live = shrincs_api::memory_watch::status(&app).unwrap();
+        live["recent"].as_array().unwrap().iter().chain(live["running"].as_array().unwrap()).filter(|j| j["job"] == name).count()
+    };
+    let _ = app.heavy_turn("startup").await;
+    // The first build is held until the late request has its answer. Only the first: a second build fails the test, not hangs it.
+    let (making, release) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let (m, r) = (making.clone(), release.clone());
+    let _ = app.state.get(MakingHook::default).0.set(Box::new(move |name| if name == "corpus" && m.fetch_add(1, Ordering::SeqCst) == 0 {
+        while !r.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(5)) }
+    }));
+    let first = {
+        let (app, reader) = (app.clone(), server.readers[0].clone());
+        tokio::task::spawn_blocking(move || shrincs_api::mcp::corpus::corpus(&app.ctx(Db::hold_reader(&reader))).unwrap())
+    };
+    wait(|| making.load(Ordering::SeqCst) == 1).await;
+    let late = {
+        let (app, reader) = (app.clone(), server.readers[1].clone());
+        tokio::task::spawn_blocking(move || {
+            let mut ctx = app.ctx(Db::hold_reader(&reader));
+            ctx.waited_out = true;
+            shrincs_api::mcp::corpus::corpus(&ctx).map(drop).map_err(|e| format!("{e:?}"))
+        })
+    };
+    let late = late.await.unwrap();
+    release.store(true, Ordering::SeqCst);
+    assert!(late.as_ref().is_err_and(|e| e.contains("still-building")), "{late:?}");
+    let first = first.await.unwrap();
+    assert_eq!((making.load(Ordering::SeqCst), jobs("mcp-corpus") + jobs("mcp-corpus-beside")), (1, 1), "one corpus made");
+    drop((app, server, first));
+    api.stop().await;
+}
+
 /// An import keeps the MCP corpus of the content before for the requests meanwhile, and makes the new one at its end, with its turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_import_makes_the_mcp_corpus_anew_at_its_end() {

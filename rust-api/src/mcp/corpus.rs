@@ -621,7 +621,7 @@ fn corpus_in(ctx: &Ctx, have_turn: bool) -> Res<Arc<Corpus>> {
     // `OneMaker` shares it, and recorded as such.
     let beside = turn.is_none() && !have_turn;
     let _turn = turn;
-    cache.maker.get(ctx, "corpus", last, || {
+    cache.maker.get_once(ctx, "corpus", last, || {
         let _beside = beside.then(|| ctx.app.heavy_job("mcp-corpus-beside"));
         let prev = cache.last.lock().as_ref().filter(|(r, _, _)| Arc::ptr_eq(r, repo)).map(|(_, _, c)| c.clone());
         let c = if let Some(prev) = prev {

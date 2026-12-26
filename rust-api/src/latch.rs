@@ -46,6 +46,17 @@ pub struct OneMaker(Mutex<Option<Arc<Latch>>>);
 impl OneMaker {
     /// What `kept` finds, or what `make` makes and keeps.
     pub fn get<T>(&self, ctx: &Ctx, name: &'static str, kept: impl Fn() -> Option<T>, make: impl FnOnce() -> Res<T>) -> Res<T> {
+        self.get_in(ctx, name, false, kept, make)
+    }
+
+    /// `get` for something that takes GB to make (the MCP corpus, the knowledge atlas): a request that waited too long for another
+    /// to make it is told to come again (`still-building`) instead of making its own. Each such request made one beside the first:
+    /// seven corpus builds at once after an import took the API past its memory limit (2026-12-26, 19 kills in three days).
+    pub fn get_once<T>(&self, ctx: &Ctx, name: &'static str, kept: impl Fn() -> Option<T>, make: impl FnOnce() -> Res<T>) -> Res<T> {
+        self.get_in(ctx, name, true, kept, make)
+    }
+
+    fn get_in<T>(&self, ctx: &Ctx, name: &'static str, once: bool, kept: impl Fn() -> Option<T>, make: impl FnOnce() -> Res<T>) -> Res<T> {
         struct Making<'a>(&'a OneMaker);
         impl Drop for Making<'_> {
             fn drop(&mut self) {
@@ -66,8 +77,13 @@ impl OneMaker {
                 }
                 running
             };
-            // After a wait that was too long it makes its own.
-            match running { Some(latch) if !ctx.waited_out => ctx.wait_for(latch)?, Some(_) => break None, None => break Some(Making(self)) }
+            // After a wait that was too long it makes its own, or with `once` comes again later.
+            match running {
+                Some(latch) if !ctx.waited_out => ctx.wait_for(latch)?,
+                Some(_) if once => return Err(crate::app::still_building().into()),
+                Some(_) => break None,
+                None => break Some(Making(self)),
+            }
         };
         // Somebody may have finished between the two looks.
         if let Some(hit) = kept() {
