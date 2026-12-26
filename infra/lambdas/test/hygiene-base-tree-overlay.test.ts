@@ -18,6 +18,7 @@ import {
   StepTimes,
   TreeValidation,
   cleanupLeakedHygieneScratchDirs,
+  fullGarbageCollection,
   graphqlHeadFiles,
   graphqlMergeFiles,
   validateMergeTreeEffect,
@@ -554,6 +555,43 @@ describe("validateMergeTreeEffect base-tree overlay", () => {
     expect(cleanupLeakedHygieneScratchDirs(scratch, new Set([keepBase]))).toBe(1);
     expect(existsSync(staleBase)).toBe(false);
     expect(existsSync(keepBase)).toBe(true);
+  });
+
+  it("BaseArchiveCache collects the dropped base before a full reload or a release lets a new tree load", async () => {
+    // 2026-12-26: warm containers that dropped their base still peaked at 10 GB on the next full load (8 GB fresh).
+    const scratch = makeScratch();
+    const order: string[] = [];
+    const cache = new BaseArchiveCache(() => {
+      order.push(`gc:cached=${cache.sha ?? "none"}`);
+      return true;
+    });
+    const fakeTrees = {
+      times: new StepTimes(() => 0),
+      loadBaseCheckoutEffect: (sha: string) => Effect.sync(() => {
+        order.push(`load:${sha.slice(0, 1)}`);
+        const root = join(scratch, `base-${sha.slice(0, 4)}`);
+        mkdirSync(root, { recursive: true });
+        return new ArchiveCheckout(root);
+      }),
+    } as unknown as HeadTrees;
+    try {
+      await Effect.runPromise(cache.loadEffect(fakeTrees, BASE));
+      await Effect.runPromise(cache.loadEffect(fakeTrees, MAIN));
+      expect(order).toEqual([`load:${BASE[0]}`, "gc:cached=none", `load:${MAIN[0]}`]);
+      const times = new StepTimes(() => 0);
+      expect(await cache.release(times)).toBe(true);
+      expect(order.at(-1)).toBe("gc:cached=none");
+      expect(times.noted("base_reclaim_rss_mb")).toMatch(/^\d+->\d+$/);
+      expect(await cache.release()).toBe(false);
+      expect(order.filter((s) => s.startsWith("gc"))).toHaveLength(2);
+    } finally {
+      cache.close();
+    }
+  });
+
+  it("fullGarbageCollection runs a real collection without launch flags", () => {
+    expect(fullGarbageCollection()).toBe(true);
+    expect(fullGarbageCollection()).toBe(true);
   });
 
   it("BaseArchiveCache releases the previous base before a full reload builds the next one", async () => {

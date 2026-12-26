@@ -8,6 +8,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { dirname, join, normalize, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
@@ -899,11 +901,36 @@ interface BaseArchiveEntry {
   baseIndex?: BaseValidationIndex;
 }
 
+let exposedGc: (() => void) | null | undefined;
+
+/**
+ * A full, synchronous V8 collection. Node exposes `gc` only behind `--expose-gc`; setting the flag at runtime and
+ * reading `gc` from a fresh context gives the same function without changing the Lambda's launch flags.
+ * Returns false when it is unavailable.
+ */
+export function fullGarbageCollection(): boolean {
+  if (exposedGc === undefined) {
+    try {
+      setFlagsFromString("--expose-gc");
+      const gc: unknown = runInNewContext("gc");
+      exposedGc = typeof gc === "function" ? (gc as () => void) : null;
+    } catch {
+      exposedGc = null;
+    }
+  }
+  if (!exposedGc) return false;
+  exposedGc();
+  return true;
+}
+
 export class BaseArchiveCache {
   private entry: BaseArchiveEntry | undefined;
   private readonly inFlight = new Map<string, Promise<BaseArchiveView>>();
   private writeQueue: Promise<void> = Promise.resolve();
   private closed = false;
+
+  /** `collectGarbage` runs a full collection and returns whether it could. */
+  constructor(private readonly collectGarbage: () => boolean = fullGarbageCollection) {}
 
   /** The cached base checkout SHA, when one is loaded. */
   get sha(): string | undefined {
@@ -989,11 +1016,12 @@ export class BaseArchiveCache {
   ): Promise<BaseArchiveView> {
     return this.serialize(async () => {
       const times = trees.times;
-      const exact = this.entry;
-      if (exact?.sha === sha) {
-        if (opts.policy) this.ensurePrepared(exact, opts);
+      // No local may keep the old entry past the full-reload drop below, or it stays reachable while the new base
+      // is built (two full trees again).
+      if (this.entry?.sha === sha) {
+        if (opts.policy) this.ensurePrepared(this.entry, opts);
         times?.note("advance_outcome", "hit");
-        return this.view(exact);
+        return this.view(this.entry);
       }
       let previous = this.entry;
       let reloadReason = !previous ? "cold" : !previous.checkout.source ? "spilled" : !gh ? "no-client" : "unknown";
@@ -1082,6 +1110,7 @@ export class BaseArchiveCache {
         this.entry = undefined;
         rmSync(previous.checkout.root, { recursive: true, force: true });
         previous = undefined;
+        this.reclaimMemory(times);
       }
       const checkout = await Effect.runPromise(trees.loadBaseCheckoutEffect(sha));
       if (!checkout.source || this.closed) {
@@ -1109,14 +1138,26 @@ export class BaseArchiveCache {
    * Let go of the warm base (checkout, snapshot and index) without closing the cache, after any load in progress.
    * Resolves true when an entry was dropped. The next load starts cold.
    */
-  release(): Promise<boolean> {
+  release(times?: StepTimes): Promise<boolean> {
     return this.serialize(async () => {
-      const e = this.entry;
-      if (!e) return false;
+      const root = this.entry?.checkout.root;
+      if (root === undefined) return false;
       this.entry = undefined;
-      rmSync(e.checkout.root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+      this.reclaimMemory(times);
       return true;
     });
+  }
+
+  /**
+   * Collect the dropped base now, before the next full load allocates. Unreachable is not freed: on 2026-12-26 warm
+   * containers that dropped their base and then loaded a full tree peaked at 10,003-10,060 MB RSS and many died with
+   * Runtime.OutOfMemory, where the same load in a fresh process peaks at 8.0-8.2 GB.
+   */
+  private reclaimMemory(times?: StepTimes): void {
+    const before = process.memoryUsage.rss();
+    if (!this.collectGarbage()) return;
+    times?.note("base_reclaim_rss_mb", `${Math.round(before / 2 ** 20)}->${Math.round(process.memoryUsage.rss() / 2 ** 20)}`);
   }
 
   close(): void {
@@ -1351,7 +1392,7 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
   const releaseBaseBeforeFullTree = (sha: string): Effect.Effect<void, unknown> =>
     Effect.gen(function* () {
       if (!memo || memo.get(sha, trusted, o.tiers, o.designations)) return;
-      const released = yield* Effect.tryPromise({ try: () => memo.baseArchives.release(), catch: (e) => e });
+      const released = yield* Effect.tryPromise({ try: () => memo.baseArchives.release(t), catch: (e) => e });
       if (released) t?.count("base_released");
     });
   const validatePatched = (

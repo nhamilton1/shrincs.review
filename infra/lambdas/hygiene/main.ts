@@ -761,7 +761,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
         // (41 Runtime.OutOfMemory in 6 h on 2026-12-24/25, which leave no log line of their own).
         // base_sha / advance_outcome: which base commit(s) the run validated against and how the warm base got there
         // (hit, identical, advanced:hops=N, behind-ephemeral:hops=N, full-reload:<reason>, group-...).
-        log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, base_sha: steps.noted("base_sha"), advance_outcome: steps.noted("advance_outcome"), github_calls: gh.used, step_ms: steps.report(), rss_mb: Math.round(process.memoryUsage.rss() / 2 ** 20), record_cache: { ...treeValidation.records.stats }, rate_limit: gh.rateLimit, calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
+        log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, base_sha: steps.noted("base_sha"), advance_outcome: steps.noted("advance_outcome"), base_reclaim_rss_mb: steps.noted("base_reclaim_rss_mb"), github_calls: gh.used, step_ms: steps.report(), rss_mb: Math.round(process.memoryUsage.rss() / 2 ** 20), record_cache: { ...treeValidation.records.stats }, rate_limit: gh.rateLimit, calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
         return res;
       }).pipe(
         Effect.catch((raw): Effect.Effect<HygieneResult, unknown> => {
