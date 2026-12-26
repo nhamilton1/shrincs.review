@@ -1105,6 +1105,20 @@ export class BaseArchiveCache {
     });
   }
 
+  /**
+   * Let go of the warm base (checkout, snapshot and index) without closing the cache, after any load in progress.
+   * Resolves true when an entry was dropped. The next load starts cold.
+   */
+  release(): Promise<boolean> {
+    return this.serialize(async () => {
+      const e = this.entry;
+      if (!e) return false;
+      this.entry = undefined;
+      rmSync(e.checkout.root, { recursive: true, force: true });
+      return true;
+    });
+  }
+
   close(): void {
     this.closed = true;
     this.inFlight.clear();
@@ -1330,6 +1344,16 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
   const memo = o.memo;
   const onlyPaths = new Set(paths);
   const scopeKey = scopeKeyFor(paths);
+  // A full-tree validation loads a whole tarball (about 2.5 GB, then parsed records) beside the warm base (6-8 GB).
+  // Together they pass hygiene's 10 GB: on 2026-12-26 a warm container's second request (a conflict, a closed PR,
+  // or a PR past the overlay limits) died with Runtime.OutOfMemory about 66 s in, 108 times an hour, and the next
+  // request paid a 280 s cold load anyway. Dropping the warm base first costs that same cold load without the crash.
+  const releaseBaseBeforeFullTree = (sha: string): Effect.Effect<void, unknown> =>
+    Effect.gen(function* () {
+      if (!memo || memo.get(sha, trusted, o.tiers, o.designations)) return;
+      const released = yield* Effect.tryPromise({ try: () => memo.baseArchives.release(), catch: (e) => e });
+      if (released) t?.count("base_released");
+    });
   const validatePatched = (
     targetSha: string,
     base: BaseArchiveView,
@@ -1467,8 +1491,10 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
         if (result) return result;
       }
     }
+    yield* releaseBaseBeforeFullTree(merge.sha);
     return yield* validateHeadTreeEffect(trees, trusted, merge.sha, paths, v);
   }
+  yield* releaseBaseBeforeFullTree(pr.head_sha);
   const issues = yield* validateHeadTreeEffect(trees, trusted, pr.head_sha, paths, v);
   if (merge.state === "conflict") issues.push(err("merge", "tree.merge-conflict", "the PR conflicts with its base, so the merged tree cannot be validated; update the branch"));
   return issues;

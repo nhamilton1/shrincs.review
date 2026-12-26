@@ -704,7 +704,8 @@ describe("hygiene fast validation end-to-end", () => {
       );
       expect(got4).toEqual(referenceIssues(applyDelta(base3, pr4Changes), trusted, p4));
       expect(h.downloads).toEqual([BASE1, BASE2, BASE3, MERGE4]);
-      expect(memo.baseArchives.sha).toBe(BASE3);
+      // The warm base is dropped before the whole merge tree loads, so the two never share the 10 GB.
+      expect(memo.baseArchives.sha).toBeUndefined();
     } finally {
       memo.close();
       trees.cleanup();

@@ -479,6 +479,51 @@ describe("validateMergeTreeEffect base-tree overlay", () => {
     }
   });
 
+  it("drops the warm base before a full merge-tree tarball loads beside it", async () => {
+    // 2026-12-26: a warm container (6-8 GB base) that then loaded a whole tree hit Runtime.OutOfMemory at 10 GB,
+    // 108 times an hour.
+    const base = fixtureFiles();
+    const addedPath = "findings/FND-000005/finding.md";
+    const trusted = makeTrusted();
+    const { gh, downloads } = makeOverlayGithub({
+      merges: {
+        5: { mergeSha: MERGE1, headSha: HEAD, baseSha: BASE },
+        6: { mergeSha: MERGE2, headSha: "e".repeat(40), baseSha: BASE },
+      },
+      entriesFor: (oid, path) => (oid === MERGE1 && path === addedPath ? blob("broken finding\n") : null),
+      archives: { [BASE]: base, [MERGE2]: { ...base, [addedPath]: "broken finding\n" } },
+    });
+    const scratch = makeScratch();
+    const times = new StepTimes(() => 0);
+    const trees = new HeadTrees(gh, scratch, undefined, times);
+    const memo = new TreeValidation(32, () => "2026-12-20", scratch);
+    const warmAtDownload: (string | undefined)[] = [];
+    const download = gh.downloadArchive.bind(gh);
+    (gh as { downloadArchive: typeof gh.downloadArchive }).downloadArchive = (sha, ...rest) => {
+      warmAtDownload.push(memo.baseArchives.sha);
+      return download(sha, ...rest);
+    };
+    try {
+      await Effect.runPromise(validateMergeTreeEffect(gh, trees, trusted, { number: 5, head_sha: HEAD }, [addedPath], { memo }));
+      expect(memo.baseArchives.sha).toBe(BASE);
+      const warmRoot = memo.baseArchives.activeRoot!;
+      const issues = await Effect.runPromise(
+        validateMergeTreeEffect(gh, trees, trusted, { number: 6, head_sha: "e".repeat(40) }, [addedPath], {
+          memo,
+          filesIncomplete: true,
+        }),
+      );
+      expect(issues.some((i) => i.path === addedPath && i.rule === "schema.front-matter")).toBe(true);
+      expect(downloads).toEqual([BASE, MERGE2]);
+      expect(warmAtDownload).toEqual([undefined, undefined]);
+      expect(existsSync(warmRoot)).toBe(false);
+      expect(times.report().base_released).toBe(1);
+    } finally {
+      memo.close();
+      trees.cleanup();
+    }
+  });
+
   it("BaseArchiveCache does not repopulate after close and cleanupLeakedHygieneScratchDirs sweeps stale base-* dirs", async () => {
     const scratch = makeScratch();
     const cache = new BaseArchiveCache();

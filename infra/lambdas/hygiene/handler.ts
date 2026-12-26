@@ -346,8 +346,14 @@ export function evaluatePr(deps: HygieneDeps, event: "pull_request" | "merge_gro
 }
 
 export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, event: "pull_request" | "merge_group", number: number, mergeGroupSha?: string) {
+  const pr = yield* port(() => deps.github.getPr(number));
+  return yield* evaluateFetchedPrEffect(deps, event, pr, mergeGroupSha);
+});
+
+/** `evaluatePrEffect` on a PR already read from GitHub in this run. */
+const evaluateFetchedPrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, event: "pull_request" | "merge_group", pr: PrDetails, mergeGroupSha?: string) {
   const gh = deps.github;
-  const pr = yield* port(() => gh.getPr(number));
+  const number = pr.number;
   const [commits, files, rawApprovals, person] = yield* Effect.all([
     port(() => gh.listCommits(number)), port(() => gh.listFiles(number)), port(() => gh.listApprovals(number)),
     Effect.result(port(() => deps.api.person(pr.author_id, number))),
@@ -530,6 +536,7 @@ export interface HygieneResult {
     | "check-event"
     | "merge-pending"
     | "head-changed"
+    | "pr-closed"
     | "rate-limited"
     | "budget-exhausted"
     | "diff-timeout"
@@ -647,7 +654,7 @@ export const handleHygieneEffect = Effect.fnUntraced(function* (event: Normalize
     if (event.kind === "pull_request_review.submitted" && event.review.state.toLowerCase() === "commented") return res;
     const current = yield* port(() => deps.github.getPr(n));
     if (current.state !== undefined && current.state !== "open") return res;
-    return yield* handlePrGate(deps, n, event.kind);
+    return yield* handlePrGate(deps, n, event.kind, current);
   }
   if (event.merge_group) {
     if (event.kind !== "merge_group.checks_requested") return res;
@@ -696,8 +703,15 @@ export const handleHygieneEffect = Effect.fnUntraced(function* (event: Normalize
   return yield* handlePrGate(deps, event.pr.number, event.kind);
 });
 
-const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: number, kind: string) {
-  const { pr, decision, lease } = yield* evaluatePrEffect(deps, "pull_request", number);
+const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: number, kind: string, fetched?: PrDetails) {
+  const current = fetched ?? (yield* port(() => deps.github.getPr(number)));
+  // The event's PR state is from when it was sent. Under throttling events waited long enough for the train to merge
+  // the PR first; evaluating a closed PR has no merge result, so it validated the whole head tree beside the warm
+  // base. On 2026-12-26 7 of 7 sampled full-tree runs were already-merged PRs, and those runs ran hygiene out of memory.
+  if (current.state !== undefined && current.state !== "open") {
+    return { evaluated: [], closed: [], intake: [], skipped: "pr-closed" } satisfies HygieneResult;
+  }
+  const { pr, decision, lease } = yield* evaluateFetchedPrEffect(deps, "pull_request", current);
   const res: HygieneResult = { evaluated: [pr.number], closed: [], intake: [] };
   // The open-PR limit is admission-only. All other holds, including an unreachable lease
   // service, are binding on a queued entry. Never issue a queue success from a PR event.

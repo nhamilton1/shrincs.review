@@ -938,6 +938,31 @@ describe("what the Task API hears about a PR's checks (issues 4539, 16785, 17658
     review: { pr: 5, state: "approved", user_id: 77, commit_id: "b".repeat(40) },
   });
 
+  it("skips a PR merged or closed while its event waited, before any file read or tree validation", async () => {
+    // 2026-12-26: under throttling the train merged PRs before their events ran; validating a closed PR's whole tree
+    // ran hygiene out of memory.
+    for (const state of ["closed", "merged"]) {
+      const { deps, calls } = fake({ pr: { state } });
+      const reads: string[] = [];
+      deps.github.listFiles = async () => { reads.push("files"); return []; };
+      deps.validateTree = async () => { reads.push("tree"); return []; };
+      const r = await handleHygiene(ev("pull_request.synchronize"), deps);
+      expect(r).toEqual({ evaluated: [], closed: [], intake: [], skipped: "pr-closed" });
+      expect(reads).toEqual([]);
+      expect(calls.checks).toEqual([]);
+      expect(calls.labels).toEqual([]);
+    }
+  });
+
+  it("reads the PR once for a review event", async () => {
+    const { deps } = fake();
+    const getPr = deps.github.getPr;
+    let reads = 0;
+    deps.github.getPr = async (n) => { reads++; return getPr(n); };
+    expect((await handleHygiene(review(), deps)).evaluated).toEqual([5]);
+    expect(reads).toBe(1);
+  });
+
   it("posts nothing when the PR read for this run is no longer open", async () => {
     for (const state of ["closed", "merged"]) {
       const { deps, calls } = fake({ pr: { state } });
