@@ -253,9 +253,9 @@ variable "webhook_reserved_concurrency" {
 }
 
 variable "hygiene_reserved_concurrency" {
-  description = "Reserved concurrency of the hygiene Lambda, which is also its cap; -1 = unreserved. Capped at 20 since 2026-12-25: about 85-95% of hygiene's GB-seconds are 200-400 s base-archive loads at 10 GB, and each extra warm instance adds its own loads, so the cost scales with concurrency, not with events (166-188 concurrent runs on 12-17 and 12-24). Hygiene is invoked asynchronously, so throttled events stay in Lambda's queue and are retried for up to 6 hours (backoff up to 5 minutes) and expired ones reach the async-failures queue. A replay of 12-24's flood arrivals put the p99 queue delay at about 200 s with 20 slots, and 0 s at normal volume. Raise it if the failures queue or the gate's latency alarm fires."
+  description = "Reserved concurrency of the hygiene Lambda, which is also its cap; -1 = unreserved. Capped at 20 on 2026-12-25 for cost: most of hygiene's GB-seconds are 200-400 s base-archive loads at 10 GB, and each extra warm instance adds its own loads. Raised to 50 on 2026-12-27 once warm instances stopped dying of Runtime.OutOfMemory (they now reuse their base for 10-20 runs): at 20 slots hygiene ran 1,100-1,750 times an hour against 2,000-3,000 events, its asynchronous events waited 142-160 minutes on average (AsyncEventAge), 600-1,300 an hour expired at the 6-hour limit, and merge-group gates arrived after GitHub's queue had timed them out. 50 leaves 108 of the account's 400 unreserved, above Lambda's floor of 100. Lower it again once the backlog has drained if cost matters more than gate latency."
   type        = number
-  default     = 20
+  default     = 50
   validation {
     condition     = var.hygiene_reserved_concurrency == -1 || var.hygiene_reserved_concurrency >= 10
     error_message = "hygiene_reserved_concurrency must be -1 (unreserved) or at least 10."

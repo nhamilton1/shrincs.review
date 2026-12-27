@@ -27,7 +27,7 @@ describe("Lambda concurrency isolation and account limit math", () => {
     const mbMain = code("modules/mirror-bridge/main.tf");
 
     // A reservation is also a cap, and the gate peaked at 188 concurrent runs: it stays unreserved.
-    expect(variableDefault(gabVars, "hygiene_reserved_concurrency")).toBe("20");
+    expect(variableDefault(gabVars, "hygiene_reserved_concurrency")).toBe("50");
     expect(gabMain).toMatch(/hygiene\s*=\s*\{\s*memory\s*=\s*10240,\s*timeout\s*=\s*600,\s*reserved\s*=\s*var\.hygiene_reserved_concurrency\s*\}/);
 
     const brokerDefault = Number(variableDefault(gabVars, "broker_reserved_concurrency"));
