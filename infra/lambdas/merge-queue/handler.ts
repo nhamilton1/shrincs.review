@@ -22,6 +22,13 @@ export const SCAN_INTERVAL_MS = 5 * 60_000;
 export const MAX_SCAN_PAGES = 20;
 /** Max orphaned open `gate-missing` PRs sent to hygiene per scheduled scan. */
 export const PR_GATE_BACKSTOP_MAX = 100;
+/**
+ * A PR's gate is re-requested only once its last update is older than this: hygiene keeps an asynchronous event for
+ * up to 6 hours (Lambda's default maximum event age; no retries), so before then the original event is waiting, not
+ * lost. With a 5-minute grace, on 2026-12-26 hygiene's events waited about 2.5 h on average, every waiting PR looked
+ * lost, and 53% of hygiene's runs were these re-requests, which lengthened the wait further.
+ */
+export const PR_GATE_BACKSTOP_GRACE_MS = 6 * 3600_000 + 10 * 60_000;
 /** Hard maximum entries GitHub's native merge queue accepts on a branch before `enqueuePullRequest` returns UNPROCESSABLE. */
 export const GITHUB_QUEUE_CAPACITY = 1000;
 /** Stop scan admission after this many consecutive UNPROCESSABLE enqueue responses so a full queue does not burn the REST budget. */
@@ -365,7 +372,7 @@ export class MergeQueue {
         const missingPrGate =
           why === "gate-missing" ||
           (why === "train" && p.gateRuns !== undefined && p.gateRuns.length === 0);
-        if (missingPrGate && (!p.updated_at || now - Date.parse(p.updated_at) >= 5 * 60_000)) {
+        if (missingPrGate && (!p.updated_at || now - Date.parse(p.updated_at) >= PR_GATE_BACKSTOP_GRACE_MS)) {
           missingGate.push(p);
         }
       }
@@ -714,7 +721,7 @@ export class MergeQueue {
 
   private readonly requestMissingPrGate = Effect.fnUntraced({ self: this }, function* (p: PullSummary & { updated_at?: string }, res: MergeQueueResult) {
     if (!this.d.requestPrGate || this.prGatesRequested >= PR_GATE_BACKSTOP_MAX) return;
-    if (p.updated_at && (yield* Clock.currentTimeMillis) - Date.parse(p.updated_at) < 5 * 60_000) return;
+    if (p.updated_at && (yield* Clock.currentTimeMillis) - Date.parse(p.updated_at) < PR_GATE_BACKSTOP_GRACE_MS) return;
     this.prGatesRequested++;
     const requested = yield* Effect.result(Effect.tryPromise({ try: () => this.d.requestPrGate!(p as OpenPull), catch: (e) => e }));
     if (Result.isSuccess(requested)) {

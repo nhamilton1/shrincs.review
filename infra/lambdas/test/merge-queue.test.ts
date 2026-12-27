@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { BudgetExhaustedError, GitHubError, RateLimitedError } from "../lib/github.ts";
 import { isPlatformPath } from "../../../checker/src/pr.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
-import { CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, GITHUB_QUEUE_CAPACITY, MAX_SCAN_CONSECUTIVE_UNPROCESSABLE, MAX_SCAN_PAGES, MERGEABLE_WAITS_MS, MergeQueue, type MergeQueueEvent, PR_GATE_BACKSTOP_MAX, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, isDirectMergeRecordFiles, isTransientMergeQueueError, latestGreenAt, makeHandler, pendingChecks, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
+import { CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, GITHUB_QUEUE_CAPACITY, MAX_SCAN_CONSECUTIVE_UNPROCESSABLE, MAX_SCAN_PAGES, MERGEABLE_WAITS_MS, MergeQueue, type MergeQueueEvent, PR_GATE_BACKSTOP_GRACE_MS, PR_GATE_BACKSTOP_MAX, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, isDirectMergeRecordFiles, isTransientMergeQueueError, latestGreenAt, makeHandler, pendingChecks, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
 import { REQUIRED_ENV, configFromEnv, groupGateEvent, openPullsQuery, queueRemovalHistoryLimit } from "../merge-queue/main.ts";
 import { CheckRunsTruncatedError, type CheckRun, type MergeQueueDeps, type PullDetail, type QueueGroup, type QueueRemoval } from "../merge-queue/ports.ts";
 
@@ -639,9 +639,10 @@ describe("merge-queue", () => {
     expect(configFromEnv(Object.fromEntries(REQUIRED_ENV.map((k) => [k, "x"]))).ignoredChecks).toEqual([]);
   });
 
-  it("recovers open gate-missing PRs in bounded rotating batches after the 5-minute grace period", async () => {
-    const oldTs = "2026-12-12T17:00:00Z";
-    const freshTs = "2026-12-12T17:58:00Z";
+  it("recovers open gate-missing PRs in bounded rotating batches once hygiene's 6-hour event age has passed", async () => {
+    // A PR updated 1 h ago still has its original event waiting in hygiene's queue (2026-12-26: 2.5 h average wait).
+    const oldTs = "2026-12-12T11:00:00Z";
+    const freshTs = "2026-12-12T17:00:00Z";
     const prs = Array.from({ length: 18 }, (_, i) => pr(i + 1, { checks: [] }));
     const requested: number[] = [];
     const { mq, deps } = setup(prs);
@@ -656,7 +657,7 @@ describe("merge-queue", () => {
     };
     const now = Date.parse("2026-12-12T18:00:00Z");
     const r1 = await runAt(mq, now, { time: "2026-12-12T18:00:00Z" });
-    // PR 18 is within the 5-minute grace period; PR 2 failed transiently without aborting the scan.
+    // PR 18 is within the grace period; PR 2 failed transiently without aborting the scan.
     expect(r1.pr_gate_requested).toHaveLength(16);
     expect(r1.pr_gate_requested).not.toContain(18);
     expect(r1.pr_gate_requested).not.toContain(2);
@@ -677,6 +678,7 @@ describe("merge-queue", () => {
   it("caps scan pagination at MAX_SCAN_PAGES, resumes from cursor, and degrades cleanly on secondary rate limit", async () => {
     expect(MAX_SCAN_PAGES).toBe(20);
     expect(PR_GATE_BACKSTOP_MAX).toBe(100);
+    expect(PR_GATE_BACKSTOP_GRACE_MS).toBe(6 * 3600_000 + 10 * 60_000);
     const prs = Array.from({ length: MAX_SCAN_PAGES + 2 }, (_, i) => pr(i + 1));
     let cursor: string | undefined;
     const { mq, deps } = setup(prs, { pageSize: 1, maxApiCalls: 500 });
@@ -1180,11 +1182,11 @@ describe("merge-queue", () => {
   });
 
   it("handOffRecordsToTrain still triggers bounded requestPrGate backstop for train-skipped record PRs with empty gateRuns (#74231, #68966, #97582)", async () => {
-    const oldTs = "2026-12-17T17:00:00Z";
-    const freshTs = "2026-12-17T17:58:00Z";
+    const oldTs = "2026-12-17T11:00:00Z";
+    const freshTs = "2026-12-17T17:00:00Z";
     // PR 1: old record PR with zero shrincs-gate runs -> backstop MUST request gate, while keeping skipped='train'.
     const oldMissing = pr(1, { files: ["graveyard/GRV-068419.md"], checks: [] });
-    // PR 2: fresh (<5 min) record PR with zero shrincs-gate runs -> still within grace period, not requested yet.
+    // PR 2: record PR updated 1 h ago with zero shrincs-gate runs -> its event may still be waiting, not requested yet.
     const freshMissing = pr(2, { files: ["graveyard/GRV-069155.md"], checks: [] });
     // PR 3: old record PR that already has a green shrincs-gate -> not requested.
     const alreadyGated = pr(3, { files: ["graveyard/GRV-068651.md"] });
