@@ -242,6 +242,35 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(g(remote, "rev-parse", "main")).toBe(after);
   });
 
+  it("stops yielding to a queue entry that stays stuck past the yield window", async () => {
+    // 2026-12-26: merge groups without `shrincs-gate` sat in GitHub's queue for about 2 h each and held the train.
+    const base = setup([1, 2]);
+    const startMs = Date.parse("2026-12-15T12:00:00Z");
+    let enqueued = new Date(startMs - 30 * 60_000).toISOString();
+    const layer = makeTrainLayer(
+      cfg("live", { queueStarveMs: 20 * 60_000, queueYieldMs: 15 * 60_000 }),
+      fakeGitHubLayer(() => [pull(1)], { queueEntries: () => 1, enqueuedAt: () => enqueued }),
+    ).pipe(Layer.merge(TestClock.layer()));
+
+    const { held, resumed } = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(startMs);
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const held = yield* t.cycle();
+        // The same entry has now waited 103 minutes, past 20 + 15: it is stuck, so the train pushes again.
+        enqueued = new Date(startMs - 103 * 60_000).toISOString();
+        const resumed = yield* t.cycle();
+        return { held, resumed };
+      }).pipe(Effect.provide(layer)),
+    );
+
+    expect(held.held).toBe("github-queue-entry-waiting-30-min");
+    expect(resumed.held).toBeUndefined();
+    expect(resumed.pushed).toMatchObject({ prs: [1], dryRun: false });
+    expect(g(remote, "rev-parse", "main")).not.toBe(base);
+  });
+
   it("dry-run builds and checks a batch but never pushes", async () => {
     const base = setup([1, 2]);
     const layer = makeTrainLayer(cfg("dry-run"), fakeGitHubLayer(() => [pull(1), pull(2)]));

@@ -53,6 +53,8 @@ export interface TrainConfig {
   readonly holdForQueue?: boolean;
   /** Without `holdForQueue`: yield once the head of GitHub's queue has waited this long (ms; default 20 minutes). */
   readonly queueStarveMs?: number;
+  /** How long the train stays yielded to that entry before treating it as stuck and pushing again (ms; default 15 minutes). */
+  readonly queueYieldMs?: number;
   /** Pause between scan pages (ms). */
   readonly scanPageDelayMs?: number;
   /** Pages of the full open-PR scan read per cycle; the scan resumes from its cursor on the next cycle (default 20). */
@@ -866,9 +868,18 @@ export const layer = Layer.effect(
       const nowMs = yield* Clock.currentTimeMillis;
       const waited = nowMs - since;
       const limit = cfg.queueStarveMs ?? 20 * 60_000;
-      return Number.isFinite(waited) && waited > limit
-        ? `github-queue-entry-waiting-${Math.floor(waited / 60_000)}-min`
-        : undefined;
+      if (!Number.isFinite(waited) || waited <= limit) return undefined;
+      // Yield for one window only. An entry that has not merged while the train stood still is stuck, not starved:
+      // on 2026-12-26 merge groups never received `shrincs-gate`, sat in AWAITING_CHECKS until GitHub timed them out
+      // (about 2 h) and were enqueued again, and the train held for every one of them while 1,052 PRs were eligible.
+      const yieldMs = cfg.queueYieldMs ?? 15 * 60_000;
+      if (waited > limit + yieldMs) {
+        yield* Effect.logWarning("train.queue-hold-expired").pipe(
+          Effect.annotateLogs({ waited_min: Math.floor(waited / 60_000), entries: n }),
+        );
+        return undefined;
+      }
+      return `github-queue-entry-waiting-${Math.floor(waited / 60_000)}-min`;
     });
 
     const pick = (st: TrainInternalState, nowMs: number): Candidate[] => {
