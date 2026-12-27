@@ -25,6 +25,7 @@ import {
   CONFIRM_PUSHED_AFTER_MS,
   createCycleVerdictMemo,
   DEFAULT_GC_TIMEOUT_MS,
+  GEOMETRIC_REPACK_MAX_PACKS,
   INITIAL_FETCH_TIMEOUT_MS,
   PUSH_TIMEOUT_MS,
   selectWaitingRefresh,
@@ -1759,6 +1760,65 @@ describe("Train.cycle (ADR 5098)", () => {
     expect(packsBefore).toBeGreaterThan(2);
     expect(packsAfter).toBeLessThan(packsBefore);
     expect(existsSync(join(mirrorDir, "objects", "info", "commit-graph"))).toBe(true);
+  });
+
+  const gcAfterManyPacks = async (opts: { maxPacks?: number; staleLock?: boolean; badRepack?: boolean }) => {
+    setup([1]);
+    const mirrorDir = join(work, "mirror.git");
+    const packDir = join(mirrorDir, "objects", "pack");
+    const logs: Record<string, unknown>[] = [];
+    const capture = Logger.make(({ message, fiber }) => {
+      const msg = Array.isArray(message) ? message.join(" ") : String(message);
+      logs.push({ msg, ...fiber.getRef(References.CurrentLogAnnotations) });
+    });
+    let open = [pull(1)];
+    const layer = makeTrainLayer(
+      cfg("live", {
+        gcIntervalMs: 6 * 3600_000,
+        midxRepackBatchSize: "0",
+        ...(opts.maxPacks !== undefined ? { geometricRepackMaxPacks: opts.maxPacks } : {}),
+      }),
+      fakeGitHubLayer(() => open),
+    ).pipe(Layer.merge(TestClock.layer()), Layer.merge(Logger.layer([capture])));
+    let packsBefore = 0;
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-16T12:00:00Z"));
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        yield* t.cycle();
+        for (let i = 0; i < 6; i++) {
+          const sha = execFileSync("git", ["-C", mirrorDir, "hash-object", "-w", "--stdin"], { input: `many-${i}\n`, encoding: "utf8" }).trim();
+          execFileSync("git", ["-C", mirrorDir, "pack-objects", "-q", join(packDir, "pack")], { input: `${sha}\n` });
+        }
+        g(mirrorDir, "multi-pack-index", "write");
+        packsBefore = readdirSync(packDir).filter((f) => f.endsWith(".pack")).length;
+        // `git repack` reads repack.writeBitmaps and refuses this value; the multi-pack-index steps do not.
+        if (opts.badRepack) g(mirrorDir, "config", "repack.writeBitmaps", "not-a-bool");
+        if (opts.staleLock) writeFileSync(join(packDir, "multi-pack-index.lock"), "");
+        open = [];
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    const packsAfter = readdirSync(packDir).filter((f) => f.endsWith(".pack")).length;
+    return { logs, packsBefore, packsAfter, failed: logs.filter((l) => l.msg === "train.gc-failed").map((l) => l.step) };
+  };
+
+  it("clears the multi-pack-index.lock a killed repack left behind before the bounded steps (2026-12-26)", async () => {
+    const { failed, packsBefore, packsAfter } = await gcAfterManyPacks({ staleLock: true, badRepack: true });
+    expect(failed).toEqual(["repack"]);
+    expect(packsAfter).toBeLessThan(packsBefore);
+  });
+
+  it("skips the geometric repack above the pack limit and consolidates in bounded steps (2026-12-26)", async () => {
+    const { logs, failed, packsBefore, packsAfter } = await gcAfterManyPacks({ maxPacks: 2, badRepack: true });
+    // The repack would fail on repack.writeBitmaps; skipped, nothing fails.
+    expect(failed).toEqual([]);
+    expect(logs.find((l) => l.msg === "train.gc-repack-skipped")).toMatchObject({ max: 2 });
+    expect(packsBefore).toBeGreaterThan(2);
+    expect(packsAfter).toBeLessThan(packsBefore);
+    expect(GEOMETRIC_REPACK_MAX_PACKS).toBe(200);
   });
 
   it("gives a fetch into an empty mirror the long initial timeout, and later fetches git's default (2026-12-25)", async () => {

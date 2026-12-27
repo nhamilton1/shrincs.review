@@ -55,6 +55,8 @@ export interface TrainConfig {
   readonly queueStarveMs?: number;
   /** How long the train stays yielded to that entry before treating it as stuck and pushing again (ms; default 15 minutes). */
   readonly queueYieldMs?: number;
+  /** Skip the geometric repack above this many packs (default `GEOMETRIC_REPACK_MAX_PACKS`). */
+  readonly geometricRepackMaxPacks?: number;
   /** Pause between scan pages (ms). */
   readonly scanPageDelayMs?: number;
   /** Pages of the full open-PR scan read per cycle; the scan resumes from its cursor on the next cycle (default 20). */
@@ -297,6 +299,12 @@ export const STALE_TEMP_PACK_AGE_MS = 3600_000;
 export const DEFAULT_TEMP_PACK_SWEEP_INTERVAL_MS = 10 * 60_000;
 /** `git multi-pack-index repack --batch-size`: the most pack data one bounded consolidation step rewrites. */
 export const MIDX_REPACK_BATCH_SIZE = "2g";
+/**
+ * Above this many packs the mirror GC skips the geometric `git repack` and consolidates in bounded multi-pack-index
+ * steps only. From 2026-12-26 02:34Z every geometric repack was killed at its 600 s timeout: each GC (every 6 h and
+ * at every restart) stood the train still for ten minutes and achieved nothing.
+ */
+export const GEOMETRIC_REPACK_MAX_PACKS = 200;
 const TEMP_PACK_NAME = /^(tmp_|\.tmp-)/;
 /**
  * Time a fetch into an empty mirror gets: on first start, or after the mirror repair recreated it. That fetch downloads
@@ -1481,17 +1489,28 @@ export const layer = Layer.effect(
       const gcStart = yield* Clock.currentTimeMillis;
       // Free the space first: a repack writes a new pack before it deletes the old ones.
       yield* sweepTempPacks(true);
-      const repacked = yield* git
-        .run(["repack", "-q", "-d", "-l", "--geometric=2", "--write-midx", "--write-bitmap-index"], { timeoutMs })
-        .pipe(
-          Effect.as(true),
-          Effect.catchTag("TrainGit.CommandError", (e) =>
-            Effect.logWarning("train.gc-failed").pipe(
-              Effect.annotateLogs({ step: "repack", error: e.message.slice(0, 200) }),
-              Effect.as(false),
+      const packDir = join(cfg.mirrorDir, "objects", "pack");
+      const packs = yield* Effect.sync(() => {
+        try {
+          return readdirSync(packDir).filter((n) => n.endsWith(".pack")).length;
+        } catch {
+          return 0;
+        }
+      });
+      const maxPacks = cfg.geometricRepackMaxPacks ?? GEOMETRIC_REPACK_MAX_PACKS;
+      const repacked = packs > maxPacks
+        ? yield* Effect.logInfo("train.gc-repack-skipped").pipe(Effect.annotateLogs({ packs, max: maxPacks }), Effect.as(false))
+        : yield* git
+          .run(["repack", "-q", "-d", "-l", "--geometric=2", "--write-midx", "--write-bitmap-index"], { timeoutMs })
+          .pipe(
+            Effect.as(true),
+            Effect.catchTag("TrainGit.CommandError", (e) =>
+              Effect.logWarning("train.gc-failed").pipe(
+                Effect.annotateLogs({ step: "repack", error: e.message.slice(0, 200) }),
+                Effect.as(false),
+              ),
             ),
-          ),
-        );
+          );
       // A failed repack must not also stop the indexes below: without them every ancestry check and merge on a mirror of
       // many packs takes most of a second, and the mirror only gets worse (2026-12-21: 1,549 packs, 41 GiB, no
       // commit-graph, ~0.9 s per `merge-base --is-ancestor`, about six minutes of each batch build).
@@ -1515,6 +1534,10 @@ export const layer = Layer.effect(
           ),
         );
       } else {
+        // A repack killed by its timeout leaves its multi-pack-index.lock behind, and every later multi-pack-index step
+        // then fails with "File exists" (each GC from 2026-12-26 08:35Z). Git commands on the mirror run one at a time
+        // in this process, so a lock here belongs to a dead process.
+        yield* Effect.sync(() => rmSync(join(packDir, "multi-pack-index.lock"), { force: true }));
         const indexed = yield* git.run(["multi-pack-index", "write"], { timeoutMs }).pipe(
           Effect.as(true),
           Effect.catchTag("TrainGit.CommandError", (e) =>
