@@ -243,6 +243,100 @@ resource "aws_cloudtrail" "management" {
   depends_on = [aws_s3_bucket_policy.trail, aws_s3_bucket_object_lock_configuration.trail]
 }
 
+# ---------------------------------------------------------------- Bedrock model invocation logging, metadata only
+# CloudTrail records Converse/InvokeModel callers and models but not token counts. Invocation logs add per-request
+# input/output token counts and the caller's identity ARN, for a per-caller cost audit. Prompts and responses must
+# never be stored: every *_data_delivery_enabled switch the provider supports is set explicitly to false, because the
+# API turns text, image and embedding delivery ON when a switch is omitted from a new configuration.
+# After apply, verify with `aws bedrock get-model-invocation-logging-configuration` that every delivery switch,
+# including audioDataDeliveryEnabled, is false.
+
+locals {
+  bedrock_logs_bucket_name = "shrincs-review-bedrock-logs-${var.account_id}"
+  bedrock_logs_prefix      = "invocations"
+}
+
+resource "aws_s3_bucket" "bedrock_logs" {
+  bucket = local.bedrock_logs_bucket_name
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "bedrock_logs" {
+  bucket = aws_s3_bucket.bedrock_logs.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "bedrock_logs" {
+  bucket                  = aws_s3_bucket.bedrock_logs.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_policy" "bedrock_logs" {
+  bucket = aws_s3_bucket.bedrock_logs.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "TlsOnly"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource  = [aws_s3_bucket.bedrock_logs.arn, "${aws_s3_bucket.bedrock_logs.arn}/*"]
+        Condition = { Bool = { "aws:SecureTransport" = "false" } }
+      },
+      {
+        Sid       = "BedrockInvocationLogsWrite"
+        Effect    = "Allow"
+        Principal = { Service = "bedrock.amazonaws.com" }
+        Action    = "s3:PutObject"
+        Resource  = "${aws_s3_bucket.bedrock_logs.arn}/${local.bedrock_logs_prefix}/AWSLogs/${var.account_id}/BedrockModelInvocationLogs/*"
+        Condition = {
+          StringEquals = { "aws:SourceAccount" = var.account_id }
+          ArnLike      = { "aws:SourceArn" = "arn:aws:bedrock:${var.region}:${var.account_id}:*" }
+        }
+      }
+    ]
+  })
+  depends_on = [aws_s3_bucket_public_access_block.bedrock_logs]
+}
+
+resource "aws_s3_bucket_lifecycle_configuration" "bedrock_logs" {
+  bucket = aws_s3_bucket.bedrock_logs.id
+  rule {
+    id     = "expire-365d"
+    status = "Enabled"
+    filter {}
+    expiration {
+      days = 365
+    }
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
+    }
+  }
+}
+
+resource "aws_bedrock_model_invocation_logging_configuration" "this" {
+  logging_config {
+    text_data_delivery_enabled      = false
+    image_data_delivery_enabled     = false
+    embedding_data_delivery_enabled = false
+    video_data_delivery_enabled     = false
+    # hashicorp/aws 6.75.0 has no audio_data_delivery_enabled. The API defaults audio to disabled when a configuration
+    # is created and keeps the existing value on update, so the operator checks audioDataDeliveryEnabled is false after apply.
+    s3_config {
+      bucket_name = aws_s3_bucket.bedrock_logs.id
+      key_prefix  = local.bedrock_logs_prefix
+    }
+  }
+  depends_on = [aws_s3_bucket_policy.bedrock_logs, aws_s3_bucket_server_side_encryption_configuration.bedrock_logs]
+}
+
 # ---------------------------------------------------------------- monthly budget alerts (03 §2.3 H)
 # ALERTS ONLY (owner decision, ADR 5080): this budget has no aws_budgets_budget_action. The website must never
 # go down for budget reasons; the only budget-driven action is the runner-fleet hard ceiling, which denies

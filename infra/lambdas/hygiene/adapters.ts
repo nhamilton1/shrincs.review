@@ -32,6 +32,7 @@ import {
 import { err, type Issue } from "../../../checker/src/issues.ts";
 import type { GovernanceRoster, Tier } from "../../../checker/src/model.ts";
 import type { CommitInput, PrFile } from "../../../checker/src/pr.ts";
+import { makeLogger, type Logger } from "../lib/env.ts";
 import { BudgetExhaustedError, GitHubClient, GitHubError, RateLimitedError, effectivePrAuthor, type Download, type GhPull } from "../lib/github.ts";
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
 import { HttpAttemptTimeout, retryDelay, runHttpClient } from "../lib/http-attempt.ts";
@@ -199,6 +200,10 @@ export class StepTimes {
   noted(key: string): string | undefined {
     const values = this.notes.get(key);
     return values && values.length > 0 ? values.join(",") : undefined;
+  }
+  /** Milliseconds (or count) recorded for `step` so far, unrounded; 0 when none. */
+  stepMs(step: string): number {
+    return this.ms[step] ?? 0;
   }
   report(): Record<string, number> {
     const out: Record<string, number> = {};
@@ -933,8 +938,14 @@ export class BaseArchiveCache {
   private writeQueue: Promise<void> = Promise.resolve();
   private closed = false;
 
-  /** `collectGarbage` runs a full collection and returns whether it could. */
-  constructor(private readonly collectGarbage: () => boolean = fullGarbageCollection) {}
+  /**
+   * `collectGarbage` runs a full collection and returns whether it could. `log` gets the `hygiene.base-reload-*`
+   * progress lines (same JSON lines and `fn` as `hygiene.done`).
+   */
+  constructor(
+    private readonly collectGarbage: () => boolean = fullGarbageCollection,
+    private readonly log: Logger = makeLogger({ fn: "hygiene" }),
+  ) {}
 
   /** The cached base checkout SHA, when one is loaded. */
   get sha(): string | undefined {
@@ -967,12 +978,21 @@ export class BaseArchiveCache {
     return index.linkTypesKey === linkTypesKey(policy) && index.followUpPolicyKey === followUpPolicyKeyFor(policy);
   }
 
-  private ensurePrepared(entry: BaseArchiveEntry, opts: BaseArchiveLoadOptions): void {
-    if (!opts.policy) return;
-    if (!entry.snapshot) entry.snapshot = buildRepoSnapshot(entry.checkout.root, entry.checkout, opts.records);
+  /**
+   * Builds the snapshot and index the entry lacks. On a full reload this is most of the time: a median of about 286 s
+   * of `full-reload:cold` (2026-12-28), recorded as the `base_snapshot` and `base_index` steps when `times` is given.
+   */
+  private ensurePrepared(entry: BaseArchiveEntry, opts: BaseArchiveLoadOptions, times?: StepTimes): void {
+    const policy = opts.policy;
+    if (!policy) return;
+    if (!entry.snapshot) {
+      const build = () => buildRepoSnapshot(entry.checkout.root, entry.checkout, opts.records);
+      entry.snapshot = times ? times.timeSync("base_snapshot", build) : build();
+    }
     const snapshot = entry.snapshot;
-    if (!entry.baseIndex || !this.matchesPolicy(entry.baseIndex, opts.policy)) {
-      entry.baseIndex = buildBaseValidationIndex(snapshot.repo, opts.policy);
+    if (!entry.baseIndex || !this.matchesPolicy(entry.baseIndex, policy)) {
+      const build = () => buildBaseValidationIndex(snapshot.repo, policy);
+      entry.baseIndex = times ? times.timeSync("base_index", build) : build();
     }
   }
 
@@ -1023,14 +1043,14 @@ export class BaseArchiveCache {
       // No local may keep the old entry past the full-reload drop below, or it stays reachable while the new base
       // is built (two full trees again).
       if (this.entry?.sha === sha) {
-        if (opts.policy) this.ensurePrepared(this.entry, opts);
+        if (opts.policy) this.ensurePrepared(this.entry, opts, times);
         times?.note("advance_outcome", "hit");
         return this.view(this.entry);
       }
       let previous = this.entry;
       let reloadReason = !previous ? "cold" : !previous.checkout.source ? "spilled" : !gh ? "no-client" : "unknown";
       if (gh && previous && previous.checkout.source) {
-        if (opts.policy) this.ensurePrepared(previous, opts);
+        if (opts.policy) this.ensurePrepared(previous, opts, times);
         const advanced = await Effect.runPromise(advanceBaseCheckoutEffect(gh, previous.sha, previous.checkout, sha, {
           shouldKeepPath: shouldKeepValidationPath,
           isRateLimitError: isGitHubRateLimitError,
@@ -1094,7 +1114,7 @@ export class BaseArchiveCache {
           }
           if (!this.closed) {
             const nextEntry: BaseArchiveEntry = { sha, checkout: advanced.checkout, snapshot: nextSnapshot, baseIndex: nextIndex };
-            if (opts.policy) this.ensurePrepared(nextEntry, opts);
+            if (opts.policy) this.ensurePrepared(nextEntry, opts, times);
             this.entry = nextEntry;
             return this.view(nextEntry);
           }
@@ -1124,7 +1144,32 @@ export class BaseArchiveCache {
       checkout.seal();
       const entry: BaseArchiveEntry = { sha, checkout };
       try {
-        if (opts.policy) this.ensurePrepared(entry, opts);
+        if (opts.policy) {
+          // A 600 s timeout never reaches `hygiene.done`, so this line is the only record of how the reload got here.
+          // It is written synchronously before the build blocks the event loop. Numbers and short notes only.
+          const reloadOutcome = `full-reload:${reloadReason}`;
+          const before = times ? { snapshot: times.stepMs("base_snapshot"), index: times.stepMs("base_index") } : undefined;
+          this.progress("hygiene.base-reload-prepare", () => ({
+            base_sha: sha,
+            advance_outcome: reloadOutcome,
+            reload_reason: reloadReason,
+            ...(times ? baseReloadProgress(times) : {}),
+            rss_mb: Math.round(process.memoryUsage.rss() / 2 ** 20),
+          }));
+          this.ensurePrepared(entry, opts, times);
+          this.progress("hygiene.base-reload-prepared", () => ({
+            base_sha: sha,
+            advance_outcome: reloadOutcome,
+            ...(times && before
+              ? {
+                  base_snapshot_ms: Math.round(times.stepMs("base_snapshot") - before.snapshot),
+                  base_index_ms: Math.round(times.stepMs("base_index") - before.index),
+                  elapsed_ms: times.report().total,
+                }
+              : {}),
+            rss_mb: Math.round(process.memoryUsage.rss() / 2 ** 20),
+          }));
+        }
       } catch (e) {
         rmSync(checkout.root, { recursive: true, force: true });
         throw e;
@@ -1136,6 +1181,15 @@ export class BaseArchiveCache {
       this.entry = entry;
       return this.view(entry);
     });
+  }
+
+  /** Writes a progress line; a logging failure never changes the load. */
+  private progress(msg: string, fields: () => Record<string, unknown>): void {
+    try {
+      this.log.info(msg, fields());
+    } catch {
+      // Diagnostics only.
+    }
   }
 
   /**
@@ -1170,6 +1224,24 @@ export class BaseArchiveCache {
     if (this.entry) rmSync(this.entry.checkout.root, { recursive: true, force: true });
     this.entry = undefined;
   }
+}
+
+/** Steps of the base download that `hygiene.base-reload-prepare` reports (ms). */
+const BASE_RELOAD_STEPS = ["archive", "extract", "extract_shared", "archive_shared_wait", "archive_shared_put"] as const;
+/** Shared-archive counters that `hygiene.base-reload-prepare` reports, by their `archive_shared_` suffix. */
+const BASE_RELOAD_SHARED = ["hit", "miss", "claimed", "waited", "wait_timeout"] as const;
+
+/** Elapsed time, download step times and shared-archive path of this invocation so far: numbers only. */
+function baseReloadProgress(times: StepTimes): Record<string, unknown> {
+  const report = times.report();
+  const stepMs: Record<string, number> = {};
+  for (const step of BASE_RELOAD_STEPS) if (report[step] !== undefined) stepMs[step] = report[step];
+  const shared: Record<string, number> = {};
+  for (const key of BASE_RELOAD_SHARED) {
+    const n = report[`archive_shared_${key}`];
+    if (n !== undefined) shared[key] = n;
+  }
+  return { elapsed_ms: report.total, step_ms: stepMs, shared_archive: shared };
 }
 
 /** `advance_outcome` for the `hygiene.done` line: `identical`, `advanced:hops=N` or `behind-ephemeral:hops=N`. */

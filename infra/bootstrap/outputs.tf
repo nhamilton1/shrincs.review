@@ -10,6 +10,10 @@ output "trail_bucket" {
   value = aws_s3_bucket.trail.bucket
 }
 
+output "bedrock_logs_bucket" {
+  value = aws_s3_bucket.bedrock_logs.bucket
+}
+
 output "admin_box_phase1_policy_arn" {
   value = aws_iam_policy.admin_box_phase1.arn
 }

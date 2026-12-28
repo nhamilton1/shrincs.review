@@ -222,6 +222,12 @@ describe("s3SharedArchives", () => {
     expect(await Effect.runPromise(archives.claim(BASE))).toBe(true);
     expect(await Effect.runPromise(archives.claim(BASE))).toBe(false);
     expect([...objects.keys()].filter((k) => k.startsWith(`archives/${BASE}.tar.gz.claim-`))).toHaveLength(1);
+    // The empty claim body carries its length: without it the SDK sends no content-length header and warns "Stream of
+    // unknown length" on every claim, which was misread as the archive upload during timeout triage (2026-12-28).
+    const claimCall = store.putIfAbsentEffect.mock.calls[1]!;
+    expect(claimCall[1]).toMatch(new RegExp(`^archives/${BASE}\\.tar\\.gz\\.claim-\\d+$`));
+    expect(claimCall[2]).toBe("");
+    expect(claimCall[3]).toEqual({ contentType: "text/plain", contentLength: 0 });
     writeFileSync(file, "something else");
     expect(await Effect.runPromise(archives.put(BASE, file))).toBe("present");
     expect(objects.get(`archives/${BASE}.tar.gz`)).toEqual(src);

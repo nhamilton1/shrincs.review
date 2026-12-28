@@ -1013,3 +1013,42 @@ resource "aws_cloudwatch_metric_alarm" "hygiene_duration" {
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
 }
+
+# Hygiene is invoked asynchronously: Lambda queues the event and drops it after 6 h. A growing queue (the 12-26
+# spiral) shows up first as AsyncEventAge. Normal maximum is <= 263 s, so 10 min for two straight five-minute
+# periods means the backlog is building, hours before events start to drop.
+resource "aws_cloudwatch_metric_alarm" "hygiene_async_event_age" {
+  count               = var.hygiene_function_name == null || var.hygiene_function_name == "" ? 0 : 1
+  alarm_name          = "${var.name_prefix}-hygiene-async-event-age"
+  alarm_description   = "hygiene maximum AsyncEventAge >= 10 min for 2 of 2 five-minute periods: async backlog is building (events drop at 6 h)."
+  namespace           = "AWS/Lambda"
+  metric_name         = "AsyncEventAge"
+  dimensions          = { FunctionName = var.hygiene_function_name }
+  statistic           = "Maximum"
+  period              = 300
+  evaluation_periods  = 2
+  datapoints_to_alarm = 2
+  threshold           = 600000
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
+# The visible-messages DLQ alarm (sqs_dlq, >= 1) stays in ALARM once anything lands and the queue isn't drained,
+# so it can't signal new drops. Alarm on the hourly inflow instead: about 10/h is the steady trickle; the 12-26
+# spiral peaked at 1,679/h.
+resource "aws_cloudwatch_metric_alarm" "hygiene_dlq_inflow" {
+  count               = var.hygiene_dlq_name == null || var.hygiene_dlq_name == "" ? 0 : 1
+  alarm_name          = "${var.name_prefix}-hygiene-dlq-inflow"
+  alarm_description   = "hygiene async-failure DLQ received >= 60 messages in an hour (steady trickle is about 10/h)."
+  namespace           = "AWS/SQS"
+  metric_name         = "NumberOfMessagesSent"
+  dimensions          = { QueueName = var.hygiene_dlq_name }
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 1
+  threshold           = 60
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}

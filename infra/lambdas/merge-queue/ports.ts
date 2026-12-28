@@ -133,6 +133,18 @@ export interface ScanCursorState {
   cycle: number;
 }
 
+/** One missing-gate request history for a PR head, keyed `${pr}:${head_sha}` in the backoff map (epoch ms). */
+export interface PrGateBackoffEntry {
+  /** When the scan first asked hygiene for this PR head. */
+  first: number;
+  /** When the scan last asked hygiene for this PR head. */
+  last: number;
+  /** How many times the scan has asked hygiene for this PR head. */
+  count: number;
+}
+
+export type PrGateBackoffState = Record<string, PrGateBackoffEntry>;
+
 export interface MergeQueueDeps {
   config: MergeQueueConfig;
   github: MergeQueueGithubPort;
@@ -155,6 +167,14 @@ export interface MergeQueueDeps {
     cycle?: number;
     load?(): Promise<ScanCursorState | undefined>;
     save?(state: ScanCursorState): Promise<void>;
+  };
+  /**
+   * Persisted history of the scan's missing-gate requests per PR head, so a head that hygiene cannot finish is not
+   * asked again every scan. Absent, unreadable or corrupt: an empty map, which only means more requests.
+   */
+  prGateBackoff?: {
+    load(): Promise<PrGateBackoffState | undefined>;
+    save(state: PrGateBackoffState): Promise<void>;
   };
   /** Optional hook invoked when `runEffect` catches a `RateLimitedError` so callers can arm core deferral windows. */
   onRateLimited?(error: { waitMs: number; exhaustedResource?: string }): void;

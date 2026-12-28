@@ -48,11 +48,13 @@ export function s3SharedArchives(store: Store, bucket: string, wait = { waitMs: 
   return {
     ...wait,
     // A small object put with If-None-Match, like the copies (the bucket refuses any other put), in a two-minute window:
-    // claims cannot be deleted or replaced, so a stale one only lasts until the window turns.
+    // claims cannot be deleted or replaced, so a stale one only lasts until the window turns. The length is given: the SDK
+    // sends no content-length for an empty string body, and S3's SDK middleware then logs "Are you using a Stream of
+    // unknown length as the Body of a PutObject request?" on every claim, which was misread as the archive upload.
     claim: (sha) =>
       Effect.gen(function* () {
         const window = Math.floor((yield* Clock.currentTimeMillis) / CLAIM_WINDOW_MS);
-        return yield* store.putIfAbsentEffect(bucket, `${sharedArchiveKey(sha)}.claim-${window}`, "", { contentType: "text/plain" });
+        return yield* store.putIfAbsentEffect(bucket, `${sharedArchiveKey(sha)}.claim-${window}`, "", { contentType: "text/plain", contentLength: 0 });
       }),
     get: (sha) =>
       Effect.suspend(() => store.getStreamEffect(bucket, sharedArchiveKey(sha))).pipe(Effect.map((o) => o?.body)),

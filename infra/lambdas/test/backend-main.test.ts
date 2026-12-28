@@ -15,7 +15,7 @@ import { FakeCompute, FakeInvoker, FakeKmsSigner, MemoryObjectStore, MemoryQueue
 import { makeDispatcherHandler } from "../dispatcher/main.ts";
 import { makeCollectorHandler } from "../result-collector/main.ts";
 import { makeReaperHandler } from "../reaper/main.ts";
-import { makeMergeQueueHandler, makeMergeQueueHandlerEffect, SCAN_CURSOR_KEY } from "../merge-queue/main.ts";
+import { makeMergeQueueHandler, makeMergeQueueHandlerEffect, PR_GATE_BACKOFF_KEY, SCAN_CURSOR_KEY } from "../merge-queue/main.ts";
 import type { MergeQueueEvent } from "../merge-queue/handler.ts";
 import { makeReconcilerHandler } from "../reconciler/main.ts";
 import { brokerFromEnv } from "../broker/main.ts";
@@ -514,6 +514,39 @@ describe("merge-queue main", () => {
     await h2({ source: "aws.events", time: "2026-12-12T12:05:00Z" });
     expect(seenAfter).toEqual(["c-saved", null]);
     expect(JSON.parse((await store.get("audit-bucket", SCAN_CURSOR_KEY))!.toString("utf8"))).toEqual({ cycle: 5 });
+  });
+
+  it("persists the missing-gate backoff next to the scan cursor, and a corrupt file means ask again", async () => {
+    const store = new MemoryObjectStore();
+    const pull = { number: 7, id: "PR_7", isDraft: false, baseRefName: "main", headRefName: "t/x", headRefOid: SHA, mergeable: "MERGEABLE", updatedAt: "2026-12-28T00:00:00Z",
+      labels: { nodes: [] }, mergeQueueEntry: null, timelineItems: { nodes: [] },
+      commits: { nodes: [{ commit: { oid: SHA, checkSuites: { pageInfo: { hasNextPage: false }, nodes: [] } } }] } };
+    const f = fakeFetch(
+      gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () => new Response("platform: ['rust-api/**']")),
+      gh("POST", "/graphql", (r) => {
+        const { query } = JSON.parse(r.body);
+        if (query.includes("mergeQueue(branch:")) return jsonResponse({ data: { repository: { mergeQueue: { entries: { nodes: [] } } } } });
+        return jsonResponse({ data: { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [pull] } } } });
+      }),
+    );
+    const invoker = new FakeInvoker({ "broker-merge": brokerToken });
+    const warns: string[] = [];
+    const logger = { ...silentLogger, warn: (m: string) => void warns.push(m) };
+    const t0 = Date.parse("2026-12-28T12:00:00Z");
+    const h = mergeQueueAt({ ...base, BROKER_FUNCTION_NAME: "broker-merge", GITHUB_API_BASE: GH, QUEUE_CI_BUCKET: "audit-bucket", HYGIENE_FUNCTION_NAME: "hygiene-fn" },
+      { invoker, store, fetch: f, sleep: async () => {}, logger }, t0);
+    const asked = () => invoker.calls.filter((c) => c.name === "hygiene-fn").length;
+    expect(await h({ source: "aws.events" })).toMatchObject({ pr_gate_requested: [7] });
+    const saved = JSON.parse((await store.get("audit-bucket", PR_GATE_BACKOFF_KEY))!.toString("utf8"));
+    expect(PR_GATE_BACKOFF_KEY).toBe("merge-queue/pr-gate-backoff.json");
+    expect(saved).toEqual({ [`7:${SHA}`]: { first: t0, last: t0, count: 1 } });
+    h.clock.now = t0 + 5 * 60_000;
+    expect(await h({ source: "aws.events" })).toMatchObject({ pr_gate_backoff: [7] });
+    expect(asked()).toBe(1);
+    await store.put("audit-bucket", PR_GATE_BACKOFF_KEY, "not json{");
+    expect(await h({ source: "aws.events" })).toMatchObject({ pr_gate_requested: [7] });
+    expect(asked()).toBe(2);
+    expect(warns).toEqual(["merge-queue.pr-gate-backoff-load-failed"]);
   });
 
   it("fetches maxQueueRemovals * 3 removals in getQueueHistory and enforces the cumulative cap of 15 (#58384)", async () => {

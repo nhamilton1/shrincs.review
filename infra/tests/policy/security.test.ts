@@ -582,3 +582,46 @@ describe("Wave 1 infra, edge, observability, mirror-bridge, and release installe
     expect(prodVars).toMatch(/variable "enable_waf"[\s\S]*?default\s*=\s*true\b/);
   });
 });
+
+describe("Bedrock model invocation logging stores metadata only (bootstrap)", () => {
+  const boot = tf.find((t) => t.path === "bootstrap/main.tf")?.code ?? "";
+  // Every delivery switch in the pinned provider (hashicorp/aws 6.75.0). Text, image and embedding default to ON when
+  // omitted, so each one must be written out as false: an omitted switch would log full prompts. The API's audio switch
+  // is not in 6.75.0 (it defaults to off on create); add it here as soon as the provider pin gains it.
+  const SWITCHES = ["text", "image", "embedding", "video"].map((k) => `${k}_data_delivery_enabled`);
+
+  it("sets every *_data_delivery_enabled switch explicitly to false and never to true", () => {
+    const cfgs = resources(boot, "aws_bedrock_model_invocation_logging_configuration");
+    expect(cfgs.length).toBe(1);
+    const body = cfgs[0]?.body ?? "";
+    for (const s of SWITCHES) expect(body, s).toMatch(new RegExp(`\\b${s}\\s*=\\s*false\\b`));
+    const seen = [...body.matchAll(/\b(\w+_data_delivery_enabled)\s*=\s*(\S+)/g)];
+    expect(seen.map((m) => m[1]).sort()).toEqual([...SWITCHES].sort());
+    for (const m of seen) expect(m[2], m[1]).toBe("false");
+    expect(body).not.toMatch(/cloudwatch_config|large_data_delivery/);
+    expect(body).toMatch(/s3_config\s*\{[^}]*bucket_name\s*=\s*aws_s3_bucket\.bedrock_logs\.id[^}]*key_prefix\s*=\s*local\.bedrock_logs_prefix/);
+    expect(body).toMatch(/depends_on\s*=\s*\[[^\]]*aws_s3_bucket_policy\.bedrock_logs\b/);
+  });
+
+  it("the log bucket blocks public access, encrypts, expires and admits only this account's Bedrock writes", () => {
+    const pab = resources(boot, "aws_s3_bucket_public_access_block").find((r) => r.name === "bedrock_logs")?.body ?? "";
+    expect(pab).toMatch(/bucket\s*=\s*aws_s3_bucket\.bedrock_logs\.id/);
+    for (const k of ["block_public_acls", "block_public_policy", "ignore_public_acls", "restrict_public_buckets"]) {
+      expect(pab, k).toMatch(new RegExp(`${k}\\s*=\\s*true`));
+    }
+    const sse = resources(boot, "aws_s3_bucket_server_side_encryption_configuration").find((r) => r.name === "bedrock_logs")?.body ?? "";
+    expect(sse).toMatch(/sse_algorithm\s*=\s*"AES256"/);
+    const lc = resources(boot, "aws_s3_bucket_lifecycle_configuration").find((r) => r.name === "bedrock_logs")?.body ?? "";
+    expect(lc).toMatch(/expiration\s*\{\s*days\s*=\s*365\s*\}/);
+    expect(lc).toMatch(/abort_incomplete_multipart_upload/);
+    const pol = resources(boot, "aws_s3_bucket_policy").find((r) => r.name === "bedrock_logs")?.body ?? "";
+    expect(pol).toMatch(/"aws:SecureTransport"\s*=\s*"false"/);
+    expect(pol).toMatch(/Principal\s*=\s*\{\s*Service\s*=\s*"bedrock\.amazonaws\.com"\s*\}/);
+    expect(pol).toMatch(/Action\s*=\s*"s3:PutObject"/);
+    expect(pol).toMatch(/Resource\s*=\s*"\$\{aws_s3_bucket\.bedrock_logs\.arn\}\/\$\{local\.bedrock_logs_prefix\}\/AWSLogs\/\$\{var\.account_id\}\/BedrockModelInvocationLogs\/\*"/);
+    expect(pol).toMatch(/StringEquals\s*=\s*\{\s*"aws:SourceAccount"\s*=\s*var\.account_id\s*\}/);
+    expect(pol).toMatch(/ArnLike\s*=\s*\{\s*"aws:SourceArn"\s*=\s*"arn:aws:bedrock:\$\{var\.region\}:\$\{var\.account_id\}:\*"\s*\}/);
+    expect([...pol.matchAll(/Effect\s*=\s*"Allow"/g)].length).toBe(1);
+    expect(tf.find((t) => t.path === "bootstrap/outputs.tf")?.code ?? "").toMatch(/output\s+"bedrock_logs_bucket"/);
+  });
+});

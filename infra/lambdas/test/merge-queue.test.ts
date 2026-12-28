@@ -8,9 +8,9 @@ import { StaticTokenSource } from "../lib/broker-client.ts";
 import type { FetchLike } from "../lib/ports.ts";
 import { isPlatformPath } from "../../../checker/src/pr.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
-import { AMBIGUOUS_TRAIN_GATE_PROBE_MAX, CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, GITHUB_QUEUE_CAPACITY, MAX_SCAN_CONSECUTIVE_UNPROCESSABLE, MAX_SCAN_PAGES, MERGEABLE_WAITS_MS, MergeQueue, type MergeQueueEvent, PR_GATE_BACKSTOP_GRACE_MS, PR_GATE_BACKSTOP_MAX, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, isDirectMergeRecordFiles, isTransientMergeQueueError, latestGreenAt, makeHandler, pendingChecks, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
+import { AMBIGUOUS_TRAIN_GATE_PROBE_MAX, CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, GITHUB_QUEUE_CAPACITY, MAX_SCAN_CONSECUTIVE_UNPROCESSABLE, MAX_SCAN_PAGES, MERGEABLE_WAITS_MS, MergeQueue, type MergeQueueEvent, PR_GATE_BACKSTOP_GRACE_MS, PR_GATE_BACKSTOP_MAX, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, isDirectMergeRecordFiles, isTransientMergeQueueError, latestGreenAt, makeHandler, pendingChecks, prGateBackoffWindowMs, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
 import { REQUIRED_ENV, configFromEnv, githubPort, groupGateEvent, openPullsQuery, queueRemovalHistoryLimit } from "../merge-queue/main.ts";
-import { CheckRunsTruncatedError, type CheckRun, type MergeQueueDeps, type PullDetail, type QueueGroup, type QueueRemoval } from "../merge-queue/ports.ts";
+import { CheckRunsTruncatedError, type CheckRun, type MergeQueueDeps, type PrGateBackoffState, type PullDetail, type QueueGroup, type QueueRemoval } from "../merge-queue/ports.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
 const sha = (n: number) => String(n).padStart(40, "0");
@@ -675,6 +675,149 @@ describe("merge-queue", () => {
     expect(r2.pr_gate_requested?.length).toBeGreaterThan(0);
     expect(r2.pr_gate_requested?.length).toBeLessThanOrEqual(PR_GATE_BACKSTOP_MAX);
     expect(r2.pr_gate_requested).not.toContain(18);
+  });
+
+  describe("missing-gate backoff per PR head (2026-12-28: 9 PRs asked 24-25 times each in 3 h)", () => {
+    const oldTs = "2026-12-28T00:00:00Z";
+    const t0 = Date.parse("2026-12-28T12:00:00Z");
+    const min = 60_000;
+
+    function backoffSetup(prs: FakePr[], over: Partial<MergeQueueDeps["config"]> = {}) {
+      const s = setup(prs, { pageSize: 50, ...over });
+      const origList = s.deps.github.listOpenPulls.bind(s.deps.github);
+      s.deps.github.listOpenPulls = async (q) => {
+        const r = await origList(q);
+        return { ...r, pulls: r.pulls.map((p) => ({ ...p, updated_at: oldTs })) };
+      };
+      const requested: number[] = [];
+      s.deps.requestPrGate = async (p) => void requested.push(p.number);
+      let state: PrGateBackoffState | undefined;
+      const saves: PrGateBackoffState[] = [];
+      const store = {
+        load: async () => (state ? structuredClone(state) : undefined),
+        save: async (m: PrGateBackoffState) => {
+          state = structuredClone(m);
+          saves.push(state);
+        },
+      };
+      s.deps.prGateBackoff = store;
+      const logs: [string, Record<string, unknown> | undefined][] = [];
+      s.deps.log = (m, d) => void logs.push([m, d]);
+      return { ...s, requested, store, saves, logs, state: () => state, setState: (m: PrGateBackoffState | undefined) => { state = m; } };
+    }
+
+    it("asks once, then holds the same head back with a window that doubles up to 6 h", async () => {
+      expect([1, 2, 3, 4, 5, 6, 20].map(prGateBackoffWindowMs)).toEqual([15, 30, 60, 120, 240, 360, 360].map((m) => m * min));
+      const s = backoffSetup([pr(1, { checks: [] })]);
+      const r1 = await runAt(s.mq, t0);
+      expect(r1.pr_gate_requested).toEqual([1]);
+      expect(s.state()).toEqual({ [`1:${sha(1)}`]: { first: t0, last: t0, count: 1 } });
+      // The next scan, 5 minutes later, finds the gate still missing: held back, logged, no request.
+      const r2 = await runAt(s.mq, t0 + 5 * min);
+      expect(r2.pr_gate_requested).toBeUndefined();
+      expect(r2.pr_gate_backoff).toEqual([1]);
+      expect(r2.skipped[1]).toBe("gate-missing");
+      expect(s.logs).toContainEqual(["merge-queue.pr-gate-backoff", { pr: 1, head_sha: sha(1), count: 1, next_at: new Date(t0 + 15 * min).toISOString() }]);
+      expect(s.requested).toEqual([1]);
+      // Nothing changed, so nothing was saved.
+      expect(s.saves).toHaveLength(1);
+      // After 15 minutes it is asked again, and the window doubles to 30.
+      expect((await runAt(s.mq, t0 + 15 * min)).pr_gate_requested).toEqual([1]);
+      expect(s.state()![`1:${sha(1)}`]).toEqual({ first: t0, last: t0 + 15 * min, count: 2 });
+      expect((await runAt(s.mq, t0 + 40 * min)).pr_gate_requested).toBeUndefined();
+      expect((await runAt(s.mq, t0 + 45 * min)).pr_gate_requested).toEqual([1]);
+      expect(s.requested).toEqual([1, 1, 1]);
+      // Never a final cap: at count 20 the head is still asked every 6 hours.
+      s.setState({ [`1:${sha(1)}`]: { first: t0, last: t0 + min, count: 20 } });
+      expect((await runAt(s.mq, t0 + min + 6 * 3600_000 - 1)).pr_gate_requested).toBeUndefined();
+      expect((await runAt(s.mq, t0 + min + 6 * 3600_000)).pr_gate_requested).toEqual([1]);
+    });
+
+    it("asks a new head of the same PR at once (a push resets the backoff)", async () => {
+      const p = pr(1, { checks: [] });
+      const s = backoffSetup([p]);
+      await runAt(s.mq, t0);
+      p.head = { ...p.head, sha: sha(901) };
+      const r = await runAt(s.mq, t0 + 5 * min);
+      expect(r.pr_gate_requested).toEqual([1]);
+      // The full listing no longer shows the old head, so its entry is dropped.
+      expect(s.state()).toEqual({ [`1:${sha(901)}`]: { first: t0 + 5 * min, last: t0 + 5 * min, count: 1 } });
+    });
+
+    it("a head that is held back takes no PR_GATE_BACKSTOP_MAX slot", async () => {
+      const prs = Array.from({ length: PR_GATE_BACKSTOP_MAX + 1 }, (_, i) => pr(i + 1, { checks: [] }));
+      const s = backoffSetup(prs, { pageSize: 100 });
+      // PR 1 was asked a minute ago; the other 100 were never asked.
+      s.setState({ [`1:${sha(1)}`]: { first: t0 - min, last: t0 - min, count: 1 } });
+      const r = await runAt(s.mq, t0);
+      expect(r.pr_gate_backoff).toEqual([1]);
+      expect(r.pr_gate_requested).toHaveLength(PR_GATE_BACKSTOP_MAX);
+      expect(new Set(r.pr_gate_requested)).toEqual(new Set(prs.slice(1).map((p) => p.number)));
+    });
+
+    it("a failed invoke does not advance the backoff, and consider()'s requests go through it too", async () => {
+      const s = backoffSetup([pr(1, { checks: [] })]);
+      s.deps.requestPrGate = async () => { throw new Error("lambda throttled"); };
+      await runAt(s.mq, t0);
+      expect(s.state()).toBeUndefined();
+      s.deps.requestPrGate = async (p) => void s.requested.push(p.number);
+      expect((await runAt(s.mq, t0 + 5 * min)).pr_gate_requested).toEqual([1]);
+      // The listing without gateRuns: consider() finds the gate missing and asks through the same backoff.
+      s.listing.gate = false;
+      const r = await runAt(s.mq, t0 + 10 * min);
+      expect(r.pr_gate_requested).toBeUndefined();
+      expect(r.pr_gate_backoff).toEqual([1]);
+      expect(s.requested).toEqual([1]);
+    });
+
+    it("prunes entries older than 24 h, and entries for closed PRs only when the scan saw every open PR", async () => {
+      const s = backoffSetup([pr(1, { checks: [] }), pr(2), pr(3)], { pageSize: 2, maxScanPages: 1 });
+      let cursor: string | undefined;
+      s.deps.scanCursor = { get: () => cursor, set: (c) => { cursor = c; } };
+      const recent = { first: t0 - 2 * min, last: t0 - 2 * min, count: 3 };
+      s.setState({
+        [`1:${sha(1)}`]: recent,
+        [`77:${sha(77)}`]: recent, // closed since
+        [`78:${sha(78)}`]: { first: t0 - 30 * 3600_000, last: t0 - 25 * 3600_000, count: 9 }, // older than 24 h
+        "79:bad": { first: "x", last: 1, count: 0 } as unknown as PrGateBackoffState[string], // malformed
+      });
+      // Page 1 of 2: PR 77 may still be open on a page not read, so only the old and malformed entries go.
+      const r1 = await runAt(s.mq, t0);
+      expect(r1.pr_gate_backoff).toEqual([1]);
+      expect(s.state()).toEqual({ [`1:${sha(1)}`]: recent, [`77:${sha(77)}`]: recent });
+      // Page 2 of 2 does not see every open PR either.
+      await runAt(s.mq, t0 + min);
+      expect(Object.keys(s.state()!)).toEqual([`1:${sha(1)}`, `77:${sha(77)}`]);
+      // A scan from page 1 to the end sees every open PR: PR 77 is gone.
+      cursor = undefined;
+      s.deps.config.pageSize = 50;
+      await runAt(s.mq, t0 + 2 * min);
+      expect(s.state()).toEqual({ [`1:${sha(1)}`]: recent });
+    });
+
+    it("an unreadable or malformed state means every head is asked", async () => {
+      for (const load of [async () => { throw new Error("S3 down"); }, async () => [] as unknown as PrGateBackoffState]) {
+        const s = backoffSetup([pr(1, { checks: [] })]);
+        s.deps.prGateBackoff = { load, save: s.store.save };
+        const r = await runAt(s.mq, t0);
+        expect(r.pr_gate_requested).toEqual([1]);
+        expect(s.logs.map(([m]) => m)).toContain("merge-queue.pr-gate-backoff-load-failed");
+        expect(s.state()).toEqual({ [`1:${sha(1)}`]: { first: t0, last: t0, count: 1 } });
+      }
+      // An entry stamped in the future does not hold a head back.
+      const s = backoffSetup([pr(1, { checks: [] })]);
+      s.setState({ [`1:${sha(1)}`]: { first: t0, last: t0 + 30_000, count: 5 } });
+      expect((await runAt(s.mq, t0)).pr_gate_requested).toEqual([1]);
+    });
+
+    it("webhook runs neither read nor write the backoff", async () => {
+      const s = backoffSetup([pr(1, { checks: [] })]);
+      const load = vi.spyOn(s.store, "load");
+      await runAt(s.mq, t0, { pr: { number: 1 } });
+      expect(load).not.toHaveBeenCalled();
+      expect(s.saves).toHaveLength(0);
+      expect(s.requested).toEqual([]);
+    });
   });
 
   it("caps scan pagination at MAX_SCAN_PAGES, resumes from cursor, and degrades cleanly on secondary rate limit", async () => {

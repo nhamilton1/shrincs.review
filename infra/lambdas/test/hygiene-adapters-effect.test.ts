@@ -13,7 +13,9 @@ import { afterEach, describe, expect, it, vi } from "@effect/vitest";
 import type { Designation } from "../../../checker/src/auto-review.ts";
 import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
+import { ArchiveCheckout } from "../hygiene/archive-checkout.ts";
 import {
+  BaseArchiveCache,
   DesignationsCache,
   DOWNLOAD_RETRY_DELAYS_MS,
   HeadTrees,
@@ -38,6 +40,7 @@ import {
   validateMergeTreeEffect,
   type TrustedConfig,
 } from "../hygiene/adapters.ts";
+import { makeLogger } from "../lib/env.ts";
 import { BudgetExhaustedError, GitHubError, RateLimitedError, type GitHubClient } from "../lib/github.ts";
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
@@ -216,6 +219,97 @@ describe("StepTimes.timeEffect", () => {
 
     expect(times.report()).toEqual({ ok: 15, fail: 25, interrupted: 30, total: 70 });
   }));
+});
+
+describe("BaseArchiveCache full-reload timing", () => {
+  it("times the snapshot and index builds of a cold load and logs before and after them; a hit builds and logs nothing", async () => {
+    // 2026-12-28: ensurePrepared was about 89% of full-reload:cold time (median ~286 s) and recorded no step, and the
+    // 600 s timeouts never print hygiene.done, so nothing showed where a timed-out reload was.
+    const scratch = makeScratch();
+    const lines: Record<string, unknown>[] = [];
+    const log = makeLogger({ fn: "hygiene" }, (line) => lines.push(JSON.parse(line) as Record<string, unknown>));
+    const cache = new BaseArchiveCache(() => false, log);
+    const policy = makeTrusted().policy;
+    const secret = "SECRET-RECORD-BODY";
+    const files: Record<string, string> = {
+      "baseline/CURRENT": "R4\n",
+      "tasks/TASK-000001.md": `---\nid: TASK-000001\nkind: lead-research\ntitle: ${secret}\n---\n${secret}\n`,
+    };
+    let now = 0;
+    const times = new StepTimes(() => (now += 10));
+    // The base came through the shared-archive miss path: a claimed GitHub download.
+    times.add("archive", 89_000);
+    times.add("extract", 40_000);
+    times.count("archive_shared_miss");
+    times.count("archive_shared_claimed");
+    let loads = 0;
+    const trees = (t: StepTimes) => ({
+      times: t,
+      loadBaseCheckoutEffect: (sha: string) => Effect.sync(() => {
+        loads++;
+        const root = join(scratch, `base-${sha.slice(0, 4)}`);
+        const checkout = new ArchiveCheckout(root);
+        for (const [path, text] of Object.entries(files)) checkout.add(join(root, path), Buffer.from(text));
+        return checkout;
+      }),
+    }) as unknown as HeadTrees;
+    try {
+      const view = await Effect.runPromise(cache.loadEffect(trees(times), BASE, undefined, { policy }));
+      expect(view.snapshot).toBeDefined();
+      expect(view.baseIndex).toBeDefined();
+      expect(loads).toBe(1);
+      const report = times.report();
+      expect(report.base_snapshot).toBeGreaterThan(0);
+      expect(report.base_index).toBeGreaterThan(0);
+      expect(lines.map((l) => l.msg)).toEqual(["hygiene.base-reload-prepare", "hygiene.base-reload-prepared"]);
+      const [prepare, prepared] = lines as [Record<string, unknown>, Record<string, unknown>];
+      expect(prepare).toMatchObject({
+        fn: "hygiene",
+        base_sha: BASE,
+        advance_outcome: "full-reload:cold",
+        reload_reason: "cold",
+        step_ms: { archive: 89_000, extract: 40_000 },
+        shared_archive: { miss: 1, claimed: 1 },
+      });
+      expect(prepare.elapsed_ms).toEqual(expect.any(Number));
+      expect(prepare.rss_mb).toEqual(expect.any(Number));
+      expect(prepare).not.toHaveProperty("base_snapshot_ms");
+      expect(prepared).toMatchObject({ base_sha: BASE, advance_outcome: "full-reload:cold", base_snapshot_ms: report.base_snapshot, base_index_ms: report.base_index });
+      expect(prepared.elapsed_ms).toEqual(expect.any(Number));
+      // Record contents never reach the log.
+      expect(JSON.stringify(lines)).not.toContain(secret);
+
+      // The warm SHA with the same policy is a hit: no build, no step, no line.
+      const hitTimes = new StepTimes(() => (now += 10));
+      await Effect.runPromise(cache.loadEffect(trees(hitTimes), BASE, undefined, { policy }));
+      expect(loads).toBe(1);
+      expect(hitTimes.report()).not.toHaveProperty("base_snapshot");
+      expect(hitTimes.report()).not.toHaveProperty("base_index");
+      expect(hitTimes.noted("advance_outcome")).toBe("hit");
+      expect(lines).toHaveLength(2);
+    } finally {
+      cache.close();
+    }
+  });
+
+  it("logs nothing and builds nothing on a full reload without a policy", async () => {
+    const scratch = makeScratch();
+    const lines: string[] = [];
+    const cache = new BaseArchiveCache(() => false, makeLogger({}, (line) => lines.push(line)));
+    const times = new StepTimes(() => 0);
+    const trees = {
+      times,
+      loadBaseCheckoutEffect: (sha: string) => Effect.sync(() => new ArchiveCheckout(join(scratch, `base-${sha.slice(0, 4)}`))),
+    } as unknown as HeadTrees;
+    try {
+      const view = await Effect.runPromise(cache.loadEffect(trees, BASE));
+      expect(view.snapshot).toBeUndefined();
+      expect(times.report()).not.toHaveProperty("base_snapshot");
+      expect(lines).toEqual([]);
+    } finally {
+      cache.close();
+    }
+  });
 });
 
 describe("HeadTrees & validateHeadTreeEffect", () => {

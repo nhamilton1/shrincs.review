@@ -398,6 +398,45 @@ describe("billing cost guardrails (right-sizing, S3 lifecycle, async retries, co
     expect(alarm).not.toMatch(/ok_actions|insufficient_data_actions/);
     expect(code("envs/prod/main.tf")).toMatch(/hygiene_function_name\s*=\s*module\.github_app_broker\.function_names\["hygiene"\]/);
   });
+
+  // The 12-26 spiral: AsyncEventAge climbed past 10 min hours before events dropped at 6 h, and the DLQ inflow hit
+  // 1,679/h while the visible-messages DLQ alarm (in ALARM since 12-25) stayed silent.
+  it("alerts on a building hygiene async backlog (AsyncEventAge) and on hourly DLQ inflow", () => {
+    const age = block(obsMain, "aws_cloudwatch_metric_alarm", "hygiene_async_event_age");
+    expect(age).toMatch(/count\s*=\s*var\.hygiene_function_name\s*==\s*null\s*\|\|\s*var\.hygiene_function_name\s*==\s*""\s*\?\s*0\s*:\s*1/);
+    expect(age).toMatch(/namespace\s*=\s*"AWS\/Lambda"/);
+    expect(age).toMatch(/metric_name\s*=\s*"AsyncEventAge"/);
+    expect(age).toMatch(/dimensions\s*=\s*\{\s*FunctionName\s*=\s*var\.hygiene_function_name\s*\}/);
+    expect(age).toMatch(/statistic\s*=\s*"Maximum"/);
+    expect(age).toMatch(/period\s*=\s*300\b/);
+    expect(age).toMatch(/evaluation_periods\s*=\s*2\b/);
+    expect(age).toMatch(/datapoints_to_alarm\s*=\s*2\b/);
+    expect(age).toMatch(/threshold\s*=\s*600000\b/);
+    expect(age).toMatch(/comparison_operator\s*=\s*"GreaterThanOrEqualToThreshold"/);
+    expect(age).toMatch(/treat_missing_data\s*=\s*"notBreaching"/);
+    expect(age).toMatch(/alarm_actions\s*=\s*\[aws_sns_topic\.alerts\.arn\]/);
+
+    const dlq = block(obsMain, "aws_cloudwatch_metric_alarm", "hygiene_dlq_inflow");
+    expect(dlq).toMatch(/count\s*=\s*var\.hygiene_dlq_name\s*==\s*null\s*\|\|\s*var\.hygiene_dlq_name\s*==\s*""\s*\?\s*0\s*:\s*1/);
+    expect(dlq).toMatch(/namespace\s*=\s*"AWS\/SQS"/);
+    expect(dlq).toMatch(/metric_name\s*=\s*"NumberOfMessagesSent"/);
+    expect(dlq).toMatch(/dimensions\s*=\s*\{\s*QueueName\s*=\s*var\.hygiene_dlq_name\s*\}/);
+    expect(dlq).toMatch(/statistic\s*=\s*"Sum"/);
+    expect(dlq).toMatch(/period\s*=\s*3600\b/);
+    expect(dlq).toMatch(/evaluation_periods\s*=\s*1\b/);
+    expect(dlq).not.toMatch(/datapoints_to_alarm/);
+    expect(dlq).toMatch(/threshold\s*=\s*60\b/);
+    expect(dlq).toMatch(/comparison_operator\s*=\s*"GreaterThanOrEqualToThreshold"/);
+    expect(dlq).toMatch(/treat_missing_data\s*=\s*"notBreaching"/);
+    expect(dlq).toMatch(/alarm_actions\s*=\s*\[aws_sns_topic\.alerts\.arn\]/);
+
+    expect(variableDefault("modules/observability/variables.tf", "hygiene_dlq_name")).toBe("null");
+    // Wired from the broker's real queue names (the queue is `<prefix>-hygiene-async-failures-dlq`), never a literal.
+    expect(code("envs/prod/main.tf")).toMatch(
+      /hygiene_dlq_name\s*=\s*one\(\[for q in module\.github_app_broker\.dlq_names : q if endswith\(q, "-hygiene-async-failures-dlq"\)\]\)/,
+    );
+    expect(code("modules/github-app-broker/main.tf")).toMatch(/name\s*=\s*"\$\{var\.name_prefix\}-\$\{each\.key\}-async-failures-dlq"/);
+  });
 });
 
 describe("API host gp3 IOPS/throughput and edge/host saturation alarms", () => {

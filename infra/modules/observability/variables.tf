@@ -128,6 +128,12 @@ variable "hygiene_function_name" {
   default     = null
 }
 
+variable "hygiene_dlq_name" {
+  description = "Optional name of the hygiene async-failure DLQ; when set, alarms on its hourly inflow (NumberOfMessagesSent)."
+  type        = string
+  default     = null
+}
+
 variable "backups_bucket_name" {
   description = "Optional S3 backups bucket name; when set, alerts on CloudTrail S3 data events (DeleteObject, DeleteObjects, PutObjectRetention, PutObjectLegalHold) targeting the bucket."
   type        = string

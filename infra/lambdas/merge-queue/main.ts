@@ -15,11 +15,13 @@ import { GitHubClient, GitHubError, RateLimitedError } from "../lib/github.ts";
 import { retryDelay, runHttpClient } from "../lib/http-attempt.ts";
 import type { FetchLike, FunctionInvoker, ObjectStore, TokenSource } from "../lib/ports.ts";
 import { MergeQueue, type MergeQueueEvent, type MergeQueueResult } from "./handler.ts";
-import { CheckRunsTruncatedError, type CheckRun, type MergeQueueConfig, type MergeQueueGithubPort, type OpenPull, type PullDetail, type PullSummary, type QueueGroup, type ScanCursorState } from "./ports.ts";
+import { CheckRunsTruncatedError, type CheckRun, type MergeQueueConfig, type MergeQueueGithubPort, type OpenPull, type PrGateBackoffState, type PullDetail, type PullSummary, type QueueGroup, type ScanCursorState } from "./ports.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 
 export const REQUIRED_ENV = ["AWS_REGION", "CONTENT_REPO", "BROKER_FUNCTION_NAME"] as const; // broker-merge
 export const SCAN_CURSOR_KEY = "merge-queue/scan-cursor.json";
+/** The scan's missing-gate request history per PR head (handler.ts PR_GATE_BACKOFF_BASE_MS), next to the cursor. */
+export const PR_GATE_BACKOFF_KEY = "merge-queue/pr-gate-backoff.json";
 export const DIRECT_MERGE_RETRY_DELAYS_MS: readonly number[] = [250, 500, 900, 1500, 2200];
 export const DIRECT_MERGE_RETRY_JITTER_MS = 200;
 export const POLICY_CACHE_MS = 5 * 60_000;
@@ -522,6 +524,29 @@ export function makeMergeQueueHandlerEffect(env: Record<string, string | undefin
       )),
     } : {}),
   };
+  // Missing or unreadable: undefined (an empty map), so every gate-missing head is asked as if never asked.
+  const prGateBackoff = cursorBucket && cursorStore ? {
+    load: (): Promise<PrGateBackoffState | undefined> => Effect.runPromise(Effect.gen(function* () {
+      const raw = yield* Effect.tryPromise({ try: () => cursorStore.get(cursorBucket, PR_GATE_BACKOFF_KEY), catch: (err) => err });
+      if (!raw) return undefined;
+      const parsed = yield* Effect.try({ try: () => JSON.parse(raw.toString("utf8")) as unknown, catch: (err) => err });
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return yield* Effect.fail(new Error("pr-gate backoff state is not an object"));
+      return parsed as PrGateBackoffState;
+    }).pipe(
+      Effect.catch((err) => Effect.sync(() => {
+        log.warn("merge-queue.pr-gate-backoff-load-failed", { error: err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200) });
+        return undefined;
+      })),
+    )),
+    save: (state: PrGateBackoffState): Promise<void> => Effect.runPromise(Effect.tryPromise({
+      try: () => cursorStore.put(cursorBucket, PR_GATE_BACKOFF_KEY, JSON.stringify(state), { contentType: "application/json" }),
+      catch: (err) => err,
+    }).pipe(
+      Effect.catch((err) => Effect.sync(() => {
+        log.warn("merge-queue.pr-gate-backoff-save-failed", { error: err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200) });
+      })),
+    )),
+  } : undefined;
   let cachedPolicy: { at: number; globs: string[] } | undefined;
   const loadPlatformGlobs = Effect.fnUntraced(function* (gh: GitHubClient) {
     const now = yield* Clock.currentTimeMillis;
@@ -571,6 +596,7 @@ export function makeMergeQueueHandlerEffect(env: Record<string, string | undefin
       requestGroupGate,
       requestPrGate,
       scanCursor,
+      ...(prGateBackoff ? { prGateBackoff } : {}),
       onRateLimited,
     });
     return yield* queue.runEffect(event ?? {});
