@@ -47,6 +47,7 @@ import {
   publishFreshCycle,
   publishStatusHeartbeat,
   readHostConfig,
+  readReleaseInfo,
   releaseLockOnExit,
   resolveMissingGateFunctionName,
   runMonitoredCycle,
@@ -121,6 +122,21 @@ describe("host helpers (ADR 5098)", () => {
 
     const withLogGroup = await Effect.runPromise(readHostConfig({ ...env, LOG_GROUP: "/shrincs-review/merge-train" }));
     expect(Option.getOrUndefined(withLogGroup.logGroup)).toBe("/shrincs-review/merge-train");
+    expect(Option.isNone(cfg.releaseFile)).toBe(true);
+
+    const withRelease = await Effect.runPromise(readHostConfig({ ...env, RELEASE_FILE: "/opt/shrincs-train/current/release.json" }));
+    expect(Option.getOrUndefined(withRelease.releaseFile)).toBe("/opt/shrincs-train/current/release.json");
+  });
+
+  it("reads the installed release from release.json and ignores a missing or malformed file", () => {
+    const rel = join(dir, "release.json");
+    writeFileSync(rel, JSON.stringify({ schema: "shrincs-merge-train-release/1", version: "ab18cd1a", git_commit: "a".repeat(40) }));
+    expect(readReleaseInfo(rel)).toEqual({ version: "ab18cd1a", commit: "a".repeat(40) });
+    for (const bad of ["not json", "{}", JSON.stringify({ version: "v1", commit: "abc1234" }), JSON.stringify({ version: "../x", git_commit: "a".repeat(40) }), JSON.stringify({ version: "v1", git_commit: "xyz" })]) {
+      writeFileSync(rel, bad);
+      expect(readReleaseInfo(rel), bad).toBeUndefined();
+    }
+    expect(readReleaseInfo(join(dir, "missing.json"))).toBeUndefined();
   });
 
   it("backs off GitHub rechecks while held, ignoring dry-run-only holds", () => {
@@ -1333,6 +1349,7 @@ describe("host helpers (ADR 5098)", () => {
       const published: Record<string, Record<string, unknown>>[] = [];
       const book = new StatusBook();
       const fields = { mode: "live", eligible: 50, skips: {}, graphqlRemaining: 4000 };
+      const release = { version: "ab18cd1a", commit: "a".repeat(40) };
 
       await Effect.runPromise(
         Effect.gen(function* () {
@@ -1342,6 +1359,7 @@ describe("host helpers (ADR 5098)", () => {
             mode: "live",
             publishDocs: (docs) =>
               Effect.sync(() => void published.push(JSON.parse(JSON.stringify(docs)) as Record<string, Record<string, unknown>>)),
+            release,
           });
 
           // 1. Healthy baseline cycle succeeds.
@@ -1360,6 +1378,7 @@ describe("host helpers (ADR 5098)", () => {
           expect(Exit.isFailure(failExit)).toBe(true);
           const failedDoc = published.at(-1)!["status.json"]!;
           expect(failedDoc).toMatchObject({
+            release,
             cycle_in_progress: false,
             cycle_elapsed_ms: null,
             stalled: false,
@@ -1417,6 +1436,7 @@ describe("host helpers (ADR 5098)", () => {
           expect(yield* publishFreshCycle(ctx, tRetryStart, tRetryEnd, fields)).toBe(true);
           const freshDoc = published.at(-1)!["status.json"]!;
           expect(freshDoc).toMatchObject({
+            release,
             cycle_in_progress: false,
             cycle_elapsed_ms: null,
             stalled: false,

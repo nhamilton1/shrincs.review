@@ -21,6 +21,12 @@ export class PublishError extends Schema.TaggedError<PublishError>()(
   },
 ) {}
 
+/** The installed release, read from RELEASE_FILE (release.json's version and git_commit). */
+export interface ReleaseInfo {
+  readonly version: string;
+  readonly commit: string;
+}
+
 export interface PrEntry {
   readonly state: "eligible" | "skipped" | "would-merge" | "merged" | "dropped";
   readonly reason?: string;
@@ -56,7 +62,13 @@ export class StatusBook {
   }
 
   documents(
-    fields: { readonly mode: string; readonly eligible: number; readonly skips: Record<string, number>; readonly graphqlRemaining?: number },
+    fields: {
+      readonly mode: string;
+      readonly eligible: number;
+      readonly skips: Record<string, number>;
+      readonly graphqlRemaining?: number;
+      readonly release?: ReleaseInfo | null;
+    },
     nowMs: number,
   ): Record<string, unknown> {
     const at = new Date(nowMs).toISOString();
@@ -65,6 +77,7 @@ export class StatusBook {
       "status.json": {
         schema: SCHEMA,
         updated_at: at,
+        release: fields.release ?? null,
         mode: fields.mode,
         eligible: fields.eligible,
         skipped: fields.skips,
@@ -78,6 +91,7 @@ export class StatusBook {
             dropped: r.batch?.dropped.length ?? 0,
             pushed: r.pushed ? { prs: r.pushed.prs.length, tip: r.pushed.tip, dry_run: r.pushed.dryRun } : null,
             base_failure: r.batch?.baseFailure ?? null,
+            checks_timed_out: r.batch?.checksTimedOut ?? null,
             ms: r.ms,
           }
           : null,

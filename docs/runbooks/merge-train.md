@@ -243,7 +243,7 @@ each time the cycles kept failing or the train was yielding to GitHub's queue, n
 Read the status document first:
 
 ```sh
-curl -s https://shrincs.review/data/api/merge-train/status.json | jq '{mode, eligible, skipped, last_cycle, heartbeat_at, last_failure}'
+curl -s https://shrincs.review/data/api/merge-train/status.json | jq '{mode, release, eligible, skipped, last_cycle, heartbeat_at, last_failure}'
 ```
 
 - `heartbeat_at` is old: the daemon or the host is down. `systemctl status shrincs-merge-train` over SSM.
@@ -251,11 +251,53 @@ curl -s https://shrincs.review/data/api/merge-train/status.json | jq '{mode, eli
   log group `/shrincs-review/merge-train`: `git fetch` killed at its limit, HTTP 502, GraphQL errors.
 - `last_cycle.base_failure` is set: `main` itself fails the checks, so nothing can merge. It names the failing file. Fix it
   on `main`; until then the train only rechecks the bare base.
+- `last_cycle.checks_timed_out` is set (`validate: step timed out after 1500 s`): a check step hit its time limit. See
+  [A check timed out](#a-check-timed-out).
+- `release` is behind `main`: a fix merged to `main` is not running yet. See [Release lag](#release-lag).
 - `last_cycle.held` is set: the train is yielding to GitHub's merge queue, or its GraphQL budget is low.
 - `eligible` is 0 while record PRs are open: nothing reaches the train. `skipped` says why (`gate-missing`,
   `record-pr-missing`); then look at the gate (`shrincs-review-hygiene-timeouts`, the hygiene error alarms) and at
   `record-pr`.
 - `eligible` is 0 and no record PR is open: a lull. The alarm returns to OK with the next push.
+
+### A check timed out
+
+A timeout says nothing about the tree, so the train blames, drops and bisects nothing, and never treats `main` as
+broken. If a step failed for real in the same run, that failure is used instead. A timeout ends the cycle. If the bare
+base timed out, the next cycle checks it alone first (no batch, no verdicts): a pass builds and pushes in that same
+cycle, another timeout waits for the next cycle, and only a real failure sets `base_failure`. If a batch timed out, the
+next cycle takes at most half as many PRs, halving again on each further timeout, back to full size after the first
+batch that passes; the log line's `scope` (`base`, `batch`, `solo`) says which. Before 2027-01-01 a timeout was latched like a broken base; because `main` only moves through the
+train's own pushes, nothing merged for 12 hours (`base_failure: validate: step timed out` every ~10.5 minutes, with
+`stalled: false` throughout, since a cycle then only counted as stalled after 30 minutes).
+
+The `train.checks-timed-out` lines in `/shrincs-review/merge-train` carry the `scope`, the step, its `ms` and the last
+4 KiB of its output. A timeout now and then on a cold validate cache (after a deploy that changes `checker/src`, or a new host)
+clears by itself: the cache keeps what each run finished. Timeouts cycle after cycle mean the checks no longer fit
+`DEFAULT_STEP_TIMEOUT_MS` on this host: on 2027-01-01 a cold full validate of ~380k records took 13.4 minutes, against
+about 2 minutes on 2026-12-25. That is one 25-minute budget for `validate` and `seed-baseline` together
+(`infra/train/src/checks.ts`), so the checker always answers before the daemon gives up on it after
+`DEFAULT_CHECKER_TIMEOUT_MS` (30 minutes, `infra/train/src/host.ts`). Two processes own the overrides:
+
+- `CHECK_STEP_TIMEOUT_MS` (the budget) is read by the checker, `shrincs-train-checker.service`. That unit has no
+  `EnvironmentFile`, and `install.sh` rewrites it on every install, so set it in a drop-in,
+  `/etc/systemd/system/shrincs-train-checker.service.d/timeout.conf` (`[Service]` /
+  `Environment=CHECK_STEP_TIMEOUT_MS=...`), then `systemctl daemon-reload` and restart the checker.
+- `CHECKER_TIMEOUT_MS` is read by the daemon from `/etc/shrincs/train.env`; restart `shrincs-merge-train` after.
+
+Keep the budget at least a few minutes under `CHECKER_TIMEOUT_MS`, or a slow run surfaces as an opaque
+`checker: timeout` cycle failure instead of `checks_timed_out`. A full 1,000-PR cycle whose check runs near the full
+budget can pass the 60-minute `stalled` mark (`STATUS_STALLED_AFTER_MS`), so `stalled: true` then is expected.
+
+### Release lag
+
+A fix merged to `main` does nothing until its release is built and installed (`infra/train-host/README.md`). On
+2027-01-01 the timeout fix was merged at 04:21Z and installed at 13:18Z. `status.json` `release` gives the installed `version` and `commit`
+(release.json's `git_commit`), as do the `train.start` log line's `release_version` and `release_commit`; compare the
+commit with `main`. `release: null`, or `train.start` without those fields, means `RELEASE_FILE` is unset or its
+release.json is missing or malformed: the daemon runs anyway. After an install, the
+first cycle scans every open PR before building a batch (~23 minutes for ~6,800 PRs on 2027-01-01, with a few
+`train.rate-limited` 60 s waits), so expect no push for half an hour or more.
 
 If `main` is moving and the alarm stays in ALARM, the daemon is not shipping its log
 (`train.cloudwatch-logs-failed` in `journalctl -u shrincs-merge-train`), the filter no longer matches the line, or

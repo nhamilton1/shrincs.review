@@ -1,9 +1,20 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_STEP_TIMEOUT_MS, failingRecordPaths, failureLine, recordGroupSteps, runStep, sanitizeCheckEnv } from "../src/checks.ts";
+import {
+  DEFAULT_STEP_TIMEOUT_MS,
+  failingRecordPaths,
+  failureLine,
+  recordGroupSteps,
+  runStep,
+  runStepsInOrder,
+  sanitizeCheckEnv,
+  tailUtf8,
+  TIMEOUT_TAIL_BYTES,
+  timedOutStep,
+} from "../src/checks.ts";
 
 describe("failingRecordPaths", () => {
   const added = ["graveyard/GRV-000001.md", "graveyard/GRV-000002.md", "graveyard/GRV-000003.md", "findings/FND-000001/finding.md"];
@@ -181,6 +192,7 @@ describe("runStep process group cleanup", () => {
       );
       expect(res.ok).toBe(false);
       expect(res.tail).toBe("step timed out");
+      expect(res.timedOut).toBe(true);
 
       const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
       expect(Number.isInteger(grandchildPid) && grandchildPid > 1).toBe(true);
@@ -201,6 +213,123 @@ describe("runStep process group cleanup", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("check timeouts (2027-01-01)", () => {
+  it("keeps the last 4 KiB of what a timed-out step printed, and never sets timedOut on a normal exit", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "train-checks-timeout-"));
+    const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
+    try {
+      const slow = await Effect.runPromise(
+        runStep(
+          { name: "validate", argv: ["sh", "-c", "i=0; while [ $i -lt 300 ]; do echo line-$i-xxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done; sleep 30"] },
+          dir,
+          env,
+          2_000,
+        ),
+      );
+      expect(slow.timedOut).toBe(true);
+      expect(slow.code).toBe(-1);
+      expect(Buffer.byteLength(slow.tail)).toBeLessThanOrEqual(TIMEOUT_TAIL_BYTES);
+      expect(slow.tail).toContain("line-299-");
+      expect(slow.tail).not.toContain("line-0-");
+
+      const failed = await Effect.runPromise(runStep({ name: "validate", argv: ["sh", "-c", "echo boom; exit 3"] }, dir, env, 5_000));
+      expect(failed).toMatchObject({ ok: false, code: 3 });
+      expect(failed.timedOut).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not start seed-baseline after validate timed out", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "train-checks-group-"));
+    const marker = join(dir, "seed-ran");
+    try {
+      const steps = await Effect.runPromise(
+        runStepsInOrder(
+          [
+            { name: "validate", argv: ["sh", "-c", "sleep 30"] },
+            { name: "seed-baseline", argv: ["sh", "-c", `touch ${JSON.stringify(marker)}`] },
+          ],
+          dir,
+          { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+          300,
+        ),
+      );
+      expect(steps.map((s) => [s.name, s.timedOut])).toEqual([["validate", true]]);
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps running later steps after a step fails for real", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "train-checks-group-"));
+    const marker = join(dir, "seed-ran");
+    try {
+      const steps = await Effect.runPromise(
+        runStepsInOrder(
+          [
+            { name: "validate", argv: ["sh", "-c", "exit 1"] },
+            { name: "seed-baseline", argv: ["sh", "-c", `touch ${JSON.stringify(marker)}`] },
+          ],
+          dir,
+          { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+          10_000,
+        ),
+      );
+      expect(steps.map((s) => [s.name, s.ok, s.timedOut])).toEqual([["validate", false, undefined], ["seed-baseline", true, undefined]]);
+      expect(existsSync(marker)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("gives all steps one time budget, so a slow validate leaves seed-baseline only the rest", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "train-checks-group-"));
+    try {
+      const steps = await Effect.runPromise(
+        runStepsInOrder(
+          [
+            { name: "validate", argv: ["sh", "-c", "sleep 0.6"] },
+            { name: "seed-baseline", argv: ["sh", "-c", "sleep 30"] },
+          ],
+          dir,
+          { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+          1_500,
+        ),
+      );
+      expect(steps.map((s) => [s.name, s.ok, s.timedOut])).toEqual([["validate", true, undefined], ["seed-baseline", false, true]]);
+      expect(steps.reduce((n, s) => n + s.ms, 0)).toBeLessThan(5_000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies a run as timed out only when no step failed for real, and reads an older checker's timeout", () => {
+    const timedOut = { name: "seed-baseline" as const, ok: false, code: -1, ms: 9, tail: "partial", timedOut: true };
+    const real = { name: "validate" as const, ok: false, code: 1, ms: 1, tail: "error reviews/REV-000001.md: bad" };
+    const legacy = { name: "validate" as const, ok: false, code: -1, ms: 600_000, tail: "step timed out" };
+    const pass = { name: "validate" as const, ok: true, code: 0, ms: 1, tail: "" };
+    expect(timedOutStep([pass, timedOut])).toBe(timedOut);
+    expect(timedOutStep([real, timedOut])).toBeUndefined();
+    expect(timedOutStep([legacy])).toBe(legacy);
+    expect(timedOutStep([real])).toBeUndefined();
+    expect(timedOutStep([pass])).toBeUndefined();
+  });
+
+  it("blames no record from a timed-out step's partial output", () => {
+    const tail = "error reviews/REV-000001.md: [schema.missing] missing field";
+    expect(failingRecordPaths({ name: "validate", tail, timedOut: true }, ["reviews/REV-000001.md"]).size).toBe(0);
+    expect(failingRecordPaths({ name: "validate", tail }, ["reviews/REV-000001.md"]).size).toBe(1);
+  });
+
+  it("trims to a byte budget without splitting a multi-byte character", () => {
+    expect(tailUtf8("abc", 10)).toBe("abc");
+    expect(tailUtf8("aéé", 3)).toBe("é");
+    expect(tailUtf8("a€", 2)).toBe("");
   });
 });
 

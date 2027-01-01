@@ -2818,6 +2818,282 @@ describe("Train.cycle (ADR 5098)", () => {
     );
   });
 
+  it("never latches a base whose checks time out, checks it alone until it passes, then pushes in the same cycle (2027-01-01)", async () => {
+    setup([1, 2]);
+    const restCalls: string[] = [];
+    const checked: number[] = [];
+    let verdictCalls = 0;
+    let baseTimesOut = true;
+    const timedOut: CheckOutcome = {
+      ok: false,
+      steps: [{ name: "validate", ok: false, code: -1, ms: 600_000, tail: "step timed out", timedOut: true }],
+    };
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (b) => Effect.sync(() => {
+          checked.push(b.entries.length);
+          if (b.entries.length === 0) return baseTimesOut ? timedOut : passOutcome;
+          // The first batch fails with nothing named, which sends the train to the bare base.
+          return checked.length === 1
+            ? { ok: false, steps: [{ name: "seed-baseline" as const, ok: false, code: 1, ms: 1, tail: "TypeError: x is undefined" }] }
+            : passOutcome;
+        }),
+      }),
+    );
+    const verdictLayer = Layer.succeed(
+      VerdictProvider,
+      VerdictProvider.of({
+        evaluate: (prs) => Effect.sync(() => {
+          verdictCalls++;
+          return new Map(prs.map((p) => [p.number, { conclusion: "success" as const, reasons: [] }]));
+        }),
+      }),
+    );
+    const ghLayer = fakeGitHubLayer(() => [pull(1), pull(2)], {
+      rest: (path) => {
+        restCalls.push(path);
+        return {};
+      },
+    });
+    const layer = makeTrainLayer(cfg("live", { closeDropped: true }), ghLayer, { checks: checksLayer, verdict: verdictLayer });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const first = yield* t.cycle();
+        expect(checked).toEqual([2, 0]);
+        expect(first.pushed).toBeUndefined();
+        expect(first.batch?.dropped).toEqual([]);
+        expect(first.batch?.baseFailure).toBeUndefined();
+        expect(first.batch?.checksTimedOut).toBe("validate: step timed out after 600 s");
+        expect(first.batch?.failures).toContainEqual("base: validate: step timed out after 600 s");
+
+        // main has not moved (only the train moves it): the base is checked alone, without a batch or verdicts.
+        const verdictsAfterFirst = verdictCalls;
+        const second = yield* t.cycle();
+        expect(checked).toEqual([2, 0, 0]);
+        expect(second.batch?.prs).toEqual([]);
+        expect(second.batch?.baseFailure).toBeUndefined();
+        expect(second.batch?.checksTimedOut).toBe("validate: step timed out after 600 s");
+        expect(verdictCalls).toBe(verdictsAfterFirst);
+
+        // The same base passes once the checks finish in time: the batch is built and pushed in that cycle.
+        baseTimesOut = false;
+        const third = yield* t.cycle();
+        expect(checked).toEqual([2, 0, 0, 0, 2]);
+        expect(third.pushed?.prs).toEqual([1, 2]);
+        expect(third.batch?.checksTimedOut).toBeUndefined();
+        expect(restCalls).toEqual([]);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it("forgets a timed-out base once main moves, and goes straight to the batch", async () => {
+    setup([1, 2]);
+    const pusher = join(work, "move-main");
+    const checked: number[] = [];
+    let baseTimesOut = true;
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (b) => Effect.sync(() => {
+          checked.push(b.entries.length);
+          if (b.entries.length === 0) {
+            return baseTimesOut
+              ? { ok: false, steps: [{ name: "validate" as const, ok: false, code: -1, ms: 1_500_000, tail: "step timed out", timedOut: true }] }
+              : passOutcome;
+          }
+          return checked.length === 1
+            ? { ok: false, steps: [{ name: "seed-baseline" as const, ok: false, code: 1, ms: 1, tail: "TypeError: x is undefined" }] }
+            : passOutcome;
+        }),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2)]), { checks: checksLayer });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const first = yield* t.cycle();
+        expect(checked).toEqual([2, 0]);
+        expect(first.batch?.checksTimedOut).toBe("validate: step timed out after 1500 s");
+
+        g(work, "clone", "-q", remote, pusher);
+        g(pusher, "commit", "-q", "--allow-empty", "-m", "move main");
+        g(pusher, "push", "-q", "origin", "HEAD:main");
+        baseTimesOut = false;
+        const second = yield* t.cycle();
+        expect(checked).toEqual([2, 0, 2]); // no leading bare-base check
+        expect(second.pushed?.prs).toEqual([1, 2]);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it("halves the next batch after a batch timeout, and returns to full size once a batch passes", async () => {
+    setup([1, 2, 3, 4]);
+    const checked: number[] = [];
+    let timeouts = 2;
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (b) => Effect.sync(() => {
+          checked.push(b.entries.length);
+          if (b.entries.length > 0 && timeouts > 0) {
+            timeouts--;
+            return { ok: false, steps: [{ name: "validate" as const, ok: false, code: -1, ms: 1_500_000, tail: "step timed out", timedOut: true }] };
+          }
+          return passOutcome;
+        }),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2), pull(3), pull(4)]), { checks: checksLayer });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const first = yield* t.cycle();
+        expect(first.batch?.dropped).toEqual([]);
+        const second = yield* t.cycle();
+        expect(second.batch?.dropped).toEqual([]);
+        const third = yield* t.cycle();
+        expect(checked).toEqual([4, 2, 1]); // never a bare-base check: only batches timed out
+        expect(third.pushed?.prs).toEqual([1]);
+        const fourth = yield* t.cycle();
+        expect(checked).toEqual([4, 2, 1, 3]);
+        expect(fourth.pushed?.prs).toEqual([2, 3, 4]);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it("ends the cycle on a batch timeout without a bare-base check, drops or closes, even for a one-PR batch", async () => {
+    setup([1]);
+    const restCalls: string[] = [];
+    const checked: number[] = [];
+    let batchTimesOut = true;
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (b) => Effect.sync(() => {
+          checked.push(b.entries.length);
+          if (b.entries.length > 0 && batchTimesOut) {
+            return {
+              ok: false,
+              steps: [{ name: "validate" as const, ok: false, code: -1, ms: 1_500_000, tail: "error reviews/REV-000001.md: partial", timedOut: true }],
+            };
+          }
+          return passOutcome;
+        }),
+      }),
+    );
+    const ghLayer = fakeGitHubLayer(() => [pull(1)], {
+      rest: (path) => {
+        restCalls.push(path);
+        return {};
+      },
+    });
+    const layer = makeTrainLayer(cfg("live", { closeDropped: true }), ghLayer, { checks: checksLayer });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const first = yield* t.cycle();
+        expect(checked).toEqual([1]);
+        expect(first.pushed).toBeUndefined();
+        expect(first.batch?.dropped).toEqual([]);
+        expect(first.batch?.rebuilds).toBe(0);
+        expect(first.batch?.baseFailure).toBeUndefined();
+        expect(first.batch?.checksTimedOut).toBe("validate: step timed out after 1500 s");
+        expect(restCalls).toEqual([]);
+
+        // Next cycle: the same PR again, with no bare-base check (only the batch timed out).
+        batchTimesOut = false;
+        const second = yield* t.cycle();
+        expect(checked).toEqual([1, 1]);
+        expect(second.pushed?.prs).toEqual([1]);
+        expect(restCalls).toEqual([]);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it("keeps a named PR whose solo recheck times out instead of dropping and closing it", async () => {
+    setup([1, 2]);
+    const restCalls: string[] = [];
+    const checked: number[] = [];
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (b) => Effect.sync(() => {
+          checked.push(b.entries.length);
+          if (b.entries.length > 1) {
+            return { ok: false, steps: [{ name: "validate" as const, ok: false, code: 1, ms: 1, tail: "error reviews/REV-000002.md: [schema.missing] missing field" }] };
+          }
+          return { ok: false, steps: [{ name: "validate" as const, ok: false, code: -1, ms: 1_500_000, tail: "step timed out", timedOut: true }] };
+        }),
+      }),
+    );
+    const ghLayer = fakeGitHubLayer(() => [pull(1), pull(2)], {
+      rest: (path) => {
+        restCalls.push(path);
+        return {};
+      },
+    });
+    const layer = makeTrainLayer(cfg("live", { closeDropped: true }), ghLayer, { checks: checksLayer });
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(checked).toEqual([2, 1]);
+    expect(r.pushed).toBeUndefined();
+    expect(r.batch?.dropped).toEqual([]);
+    expect(r.batch?.checksTimedOut).toBe("validate: step timed out after 1500 s");
+    expect(restCalls).toEqual([]);
+  });
+
+  it("keeps a real broken base latched when its recheck times out, and still reports the failure after", async () => {
+    setup([1, 2]);
+    const checked: number[] = [];
+    let base: "fail" | "timeout" = "fail";
+    const checksLayer = Layer.succeed(
+      CheckRunner,
+      CheckRunner.of({
+        run: (b) => Effect.sync(() => {
+          checked.push(b.entries.length);
+          if (b.entries.length > 0 || base === "fail") {
+            return { ok: false, steps: [{ name: "seed-baseline" as const, ok: false, code: 1, ms: 1, tail: "AssertionError: tasks/TASK-170723.md" }] };
+          }
+          return { ok: false, steps: [{ name: "validate" as const, ok: false, code: -1, ms: 1_500_000, tail: "step timed out", timedOut: true }] };
+        }),
+      }),
+    );
+    const layer = makeTrainLayer(cfg("live"), fakeGitHubLayer(() => [pull(1), pull(2)]), { checks: checksLayer });
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        const first = yield* t.cycle();
+        expect(first.batch?.baseFailure).toContain("TASK-170723");
+        expect(checked).toEqual([2, 0]);
+
+        base = "timeout";
+        const second = yield* t.cycle();
+        expect(checked).toEqual([2, 0, 0]);
+        expect(second.pushed).toBeUndefined();
+        expect(second.batch?.baseFailure).toBeUndefined();
+        expect(second.batch?.checksTimedOut).toBe("validate: step timed out after 1500 s");
+
+        base = "fail";
+        const third = yield* t.cycle();
+        expect(checked).toEqual([2, 0, 0, 0]);
+        expect(third.batch?.baseFailure).toContain("TASK-170723");
+        expect(third.batch?.checksTimedOut).toBeUndefined();
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
   it("auto-closes genuine history drops with structured feedback and unparks legacy history entries on restart", async () => {
     const base = setup([1]);
     mkdirSync(work, { recursive: true });

@@ -35,8 +35,14 @@ export const StepResult = Schema.Struct({
   ok: Schema.Boolean,
   code: Schema.Number,
   ms: Schema.Number,
-  /** The last 512 KiB of combined output: the failing record IDs are read from here. */
+  /** The last 512 KiB of combined output (the last 4 KiB on a timeout): the failing record IDs are read from here. */
   tail: Schema.String,
+  /**
+   * Set only when the step was killed at its time limit. A timeout proves nothing about the tree: the train never
+   * blames, drops or bisects on it and never latches the base as broken (2027-01-01: a 10-minute `validate` timeout on
+   * a healthy `main` stopped all merges for 12 hours). Optional so an older checker's answer still decodes.
+   */
+  timedOut: Schema.optionalKey(Schema.Boolean),
 });
 export interface StepResult extends Schema.Schema.Type<typeof StepResult> {}
 
@@ -48,6 +54,17 @@ export interface CheckOutcome extends Schema.Schema.Type<typeof CheckOutcome> {}
 
 // One validate error is about 400 bytes and a batch of 300 can have one per PR.
 const TAIL = 512 * 1024;
+/** Output kept from a step that timed out: enough to see where it was, small enough for a log line. */
+export const TIMEOUT_TAIL_BYTES = 4 * 1024;
+
+/** The last `maxBytes` UTF-8 bytes of `text`, never splitting a multi-byte character. */
+export function tailUtf8(text: string, maxBytes = TIMEOUT_TAIL_BYTES): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) start++;
+  return buf.subarray(start).toString("utf8");
+}
 
 const ALLOWED_CHECK_ENV_KEYS = new Set([
   "PATH",
@@ -87,8 +104,10 @@ export function sanitizeCheckEnv(env: Readonly<Record<string, string | undefined
 }
 
 /**
- * Per-step check timeout on the merge-train host (default 25 minutes). Raised from 10 minutes on 2027-01-01 after
- * corpus growth past 411k records pushed full cold-cache `validate` runs past 600 s on the 2-vCPU m9g.large host.
+ * Time budget for one check run on the merge-train host, all steps together (default 25 minutes; the checker's
+ * `CHECK_STEP_TIMEOUT_MS` overrides it). Raised from 10 minutes on 2027-01-01 after corpus growth past 411k records
+ * pushed full cold-cache `validate` runs past 600 s on the 2-vCPU m9g.large host. A whole-run budget, not a per-step
+ * one, so `validate` + `seed-baseline` always answer inside the daemon's 30-minute `DEFAULT_CHECKER_TIMEOUT_MS`.
  */
 export const DEFAULT_STEP_TIMEOUT_MS = 25 * 60_000;
 
@@ -100,10 +119,11 @@ export const runStep = Effect.fn("TrainChecks.runStep")(function* (
 ) {
   const start = yield* Clock.currentTimeMillis;
   const childEnv = sanitizeCheckEnv(env);
+  // Outside the callback so a timeout, which interrupts the callback, still sees what the step printed.
+  let out = "";
   const runChild = Effect.callback<StepResult>((resume) => {
     const [bin, ...args] = step.argv;
     const child = spawn(bin!, args, { cwd, env: childEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
-    let out = "";
     const take = (b: Buffer) => {
       out = (out + b.toString("utf8")).slice(-TAIL);
     };
@@ -143,8 +163,54 @@ export const runStep = Effect.fn("TrainChecks.runStep")(function* (
   const timed = yield* Effect.timeoutOption(runChild, Duration.millis(timeoutMs));
   if (Option.isSome(timed)) return timed.value;
   const now = yield* Clock.currentTimeMillis;
-  return { name: step.name, ok: false, code: -1, ms: now - start, tail: "step timed out" } satisfies StepResult;
+  return {
+    name: step.name,
+    ok: false,
+    code: -1,
+    ms: now - start,
+    tail: out ? tailUtf8(out) : "step timed out",
+    timedOut: true,
+  } satisfies StepResult;
 });
+
+/**
+ * Runs `steps` one after another within `budgetMs` for the whole run: each step gets what the earlier ones left, so
+ * the checker always answers before the daemon's 30-minute checker timeout (`DEFAULT_CHECKER_TIMEOUT_MS`) drops the
+ * structured result. A step that times out ends the run, since the outcome is already inconclusive. A step that fails
+ * for real does not: later steps still run and report their own failures.
+ */
+export const runStepsInOrder = Effect.fn("TrainChecks.runStepsInOrder")(function* (
+  steps: ReadonlyArray<CheckStep>,
+  cwd: string,
+  env: Record<string, string>,
+  budgetMs = DEFAULT_STEP_TIMEOUT_MS,
+) {
+  const start = yield* Clock.currentTimeMillis;
+  const out: StepResult[] = [];
+  for (const s of steps) {
+    const left = budgetMs - ((yield* Clock.currentTimeMillis) - start);
+    if (left <= 0) {
+      out.push({ name: s.name, ok: false, code: -1, ms: 0, tail: "step not started: check time budget used up", timedOut: true });
+      break;
+    }
+    const r = yield* runStep(s, cwd, env, left);
+    out.push(r);
+    if (r.timedOut === true) break;
+  }
+  return out;
+});
+
+/**
+ * The step that makes a failed run inconclusive: one that timed out, when no other step failed for real. A real
+ * failure wins, so it can still name a file or latch a broken base. An older checker marks a timeout only by
+ * `code: -1` and the tail "step timed out" (no `timedOut` flag); that counts too, so a mixed-release host cannot
+ * latch a healthy base again.
+ */
+export function timedOutStep(steps: ReadonlyArray<StepResult>): StepResult | undefined {
+  const isTimeout = (s: StepResult) => s.timedOut === true || (s.code === -1 && s.tail === "step timed out");
+  if (steps.some((s) => !s.ok && !isTimeout(s))) return undefined;
+  return steps.find(isTimeout);
+}
 
 /**
  * Runs the record-group steps sequentially so `validate` and `seed-baseline` (Vitest) do not contend for peak memory
@@ -156,11 +222,7 @@ export const runRecordGroupChecks = Effect.fn("TrainChecks.runRecordGroupChecks"
   contextFile: string | null,
   stepTimeoutMs = DEFAULT_STEP_TIMEOUT_MS,
 ) {
-  const steps = yield* Effect.forEach(
-    recordGroupSteps(contextFile),
-    (s) => runStep(s, cwd, env, stepTimeoutMs),
-    { concurrency: 1 },
-  );
+  const steps = yield* runStepsInOrder(recordGroupSteps(contextFile), cwd, env, stepTimeoutMs);
   return { ok: steps.every((s) => s.ok), steps } satisfies CheckOutcome;
 });
 
@@ -184,8 +246,13 @@ const SINGLE_RECORD_ID = /^(?:GRV|FND|COV)-\d+$/;
  * `[prior-work.citation-required]`, if the message names a record ID added by this batch, blame that batch-added path
  * so the offending PR is dropped instead of triggering blind batch halving.
  */
-export function failingRecordPaths(step: Pick<StepResult, "name" | "tail">, added: Iterable<string>): Map<string, string> {
+export function failingRecordPaths(
+  step: Pick<StepResult, "name" | "tail" | "timedOut">,
+  added: Iterable<string>,
+): Map<string, string> {
   const out = new Map<string, string>();
+  // A killed step's partial output blames nobody.
+  if (step.timedOut === true) return out;
   const paths = new Set(added);
   if (step.name === "validate") {
     const addedById = new Map<string, string>();

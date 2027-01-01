@@ -2,7 +2,7 @@
 // Configuration is /etc/shrincs/train.env (infra/train-host/README.md). GitHub tokens come from broker-train, the
 // merge-group verdict from hygiene, the checks from the checker over a Unix socket (it has no network). State goes to
 // DynamoDB: a single-writer lock, per-PR states and the cycle history the status API reads.
-import { chmodSync, chownSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { basename, dirname, join } from "node:path";
 import * as Cause from "effect/Cause";
@@ -34,7 +34,7 @@ import { TrainDynamoState } from "./dynamo-state.ts";
 import { TrainGit } from "./git.ts";
 import { TrainGitHub } from "./github.ts";
 import { causeSummary, flatJsonLogger, withCloudWatchLogs } from "./log.ts";
-import { publish, StatusBook } from "./publish.ts";
+import { publish, StatusBook, type ReleaseInfo } from "./publish.ts";
 import { TrainTokenSource } from "./token-source.ts";
 import {
   CheckRunner,
@@ -64,8 +64,8 @@ export const VERDICT_CONCURRENCY = 4;
 
 /**
  * Socket timeout waiting for the checker to complete all record-group steps (default 30 minutes). Kept strictly
- * above `TrainChecks.DEFAULT_STEP_TIMEOUT_MS` (25 minutes) so a slow `validate` + `seed-baseline` sequence always
- * returns a structured `CheckOutcome` before the daemon aborts the socket.
+ * above `TrainChecks.DEFAULT_STEP_TIMEOUT_MS` (25 minutes), the checker's budget for `validate` + `seed-baseline`
+ * together, so it always returns a structured `CheckOutcome` before the daemon aborts the socket.
  */
 export const DEFAULT_CHECKER_TIMEOUT_MS = 30 * 60_000;
 
@@ -125,6 +125,7 @@ export const hostConfig = Config.all({
   ),
   httpsProxy: Config.option(Config.NonEmptyString("HTTPS_PROXY")),
   logGroup: Config.option(Config.NonEmptyString("LOG_GROUP")),
+  releaseFile: Config.option(Config.NonEmptyString("RELEASE_FILE")),
   hostname: Config.NonEmptyString("HOSTNAME").pipe(Config.withDefault("host")),
   gitIdentityName: Config.NonEmptyString("GIT_IDENTITY_NAME").pipe(Config.withDefault("shrincs-review-train[bot]")),
   gitIdentityEmail: Config.NonEmptyString("GIT_IDENTITY_EMAIL").pipe(
@@ -696,6 +697,24 @@ export interface StatusFields {
   readonly graphqlRemaining?: number;
 }
 
+/**
+ * The running release from release.json (the systemd unit sets RELEASE_FILE=/opt/shrincs-train/current/release.json):
+ * its version and git commit, so status.json and train.start show which release is deployed. Undefined when the file
+ * is absent or malformed; a missing release file never stops the daemon.
+ */
+export const readReleaseInfo = (file: string): ReleaseInfo | undefined => {
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    const version = raw.version;
+    const commit = raw.git_commit;
+    if (typeof version !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(version)) return undefined;
+    if (typeof commit !== "string" || !/^[0-9a-f]{7,40}$/.test(commit)) return undefined;
+    return { version, commit };
+  } catch {
+    return undefined;
+  }
+};
+
 /** Stable categories allowed in public status documents; detailed errors stay in logs. */
 export const PUBLIC_FAILURE = {
   lockLost: "lock_lost",
@@ -737,6 +756,8 @@ export interface StatusContext {
   readonly publishDocs: (docs: Record<string, unknown>) => Effect.Effect<void, unknown>;
   /** The writer lease still belongs to this process; cleared when a renewal is refused or expires, and at pass end. */
   readonly lockHeld: Ref.Ref<boolean>;
+  /** The running release, or null when RELEASE_FILE is unset or its release.json is unreadable. */
+  readonly release: ReleaseInfo | null;
 }
 
 export const initialStatusFreshness = (): StatusFreshness => ({
@@ -825,12 +846,13 @@ export const makeStatusContext = (opts: {
   readonly mode: Mode;
   readonly publishDocs: StatusContext["publishDocs"];
   readonly lockHeld?: Ref.Ref<boolean>;
+  readonly release?: ReleaseInfo | null;
 }): Effect.Effect<StatusContext> =>
   Effect.gen(function* () {
-    const base = opts.book.documents({ mode: opts.mode, eligible: 0, skips: {} }, 0) as Record<
-      string,
-      Record<string, unknown>
-    >;
+    const base = opts.book.documents(
+      { mode: opts.mode, eligible: 0, skips: {}, release: opts.release ?? null },
+      0,
+    ) as Record<string, Record<string, unknown>>;
     const lockHeld = opts.lockHeld ?? (yield* Ref.make(true));
     return {
       book: opts.book,
@@ -838,6 +860,7 @@ export const makeStatusContext = (opts: {
       statusBase: yield* Ref.make<Record<string, unknown>>(base["status.json"] ?? {}),
       publishDocs: opts.publishDocs,
       lockHeld,
+      release: opts.release ?? null,
     };
   });
 
@@ -977,7 +1000,10 @@ export const publishFreshCycle = (
       previousFailure: null,
       lastPublishFailure: null,
     };
-    const all = ctx.book.documents(fields, finishedAtMs) as Record<string, Record<string, unknown>>;
+    const all = ctx.book.documents(
+      { ...fields, release: ctx.release },
+      finishedAtMs,
+    ) as Record<string, Record<string, unknown>>;
     const statusDoc = {
       ...(all["status.json"] ?? {}),
       updated_at: new Date(finishedAtMs).toISOString(),
@@ -1540,12 +1566,14 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
       const train = yield* Train.Service;
 
       const lockHeld = yield* Ref.make(false);
+      const release = Option.map(cfg.releaseFile, readReleaseInfo).pipe(Option.getOrUndefined);
       const statusCtx = yield* makeStatusContext({
         book,
         mode: cfg.mode,
         publishDocs: (docs) =>
           publish(cfg.statusBucket, docs).pipe(Effect.provideService(TrainAws.Service, aws)),
         lockHeld,
+        release: release ?? null,
       });
 
       const startMs = yield* Clock.currentTimeMillis;
@@ -1566,6 +1594,7 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
             mode: cfg.mode,
             owner: me,
             git_version: `${gitVersion.major}.${gitVersion.minor}.${gitVersion.patch}`,
+            ...(release ? { release_version: release.version, release_commit: release.commit } : {}),
           }),
         );
         yield* hydrateStatusFromState(state, book, statusCtx, cfg.mode);

@@ -20,12 +20,31 @@ describe("status documents (ADR 5098)", () => {
     book.cycle({ ...report("2026-12-14T10:01:00Z", []), batch: undefined, pushed: undefined, held: "github-queue-has-2-entries" });
     const d = book.documents({ mode: "live", eligible: 5, skips: { "gate-failed": 1 } }, now) as Record<string, any>;
     expect(d["status.json"]).toMatchObject({ mode: "live", eligible: 5, last_cycle: { held: "github-queue-has-2-entries", batch: 0, pushed: null } });
+    expect(d["status.json"].last_cycle).toMatchObject({ base_failure: null, checks_timed_out: null });
     expect(Object.keys(d["prs.json"].prs)).toEqual(["1", "2"]);
     expect(d["batches.json"].batches).toHaveLength(1);
     expect(d["batches.json"].batches[0]).toMatchObject({ prs: [1], pushed: { dryRun: false } });
     now += 25 * 3600_000;
     const later = book.documents({ mode: "live", eligible: 0, skips: {} }, now) as Record<string, any>;
     expect(Object.keys(later["prs.json"].prs)).toEqual(["2"]);
+  });
+
+  it("reports a check timeout apart from a base failure (2027-01-01)", () => {
+    const now = Date.parse("2027-01-01T14:00:00Z");
+    const book = new StatusBook();
+    const r = report("2027-01-01T14:00:00Z", []);
+    book.cycle({ ...r, pushed: undefined, batch: { ...r.batch!, checksTimedOut: "validate: step timed out after 1500 s" } });
+    const d = book.documents({ mode: "live", eligible: 5, skips: {} }, now) as Record<string, any>;
+    expect(d["status.json"].last_cycle).toMatchObject({ base_failure: null, checks_timed_out: "validate: step timed out after 1500 s" });
+  });
+
+  it("reports the installed release in status.json so a staleness check can compare it to main", () => {
+    const now = Date.parse("2027-01-01T14:00:00Z");
+    const release = { version: "ab18cd1a", commit: "a".repeat(40) };
+    const d = new StatusBook().documents({ mode: "live", eligible: 1, skips: {}, release }, now) as Record<string, any>;
+    expect(d["status.json"].release).toEqual(release);
+    const none = new StatusBook().documents({ mode: "live", eligible: 0, skips: {} }, now) as Record<string, any>;
+    expect(none["status.json"].release).toBeNull();
   });
 
   it("writes each document to data/api/merge-train/ with a short cache", async () => {

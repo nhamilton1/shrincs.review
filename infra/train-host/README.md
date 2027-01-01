@@ -25,7 +25,7 @@ while `shrincs-validate` could reach neither GitHub nor IMDS (the rule's counter
 
 | Path | What |
 |---|---|
-| `release.json` | `{"version": ..., "commit": ...}` |
+| `release.json` | `{"version": ..., "git_commit": ...}`; the daemon reads it (`RELEASE_FILE`, set in the unit) into `train.start` (`release_version`, `release_commit`) and `status.json` `release` (`version`, `commit`) |
 | `SHA256SUMS` | every other file; `install.sh` checks it before and after copying |
 | `bin/bun` | Bun 1.4.5 linux-aarch64, pinned in `infra/host/pins.json` (the API host's pin) |
 | `bin/node` | Node 22 linux-arm64 (`pins.json` here): ci.yml runs Vitest on Node 22, so the checker does too |
@@ -50,6 +50,11 @@ every key below and refuses any key that looks like a secret (`TOKEN`, `SECRET`,
 | `HYGIENE_FUNCTION_NAME` | `hygiene`, asked synchronously for the merge-group gate verdict of a batch's PRs (`train.verdict`) |
 | `LOG_GROUP` | CloudWatch log group |
 | `MIRROR_DIR`, `WORK_DIR` | `/var/lib/shrincs-train/mirror.git` and `/var/lib/shrincs-train/work` |
+
+Optional keys keep their defaults when absent, among them `CHECKER_TIMEOUT_MS` (30 minutes: how long the daemon waits
+for one check run). The checker's own budget, `CHECK_STEP_TIMEOUT_MS` (25 minutes for all steps together), is not read
+from this file: the checker unit has no `EnvironmentFile`, so set it in a systemd drop-in
+(`docs/runbooks/merge-train.md`, "A check timed out").
 
 Moving from `dry-run` to `live` is an edit of `TRAIN_MODE` in place over SSM plus `systemctl restart
 shrincs-merge-train`, after `merge_train_mode = "live"` is applied (that is what gives broker-train write scope).
@@ -85,7 +90,7 @@ distribution serves, like the API exports, from the site bucket:
 
 | URL | Contents |
 |---|---|
-| `https://<site>/data/api/merge-train/status.json` | mode, hold reason, eligible count, skip reasons, the last cycle's timings, GraphQL points left |
+| `https://<site>/data/api/merge-train/status.json` | mode, installed `release` (`version`, `commit`), hold reason, eligible count, skip reasons, the last cycle's timings, `base_failure` and `checks_timed_out`, GraphQL points left |
 | `https://<site>/data/api/merge-train/prs.json` | per PR: `eligible`, `skipped` (reason), `would-merge` (dry run), `merged` (tip), `dropped` (reason); final states for 24 h |
 | `https://<site>/data/api/merge-train/batches.json` | the last 100 cycles that built a batch: PRs, drops, checks, gate verdict, base, tip, pushed or not |
 

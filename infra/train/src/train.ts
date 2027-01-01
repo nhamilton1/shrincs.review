@@ -18,7 +18,7 @@ import * as Schema from "effect/Schema";
 import { isWaitOnlyDecision } from "../../lambdas/hygiene/gate.ts";
 import { buildBatch, type Batch, type Candidate, type DroppedEntry } from "./batch.ts";
 import { evaluate, GATE_APP, GATE_CHECK, OPEN_PRS_QUERY, pullsByNumberQuery, pushedStateQuery, type GqlPull, type Verdict } from "./candidates.ts";
-import { PRIOR_WORK_CITED_IDS, failingRecordPaths, failureLine, type CheckOutcome } from "./checks.ts";
+import { PRIOR_WORK_CITED_IDS, failingRecordPaths, failureLine, timedOutStep, type CheckOutcome, type StepResult } from "./checks.ts";
 import { GitCommandError, OID, TrainGit, type GitError, type Identity } from "./git.ts";
 import { TrainGitHub, type GitHubError } from "./github.ts";
 import { EVIDENCE_PATH, type ScopeParseError } from "./scope.ts";
@@ -215,6 +215,11 @@ export interface CycleReport {
     failures?: string[];
     /** Why the bare base fails the checks. Nothing can merge until the base changes. */
     baseFailure?: string;
+    /**
+     * A check step hit its time limit this cycle (`validate: step timed out after 1500 s`). Inconclusive: nothing was
+     * blamed, dropped or bisected, and the bare base is checked alone at the start of the next cycle.
+     */
+    checksTimedOut?: string;
     rebuilds: number;
     verdict?: "passed" | "skipped-local" | { failed: number[]; unavailable: number[] };
   };
@@ -467,6 +472,17 @@ interface TrainInternalState {
   lastPrunePackedAt: number | undefined;
   /** The base that failed the checks on its own, until it passes or moves. */
   brokenBase: string | undefined;
+  /**
+   * The base whose own (bare-base) checks last timed out, until it passes, fails for real or moves. Never a reason to
+   * call it broken: it is only checked alone before the next batch, so a slow `main` does not cost a batch build and
+   * its verdicts every cycle.
+   */
+  timedOutBase: string | undefined;
+  /**
+   * Batch size cap after a batch's checks timed out: half the timed-out batch, halving again on each further timeout,
+   * cleared by the next batch that passes its checks. Keeps a batch too slow to check from retrying forever at full size.
+   */
+  timedOutBatchCap: number | undefined;
   lastTempPackSweepAt: number | undefined;
   lastGcAt: number | undefined;
   readonly parked: Map<number, ParkedEntry>;
@@ -573,6 +589,8 @@ export const layer = Layer.effect(
       lastRefPruneAt: undefined,
       lastPrunePackedAt: undefined,
       brokenBase: undefined,
+      timedOutBase: undefined,
+      timedOutBatchCap: undefined,
       lastTempPackSweepAt: undefined,
       lastGcAt: undefined,
       parked: loadParkedMap(cfg.parkFile),
@@ -967,9 +985,9 @@ export const layer = Layer.effect(
     const pick = (st: TrainInternalState, nowMs: number): Candidate[] => {
       const hourAgo = nowMs - 3600_000;
       while (st.batchedAt.length && st.batchedAt[0]! < hourAgo) st.batchedAt.shift();
-      let allowance = cfg.maxBatch;
+      let allowance = Math.min(cfg.maxBatch, st.timedOutBatchCap ?? cfg.maxBatch);
       if (cfg.maxPerHour) {
-        allowance = Math.max(0, Math.min(cfg.maxBatch, cfg.maxPerHour - st.batchedAt.length));
+        allowance = Math.max(0, Math.min(allowance, cfg.maxPerHour - st.batchedAt.length));
       }
       // Without this, the hourly retries go first: on 2026-12-15 they took 281 of a batch's 300 places.
       // Non-retry candidates merge strictly oldest-first by PR number ascending (issue #259572) so lower-numbered
@@ -1427,8 +1445,32 @@ export const layer = Layer.effect(
       return out;
     };
 
-    /** Runs the checks on the bare base, and remembers and reports one that fails them. */
-    const baseFails = Effect.fn("Train.baseFails")(function* (
+    /**
+     * Reports a check run that hit its time limit. A timeout names no file and proves nothing about the tree: on
+     * 2027-01-01 a 10-minute `validate` timeout on a healthy `main` was latched as a broken base, and since `main` only
+     * moves through the train's own pushes, nothing merged for 12 hours. So it never blames, drops, bisects or latches
+     * `brokenBase`, and never clears an existing latch. `scope` is what was checked: the bare base, a batch or one PR.
+     */
+    const checksTimedOut = Effect.fn("Train.checksTimedOut")(function* (
+      base: string,
+      step: StepResult,
+      scope: "base" | "batch" | "solo",
+      prs: number,
+      report: NonNullable<CycleReport["batch"]>,
+    ) {
+      const detail = `${step.name}: step timed out after ${Math.round(step.ms / 1000)} s`;
+      yield* Effect.logWarning("train.checks-timed-out").pipe(
+        Effect.annotateLogs({ base, scope, step: step.name, ms: step.ms, prs, tail: step.tail }),
+      );
+      report.checksTimedOut = detail;
+      (report.failures ??= []).push(scope === "base" ? `base: ${detail}` : detail);
+    });
+
+    /**
+     * Runs the checks on the bare base. `broken`: a real failure, remembered as `brokenBase` and reported until the
+     * base passes or moves. `timed-out`: inconclusive (see `checksTimedOut`). `ok` clears both.
+     */
+    const baseCheck = Effect.fn("Train.baseCheck")(function* (
       base: string,
       report: NonNullable<CycleReport["batch"]>,
       ms: CycleReport["ms"],
@@ -1439,7 +1481,14 @@ export const layer = Layer.effect(
       ms.checks += (yield* Clock.currentTimeMillis) - t;
       if (result.ok) {
         st.brokenBase = undefined;
-        return false;
+        st.timedOutBase = undefined;
+        return "ok" as const;
+      }
+      const timedOut = timedOutStep(result.steps);
+      if (timedOut !== undefined) {
+        yield* checksTimedOut(base, timedOut, "base", 0, report);
+        st.timedOutBase = base;
+        return "timed-out" as const;
       }
       const detail =
         result.steps
@@ -1448,9 +1497,10 @@ export const layer = Layer.effect(
           .join("; ") || "base checks failed";
       yield* Effect.logError("train.base-checks-failed").pipe(Effect.annotateLogs({ base, detail }));
       st.brokenBase = base;
+      st.timedOutBase = undefined;
       report.baseFailure = detail;
       (report.failures ??= []).push(`base: ${detail}`);
-      return true;
+      return "broken" as const;
     });
 
     const buildChecked = Effect.fn("Train.buildChecked")(function* (
@@ -1494,7 +1544,19 @@ export const layer = Layer.effect(
         const result = yield* checks.run(batch);
         ms.checks += (yield* Clock.currentTimeMillis) - t;
         report.checks = result.steps.map((s) => ({ name: s.name, ok: s.ok, ms: s.ms }));
-        if (result.ok) return Option.some(batch);
+        if (result.ok) {
+          st.timedOutBatchCap = undefined;
+          return Option.some(batch);
+        }
+        // A timeout ends the cycle before anything is blamed, and without a second full check of the bare base in the
+        // same cycle (two 25-minute checks would outrun the 30-minute stall mark). The next cycle takes at most half as
+        // many PRs (`timedOutBatchCap`), so a batch too slow to check cannot retry at full size forever.
+        const timedOut = timedOutStep(result.steps);
+        if (timedOut !== undefined) {
+          yield* checksTimedOut(base, timedOut, "batch", batch.entries.length, report);
+          st.timedOutBatchCap = Math.ceil(batch.entries.length / 2);
+          return Option.none<Batch>();
+        }
         report.rebuilds++;
         const added = addedPaths(batch);
         const failedSteps = result.steps.filter((x) => !x.ok);
@@ -1549,9 +1611,15 @@ export const layer = Layer.effect(
               const alone = yield* buildBatch(base, [cand], { ...cfg.identity, when }).pipe(
                 Effect.provideService(TrainGit.Service, git),
               );
-              const passesAlone = alone.entries.length === 1 && (yield* checks.run(alone)).ok;
+              const aloneResult = alone.entries.length === 1 ? yield* checks.run(alone) : undefined;
               ms.checks += (yield* Clock.currentTimeMillis) - t;
-              if (passesAlone) continue;
+              if (aloneResult?.ok === true) continue;
+              // Timing out alone proves nothing either: keep the PR and end the cycle.
+              const aloneTimedOut = aloneResult === undefined ? undefined : timedOutStep(aloneResult.steps);
+              if (aloneTimedOut !== undefined) {
+                yield* checksTimedOut(base, aloneTimedOut, "solo", 1, report);
+                return Option.none<Batch>();
+              }
             }
             report.dropped.push({ number: n, reason: "checks-failed", detail: why });
           }
@@ -1561,7 +1629,7 @@ export const layer = Layer.effect(
           // crash (e.g. Vitest EACCES, #108047) aborts cleanly instead of bisecting and auto-closing innocent PRs.
           if (!baseChecked) {
             baseChecked = true;
-            if (yield* baseFails(base, report, ms)) {
+            if ((yield* baseCheck(base, report, ms)) !== "ok") {
               return Option.none<Batch>();
             }
           }
@@ -1848,15 +1916,21 @@ export const layer = Layer.effect(
       let t = yield* Clock.currentTimeMillis;
       // A base that failed on its own is checked alone first. On 2026-12-30 one bad task file on main kept the train
       // building 1,000-PR batches it could not merge for 13 hours, and their verdicts used up the GitHub rate limit.
-      if (st.brokenBase !== undefined) {
+      // So is a base whose checks timed out, but only to spare a batch and its verdicts: passing clears it, a timeout
+      // keeps it for the next cycle, and only a real failure latches `brokenBase`.
+      if (st.brokenBase !== undefined || st.timedOutBase !== undefined) {
         const base = yield* fetchMirror([]);
         ms.fetch = (yield* Clock.currentTimeMillis) - t;
-        const b: NonNullable<CycleReport["batch"]> = { base, tip: base, prs: [], dropped: [], checks: [], rebuilds: 0 };
-        if (base === st.brokenBase && (yield* baseFails(base, b, ms))) {
-          report.batch = b;
-          return yield* finish();
+        if (base === st.brokenBase || base === st.timedOutBase) {
+          const b: NonNullable<CycleReport["batch"]> = { base, tip: base, prs: [], dropped: [], checks: [], rebuilds: 0 };
+          if ((yield* baseCheck(base, b, ms)) !== "ok") {
+            report.batch = b;
+            return yield* finish();
+          }
+        } else {
+          st.brokenBase = undefined;
+          st.timedOutBase = undefined;
         }
-        st.brokenBase = undefined;
         t = yield* Clock.currentTimeMillis;
       }
       const confirmed = yield* confirmGates(cands, report);
