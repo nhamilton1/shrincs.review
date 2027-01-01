@@ -63,7 +63,11 @@ import {
   surveyGraph,
   writeAllChunked,
   writeSnapshotFile,
+  WALK_CHECK_EVERY,
+  WRITE_CLAIM_WINDOW_MS,
   WRITER_LIMITS,
+  WRITER_REQUEST_WINDOW_MS,
+  claimMarkerKey,
   type BaseSnapshotKeyParts,
   type BaseSnapshotSettings,
   type BaseSnapshotStore,
@@ -1314,7 +1318,7 @@ describe("dedicated base snapshot writer", () => {
     }
   });
 
-  it("the writer drops a warm base, builds from nothing and stores the snapshot, ignoring the PR-run limits", async () => {
+  it("the writer drops a warm base, builds from nothing, stores the snapshot ignoring the PR-run limits, and lets the base go", async () => {
     const storeDir = makeScratch();
     const memo = newMemo();
     const c = capture();
@@ -1331,7 +1335,9 @@ describe("dedicated base snapshot writer", () => {
         const outcome = await memo.baseArchives.buildAndWriteSnapshot(trees, BASE1, { policy: trusted().policy, records: memo.records }, { writer: "writer-d-1" });
         expect(outcome).toBe("stored");
         expect(times.noted("advance_outcome")).toBe("full-reload:cold");
-        expect(memo.baseArchives.sha).toBe(BASE1);
+        // It let go of the base it built, checkout and all (the record cache keeps its records, as after a release).
+        expect(memo.baseArchives.sha).toBeUndefined();
+        expect(memo.baseArchives.current()).toBeUndefined();
         expect(binFiles(storeDir)).toHaveLength(1);
         expect(c.snapshotLines().at(-1)).toMatchObject({ action: "write", outcome: "stored", base_sha: BASE1 });
         // Stored now: a second writer stops before building anything.
@@ -1358,7 +1364,7 @@ describe("dedicated base snapshot writer", () => {
 
   it("the writer keeps its own memory limits, and does nothing while writes are off", async () => {
     const storeDir = makeScratch();
-    for (const [rssMb, expected] of [[9_000, "skipped"], [8_000, "stored"]] as const) {
+    for (const [rssMb, expected] of [[9_500, "skipped"], [8_900, "stored"]] as const) {
       const memo = newMemo();
       const c = capture();
       const s = new BaseSnapshots(settings({ write: true }), localDirBaseSnapshotStore(makeScratch()), CODE, c.log, { random: () => 0, pieceObjects: 500, tmpDir: memo.scratch, rssBytes: () => rssMb * 2 ** 20 });
@@ -1384,6 +1390,46 @@ describe("dedicated base snapshot writer", () => {
     } finally {
       memo.close();
     }
+  });
+
+  it("holds a writer request for its window and the next one, so a base gets at most one writer per 30-60 min", async () => {
+    const storeDir = makeScratch();
+    const store = localDirBaseSnapshotStore(storeDir);
+    let now = 100 * WRITER_REQUEST_WINDOW_MS + WRITER_REQUEST_WINDOW_MS - 60_000;
+    const c = capture();
+    const s = new BaseSnapshots(settings({ write: true }), store, CODE, c.log, { random: () => 0, wallClock: () => now });
+    let sent = 0;
+    const send = async () => {
+      sent++;
+    };
+    const parts = partsFor(BASE1);
+    expect(await s.requestWrite(parts, send)).toBe("requested");
+    // Two minutes later the window has turned over: the last one's request still holds.
+    now += 2 * 60_000;
+    expect(await s.requestWrite(parts, send)).toBe("skipped");
+    expect(c.snapshotLines().at(-1)).toMatchObject({ action: "skip", reason: "requested" });
+    // Once neither this window nor the one before holds a request, a writer may be asked for again.
+    now += WRITER_REQUEST_WINDOW_MS;
+    expect(await s.requestWrite(parts, send)).toBe("requested");
+    expect(sent).toBe(2);
+    // The write claims keep their 10-minute names.
+    expect(claimMarkerKey("k", 5 * WRITE_CLAIM_WINDOW_MS + 1)).toBe("k.claim-5");
+  });
+
+  it("checks in during the graph walk, so a write can stop before the walk's side tables fill memory", () => {
+    const roots = [Array.from({ length: 3 * WALK_CHECK_EVERY }, (_, i) => ({ i }))];
+    let calls = 0;
+    surveyGraph(roots, { root: "/nowhere", digest: false, collect: false, checkpoint: () => void calls++ });
+    expect(calls).toBeGreaterThanOrEqual(5);
+    let visited = 0;
+    expect(() => surveyGraph(roots, {
+      root: "/nowhere",
+      digest: false,
+      collect: true,
+      checkpoint: () => {
+        if (++visited === 2) throw new Error("over the limit");
+      },
+    })).toThrow("over the limit");
   });
 
   it("parses only full SHAs, and the handler routes writer events without touching GitHub", async () => {

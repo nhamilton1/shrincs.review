@@ -88,13 +88,20 @@ export const EXISTS_TIMEOUT_MS = 5_000;
  */
 export const WRITE_RSS_HEADROOM_MB = 2_048;
 /**
- * Limits of the dedicated writer (a `hygiene.base-snapshot-write` invocation, main.ts). It holds no PR state and builds
- * the base after dropping any warm base, so it starts from more room than a PR run, which on 2027-01-01 ended at
- * 7.9-9.2 GB RSS after 360-820 s and never passed the PR-run limits. It starts below WRITER_MAX_RSS_MB (after a full
- * collection), stops above WRITER_ABORT_RSS_MB (checked once per piece, 540 MB under the function's 10,240 MB), and has
- * no elapsed limit: the invocation's deadline still stops it.
+ * Limits of the dedicated writer (a `hygiene.base-snapshot-write` invocation, main.ts). It holds no PR state, builds the
+ * base after dropping any warm base, and lets go of the checkout's file buffers before it writes. On 2027-01-01 its
+ * first run held 8,603 MB RSS after the build and a full collection; the write adds about 1.4-2.2 GB (the walk's side
+ * tables, the pieces, V8's serializer memory; IMPL.md). It starts below maxRssMb (after a full collection) and stops
+ * above abortRssMb, checked every WALK_CHECK_EVERY values of the walk and before every piece, 340 MB under the
+ * function's 10,240 MB. No elapsed limit: the invocation's deadline still stops it.
  */
-export const WRITER_LIMITS: WriteLimits = { maxRssMb: 8_500, abortRssMb: 9_700, maxElapsedMs: Number.POSITIVE_INFINITY };
+export const WRITER_LIMITS: WriteLimits = { maxRssMb: 9_000, abortRssMb: 9_900, maxElapsedMs: Number.POSITIVE_INFINITY };
+/**
+ * A writer request holds further requests for the same snapshot back for this window and the one before it (30-60
+ * min): longer than a writer takes (build ~8 min, write ~2-4 min), so a writer that died is asked for again at most
+ * about twice an hour per base.
+ */
+export const WRITER_REQUEST_WINDOW_MS = 30 * 60_000;
 /** The async event a PR run sends to its own function to have a base it built stored by a dedicated writer. */
 export const BASE_SNAPSHOT_WRITE_KIND = "hygiene.base-snapshot-write";
 const HEADER_MAGIC = "HBSNAPH1";
@@ -338,7 +345,12 @@ export interface GraphSurveyOptions {
   readonly classes?: ReadonlyMap<string, object>;
   /** Objects per identity-map shard (tests). */
   readonly shardObjects?: number;
+  /** Called every WALK_CHECK_EVERY values visited; may throw to stop the walk (the writer's RSS and deadline checks). */
+  readonly checkpoint?: () => void;
 }
+
+/** How many values the walk visits between `checkpoint` calls (~11 million objects in a real base). */
+export const WALK_CHECK_EVERY = 1 << 16;
 
 export interface GraphSurvey {
   readonly objects: number;
@@ -460,7 +472,12 @@ export function surveyGraph(roots: readonly unknown[], o: GraphSurveyOptions): G
   };
   const stack: unknown[] = [];
   for (let i = roots.length - 1; i >= 0; i--) stack.push(roots[i]);
+  let sinceCheck = 0;
   while (stack.length > 0) {
+    if (o.checkpoint && ++sinceCheck >= WALK_CHECK_EVERY) {
+      sinceCheck = 0;
+      o.checkpoint();
+    }
     const v = stack.pop();
     if (v === CLOSE_ARRAY || v === CLOSE_OBJECT) {
       put((v as { close: string }).close);
@@ -717,7 +734,10 @@ export interface EncodeInput {
   readonly beforeSerialize?: () => void;
   /** Objects per serialized piece (default DEFAULT_PIECE_OBJECTS). */
   readonly pieceObjects?: number;
-  /** Runs before each piece is serialized; throws to stop the write (the writer's deadline and memory checks). */
+  /**
+   * Runs during the graph walk (every WALK_CHECK_EVERY values) and before each piece is serialized; throws to stop the
+   * write (the writer's deadline and memory checks).
+   */
   readonly beforePiece?: () => void;
   /** Largest payload to produce (default MAX_PAYLOAD_BYTES): past it, pieces() throws BaseSnapshotError("too-large"). */
   readonly maxPayloadBytes?: number;
@@ -765,7 +785,7 @@ export function encodeGraph(input: EncodeInput, now: () => number = () => perfor
       if (table.length[i]! > 0) spooled++;
     }
   }
-  const survey = surveyGraph(digestRoots(snapshot, baseIndex, table), { root, digest: true, collect: true, records: recSet, classes: input.classes });
+  const survey = surveyGraph(digestRoots(snapshot, baseIndex, table), { root, digest: true, collect: true, records: recSet, classes: input.classes, checkpoint: input.beforePiece });
   const compact = compactBodies(table.at, table.length);
   let postOrder: object[] | undefined = survey.postOrder;
   const payload: SnapshotPayload = {
@@ -1367,11 +1387,19 @@ export interface BaseSnapshotStore {
    * running then is cut off (its body stream is destroyed) and this rejects with BaseSnapshotError("timeout").
    */
   putFile(key: string, file: string, o?: { timeoutMs?: number }): Promise<"stored" | "present">;
-  /** True for the one writer that claimed `key` in the current window. */
-  claim(key: string, now: number): Promise<boolean>;
+  /** True for the one caller that claimed `key` in the window (default WRITE_CLAIM_WINDOW_MS) holding `now`. */
+  claim(key: string, now: number, windowMs?: number): Promise<boolean>;
 }
 
 type SnapshotS3 = Pick<S3ObjectStoreEffect, "getStreamEffect" | "headEffect" | "putIfAbsentEffect">;
+
+/**
+ * The marker a claim on `key` creates for the window holding `now` (`<key>.claim-<window number>`). The window number is
+ * the wall clock divided by the window, so the default 10-minute window keeps the names it always had.
+ */
+export function claimMarkerKey(key: string, now: number, windowMs = WRITE_CLAIM_WINDOW_MS): string {
+  return `${key}.claim-${Math.floor(now / windowMs)}`;
+}
 
 /** Snapshots in S3. Every put carries If-None-Match: * (the bucket refuses any other), as for the shared archives. */
 export function s3BaseSnapshotStore(store: SnapshotS3, bucket: string): BaseSnapshotStore {
@@ -1407,8 +1435,8 @@ export function s3BaseSnapshotStore(store: SnapshotS3, bucket: string): BaseSnap
         void put.catch(() => undefined);
       });
     },
-    claim: (key, now) =>
-      Effect.runPromise(store.putIfAbsentEffect(bucket, `${key}.claim-${Math.floor(now / WRITE_CLAIM_WINDOW_MS)}`, "", { contentType: "text/plain", contentLength: 0 })),
+    claim: (key, now, windowMs) =>
+      Effect.runPromise(store.putIfAbsentEffect(bucket, claimMarkerKey(key, now, windowMs), "", { contentType: "text/plain", contentLength: 0 })),
   };
 }
 
@@ -1432,8 +1460,8 @@ export function localDirBaseSnapshotStore(dir: string): BaseSnapshotStore {
     exists: async (key) => existsSync(path(key)),
     get: async (key) => (existsSync(path(key)) ? createReadStream(path(key), { highWaterMark: 1 << 20 }) : undefined),
     putFile: async (key, file) => (linkOnce(file, path(key)) ? "stored" : "present"),
-    claim: async (key, now) => {
-      const marker = `${path(key)}.claim-${Math.floor(now / WRITE_CLAIM_WINDOW_MS)}`;
+    claim: async (key, now, windowMs) => {
+      const marker = path(claimMarkerKey(key, now, windowMs));
       mkdirSync(dirname(marker), { recursive: true });
       try {
         closeSync(openSync(marker, "wx"));
@@ -1532,6 +1560,17 @@ export class BaseSnapshots {
     return Math.round(this.rssBytes() / 2 ** 20);
   }
 
+  /** Where the RSS is (MB), for the write's lines: the writer's limits are tuned from these. */
+  private memoryFields(): LogFields {
+    try {
+      const m = process.memoryUsage();
+      const mb = (n: number) => Math.round(n / 2 ** 20);
+      return { heap_used_mb: mb(m.heapUsed), heap_total_mb: mb(m.heapTotal), external_mb: mb(m.external), array_buffers_mb: mb(m.arrayBuffers) };
+    } catch {
+      return {};
+    }
+  }
+
   /** One `hygiene.base-snapshot` line. A logging failure never changes the run. */
   emit(action: "write" | "restore" | "shadow" | "skip", outcome: string, fields: LogFields = {}): void {
     try {
@@ -1548,17 +1587,24 @@ export class BaseSnapshots {
 
   /** Whether a snapshot is stored for `parts`; false (logged) when the store cannot say within EXISTS_TIMEOUT_MS. */
   async exists(parts: BaseSnapshotKeyParts): Promise<boolean> {
+    try {
+      return await this.existsKey(baseSnapshotKey(parts));
+    } catch (e) {
+      this.emit("skip", "error", { reason: `exists:${snapshotFailureReason(e)}`, base_sha: parts.sha });
+      return false;
+    }
+  }
+
+  /** Whether anything is stored under `key`; rejects when the store cannot say within EXISTS_TIMEOUT_MS. */
+  private async existsKey(key: string): Promise<boolean> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        this.store.exists(baseSnapshotKey(parts)),
+        this.store.exists(key),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new BaseSnapshotError("timeout", "exists")), EXISTS_TIMEOUT_MS);
         }),
       ]);
-    } catch (e) {
-      this.emit("skip", "error", { reason: `exists:${snapshotFailureReason(e)}`, base_sha: parts.sha });
-      return false;
     } finally {
       clearTimeout(timer);
     }
@@ -1666,8 +1712,9 @@ export class BaseSnapshots {
    */
   /**
    * A PR run that built `parts`' base asks a dedicated writer to store it (`send`, an async invoke of this function)
-   * instead of writing itself: after a PR run, the process is too full and too late for a write. One request per
-   * snapshot per claim window (a `.request` claim beside the key); none when the snapshot is stored already. Never
+   * instead of writing itself: after a PR run, the process is too full and too late for a write. At most one request
+   * per snapshot per WRITER_REQUEST_WINDOW_MS (a `.request` claim beside the key, honoured for its window and the next);
+   * none when the snapshot is stored already. Never
    * throws: every outcome is one `hygiene.base-snapshot` line.
    */
   async requestWrite(parts: BaseSnapshotKeyParts, send: () => Promise<void>): Promise<"requested" | "skipped" | "error"> {
@@ -1679,7 +1726,12 @@ export class BaseSnapshots {
     if (!this.settings.write) return skip("write-off");
     if (await this.exists(parts)) return skip("present");
     try {
-      if (!(await this.store.claim(`${baseSnapshotKey(parts)}.request`, this.wallClock()))) return skip("requested");
+      // A request holds others back for its window and the next one: a writer takes longer than what is left of a
+      // window that is nearly over.
+      const request = `${baseSnapshotKey(parts)}.request`;
+      const now = this.wallClock();
+      if (await this.existsKey(claimMarkerKey(request, now - WRITER_REQUEST_WINDOW_MS, WRITER_REQUEST_WINDOW_MS))) return skip("requested");
+      if (!(await this.store.claim(request, now, WRITER_REQUEST_WINDOW_MS))) return skip("requested");
       await send();
       this.emit("write", "requested", { base_sha: parts.sha, ms: Math.round(this.now() - t0) });
       return "requested";
@@ -1719,7 +1771,7 @@ export class BaseSnapshots {
       if (await this.store.exists(key)) return skip("present");
       ctx.collectGarbage?.();
       const rssMb = this.rssMb();
-      if (rssMb > maxRssMb) return skip("rss", { limit_mb: maxRssMb });
+      if (rssMb > maxRssMb) return skip("rss", { limit_mb: maxRssMb, ...this.memoryFields() });
       if (!(await this.store.claim(key, this.wallClock()))) return skip("claimed");
       const codec = pickCodec(this.settings.codec);
       // The encoded graph holds no big buffer: its payload pieces are produced (and dropped) while they are compressed.
@@ -1772,7 +1824,7 @@ export class BaseSnapshots {
       pastDeadline();
       const t2 = this.now();
       const outcome = await this.store.putFile(key, file, { timeoutMs: writeDeadline - t2 });
-      this.emit("write", outcome, { base_sha: base.sha, bytes: HEADER_BYTES + header.compressedBytes, uncompressed_bytes: header.uncompressedBytes, upload_ms: Math.round(this.now() - t2), ms: Math.round(this.now() - t0), ...stats });
+      this.emit("write", outcome, { base_sha: base.sha, bytes: HEADER_BYTES + header.compressedBytes, uncompressed_bytes: header.uncompressedBytes, upload_ms: Math.round(this.now() - t2), ms: Math.round(this.now() - t0), ...stats, ...this.memoryFields() });
       return outcome;
     } catch (e) {
       if (e instanceof BaseSnapshotError && e.reason === "unsupported-graph") {
@@ -1782,7 +1834,7 @@ export class BaseSnapshots {
       if (e instanceof BaseSnapshotError && (e.reason === "deadline" || e.reason === "rss-during" || e.reason === "too-large" || (e.reason === "timeout" && e.message.includes("upload")))) {
         // Stopped on purpose. Before the upload nothing was stored; an upload cut off at the deadline may still have
         // completed on S3's side, which is harmless (a complete, verified object under its If-None-Match key).
-        this.emit("write", "stopped", { reason: e.reason, base_sha: base.sha, ms: Math.round(this.now() - t0), rss_mb: this.rssMb() });
+        this.emit("write", "stopped", { reason: e.reason, base_sha: base.sha, ms: Math.round(this.now() - t0), rss_mb: this.rssMb(), ...this.memoryFields() });
         return "skipped";
       }
       this.emit("write", "error", { reason: snapshotFailureReason(e), base_sha: base.sha, ms: Math.round(this.now() - t0) });

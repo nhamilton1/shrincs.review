@@ -1355,8 +1355,10 @@ export class BaseArchiveCache {
   /**
    * The dedicated writer (a `hygiene.base-snapshot-write` invocation, main.ts): builds `sha` in full and stores its
    * snapshot under WRITER_LIMITS. It starts from nothing: a warm base would be walked forward rather than built (and a
-   * walked base is never written), and the previous base's records would share the memory the write needs. Returns
-   * the outcome for the invocation's log line; the store's own lines say why.
+   * walked base is never written), and the previous base's records would share the memory the write needs. It drops
+   * the built base's checkout before the write and its snapshot and index after it, so the instance ends like one after
+   * `release` (no base; the record cache keeps its records for the next build). Returns the outcome
+   * for the invocation's log line; the store's own lines say why.
    */
   async buildAndWriteSnapshot(
     trees: HeadTrees,
@@ -1381,21 +1383,33 @@ export class BaseArchiveCache {
       });
     }
     await Effect.runPromise(this.loadEffect(trees, sha, undefined, opts));
-    return this.serialize(async () => {
-      const pending = this.pendingWrite;
+    const outcome = await this.serialize(async () => {
+      let pending = this.pendingWrite;
       this.pendingWrite = undefined;
-      const e = pending?.entry;
+      let e = pending?.entry;
       if (!pending || !e || this.closed || this.entry !== e || e.sha !== sha || !e.snapshot || !e.baseIndex) {
         s.emit("skip", "skipped", { reason: "not-built", base_sha: sha });
         return "not-built";
       }
-      return s.write({ sha: e.sha, snapshot: e.snapshot, baseIndex: e.baseIndex }, pending.table, {
+      const base = { sha: e.sha, snapshot: e.snapshot, baseIndex: e.baseIndex };
+      const table = pending.table;
+      // The graph holds the checkout root as a string only, never the checkout: let go of its file buffers (up to
+      // 512 MB) before the write allocates. The instance is cold afterwards, like any instance after a release.
+      this.entry = undefined;
+      rmSync(e.checkout.root, { recursive: true, force: true });
+      e = undefined;
+      pending = undefined;
+      return s.write(base, table, {
         writer: ctx.writer,
         elapsedMs: 0,
         collectGarbage: this.collectGarbage,
         limits: WRITER_LIMITS,
       });
     });
+    // The snapshot, index and checkout are unreachable now (the record cache keeps its records, as after `release`):
+    // collect them before this instance's next event loads a base beside them.
+    this.reclaimMemory(trees.times);
+    return outcome;
   }
 
   /** Writes a progress line; a logging failure never changes the load. */
