@@ -54,6 +54,13 @@ import {
   requireNativeQueueCiEffect,
 } from "./queue-gate.ts";
 import { s3SharedArchives, type SharedArchives } from "./shared-archives.ts";
+import {
+  BASE_SNAPSHOT_ENV,
+  BaseSnapshots,
+  baseSnapshotSettingsFromEnv,
+  resolveCodeHash,
+  s3BaseSnapshotStore,
+} from "./base-snapshots.ts";
 import { HYGIENE_API_LOOKUP_BUDGET_MS, HYGIENE_API_WRITE_BUDGET_MS, lookupDeadline, writeDeadline } from "./lookup-budget.ts";
 import { isQueueTip } from "./queue-identity.ts";
 import { isTrainVerdictRequest, trainVerdict, trainVerdictPrs, TRAIN_VERDICT_KIND, type TrainVerdictRequest, type TrainVerdictResult } from "./train-verdict.ts";
@@ -73,6 +80,7 @@ export const OPTIONAL_ENV = [
   "SPAM_GUARD_EXTRA_DOMAINS",
   "SPAM_GUARD_MAX_WRITES_PER_MIN",
   "SPAM_GUARD_GUIDANCE_REPLIES",
+  ...BASE_SNAPSHOT_ENV,
 ] as const;
 
 export type HygieneConfig = Record<(typeof REQUIRED_ENV)[number], string> & Partial<Record<(typeof OPTIONAL_ENV)[number], string>>;
@@ -89,6 +97,8 @@ export interface HygienePorts {
   queueStore?: QueueCheckpoint["store"];
   /** Override the shared base archives (tests); production reads BASE_ARCHIVE_BUCKET. */
   sharedArchives?: SharedArchives;
+  /** Override the prebuilt base snapshots (tests; null: none); production reads HYGIENE_BASE_SNAPSHOT_* and BASE_ARCHIVE_BUCKET. */
+  baseSnapshots?: BaseSnapshots | null;
   fetch?: FetchLike;
   sleep?: (ms: number) => Promise<void>;
   scratchDir?: string;
@@ -107,6 +117,27 @@ interface SqsEvent {
 
 export type HygieneEvent = NormalizedEvent | SqsEvent | TrainVerdictRequest;
 export type HygieneHandlerOutput = HygieneResult | TrainVerdictResult | { batchItemFailures: { itemIdentifier: string }[] };
+
+/**
+ * Prebuilt base snapshots from the environment, or undefined when they are off (the default), when there is no
+ * bucket, or when the code cannot be identified (a snapshot built by other code must never be restored). Invalid
+ * values fall back to off and are named (never their values) in a warning.
+ */
+export function baseSnapshotsFromConfig(cfg: HygieneConfig, log: Logger, env: Record<string, string | undefined> = process.env): BaseSnapshots | undefined {
+  const { settings, problems } = baseSnapshotSettingsFromEnv(cfg);
+  if (problems.length > 0) log.warn("hygiene.base-snapshot", { action: "skip", outcome: "invalid-env", reason: problems.join(",") });
+  if (settings.mode === "off" && !settings.write) return undefined;
+  if (!cfg.BASE_ARCHIVE_BUCKET) {
+    log.warn("hygiene.base-snapshot", { mode: settings.mode, action: "skip", outcome: "disabled", reason: "no-bucket" });
+    return undefined;
+  }
+  const codeHash = resolveCodeHash({ HYGIENE_BASE_SNAPSHOT_BUILD_ID: cfg.HYGIENE_BASE_SNAPSHOT_BUILD_ID, LAMBDA_TASK_ROOT: env.LAMBDA_TASK_ROOT });
+  if (!codeHash) {
+    log.warn("hygiene.base-snapshot", { mode: settings.mode, action: "skip", outcome: "disabled", reason: "no-code-hash" });
+    return undefined;
+  }
+  return new BaseSnapshots(settings, s3BaseSnapshotStore(new S3ObjectStore(), cfg.BASE_ARCHIVE_BUCKET), codeHash, log);
+}
 
 const isSqs = (e: unknown): e is SqsEvent => !!e && typeof e === "object" && Array.isArray((e as SqsEvent).Records);
 const defaultTrustedLoad = TrustedConfigLoader.prototype.load;
@@ -143,7 +174,7 @@ export function transientHygieneSkipReason(error: unknown): TransientHygieneSkip
  * `PeopleCache.getEffect`, `validateMergeTreeEffect`, `requireNativeQueueCiEffect`, and `reconcileQueueGateEffect`
  * with scoped `HeadTrees` cleanup on success, failure, and interruption.
  */
-export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts): (event: HygieneEvent) => Effect.Effect<HygieneHandlerOutput, unknown> {
+export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts): (event: HygieneEvent, remainingMs?: number) => Effect.Effect<HygieneHandlerOutput, unknown> {
   const verifyCi = cfg.VERIFY_MERGE_GROUP_CI === "true";
   const trainVerdictOnly = cfg.TRAIN_VERDICT_ONLY === "true";
   if (cfg.VERIFY_MERGE_GROUP_CI !== undefined && !verifyCi && cfg.VERIFY_MERGE_GROUP_CI !== "false") {
@@ -201,6 +232,8 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
   const designationsCache = new DesignationsCache();
   // Kept across invocations of this instance: records parsed and checked before are not parsed or checked again.
   const treeValidation = new TreeValidation();
+  const baseSnapshots = ports.baseSnapshots === undefined ? baseSnapshotsFromConfig(cfg, log) : (ports.baseSnapshots ?? undefined);
+  treeValidation.baseArchives.useSnapshots(baseSnapshots);
   const headFiles = new HeadFileCache();
   // 01 REQ-762: hygiene owns 55% of 5,000/h; one invocation may use at most this many calls.
   const budget = intEnv(cfg.GITHUB_CALL_BUDGET, 120, 10, 2000);
@@ -761,7 +794,10 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
         // (41 Runtime.OutOfMemory in 6 h on 2026-12-24/25, which leave no log line of their own).
         // base_sha / advance_outcome: which base commit(s) the run validated against and how the warm base got there
         // (hit, identical, advanced:hops=N, behind-ephemeral:hops=N, full-reload:<reason>, group-...).
-        log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, base_sha: steps.noted("base_sha"), advance_outcome: steps.noted("advance_outcome"), base_reclaim_rss_mb: steps.noted("base_reclaim_rss_mb"), github_calls: gh.used, step_ms: steps.report(), rss_mb: Math.round(process.memoryUsage.rss() / 2 ** 20), record_cache: { ...treeValidation.records.stats }, rate_limit: gh.rateLimit, calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
+        log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, base_sha: steps.noted("base_sha"), advance_outcome: steps.noted("advance_outcome"), base_snapshot: steps.noted("base_snapshot"), base_reclaim_rss_mb: steps.noted("base_reclaim_rss_mb"), github_calls: gh.used, step_ms: steps.report(), rss_mb: Math.round(process.memoryUsage.rss() / 2 ** 20), record_cache: { ...treeValidation.records.stats }, rate_limit: gh.rateLimit, calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
+        // A base this run built in full is stored for other instances only now, after the gate result is posted
+        // (HYGIENE_BASE_SNAPSHOT_WRITE). It never fails the run.
+        yield* Effect.promise(() => treeValidation.baseArchives.writePendingSnapshot({ writer: event.delivery, elapsedMs: steps.report().total ?? 0 }));
         return res;
       }).pipe(
         Effect.catch((raw): Effect.Effect<HygieneResult, unknown> => {
@@ -799,7 +835,11 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
 
   return Effect.fn("hygiene.handleEvent")(function* (
     event: HygieneEvent,
+    /** The Lambda context's remaining time at the start of the invocation, when known. */
+    remainingMs?: number,
   ): Effect.fn.Return<HygieneHandlerOutput, unknown> {
+    // Base snapshot reads and writes stop short of this invocation's timeout.
+    baseSnapshots?.startInvocation(remainingMs);
     if (trainVerdictOnly) {
       if (!isTrainVerdictRequest(event)) {
         return yield* Effect.fail(new Error("hygiene: train-verdict-only mode rejects non-verdict events"));
@@ -862,14 +902,20 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
   });
 }
 
+/** The part of the Lambda context hygiene reads. */
+export interface HygieneLambdaContext {
+  getRemainingTimeInMillis?: () => number;
+}
+
 export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
   const handleEventEffect = makeHygieneHandlerEffect(cfg, ports);
-  return (event: HygieneEvent): Promise<HygieneHandlerOutput> => runHttpClient(handleEventEffect(event));
+  return (event: HygieneEvent, context?: HygieneLambdaContext): Promise<HygieneHandlerOutput> =>
+    runHttpClient(handleEventEffect(event, context?.getRemainingTimeInMillis?.()));
 }
 
 let cached: ReturnType<typeof makeHygieneHandler> | undefined;
 
-export async function handler(event: HygieneEvent) {
+export async function handler(event: HygieneEvent, context?: HygieneLambdaContext) {
   cached ??= makeHygieneHandler(configFromEnv(), { secrets: new CachedSecretStore(), invoker: new LambdaInvoker() });
-  return cached(event);
+  return cached(event, context);
 }

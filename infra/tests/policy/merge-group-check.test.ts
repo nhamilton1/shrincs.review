@@ -46,14 +46,32 @@ describe("hygiene verification of merge group CI (ADR 0036)", () => {
   it("confines the enabled hygiene checkpoint grant to queue-ci objects", () => {
     const policy = resources(broker, "aws_iam_role_policy").find(r => r.name === "hygiene")!.body;
     expect(policy).toMatch(/var\.verify_merge_group_ci \? \[\s*\{ Sid = "QueueCiAttempts".*Action = \["s3:GetObject", "s3:PutObject"\], Resource = "\$\{aws_s3_bucket\.audit\.arn\}\/queue-ci\/\*"/);
-    // Every other S3 grant is on the shared base-archive bucket (infra/lambdas/hygiene/shared-archives.ts), not the audit bucket.
+    // Every other S3 grant is on the shared base-archive bucket (infra/lambdas/hygiene/shared-archives.ts and its
+    // prebuilt base snapshots, base-snapshots.ts), not the audit bucket.
     const s3Statements = policy.split("\n").filter((l) => /"s3:/.test(l));
     const onAudit = s3Statements.filter((l) => l.includes("aws_s3_bucket.audit"));
     expect(onAudit.flatMap((l) => l.match(/"s3:[^"]+"/g) ?? [])).toEqual(['"s3:GetObject"', '"s3:PutObject"']);
     for (const l of s3Statements.filter((l) => !l.includes("aws_s3_bucket.audit"))) {
-      expect(l).toMatch(/Resource = (?:"\$\{aws_s3_bucket\.base_archives\.arn\}\/archives\/\*"|aws_s3_bucket\.base_archives\.arn) \}/);
+      expect(l).toMatch(/Resource = (?:"\$\{aws_s3_bucket\.base_archives\.arn\}\/(?:archives|base-snapshots)\/\*"|aws_s3_bucket\.base_archives\.arn) \}/);
     }
-    expect(s3Statements).toHaveLength(3);
+    expect(s3Statements).toHaveLength(4);
+  });
+
+  it("confines base snapshots to their prefix, expires them, and leaves hygiene unchanged while they are off", () => {
+    const policy = resources(broker, "aws_iam_role_policy").find((r) => r.name === "hygiene")!.body;
+    expect(policy).toMatch(/\{ Sid = "BaseSnapshots", Effect = "Allow", Action = \["s3:GetObject", "s3:PutObject"\], Resource = "\$\{aws_s3_bucket\.base_archives\.arn\}\/base-snapshots\/\*" \}/);
+    const lifecycle = resources(broker, "aws_s3_bucket_lifecycle_configuration").find((r) => r.name === "base_archives")!.body;
+    expect(lifecycle).toMatch(/rule \{\s*id\s*=\s*"base-snapshots-2d"\s+status\s*=\s*"Enabled"\s+filter \{\s*prefix\s*=\s*"base-snapshots\/"\s*\}\s+expiration \{\s*days\s*=\s*2\s*\}/);
+    expect(varDefault("modules/github-app-broker/variables.tf", "hygiene_base_snapshot_mode")).toBe('"off"');
+    expect(varDefault("modules/github-app-broker/variables.tf", "hygiene_base_snapshot_write")).toBe("false");
+    // Each switch reaches the function only when it is not the default.
+    expect(broker).toMatch(/var\.hygiene_base_snapshot_mode != "off" \? \{ HYGIENE_BASE_SNAPSHOT_MODE = var\.hygiene_base_snapshot_mode \} : \{\}/);
+    expect(broker).toMatch(/var\.hygiene_base_snapshot_write \? \{ HYGIENE_BASE_SNAPSHOT_WRITE = "on" \} : \{\}/);
+    expect(broker).toMatch(/var\.hygiene_base_snapshot_write_max_rss_mb != null \? \{ HYGIENE_BASE_SNAPSHOT_WRITE_MAX_RSS_MB = tostring\(var\.hygiene_base_snapshot_write_max_rss_mb\) \} : \{\}/);
+    expect(varDefault("modules/github-app-broker/variables.tf", "hygiene_base_snapshot_write_max_rss_mb")).toBe("null");
+    expect(broker).toMatch(/each\.key == "hygiene" \? local\.hygiene_snapshot_env : \{\}/);
+    // Puts are single conditional PUTs, as for the archives: the bucket's NoOverwrite deny covers every key.
+    expect(code("lambdas/hygiene/base-snapshots.ts")).toMatch(/putIfAbsentEffect\(bucket, key, body/);
   });
 
   it("never lets a shared base archive be replaced: every PutObject must carry If-None-Match", () => {

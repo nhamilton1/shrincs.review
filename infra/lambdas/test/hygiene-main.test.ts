@@ -13,11 +13,12 @@ import { ArchiveCheckout } from "../hygiene/archive-checkout.ts";
 import { StaticTokenSource } from "../lib/broker-client.ts";
 import { FakeInvoker, MemoryObjectStore, StaticSecrets, fakeFetch, jsonResponse, type FakeRequest } from "../lib/fakes.ts";
 import { extractTarGz, safeRelative, TarLimitError } from "../lib/tar.ts";
-import { configFromEnv, makeHygieneHandler, REQUIRED_ENV } from "../hygiene/main.ts";
+import { baseSnapshotsFromConfig, configFromEnv, makeHygieneHandler, REQUIRED_ENV } from "../hygiene/main.ts";
 import { HeadFileCache, HeadTrees, POST_NETWORK_RETRIES, StepTimes, TrustedConfigLoader } from "../hygiene/adapters.ts";
 import { BudgetExhaustedError, RateLimitedError, type GitHubClient } from "../lib/github.ts";
 import { normalize, type NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { HygieneResult } from "../hygiene/handler.ts";
+import { BaseSnapshots, DEFAULT_BASE_SNAPSHOT_SETTINGS, localDirBaseSnapshotStore, type BaseSnapshotStore } from "../hygiene/base-snapshots.ts";
 
 const ROOT = new URL("../../..", import.meta.url).pathname;
 const REPO = "shrincsnet/shrincs.review";
@@ -1817,5 +1818,76 @@ describe("hygiene spam-guard real-time enforcement", () => {
     }));
     expect(s.minimizedNodes).toEqual([{ id: "PRR_941", classifier: "SPAM" }]);
     expect(s.orgBlocks).toEqual(["rev-spammer"]);
+  });
+});
+
+describe("hygiene prebuilt base snapshots", () => {
+  it("stores the snapshot of a base it built only after the run's gate check is posted", async () => {
+    const gh = github();
+    const api = taskApi(true);
+    // The merge tree's changed file, read over GraphQL, so the run validates it as an overlay on a full base load.
+    const graphql = (r: FakeRequest): Response | undefined => {
+      if (r.url.origin !== GH || r.url.pathname !== "/graphql" || r.method !== "POST") return undefined;
+      const { variables } = JSON.parse(r.body) as { variables: Record<string, unknown> };
+      const object: Record<string, unknown> = {};
+      for (let i = 0; typeof variables[`p${i}`] === "string"; i++) {
+        const text = readFileSync(join(FIXTURE, variables[`p${i}`] as string), "utf8");
+        object[`f${i}`] = { mode: 0o100644, object: { byteSize: Buffer.byteLength(text), isBinary: false, isTruncated: false, text } };
+      }
+      return jsonResponse({ data: { repository: { object } } });
+    };
+    const f = fakeFetch(graphql, gh.route, api.route);
+    const scratchDir = mkdtempSync(join(tmpdir(), "hyg-"));
+    const storeDir = mkdtempSync(join(tmpdir(), "hyg-snap-"));
+    const order: string[] = [];
+    const local = localDirBaseSnapshotStore(storeDir);
+    const store: BaseSnapshotStore = {
+      exists: (k) => (order.push(`exists:checks=${gh.checks.length}`), local.exists(k)),
+      get: (k) => (order.push(`get:checks=${gh.checks.length}`), local.get(k)),
+      claim: (k, n) => (order.push(`claim:checks=${gh.checks.length}`), local.claim(k, n)),
+      putFile: (k, file) => (order.push(`put:checks=${gh.checks.length}`), local.putFile(k, file)),
+    };
+    const logged: Record<string, unknown>[] = [];
+    const logger = { ...quiet, info(msg: string, fields: Record<string, unknown>) { logged.push({ msg, ...fields }); } };
+    const baseSnapshots = new BaseSnapshots({ ...DEFAULT_BASE_SNAPSHOT_SETTINGS, write: true, writeMaxRssMb: 1_000_000 }, store, "test-build-1", logger, { tmpDir: scratchDir });
+    const broker = new FakeInvoker({ "shrincs-review-broker-hygiene": () => ({ token: "ghs_hygiene", expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { contents: "read" } }) });
+    const h = makeHygieneHandler(configFromEnv(env), { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: broker, fetch: f, sleep: async () => {}, scratchDir, logger, baseSnapshots });
+    try {
+      expect(await h(prEvent())).toMatchObject({ evaluated: [5] });
+      expect(gh.checks).toHaveLength(1);
+      const done = logged.findIndex((l) => l.msg === "hygiene.done");
+      expect(done).toBeGreaterThanOrEqual(0);
+      expect(logged[done]).toMatchObject({ base_sha: MAIN, advance_outcome: "full-reload:cold" });
+      // Nothing touched the store before the check was posted, and the write came after hygiene.done.
+      expect(order).toEqual(["exists:checks=1", "claim:checks=1", "put:checks=1"]);
+      const write = logged.findIndex((l) => l.msg === "hygiene.base-snapshot");
+      expect(write).toBeGreaterThan(done);
+      expect(logged[write]).toMatchObject({ action: "write", outcome: "stored", base_sha: MAIN, mode: "off" });
+      expect(walk(storeDir).filter((p) => p.endsWith(".bin"))).toHaveLength(1);
+      // The next run on the same base is a warm hit: nothing more to write.
+      await h(prEvent("pull_request.synchronize"));
+      expect(order).toHaveLength(3);
+    } finally {
+      rmSync(scratchDir, { recursive: true, force: true });
+      rmSync(storeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps base snapshots off unless the environment turns them on, and needs a bucket and a code identity", () => {
+    const warns: Record<string, unknown>[] = [];
+    const logger = { ...quiet, warn(msg: string, fields: Record<string, unknown>) { warns.push({ msg, ...fields }); } };
+    const cfg = (extra: Record<string, string>) => configFromEnv({ ...env, ...extra });
+    expect(baseSnapshotsFromConfig(cfg({}), logger, {})).toBeUndefined();
+    expect(warns).toEqual([]);
+    expect(baseSnapshotsFromConfig(cfg({ HYGIENE_BASE_SNAPSHOT_MODE: "shadow" }), logger, {})).toBeUndefined();
+    expect(warns.at(-1)).toMatchObject({ reason: "no-bucket" });
+    expect(baseSnapshotsFromConfig(cfg({ HYGIENE_BASE_SNAPSHOT_MODE: "shadow", BASE_ARCHIVE_BUCKET: "b" }), logger, {})).toBeUndefined();
+    expect(warns.at(-1)).toMatchObject({ reason: "no-code-hash" });
+    const on = baseSnapshotsFromConfig(cfg({ HYGIENE_BASE_SNAPSHOT_MODE: "enforce", HYGIENE_BASE_SNAPSHOT_WRITE: "on", BASE_ARCHIVE_BUCKET: "b", HYGIENE_BASE_SNAPSHOT_BUILD_ID: "rel-1" }), logger, {});
+    expect(on?.settings).toMatchObject({ mode: "enforce", write: true });
+    // The build id plus the Node/V8 runtime: a patched runtime under the same bundle gets a new key.
+    expect(on?.codeHash).toMatch(/^rel-1\.rt-[0-9a-f]{12}$/);
+    expect(baseSnapshotsFromConfig(cfg({ HYGIENE_BASE_SNAPSHOT_MODE: "always" }), logger, {})).toBeUndefined();
+    expect(warns.at(-1)).toMatchObject({ outcome: "invalid-env", reason: "HYGIENE_BASE_SNAPSHOT_MODE" });
   });
 });

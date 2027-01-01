@@ -67,6 +67,26 @@ describe("LeanRecordCache", () => {
     expect(readdirSync(dir)).toEqual(["a"]);
   });
 
+  it("starts a fresh spool on clear(), so a rebuild after a failed snapshot restore does not grow the old one", () => {
+    const c = new LeanRecordCache(dir);
+    const spoolOf = (x: LeanRecordCache) => (x as unknown as { spool: TextSpool }).spool;
+    const parse = () => ({ data: { a: 1 }, body: Buffer.from("body one", "utf8") });
+    const first = c.recordBytes("tasks/a.md", Buffer.from("x"), parse);
+    const old = spoolOf(c);
+    const oldBytes = old.bytes;
+    expect(oldBytes).toBeGreaterThan(0);
+    c.clear();
+    expect(spoolOf(c)).not.toBe(old);
+    expect(spoolOf(c).bytes).toBe(0);
+    // The rebuild parses again (the cache is empty) and spools into the new file only.
+    const again = c.recordBytes("tasks/a.md", Buffer.from("x"), parse);
+    expect(again.body).toBe("body one");
+    expect(old.bytes).toBe(oldBytes);
+    // A record taken before clear() still reads its body from the old spool.
+    expect(first.body).toBe("body one");
+    c.close();
+  });
+
   it("reads back spooled text before and after a flush", () => {
     const spool = new TextSpool(dir);
     const texts = ["", "a", "é🦀", "x".repeat(3 << 20), "tail"];

@@ -74,6 +74,13 @@ export interface AdvanceBaseOptions {
   times?: StepTimes;
   /** Called once with a short reason (`diverged`, `hop-gap`, `too-many-files`, `behind:...`) whenever the advance falls back. */
   onFallback?: (reason: string) => void;
+  /**
+   * Asked once with the first compare's `ahead_by` when the target is ahead: true falls back (`snapshot-preferred`)
+   * before any further GitHub call, because the caller can restore the target faster than the walk would take
+   * (a stored base snapshot, base-snapshots.ts). The caller checks the store only for a walk long enough to matter,
+   * so a short advance makes no extra request. Never asked for a `behind` target, which stays an ephemeral view.
+   */
+  preferReload?: (aheadBy: number) => boolean | Promise<boolean>;
 }
 
 type CompareResult = {
@@ -484,6 +491,13 @@ export function advanceBaseCheckoutEffect(
     }
 
     if (first.status === "ahead") {
+      const prefer = opts.preferReload;
+      const aheadBy = first.ahead_by;
+      if (prefer && isCount(aheadBy)) {
+        // A failing check counts as "no": the walk goes ahead as without it.
+        const preferred = yield* Effect.tryPromise({ try: async () => prefer(aheadBy), catch: (e) => e }).pipe(Effect.catch(() => Effect.succeed(false)));
+        if (preferred) return fail("snapshot-preferred");
+      }
       const walk = yield* walkAhead(compare, cachedSha, targetBaseSha, first, true, callsLeft, 1);
       if (typeof walk === "string") return fail(walk);
       const present: string[] = [];

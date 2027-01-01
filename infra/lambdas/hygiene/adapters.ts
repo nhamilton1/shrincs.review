@@ -20,7 +20,7 @@ import { loadGovernance, loadRepo, type RecordCheckout } from "../../../checker/
 import { loadPolicy, type Policy } from "../../../checker/src/policy.ts";
 import { validateContent } from "../../../checker/src/validate.ts";
 import { FOLLOW_UP_TREE_RULES, followUpPolicyKeyFor } from "../../../checker/src/follow-ups.ts";
-import { LeanRecordCache } from "../../../checker/src/lean-records.ts";
+import { LeanRecordCache, type LeanRecordTable } from "../../../checker/src/lean-records.ts";
 import type { RecordCache } from "../../../checker/src/record-cache.ts";
 import { buildRepoSnapshot, patchRepoSnapshot, type RepoSnapshot } from "../../../checker/src/repo-snapshot.ts";
 import {
@@ -42,6 +42,7 @@ import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { GithubPort, PrDetails, TaskApiPort } from "./handler.ts";
 import { ArchiveCheckout, OverlayArchiveCheckout } from "./archive-checkout.ts";
 import { advanceBaseCheckoutEffect, type AdvanceBaseResult } from "./base-archive-advance.ts";
+import { snapshotFailureReason, type BaseSnapshotKeyParts, type BaseSnapshots } from "./base-snapshots.ts";
 import { queuedHead } from "./queue-head.ts";
 import { teeToFile, type SharedArchives } from "./shared-archives.ts";
 
@@ -910,6 +911,13 @@ interface BaseArchiveEntry {
   baseIndex?: BaseValidationIndex;
 }
 
+/** A base just built in full, to be stored as a snapshot once the run's gate result is posted. */
+interface PendingSnapshotWrite {
+  entry: BaseArchiveEntry;
+  /** The record cache's entries right after the build (the run's head trees change the cache afterwards). */
+  table: LeanRecordTable;
+}
+
 let exposedGc: (() => void) | null | undefined;
 
 /**
@@ -937,6 +945,8 @@ export class BaseArchiveCache {
   private readonly inFlight = new Map<string, Promise<BaseArchiveView>>();
   private writeQueue: Promise<void> = Promise.resolve();
   private closed = false;
+  private snapshots: BaseSnapshots | undefined;
+  private pendingWrite: PendingSnapshotWrite | undefined;
 
   /**
    * `collectGarbage` runs a full collection and returns whether it could. `log` gets the `hygiene.base-reload-*`
@@ -946,6 +956,14 @@ export class BaseArchiveCache {
     private readonly collectGarbage: () => boolean = fullGarbageCollection,
     private readonly log: Logger = makeLogger({ fn: "hygiene" }),
   ) {}
+
+  /**
+   * Prebuilt base snapshots (base-snapshots.ts), per HYGIENE_BASE_SNAPSHOT_MODE / _WRITE. Undefined (the default):
+   * every full load builds, as before.
+   */
+  useSnapshots(snapshots: BaseSnapshots | undefined): void {
+    this.snapshots = snapshots;
+  }
 
   /** The cached base checkout SHA, when one is loaded. */
   get sha(): string | undefined {
@@ -1051,6 +1069,8 @@ export class BaseArchiveCache {
       let reloadReason = !previous ? "cold" : !previous.checkout.source ? "spilled" : !gh ? "no-client" : "unknown";
       if (gh && previous && previous.checkout.source) {
         if (opts.policy) this.ensurePrepared(previous, opts, times);
+        // Enforce: a long walk forward (many hops, mostly GitHub waits) loses to restoring the target's snapshot.
+        const preferReload = this.snapshotPreferReload(sha, opts);
         const advanced = await Effect.runPromise(advanceBaseCheckoutEffect(gh, previous.sha, previous.checkout, sha, {
           shouldKeepPath: shouldKeepValidationPath,
           isRateLimitError: isGitHubRateLimitError,
@@ -1058,6 +1078,7 @@ export class BaseArchiveCache {
           onFallback: (reason) => {
             reloadReason = reason;
           },
+          ...(preferReload ? { preferReload } : {}),
         }));
         if (advanced) {
           const advanceAdded = new Set(advanced.delta.addedOrModified.keys());
@@ -1116,6 +1137,7 @@ export class BaseArchiveCache {
             const nextEntry: BaseArchiveEntry = { sha, checkout: advanced.checkout, snapshot: nextSnapshot, baseIndex: nextIndex };
             if (opts.policy) this.ensurePrepared(nextEntry, opts, times);
             this.entry = nextEntry;
+            this.pendingWrite = undefined;
             return this.view(nextEntry);
           }
           return { checkout: advanced.checkout, snapshot: nextSnapshot, baseIndex: nextIndex };
@@ -1132,6 +1154,7 @@ export class BaseArchiveCache {
       // entry moves back. The next request for current main walks it forward again in hops, without a tarball.
       if (previous) {
         this.entry = undefined;
+        this.pendingWrite = undefined;
         rmSync(previous.checkout.root, { recursive: true, force: true });
         previous = undefined;
         this.reclaimMemory(times);
@@ -1143,6 +1166,7 @@ export class BaseArchiveCache {
       }
       checkout.seal();
       const entry: BaseArchiveEntry = { sha, checkout };
+      let built = false;
       try {
         if (opts.policy) {
           // A 600 s timeout never reaches `hygiene.done`, so this line is the only record of how the reload got here.
@@ -1156,7 +1180,10 @@ export class BaseArchiveCache {
             ...(times ? baseReloadProgress(times) : {}),
             rss_mb: Math.round(process.memoryUsage.rss() / 2 ** 20),
           }));
-          this.ensurePrepared(entry, opts, times);
+          if (!(await this.prepareFromSnapshot(entry, opts, times))) {
+            this.ensurePrepared(entry, opts, times);
+            built = true;
+          }
           this.progress("hygiene.base-reload-prepared", () => ({
             base_sha: sha,
             advance_outcome: reloadOutcome,
@@ -1179,8 +1206,141 @@ export class BaseArchiveCache {
         return { checkout: entry.checkout, snapshot: entry.snapshot, baseIndex: entry.baseIndex };
       }
       this.entry = entry;
+      if (built && this.snapshots?.settings.write && opts.records instanceof LeanRecordCache && entry.snapshot && entry.baseIndex) {
+        this.pendingWrite = { entry, table: opts.records.exportTable() };
+      }
       return this.view(entry);
     });
+  }
+
+  /** Key of the snapshot a full load of `sha` with `opts` would use, when snapshots are on and the cache is lean. */
+  private snapshotParts(sha: string, opts: BaseArchiveLoadOptions): BaseSnapshotKeyParts | undefined {
+    const s = this.snapshots;
+    if (!s || !opts.policy || !(opts.records instanceof LeanRecordCache)) return undefined;
+    return s.keyParts(sha, linkTypesKey(opts.policy), followUpPolicyKeyFor(opts.policy));
+  }
+
+  /**
+   * Enforce only: whether a warm hop walk `aheadBy` commits long should give way to restoring the stored snapshot of
+   * `sha`. The store is asked (one HEAD, bounded by EXISTS_TIMEOUT_MS) only for walks longer than `walkMaxCommits`.
+   */
+  private snapshotPreferReload(sha: string, opts: BaseArchiveLoadOptions): ((aheadBy: number) => Promise<boolean>) | undefined {
+    const s = this.snapshots;
+    if (s?.mode !== "enforce" || s.settings.walkMaxCommits <= 0) return undefined;
+    const parts = this.snapshotParts(sha, opts);
+    if (!parts) return undefined;
+    const walkMax = s.settings.walkMaxCommits;
+    return async (aheadBy) => aheadBy > walkMax && (await s.exists(parts));
+  }
+
+  /**
+   * On a full load, after the previous base was let go and the checkout is unpacked (the restore needs its root):
+   * - shadow (sampled): restore the stored snapshot, compare its digest, drop it and collect garbage, so the build
+   *   that follows never runs beside a restored graph. Returns false.
+   * - enforce: restore it into `entry` and the record cache instead of building. Returns true when it did; on any
+   *   failure nothing of the restore is kept, the reason is logged and the caller builds.
+   */
+  private async prepareFromSnapshot(entry: BaseArchiveEntry, opts: BaseArchiveLoadOptions, times?: StepTimes): Promise<boolean> {
+    const s = this.snapshots;
+    if (!s || s.mode === "off") return false;
+    const parts = this.snapshotParts(entry.sha, opts);
+    if (!parts) {
+      s.emit("skip", "skipped", { reason: "no-lean-cache", base_sha: entry.sha });
+      return false;
+    }
+    const records = opts.records as LeanRecordCache;
+    if (s.mode === "shadow") {
+      if (!s.sampleShadow()) return false;
+      // A warm record cache holds the previous base's records, most of a graph: a restore beside it would hold
+      // nearly two. Shadow only observes, so it runs on true cold loads only and never clears the cache.
+      if (records.size > 0) {
+        s.emit("skip", "skipped", { reason: "shadow-warm-cache", base_sha: entry.sha, cached: records.size });
+        return false;
+      }
+      await s.shadow(parts, entry.checkout.root, records);
+      times?.note("base_snapshot", "shadow");
+      this.reclaimMemory(times);
+      return false;
+    }
+    const t0 = performance.now();
+    try {
+      if (records.size > 0) {
+        // A warm reload: the record cache still holds the previous base's records (the build would reuse them; a
+        // restore replaces them all). Restoring beside them would hold nearly two graphs, so let them go first, but
+        // only when there is a snapshot to restore: without one the build keeps its cache hits.
+        if (!(await s.exists(parts))) {
+          s.emit("restore", "miss", { reason: "not-found", base_sha: entry.sha, ms: Math.round(performance.now() - t0) });
+          times?.note("base_snapshot", "miss");
+          return false;
+        }
+        const cached = records.size;
+        records.clear();
+        this.reclaimMemory(times);
+        s.emit("restore", "cache-cleared", { base_sha: entry.sha, cached });
+      }
+      const r = await s.restore(parts, entry.checkout.root, records);
+      if (!r) {
+        s.emit("restore", "miss", { reason: "not-found", base_sha: entry.sha, ms: Math.round(performance.now() - t0) });
+        times?.note("base_snapshot", "miss");
+        return false;
+      }
+      if (this.closed) {
+        r.restored.spool.close();
+        return false;
+      }
+      try {
+        records.adopt(r.restored.table, r.restored.spool);
+      } catch (e) {
+        r.restored.spool.close();
+        throw e;
+      }
+      entry.snapshot = r.restored.snapshot;
+      entry.baseIndex = r.restored.baseIndex;
+      const ms = performance.now() - t0;
+      times?.add("base_snapshot_restore", ms);
+      times?.note("base_snapshot", "restored");
+      s.emit("restore", "restored", {
+        base_sha: entry.sha,
+        ms: Math.round(ms),
+        bytes: r.bytes,
+        download_ms: Math.round(r.downloadMs),
+        deserialize_ms: Math.round(r.restored.deserializeMs),
+        fixup_ms: Math.round(r.restored.fixupMs),
+        records: r.restored.table.paths.length,
+      });
+      return true;
+    } catch (e) {
+      s.emit("restore", "fallback", { reason: snapshotFailureReason(e), base_sha: entry.sha, ms: Math.round(performance.now() - t0) });
+      times?.note("base_snapshot", "fallback");
+      // Whatever the failed restore decoded is unreachable now: collect it before the build allocates.
+      this.reclaimMemory(times);
+      return false;
+    }
+  }
+
+  /**
+   * Stores the snapshot of the base this instance just built in full, if there is one to store. Called once the run's
+   * gate result is posted, so it never delays a check. Waits for any load in progress and holds loads back while it
+   * runs (it reads the graph). Never rejects: every outcome is a `hygiene.base-snapshot` line.
+   */
+  writePendingSnapshot(ctx: { writer: string; elapsedMs: number }): Promise<void> {
+    if (!this.pendingWrite || !this.snapshots) return Promise.resolve();
+    return this.serialize(async () => {
+      const pending = this.pendingWrite;
+      const s = this.snapshots;
+      this.pendingWrite = undefined;
+      if (!pending || !s || this.closed) return;
+      const e = pending.entry;
+      if (this.entry !== e || !e.snapshot || !e.baseIndex) {
+        s.emit("skip", "skipped", { reason: "entry-changed", base_sha: e.sha });
+        return;
+      }
+      await s.write({ sha: e.sha, snapshot: e.snapshot, baseIndex: e.baseIndex }, pending.table, {
+        writer: ctx.writer,
+        elapsedMs: ctx.elapsedMs,
+        collectGarbage: this.collectGarbage,
+      });
+    }).catch(() => undefined);
   }
 
   /** Writes a progress line; a logging failure never changes the load. */
@@ -1201,6 +1361,7 @@ export class BaseArchiveCache {
       const root = this.entry?.checkout.root;
       if (root === undefined) return false;
       this.entry = undefined;
+      this.pendingWrite = undefined;
       rmSync(root, { recursive: true, force: true });
       this.reclaimMemory(times);
       return true;
@@ -1221,6 +1382,7 @@ export class BaseArchiveCache {
   close(): void {
     this.closed = true;
     this.inFlight.clear();
+    this.pendingWrite = undefined;
     if (this.entry) rmSync(this.entry.checkout.root, { recursive: true, force: true });
     this.entry = undefined;
   }

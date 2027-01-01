@@ -69,6 +69,14 @@ locals {
   hygiene_read_brokers    = [for k in local.hygiene_read_candidates : k if contains(keys(local.brokers), k)]
   # The train App's key exists only while the train is enabled (ADR 5098).
   train_keyed = var.enable_merge_train && var.merge_train_app == "train"
+  # Prebuilt base snapshots (infra/lambdas/hygiene/base-snapshots.ts): each variable reaches hygiene only when it is
+  # not the default, so with everything off the function's configuration does not change.
+  hygiene_snapshot_env = merge(
+    var.hygiene_base_snapshot_mode != "off" ? { HYGIENE_BASE_SNAPSHOT_MODE = var.hygiene_base_snapshot_mode } : {},
+    var.hygiene_base_snapshot_write ? { HYGIENE_BASE_SNAPSHOT_WRITE = "on" } : {},
+    var.hygiene_base_snapshot_shadow_sample != null ? { HYGIENE_BASE_SNAPSHOT_SHADOW_SAMPLE = tostring(var.hygiene_base_snapshot_shadow_sample) } : {},
+    var.hygiene_base_snapshot_write_max_rss_mb != null ? { HYGIENE_BASE_SNAPSHOT_WRITE_MAX_RSS_MB = tostring(var.hygiene_base_snapshot_write_max_rss_mb) } : {},
+  )
   app_keys    = merge(var.app_keys, { for app, ids in var.reader_apps : "${app}-1" => { app = app } }, local.train_keyed ? { "train-1" = { app = "train" } } : {})
   active_keys = merge(var.active_keys, { for app, ids in var.reader_apps : app => "${app}-1" }, local.train_keyed ? { train = "train-1" } : {})
   brokers     = { for k, v in local.broker_defs : k => v if v.enabled }
@@ -355,6 +363,17 @@ resource "aws_s3_bucket_lifecycle_configuration" "base_archives" {
       days = 2
     }
   }
+  # Prebuilt base snapshots (~0.8 GB each, one per main commit, code and policy) and their write claims.
+  rule {
+    id     = "base-snapshots-2d"
+    status = "Enabled"
+    filter {
+      prefix = "base-snapshots/"
+    }
+    expiration {
+      days = 2
+    }
+  }
 }
 
 # ---------------------------------------------------------------- audit bucket (webhook payloads, dedup)
@@ -634,6 +653,9 @@ resource "aws_iam_role_policy" "hygiene" {
         { Sid = "DiscussionBucket", Effect = "Allow", Action = ["sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"], Resource = aws_sqs_queue.discussions.arn },
         { Sid = "Logs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.fn["hygiene"].arn}:*" },
         { Sid = "BaseArchives", Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.base_archives.arn}/archives/*" },
+        # Prebuilt base snapshots (base-snapshots.ts): GetObject also answers HeadObject. Puts carry If-None-Match like
+        # the archives (the bucket policy's NoOverwrite applies to the whole bucket).
+        { Sid = "BaseSnapshots", Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.base_archives.arn}/base-snapshots/*" },
         # A missing copy answers 404 (not 403) only with ListBucket, and a prefix condition does not apply to GetObject or
         # HeadObject. The bucket holds nothing else.
         { Sid = "BaseArchivesList", Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.base_archives.arn },
@@ -725,6 +747,7 @@ resource "aws_lambda_function" "fn" {
       },
       local.fn_env[each.key],
       each.key == "webhook-ingest" && length(var.bot_sender_ids) > 0 ? { BOT_SENDER_IDS = join(",", var.bot_sender_ids) } : {},
+      each.key == "hygiene" ? local.hygiene_snapshot_env : {},
     )
   }
 
