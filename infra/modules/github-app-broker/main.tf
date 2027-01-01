@@ -663,6 +663,9 @@ resource "aws_iam_role_policy" "hygiene" {
         { Sid = "AsyncFailureDlq", Effect = "Allow", Action = "sqs:SendMessage", Resource = aws_sqs_queue.async_failures["hygiene"].arn },
       ],
       var.verify_merge_group_ci ? [{ Sid = "QueueCiAttempts", Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.audit.arn}/queue-ci/*" }] : [],
+      # A PR run that built a base asks a dedicated writer to store its snapshot: an async invoke of hygiene itself
+      # (base-snapshots.ts, BASE_SNAPSHOT_WRITE_KIND). Only while writes are on.
+      var.hygiene_base_snapshot_write ? [{ Sid = "BaseSnapshotWriter", Effect = "Allow", Action = "lambda:InvokeFunction", Resource = aws_lambda_function.fn["hygiene"].arn }] : [],
     )
   })
 }

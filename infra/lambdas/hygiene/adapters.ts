@@ -42,7 +42,7 @@ import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { GithubPort, PrDetails, TaskApiPort } from "./handler.ts";
 import { ArchiveCheckout, OverlayArchiveCheckout } from "./archive-checkout.ts";
 import { advanceBaseCheckoutEffect, type AdvanceBaseResult } from "./base-archive-advance.ts";
-import { snapshotFailureReason, type BaseSnapshotKeyParts, type BaseSnapshots } from "./base-snapshots.ts";
+import { snapshotFailureReason, WRITER_LIMITS, type BaseSnapshotKeyParts, type BaseSnapshots } from "./base-snapshots.ts";
 import { queuedHead } from "./queue-head.ts";
 import { teeToFile, type SharedArchives } from "./shared-archives.ts";
 
@@ -946,6 +946,7 @@ export class BaseArchiveCache {
   private writeQueue: Promise<void> = Promise.resolve();
   private closed = false;
   private snapshots: BaseSnapshots | undefined;
+  private requestWriter: ((sha: string, requestedBy: string) => Promise<void>) | undefined;
   private pendingWrite: PendingSnapshotWrite | undefined;
 
   /**
@@ -959,10 +960,12 @@ export class BaseArchiveCache {
 
   /**
    * Prebuilt base snapshots (base-snapshots.ts), per HYGIENE_BASE_SNAPSHOT_MODE / _WRITE. Undefined (the default):
-   * every full load builds, as before.
+   * every full load builds, as before. With `requestWriter` (production: an async invoke of this function), a base a
+   * PR run built is stored by a dedicated writer (`buildAndWriteSnapshot`) instead of by the PR run itself.
    */
-  useSnapshots(snapshots: BaseSnapshots | undefined): void {
+  useSnapshots(snapshots: BaseSnapshots | undefined, requestWriter?: (sha: string, requestedBy: string) => Promise<void>): void {
     this.snapshots = snapshots;
+    this.requestWriter = requestWriter;
   }
 
   /** The cached base checkout SHA, when one is loaded. */
@@ -1335,12 +1338,64 @@ export class BaseArchiveCache {
         s.emit("skip", "skipped", { reason: "entry-changed", base_sha: e.sha });
         return;
       }
+      const requestWriter = this.requestWriter;
+      if (requestWriter) {
+        const parts = s.keyParts(e.sha, e.baseIndex.linkTypesKey, e.baseIndex.followUpPolicyKey);
+        await s.requestWrite(parts, () => requestWriter(e.sha, ctx.writer));
+        return;
+      }
       await s.write({ sha: e.sha, snapshot: e.snapshot, baseIndex: e.baseIndex }, pending.table, {
         writer: ctx.writer,
         elapsedMs: ctx.elapsedMs,
         collectGarbage: this.collectGarbage,
       });
     }).catch(() => undefined);
+  }
+
+  /**
+   * The dedicated writer (a `hygiene.base-snapshot-write` invocation, main.ts): builds `sha` in full and stores its
+   * snapshot under WRITER_LIMITS. It starts from nothing: a warm base would be walked forward rather than built (and a
+   * walked base is never written), and the previous base's records would share the memory the write needs. Returns
+   * the outcome for the invocation's log line; the store's own lines say why.
+   */
+  async buildAndWriteSnapshot(
+    trees: HeadTrees,
+    sha: string,
+    opts: BaseArchiveLoadOptions & { policy: Policy; records: RecordCache },
+    ctx: { writer: string },
+  ): Promise<string> {
+    const s = this.snapshots;
+    if (!s || !s.settings.write) return "write-off";
+    const parts = this.snapshotParts(sha, opts);
+    if (!parts) return "no-lean-cache";
+    if (await s.exists(parts)) {
+      s.emit("skip", "skipped", { reason: "present", base_sha: sha });
+      return "present";
+    }
+    await this.release(trees.times);
+    const records = opts.records as LeanRecordCache;
+    if (records.size > 0) {
+      await this.serialize(async () => {
+        records.clear();
+        this.reclaimMemory(trees.times);
+      });
+    }
+    await Effect.runPromise(this.loadEffect(trees, sha, undefined, opts));
+    return this.serialize(async () => {
+      const pending = this.pendingWrite;
+      this.pendingWrite = undefined;
+      const e = pending?.entry;
+      if (!pending || !e || this.closed || this.entry !== e || e.sha !== sha || !e.snapshot || !e.baseIndex) {
+        s.emit("skip", "skipped", { reason: "not-built", base_sha: sha });
+        return "not-built";
+      }
+      return s.write({ sha: e.sha, snapshot: e.snapshot, baseIndex: e.baseIndex }, pending.table, {
+        writer: ctx.writer,
+        elapsedMs: 0,
+        collectGarbage: this.collectGarbage,
+        limits: WRITER_LIMITS,
+      });
+    });
   }
 
   /** Writes a progress line; a logging failure never changes the load. */

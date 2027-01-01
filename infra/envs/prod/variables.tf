@@ -235,7 +235,7 @@ variable "hygiene_base_snapshot_mode" {
 }
 
 variable "hygiene_base_snapshot_write" {
-  description = "Whether hygiene stores a snapshot of a base it built in full, after the run's gate result is posted. Off by default."
+  description = "Whether hygiene stores snapshots of the bases it builds in full: a PR run that built one sends hygiene an async request after its gate result is posted, and that dedicated writer invocation builds the base again and stores it. Also grants hygiene lambda:InvokeFunction on itself. Off by default."
   type        = bool
   default     = false
 }
@@ -251,7 +251,7 @@ variable "hygiene_base_snapshot_shadow_sample" {
 }
 
 variable "hygiene_base_snapshot_write_max_rss_mb" {
-  description = "Hygiene starts a base snapshot write only below this RSS in MB. Null keeps the Lambda's default (5500, which may skip every write on Linux); at most 8000."
+  description = "RSS limit in MB for a base snapshot write inside a PR run, used only when hygiene cannot invoke a dedicated writer (the writer has its own limits, WRITER_LIMITS in base-snapshots.ts). Null keeps the Lambda's default (5500); at most 8000."
   type        = number
   default     = null
   validation {

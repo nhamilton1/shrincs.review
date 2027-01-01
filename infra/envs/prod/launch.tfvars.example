@@ -26,7 +26,6 @@ verify_merge_group_ci = false # ADR 0036: enable alongside the required check fo
 # matching digests and restore memory headroom on Lambda.
 # hygiene_base_snapshot_write            = true
 # hygiene_base_snapshot_mode             = "shadow"
-# hygiene_base_snapshot_write_max_rss_mb = 8000
 
 alert_email = "ops+alerts@shrincs.review"
 

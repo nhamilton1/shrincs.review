@@ -1,5 +1,6 @@
 // Prebuilt base snapshots (hygiene/base-snapshots.ts): codec round trip on a realistic base, the graph checks, the
-// stores' never-replace rule, and BaseArchiveCache's shadow / enforce / write paths with every fallback.
+// stores' never-replace rule, BaseArchiveCache's shadow / enforce / write paths with every fallback, and the dedicated
+// writer a PR run requests instead of writing itself.
 import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
@@ -31,6 +32,7 @@ import { advanceBaseCheckoutEffect } from "../hygiene/base-archive-advance.ts";
 import { ArchiveCheckout } from "../hygiene/archive-checkout.ts";
 import {
   BASE_SNAPSHOT_FORMAT,
+  BASE_SNAPSHOT_WRITE_KIND,
   BaseSnapshots,
   CopyingDeserializer,
   DEFAULT_BASE_SNAPSHOT_SETTINGS,
@@ -48,7 +50,9 @@ import {
   deserializePayload,
   encodeGraph,
   encodeHeader,
+  isBaseSnapshotWriteRequest,
   localDirBaseSnapshotStore,
+  parseBaseSnapshotWriteRequest,
   parseHeader,
   policyKeysHash,
   resolveCodeHash,
@@ -59,12 +63,14 @@ import {
   surveyGraph,
   writeAllChunked,
   writeSnapshotFile,
+  WRITER_LIMITS,
   type BaseSnapshotKeyParts,
   type BaseSnapshotSettings,
   type BaseSnapshotStore,
   type SnapshotHeader,
 } from "../hygiene/base-snapshots.ts";
 import type { GitHubClient } from "../lib/github.ts";
+import { makeHygieneHandler } from "../hygiene/main.ts";
 import { makeLogger } from "../lib/env.ts";
 
 const ROOT = new URL("../../..", import.meta.url).pathname;
@@ -1256,6 +1262,158 @@ describe("BaseArchiveCache with base snapshots", () => {
     // The body stream fails with it (its error event comes on a later tick), which fails the SDK's request.
     await new Promise((r) => setTimeout(r, 10));
     expect(destroyed).toMatchObject({ reason: "timeout" });
+  });
+});
+
+describe("dedicated base snapshot writer", () => {
+  const binFiles = (dir: string) => walkFiles(dir).filter((f) => f.endsWith(".bin"));
+
+  it("a PR run that built a base requests a writer instead of writing: once per window, never when stored", async () => {
+    const storeDir = makeScratch();
+    const requests: [string, string][] = [];
+    const request = async (s: string, by: string) => {
+      requests.push([s, by]);
+    };
+    const run = async (writer: string, send = request) => {
+      const memo = newMemo();
+      const c = capture();
+      try {
+        // The PR-run limits would skip an inline write (rss 1 MB, elapsed 0 ms): a request is not held to them.
+        memo.baseArchives.useSnapshots(snapshots(localDirBaseSnapshotStore(storeDir), { write: true, writeMaxRssMb: 1, writeMaxElapsedMs: 0 }, c.log, { tmpDir: memo.scratch }), send);
+        await loadBase(memo, { [BASE1]: realisticBase() }, BASE1);
+        await memo.baseArchives.writePendingSnapshot({ writer, elapsedMs: 700_000 });
+        return c.snapshotLines().map((l) => `${l.action}:${l.outcome}:${l.reason ?? ""}`);
+      } finally {
+        memo.close();
+      }
+    };
+    expect(await run("d-1")).toEqual(["write:requested:"]);
+    expect(requests).toEqual([[BASE1, "d-1"]]);
+    expect(binFiles(storeDir)).toEqual([]);
+    // Another instance in the same window: the request claim holds it back.
+    expect(await run("d-2")).toEqual(["skip:skipped:requested"]);
+    expect(requests).toHaveLength(1);
+    // Once the snapshot is stored nobody asks again.
+    (await writeBase1(storeDir)).memo.close();
+    expect(await run("d-3")).toEqual(["skip:skipped:present"]);
+    expect(requests).toHaveLength(1);
+    // A failed invoke is logged and never fails the run.
+    const other = makeScratch();
+    const failing = async () => {
+      throw Object.assign(new Error("denied"), { name: "AccessDeniedException" });
+    };
+    const memo = newMemo();
+    const c = capture();
+    try {
+      memo.baseArchives.useSnapshots(snapshots(localDirBaseSnapshotStore(other), { write: true }, c.log, { tmpDir: memo.scratch }), failing);
+      await loadBase(memo, { [BASE1]: realisticBase() }, BASE1);
+      await expect(memo.baseArchives.writePendingSnapshot({ writer: "d-4", elapsedMs: 0 })).resolves.toBeUndefined();
+      expect(c.snapshotLines()).toEqual([expect.objectContaining({ action: "write", outcome: "error", reason: "request:error:AccessDeniedException" })]);
+    } finally {
+      memo.close();
+    }
+  });
+
+  it("the writer drops a warm base, builds from nothing and stores the snapshot, ignoring the PR-run limits", async () => {
+    const storeDir = makeScratch();
+    const memo = newMemo();
+    const c = capture();
+    try {
+      // PR-run limits that would skip every inline write.
+      memo.baseArchives.useSnapshots(snapshots(localDirBaseSnapshotStore(storeDir), { write: true, writeMaxRssMb: 1, writeMaxElapsedMs: 0 }, c.log, { tmpDir: memo.scratch }));
+      const files = { [BASE1]: realisticBase(), [BASE2]: { ...realisticBase(), "findings/FND-000040/finding.md": findingRecord("FND-000040") } };
+      await loadBase(memo, files, BASE2);
+      expect((memo.records as LeanRecordCache).size).toBeGreaterThan(0);
+      const { gh } = fakeGitHub(files);
+      const times = new StepTimes(() => 0);
+      const trees = new HeadTrees(gh, memo.scratch, undefined, times);
+      try {
+        const outcome = await memo.baseArchives.buildAndWriteSnapshot(trees, BASE1, { policy: trusted().policy, records: memo.records }, { writer: "writer-d-1" });
+        expect(outcome).toBe("stored");
+        expect(times.noted("advance_outcome")).toBe("full-reload:cold");
+        expect(memo.baseArchives.sha).toBe(BASE1);
+        expect(binFiles(storeDir)).toHaveLength(1);
+        expect(c.snapshotLines().at(-1)).toMatchObject({ action: "write", outcome: "stored", base_sha: BASE1 });
+        // Stored now: a second writer stops before building anything.
+        c.lines.length = 0;
+        expect(await memo.baseArchives.buildAndWriteSnapshot(trees, BASE1, { policy: trusted().policy, records: memo.records }, { writer: "writer-d-2" })).toBe("present");
+        expect(c.snapshotLines()).toEqual([expect.objectContaining({ action: "skip", reason: "present" })]);
+      } finally {
+        trees.cleanup();
+      }
+    } finally {
+      memo.close();
+    }
+    // The restored snapshot validates like the build: enforce restores it.
+    const restored = newMemo();
+    try {
+      const c2 = capture();
+      restored.baseArchives.useSnapshots(snapshots(localDirBaseSnapshotStore(storeDir), { mode: "enforce" }, c2.log));
+      await loadBase(restored, { [BASE1]: realisticBase() }, BASE1);
+      expect(c2.snapshotLines()).toEqual([expect.objectContaining({ action: "restore", outcome: "restored" })]);
+    } finally {
+      restored.close();
+    }
+  });
+
+  it("the writer keeps its own memory limits, and does nothing while writes are off", async () => {
+    const storeDir = makeScratch();
+    for (const [rssMb, expected] of [[9_000, "skipped"], [8_000, "stored"]] as const) {
+      const memo = newMemo();
+      const c = capture();
+      const s = new BaseSnapshots(settings({ write: true }), localDirBaseSnapshotStore(makeScratch()), CODE, c.log, { random: () => 0, pieceObjects: 500, tmpDir: memo.scratch, rssBytes: () => rssMb * 2 ** 20 });
+      memo.baseArchives.useSnapshots(s);
+      const { gh } = fakeGitHub({ [BASE1]: realisticBase() });
+      const trees = new HeadTrees(gh, memo.scratch);
+      try {
+        expect(await memo.baseArchives.buildAndWriteSnapshot(trees, BASE1, { policy: trusted().policy, records: memo.records }, { writer: "w" })).toBe(expected);
+        if (expected === "skipped") expect(c.snapshotLines().at(-1)).toMatchObject({ action: "skip", reason: "rss", limit_mb: WRITER_LIMITS.maxRssMb });
+      } finally {
+        trees.cleanup();
+        memo.close();
+      }
+    }
+    const memo = newMemo();
+    try {
+      memo.baseArchives.useSnapshots(snapshots(localDirBaseSnapshotStore(storeDir), { mode: "shadow" }));
+      const { gh, downloads } = fakeGitHub({ [BASE1]: realisticBase() });
+      const trees = new HeadTrees(gh, memo.scratch);
+      expect(await memo.baseArchives.buildAndWriteSnapshot(trees, BASE1, { policy: trusted().policy, records: memo.records }, { writer: "w" })).toBe("write-off");
+      expect(downloads).toEqual([]);
+      trees.cleanup();
+    } finally {
+      memo.close();
+    }
+  });
+
+  it("parses only full SHAs, and the handler routes writer events without touching GitHub", async () => {
+    expect(isBaseSnapshotWriteRequest({ kind: BASE_SNAPSHOT_WRITE_KIND })).toBe(true);
+    expect(isBaseSnapshotWriteRequest({ kind: "pull_request.opened" })).toBe(false);
+    expect(parseBaseSnapshotWriteRequest({ kind: BASE_SNAPSHOT_WRITE_KIND, base_sha: BASE1, requested_by: "d/1 x" })).toEqual({ sha: BASE1, requestedBy: "d-1-x" });
+    expect(parseBaseSnapshotWriteRequest({ kind: BASE_SNAPSHOT_WRITE_KIND, base_sha: "main" })).toBeUndefined();
+    expect(parseBaseSnapshotWriteRequest({ kind: BASE_SNAPSHOT_WRITE_KIND, base_sha: MERGE1.toUpperCase() })).toBeUndefined();
+    const cfg = {
+      CONTENT_REPO: REPO,
+      TASK_API_BASE: "https://shrincs.review",
+      INTERNAL_HMAC_SECRET_ARN: "arn:aws:secretsmanager:us-east-1:000000000000:secret:test",
+      BROKER_FUNCTION_NAME: "broker-hygiene",
+      AWS_REGION: "us-east-1",
+    };
+    const calls: string[] = [];
+    const ports = {
+      secrets: { getString: async () => "k" },
+      invoker: { invoke: async <T = unknown>() => (calls.push("invoke"), {} as T), invokeAsync: async () => void calls.push("invokeAsync") },
+      fetch: async () => (calls.push("fetch"), new Response("{}", { status: 500 })),
+      baseSnapshots: null,
+      logger: capture().log,
+    };
+    const h = makeHygieneHandler(cfg, ports);
+    expect(await h({ kind: BASE_SNAPSHOT_WRITE_KIND, base_sha: BASE1, requested_by: "d-1" })).toEqual({ base_snapshot_write: "write-off" });
+    expect(await h({ kind: BASE_SNAPSHOT_WRITE_KIND, base_sha: "not-a-sha" })).toEqual({ base_snapshot_write: "bad-request" });
+    expect(calls).toEqual([]);
+    // The isolated train-verdict function refuses them like any other non-verdict event.
+    const verdictOnly = makeHygieneHandler({ ...cfg, TRAIN_VERDICT_ONLY: "true" }, ports);
+    await expect(verdictOnly({ kind: BASE_SNAPSHOT_WRITE_KIND, base_sha: BASE1 })).rejects.toThrow("train-verdict-only");
   });
 });
 

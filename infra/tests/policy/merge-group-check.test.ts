@@ -70,6 +70,9 @@ describe("hygiene verification of merge group CI (ADR 0036)", () => {
     expect(broker).toMatch(/var\.hygiene_base_snapshot_write_max_rss_mb != null \? \{ HYGIENE_BASE_SNAPSHOT_WRITE_MAX_RSS_MB = tostring\(var\.hygiene_base_snapshot_write_max_rss_mb\) \} : \{\}/);
     expect(varDefault("modules/github-app-broker/variables.tf", "hygiene_base_snapshot_write_max_rss_mb")).toBe("null");
     expect(broker).toMatch(/each\.key == "hygiene" \? local\.hygiene_snapshot_env : \{\}/);
+    // The dedicated snapshot writer: hygiene may invoke itself, and nothing else new, only while writes are on.
+    expect(policy).toMatch(/var\.hygiene_base_snapshot_write \? \[\{ Sid = "BaseSnapshotWriter", Effect = "Allow", Action = "lambda:InvokeFunction", Resource = aws_lambda_function\.fn\["hygiene"\]\.arn \}\] : \[\]/);
+    expect(policy.match(/lambda:InvokeFunction/g)).toHaveLength(2);
     // Puts are single conditional PUTs, as for the archives: the bucket's NoOverwrite deny covers every key.
     expect(code("lambdas/hygiene/base-snapshots.ts")).toMatch(/putIfAbsentEffect\(bucket, key, body/);
   });

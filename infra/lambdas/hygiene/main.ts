@@ -56,10 +56,14 @@ import {
 import { s3SharedArchives, type SharedArchives } from "./shared-archives.ts";
 import {
   BASE_SNAPSHOT_ENV,
+  BASE_SNAPSHOT_WRITE_KIND,
   BaseSnapshots,
   baseSnapshotSettingsFromEnv,
+  isBaseSnapshotWriteRequest,
+  parseBaseSnapshotWriteRequest,
   resolveCodeHash,
   s3BaseSnapshotStore,
+  type BaseSnapshotWriteRequest,
 } from "./base-snapshots.ts";
 import { HYGIENE_API_LOOKUP_BUDGET_MS, HYGIENE_API_WRITE_BUDGET_MS, lookupDeadline, writeDeadline } from "./lookup-budget.ts";
 import { isQueueTip } from "./queue-identity.ts";
@@ -99,6 +103,8 @@ export interface HygienePorts {
   sharedArchives?: SharedArchives;
   /** Override the prebuilt base snapshots (tests; null: none); production reads HYGIENE_BASE_SNAPSHOT_* and BASE_ARCHIVE_BUCKET. */
   baseSnapshots?: BaseSnapshots | null;
+  /** This function's own name, which dedicated snapshot writers are invoked by (tests); production: AWS_LAMBDA_FUNCTION_NAME. */
+  functionName?: string;
   fetch?: FetchLike;
   sleep?: (ms: number) => Promise<void>;
   scratchDir?: string;
@@ -115,8 +121,12 @@ interface SqsEvent {
   Records: { messageId: string; body: string; eventSource?: string }[];
 }
 
-export type HygieneEvent = NormalizedEvent | SqsEvent | TrainVerdictRequest;
-export type HygieneHandlerOutput = HygieneResult | TrainVerdictResult | { batchItemFailures: { itemIdentifier: string }[] };
+export type HygieneEvent = NormalizedEvent | SqsEvent | TrainVerdictRequest | BaseSnapshotWriteRequest;
+export type HygieneHandlerOutput =
+  | HygieneResult
+  | TrainVerdictResult
+  | { batchItemFailures: { itemIdentifier: string }[] }
+  | { base_snapshot_write: string };
 
 /**
  * Prebuilt base snapshots from the environment, or undefined when they are off (the default), when there is no
@@ -233,7 +243,14 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
   // Kept across invocations of this instance: records parsed and checked before are not parsed or checked again.
   const treeValidation = new TreeValidation();
   const baseSnapshots = ports.baseSnapshots === undefined ? baseSnapshotsFromConfig(cfg, log) : (ports.baseSnapshots ?? undefined);
-  treeValidation.baseArchives.useSnapshots(baseSnapshots);
+  // A base a PR run built is stored by a dedicated writer: an async invoke of this function (snapshotWriterEffect).
+  const selfFunctionName = ports.functionName ?? process.env.AWS_LAMBDA_FUNCTION_NAME;
+  treeValidation.baseArchives.useSnapshots(
+    baseSnapshots,
+    baseSnapshots?.settings.write && selfFunctionName && !trainVerdictOnly
+      ? (sha, requestedBy) => ports.invoker.invokeAsync(selfFunctionName, { kind: BASE_SNAPSHOT_WRITE_KIND, base_sha: sha, requested_by: requestedBy })
+      : undefined,
+  );
   const headFiles = new HeadFileCache();
   // 01 REQ-762: hygiene owns 55% of 5,000/h; one invocation may use at most this many calls.
   const budget = intEnv(cfg.GITHUB_CALL_BUDGET, 120, 10, 2000);
@@ -686,6 +703,47 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
     Effect.scoped,
   );
 
+  // Dedicated base snapshot writer: an async event this function sends itself after a PR run built a base in full
+  // (BaseArchiveCache.writePendingSnapshot). Builds the base from nothing and stores its snapshot; posts nothing to
+  // GitHub and never fails, so a writer never lands in the async-failure DLQ (an OOM or timeout still would).
+  const snapshotWriterEffect = Effect.fn("hygiene.baseSnapshotWriter")(
+    function* (req: BaseSnapshotWriteRequest) {
+      const parsed = parseBaseSnapshotWriteRequest(req);
+      if (!parsed) {
+        log.warn("hygiene.base-snapshot-writer", { outcome: "bad-request" });
+        return { base_snapshot_write: "bad-request" };
+      }
+      if (!baseSnapshots?.settings.write) {
+        log.info("hygiene.base-snapshot-writer", { base_sha: parsed.sha, requested_by: parsed.requestedBy, outcome: "write-off" });
+        return { base_snapshot_write: "write-off" };
+      }
+      const keep = treeValidation.baseArchives.activeRoot ? new Set([treeValidation.baseArchives.activeRoot]) : undefined;
+      cleanupLeakedHygieneScratchDirs(ports.scratchDir, keep);
+      const steps = times = new StepTimes();
+      const gh = new GitHubClient({ tokens, readTokens, repo: cfg.CONTENT_REPO, baseUrl: cfg.GITHUB_API_BASE, fetch: timedFetch("github_http"), sleep: timedSleep, budget });
+      const trees = yield* Effect.acquireRelease(
+        Effect.sync(() => new HeadTrees(gh, ports.scratchDir, undefined, steps, headFiles, undefined, { sleep: timedSleep }, sharedArchives)),
+        (t) => Effect.sync(() => t.cleanup()),
+      );
+      const outcome = yield* Effect.gen(function* () {
+        const trusted = yield* loadTrustedEffect(gh);
+        return yield* Effect.tryPromise({
+          try: () => treeValidation.baseArchives.buildAndWriteSnapshot(trees, parsed.sha, { policy: trusted.policy, records: treeValidation.records }, { writer: `writer-${parsed.requestedBy}` }),
+          catch: (e) => e,
+        });
+      }).pipe(
+        Effect.catch((raw) => {
+          const e = raw instanceof HttpPortFailure ? raw.cause : raw;
+          log.warn("hygiene.base-snapshot-writer-failed", { base_sha: parsed.sha, error: e instanceof Error ? `${e.name}: ${e.message}`.slice(0, 300) : "error" });
+          return Effect.succeed("failed");
+        }),
+      );
+      log.info("hygiene.base-snapshot-writer", { base_sha: parsed.sha, requested_by: parsed.requestedBy, outcome, github_calls: gh.used, step_ms: steps.report(), rss_mb: Math.round(process.memoryUsage.rss() / 2 ** 20) });
+      return { base_snapshot_write: outcome };
+    },
+    Effect.scoped,
+  );
+
   const runNormalizedEventEffect = Effect.fn("hygiene.handleNormalizedEvent")(
     function* (event: NormalizedEvent) {
       const keep = treeValidation.baseArchives.activeRoot ? new Set([treeValidation.baseArchives.activeRoot]) : undefined;
@@ -846,6 +904,7 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
       }
       return yield* verdictEffect(event);
     }
+    if (isBaseSnapshotWriteRequest(event)) return yield* snapshotWriterEffect(event);
     if (isSqs(event)) {
       log.warn("hygiene.sqs-ignored", { records: event.Records.length });
       return { batchItemFailures: [] };

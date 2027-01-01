@@ -87,6 +87,16 @@ export const EXISTS_TIMEOUT_MS = 5_000;
  * write's own cost is about 1.0-1.9 GB on real data (heap, external and V8's serializer memory, IMPL.md).
  */
 export const WRITE_RSS_HEADROOM_MB = 2_048;
+/**
+ * Limits of the dedicated writer (a `hygiene.base-snapshot-write` invocation, main.ts). It holds no PR state and builds
+ * the base after dropping any warm base, so it starts from more room than a PR run, which on 2027-01-01 ended at
+ * 7.9-9.2 GB RSS after 360-820 s and never passed the PR-run limits. It starts below WRITER_MAX_RSS_MB (after a full
+ * collection), stops above WRITER_ABORT_RSS_MB (checked once per piece, 540 MB under the function's 10,240 MB), and has
+ * no elapsed limit: the invocation's deadline still stops it.
+ */
+export const WRITER_LIMITS: WriteLimits = { maxRssMb: 8_500, abortRssMb: 9_700, maxElapsedMs: Number.POSITIVE_INFINITY };
+/** The async event a PR run sends to its own function to have a base it built stored by a dedicated writer. */
+export const BASE_SNAPSHOT_WRITE_KIND = "hygiene.base-snapshot-write";
 const HEADER_MAGIC = "HBSNAPH1";
 const BODY_MAGIC = Buffer.from("HBSNAPB1", "latin1");
 const END_MAGIC = Buffer.from("HBSNAPE1", "latin1");
@@ -118,6 +128,34 @@ export interface BaseSnapshotSettings {
   readonly walkMaxCommits: number;
   /** Compression for new snapshots: zstd when this Node has it (auto), or forced. */
   readonly codec: "auto" | BaseSnapshotCodec;
+}
+
+/** When a write may start and when one under way stops. PR runs use the settings; the dedicated writer WRITER_LIMITS. */
+export interface WriteLimits {
+  /** Start only below this RSS after a full collection (MB). */
+  readonly maxRssMb: number;
+  /** Stop a write under way above this RSS (MB). */
+  readonly abortRssMb: number;
+  /** Start only when the invocation has run less than this (ms). */
+  readonly maxElapsedMs: number;
+}
+
+/** `{ kind: BASE_SNAPSHOT_WRITE_KIND, base_sha, requested_by }`: store the snapshot of `base_sha` (main.ts). */
+export interface BaseSnapshotWriteRequest {
+  readonly kind: typeof BASE_SNAPSHOT_WRITE_KIND;
+  readonly base_sha?: unknown;
+  readonly requested_by?: unknown;
+}
+
+export function isBaseSnapshotWriteRequest(e: unknown): e is BaseSnapshotWriteRequest {
+  return typeof e === "object" && e !== null && (e as { kind?: unknown }).kind === BASE_SNAPSHOT_WRITE_KIND;
+}
+
+/** The request's commit and a log-safe requester, or undefined when the commit is not a full SHA. */
+export function parseBaseSnapshotWriteRequest(e: BaseSnapshotWriteRequest): { sha: string; requestedBy: string } | undefined {
+  if (typeof e.base_sha !== "string" || !SHA.test(e.base_sha)) return undefined;
+  const requestedBy = typeof e.requested_by === "string" ? e.requested_by.replace(/[^A-Za-z0-9-]/g, "-").slice(0, 80) : "";
+  return { sha: e.base_sha, requestedBy: requestedBy || "unknown" };
 }
 
 export const BASE_SNAPSHOT_ENV = [
@@ -1626,15 +1664,46 @@ export class BaseSnapshots {
    * Writes the snapshot of a freshly built base, unless one is stored or claimed, the process is too close to its
    * memory limit or the invocation to its timeout. Never throws.
    */
-  async write(base: BaseForSnapshot, table: LeanRecordTable, ctx: { writer: string; elapsedMs: number; collectGarbage?: () => boolean }): Promise<"stored" | "present" | "skipped" | "error"> {
+  /**
+   * A PR run that built `parts`' base asks a dedicated writer to store it (`send`, an async invoke of this function)
+   * instead of writing itself: after a PR run, the process is too full and too late for a write. One request per
+   * snapshot per claim window (a `.request` claim beside the key); none when the snapshot is stored already. Never
+   * throws: every outcome is one `hygiene.base-snapshot` line.
+   */
+  async requestWrite(parts: BaseSnapshotKeyParts, send: () => Promise<void>): Promise<"requested" | "skipped" | "error"> {
+    const t0 = this.now();
+    const skip = (reason: string) => {
+      this.emit("skip", "skipped", { reason, base_sha: parts.sha, ms: Math.round(this.now() - t0) });
+      return "skipped" as const;
+    };
+    if (!this.settings.write) return skip("write-off");
+    if (await this.exists(parts)) return skip("present");
+    try {
+      if (!(await this.store.claim(`${baseSnapshotKey(parts)}.request`, this.wallClock()))) return skip("requested");
+      await send();
+      this.emit("write", "requested", { base_sha: parts.sha, ms: Math.round(this.now() - t0) });
+      return "requested";
+    } catch (e) {
+      this.emit("write", "error", { reason: `request:${snapshotFailureReason(e)}`, base_sha: parts.sha, ms: Math.round(this.now() - t0) });
+      return "error";
+    }
+  }
+
+  async write(
+    base: BaseForSnapshot,
+    table: LeanRecordTable,
+    ctx: { writer: string; elapsedMs: number; collectGarbage?: () => boolean; limits?: WriteLimits },
+  ): Promise<"stored" | "present" | "skipped" | "error"> {
     const t0 = this.now();
     const parts = this.keyParts(base.sha, base.baseIndex.linkTypesKey, base.baseIndex.followUpPolicyKey);
     const skip = (reason: string, extra: LogFields = {}) => {
       this.emit("skip", "skipped", { reason, base_sha: base.sha, ms: Math.round(this.now() - t0), ...extra });
       return "skipped" as const;
     };
+    const maxRssMb = ctx.limits?.maxRssMb ?? this.settings.writeMaxRssMb;
+    const maxElapsedMs = ctx.limits?.maxElapsedMs ?? this.settings.writeMaxElapsedMs;
     if (!this.settings.write) return skip("write-off");
-    if (ctx.elapsedMs > this.settings.writeMaxElapsedMs) return skip("elapsed", { elapsed_ms: Math.round(ctx.elapsedMs) });
+    if (ctx.elapsedMs > maxElapsedMs) return skip("elapsed", { elapsed_ms: Math.round(ctx.elapsedMs) });
     // Hard stop well before the invocation's timeout: a timed-out invocation loses the warm instance and goes to
     // the async-failure DLQ, although its gate result is already posted.
     const writeDeadline = this.now() + Math.max(0, this.remainingMs() - DEADLINE_RESERVE_MS);
@@ -1642,7 +1711,7 @@ export class BaseSnapshots {
     const pastDeadline = () => {
       if (this.now() > writeDeadline) throw new BaseSnapshotError("deadline");
     };
-    const abortRssMb = this.settings.writeMaxRssMb + WRITE_RSS_HEADROOM_MB;
+    const abortRssMb = ctx.limits?.abortRssMb ?? maxRssMb + WRITE_RSS_HEADROOM_MB;
     let file: string | undefined;
     let dir: string | undefined;
     try {
@@ -1650,7 +1719,7 @@ export class BaseSnapshots {
       if (await this.store.exists(key)) return skip("present");
       ctx.collectGarbage?.();
       const rssMb = this.rssMb();
-      if (rssMb > this.settings.writeMaxRssMb) return skip("rss", { limit_mb: this.settings.writeMaxRssMb });
+      if (rssMb > maxRssMb) return skip("rss", { limit_mb: maxRssMb });
       if (!(await this.store.claim(key, this.wallClock()))) return skip("claimed");
       const codec = pickCodec(this.settings.codec);
       // The encoded graph holds no big buffer: its payload pieces are produced (and dropped) while they are compressed.
