@@ -2,6 +2,7 @@
 // GitHub access uses an installation token from `broker-hygiene` (BROKER_FUNCTION_NAME); Task API calls are HMAC-signed.
 // Discussions: the current handler creates none, so the DISCUSSION_QUEUE_URL token bucket is not used yet (ADR 5025);
 // SQS records reaching this function are logged and acknowledged.
+import { getHeapStatistics } from "node:v8";
 import type { Designation } from "../../../checker/src/auto-review.ts";
 import type { Tier } from "../../../checker/src/model.ts";
 import * as Effect from "effect/Effect";
@@ -850,9 +851,10 @@ export function makeHygieneHandlerEffect(cfg: HygieneConfig, ports: HygienePorts
             );
         // rss_mb: the process's resident memory at the end of the run, to see how close a warm instance is to its 10 GB
         // (41 Runtime.OutOfMemory in 6 h on 2026-12-24/25, which leave no log line of their own).
+        // heap_total_mb: V8's committed heap, so rss_mb minus it is native memory (2027-01-01: ~3 GB in a writer).
         // base_sha / advance_outcome: which base commit(s) the run validated against and how the warm base got there
         // (hit, identical, advanced:hops=N, behind-ephemeral:hops=N, full-reload:<reason>, group-...).
-        log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, base_sha: steps.noted("base_sha"), advance_outcome: steps.noted("advance_outcome"), base_snapshot: steps.noted("base_snapshot"), base_reclaim_rss_mb: steps.noted("base_reclaim_rss_mb"), github_calls: gh.used, step_ms: steps.report(), rss_mb: Math.round(process.memoryUsage.rss() / 2 ** 20), record_cache: { ...treeValidation.records.stats }, rate_limit: gh.rateLimit, calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
+        log.info("hygiene.done", { delivery: event.delivery, kind: event.kind, ...res, base_sha: steps.noted("base_sha"), advance_outcome: steps.noted("advance_outcome"), base_snapshot: steps.noted("base_snapshot"), base_reclaim_rss_mb: steps.noted("base_reclaim_rss_mb"), github_calls: gh.used, step_ms: steps.report(), rss_mb: Math.round(process.memoryUsage.rss() / 2 ** 20), heap_total_mb: Math.round(getHeapStatistics().total_heap_size / 2 ** 20), record_cache: { ...treeValidation.records.stats }, rate_limit: gh.rateLimit, calls_by: gh.callsBy, read_refused: Object.keys(gh.readRefused).length ? gh.readRefused : undefined });
         // A base this run built in full is stored for other instances only now, after the gate result is posted
         // (HYGIENE_BASE_SNAPSHOT_WRITE). It never fails the run.
         yield* Effect.promise(() => treeValidation.baseArchives.writePendingSnapshot({ writer: event.delivery, elapsedMs: steps.report().total ?? 0 }));

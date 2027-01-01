@@ -27,6 +27,11 @@ verify_merge_group_ci = false # ADR 0036: enable alongside the required check fo
 # hygiene_base_snapshot_write            = true
 # hygiene_base_snapshot_mode             = "shadow"
 
+# glibc allocator settings for hygiene only (unset by default). A trial for the RSS that hygiene holds outside the
+# JavaScript heap; compare hygiene.done's rss_mb and heap_total_mb, and Runtime.OutOfMemory counts, before and after.
+# hygiene_malloc_arena_max            = 2
+# hygiene_malloc_trim_threshold_bytes = 131072
+
 alert_email = "ops+alerts@shrincs.review"
 
 api_release_version = "0.1.0"

@@ -77,6 +77,11 @@ locals {
     var.hygiene_base_snapshot_shadow_sample != null ? { HYGIENE_BASE_SNAPSHOT_SHADOW_SAMPLE = tostring(var.hygiene_base_snapshot_shadow_sample) } : {},
     var.hygiene_base_snapshot_write_max_rss_mb != null ? { HYGIENE_BASE_SNAPSHOT_WRITE_MAX_RSS_MB = tostring(var.hygiene_base_snapshot_write_max_rss_mb) } : {},
   )
+  # glibc allocator settings, hygiene only; each is set only when its variable is. glibc reads them at process start.
+  hygiene_malloc_env = merge(
+    var.hygiene_malloc_arena_max != null ? { MALLOC_ARENA_MAX = tostring(var.hygiene_malloc_arena_max) } : {},
+    var.hygiene_malloc_trim_threshold_bytes != null ? { MALLOC_TRIM_THRESHOLD_ = tostring(var.hygiene_malloc_trim_threshold_bytes) } : {},
+  )
   app_keys    = merge(var.app_keys, { for app, ids in var.reader_apps : "${app}-1" => { app = app } }, local.train_keyed ? { "train-1" = { app = "train" } } : {})
   active_keys = merge(var.active_keys, { for app, ids in var.reader_apps : app => "${app}-1" }, local.train_keyed ? { train = "train-1" } : {})
   brokers     = { for k, v in local.broker_defs : k => v if v.enabled }
@@ -751,6 +756,7 @@ resource "aws_lambda_function" "fn" {
       local.fn_env[each.key],
       each.key == "webhook-ingest" && length(var.bot_sender_ids) > 0 ? { BOT_SENDER_IDS = join(",", var.bot_sender_ids) } : {},
       each.key == "hygiene" ? local.hygiene_snapshot_env : {},
+      each.key == "hygiene" ? local.hygiene_malloc_env : {},
     )
   }
 

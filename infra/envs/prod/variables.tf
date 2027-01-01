@@ -260,6 +260,26 @@ variable "hygiene_base_snapshot_write_max_rss_mb" {
   }
 }
 
+variable "hygiene_malloc_arena_max" {
+  description = "Hygiene only: glibc MALLOC_ARENA_MAX (malloc arenas; the default is 8 per CPU). Null (default): not set. On 2027-01-01 a hygiene writer held 10,052 MB RSS with a 6,937 MB JavaScript heap and 5 MB external memory; fewer arenas can return more freed native memory. Whole number from 1 to 64."
+  type        = number
+  default     = null
+  validation {
+    condition     = var.hygiene_malloc_arena_max == null || (var.hygiene_malloc_arena_max >= 1 && var.hygiene_malloc_arena_max <= 64 && floor(var.hygiene_malloc_arena_max) == var.hygiene_malloc_arena_max)
+    error_message = "hygiene_malloc_arena_max must be a whole number from 1 to 64."
+  }
+}
+
+variable "hygiene_malloc_trim_threshold_bytes" {
+  description = "Hygiene only: glibc MALLOC_TRIM_THRESHOLD_ in bytes (free() returns memory at the top of the heap to the OS above this; setting it also stops glibc raising the mmap threshold). Null (default): not set. Whole number from 0 to 1073741824."
+  type        = number
+  default     = null
+  validation {
+    condition     = var.hygiene_malloc_trim_threshold_bytes == null || (var.hygiene_malloc_trim_threshold_bytes >= 0 && var.hygiene_malloc_trim_threshold_bytes <= 1073741824 && floor(var.hygiene_malloc_trim_threshold_bytes) == var.hygiene_malloc_trim_threshold_bytes)
+    error_message = "hygiene_malloc_trim_threshold_bytes must be a whole number from 0 to 1073741824."
+  }
+}
+
 variable "require_ci_merge_group" {
   description = "ADR 0027: production requires ci-merge-group on Ruleset M. False is rejected during the ADR 0036 canary."
   type        = bool

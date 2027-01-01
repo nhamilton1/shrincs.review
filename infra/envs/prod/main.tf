@@ -208,6 +208,9 @@ module "github_app_broker" {
   hygiene_base_snapshot_write            = var.hygiene_base_snapshot_write
   hygiene_base_snapshot_shadow_sample    = var.hygiene_base_snapshot_shadow_sample
   hygiene_base_snapshot_write_max_rss_mb = var.hygiene_base_snapshot_write_max_rss_mb
+  # glibc allocator settings for hygiene only; null (default) sets nothing.
+  hygiene_malloc_arena_max            = var.hygiene_malloc_arena_max
+  hygiene_malloc_trim_threshold_bytes = var.hygiene_malloc_trim_threshold_bytes
 
   callers = {
     dispatcher   = one(module.runner_fleet[*].dispatcher_role_arn)

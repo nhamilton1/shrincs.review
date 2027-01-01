@@ -77,6 +77,18 @@ describe("hygiene verification of merge group CI (ADR 0036)", () => {
     expect(code("lambdas/hygiene/base-snapshots.ts")).toMatch(/putIfAbsentEffect\(bucket, key, body/);
   });
 
+  it("sets hygiene's glibc allocator variables only when asked, and on no other function", () => {
+    for (const v of ["hygiene_malloc_arena_max", "hygiene_malloc_trim_threshold_bytes"]) {
+      expect(varDefault("modules/github-app-broker/variables.tf", v)).toBe("null");
+      expect(varDefault("envs/prod/variables.tf", v)).toBe("null");
+      expect(code("envs/prod/main.tf")).toMatch(new RegExp(`\\b${v}\\s*=\\s*var\\.${v}\\b`));
+    }
+    expect(broker).toMatch(/var\.hygiene_malloc_arena_max != null \? \{ MALLOC_ARENA_MAX = tostring\(var\.hygiene_malloc_arena_max\) \} : \{\}/);
+    expect(broker).toMatch(/var\.hygiene_malloc_trim_threshold_bytes != null \? \{ MALLOC_TRIM_THRESHOLD_ = tostring\(var\.hygiene_malloc_trim_threshold_bytes\) \} : \{\}/);
+    expect(broker).toMatch(/each\.key == "hygiene" \? local\.hygiene_malloc_env : \{\}/);
+    expect(broker.match(/local\.hygiene_malloc_env/g)).toHaveLength(1);
+  });
+
   it("never lets a shared base archive be replaced: every PutObject must carry If-None-Match", () => {
     const policy = resources(broker, "aws_s3_bucket_policy").find((r) => r.name === "base_archives")!.body;
     expect(policy).toMatch(/Sid\s*=\s*"NoOverwrite"\s+Effect\s*=\s*"Deny"\s+Principal\s*=\s*"\*"\s+Action\s*=\s*"s3:PutObject"\s+Resource\s*=\s*"\$\{aws_s3_bucket\.base_archives\.arn\}\/\*"\s+Condition\s*=\s*\{ Null = \{ "s3:if-none-match" = "true" \} \}/);
