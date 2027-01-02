@@ -24,8 +24,6 @@ export interface PullDetail extends PullSummary {
 
 /** One open PR as the scan's listing sees it. Only used to leave PRs out; consider() decides (ADR 5034). */
 export interface OpenPull extends PullSummary {
-  /** null while GitHub is still computing mergeability. */
-  mergeable: boolean | null;
   queued: boolean;
   /** Recent removals from the merge queue (bounded window from the listing query), oldest first. */
   removed: QueueRemoval[];

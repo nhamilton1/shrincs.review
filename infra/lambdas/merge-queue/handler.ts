@@ -320,7 +320,7 @@ export class MergeQueue {
         return "check-pending";
       }
     } else if (p.queued && !c.directMergeRecords) return "queued";
-    if (p.mergeable === false) return "not-mergeable";
+    // Not `mergeable`: the listing leaves it out (main.ts `openPullsQuery`), consider() reads it for the PRs left.
     return undefined;
   }
 

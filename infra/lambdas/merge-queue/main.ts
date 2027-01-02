@@ -81,7 +81,7 @@ interface CheckSuiteNode {
 }
 
 interface OpenPullNode {
-  number: number; id: string; isDraft: boolean; baseRefName: string; headRefName: string; headRefOid: string; mergeable: string; updatedAt?: string;
+  number: number; id: string; isDraft: boolean; baseRefName: string; headRefName: string; headRefOid: string; updatedAt?: string;
   labels: { nodes: ({ name: string } | null)[] | null } | null;
   changedFiles?: number;
   files?: { nodes: ({ path: string; changeType: string } | null)[] | null } | null;
@@ -106,7 +106,9 @@ export const openPullsQuery = (gate: boolean, ciGate = false, recordFiles = fals
     pullRequests(states: OPEN, baseRefName: $base, first: $first, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number id isDraft baseRefName headRefName headRefOid mergeable updatedAt
+        # No "mergeable": reading it makes GitHub build a test merge for every listed PR, again after every push to
+        # main. consider() reads it over REST for the PRs that get that far.
+        number id isDraft baseRefName headRefName headRefOid updatedAt
         labels(first: ${ciGate ? 20 : 50}) { nodes { name } }${recordFiles ? "\n        changedFiles files(first: 5) { nodes { path changeType } }" : ""}
         mergeQueueEntry { state }
         timelineItems(last: ${ciGate ? 5 : 10}, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { createdAt reason } } }
@@ -354,7 +356,6 @@ export function githubPort(
         pulls: nodes.map((n) => ({
           number: n.number, node_id: n.id, draft: n.isDraft, head: { sha: n.headRefOid, ref: n.headRefName }, base: { ref: n.baseRefName },
           labels: (n.labels?.nodes ?? []).filter((l): l is { name: string } => l !== null && l !== undefined).map((l) => ({ name: l.name })),
-          mergeable: n.mergeable === "MERGEABLE" ? true : n.mergeable === "CONFLICTING" ? false : null,
           queued: !!n.mergeQueueEntry,
           removed: (n.timelineItems?.nodes ?? []).filter((e): e is { createdAt: string; reason?: string | null } => e !== null && e !== undefined).map((e) => ({ at: e.createdAt, reason: e.reason ?? null })),
           updated_at: n.updatedAt, gateRuns: gateRuns(n),

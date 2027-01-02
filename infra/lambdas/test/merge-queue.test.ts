@@ -1312,6 +1312,14 @@ describe("merge-queue", () => {
     expect(openPullsQuery(true, false)).not.toContain("files(");
   });
 
+  it("never asks the scan's listing for mergeable: that makes GitHub build a test merge for every open PR", () => {
+    for (const q of [openPullsQuery(false), openPullsQuery(true), openPullsQuery(true, true), openPullsQuery(true, true, true)]) {
+      // Only the explanatory comment may name it; no selected field may.
+      const fields = q.split("\n").filter((l) => !l.trim().startsWith("#")).join("\n");
+      expect(fields).not.toMatch(/\bmergeable\b|mergeStateStatus/);
+    }
+  });
+
   it("directMergeRecords handles secondary RateLimitedError gracefully during scans without crashing", async () => {
     const prs = [pr(1), pr(2), pr(3)];
     const { mq, deps } = setup(prs, { directMergeRecords: true, pageSize: 10 });
