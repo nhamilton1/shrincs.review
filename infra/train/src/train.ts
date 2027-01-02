@@ -57,6 +57,8 @@ export interface TrainConfig {
   readonly queueYieldMs?: number;
   /** PR heads per `git fetch` (default `FETCH_GROUP_SIZE`). */
   readonly fetchGroupSize?: number;
+  /** PR-head `git fetch` groups in flight at once (default `FETCH_CONCURRENCY`). */
+  readonly fetchConcurrency?: number;
   /** Skip the geometric repack above this many packs (default `GEOMETRIC_REPACK_MAX_PACKS`). */
   readonly geometricRepackMaxPacks?: number;
   /** Pause between scan pages (ms). */
@@ -347,6 +349,12 @@ export const MAX_SKIPPED_FETCHES = 3;
  * later one fails, so the next cycle asks only for the rest.
  */
 export const FETCH_GROUP_SIZE = 40;
+/**
+ * PR-head fetch groups in flight at once. The host mostly waits while GitHub prepares each group's pack, so a
+ * 1,000-PR cycle's 25 groups (180-394 s of `ms.fetch` one after another) overlap. On 160 real PR heads three at a
+ * time took half the wall time for the same bytes and CPU. The group that writes the commit-graph runs last, alone.
+ */
+export const FETCH_CONCURRENCY = 3;
 /**
  * Time a live `git push` of `main` gets. On 2026-12-25 17:18Z an 834-PR push (~52.8 MB uploaded) hit git's 180 s
  * default timeout and was SIGKILLed right as GitHub finished advancing `main`.
@@ -1390,6 +1398,8 @@ export const layer = Layer.effect(
               "--quiet",
               "--no-tags",
               "--prune",
+              // Groups run concurrently and must not race on FETCH_HEAD, which nothing reads: every refspec names its ref.
+              "--no-write-fetch-head",
               ...(writeGraph ? ["--write-commit-graph"] : []),
               "origin",
               ...refspecs,
@@ -1412,11 +1422,10 @@ export const layer = Layer.effect(
       // The base goes with the first group, so it is fetched even when there are no PRs.
       // Only pass `--write-commit-graph` on the final group so a 1,000-PR batch writes the commit-graph once rather
       // than 25 times across a 265k-ref mirror (#264966).
-      for (let from = 0; from === 0 || from < prs.length; from += configuredGroupSize) {
+      const fetchGroup = (from: number, isFinalGroup: boolean) => {
         const chunk = prs.slice(from, from + configuredGroupSize);
         const includeBase = from === 0;
-        const isFinalGroup = from + configuredGroupSize >= prs.length;
-        yield* fetchChunk(chunk, includeBase, isFinalGroup).pipe(
+        return fetchChunk(chunk, includeBase, isFinalGroup).pipe(
           Effect.catchTag("TrainGit.CommandError", (e) => {
             // Nothing can be built without the base, so that is never skipped.
             if (!fetchTimedOut(e) || chunk.length === 0) return Effect.fail(e);
@@ -1436,7 +1445,17 @@ export const layer = Layer.effect(
             });
           }),
         );
-      }
+      };
+      const starts: number[] = [];
+      for (let from = 0; from === 0 || from < prs.length; from += configuredGroupSize) starts.push(from);
+      const last = starts.pop()!;
+      // Every group but the last runs `fetchConcurrency` at a time (their refs never overlap); the last, which writes
+      // the commit-graph, runs after them, alone. With one group it is the base's group and runs alone too.
+      yield* Effect.forEach(starts, (from) => fetchGroup(from, false), {
+        concurrency: Math.max(1, cfg.fetchConcurrency ?? FETCH_CONCURRENCY),
+        discard: true,
+      });
+      yield* fetchGroup(last, true);
       // When GitHub omits refs/pull/<n>/head, also fetch its test merge ref from origin; the batch build uses it only
       // if its second parent is the exact gated head. A missing merge ref must not fail the fetch for the rest either.
       let mergeWanted = missingHeads;

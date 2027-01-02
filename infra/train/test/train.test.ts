@@ -27,6 +27,7 @@ import {
   DEFAULT_COLD_START_MAX_PAGES,
   DEFAULT_GC_TIMEOUT_MS,
   GEOMETRIC_REPACK_MAX_PACKS,
+  FETCH_CONCURRENCY,
   FETCH_GROUP_SIZE,
   INITIAL_FETCH_TIMEOUT_MS,
   MAX_SKIPPED_FETCHES,
@@ -2116,6 +2117,61 @@ describe("Train.cycle (ADR 5098)", () => {
     ]);
     expect(MAX_SKIPPED_FETCHES).toBe(3);
     expect([...(result.second.pushed?.prs ?? [])].sort()).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("fetches PR-head groups concurrently and the commit-graph group last, alone", async () => {
+    setup([1, 2, 3, 4, 5, 6, 7]);
+    const config = cfg("live", { fetchGroupSize: 2, fetchConcurrency: 3 });
+    const events: string[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const slowGit = Layer.sync(TrainGit.Service, () => {
+      const real = TrainGit.make(config.mirrorDir);
+      return {
+        ...real,
+        run: (args: readonly string[], opts?: Parameters<typeof real.run>[1]) => {
+          if (args[0] !== "fetch" || !args.some((a) => a.startsWith("+refs/pull/"))) return real.run(args, opts);
+          const label = args.filter((a) => a.startsWith("+refs/pull/")).map((a) => a.split("/")[2]).join(",");
+          return Effect.gen(function* () {
+            inFlight++;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            events.push(`start ${label}${args.includes("--write-commit-graph") ? " graph" : ""}`);
+            yield* Effect.promise(() => new Promise((r) => setTimeout(r, 50)));
+            const out = yield* real.run(args, opts);
+            events.push(`end ${label}`);
+            inFlight--;
+            return out;
+          });
+        },
+      };
+    });
+    const layer = Train.layer.pipe(
+      Layer.provide(Layer.mergeAll(
+        Layer.succeed(TrainConfigService, config),
+        slowGit,
+        fakeGitHubLayer(() => [1, 2, 3, 4, 5, 6, 7].map((n) => pull(n))),
+        passLayer,
+        sinkLayer,
+        allGreenLayer,
+      )),
+    );
+    const r = await Effect.runPromise(
+      Effect.gen(function* () {
+        const t = yield* Train.Service;
+        yield* t.ensureMirror();
+        events.length = 0;
+        maxInFlight = 0;
+        return yield* t.cycle();
+      }).pipe(Effect.provide(layer)),
+    );
+    expect([...(r.pushed?.prs ?? [])].sort()).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    // Groups 1-2, 3-4 and 5-6 overlap; group 7 writes the commit-graph and starts only after all three ended.
+    expect(maxInFlight).toBe(3);
+    const lastStart = events.indexOf("start 7 graph");
+    expect(lastStart).toBeGreaterThan(-1);
+    for (const g of ["1,2", "3,4", "5,6"]) expect(events.indexOf(`end ${g}`)).toBeLessThan(lastStart);
+    expect(events.filter((e) => e.endsWith("graph"))).toEqual(["start 7 graph"]);
+    expect(FETCH_CONCURRENCY).toBe(3);
   });
 
   it("repairs a damaged mirror when a fetch fails on it, and leaves other fetch failures alone (2026-12-25)", async () => {
