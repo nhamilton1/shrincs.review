@@ -1315,6 +1315,9 @@ export class BaseArchiveCache {
                 }
               : {}),
             rss_mb: Math.round(process.memoryUsage.rss() / 2 ** 20),
+            // How the build read the checkout's spool: misses vs blocks shows re-decoding, peak_array_buffers_mb the
+            // decoded blocks alive at once (sampled).
+            ...(checkout.spoolStats ? { spool: checkout.spoolStats } : {}),
           }));
         }
       } catch (e) {

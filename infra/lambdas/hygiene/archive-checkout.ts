@@ -22,8 +22,13 @@ function compressSpoolBlock(raw: Buffer): Buffer {
   return Buffer.isBuffer(out) ? out : Buffer.from(out.buffer, out.byteOffset, out.byteLength);
 }
 
-function decompressSpoolBlock(compressed: Buffer): Buffer {
-  const out: Uint8Array = hasZstd ? zlib.zstdDecompressSync(compressed) : zlib.inflateRawSync(compressed);
+/**
+ * `rawLength` is the block's known decompressed size: as `chunkSize` it makes zlib produce the output in one piece
+ * instead of many small chunks concatenated at the end (one allocation, no copy).
+ */
+function decompressSpoolBlock(compressed: Buffer, rawLength: number): Buffer {
+  const opts = { chunkSize: Math.max(rawLength, 64) };
+  const out: Uint8Array = hasZstd ? zlib.zstdDecompressSync(compressed, opts) : zlib.inflateRawSync(compressed, opts);
   return Buffer.isBuffer(out) ? out : Buffer.from(out.buffer, out.byteOffset, out.byteLength);
 }
 
@@ -51,6 +56,11 @@ export class ArchiveByteSpool {
   private pendingBuf: Buffer | null = null;
   private pendingLen = 0;
   private readCache: { block: number; raw: Buffer }[] = [];
+  /** The slice read last and its bytes: repeated reads of one file return the same Buffer, and at most one block is kept by it. */
+  private lastSlice: SpoolSlice | undefined;
+  private lastBytes: Buffer | undefined;
+  private readonly readStats = { memoHits: 0, hits: 0, misses: 0, decodedBytes: 0, decodeMs: 0, peakArrayBuffers: 0 };
+  private readonly blocksRead = new Set<number>();
   private refs = 1;
   private closed = false;
 
@@ -72,6 +82,38 @@ export class ArchiveByteSpool {
     return this.rawTotalBytes;
   }
 
+  /** Read counters since this spool was created: blocks decoded, re-decoded and from the cache (hygiene logs them). */
+  get stats(): SpoolReadStats {
+    const r = this.readStats;
+    return {
+      memo_hits: r.memoHits,
+      hits: r.hits,
+      misses: r.misses,
+      blocks: this.blockOffsets.length,
+      blocks_read: this.blocksRead.size,
+      redecodes: r.misses - this.blocksRead.size,
+      decoded_mb: Math.round(r.decodedBytes / 2 ** 20),
+      decode_ms: Math.round(r.decodeMs),
+      peak_array_buffers_mb: Math.round(r.peakArrayBuffers / 2 ** 20),
+    };
+  }
+
+  /**
+   * The bytes of `slice` (from this spool). Deliberately no WeakRef memo: a WeakRef made during a synchronous job keeps
+   * its target, a view of a whole 512 KiB block, alive until that job ends, and the base build is one job of minutes,
+   * so every block it decoded stayed in memory until the build finished (2027-01-02).
+   */
+  readStored(slice: SpoolSlice): Buffer {
+    if (slice === this.lastSlice && this.lastBytes) {
+      this.readStats.memoHits++;
+      return this.lastBytes;
+    }
+    const bytes = this.readSlice(slice.block, slice.offset, slice.length);
+    this.lastSlice = slice;
+    this.lastBytes = bytes;
+    return bytes;
+  }
+
   retain(): void {
     if (this.closed) throw new Error("archive byte spool: closed");
     this.refs++;
@@ -89,6 +131,8 @@ export class ArchiveByteSpool {
     this.pendingBuf = null;
     this.pendingLen = 0;
     this.readCache = [];
+    this.lastSlice = undefined;
+    this.lastBytes = undefined;
     unreachableArchiveSpools.unregister(this);
     closeSync(this.fd);
   }
@@ -161,6 +205,7 @@ export class ArchiveByteSpool {
           this.readCache.splice(i, 1);
           this.readCache.unshift(hit);
         }
+        this.readStats.hits++;
         return hit.raw.subarray(offset, offset + length);
       }
     }
@@ -176,7 +221,14 @@ export class ArchiveByteSpool {
       if (n === 0) throw new Error(`archive byte spool ended at ${diskPos + done}, expected ${diskPos + compLen}`);
       done += n;
     }
-    const raw = decompressSpoolBlock(compBuf);
+    const t0 = performance.now();
+    const raw = decompressSpoolBlock(compBuf, expectedRawLen);
+    const r = this.readStats;
+    r.decodeMs += performance.now() - t0;
+    r.misses++;
+    r.decodedBytes += raw.length;
+    this.blocksRead.add(block);
+    if ((r.misses & 63) === 1) r.peakArrayBuffers = Math.max(r.peakArrayBuffers, process.memoryUsage().arrayBuffers);
     if (raw.length !== expectedRawLen) {
       throw new Error(`archive byte spool: block ${block} decoded ${raw.length} bytes, expected ${expectedRawLen}`);
     }
@@ -193,7 +245,19 @@ interface SpoolSlice {
   readonly block: number;
   readonly offset: number;
   readonly length: number;
-  cached?: WeakRef<Buffer>;
+}
+
+/** `ArchiveByteSpool.stats`: numbers only, for `hygiene.base-reload-prepared`. */
+export interface SpoolReadStats {
+  memo_hits: number;
+  hits: number;
+  misses: number;
+  blocks: number;
+  blocks_read: number;
+  redecodes: number;
+  decoded_mb: number;
+  decode_ms: number;
+  peak_array_buffers_mb: number;
 }
 
 type StoredFile = Buffer | SpoolSlice;
@@ -203,12 +267,7 @@ function isSpoolSlice(v: StoredFile): v is SpoolSlice {
 }
 
 function readStoredBytes(v: StoredFile): Buffer {
-  if (!isSpoolSlice(v)) return v;
-  const hit = v.cached?.deref();
-  if (hit) return hit;
-  const buf = v.spool.readSlice(v.block, v.offset, v.length);
-  v.cached = new WeakRef(buf);
-  return buf;
+  return isSpoolSlice(v) ? v.spool.readStored(v) : v;
 }
 
 /** Paths `loadRepo` actually reads; evidence and platform files only need their paths for `walk`/`exists` (witness.json is read too). */
@@ -248,6 +307,11 @@ export class ArchiveCheckout implements RecordCheckout {
 
   get source(): RecordCheckout | undefined {
     return this.spilled ? undefined : this;
+  }
+
+  /** Read counters of this checkout's own spool (undefined when unspooled). */
+  get spoolStats(): SpoolReadStats | undefined {
+    return this.ownSpool?.stats;
   }
 
   /** Compressed bytes currently written to this checkout's own spool file (0 when empty or unspooled). */
