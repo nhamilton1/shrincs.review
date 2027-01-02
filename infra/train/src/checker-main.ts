@@ -12,7 +12,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import { DEFAULT_STEP_TIMEOUT_MS, runRecordGroupChecks } from "./checks.ts";
+import { DEFAULT_STEP_TIMEOUT_MS, runRecordGroupChecks, type SeedMode } from "./checks.ts";
 
 export class CheckerRequestError extends Schema.TaggedError<CheckerRequestError>()(
   "TrainChecker.RequestError",
@@ -27,6 +27,8 @@ const decodeRawJsonObject = Schema.decodeUnknownResult(RawJsonObject);
 export interface ValidatedCheckRequest {
   readonly tree: string;
   readonly context: string | null;
+  /** Absent in requests from an older daemon: run every step. */
+  readonly seed: SeedMode;
 }
 
 export const MAX_CHECKER_REQUEST_BYTES = 64 * 1024;
@@ -60,7 +62,14 @@ export function checkRequest(
       }
       context = resolve(r.context);
     }
-    return { tree, context };
+    let seed: SeedMode = "run";
+    if (r.seed !== undefined) {
+      if (r.seed !== "run" && r.seed !== "skip") {
+        return yield* Result.fail(new CheckerRequestError({ message: "seed must be run or skip" }));
+      }
+      seed = r.seed;
+    }
+    return { tree, context, seed };
   });
 }
 
@@ -92,7 +101,7 @@ export function serve(
 
       const handleLine = Effect.gen(function* () {
         const req = yield* Effect.fromResult(checkRequest(line, workDir, contextDir));
-        return yield* runRecordGroupChecks(req.tree, env, req.context, stepTimeoutMs);
+        return yield* runRecordGroupChecks(req.tree, env, req.context, stepTimeoutMs, req.seed);
       });
 
       const guarded = gate.withPermitsIfAvailable(1)(handleLine).pipe(

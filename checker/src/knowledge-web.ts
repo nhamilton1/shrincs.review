@@ -2304,6 +2304,9 @@ function indexKnowledgeWeb(repo: RepoContent, opts: BuildAtlasOptions, validatio
   }
 
   // 8b. Ensure every task appears in task_ids / open_task_ids / counts for every topic whose anchors match any of its targets.
+  // Membership sets mirror the arrays (built on a topic's first match, appended in the same order): a hub anchor's topics
+  // hold thousands of tasks, and `Array.includes` here was O(tasks x topic size), minutes at full scale.
+  const topicTaskSets = new Map<string, { all: Set<string>; open: Set<string> }>();
   for (const r of records.values()) {
     if (r.kind !== "task") continue;
     const open = r.state === "open" || r.state === "full" || r.state === "proposed";
@@ -2314,11 +2317,18 @@ function indexKnowledgeWeb(repo: RepoContent, opts: BuildAtlasOptions, validatio
     for (const tid of matchedTopics) {
       const topic = topics.get(tid);
       if (!topic) continue;
-      if (!topic.task_ids.includes(r.id)) {
+      let sets = topicTaskSets.get(tid);
+      if (!sets) {
+        sets = { all: new Set(topic.task_ids), open: new Set(topic.open_task_ids) };
+        topicTaskSets.set(tid, sets);
+      }
+      if (!sets.all.has(r.id)) {
+        sets.all.add(r.id);
         topic.task_ids.push(r.id);
         topic.counts.tasks = topic.task_ids.length;
       }
-      if (open && !topic.open_task_ids.includes(r.id)) {
+      if (open && !sets.open.has(r.id)) {
+        sets.open.add(r.id);
         topic.open_task_ids.push(r.id);
         topic.counts.tasks_open = topic.open_task_ids.length;
       }

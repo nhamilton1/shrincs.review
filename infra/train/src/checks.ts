@@ -7,6 +7,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { GRAPH_PATH, type Scope, TASK_PATH } from "./scope.ts";
 
 export const StepName = Schema.Literals(["validate", "seed-baseline"]);
 export type StepName = typeof StepName.Type;
@@ -16,18 +17,65 @@ export interface CheckStep {
   readonly argv: readonly string[];
 }
 
+/** Whether a check run includes the `seed-baseline` step. The daemon decides (`seedBaselineMode`); the default is `run`. */
+export const SeedMode = Schema.Literals(["run", "skip"]);
+export type SeedMode = typeof SeedMode.Type;
+
 /**
  * ci.yml's commands. `contextFile` null = the index was unavailable (ci.yml then checks shape only). `--quiet-flags`
  * only leaves the warnings out of the output (about 1 MB on main); errors and the exit code are the same.
  */
-export function recordGroupSteps(contextFile: string | null): ReadonlyArray<CheckStep> {
+export function recordGroupSteps(contextFile: string | null, seed: SeedMode = "run"): ReadonlyArray<CheckStep> {
+  const validate: CheckStep = {
+    name: "validate",
+    argv: ["bun", "run", "validate", "--quiet-flags", ...(contextFile ? [`--implementer-context=${contextFile}`] : [])],
+  };
+  if (seed === "skip") return [validate];
   return [
-    { name: "validate", argv: ["bun", "run", "validate", "--quiet-flags", ...(contextFile ? [`--implementer-context=${contextFile}`] : [])] },
+    validate,
     // `bun x` is `bunx` (ci.yml's command); the release ships bin/bun only, not the bunx alias.
     // `--configLoader native` avoids Vite writing `vitest.config.ts.timestamp-*.mjs` into the read-only batch worktree
     // (`ReadOnlyPaths=/var/lib/shrincs-train/work` in shrincs-train-checker.service).
     { name: "seed-baseline", argv: ["bun", "x", "vitest", "run", "--configLoader", "native", "scripts/test/seed.test.ts", "scripts/test/baseline-r1.test.ts", "scripts/test/baseline-r3.test.ts", "scripts/test/baseline-r4.test.ts"] },
   ];
+}
+
+/** How many commits `seed-baseline` is remembered to pass on: covers rebuild rounds and the cycles after a failed one. */
+export const SEED_OK_COMMITS = 32;
+
+/**
+ * Whether a batch can skip `seed-baseline` (about 70 s of a ~105 s warm check run on the train host).
+ *
+ * The four suites read baseline pins, platform files, `tasks/` and graph-type nodes (`graph/`, `explainer/`,
+ * `proofs/`, `crosstest/`). Of the other record trees they only collect file names into a set that is used in
+ * positive `has()` checks (`scripts/test/seed.test.ts` `nodeIds`). A record batch only adds regular files
+ * (`scope.records`), so when it adds no task and no graph-type node, the outcome equals the outcome on its base. The
+ * step is then skipped if it already passed on that base commit (`seedOkCommits`). The first run after a restart, a
+ * maintainer commit or a non-fast-forward replay has no match and runs the suites in full.
+ */
+export function seedBaselineMode(
+  batch: { readonly base: string; readonly scope: Scope; readonly entries: ReadonlyArray<{ readonly paths: ReadonlyArray<string> }> },
+  seedOkCommits: ReadonlyArray<string>,
+): SeedMode {
+  if (!seedOkCommits.includes(batch.base)) return "run";
+  if (!batch.scope.records || batch.scope.graph) return "run";
+  const touchesSeed = batch.entries.some((e) => e.paths.some((p) => TASK_PATH.test(p) || GRAPH_PATH.test(p)));
+  return touchesSeed ? "run" : "skip";
+}
+
+/**
+ * The commits `seed-baseline` is known to pass on after a check run of `tip` in `mode`, newest first: `tip` is added
+ * when the suites ran and passed, or were skipped (their outcome on `tip` is the base's, which passed).
+ */
+export function nextSeedOkCommits(
+  current: ReadonlyArray<string>,
+  tip: string,
+  mode: SeedMode,
+  outcome: CheckOutcome,
+): ReadonlyArray<string> {
+  const passed = mode === "skip" || outcome.steps.find((s) => s.name === "seed-baseline")?.ok === true;
+  if (!passed) return current;
+  return [tip, ...current.filter((c) => c !== tip)].slice(0, SEED_OK_COMMITS);
 }
 
 export const StepResult = Schema.Struct({
@@ -221,8 +269,9 @@ export const runRecordGroupChecks = Effect.fn("TrainChecks.runRecordGroupChecks"
   env: Record<string, string>,
   contextFile: string | null,
   stepTimeoutMs = DEFAULT_STEP_TIMEOUT_MS,
+  seed: SeedMode = "run",
 ) {
-  const steps = yield* runStepsInOrder(recordGroupSteps(contextFile), cwd, env, stepTimeoutMs);
+  const steps = yield* runStepsInOrder(recordGroupSteps(contextFile, seed), cwd, env, stepTimeoutMs);
   return { ok: steps.every((s) => s.ok), steps } satisfies CheckOutcome;
 });
 

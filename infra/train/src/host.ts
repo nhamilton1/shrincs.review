@@ -29,7 +29,7 @@ import {
   selectMissingGateBackstop,
   type MissingGateInfo,
 } from "./candidates.ts";
-import { CheckOutcome } from "./checks.ts";
+import { CheckOutcome, nextSeedOkCommits, type SeedMode, seedBaselineMode } from "./checks.ts";
 import { TrainDynamoState } from "./dynamo-state.ts";
 import { TrainGit } from "./git.ts";
 import { TrainGitHub } from "./github.ts";
@@ -156,7 +156,7 @@ export const MAX_CHECKER_RESPONSE_BYTES = 8 * 1024 * 1024;
 /** One request to the checker over its socket: a JSON line out, a JSON line back. */
 export const askChecker = Effect.fn("TrainHost.askChecker")(function* (
   socket: string,
-  req: { readonly tree: string; readonly context: string | null },
+  req: { readonly tree: string; readonly context: string | null; readonly seed?: SeedMode },
   timeoutMs = DEFAULT_CHECKER_TIMEOUT_MS,
 ) {
   const line = yield* Effect.callback<string, CheckerSocketError>((resume) => {
@@ -1502,9 +1502,14 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
       CheckRunner,
       Effect.gen(function* () {
         const git = yield* TrainGit.Service;
+        // Recent commits `seed-baseline` is known to pass on (checks.ts `seedBaselineMode`). In memory only: after a
+        // restart the first check run executes the suites in full.
+        const seedOk = yield* Ref.make<ReadonlyArray<string>>([]);
         return CheckRunner.of({
           run: Effect.fn("TrainHost.checkRunner.run")(function* (batch) {
-            return yield* Effect.scoped(
+            const seed = seedBaselineMode(batch, yield* Ref.get(seedOk));
+            yield* Effect.annotateCurrentSpan({ seed });
+            const outcome = yield* Effect.scoped(
               Effect.gen(function* () {
                 const d = yield* ensureDeps(batch.tip, deps, env).pipe(
                   Effect.provideService(TrainGit.Service, git),
@@ -1521,11 +1526,16 @@ export const runDaemon = (env: Record<string, string | undefined> = process.env)
                   baseSha: batch.base,
                 });
                 const ctx = yield* fetchContextIndex(cfg.taskApiBase, stagingDir, contextFile, cfg.httpsProxy);
-                return yield* askChecker(cfg.checkerSocket, { tree, context: ctx }, cfg.checkerTimeoutMs);
+                return yield* askChecker(cfg.checkerSocket, { tree, context: ctx, seed }, cfg.checkerTimeoutMs);
               }),
             ).pipe(
               Effect.mapError((cause) => new TrainCheckError({ message: String(cause).slice(0, 300), cause })),
             );
+            yield* Ref.update(seedOk, (cur) => nextSeedOkCommits(cur, batch.tip, seed, outcome));
+            if (seed === "skip") {
+              yield* Effect.logInfo("train.seed-baseline-skipped").pipe(Effect.annotateLogs({ base: batch.base, tip: batch.tip }));
+            }
+            return outcome;
           }),
         });
       }),

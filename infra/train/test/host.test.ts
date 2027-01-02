@@ -458,6 +458,21 @@ describe("host helpers (ADR 5098)", () => {
     }
   });
 
+  it("checker reads the optional seed mode: absent runs every step, run and skip pass through, anything else is refused", () => {
+    const work = join(dir, "work");
+    mkdirSync(join(work, "batch-current"), { recursive: true });
+    const tree = join(work, "batch-current");
+    const seedOf = (req: Record<string, unknown>) => {
+      const r = checkRequest(JSON.stringify({ tree, context: null, ...req }), work);
+      return Result.isSuccess(r) ? r.success.seed : "refused";
+    };
+    expect(seedOf({})).toBe("run");
+    expect(seedOf({ seed: "run" })).toBe("run");
+    expect(seedOf({ seed: "skip" })).toBe("skip");
+    expect(seedOf({ seed: "graph" })).toBe("refused");
+    expect(seedOf({ seed: true })).toBe("refused");
+  });
+
   it("writeContextFileAtomic stages in 0700 stagingDir, sets 0640, and replaces symlinks without following them (SEC-03)", () => {
     const staging = join(dir, "ctx-staging");
     const contextDir = join(dir, "ctx-ro");

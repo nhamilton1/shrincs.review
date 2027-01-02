@@ -7,7 +7,10 @@ import {
   DEFAULT_STEP_TIMEOUT_MS,
   failingRecordPaths,
   failureLine,
+  nextSeedOkCommits,
   recordGroupSteps,
+  SEED_OK_COMMITS,
+  seedBaselineMode,
   runStep,
   runStepsInOrder,
   sanitizeCheckEnv,
@@ -90,6 +93,58 @@ describe("failingRecordPaths", () => {
       "scripts/test/seed.test.ts", "scripts/test/baseline-r1.test.ts",
       "scripts/test/baseline-r3.test.ts", "scripts/test/baseline-r4.test.ts",
     ]);
+  });
+});
+
+describe("seed-baseline skip", () => {
+  const base = "a".repeat(40);
+  const tip = "b".repeat(40);
+  const records = { records: true, graph: false };
+  const batch = (paths: string[], scope: { records: boolean; graph: boolean } = records) => ({
+    base,
+    scope,
+    entries: [{ paths }],
+  });
+  const ok = (seedOk: boolean) => ({
+    ok: seedOk,
+    steps: [
+      { name: "validate" as const, ok: true, code: 0, ms: 1, tail: "" },
+      { name: "seed-baseline" as const, ok: seedOk, code: seedOk ? 0 : 1, ms: 1, tail: "" },
+    ],
+  });
+
+  it("drops only the seed-baseline step when skipped", () => {
+    expect(recordGroupSteps(null, "skip").map((s) => s.name)).toEqual(["validate"]);
+    expect(recordGroupSteps(null).map((s) => s.name)).toEqual(["validate", "seed-baseline"]);
+  });
+
+  it("skips only when the base passed and the batch adds no task or graph-type node", () => {
+    const plain = ["graveyard/GRV-000001.md", "findings/FND-000001/finding.md", "findings/FND-000001/evidence/log.txt", "reviews/REV-000001.md"];
+    expect(seedBaselineMode(batch(plain), [base])).toBe("skip");
+    // Base check: no entries at all.
+    expect(seedBaselineMode({ base, scope: records, entries: [] }, [base])).toBe("skip");
+    // Unknown base (restart, maintainer commit, replay).
+    expect(seedBaselineMode(batch(plain), [])).toBe("run");
+    expect(seedBaselineMode(batch(plain), [tip])).toBe("run");
+    // Tasks and graph-type nodes are what the suites read.
+    for (const p of ["tasks/TASK-000001.md", "graph/code/COD-libshrincs-x.md", "explainer/modules/EXP-a.md", "proofs/registry/PRF-000001.md", "crosstest/vectors/TVS-000001.md"]) {
+      expect(seedBaselineMode(batch([...plain, p]), [base]), p).toBe("run");
+    }
+    expect(seedBaselineMode(batch(plain, { records: true, graph: true }), [base])).toBe("run");
+    expect(seedBaselineMode(batch(plain, { records: false, graph: false }), [base])).toBe("run");
+  });
+
+  it("remembers a tip when the suites passed or were skipped, keeps the list bounded, and forgets nothing on failure", () => {
+    expect(nextSeedOkCommits([base], tip, "run", ok(true))).toEqual([tip, base]);
+    expect(nextSeedOkCommits([base], tip, "skip", { ok: false, steps: [{ name: "validate", ok: false, code: 1, ms: 1, tail: "" }] })).toEqual([tip, base]);
+    expect(nextSeedOkCommits([base], tip, "run", ok(false))).toEqual([base]);
+    // A step that never started (validate timed out) proves nothing.
+    expect(nextSeedOkCommits([base], tip, "run", { ok: false, steps: [{ name: "validate", ok: false, code: -1, ms: 1, tail: "", timedOut: true }] })).toEqual([base]);
+    expect(nextSeedOkCommits([tip, base], tip, "run", ok(true))).toEqual([tip, base]);
+    const many = Array.from({ length: SEED_OK_COMMITS }, (_, i) => i.toString(16).padStart(40, "0"));
+    const next = nextSeedOkCommits(many, tip, "skip", ok(true));
+    expect(next).toHaveLength(SEED_OK_COMMITS);
+    expect(next[0]).toBe(tip);
   });
 });
 
